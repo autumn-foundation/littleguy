@@ -108,6 +108,13 @@ pub(super) struct Kit {
     /// each assembly and when the daemon learns its config folder.
     #[cfg(feature = "projects")]
     pub(super) projects_dir: crate::projects::Dir,
+    /// The project tools of the last assembly. The owner requests of the
+    /// mutant gate read them.
+    #[cfg(feature = "mutants")]
+    pub(super) projects: Option<Arc<crate::projects::Projects>>,
+    /// The link to the mutant runner (ADR `a-test-proves-its-kills`).
+    #[cfg(feature = "mutants")]
+    pub(super) mutants: crate::mutants::Link,
     /// The sandbox of the saved scripts, started at start (ADR 0046).
     #[cfg(feature = "scripts")]
     pub(super) scripts_runtime: Option<std::sync::Arc<autumn_harvest::sandbox::SandboxRuntime>>,
@@ -572,7 +579,19 @@ impl Kit {
     /// The projects of `config`, when it has a `[projects]` section, San
     /// Mateo calls its remote, and the token of the remote names an agent.
     #[cfg(feature = "projects")]
-    fn projects_of(&self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
+    #[cfg_attr(
+        not(feature = "mutants"),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "a build with the mutant gate writes the kit"
+        )
+    )]
+    fn projects_of(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
+        #[cfg(feature = "mutants")]
+        {
+            self.projects = None;
+            self.mutants.update(None);
+        }
         let section = config.projects.as_ref()?;
         let Some((api, _)) = &self.api else {
             tracing::warn!("the project tools are off: San Mateo did not start");
@@ -595,7 +614,53 @@ impl Kit {
         if projects.is_none() {
             tracing::warn!("the project tools are off: the token of the remote names no agent");
         }
+        #[cfg(feature = "mutants")]
+        return self.with_mutant_gate(config, projects);
+        #[cfg(not(feature = "mutants"))]
         projects.map(Arc::new)
+    }
+
+    /// Gives `projects` the mutant gate when `[projects.mutants]` is on and
+    /// `[sandbox]` runs on the `host` backend. Only that backend binds the
+    /// arm folder read-write today. Sends the runner the new settings.
+    #[cfg(feature = "mutants")]
+    fn with_mutant_gate(
+        &mut self,
+        config: &Config,
+        projects: Option<crate::projects::Projects>,
+    ) -> Option<Arc<crate::projects::Projects>> {
+        let on = config
+            .projects
+            .as_ref()
+            .is_some_and(|section| section.mutants.on);
+        let mut settings = None;
+        let projects = match (projects, mutant_sandbox(config)) {
+            (Some(projects), Some(sandbox)) if on => match self.stores() {
+                Ok(stores) => {
+                    let projects = Arc::new(projects.with_gate(self.mutants.gate(stores)));
+                    settings = Some(crate::mutants::Settings {
+                        projects: Arc::clone(&projects),
+                        tool: Arc::new(crate::mutants::CargoMutants {
+                            sandbox: sandbox.clone(),
+                            secrets: config.secret_vars(),
+                        }),
+                    });
+                    Some(projects)
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "the mutant gate is off");
+                    Some(Arc::new(projects))
+                }
+            },
+            (Some(projects), None) if on => {
+                tracing::info!("the mutant gate is off: it runs only on the host backend");
+                Some(Arc::new(projects))
+            }
+            (projects, _) => projects.map(Arc::new),
+        };
+        self.mutants.update(settings);
+        self.projects.clone_from(&projects);
+        projects
     }
 
     /// Points the folder of the checkouts at `[projects] dir`, from the
@@ -953,6 +1018,16 @@ impl Kit {
     }
 }
 
+/// The `[sandbox]` that the mutant runner runs on: only one on the `host`
+/// backend. The other backends cannot bind the arm folder read-write yet.
+#[cfg(feature = "mutants")]
+pub(super) fn mutant_sandbox(config: &Config) -> Option<&littleguy_core::SandboxConfig> {
+    config
+        .sandbox
+        .as_ref()
+        .filter(|sandbox| matches!(sandbox.backend, littleguy_core::SandboxBackend::Host { .. }))
+}
+
 /// Whether the gate of `config` asks whether a message is a task with
 /// steps. Only a gate that asks coarse questions does (ADR
 /// `a-metaskill-writes-the-skill`).
@@ -1250,7 +1325,9 @@ impl Daemon {
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out
         // does not go out again. A plan that went away turns the timer off.
-        if config.brief != self.kit.config.brief || config.heartbeat != self.kit.config.heartbeat {
+        let plan_changed =
+            config.brief != self.kit.config.brief || config.heartbeat != self.kit.config.heartbeat;
+        if plan_changed {
             // A reflection that did not run yet survives the new plan, also
             // when it is armed.
             #[cfg(feature = "reflection")]
@@ -1261,8 +1338,12 @@ impl Daemon {
                 self.plan(planned);
             }
             self.disarm = self.wake.is_none();
-            // The new plan reads the booked wakes again.
-            #[cfg(feature = "followups")]
+        }
+        // A new plan reads the booked wakes again. A change to `[tools]
+        // plans` also reads them, because the plan holds a booked wake
+        // only with plans on.
+        #[cfg(feature = "followups")]
+        if plan_changed || config.tools.plans != self.kit.config.tools.plans {
             self.kit
                 .wake_links
                 .changed

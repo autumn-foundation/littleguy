@@ -149,11 +149,14 @@ async fn an_editor_sees_the_text_and_the_tool_calls_of_its_message() {
     assert_eq!(text, "It is late.");
     let started = updates(&before, "tool_call");
     assert_eq!(started.len(), 1, "{before:?}");
-    assert_eq!(started[0]["toolCallId"], "t-1");
+    // The id is the call key: the run, the round and the provider id.
+    let id = started[0]["toolCallId"].as_str().unwrap();
+    assert!(id.ends_with(":0:t-1"), "{id}");
     assert_eq!(started[0]["title"], "now");
     assert_eq!(started[0]["kind"], "read");
     let ended = updates(&before, "tool_call_update");
     assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0]["toolCallId"], id, "the end names the same call");
     assert_eq!(ended[0]["status"], "completed");
     assert_eq!(lately["result"]["stopReason"], "end_turn");
     assert_eq!(updates(&lately_before, "agent_message_chunk").len(), 1);
@@ -217,86 +220,30 @@ impl AgentModel for Reader {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_editor_message_reads_a_file_through_the_editor() {
-    let dir = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
     std::fs::write(folder.path().join("notes.txt"), "on disk").unwrap();
-    let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
-    let model: Arc<dyn AgentModel> = Arc::new(Reader);
-    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
-    let listener = bind(&socket).await.unwrap();
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let stop = async {
-        let _ = stop_rx.await;
-    };
-    let (agent, editor) = tokio::io::duplex(1 << 16);
-    let (read, write) = tokio::io::split(agent);
-    let bridge = littleguy_acp::Bridge::new(crate::editor::Socket::new(socket.clone()));
-    tokio::spawn(littleguy_acp::rpc::serve(read, write, Arc::new(bridge)));
-    let (read, write) = tokio::io::split(editor);
-    let mut zed = Zed {
-        write,
-        lines: BufReader::new(read).lines(),
-    };
-    let cwd = folder.path().display().to_string();
-    // The engine runs a tool with `block_in_place`, which holds the task
-    // that drives it. So the editor runs on a task of its own, as Zed runs
-    // in a process of its own.
-    let client = tokio::spawn(async move {
-        let caps = serde_json::json!({"fs": {"readTextFile": true, "writeTextFile": true}});
-        zed.ask(
-            1,
-            "initialize",
-            serde_json::json!({"protocolVersion": 1, "clientCapabilities": caps}),
-        )
-        .await;
-        let _ = zed.until(1).await;
-        zed.ask(
-            2,
-            "session/new",
-            serde_json::json!({"cwd": cwd, "mcpServers": []}),
-        )
-        .await;
-        let (made, _) = zed.until(2).await;
-        let session = made["result"]["sessionId"].clone();
-        zed.ask(
-            3,
-            "session/prompt",
-            serde_json::json!({"sessionId": session, "prompt": [{"type": "text", "text": "read my notes"}]}),
-        )
-        .await;
-        // The bridge asks the editor for the file, with its unsaved text.
-        let read = loop {
-            let line = tokio::time::timeout(Duration::from_secs(30), zed.lines.next_line())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
-            if message["method"] == "fs/read_text_file" {
-                break message;
-            }
-        };
-        let line = serde_json::json!({"jsonrpc": "2.0", "id": read["id"], "result": {"content": "unsaved notes"}});
-        zed.write
-            .write_all(format!("{line}\n").as_bytes())
-            .await
-            .unwrap();
-        let done = zed.until(3).await;
-        stop_tx.send(()).unwrap();
-        (read, done)
-    });
-    run(daemon, listener, Links::default(), None, jobs(UID).1, stop)
-        .await
-        .unwrap();
-    let (read, (done, before)) = client.await.unwrap();
+    // The bridge asks the editor for the file, with its unsaved text.
+    let seen = through_the_editor(
+        Arc::new(Reader),
+        folder.path().display().to_string(),
+        |asked| {
+            assert_eq!(asked["method"], "fs/read_text_file", "{asked}");
+            serde_json::json!({"content": "unsaved notes"})
+        },
+    )
+    .await;
+    assert_eq!(seen.asked.len(), 1, "{:?}", seen.asked);
     assert_eq!(
-        read["params"]["path"],
+        seen.asked[0]["params"]["path"],
         folder.path().join("notes.txt").display().to_string()
     );
-    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
-    let ended = updates(&before, "tool_call_update");
-    assert_eq!(ended.len(), 1, "{before:?}");
+    assert_eq!(
+        seen.done["result"]["stopReason"], "end_turn",
+        "{}",
+        seen.done
+    );
+    let ended = updates(&seen.before, "tool_call_update");
+    assert_eq!(ended.len(), 1, "{:?}", seen.before);
     assert_eq!(ended[0]["status"], "completed");
     let output = ended[0]["content"][0]["content"]["text"].as_str().unwrap();
     assert!(output.contains("unsaved notes"), "{output}");
@@ -691,4 +638,431 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
     for result in &results {
         assert!(result.contains("stopped this op"), "{result}");
     }
+}
+
+/// Calls one editor tool once, then answers.
+#[derive(Debug)]
+struct OneCall {
+    name: &'static str,
+    arguments: serde_json::Value,
+    /// The tool result that the model got, as debug text.
+    result: std::sync::Mutex<Option<String>>,
+}
+
+impl OneCall {
+    fn new(name: &'static str, arguments: serde_json::Value) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            arguments,
+            result: std::sync::Mutex::new(None),
+        })
+    }
+}
+
+impl AgentModel for OneCall {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let result = request
+            .messages
+            .iter()
+            .find(|message| message.role == ChatRole::Tool)
+            .map(|message| format!("{message:?}"));
+        let after_tool = result.is_some();
+        if after_tool {
+            *self.result.lock().unwrap() = result;
+        }
+        let (content, stop_reason) = if after_tool {
+            (
+                vec![ContentPart::Text(String::from("Done."))],
+                StopReason::EndTurn,
+            )
+        } else {
+            (
+                vec![ContentPart::ToolCall {
+                    id: String::from("t-1"),
+                    name: String::from(self.name),
+                    arguments: self.arguments.clone(),
+                }],
+                StopReason::ToolUse,
+            )
+        };
+        Box::pin(async move {
+            Ok(ChatResponse {
+                content,
+                stop_reason,
+                usage: TokenUsage::new(1, 1),
+            })
+        })
+    }
+}
+
+/// What an editor saw in one prompt, end to end.
+struct Seen {
+    /// The response to the prompt.
+    done: serde_json::Value,
+    /// Each message before it.
+    before: Vec<serde_json::Value>,
+    /// Each request of the bridge to the editor, in order.
+    asked: Vec<serde_json::Value>,
+}
+
+/// Runs `lg acp` on a running daemon with `model`, sends one prompt in the
+/// folder `cwd`, and answers each request of the bridge with `answer`.
+async fn through_the_editor(
+    model: Arc<dyn AgentModel>,
+    cwd: String,
+    answer: impl Fn(&serde_json::Value) -> serde_json::Value + Send + 'static,
+) -> Seen {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let (agent, editor) = tokio::io::duplex(1 << 16);
+    let (read, write) = tokio::io::split(agent);
+    let bridge = littleguy_acp::Bridge::new(crate::editor::Socket::new(socket.clone()));
+    tokio::spawn(littleguy_acp::rpc::serve(read, write, Arc::new(bridge)));
+    let (read, write) = tokio::io::split(editor);
+    let mut zed = Zed {
+        write,
+        lines: BufReader::new(read).lines(),
+    };
+    // The engine runs a tool with `block_in_place`, so the editor runs on
+    // a task of its own.
+    let client = tokio::spawn(async move {
+        let caps = serde_json::json!({"fs": {"readTextFile": true, "writeTextFile": true}});
+        zed.ask(
+            1,
+            "initialize",
+            serde_json::json!({"protocolVersion": 1, "clientCapabilities": caps}),
+        )
+        .await;
+        let _ = zed.until(1).await;
+        zed.ask(
+            2,
+            "session/new",
+            serde_json::json!({"cwd": cwd, "mcpServers": []}),
+        )
+        .await;
+        let (made, _) = zed.until(2).await;
+        let session = made["result"]["sessionId"].clone();
+        zed.ask(
+            3,
+            "session/prompt",
+            serde_json::json!({"sessionId": session, "prompt": [{"type": "text", "text": "go"}]}),
+        )
+        .await;
+        let mut before = Vec::new();
+        let mut asked = Vec::new();
+        let done = loop {
+            let line = tokio::time::timeout(Duration::from_secs(30), zed.lines.next_line())
+                .await
+                .expect("the bridge goes quiet: an answer may be lost")
+                .unwrap()
+                .unwrap();
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message["id"] == serde_json::json!(3) && message.get("method").is_none() {
+                break message;
+            }
+            if message.get("method").is_some() && message.get("id").is_some() {
+                let result = answer(&message);
+                let reply =
+                    serde_json::json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
+                zed.write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+                asked.push(message);
+            } else {
+                before.push(message);
+            }
+        };
+        stop_tx.send(()).unwrap();
+        Seen {
+            done,
+            before,
+            asked,
+        }
+    });
+    run(daemon, listener, Links::default(), None, jobs(UID).1, stop)
+        .await
+        .unwrap();
+    client.await.unwrap()
+}
+
+/// A text over 64 KiB, the limit of a request line that is not an
+/// editor answer.
+fn big_text() -> String {
+    format!("{}\nneedle\n", "x".repeat(70 * 1024))
+}
+
+/// Issue #305: a read of a file over 64 KiB gives the model its text.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_read_of_a_file_over_64_kib_gives_its_text() {
+    let folder = tempfile::tempdir().unwrap();
+    let model = OneCall::new("editor_read", serde_json::json!({"path": "big.txt"}));
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let seen = through_the_editor(shared, folder.path().display().to_string(), |asked| {
+        assert_eq!(asked["method"], "fs/read_text_file", "{asked}");
+        serde_json::json!({"content": big_text()})
+    })
+    .await;
+    assert_eq!(
+        seen.done["result"]["stopReason"], "end_turn",
+        "{}",
+        seen.done
+    );
+    let ended = updates(&seen.before, "tool_call_update");
+    assert_eq!(ended.len(), 1, "{:?}", seen.before);
+    assert_eq!(ended[0]["status"], "completed", "{}", ended[0]);
+    // The model gets the whole text, with the line at its end.
+    let result = model.result.lock().unwrap().clone().unwrap_or_default();
+    assert!(result.contains("needle"), "the model got no whole text");
+}
+
+/// Issue #305: an edit of a file over 64 KiB reads it whole, then writes
+/// the new text.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_edit_of_a_file_over_64_kib_writes_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let model = OneCall::new(
+        "editor_edit",
+        serde_json::json!({"edits": [{"path": "big.txt", "old": "needle", "new": "thread"}]}),
+    );
+    let seen =
+        through_the_editor(
+            model,
+            folder.path().display().to_string(),
+            |asked| match asked["method"].as_str() {
+                Some("fs/read_text_file") => serde_json::json!({"content": big_text()}),
+                Some("session/request_permission") => {
+                    serde_json::json!({"outcome": {"outcome": "selected", "optionId": "allow"}})
+                }
+                Some("fs/write_text_file") => serde_json::Value::Null,
+                _ => panic!("an unexpected request: {asked}"),
+            },
+        )
+        .await;
+    assert_eq!(
+        seen.done["result"]["stopReason"], "end_turn",
+        "{}",
+        seen.done
+    );
+    let written: Vec<_> = seen
+        .asked
+        .iter()
+        .filter(|asked| asked["method"] == "fs/write_text_file")
+        .collect();
+    assert_eq!(
+        written.len(),
+        1,
+        "{:?}",
+        seen.asked
+            .iter()
+            .map(|asked| &asked["method"])
+            .collect::<Vec<_>>()
+    );
+    let expected = big_text().replace("needle", "thread");
+    assert!(
+        written[0]["params"]["content"] == serde_json::json!(expected),
+        "the new text differs"
+    );
+    let ended = updates(&seen.before, "tool_call_update");
+    assert!(
+        ended.iter().any(|update| update["status"] == "completed"),
+        "{ended:?}"
+    );
+}
+
+/// The answers of a daemon whose owner is `owner` to four lines from
+/// this process: an `editor_answer` one byte over 64 KiB, one at the
+/// answer limit, one byte over it, and a chat one byte over 64 KiB.
+async fn big_lines(owner: u32) -> [Response; 4] {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let model: Arc<dyn AgentModel> = Arc::new(Reader);
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, owner, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let answer_of = |bytes: usize| {
+        let request = |text: String| Request::EditorAnswer {
+            call: String::from("e-none"),
+            answer: crate::protocol::EditorAnswer::Text { text },
+        };
+        let empty = serde_json::to_vec(&request(String::new())).unwrap().len() + 1;
+        request("x".repeat(bytes - empty))
+    };
+    let send = |request: Request| {
+        let socket = socket.clone();
+        async move {
+            let mut line = serde_json::to_vec(&request).unwrap();
+            line.push(b'\n');
+            let wait = crate::client::DAEMON_START_WAIT;
+            crate::client::exchange(&socket, &line, wait).await.unwrap()
+        }
+    };
+    let limit = littleguy_core::request_size::MAX_ANSWER_BYTES;
+    let client = async {
+        let answers = [
+            send(answer_of(MAX_REQUEST_BYTES + 1)).await,
+            send(answer_of(limit)).await,
+            send(answer_of(limit + 1)).await,
+            send(crate::protocol::chat_of(MAX_REQUEST_BYTES + 1, "m-big")).await,
+        ];
+        stop_tx.send(()).unwrap();
+        answers
+    };
+    let (served, answers) = tokio::join!(
+        run(daemon, listener, Links::default(), None, jobs(UID).1, stop),
+        client
+    );
+    served.unwrap();
+    answers
+}
+
+/// Issue #305: the owner may send an `editor_answer` over 64 KiB. Another
+/// request over 64 KiB, or an answer over the answer limit, stays too long.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_editor_answer_of_the_owner_passes_over_64_kib() {
+    let [big, at, above, chat] = big_lines(rustix::process::getuid().as_raw()).await;
+    // The daemon takes the line, and finds no call that waits for it.
+    let waits = |response: &Response| matches!(response, Response::Error { message } if message.contains("no editor call"));
+    assert!(waits(&big), "{big:?}");
+    assert!(waits(&at), "{at:?}");
+    // Each error gives the limit that the line broke.
+    let above_limit = crate::protocol::too_long_for(littleguy_core::request_size::MAX_ANSWER_BYTES);
+    assert_eq!(
+        above,
+        Response::Error {
+            message: above_limit
+        }
+    );
+    let too_long = Response::Error {
+        message: crate::protocol::too_long(),
+    };
+    assert_eq!(chat, too_long);
+}
+
+/// Issue #305: a caller that is not the owner keeps the 64 KiB limit, also
+/// for an `editor_answer`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_that_is_not_the_owner_keeps_the_small_limit() {
+    let stranger = rustix::process::getuid().as_raw().wrapping_add(1);
+    let too_long = Response::Error {
+        message: crate::protocol::too_long(),
+    };
+    for answer in big_lines(stranger).await {
+        assert_eq!(answer, too_long);
+    }
+}
+
+/// Issue #305: a file over the answer limit fails the tool at once, with a
+/// clear message. The tool does not wait 60 seconds: `through_the_editor`
+/// fails after 30 seconds of quiet.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_read_over_the_answer_limit_fails_at_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let model = OneCall::new("editor_read", serde_json::json!({"path": "big.txt"}));
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let seen = through_the_editor(shared, folder.path().display().to_string(), |_| {
+        serde_json::json!({"content": "x".repeat(littleguy_core::request_size::MAX_ANSWER_BYTES)})
+    })
+    .await;
+    assert_eq!(
+        seen.done["result"]["stopReason"], "end_turn",
+        "{}",
+        seen.done
+    );
+    let ended = updates(&seen.before, "tool_call_update");
+    assert_eq!(ended[0]["status"], "failed", "{}", ended[0]);
+    let result = model.result.lock().unwrap().clone().unwrap_or_default();
+    assert!(
+        result.contains("the file is too large for the editor link"),
+        "{result}"
+    );
+}
+
+/// Issue #305: an edit of a file over the answer limit fails at once, and
+/// writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_edit_over_the_answer_limit_fails_and_writes_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let model = OneCall::new(
+        "editor_edit",
+        serde_json::json!({"edits": [{"path": "big.txt", "old": "x", "new": "y"}]}),
+    );
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let seen = through_the_editor(shared, folder.path().display().to_string(), |asked| {
+        assert_eq!(asked["method"], "fs/read_text_file", "{asked}");
+        serde_json::json!({"content": "x".repeat(littleguy_core::request_size::MAX_ANSWER_BYTES)})
+    })
+    .await;
+    assert_eq!(
+        seen.done["result"]["stopReason"], "end_turn",
+        "{}",
+        seen.done
+    );
+    assert_eq!(seen.asked.len(), 1, "only the read reaches the editor");
+    let result = model.result.lock().unwrap().clone().unwrap_or_default();
+    assert!(
+        result.contains("reading `big.txt`: the file is too large for the editor link"),
+        "{result}"
+    );
+}
+
+/// Issue #305: a caller that is not the owner gets an answer after 64 KiB
+/// of a line, while its write side stays open. So the daemon reads no more
+/// of its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daemon_reads_64_kib_of_a_line_of_another_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let stranger = rustix::process::getuid().as_raw().wrapping_add(1);
+    let model: Arc<dyn AgentModel> = Arc::new(Reader);
+    let daemon =
+        Daemon::open(&dir.path().join("lg.db"), &config(), model, stranger, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = async {
+        let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write
+            .write_all(&vec![b'x'; MAX_REQUEST_BYTES + 1])
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            BufReader::new(read).read_line(&mut answer),
+        )
+        .await;
+        drop(write);
+        stop_tx.send(()).unwrap();
+        (got.is_ok(), answer)
+    };
+    let (served, (in_time, answer)) = tokio::join!(
+        run(daemon, listener, Links::default(), None, jobs(UID).1, stop),
+        client
+    );
+    served.unwrap();
+    assert!(in_time, "the daemon waits for more of the line");
+    let answer: Response = serde_json::from_str(&answer).unwrap();
+    assert_eq!(
+        answer,
+        Response::Error {
+            message: crate::protocol::too_long()
+        }
+    );
 }

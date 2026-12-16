@@ -20,8 +20,8 @@ const SECRET: &str = "sk-live-0123456789";
 /// A San Mateo remote that records each call. It answers a GET of a path
 /// from its script, and each other call with a draft PR.
 #[derive(Debug, Default)]
-struct Remote {
-    calls: Mutex<Vec<ApiCall>>,
+pub struct Remote {
+    pub calls: Mutex<Vec<ApiCall>>,
     script: Mutex<std::collections::HashMap<String, (u16, Vec<u8>)>>,
 }
 
@@ -71,16 +71,21 @@ impl ProviderApi for Remote {
     }
 }
 
-struct Rig {
+pub struct Rig {
     _temp: tempfile::TempDir,
-    remote: PathBuf,
-    dir: PathBuf,
-    api: Arc<Remote>,
+    pub remote: PathBuf,
+    pub dir: PathBuf,
+    pub api: Arc<Remote>,
     tools: Vec<Arc<dyn Tool>>,
+    #[cfg_attr(
+        not(feature = "mutants"),
+        expect(dead_code, reason = "the tests of the mutant gate read it")
+    )]
+    pub projects: Arc<Projects>,
 }
 
 /// Runs plain git in `dir`, for the setup of a test.
-fn sh_git(dir: &Path, args: &[&str]) -> String {
+pub fn sh_git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args([
             "-c",
@@ -106,13 +111,29 @@ fn sh_git(dir: &Path, args: &[&str]) -> String {
 
 /// A bare repository `acme/app` with `src/lib.rs` and a workflow on
 /// `main`, and the tools of the project `app` on it.
-fn rig(ticks: bool) -> Rig {
+pub fn rig(ticks: bool) -> Rig {
+    rig_with(ticks, &[], |config| config, |projects| projects)
+}
+
+/// [`rig`] with the files of `seed` on `main` too, the config after
+/// `configure`, and the tools after `wrap`.
+pub fn rig_with(
+    ticks: bool,
+    seed_files: &[(&str, &str)],
+    configure: impl FnOnce(ProjectsConfig) -> ProjectsConfig,
+    wrap: impl FnOnce(Projects) -> Projects,
+) -> Rig {
     let temp = tempfile::tempdir().unwrap();
     let seed = temp.path().join("seed");
     std::fs::create_dir_all(seed.join("src")).unwrap();
     std::fs::create_dir_all(seed.join(".github/workflows")).unwrap();
     std::fs::write(seed.join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
     std::fs::write(seed.join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+    for (path, text) in seed_files {
+        let path = seed.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
     sh_git(&seed, &["init", "-q"]);
     sh_git(&seed, &["add", "-A"]);
     sh_git(&seed, &["commit", "-q", "-m", "seed"]);
@@ -129,7 +150,8 @@ fn rig(ticks: bool) -> Rig {
         ],
     );
     let dir = temp.path().join("projects");
-    let config = ProjectsConfig {
+    let config = configure(ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: format!("file://{}", temp.path().join("proxy").display()),
         tools: littleguy_core::ProjectTools::Typed,
@@ -140,7 +162,7 @@ fn rig(ticks: bool) -> Rig {
             base: String::from("main"),
             unattended: ticks,
         }],
-    };
+    });
     let api = Arc::new(Remote::default());
     let projects = Projects::new(
         config,
@@ -150,13 +172,15 @@ fn rig(ticks: bool) -> Rig {
         scannable([String::from(SECRET), String::from(TOKEN)]),
     )
     .unwrap();
-    let tools = tools(&Arc::new(projects));
+    let projects = Arc::new(wrap(projects));
+    let tools = tools(&projects);
     Rig {
         _temp: temp,
         remote,
         dir,
         api,
         tools,
+        projects,
     }
 }
 
@@ -171,22 +195,22 @@ fn ctx() -> ToolContext {
 }
 
 impl Rig {
-    async fn call(&self, name: &str, input: Value) -> Result<Value, AgentError> {
+    pub async fn call(&self, name: &str, input: Value) -> Result<Value, AgentError> {
         let tool = self.tools.iter().find(|tool| tool.name() == name).unwrap();
         tool.execute(input, &ctx()).await
     }
 
-    async fn ok(&self, name: &str, input: Value) -> Value {
+    pub async fn ok(&self, name: &str, input: Value) -> Value {
         self.call(name, input)
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
-    async fn refused(&self, name: &str, input: Value) -> String {
+    pub async fn refused(&self, name: &str, input: Value) -> String {
         self.call(name, input).await.unwrap_err().to_string()
     }
 
-    fn checkout(&self) -> PathBuf {
+    pub fn checkout(&self) -> PathBuf {
         self.dir.join("app")
     }
 
@@ -216,7 +240,7 @@ impl Rig {
         std::fs::write(lock, "").unwrap();
     }
 
-    fn remote_file(&self, branch: &str, path: &str) -> String {
+    pub fn remote_file(&self, branch: &str, path: &str) -> String {
         sh_git(&self.remote, &["show", &format!("{branch}:{path}")])
     }
 }
@@ -836,6 +860,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
     let short = String::from("sk-live-0123456789");
     let long = format!("{short}-tail-abcdef");
     let config = ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
         tools: littleguy_core::ProjectTools::Typed,
@@ -856,6 +881,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
     let right = String::from("11112222-bbbbbbbb");
     let overlap = Projects::new(
         ProjectsConfig {
+            mutants: littleguy_core::MutantsConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example.com/git"),
             tools: littleguy_core::ProjectTools::Typed,
@@ -949,6 +975,7 @@ async fn no_hook_and_no_checkout_git_file_reaches_the_daemon() {
 #[test]
 fn the_folder_set_after_the_tools_is_the_folder_they_use() {
     let config = ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
         tools: littleguy_core::ProjectTools::Typed,
@@ -1061,6 +1088,7 @@ fn an_edit_batch_writes_all_or_none() {
 #[test]
 fn the_shell_mode_hides_the_typed_file_tools() {
     let config = |tools| ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
         tools,

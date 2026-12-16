@@ -8,18 +8,19 @@
 //! daemon gives the window again, the store writes nothing.
 //!
 //! A provider can use one call id again (issue #149). So each call gets the
-//! result that follows it, not the last result of its id.
+//! result of its own round ([`crate::tool_pairs`]), not the last result of
+//! its id.
 //!
 //! A sweep result has one paragraph for each answered item, and each one
 //! starts with `<label>: `. An answer can hold a blank line. So a paragraph
 //! that starts with no known label joins the answer before it. Only the
 //! rows that the sweep accepted are kept.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use autumn_harvest_agent::memory::MemoryScope;
-use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart, SWEEP_TOOL, SweepToolResult};
+use autumn_harvest_agent::{ChatMessage, SWEEP_TOOL, SweepToolResult};
 use littleguy_stores::aletheia::{AletheiaStores, Learned};
 use serde_json::Value;
 
@@ -39,67 +40,17 @@ pub fn research_scope(owner: &str) -> MemoryScope {
 #[must_use]
 pub fn learned(transcript: &[ChatMessage]) -> Vec<Learned> {
     let mut found = Vec::new();
-    for (id, name, arguments, result) in answered(transcript) {
-        let Ok(result) = serde_json::from_str::<Value>(result) else {
+    for call in crate::tool_pairs::Pairs::of(transcript).calls() {
+        let Some(Ok(result)) = call.result.map(serde_json::from_str::<Value>) else {
             continue;
         };
-        match name {
-            FETCH_TOOL => found.extend(page(id, arguments, &result)),
-            SWEEP_TOOL => found.extend(findings(id, arguments, result)),
+        match call.name {
+            FETCH_TOOL => found.extend(page(call.id, call.arguments, &result)),
+            SWEEP_TOOL => found.extend(findings(call.id, call.arguments, result)),
             _ => {}
         }
     }
     found
-}
-
-/// One tool call of the assistant: its id, its name and its arguments.
-type Call<'a> = (&'a str, &'a str, &'a Value);
-
-/// Each answered tool call of the assistant in `transcript`, in call
-/// order, with its result.
-///
-/// A provider can use one call id again (issue #149). So a result answers
-/// the oldest open call of its id in the round before it. The engine
-/// answers the calls of a round in call order, before the next round
-/// starts. So each call gets its own result. A new assistant message
-/// starts a round and closes each call of the round before it. A result
-/// with no open call answers nothing.
-fn answered(transcript: &[ChatMessage]) -> Vec<(&str, &str, &Value, &str)> {
-    let mut open: HashMap<&str, VecDeque<usize>> = HashMap::new();
-    let mut calls: Vec<(Call<'_>, Option<&str>)> = Vec::new();
-    for message in transcript {
-        if message.role == ChatRole::Assistant {
-            open.clear();
-        }
-        for part in &message.content {
-            match part {
-                ContentPart::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                } if message.role == ChatRole::Assistant => {
-                    open.entry(id).or_default().push_back(calls.len());
-                    calls.push(((id, name, arguments), None));
-                }
-                ContentPart::ToolResult {
-                    tool_call_id,
-                    content,
-                } => {
-                    let call = open
-                        .get_mut(tool_call_id.as_str())
-                        .and_then(VecDeque::pop_front);
-                    if let Some((_, result)) = call.and_then(|at| calls.get_mut(at)) {
-                        *result = Some(content);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    calls
-        .into_iter()
-        .filter_map(|((id, name, arguments), result)| Some((id, name, arguments, result?)))
-        .collect()
 }
 
 /// The page of a `web_fetch` call, when it read the first window.
@@ -215,6 +166,7 @@ pub fn keep(
 
 #[cfg(test)]
 mod tests {
+    use autumn_harvest_agent::{ChatRole, ContentPart};
     use serde_json::json;
 
     use super::*;

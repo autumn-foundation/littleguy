@@ -2037,6 +2037,7 @@ fn coding_config(on: bool) -> Config {
         env: littleguy_core::RunEnv::default(),
     });
     config.projects = Some(littleguy_core::ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example/git"),
         tools: littleguy_core::ProjectTools::Typed,

@@ -14,7 +14,10 @@
 //! folders of the engine sandbox (autumn-harvest issue #2952).
 
 pub mod files;
+#[cfg(feature = "mutants")]
+pub mod gate;
 pub mod git;
+pub mod issues;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -105,6 +108,9 @@ pub struct Projects {
     pub api: Arc<dyn ProviderApi>,
     /// The values of the house keys. A branch that holds one is refused.
     pub secrets: Arc<Vec<String>>,
+    /// The mutant gate of a branch that changes tests, when it is on.
+    #[cfg(feature = "mutants")]
+    gate: Option<gate::Gate>,
 }
 
 impl std::fmt::Debug for Projects {
@@ -152,7 +158,32 @@ impl Projects {
             token,
             api,
             secrets: Arc::new(secrets),
+            #[cfg(feature = "mutants")]
+            gate: None,
         })
+    }
+
+    /// `text` with the value of each house key hidden.
+    #[cfg(feature = "mutants")]
+    #[must_use]
+    pub fn redact_text(&self, text: &str) -> String {
+        redact(self, text)
+    }
+
+    /// The tools with `config` in place of their own.
+    #[cfg(all(test, feature = "mutants"))]
+    #[must_use]
+    pub fn with_config(mut self, config: ProjectsConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// The tools with the mutant gate (ADR `a-test-proves-its-kills`).
+    #[cfg(feature = "mutants")]
+    #[must_use]
+    pub fn with_gate(mut self, gate: gate::Gate) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// The project named `name`.
@@ -390,7 +421,8 @@ fn project_status(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     FnTool::new(
         "project_status",
         "List the projects you code in, or show one: whether it is checked out, its head, the \
-         files you changed and their diff, and the branches you pushed. Name `project` for one.",
+         files you changed and their diff, the branches you pushed, and the mutant gate of each \
+         branch with its survivors. Name `project` for one.",
         json!({
             "type": "object",
             "properties": {
@@ -415,6 +447,10 @@ fn project_status(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     // files waits for the branch.
                     let diff = git.ok(&["diff", "HEAD"], false).await.unwrap_or_default();
                     found["diff"] = json!(cut(&diff, MAX_DIFF_CHARS));
+                }
+                #[cfg(feature = "mutants")]
+                if let Some(runs) = projects.gate_status(project) {
+                    found["mutant_gate"] = runs;
                 }
                 Ok(found)
             }
@@ -757,6 +793,22 @@ async fn push_branch(
              `message`"
         );
     }
+    #[cfg(feature = "mutants")]
+    {
+        let changed: Vec<&str> = changes
+            .iter()
+            .filter_map(|change| std::str::from_utf8(&change.path).ok())
+            .collect();
+        if let Some(gate) = projects
+            .queue_gate(project, &branch, &commit, &fork, &changed)
+            .await
+        {
+            answer["mutant_gate"] = gate;
+            answer["next"] = json!(
+                "wait for the mutant gate (project_status), then open a draft PR with open_pr"
+            );
+        }
+    }
     Ok(answer)
 }
 
@@ -1030,7 +1082,7 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Opens the draft PR of `topic`.
+/// Opens the draft PR of `topic`, unless the mutant gate holds it.
 async fn draft_pr(
     projects: &Projects,
     project: &Project,
@@ -1040,24 +1092,56 @@ async fn draft_pr(
 ) -> Result<Value, AgentError> {
     let git = projects.git(project);
     let branch = projects.branch(topic);
-    let pushed = git.exists()
-        && git
-            .ok(
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "-q",
-                    &format!("refs/remotes/origin/{branch}"),
-                ],
-                false,
-            )
-            .await
-            .is_ok();
-    if !pushed {
+    let head = if git.exists() {
+        git.ok(
+            &[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/remotes/origin/{branch}"),
+            ],
+            false,
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
+    let Some(head) = head else {
         return Err(refuse(format!(
             "{branch} was not pushed. Push it with propose_branch first"
         )));
+    };
+    #[cfg(feature = "mutants")]
+    {
+        match projects.pr_gate_of(project, &branch, head.trim()).await? {
+            gate::PrGate::Refuse(why) => Err(refuse(redact(projects, &why))),
+            gate::PrGate::Open(None) => post_pr(projects, project, &branch, title, body).await,
+            gate::PrGate::Open(Some((id, verdict))) => {
+                let body = format!("{body}\n\n{}", redact(projects, &verdict));
+                let opened = post_pr(projects, project, &branch, title, &body).await?;
+                if let Some(url) = opened["url"].as_str() {
+                    projects.gate_opened(id, url);
+                }
+                Ok(opened)
+            }
+        }
     }
+    #[cfg(not(feature = "mutants"))]
+    {
+        let _ = head;
+        post_pr(projects, project, &branch, title, body).await
+    }
+}
+
+/// Sends `POST /pulls` for a draft PR of `branch` into the base.
+async fn post_pr(
+    projects: &Projects,
+    project: &Project,
+    branch: &str,
+    title: &str,
+    body: &str,
+) -> Result<Value, AgentError> {
     let request = json!({
         "title": title,
         "body": body,
@@ -1442,8 +1526,8 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
 ///
 /// `[projects] tools = "shell"` leaves out `project_read` and
 /// `project_edit`: the model works on the files with `run_code` (ADR
-/// `the-harness-fits-the-model`). Git, the branch and the PR tools stay,
-/// because they go through the proxy of zerg.
+/// `the-harness-fits-the-model`). Git, the branch, the PR and the issue
+/// tools stay, because they go through the proxy of zerg.
 #[must_use]
 pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
     let typed = projects.config.tools == littleguy_core::ProjectTools::Typed;
@@ -1457,9 +1541,11 @@ pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
         open_pr(projects),
         project_checks(projects),
         project_drop(projects),
+        issues::read_issues(projects),
+        issues::issues(projects),
     ]);
     out
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

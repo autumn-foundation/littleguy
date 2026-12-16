@@ -19,14 +19,21 @@ pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
 /// The largest request line, in bytes, with its newline. The daemon
-/// refuses a longer line and does not read the rest.
-pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// refuses a longer line. An `editor_answer` of the owner may be longer,
+/// up to `littleguy_core::request_size::MAX_ANSWER_BYTES`.
+pub use littleguy_core::request_size::MAX_REQUEST_BYTES;
 
 /// The error text for a request line above [`MAX_REQUEST_BYTES`]. The
 /// daemon and the client give the same text.
 #[must_use]
 pub fn too_long() -> String {
-    format!("the request is longer than {MAX_REQUEST_BYTES} bytes")
+    too_long_for(MAX_REQUEST_BYTES)
+}
+
+/// The error text for a request line above `limit` bytes.
+#[must_use]
+pub fn too_long_for(limit: usize) -> String {
+    format!("the request is longer than {limit} bytes")
 }
 
 /// A chat with the id `message_id` whose request line, with its newline,
@@ -632,6 +639,21 @@ pub enum Request {
         /// Why, for the assistant.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    /// The mutant runs of the coding projects, newest first, of `project`
+    /// or of each project: the no-gain log (ADR `a-test-proves-its-kills`).
+    /// Only the owner may.
+    MutantRuns {
+        /// The project, or each project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Open the branch of the mutant run `id` as a draft PR, though the
+    /// gate found no gain. Only the newest run of a branch opens, and only
+    /// when it ended `no_gain`. Only the owner may.
+    OpenMutantBranch {
+        /// The run.
+        id: i64,
     },
     /// The saved scripts of the assistant, the drafts that wait and the run
     /// log (ADR 0046). Only the owner may.
@@ -1436,6 +1458,45 @@ pub struct CategoryCount {
     pub kept: u32,
 }
 
+/// One mutant run of a pushed branch (ADR `a-test-proves-its-kills`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutantRunEntry {
+    /// Its number.
+    pub id: i64,
+    /// The project.
+    pub project: String,
+    /// The branch.
+    pub branch: String,
+    /// The commit that the run measures.
+    pub head: String,
+    /// `queued`, `running`, `done` or `superseded`.
+    pub state: String,
+    /// `gain`, `no_gain` or `unmeasured`, once done.
+    pub verdict: Option<String>,
+    /// Why a run is unmeasured.
+    pub reason: String,
+    /// The mutants that both arms measured.
+    pub counted: u32,
+    /// The kills that the new tests lost.
+    pub lost: u32,
+    /// The kills that the new tests gained.
+    pub gained: u32,
+    /// The counted mutants that the new tests miss.
+    pub missed: u32,
+    /// The mutants that the new tests miss, by name.
+    pub survivors: Vec<String>,
+    /// The test paths that the branch changes.
+    pub tests: Vec<String>,
+    /// When the push queued it, in epoch milliseconds.
+    pub queued_ms: i64,
+    /// When it ended, in epoch milliseconds.
+    pub ended_ms: Option<i64>,
+    /// The PR of the branch, once open.
+    pub pr_url: Option<String>,
+    /// `agent` or `owner`: who opened the PR.
+    pub opened_by: Option<String>,
+}
+
 /// One patch of the assistant (ADR 0042).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchEntry {
@@ -2086,7 +2147,9 @@ pub enum ToolPhase {
 /// A tool call of an op, as an editor shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPiece {
-    /// The id of the call. The start and the end of a call share it.
+    /// The key of the call: its run, its round and its provider id. The
+    /// start and the end of a call share it. A provider id used twice in
+    /// one round gives two calls one key.
     pub call: String,
     /// The tool.
     pub tool: String,
@@ -2652,6 +2715,20 @@ pub enum Response {
         /// Each patch.
         patches: Vec<PatchEntry>,
     },
+    /// The mutant runs, newest first: the no-gain log.
+    MutantRuns {
+        /// Each run.
+        runs: Vec<MutantRunEntry>,
+        /// How many runs ended `no_gain`.
+        fired: u32,
+    },
+    /// The owner opened the branch of a mutant run as a draft PR.
+    MutantBranchOpened {
+        /// The run.
+        id: i64,
+        /// The URL of the PR.
+        url: String,
+    },
     /// The owner opened a patch as a draft PR.
     PatchOpened {
         /// The patch.
@@ -3186,6 +3263,25 @@ mod tests {
             serde_json::json!({"kind": "decline_skill_merge", "digest": "ab12"})
         );
         assert_eq!(serde_json::from_value::<Request>(json).unwrap(), decline);
+    }
+
+    #[test]
+    fn the_mutant_gate_requests_round_trip() {
+        for request in [
+            Request::MutantRuns {
+                project: Some(String::from("app")),
+            },
+            Request::MutantRuns { project: None },
+            Request::OpenMutantBranch { id: 6 },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            let back: Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(back, request, "{line}");
+        }
+        assert_eq!(
+            serde_json::to_string(&Request::OpenMutantBranch { id: 6 }).unwrap(),
+            r#"{"kind":"open_mutant_branch","id":6}"#
+        );
     }
 
     #[test]

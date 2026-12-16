@@ -212,6 +212,54 @@ fn a_call_through_the_catalog_drops_its_result_too() {
 }
 
 #[test]
+fn a_reused_call_id_drops_only_the_task_skill() {
+    let other = ChatMessage {
+        role: ChatRole::Assistant,
+        content: vec![ContentPart::ToolCall {
+            id: String::from("call_0"),
+            name: String::from("now"),
+            arguments: json!({}),
+        }],
+    };
+    let messages = vec![
+        text(ChatRole::User, "sort"),
+        write_call("call_0"),
+        result("call_0", "{\"task_skill\":\"1. Sort.\"}"),
+        other,
+        result("call_0", "07:11"),
+        text(ChatRole::Assistant, "sorted"),
+        text(ChatRole::User, "next"),
+    ];
+    let sent = dropped(&messages).unwrap();
+    assert_eq!(sent[2], result("call_0", DROPPED_RESULT));
+    assert_eq!(sent[4], result("call_0", "07:11"), "the clock result stays");
+}
+
+#[test]
+fn a_reused_call_id_through_the_catalog_drops_only_the_task_skill() {
+    let through = |tool: &str| ChatMessage {
+        role: ChatRole::Assistant,
+        content: vec![ContentPart::ToolCall {
+            id: String::from("call_0"),
+            name: String::from(CATALOG_CALL),
+            arguments: json!({"name": tool, "arguments": {}}),
+        }],
+    };
+    let messages = vec![
+        text(ChatRole::User, "sort"),
+        through("web_fetch"),
+        result("call_0", "a page"),
+        through(TOOL),
+        result("call_0", "{\"task_skill\":\"1. Sort.\"}"),
+        text(ChatRole::Assistant, "sorted"),
+        text(ChatRole::User, "next"),
+    ];
+    let sent = dropped(&messages).unwrap();
+    assert_eq!(sent[2], result("call_0", "a page"), "the page stays");
+    assert_eq!(sent[4], result("call_0", DROPPED_RESULT));
+}
+
+#[test]
 fn a_history_with_no_task_skill_is_sent_as_it_is() {
     let messages = vec![
         text(ChatRole::User, "hi"),

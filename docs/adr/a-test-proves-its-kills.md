@@ -192,3 +192,85 @@ and the owner may open it anyway.
 - The gate needs `run_code` in a project, which waits for the engine
   release with read-write binds. Until then `propose_branch` queues no
   run, and `open_pr` works as before.
+
+## As built
+
+The first build differs from the decision in these points.
+
+**Where the arms run**
+
+- **The `host` backend only.** autumn-harvest 0.11 does not bind a
+  folder read-write on the `process` or `firecracker` backend. So the
+  runner runs `cargo mutants` only when `[sandbox]` uses the `host`
+  backend. On another backend the daemon gives the project tools no gate:
+  `propose_branch` queues no run, and `open_pr` works as before.
+- **The host backend does not isolate the arm.** The code of the branch,
+  its tests and its build scripts run as the user of `lg`, with the
+  network of the host. `CARGO_NET_OFFLINE=true` stops only the fetches of
+  cargo. The runner gives the arm no secret variable, but the arm can read
+  what that user can read. Turn the gate on only for an agent whose
+  branches you would build on that host yourself.
+- **Arms in their own folders.** The daemon does not change the checkout.
+  It writes each arm with `git read-tree` and `git checkout-index` into
+  `<projects dir>/.mutants/<run>/new` and `old`, each with its own git
+  index. It writes `old` only after the run of `new`. Each pass removes
+  the `.mutants` folder before it starts and after it ends.
+- **One target folder per arm.** Each arm has its own `CARGO_TARGET_DIR`.
+  With one shared folder, the `old` arm reused the test binary of the
+  `new` arm, and the verdict was false.
+
+**What the arms hold**
+
+- **The fork point, not the tip of the base.** The `old` arm puts each
+  changed test path back as the fork point of the branch has it.
+- **An added test file is empty in `old`.** A branch that adds
+  `src/a/tests.rs` also adds `mod tests;` to `src/a.rs`. With no file,
+  `old` does not build. So an added Rust test file is an empty file in
+  `old`. An added file under `benches` is not in `old`, because an empty
+  bench with its own `main` does not build.
+- **More test paths.** `benches` in any folder makes a test path. A unit
+  test file of the `src` folder of a crate, such as `src/tests.rs`, names
+  `src/lib.rs` and `src/main.rs`.
+- **Files in a folder only.** `cargo mutants` matches a glob with no `/`
+  in each folder. So the tool config names only paths in a folder. A run
+  with no such file ends `unmeasured`.
+
+**The verdict**
+
+- **A failed `old` baseline is `unmeasured`.** The decision counts each
+  mutant as missed by the old suite. But a branch can make the old arm
+  fail on purpose, for example with a source file that reads a test file
+  that `old` does not have. Then each kill of the old tests would count
+  as a gain. So a failed baseline of either arm ends the run
+  `unmeasured`, and `open_pr` opens the PR with the reason.
+- **The tool config.** The runner gives `cargo mutants --config` a file
+  with `examine_globs` and one `examine_re` per sampled mutant. It reads
+  `mutants.out/outcomes.json` of each arm. A reason holds at most 2,000
+  characters from the end of the log.
+- **A moved branch.** `open_pr` reads the branch as the checkout last
+  fetched it. When the branch moved after its newest run, and its range
+  still changes tests, `open_pr` refuses until the agent pushes it again.
+
+**The store and the log**
+
+- **The daily cap is a rolling window.** A run starts when fewer than
+  `daily_runs` runs started in the last 24 hours. Each start stays in
+  its own table, so a restart or a prune does not give a place back. Each
+  run that waits at the cap shows the note in `project_status`.
+- **Three tries.** A run that stopped before its end three times, for
+  example because it stopped the daemon, ends `unmeasured`.
+- **The prune.** The store keeps the newest 500 finished runs, and the
+  newest run of each branch while that run opened no PR. The count of
+  `no_gain` runs is kept apart, so the prune does not lower it. The log
+  lists the newest 100 runs.
+- **A new head does not stop an arm.** A push during a run supersedes it,
+  and the runner drops its result. But the arm that runs goes on to its
+  end, up to `timeout_secs`.
+- **Open anyway.** The owner request `open_mutant_branch { id }` opens
+  the branch of a run as a draft PR. Only the newest run of a branch
+  opens, only when it ended `no_gain`, and only while the branch holds
+  its head. The PR body states the verdict, the survivors and "The owner
+  opened it anyway". `lg mutants` lists the log, and `lg mutants --open
+  <run>` opens a branch.
+- **The cargo feature `mutants`** holds the gate. A build without it has
+  no runner, and `[projects.mutants]` fails `lg serve` at start.

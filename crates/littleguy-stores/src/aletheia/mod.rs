@@ -12,7 +12,8 @@
 //! evicts it. Both carry an embedding, so [`AletheiaStores::recall`] finds
 //! them by meaning, at every time, now or as of a past time. With the
 //! `semantic-reasoning` feature, [`AletheiaStores::connect`] finds what
-//! lies between topics.
+//! lies between topics. With the `explore` feature, the views of
+//! [`explore`] read the memory through more engines of AletheiaDB.
 //!
 //! The temporal vector index of AletheiaDB keeps the vectors as they were
 //! at each write (ADR 0047, amended). A recall as of a past time reads it,
@@ -44,6 +45,8 @@ mod edges;
 mod ends;
 #[cfg(feature = "entity-graph")]
 mod entities;
+#[cfg(feature = "explore")]
+pub mod explore;
 mod fill;
 mod graph;
 pub mod health;

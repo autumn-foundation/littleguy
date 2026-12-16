@@ -555,6 +555,20 @@ impl Kit {
                 tools = tools.with(vec![crate::connect::tool(
                     aletheia,
                     config.owner.as_str(),
+                    #[cfg(feature = "explore")]
+                    refresh.clone(),
+                    #[cfg(not(feature = "explore"))]
+                    refresh,
+                )]);
+            }
+
+            // `explore` reads it through more engines (ADR
+            // `explore-the-memory`).
+            #[cfg(feature = "explore")]
+            {
+                tools = tools.with(vec![crate::explore::tool(
+                    aletheia,
+                    config.owner.as_str(),
                     refresh,
                 )]);
             }

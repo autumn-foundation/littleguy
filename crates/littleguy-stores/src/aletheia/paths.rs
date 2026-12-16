@@ -119,6 +119,30 @@ fn walk(best: &Best, end: u64) -> Vec<Step> {
     steps
 }
 
+/// The edges into an entity that a search follows.
+struct Around {
+    /// The clean facts that name the entity, each with `true` when the
+    /// entity is their subject.
+    naming: Vec<(EdgeView, bool)>,
+    /// The entities that a `SAME_AS` edge merges into the entity.
+    same: Vec<u64>,
+}
+
+/// The edges into `at`. One read gives its facts and its merges.
+fn around(tx: &ReadTx<'_>, at: u64) -> Result<Around, AletheiaDbError> {
+    let mut naming = Vec::new();
+    let mut same = Vec::new();
+    for edge in tx.incoming(at, None)? {
+        match edge.label.as_str() {
+            SUBJECT if !outside_of(&edge) => naming.push((edge, true)),
+            OBJECT if !outside_of(&edge) => naming.push((edge, false)),
+            SAME_AS => same.push(edge.source),
+            _ => {}
+        }
+    }
+    Ok(Around { naming, same })
+}
+
 /// The shortest chain of clean, current facts from an entity of `starts`
 /// to an entity of `goals`, or `None`. A chain holds at most [`MAX_PATH`]
 /// facts, and a `SAME_AS` step adds no fact. The search visits at most
@@ -158,18 +182,10 @@ fn search(
         if !budget.spend() {
             break;
         }
-        // One read of the edges into the entity gives its facts and its
-        // merges.
-        let mut naming: Vec<(EdgeView, bool)> = Vec::new();
-        let mut same: Vec<u64> = Vec::new();
-        for edge in tx.incoming(at, None)? {
-            match edge.label.as_str() {
-                SUBJECT if !outside_of(&edge) => naming.push((edge, true)),
-                OBJECT if !outside_of(&edge) => naming.push((edge, false)),
-                SAME_AS => same.push(edge.source),
-                _ => {}
-            }
-        }
+        let Around {
+            mut naming,
+            mut same,
+        } = around(tx, at)?;
         if depth > 0 && naming.len() > MAX_HUB {
             continue;
         }

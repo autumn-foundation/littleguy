@@ -619,6 +619,10 @@ fn reach(
 /// The entities of each memory, by its scope.
 type ByScope = HashMap<String, Arc<Vec<(u64, Needle)>>>;
 
+/// The entities that each episode names: the episode id, then each entity
+/// id with `true` when its name is specific.
+type Named = Vec<(u64, Vec<(u64, bool)>)>;
+
 /// The entities that each episode of `ids` names. `known` holds the
 /// entities of each memory that an earlier chunk read; the answer gives it
 /// back with the scopes of this chunk.
@@ -626,7 +630,7 @@ fn mentions_of(
     tx: &ReadTx<'_>,
     ids: &[u64],
     mut known: ByScope,
-) -> Result<(Vec<(u64, Vec<(u64, bool)>)>, ByScope), AletheiaDbError> {
+) -> Result<(Named, ByScope), AletheiaDbError> {
     let mut found = Vec::new();
     for id in ids {
         // A clear can retract a node after the read of its id.

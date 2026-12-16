@@ -230,23 +230,8 @@ impl Filter {
             };
         }
         let offered = hits.len();
-        // The floor measures likeness. A hit of the entity graph has a
-        // link, not a likeness. So it stays when its seed stays, and the gate
-        // judges it.
-        let hits: Vec<Recalled> = match self.floor {
-            Some(floor) => {
-                let seeds: Vec<String> = hits
-                    .iter()
-                    .filter(|hit| hit.via.is_none() && permille(hit.score) >= floor)
-                    .map(|hit| hit.text.clone())
-                    .collect();
-                hits.into_iter()
-                    .filter(|hit| match &hit.via {
-                        Some(via) => seeds.contains(&via.seed),
-                        None => permille(hit.score) >= floor,
-                    })
-                    .collect()
-            }
+        let hits = match self.floor {
+            Some(floor) => above_floor(hits, floor),
             None => hits,
         };
         let mut dropped = RecallDropped {
@@ -678,6 +663,25 @@ pub fn tool(
     .effect(ToolEffect::ReadOnly)
     .label(labels::UNTRUSTED_INPUT)
     .shared()
+}
+
+/// The hits of `hits` at or above `floor`. The floor measures likeness. A
+/// hit of the entity graph has a link, not a likeness. So it stays when its
+/// seed stays, and the gate judges it.
+fn above_floor(hits: Vec<Recalled>, floor: u16) -> Vec<Recalled> {
+    let seeds: Vec<String> = hits
+        .iter()
+        .filter(|hit| hit.via.is_none() && permille(hit.score) >= floor)
+        .map(|hit| hit.text.clone())
+        .collect();
+    hits.into_iter()
+        .filter(|hit| {
+            hit.via.as_ref().map_or_else(
+                || permille(hit.score) >= floor,
+                |via| seeds.contains(&via.seed),
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]

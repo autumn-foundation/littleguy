@@ -239,10 +239,12 @@ pub const fn at_word(p: &[u8], i: usize, n: usize) -> bool {
     // mirror-end at_word
 }
 
-/// A text that a mention search reads: its first [`MAX_TEXT_BYTES`], with
-/// one space between words, as written and in lower case. It also keeps
-/// the runs of word bytes of each form, so a search of many needles reads
-/// the text once.
+/// A text that a mention search reads.
+///
+/// It holds the first [`MAX_TEXT_BYTES`] of the text, with one space
+/// between words, as written and in lower case. It also keeps the runs of
+/// word bytes of each form, so a search of many needles reads the text
+/// once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Text {
     exact: String,

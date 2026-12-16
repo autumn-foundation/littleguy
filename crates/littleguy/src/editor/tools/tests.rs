@@ -672,6 +672,18 @@ async fn a_call_after_a_stop_waits_for_no_editor() {
     live.forget("m-1");
 }
 
+#[tokio::test]
+async fn an_answer_arriving_during_the_close_poll_is_kept() {
+    let (send, answer) = tokio::sync::oneshot::channel();
+    // The first answer poll is pending. Polling close then publishes the
+    // answer just before becoming ready, in the same select poll.
+    let closed = async {
+        assert!(send.send(EditorAnswer::Refused).is_ok());
+    };
+    let result = wait_for_answer(answer, closed, Instant::now() + ANSWER_WAIT).await;
+    assert!(matches!(result, Ok(EditorAnswer::Refused)));
+}
+
 /// Issue 317: the editor goes while a call waits for its answer. The call
 /// ends at once, and it does not wait out `ANSWER_WAIT`.
 #[tokio::test]

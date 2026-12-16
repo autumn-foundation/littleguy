@@ -332,19 +332,28 @@ async fn ask_until(
         live.drop_call(&call);
         return Err(refuse(GONE));
     }
-    // Check the answer first. An answer that came counts, also when the
-    // reader went after it.
-    let ended = tokio::select! {
+    let ended = wait_for_answer(answer, reader.closed(), deadline).await;
+    live.drop_call(&call);
+    ended.map_err(refuse)
+}
+
+/// Waits for an answer, the deadline, or the loss of the reader.
+async fn wait_for_answer(
+    mut answer: tokio::sync::oneshot::Receiver<EditorAnswer>,
+    closed: impl Future<Output = ()>,
+    deadline: Instant,
+) -> Result<EditorAnswer, &'static str> {
+    tokio::select! {
         biased;
-        answer = tokio::time::timeout_at(deadline, answer) => match answer {
+        result = tokio::time::timeout_at(deadline, &mut answer) => match result {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(_)) => Err(GONE),
             Err(_) => Err(LATE),
         },
-        () = reader.closed() => Err(GONE),
-    };
-    live.drop_call(&call);
-    ended.map_err(refuse)
+        // The reply can arrive after the first poll of the oneshot but
+        // before the reader's close is observed in that same poll.
+        () = closed => answer.try_recv().map_err(|_| GONE),
+    }
 }
 
 /// The error of a call whose editor went before it answered.

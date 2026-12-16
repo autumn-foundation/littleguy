@@ -640,6 +640,58 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
     }
 }
 
+/// Issue 317: the bridge closes its write side after it sends its request,
+/// and it continues to read. That is not a hang-up. When the bridge goes,
+/// its reader goes too. So each editor call of the op ends at once.
+#[tokio::test]
+async fn a_bridge_that_goes_takes_its_reader_with_it() {
+    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let (_read, mut write) = ours.into_split();
+    let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
+    let (reply, answer) = oneshot::channel();
+    let relayed = tokio::spawn(async move { relay(answer, taken, &mut write).await });
+    let (their_read, their_write) = theirs.into_split();
+    drop(their_write);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pieces.is_closed(), "a closed write side is no hang-up");
+    drop(their_read);
+    tokio::time::timeout(Duration::from_secs(5), pieces.closed())
+        .await
+        .expect("the reader goes with the bridge");
+    reply.send(Response::Answered).unwrap();
+    let relayed = tokio::time::timeout(Duration::from_secs(5), relayed)
+        .await
+        .expect("the relay ends with the answer")
+        .unwrap();
+    assert!(
+        matches!(relayed, Ok(Response::Answered)),
+        "a hang-up keeps the answer: {relayed:?}"
+    );
+}
+
+/// A piece that the relay cannot write closes the pieces of the op too.
+#[tokio::test]
+async fn a_failed_write_takes_the_reader_with_it() {
+    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let (_read, mut write) = ours.into_split();
+    drop(theirs);
+    let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
+    pieces
+        .send(live::Piece::Text(String::from("hi")))
+        .await
+        .unwrap();
+    let (reply, answer) = oneshot::channel();
+    let relayed = tokio::spawn(async move { relay(answer, taken, &mut write).await });
+    tokio::time::timeout(Duration::from_secs(5), pieces.closed())
+        .await
+        .expect("the reader goes");
+    reply.send(Response::Answered).unwrap();
+    assert!(
+        relayed.await.unwrap().is_err(),
+        "a failed write is an error"
+    );
+}
+
 /// Calls one editor tool once, then answers.
 #[derive(Debug)]
 struct OneCall {

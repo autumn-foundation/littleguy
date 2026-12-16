@@ -516,6 +516,14 @@ fn the_edit_attempt_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_list_marker_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/list_marker.rs",
+        "formal/verus/src/list_marker.rs",
+    )
+}
+
+#[test]
 fn the_mutant_gate_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/mutant_gate.rs",

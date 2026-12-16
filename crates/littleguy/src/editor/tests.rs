@@ -302,12 +302,22 @@ fn an_editor_message_says_which_files_the_tools_reach() {
         terminal: false,
     };
     let text = framed("fix it", Some(&folder));
-    assert!(text.starts_with("[From the editor, in the folder `/w`: editor_read and editor_edit"));
-    assert!(text.ends_with("]\nfix it"));
+    // The words of the owner come first, so a title and a find snippet
+    // show them (issue 319).
+    assert!(
+        text.starts_with(
+            "fix it\n[From the editor, in the folder `/w`: editor_read and editor_edit"
+        ),
+        "{text}"
+    );
+    assert!(text.ends_with(']'), "{text}");
     folder.write = false;
     assert!(framed("x", Some(&folder)).contains("lets you change none"));
     folder.read = false;
+    folder.terminal = true;
     assert!(framed("x", Some(&folder)).contains("only its terminals"));
+    folder.terminal = false;
+    assert!(framed("x", Some(&folder)).contains("no files and no terminal"));
 }
 
 /// Each editor answer of the bridge reads as the same answer here.

@@ -644,3 +644,171 @@ async fn a_call_after_a_stop_waits_for_no_editor() {
     );
     live.forget("m-1");
 }
+
+/// Issue 316: an editor sends the link of a mention with `%` escapes.
+#[test]
+fn a_percent_encoded_file_url_names_its_file() {
+    assert_eq!(
+        relative("/w", "file:///w/my%20notes.md"),
+        Ok(String::from("my notes.md"))
+    );
+    assert_eq!(
+        relative("/w", "file:///w/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt"),
+        Ok(String::from("日本語.txt"))
+    );
+    assert_eq!(
+        relative("/w x/日", "file:///w%20x/%E6%97%A5/a%20b.md"),
+        Ok(String::from("a b.md"))
+    );
+}
+
+proptest::proptest! {
+    /// On a Unix folder, a file URI with each byte escaped gives its path
+    /// back.
+    #[test]
+    fn an_escaped_unix_file_uri_round_trips(
+        rest in "x[a-z0-9 #?%()é日本_-]{0,5}[a-z0-9](/x[a-z0-9 #?%()é日本_-]{0,5}[a-z0-9]){0,2}",
+    ) {
+        let escaped: String = rest
+            .bytes()
+            .map(|byte| if byte == b'/' { String::from("/") } else { format!("%{byte:02X}") })
+            .collect();
+        let uri = format!("file:///w/{escaped}");
+        proptest::prop_assert_eq!(relative("/w", &uri), Ok(rest));
+    }
+}
+
+/// Issue 316: `editor_read` and `editor_edit` take the link of a mention
+/// whole, and ask the editor for the decoded path.
+#[tokio::test]
+async fn the_tools_take_an_escaped_file_url_whole() {
+    let (live, rx) = attached(Some(folder(true)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![
+            EditorAnswer::Text {
+                text: String::from("notes"),
+            },
+            EditorAnswer::Text {
+                text: String::from("a\n"),
+            },
+            EditorAnswer::Done,
+        ],
+    );
+    let out = tool(&live, "editor_read")
+        .execute(json!({"path": "file:///w/my%20notes.md"}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(out, json!({"path": "my notes.md", "text": "notes"}));
+    let out = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{
+                "path": "file:///w/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt",
+                "old": "a",
+                "new": "b",
+            }]}),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["files"], json!(["日本語.txt"]));
+    let ops = seen.await.unwrap();
+    assert_eq!(
+        ops[..2],
+        [
+            EditorOp::Read {
+                path: String::from("my notes.md"),
+                line: None,
+                limit: None,
+            },
+            EditorOp::Read {
+                path: String::from("日本語.txt"),
+                line: None,
+                limit: None,
+            },
+        ]
+    );
+    assert_eq!(
+        ops[2],
+        EditorOp::Write {
+            files: vec![FileWrite {
+                path: String::from("日本語.txt"),
+                old: Some(String::from("a\n")),
+                new: String::from("b\n"),
+            }],
+        }
+    );
+}
+
+/// Issue 316: an edit error names the path in the folder of the editor,
+/// not the key of the edit kernel.
+#[tokio::test]
+async fn an_edit_error_names_the_path_of_the_editor() {
+    let (live, rx) = attached(Some(folder(true)));
+    let _seen = editor(&live, rx, vec![EditorAnswer::Missing]);
+    let error = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{"path": "gone.rs", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("`gone.rs` does not exist"), "{error}");
+    assert!(!error.contains(KERNEL_ROOT), "{error}");
+}
+
+/// Issue 316: a model may cut the link to `my%20notes.md`. When no file
+/// has that name, the error gives the decoded name.
+#[tokio::test]
+async fn a_missing_escaped_path_names_its_decoded_form() {
+    let (live, rx) = attached(Some(folder(true)));
+    let _seen = editor(
+        &live,
+        rx,
+        vec![EditorAnswer::Missing, EditorAnswer::Missing],
+    );
+    let read = tool(&live, "editor_read")
+        .execute(json!({"path": "my%20notes.md"}), &ctx())
+        .await
+        .unwrap_err()
+        .to_string();
+    let edit = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{"path": "my%20notes.md", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    for error in [read, edit] {
+        assert!(error.contains("`my%20notes.md`"), "{error}");
+        assert!(error.contains("`my notes.md`"), "{error}");
+    }
+}
+
+/// A missing path with no escape, or with an escape that decodes to no
+/// path in the folder, gets no hint.
+#[test]
+fn only_an_escape_that_names_a_path_gets_a_hint() {
+    assert_eq!(decoded_hint("/w", "a.rs"), None);
+    assert_eq!(decoded_hint("/w", "50%off.md"), None);
+    assert_eq!(decoded_hint("/w", "%2E%2E/a.rs"), None);
+    assert_eq!(decoded_hint("/w", "%FF.rs"), None);
+    assert_eq!(
+        decoded_hint("/w", "my%20notes.md").as_deref(),
+        Some("my notes.md")
+    );
+}
+
+/// Issue 316: the descriptions tell the model that the link of a mention
+/// works as a path.
+#[test]
+fn the_descriptions_name_the_file_url_of_a_link() {
+    let live = Arc::new(Live::default());
+    for name in ["editor_read", "editor_edit"] {
+        let description = tool(&live, name).description().to_owned();
+        assert!(description.contains("`file:` URL"), "{name}: {description}");
+    }
+}

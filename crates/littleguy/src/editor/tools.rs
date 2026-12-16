@@ -233,6 +233,30 @@ fn hex(digit: u8) -> Option<u8> {
         .and_then(|value| u8::try_from(value).ok())
 }
 
+/// `error`, about no file at `path`, with a hint when the `%` escapes of
+/// `path` name another path in the folder `cwd`.
+///
+/// A model may cut a `file:` URL to its tail, such as `my%20notes.md`.
+/// The tools do not decode a plain path, because a file name can have a
+/// `%`. So the hint gives the decoded path to the model.
+fn with_hint(cwd: &str, path: &str, error: String) -> String {
+    match decoded_hint(cwd, path) {
+        Some(hint) => format!(
+            "{error}. Its `%` escapes decode to `{hint}`. For that file, give that path or \
+             the full `file:` URL"
+        ),
+        None => error,
+    }
+}
+
+/// The path that the `%` escapes of `path` name in the folder `cwd`.
+/// Returns `None` when the decoded path is the same, is not UTF-8 or is
+/// not inside the folder.
+fn decoded_hint(cwd: &str, path: &str) -> Option<String> {
+    let decoded = decode(path).filter(|decoded| decoded != path)?;
+    relative(cwd, &decoded).ok()
+}
+
 /// Sends `op` to the editor of the op of `ctx`, and waits for its answer.
 async fn ask(live: &Live, ctx: &ToolContext, op: EditorOp) -> Result<EditorAnswer, AgentError> {
     ask_within(live, ctx, op, ANSWER_WAIT).await
@@ -366,7 +390,11 @@ impl EditorTool {
                 "path": path,
                 "text": cut(&text, MAX_READ_CHARS),
             })),
-            EditorAnswer::Missing => Err(refuse(format!("there is no file `{path}`"))),
+            EditorAnswer::Missing => Err(refuse(with_hint(
+                &folder.cwd,
+                &path,
+                format!("there is no file `{path}`"),
+            ))),
             EditorAnswer::Failed { message } => Err(refuse(message)),
             other => Err(refuse(format!("the editor answered {other:?} to a read"))),
         }
@@ -395,7 +423,7 @@ impl EditorTool {
                 }
             });
         }
-        edit::check(&keyed).map_err(|e| refuse(e.to_string()))?;
+        edit::check(&keyed).map_err(|e| refuse(e.without_root(KERNEL_ROOT).to_string()))?;
         let mut base: BTreeMap<String, BaseFile> = BTreeMap::new();
         for edit in &keyed {
             let key = edit.path();
@@ -420,7 +448,15 @@ impl EditorTool {
             };
             base.insert(key.to_owned(), file);
         }
-        let changes = edit::apply(&base, &keyed).map_err(|e| refuse(e.to_string()))?;
+        let changes = edit::apply(&base, &keyed).map_err(|e| {
+            let e = e.without_root(KERNEL_ROOT);
+            refuse(match &e {
+                edit::EditError::Missing { path, .. } => {
+                    with_hint(&folder.cwd, path, e.to_string())
+                }
+                _ => e.to_string(),
+            })
+        })?;
         let unkeyed: Vec<edit::Change> = changes
             .into_iter()
             .map(|change| edit::Change {
@@ -512,15 +548,17 @@ impl Tool for EditorTool {
         match self.which {
             Which::Read => {
                 "Read a file of the editor that sent this message, with the text that it has \
-                 not saved. `path` is relative to the folder of the editor. `line` (from 1) and \
-                 `limit` read a part. Works only while you answer a message from an editor."
+                 not saved. `path` is relative to the folder of the editor, or the `file:` URL \
+                 of a link in the message. `line` (from 1) and `limit` read a part. Works \
+                 only while you answer a message from an editor."
             }
             Which::Edit => {
                 "Change files of the editor that sent this message. Each edit is an exact \
                  replacement {path, old, new}, where `old` occurs exactly once in the file, or \
                  a new file {path, create}. The edits apply in order, all or none, and the \
-                 editor shows each diff. Paths are relative to the folder of the editor. It \
-                 never deletes a file. Works only while you answer a message from an editor."
+                 editor shows each diff. Each path is relative to the folder of the editor, or \
+                 the `file:` URL of a link in the message. It never deletes a file. Works \
+                 only while you answer a message from an editor."
             }
             Which::Run => {
                 "Run a command in a terminal of the editor that sent this message, in its \

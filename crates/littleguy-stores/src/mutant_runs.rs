@@ -363,9 +363,16 @@ impl SqliteStores {
                 )?;
                 return Ok(Start::Gone);
             }
+            // Each start stays in its own table. A requeue or a prune of a
+            // run does not give its place under the cap back.
+            let window = now_ms.saturating_sub(DAY_MS);
+            tx.execute(
+                "DELETE FROM mutant_run_starts WHERE started_ms <= ?1",
+                params![window],
+            )?;
             let started: i64 = tx.query_row(
-                "SELECT count(*) FROM mutant_runs WHERE started_ms > ?1",
-                params![now_ms.saturating_sub(DAY_MS)],
+                "SELECT count(*) FROM mutant_run_starts WHERE started_ms > ?1",
+                params![window],
                 |row| row.get(0),
             )?;
             if count(started) >= daily_runs {
@@ -379,6 +386,10 @@ impl SqliteStores {
                 "UPDATE mutant_runs SET state = 'running', started_ms = ?2, note = '',
                  tries = tries + 1 WHERE id = ?1",
                 params![id, now_ms],
+            )?;
+            tx.execute(
+                "INSERT INTO mutant_run_starts (started_ms) VALUES (?1)",
+                params![now_ms],
             )?;
             Ok(Start::Started)
         })

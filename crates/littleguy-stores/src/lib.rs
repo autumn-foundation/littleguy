@@ -483,6 +483,9 @@ CREATE TABLE IF NOT EXISTS mutant_gate_fired (
     project    TEXT PRIMARY KEY,
     fired      INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS mutant_run_starts (
+    started_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL,
@@ -654,7 +657,7 @@ CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
 CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
 CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
 CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
-CREATE INDEX IF NOT EXISTS mutant_runs_started ON mutant_runs (started_ms);
+CREATE INDEX IF NOT EXISTS mutant_run_starts_at ON mutant_run_starts (started_ms);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
 -- Version 29 counts a wake chain by id, so this index serves no read.
 DROP INDEX IF EXISTS wakes_created;

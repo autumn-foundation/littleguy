@@ -254,8 +254,9 @@ The first build differs from the decision in these points.
 **The store and the log**
 
 - **The daily cap is a rolling window.** A run starts when fewer than
-  `daily_runs` runs started in the last 24 hours. Each run that waits at
-  the cap shows the note in `project_status`.
+  `daily_runs` runs started in the last 24 hours. Each start stays in
+  its own table, so a restart or a prune does not give a place back. Each
+  run that waits at the cap shows the note in `project_status`.
 - **Three tries.** A run that stopped before its end three times, for
   example because it stopped the daemon, ends `unmeasured`.
 - **The prune.** The store keeps the newest 500 finished runs, and the

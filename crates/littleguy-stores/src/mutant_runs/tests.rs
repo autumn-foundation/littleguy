@@ -360,3 +360,29 @@ fn a_run_that_stops_three_times_ends_unmeasured() {
     assert_eq!(run.reason, TOO_MANY_TRIES);
     assert_eq!(stores.next_mutant_run().unwrap(), None);
 }
+
+#[test]
+fn a_start_counts_against_the_cap_after_a_restart() {
+    let stores = store();
+    let a = stores
+        .queue_mutant_run(&new_run("lg/a/x", "h1"), 1_000)
+        .unwrap();
+    let b = stores
+        .queue_mutant_run(&new_run("lg/a/y", "h1"), 1_000)
+        .unwrap();
+    assert_eq!(
+        stores.start_mutant_run(a, 2_000, 1).unwrap(),
+        Start::Started
+    );
+    // The daemon stops mid-run. The start still uses the place of the day.
+    assert_eq!(stores.requeue_running_mutant_runs().unwrap(), 1);
+    assert_eq!(stores.start_mutant_run(a, 3_000, 1).unwrap(), Start::AtCap);
+    assert_eq!(stores.start_mutant_run(b, 3_000, 1).unwrap(), Start::AtCap);
+    // The prune does not give the place back.
+    stores.prune_mutant_runs(0).unwrap();
+    assert_eq!(stores.start_mutant_run(b, 4_000, 1).unwrap(), Start::AtCap);
+    assert_eq!(
+        stores.start_mutant_run(a, 2_000 + DAY, 1).unwrap(),
+        Start::Started
+    );
+}

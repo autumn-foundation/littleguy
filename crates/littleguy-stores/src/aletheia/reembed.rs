@@ -148,6 +148,11 @@ pub struct Journal {
     pub total: u64,
     /// The nodes whose old vector the move took off.
     pub done: u64,
+    /// The nodes that wait for the fill after the move: each node with a
+    /// text and no vector of the new length (issue #241). `None` in a
+    /// journal from before this field.
+    #[serde(default)]
+    pub waiting: Option<u64>,
     /// The file name of the backup, beside the directory.
     pub backup: String,
     /// The node counts and digests of the copy before any vector came off.
@@ -291,6 +296,7 @@ pub(super) async fn begin(
         updated_ms: started_ms,
         total: 0,
         done: 0,
+        waiting: None,
         backup: backup.to_string_lossy().into_owned(),
         source: Vec::new(),
         rolled_back: false,
@@ -396,6 +402,7 @@ async fn copy(dir: &Path, next: &Path, journal: &mut Journal) -> Result<(), Move
     journal.source = source;
     journal.total = total;
     journal.done = 0;
+    journal.waiting = None;
     journal.phase = Phase::Embedding;
     journal.error = None;
     tracing::info!(total, "the memory move copied the directory");
@@ -540,6 +547,11 @@ async fn strip(dir: &Path, next: &Path, journal: &mut Journal) -> Result<(), Mov
     .await?;
     journal.done = journal.total.min(count + journal.done);
     let left = stale(&db, dims).await?.len() as u64;
+    let waiting = db
+        .read(move |tx| super::fill::waiting_in(tx, dims))
+        .await?
+        .len() as u64;
+    journal.waiting = Some(waiting);
     drop(db);
     check(next, journal, left).await?;
     journal.phase = Phase::Ready;

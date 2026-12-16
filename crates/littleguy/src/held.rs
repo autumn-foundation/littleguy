@@ -29,6 +29,7 @@ use autumn_harvest_agent::{AgentError, ChatRequest, ContentPart, ErrorKind};
 use littleguy_core::OutsidePolicy;
 use littleguy_core::fact_key;
 use littleguy_core::held::{self, Choice, Edit};
+use littleguy_core::list_marker;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::held::{HeldEdit, HeldEntry, HeldSource, HeldState, NewHeld};
 
@@ -347,15 +348,7 @@ impl Held {
         // trims `old`, and takes any of equal entries. The wrapper must find
         // the same entry. Otherwise a padded `old` reads as no entry, so as
         // a tagged one, and the engine still ends the clean entry.
-        let unique = |old: &str| {
-            let old = old.trim();
-            if old.is_empty() {
-                return None;
-            }
-            let mut found = entries.iter().filter(|entry| entry.contains(old));
-            let first = found.next()?;
-            found.all(|entry| entry == first).then(|| first.clone())
-        };
+        let unique = |old: &str| list_marker::find_unique(entries, old).cloned();
         Ok(match op {
             MemoryOp::Add { text, .. } => {
                 let replaces = fact_key::is_fact(text)

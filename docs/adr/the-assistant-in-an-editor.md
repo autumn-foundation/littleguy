@@ -219,6 +219,17 @@ stream. The bridge does it and sends the result back with a new
 seconds, then fails with "the editor did not answer". Each tool result is
 a durable step of the engine, so a replay never calls the editor again.
 
+An `editor_answer` can hold a whole file or a long output, so it has a
+higher limit than other request lines (issue #305). The daemon accepts
+an `editor_answer` of the owner up to 8 MiB. Each other line, and each
+line of another user, keeps the 64 KiB limit. The kernel
+`littleguy-core::request_size` holds this rule, and Verus proves it. The
+bridge measures an answer before it sends it. An answer over 8 MiB goes
+as a failure that gives its size, for example "the file is too large for
+the editor link". When the daemon refuses an answer, the bridge sends one
+failure with the reason. Thus the tool fails at once and does not wait 60
+seconds.
+
 The editor tools sit behind the tool catalog (ADR `tools-behind-a-
 catalog`), so the frozen prefix of the cache stays the same. Outside the
 op of an editor message, each one fails with "no editor is attached". So
@@ -233,7 +244,11 @@ and symbolic links resolve. The kernel `is_tree_path` of
 `littleguy-core::patch_path` checks the path that the model gives: it is
 relative, and no segment is empty, `.`, `..` or `.git`. It is the patch
 path rule without the `.github` rule. Verus proves it, with a
-`verus_mirror` block. A path can also be a `file:` URI (RFC 8089). On a
+`verus_mirror` block. A path can also be a `file:` URI (RFC 8089). Each
+`%` escape of a URI decodes, so in the folder `/w`,
+`file:///w/my%20notes.md` reads as `my notes.md`. A plain path does not decode, because a name can have a
+`%`. When no file has a plain path with `%` escapes, the error gives
+the decoded path. On a
 Windows folder, `file:///C:/p/a.rs` reads as `C:/p/a.rs`. There the
 daemon also refuses a name that Windows reads as another file: a
 drive, a stream (`a.rs:x`), a short name (`GIT~1`), a device (`CON`) or

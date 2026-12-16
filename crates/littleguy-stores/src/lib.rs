@@ -67,6 +67,8 @@ pub mod memory_health;
 pub mod memory_left;
 #[cfg(feature = "skills")]
 pub mod metaskill_edits;
+#[cfg(feature = "mutants")]
+pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
 #[cfg(feature = "patches")]
@@ -104,7 +106,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 31;
+pub const SCHEMA_VERSION: i64 = 32;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -349,7 +351,8 @@ CREATE TABLE IF NOT EXISTS prompt_runs (
     report      TEXT NOT NULL DEFAULT '{}',
     version     INTEGER,
     created_ms  INTEGER NOT NULL,
-    finished_ms INTEGER
+    finished_ms INTEGER,
+    key         TEXT
 );
 CREATE TABLE IF NOT EXISTS prompt_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -452,6 +455,37 @@ CREATE TABLE IF NOT EXISTS patches (
     created_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
+);
+CREATE TABLE IF NOT EXISTS mutant_runs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project    TEXT NOT NULL,
+    branch     TEXT NOT NULL,
+    head       TEXT NOT NULL,
+    fork       TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    verdict    TEXT,
+    reason     TEXT NOT NULL DEFAULT '',
+    counted    INTEGER NOT NULL DEFAULT 0,
+    lost       INTEGER NOT NULL DEFAULT 0,
+    gained     INTEGER NOT NULL DEFAULT 0,
+    missed     INTEGER NOT NULL DEFAULT 0,
+    survivors  TEXT NOT NULL DEFAULT '[]',
+    files      TEXT NOT NULL DEFAULT '[]',
+    tests      TEXT NOT NULL DEFAULT '[]',
+    note       TEXT NOT NULL DEFAULT '',
+    queued_ms  INTEGER NOT NULL,
+    started_ms INTEGER,
+    ended_ms   INTEGER,
+    pr_url     TEXT,
+    opened_by  TEXT,
+    tries      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mutant_gate_fired (
+    project    TEXT PRIMARY KEY,
+    fired      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mutant_run_starts (
+    started_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -612,6 +646,7 @@ CREATE INDEX IF NOT EXISTS task_skills_at ON task_skills (at_ms);
 CREATE INDEX IF NOT EXISTS task_skills_key ON task_skills (key);
 CREATE INDEX IF NOT EXISTS metaskill_edits_key ON metaskill_edits (key);
 CREATE INDEX IF NOT EXISTS prompt_runs_state ON prompt_runs (state, id);
+CREATE UNIQUE INDEX IF NOT EXISTS prompt_runs_key ON prompt_runs (key);
 CREATE INDEX IF NOT EXISTS prompt_trials_run ON prompt_trials (run, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
@@ -622,6 +657,9 @@ CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
 CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
+CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
+CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
+CREATE INDEX IF NOT EXISTS mutant_run_starts_at ON mutant_run_starts (started_ms);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
 -- Version 29 counts a wake chain by id, so this index serves no read.
 DROP INDEX IF EXISTS wakes_created;
@@ -1468,6 +1506,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // relations of the memory.
     ("memory_samples", "entities", "INTEGER NOT NULL DEFAULT 0"),
     ("memory_samples", "relations", "INTEGER NOT NULL DEFAULT 0"),
+    // Version 32 (issue 313): the key of the request that queued a prompt
+    // run.
+    ("prompt_runs", "key", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

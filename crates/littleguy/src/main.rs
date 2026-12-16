@@ -92,6 +92,8 @@ mod memory_health;
 mod metaskill;
 #[cfg(feature = "aletheia")]
 mod mirror;
+#[cfg(feature = "mutants")]
+mod mutants;
 #[cfg(feature = "notes")]
 mod notes;
 #[cfg(feature = "oauth")]
@@ -326,10 +328,11 @@ enum Command {
     History {
         /// The id of the conversation to show.
         id: Option<i64>,
-        /// Find the turns that you wrote that hold these words, newest
+        /// Find the turns that you wrote that hold this phrase, newest
         /// first, each with the id of its conversation (ADR
-        /// `the-owner-finds-a-past-conversation`). ASCII letters match in
-        /// either case.
+        /// `the-owner-finds-a-past-conversation`). Letters match in either
+        /// case. The phrase also matches inside a word, so `number 1`
+        /// finds `number 19`.
         #[arg(long, conflicts_with = "id", value_name = "WORDS")]
         find: Option<String>,
     },
@@ -405,6 +408,16 @@ enum Command {
     /// Show, open or decline one patch of the assistant.
     #[command(subcommand)]
     Patch(PatchCommand),
+    /// List the mutant runs of the pushed branches: the no-gain log. With
+    /// `--open`, open the branch of a no-gain run as a draft PR anyway.
+    Mutants {
+        /// Only the runs of this project.
+        #[arg(long, conflicts_with = "open")]
+        project: Option<String>,
+        /// The run whose branch to open anyway.
+        #[arg(long)]
+        open: Option<i64>,
+    },
     /// Read the skills of the assistant.
     #[command(subcommand)]
     Skills(SkillsCommand),
@@ -610,7 +623,7 @@ impl RefineCommand {
                 CaseCommand::List => Request::PromptCases,
                 CaseCommand::Rm { id } => Request::PromptCaseDelete { id },
             },
-            Self::Optimize => Request::PromptOptimize,
+            Self::Optimize => Request::PromptOptimize { key: None },
             Self::Runs => Request::PromptCases,
             Self::Run { id } => Request::PromptRun { id },
         })
@@ -638,6 +651,13 @@ enum PatchCommand {
         #[arg(long)]
         reason: Option<String>,
     },
+}
+
+/// The request of `lg mutants`: an open of the run `open`, or the log.
+fn mutants_request(project: Option<String>, open: Option<i64>) -> Request {
+    open.map_or(Request::MutantRuns { project }, |id| {
+        Request::OpenMutantBranch { id }
+    })
 }
 
 /// Runs one `lg patch` command. An open prints the diff and opens only on
@@ -1134,6 +1154,7 @@ struct ChatArgs {
     /// The message.
     text: String,
     /// The message id. A retry with the same id delivers the message once.
+    /// The id takes at most 121 bytes.
     #[arg(long)]
     message_id: Option<String>,
 }
@@ -2310,10 +2331,13 @@ async fn shared_extras(
     // The code of the host backend never gets a variable that the config
     // names for a secret.
     let secrets = config.secret_vars();
+    // One probe of the host toolchains serves each sandbox runtime and the
+    // reload check (issue #268).
+    let toolchains = sandbox::ToolchainWatch::start(config.sandbox.as_ref());
     let sandbox = config
         .sandbox
         .as_ref()
-        .map(|section| sandbox::runtime(section, &secrets))
+        .map(|section| sandbox::runtime(section, &secrets, &toolchains))
         .transpose()?;
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
     #[cfg(feature = "aletheia")]
@@ -2332,9 +2356,10 @@ async fn shared_extras(
         window,
         sandbox,
         #[cfg(feature = "scripts")]
-        scripts: scripts::runtime(config)?,
+        scripts: scripts::runtime(config, &toolchains)?,
         #[cfg(feature = "jobs")]
-        jobs: jobs::runtime(config)?,
+        jobs: jobs::runtime(config, &toolchains)?,
+        toolchains,
         mcp,
         #[cfg(feature = "auto-approve")]
         reviewer: build_reviewer(args, db, secret)?,
@@ -2852,7 +2877,7 @@ async fn run(cli: Cli) -> Result<bool> {
             .map_err(Into::into),
         Command::Chat(args) => {
             let request = Request::Chat {
-                message_id: args.message_id.unwrap_or_else(client::fresh_message_id),
+                message_id: client::message_key(args.message_id)?,
                 text: args.text,
             };
             ask(&socket, &request).await
@@ -2917,6 +2942,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,
         Command::Patch(command) => patch(&socket, command).await,
+        Command::Mutants { project, open } => ask(&socket, &mutants_request(project, open)).await,
         Command::Ui => ask(&socket, &Request::UiLink).await,
         Command::Reload => ask(&socket, &Request::Reload).await,
         Command::New => ask(&socket, &Request::NewConversation).await,
@@ -3018,6 +3044,12 @@ fn history_request(id: Option<i64>, find: Option<String>) -> Request {
 fn spend_since(now_ms: i64, days: u32) -> i64 {
     now_ms.saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
 }
+
+/// The lock of the tests that read or reset the global SQL profile. Each
+/// test of this binary shares the profile, so a reset in one test clears
+/// what another test reads.
+#[cfg(test)]
+static SQL_PROFILE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -3386,7 +3418,10 @@ mod tests {
                     id: String::from("case-1"),
                 },
             ),
-            (vec!["lg", "refine", "optimize"], Request::PromptOptimize),
+            (
+                vec!["lg", "refine", "optimize"],
+                Request::PromptOptimize { key: None },
+            ),
             (vec!["lg", "refine", "runs"], Request::PromptCases),
             (
                 vec!["lg", "refine", "run", "4"],

@@ -121,6 +121,72 @@ async fn a_reload_stores_the_system_prompt_and_names_the_restart_sections() {
     );
 }
 
+/// Issue 268: a reload keeps the sandbox of the start. A new toolchain on
+/// the host waits for a restart, and the reload names it.
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_host_toolchain_waits_for_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(
+        &file,
+        "[sandbox]\nbackend = \"process\"\napprove = \"always\"\ntoolchains = [\"rust\"]",
+    );
+    let config = Config::load(&file).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let rustup = crate::sandbox::FakeRustup::new(home.path());
+    rustup.set_default("stable");
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None)
+    .with_toolchains(rustup.watch(config.sandbox.as_ref()));
+    let unchanged = Response::Reloaded {
+        applied: Vec::new(),
+        restart: Vec::new(),
+        profile: Vec::new(),
+    };
+    assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
+
+    rustup.set_default("1.99.1");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert_eq!(
+        answer,
+        Response::Reloaded {
+            applied: Vec::new(),
+            restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            profile: Vec::new(),
+        }
+    );
+    assert_eq!(daemon.config(), &config);
+
+    // A live section applies at once, and the new toolchain still waits.
+    write(
+        &file,
+        "[sandbox]\nbackend = \"process\"\napprove = \"always\"\ntoolchains = [\"rust\"]\n\
+         [approvals]\ntimeout_secs = 120",
+    );
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert_eq!(
+        answer,
+        Response::Reloaded {
+            applied: vec![String::from("approvals")],
+            restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            profile: Vec::new(),
+        }
+    );
+    assert_eq!(daemon.config().approvals.timeout_secs, 120);
+
+    // With the toolchain of the start again, nothing waits.
+    rustup.set_default("stable");
+    assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_file_keeps_the_running_config() {
     let dir = tempfile::tempdir().unwrap();
@@ -813,4 +879,127 @@ async fn a_server_tool_leaves_the_tool_list_as_it_is() {
     let before = sent_names(&example(), Vec::new()).await;
     let after = sent_names(&example(), vec![Arc::new(tool)]).await;
     assert_eq!(before, after);
+}
+
+/// Issue 237: the daemon arms a booked wake only with `[tools] plans`. A
+/// reload that turns plans off takes the wake off the timer, and a
+/// heartbeat does not mark it done. The wake stays pending, and a reload
+/// that turns plans on arms it again.
+#[cfg(all(
+    feature = "followups",
+    feature = "heartbeat",
+    any(feature = "discord", feature = "sandbox", feature = "clock")
+))]
+#[tokio::test(flavor = "multi_thread")]
+async fn plans_off_after_a_reload_leaves_the_booked_wakes_alone() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use crate::wake::Kind;
+
+    const MINUTE: i64 = 60_000;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let beat = "[memory]\nenabled = false\n[heartbeat]\nevery_minutes = 60\n";
+    write(&file, beat);
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default());
+    let start = Timestamp::now().as_millisecond();
+    let clock = Arc::new(AtomicI64::new(start));
+    let hand = Arc::clone(&clock);
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_clock(move || Timestamp::from_millisecond(hand.load(Ordering::SeqCst)).unwrap())
+    .with_config_file(file.clone(), None);
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let at_ms = start + 10 * MINUTE;
+    stores
+        .add_wake("w-1", at_ms, "check the deploy", start)
+        .unwrap();
+    daemon.tick().await.unwrap();
+    let armed = |daemon: &Daemon| daemon.wake.as_ref().and_then(Wake::armed_at);
+    assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Followup));
+
+    // Plans off: the heartbeat takes the timer.
+    write(&file, &format!("{beat}[tools]\nplans = false\n"));
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
+    daemon.tick().await.unwrap();
+    assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Heartbeat));
+
+    // The heartbeat runs after the time of the wake. The wake stays.
+    let (beat_at, _) = armed(&daemon).unwrap();
+    clock.store(beat_at.as_millisecond() + 1_000, Ordering::SeqCst);
+    let before = model.systems.lock().unwrap().len();
+    for _ in 0..100 {
+        daemon.tick().await.unwrap();
+        if model.systems.lock().unwrap().len() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        model.systems.lock().unwrap().len() > before,
+        "no heartbeat ran"
+    );
+    // The daemon sees that the beat ran, and arms the next beat.
+    let next_beat = |daemon: &Daemon| armed(daemon).is_some_and(|(at, _)| at > beat_at);
+    for _ in 0..100 {
+        daemon.tick().await.unwrap();
+        if next_beat(&daemon) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(next_beat(&daemon), "the daemon did not see the beat run");
+    let pending = stores.pending_wakes().unwrap();
+    assert_eq!(pending.len(), 1, "a heartbeat with plans off ends no wake");
+
+    // Plans on again: the wake that waits arms the timer.
+    write(&file, beat);
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
+    daemon.tick().await.unwrap();
+    assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Followup));
+}
+
+/// Issue 237: with no brief and no heartbeat, a booked wake alone sets the
+/// engine timer. A reload that turns plans off stops the timer.
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn plans_off_with_nothing_else_planned_stops_the_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let quiet = "[memory]\nenabled = false\n";
+    write(&file, quiet);
+    let config = Config::load(&file).unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    let now = Timestamp::now().as_millisecond();
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    stores
+        .add_wake("w-1", now + 600_000, "check the deploy", now)
+        .unwrap();
+    daemon.tick().await.unwrap();
+    assert!(daemon.next_wake_ms().is_some(), "the wake sets the timer");
+
+    write(&file, &format!("{quiet}[tools]\nplans = false\n"));
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
+    daemon.tick().await.unwrap();
+    assert_eq!(daemon.wake.as_ref().and_then(Wake::armed_at), None);
+    assert_eq!(daemon.next_wake_ms(), None, "the timer stops");
+    assert_eq!(stores.pending_wakes().unwrap().len(), 1, "the wake stays");
 }

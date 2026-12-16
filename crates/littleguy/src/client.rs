@@ -32,6 +32,35 @@ pub fn fresh_message_id() -> String {
     format!("{MESSAGE_ID_PREFIX}{nanos}-{}", std::process::id())
 }
 
+/// The prefix of the key of a message that the owner names with
+/// `--message-id` (issue #286). It starts with [`MESSAGE_ID_PREFIX`], so the
+/// history counts the message. A digit follows the prefix of a fresh id, and
+/// `acp-` follows it in an editor id. So a named key never equals those keys.
+pub const NAMED_PREFIX: &str = "cli-id-";
+
+/// The op key of a message from `lg chat` or `lg run`: [`NAMED_PREFIX`] and
+/// the id that the owner names, or else a fresh id.
+///
+/// # Errors
+///
+/// Returns an error that names `--message-id` when the id is not a valid
+/// id, or the key is longer than [`littleguy_core::ids::MAX_ID_BYTES`].
+pub fn message_key(named: Option<String>) -> Result<String> {
+    use littleguy_core::ids::MAX_ID_BYTES;
+    let Some(named) = named else {
+        return Ok(fresh_message_id());
+    };
+    let key = format!("{NAMED_PREFIX}{named}");
+    if key.len() > MAX_ID_BYTES {
+        bail!(
+            "--message-id is longer than {} bytes",
+            MAX_ID_BYTES - NAMED_PREFIX.len()
+        );
+    }
+    littleguy_core::MessageId::new(named.as_str()).context("--message-id")?;
+    Ok(key)
+}
+
 /// How long a client waits for a daemon that is starting. `lg serve &`
 /// opens its socket a few hundred milliseconds after it starts, and a
 /// command right after it must not fail.
@@ -540,6 +569,10 @@ pub fn render(response: &Response) -> (String, bool) {
             (render_consolidation(consolidation), true)
         }
         Response::Patches { repo, patches } => (render_patches(repo, patches), true),
+        Response::MutantRuns { runs, fired } => (render_mutant_runs(runs, *fired), true),
+        Response::MutantBranchOpened { id, url } => {
+            (format!("mutant run {id} opened the draft PR {url}"), true)
+        }
         Response::PatchOpened { id, pr, url } => {
             (format!("patch {id} is draft PR #{pr}: {url}"), true)
         }
@@ -985,6 +1018,42 @@ fn render_usage(usage: Option<&littleguy_core::script_usage::Usage>) -> String {
     lines.join("\n")
 }
 
+/// The no-gain log: the count of no-gain runs, then one line per run and
+/// one line per survivor.
+fn render_mutant_runs(runs: &[crate::protocol::MutantRunEntry], fired: u32) -> String {
+    if runs.is_empty() {
+        return String::from("no mutant runs");
+    }
+    let mut lines = vec![format!("the gate found no gain {fired} times")];
+    for run in runs {
+        let head = run.head.get(..12).unwrap_or(&run.head);
+        let verdict = run.verdict.as_deref().unwrap_or(&run.state);
+        let mut line = format!(
+            "run {}: {} {} at {head}, {verdict}",
+            run.id, run.project, run.branch
+        );
+        if run.state == "done" && run.verdict.as_deref() != Some("unmeasured") {
+            let _ = write!(
+                line,
+                ", {} counted, {} gained, {} lost, {} missed",
+                run.counted, run.gained, run.lost, run.missed
+            );
+        }
+        if !run.reason.is_empty() {
+            let _ = write!(line, ", {}", run.reason);
+        }
+        if let Some(url) = &run.pr_url {
+            let by = run.opened_by.as_deref().unwrap_or("agent");
+            let _ = write!(line, ", opened by the {by}: {url}");
+        }
+        lines.push(line);
+        for survivor in &run.survivors {
+            lines.push(format!("  survives: {survivor}"));
+        }
+    }
+    lines.join("\n")
+}
+
 /// One line per patch, with its status and PR.
 fn render_patches(repo: &str, patches: &[PatchEntry]) -> String {
     if patches.is_empty() {
@@ -1305,6 +1374,15 @@ fn render_brief_wait(
     lines.join("\n")
 }
 
+/// `text` on one line, with a mark for each character that does not show.
+/// The model writes the text of a wake, so a line feed or a tab also gets
+/// a mark. Then the text cannot add a line to the list.
+fn one_line(text: &str) -> String {
+    code_text::text(text)
+        .replace('\n', &code_text::mark('\n'))
+        .replace('\t', &code_text::mark('\t'))
+}
+
 /// The look-ahead list (ADR `the-owner-looks-ahead`): the heartbeat
 /// setting, then one line for each wake, the soonest first.
 fn render_ahead(
@@ -1349,7 +1427,7 @@ fn render_ahead(
             let _ = write!(line, " {id}");
         }
         if !entry.about.is_empty() {
-            let _ = write!(line, ": {}", entry.about);
+            let _ = write!(line, ": {}", one_line(&entry.about));
         }
         if let Some(forecast) = entry.forecast() {
             let _ = write!(line, " ({forecast})");
@@ -1516,19 +1594,23 @@ fn render_conversations(entries: &[ConversationEntry], keep_days: u32, partial: 
     lines.join("\n")
 }
 
+/// The pairs that mark a hit in a line of `lg history --find`, in order.
+const MARKS: [(char, char); 3] = [('[', ']'), ('⟦', '⟧'), ('«', '»')];
+
 /// The turns that hold a phrase, one line each, the newest first (ADR
 /// `the-owner-finds-a-past-conversation`). Each line names its
 /// conversation, so `lg history <id>` opens it, and marks the hit.
 fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) -> String {
     if hits.is_empty() {
-        return format!("no turn of a past conversation holds \"{phrase}\"");
+        return format!("no turn that you wrote holds \"{phrase}\"");
     }
     let mut lines: Vec<String> = hits
         .iter()
         .map(|hit| {
             let snippet = &hit.snippet;
+            let (open, close) = marks(snippet);
             format!(
-                "{}  #{}{}  {}{}[{}]{}{}",
+                "{}  #{}{}  {}{}{open}{}{close}{}{}",
                 ahead_time(hit.at_ms),
                 hit.conversation,
                 if hit.live { " (now)" } else { "" },
@@ -1547,6 +1629,21 @@ fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) ->
         ));
     }
     lines.join("\n")
+}
+
+/// The first pair of [`MARKS`] that `snippet` does not hold, so the mark
+/// is clear. The first pair when the snippet holds a character of each
+/// pair.
+fn marks(snippet: &littleguy_core::find::Snippet) -> (char, char) {
+    let held = |c: char| {
+        [&snippet.before, &snippet.hit, &snippet.after]
+            .iter()
+            .any(|part| part.contains(c))
+    };
+    MARKS
+        .into_iter()
+        .find(|(open, close)| !held(*open) && !held(*close))
+        .unwrap_or(MARKS[0])
 }
 
 /// The sentence that says how long a past conversation stays.
@@ -2019,9 +2116,10 @@ mod tests {
     #[test]
     fn a_find_marks_each_hit_and_names_its_conversation() {
         use littleguy_core::find::{Hit, Snippet};
+        // Issue #287: the CLI says what the web says.
         assert_eq!(
             render_found("tea", &[], false),
-            "no turn of a past conversation holds \"tea\""
+            "no turn that you wrote holds \"tea\""
         );
         let hits = [
             Hit {
@@ -2057,6 +2155,50 @@ mod tests {
             "2026-11-09 06:00 UTC  #9 (now)  …green [Tea] please\n\
              2026-11-09 05:00 UTC  #3  [tea] time…\n\
              older turns hold it too; the newest 2 show"
+        );
+    }
+
+    #[test]
+    fn a_find_marks_the_hit_with_a_pair_that_the_snippet_does_not_hold() {
+        use littleguy_core::find::{Hit, Snippet};
+        let hit = |before: &str, after: &str| Hit {
+            conversation: 4,
+            seq: 4,
+            // 2026-11-09T06:00:00Z.
+            at_ms: 1_794_204_000_000,
+            live: false,
+            snippet: Snippet {
+                before: before.to_owned(),
+                hit: String::from("littleguy clock"),
+                after: after.to_owned(),
+                cut_before: false,
+                cut_after: false,
+            },
+        };
+        // Issue #287: brackets in the turn gave `[[littleguy clock]]`.
+        assert_eq!(
+            render_found("littleguy clock", &[hit("[", "] 9:00")], false),
+            "2026-11-09 06:00 UTC  #4  [⟦littleguy clock⟧] 9:00"
+        );
+        assert_eq!(
+            render_found("littleguy clock", &[hit("⟦[", "]⟧")], false),
+            "2026-11-09 06:00 UTC  #4  ⟦[«littleguy clock»]⟧"
+        );
+        assert_eq!(
+            render_found("littleguy clock", &[hit("the ", " line")], false),
+            "2026-11-09 06:00 UTC  #4  the [littleguy clock] line"
+        );
+        // When the snippet holds each pair, the mark is the first pair.
+        assert_eq!(
+            render_found("littleguy clock", &[hit("[⟦«", "»⟧]")], false),
+            "2026-11-09 06:00 UTC  #4  [⟦«[littleguy clock]»⟧]"
+        );
+        // A bracket in the hit counts too.
+        let mut inside = hit("", "");
+        inside.snippet.hit = String::from("a]b");
+        assert_eq!(
+            render_found("a]b", &[inside], false),
+            "2026-11-09 06:00 UTC  #4  ⟦a]b⟧"
         );
     }
 
@@ -2128,6 +2270,48 @@ mod tests {
              engine timer: 2026-11-09 07:00 UTC (in 1 h)\n\
              2026-11-09 07:00 UTC  in 1 h         heartbeat (skips, with no model call)\n\
              2026-11-09 09:00 UTC  in 3 h         booked wake 4: the deploy"
+        );
+    }
+
+    /// Issue 237: the model writes the text of a booked wake. A bidi
+    /// override in it shows as a mark, so it cannot reverse the line.
+    #[test]
+    fn the_look_ahead_list_marks_each_hidden_character_of_a_wake() {
+        use littleguy_core::ahead::{Entry, Reason};
+        let now = 1_794_204_000_000;
+        let entries = [Entry {
+            at_ms: now + 60_000,
+            reason: Reason::Booked,
+            id: Some(1),
+            about: String::from("check \u{202e}ih\u{200b}"),
+            spends: None,
+        }];
+        let text = render_ahead(now, 48, None, None, &entries);
+        assert!(
+            text.ends_with("booked wake 1: check <U+202E>ih<U+200B>"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{202e}'), "{text}");
+    }
+
+    /// Issue 237: a line feed in the text of a wake cannot add a line,
+    /// such as a fake heartbeat, to the list.
+    #[test]
+    fn a_line_break_in_a_wake_stays_on_its_line() {
+        use littleguy_core::ahead::{Entry, Reason};
+        let now = 1_794_204_000_000;
+        let entries = [Entry {
+            at_ms: now + 60_000,
+            reason: Reason::Booked,
+            id: Some(1),
+            about: String::from("a\nb\tc\rd"),
+            spends: None,
+        }];
+        let text = render_ahead(now, 48, None, None, &entries);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(
+            text.ends_with("booked wake 1: a<U+000A>b<U+0009>c<U+000D>d"),
+            "{text}"
         );
     }
 
@@ -2690,6 +2874,66 @@ mod tests {
         let b = fresh_message_id();
         assert_ne!(a, b);
         assert!(littleguy_core::MessageId::new(a).is_ok());
+    }
+
+    /// Issue #286: a named id counts as a turn of the history.
+    #[test]
+    fn a_named_id_is_a_turn_key() -> Result<()> {
+        assert_eq!(message_key(Some(String::from("task-7")))?, "cli-id-task-7");
+        assert!(message_key(None)?.starts_with(MESSAGE_ID_PREFIX));
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_id_has_a_byte_limit() -> Result<()> {
+        let limit = littleguy_core::ids::MAX_ID_BYTES - NAMED_PREFIX.len();
+        let longest = message_key(Some("a".repeat(limit)))?;
+        assert_eq!(longest.len(), littleguy_core::ids::MAX_ID_BYTES);
+        for long in [limit + 1, 200] {
+            let error = message_key(Some("a".repeat(long)))
+                .err()
+                .map(|e| e.to_string());
+            assert_eq!(
+                error.as_deref(),
+                Some("--message-id is longer than 121 bytes"),
+                "{long} bytes"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_named_id_names_the_flag() {
+        for bad in ["", "tab\there", "é"] {
+            let error = message_key(Some(bad.to_owned()))
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("--message-id")),
+                "{bad:?}: {error:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// Each valid id up to the limit gives a key. Two named ids never
+        /// share a key. A named key never equals a fresh key or an editor
+        /// key, so no message of another source takes its place.
+        #[test]
+        fn named_keys_are_their_own(a in "[!-~]{1,121}", b in "[!-~]{1,121}") {
+            let (Ok(ka), Ok(kb)) = (message_key(Some(a.clone())), message_key(Some(b.clone()))) else {
+                return Err(proptest::test_runner::TestCaseError::fail("a valid id failed"));
+            };
+            proptest::prop_assert_eq!(ka == kb, a == b);
+            proptest::prop_assert!(ka.starts_with(MESSAGE_ID_PREFIX));
+            let after = ka.as_bytes().get(MESSAGE_ID_PREFIX.len()).copied();
+            proptest::prop_assert!(!after.is_some_and(|byte| byte.is_ascii_digit()));
+            proptest::prop_assert!(!ka.starts_with("cli-acp-"));
+            #[cfg(feature = "acp")]
+            proptest::prop_assert!(!ka.starts_with(littleguy_acp::bridge::MESSAGE_ID_PREFIX));
+        }
     }
 
     #[test]

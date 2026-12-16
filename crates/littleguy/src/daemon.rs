@@ -35,8 +35,8 @@ use jiff::Timestamp;
 use littleguy_channels::{DmMessage, Service};
 use littleguy_core::{
     ASSISTANT_KIND, ChannelId, ChannelRule, Config, Inbound, MessageId, PairingCode, Pending,
-    PendingPairings, Route, Routing, SenderId, discord_sender, pairing::PAIRING_TTL_SECS, route,
-    slack_sender,
+    PendingPairings, Route, Routing, SenderId, discord_sender, pairing::PAIRING_TTL_SECS,
+    request_size, route, slack_sender,
 };
 use littleguy_stores::SqliteStores;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -52,7 +52,7 @@ use crate::chats::Chats;
 use crate::oauth::Connections;
 use crate::pairs::{Entry, PairStore};
 use crate::protocol::{
-    MAX_REQUEST_BYTES, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
+    PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long, too_long_for,
 };
 use crate::wake::Wake;
 
@@ -240,8 +240,9 @@ const fn ruled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
 /// `model` with the plan of each op at the tail of its requests, when the
 /// build has the `op-plan` feature and the plan is on (ADR
 /// `the-harness-fits-the-model`). It wraps the provider itself, so each
-/// other wrapper sees the history without the block. The blocks of one
-/// request take at most `budget` bytes, the room that [`plan_room`] keeps.
+/// other wrapper sees the history without the block. The blocks and the
+/// save hint of one request take at most `budget` bytes, the room that
+/// [`plan_room`] keeps.
 #[cfg(feature = "op-plan")]
 fn planned(model: Arc<dyn AgentModel>, config: &Config, budget: u64) -> Arc<dyn AgentModel> {
     match config.plan_settings() {
@@ -256,13 +257,14 @@ fn planned(model: Arc<dyn AgentModel>, _config: &Config, _budget: u64) -> Arc<dy
     model
 }
 
-/// The cap for the engine and the room for the plan blocks, from the cap
-/// `cap` of the model.
+/// The cap for the engine and the room for the plan blocks and the save
+/// hint, from the cap `cap` of the model.
 ///
 /// The blocks never enter the history, so the engine does not count them.
-/// With the plan on, the engine gets a cap smaller by the share of
-/// [`littleguy_core::op_plan::budget`], and the blocks take that share. So
-/// a request with its blocks stays under the cap of the model.
+/// With the plan on, the engine gets a cap smaller by
+/// [`littleguy_core::op_plan::budget`]: the block share and the room of the
+/// save hint. So a request with its blocks and hint stays under the cap of
+/// the model.
 #[cfg(feature = "op-plan")]
 fn plan_room(config: &Config, cap: Option<u64>) -> (Option<u64>, u64) {
     if config.plan_settings().is_none() {
@@ -1107,6 +1109,9 @@ pub struct Cursor {
 pub struct Extras {
     /// The runtime of the `run_code` tool.
     pub sandbox: Option<crate::sandbox::Runtime>,
+    /// The host toolchains that the sandbox runtimes got at start. A
+    /// reload compares them with the host (issue #268).
+    pub toolchains: crate::sandbox::ToolchainWatch,
     /// The sandbox of the saved scripts (ADR 0046).
     #[cfg(feature = "scripts")]
     pub scripts: Option<Arc<autumn_harvest::sandbox::SandboxRuntime>>,
@@ -1345,6 +1350,18 @@ impl std::fmt::Debug for Daemon {
     }
 }
 
+/// The readers of the runtime database close before the runtime. A
+/// connection that cannot write cannot checkpoint the WAL, so the runtime
+/// must be the last connection to close. Then the stop removes the WAL,
+/// and a later move of the file finds none (ADR 0048). `drop` runs before
+/// the fields drop, so the runtime field closes after this.
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.state_reader.close();
+        self.commits.close();
+    }
+}
+
 impl Daemon {
     /// Opens the database at `db` and registers the assistant. With
     /// `discord`, the Discord channel takes messages. Slack stays off. It starts no MCP
@@ -1363,17 +1380,19 @@ impl Daemon {
         owner_uid: u32,
         discord: bool,
     ) -> Result<Self> {
+        let toolchains = crate::sandbox::ToolchainWatch::start(config.sandbox.as_ref());
         let sandbox = config
             .sandbox
             .as_ref()
-            .map(|section| crate::sandbox::runtime(section, &config.secret_vars()))
+            .map(|section| crate::sandbox::runtime(section, &config.secret_vars(), &toolchains))
             .transpose()?;
         let extras = Extras {
             sandbox,
             #[cfg(feature = "scripts")]
-            scripts: crate::scripts::runtime(config)?,
+            scripts: crate::scripts::runtime(config, &toolchains)?,
             #[cfg(feature = "jobs")]
-            jobs: crate::jobs::runtime(config)?,
+            jobs: crate::jobs::runtime(config, &toolchains)?,
+            toolchains,
             ..Extras::default()
         };
         Self::open_with(db, config, model, owner_uid, discord, extras)
@@ -1427,6 +1446,7 @@ impl Daemon {
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
+            toolchains: extras.toolchains,
             mcp: extras.mcp,
             #[cfg(feature = "google")]
             google: extras.google,
@@ -1441,6 +1461,10 @@ impl Daemon {
             projects_base: None,
             #[cfg(feature = "projects")]
             projects_dir: crate::projects::Dir::default(),
+            #[cfg(feature = "mutants")]
+            projects: None,
+            #[cfg(feature = "mutants")]
+            mutants: crate::mutants::Link::default(),
             #[cfg(feature = "scripts")]
             scripts_runtime: extras.scripts,
             #[cfg(feature = "scripts")]
@@ -1753,6 +1777,34 @@ impl Daemon {
         async move { Ok(query.await?) }
     }
 
+    /// The committed state of the assistant run `id`, which an op reads
+    /// before it is sent and after its drive.
+    ///
+    /// The engine records the state as a snapshot at the start of each run
+    /// and after each op, and the runtime query gives that same state by a
+    /// replay of the run. The snapshot reader walks only the events after
+    /// its last read, so it goes first. The query answers when the
+    /// snapshot cannot: no running run, a run with no snapshot yet, a
+    /// snapshot that the engine left out, or a failed read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    async fn op_state(&mut self, id: &AgentId) -> Result<Option<autumn_harvest_agent::AgentState>> {
+        match reads::committed_state(&self.state_reader, &self.kit.runtime, id) {
+            Ok(reads::Committed::State(state)) => return Ok(Some(*state)),
+            Ok(reads::Committed::NoRun | reads::Committed::Unknown) => {}
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "the snapshot read failed, so the query reads the state");
+            }
+        }
+        Ok(sqlite::state(&self.rt, id).await?)
+    }
+
     /// Drives the op of a message or a decision on the assistant run `id`.
     ///
     /// The owner can stop the op in an editor while it runs. Its later
@@ -1985,6 +2037,13 @@ impl Daemon {
             | Request::SetMetaskill { .. }
             | Request::DecideMetaskillEdit { .. }
             | Request::CompareSkillModes) => Box::pin(self.skills_request(request)).await,
+            request @ (Request::MutantRuns { .. } | Request::OpenMutantBranch { .. }) => {
+                #[cfg(feature = "mutants")]
+                let response = self.mutants_request(request).await;
+                #[cfg(not(feature = "mutants"))]
+                let response = Ok(mutants::off(&request));
+                response
+            }
             request @ (Request::Patches
             | Request::OpenPatch { .. }
             | Request::DeclinePatch { .. }) => self.patches_request(request).await,
@@ -2028,7 +2087,7 @@ impl Daemon {
             | Request::PromptCasePut { .. }
             | Request::PromptCaseDelete { .. }
             | Request::PromptCaseDraft { .. }
-            | Request::PromptOptimize
+            | Request::PromptOptimize { .. }
             | Request::PromptRun { .. }) => Box::pin(self.prompt_request(request)).await,
             #[cfg(not(feature = "prompt-optimizer"))]
             Request::PromptCases => Ok(Response::Off {
@@ -2038,7 +2097,7 @@ impl Daemon {
             Request::PromptCasePut { .. }
             | Request::PromptCaseDelete { .. }
             | Request::PromptCaseDraft { .. }
-            | Request::PromptOptimize
+            | Request::PromptOptimize { .. }
             | Request::PromptRun { .. } => Ok(Response::Error {
                 message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
             }),
@@ -2271,7 +2330,7 @@ impl Daemon {
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
-        let before = sqlite::state(&self.rt, &id).await?;
+        let before = self.op_state(&id).await?;
         // A tick that ran first can bring news. Keep it before the op can
         // push it out of the window or wait for a decision.
         if let Some(state) = &before {
@@ -2344,7 +2403,7 @@ impl Daemon {
             }
             return Ok(Response::Waiting { approval });
         }
-        let state = sqlite::state(&self.rt, &id).await?;
+        let state = self.op_state(&id).await?;
         #[cfg(feature = "gate")]
         self.record_loads(&routed, state.as_ref(), &inbound.text);
         // The proposals of this op get their marks before any answer.
@@ -2828,7 +2887,7 @@ impl Daemon {
         // A tick ran: the booked wakes up to its time are done, and the
         // tick log gets a row.
         #[cfg(any(feature = "followups", feature = "self-debug"))]
-        if let Some((due, kind)) = wake.ran(now, ticks)
+        if let Some((due, kind, booked)) = wake.ran(now, ticks)
             && let Some(stores) = self.kit.stores.as_ref()
         {
             // The reflection ran, so its pass waits no more. The precheck
@@ -2837,15 +2896,26 @@ impl Daemon {
             if kind == crate::wake::Kind::Reflection {
                 self.kit.pending_pass.take();
             }
+            // A tick ends the booked wakes only when its arm held one. A
+            // reload can change `[tools] plans` while the tick runs, so the
+            // arm decides, not the config.
             #[cfg(feature = "followups")]
-            let finished = {
-                let finished = stores.finish_wakes(due.as_millisecond())?;
-                wake.set_followup(next_wake(stores)?, now);
-                finished
+            let finished = if booked {
+                stores.finish_wakes(due.as_millisecond())?
+            } else {
+                0
             };
+            // The plan holds a booked wake only with plans on.
+            #[cfg(feature = "followups")]
+            if self.kit.config.tools.plans {
+                wake.set_followup(next_wake(stores)?, now);
+            }
             // With no booked wakes, a tick ends none.
             #[cfg(not(feature = "followups"))]
-            let finished = 0;
+            let finished = {
+                let _ = booked;
+                0
+            };
             #[cfg(feature = "self-debug")]
             {
                 #[cfg(feature = "heartbeat")]
@@ -2944,6 +3014,8 @@ impl Daemon {
 
     /// Reads the next booked wake into the plan, when a wake tool changed
     /// the wakes, a reload made a new plan, or the daemon just started.
+    /// With `[tools] plans` off, the plan holds no booked wake. The wakes
+    /// stay in the store until the owner turns plans on again.
     ///
     /// # Errors
     ///
@@ -2957,15 +3029,15 @@ impl Daemon {
         {
             return Ok(());
         }
-        let Some(stores) = self
+        let next = match self
             .kit
             .stores
             .as_ref()
             .filter(|_| self.kit.config.tools.plans)
-        else {
-            return Ok(());
+        {
+            Some(stores) => next_wake(stores)?,
+            None => None,
         };
-        let next = next_wake(stores)?;
         if next.is_none() && self.wake.is_none() {
             return Ok(());
         }
@@ -4586,6 +4658,8 @@ async fn serve(
     tasks.extend(daemon.start_skill_evals());
     #[cfg(feature = "prompt-optimizer")]
     tasks.extend(daemon.start_prompt_evals());
+    #[cfg(feature = "mutants")]
+    tasks.extend(daemon.start_mutants());
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
@@ -4997,8 +5071,11 @@ async fn serve_connection(
         };
         return write_line(&mut write, &refused).await;
     }
-    let limit = u64::try_from(MAX_REQUEST_BYTES).unwrap_or(u64::MAX);
-    let mut reader = BufReader::new(read.take(limit + 1));
+    // Only the owner sends an editor answer, which can hold a whole file
+    // (issue #305). So only the owner gets the larger read limit.
+    let owner = sends_answers(reads, uid);
+    let limit = request_size::read_limit(owner);
+    let mut reader = BufReader::new(read.take(u64::try_from(limit).unwrap_or(u64::MAX) + 1));
     // The line is bytes, not text. The cap can cut a character in two, and
     // a caller can send bytes that are not UTF-8. Each one gets an answer.
     let mut line = Vec::new();
@@ -5006,12 +5083,11 @@ async fn serve_connection(
         .read_until(b'\n', &mut line)
         .await
         .context("reading the request")?;
-    let response = if line.len() > MAX_REQUEST_BYTES {
-        Response::Error {
-            message: too_long(),
-        }
-    } else {
-        match serde_json::from_slice::<Request>(&line) {
+    // A line above the read limit is cut, so it is not parsed.
+    let parsed = (line.len() <= limit).then(|| serde_json::from_slice::<Request>(&line));
+    let answer = matches!(parsed, Some(Ok(ref request)) if is_editor_answer(request));
+    let response = match parsed {
+        Some(parsed) if request_size::admits(line.len(), owner, answer) => match parsed {
             Ok(Request::ChatStream { message_id, text }) => {
                 let request = Request::Chat {
                     message_id: message_id.clone(),
@@ -5078,9 +5154,43 @@ async fn serve_connection(
             Err(error) => Response::Error {
                 message: format!("the request is not valid: {error}"),
             },
-        }
+        },
+        // The text gives the limit that the line broke.
+        None => Response::Error {
+            message: too_long_for(limit),
+        },
+        Some(_) => Response::Error {
+            message: too_long(),
+        },
     };
     write_line(&mut write, &response).await
+}
+
+/// Whether `uid` may send an `editor_answer`: the owner. Before the first
+/// view, no caller may.
+#[cfg(feature = "acp")]
+fn sends_answers(reads: &Reads, uid: u32) -> bool {
+    reads.owner_uid() == Some(uid)
+}
+
+/// A build without `acp` takes no `editor_answer`.
+#[cfg(not(feature = "acp"))]
+const fn sends_answers(_reads: &Reads, _uid: u32) -> bool {
+    false
+}
+
+/// Whether `request` is an `editor_answer`, which may pass the small
+/// limit of a request line.
+const fn is_editor_answer(request: &Request) -> bool {
+    #[cfg(feature = "acp")]
+    {
+        matches!(request, Request::EditorAnswer { .. })
+    }
+    #[cfg(not(feature = "acp"))]
+    {
+        let _ = request;
+        false
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -5125,6 +5235,7 @@ mod one_shot;
 #[cfg(feature = "skills")]
 mod task_skills;
 pub use reads::Reads;
+mod mutants;
 mod patches;
 #[cfg(feature = "plans")]
 mod plans;
@@ -5289,6 +5400,7 @@ mod tests {
     use littleguy_models::OfflineModel;
 
     use super::*;
+    use crate::protocol::MAX_REQUEST_BYTES;
 
     const UID: u32 = 1000;
 
@@ -5388,6 +5500,69 @@ mod tests {
         );
         assert_eq!(model.calls(), 1);
         assert_eq!(daemon.assistant().as_str(), "assistant/mark");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_daemon_leaves_no_wal_after_an_op() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("m-1", "hello")).await;
+        // The op read its state over the reader, so the reader holds a
+        // connection now.
+        let mut wal = db.clone().into_os_string();
+        wal.push("-wal");
+        assert!(Path::new(&wal).exists(), "the runtime writes a WAL");
+        drop(daemon);
+        assert!(!Path::new(&wal).exists(), "the runtime closes last");
+    }
+
+    /// Checks that the state an op reads is the state of the runtime query.
+    async fn same_state(daemon: &mut Daemon) {
+        let id = daemon.assistant().clone();
+        let read = daemon.op_state(&id).await.unwrap();
+        let engine = sqlite::state(&daemon.rt, &id).await.unwrap();
+        assert!(read.is_some(), "the run has a state");
+        assert!(
+            matches!(
+                reads::committed_state(&daemon.state_reader, &daemon.kit.runtime, &id),
+                Ok(reads::Committed::State(_))
+            ),
+            "the snapshot gives the state, so the op replays no run"
+        );
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&engine).unwrap(),
+            "the op reads the state that the query gives"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_op_reads_the_state_that_the_runtime_gives() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        let id = daemon.assistant().clone();
+        assert!(
+            daemon.op_state(&id).await.unwrap().is_none(),
+            "no run, no state"
+        );
+        for n in 0..3 {
+            daemon
+                .handle_request(UID, request(&format!("m-{n}"), &format!("hello {n}")))
+                .await;
+            same_state(&mut daemon).await;
+        }
+        // A tick drives the run between two ops.
+        daemon.tick().await.unwrap();
+        same_state(&mut daemon).await;
+        // A clear ends the conversation, and the next op starts a new one.
+        daemon.handle_request(UID, Request::NewConversation).await;
+        same_state(&mut daemon).await;
+        daemon
+            .handle_request(UID, request("m-9", "hello again"))
+            .await;
+        same_state(&mut daemon).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5559,6 +5734,46 @@ mod tests {
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the history"
         );
+    }
+
+    #[cfg(feature = "history-find")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_find_folds_the_letters_of_each_script_through_the_sift() {
+        // Issue #287. SQLite `lower` folds only ASCII, so the sift must not
+        // drop these rows.
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon
+            .handle_request(UID, request("cli-1-1", "ÉCOLE de musique"))
+            .await;
+        daemon
+            .handle_request(UID, request("cli-2-1", "un cafe\u{301} au \u{212A}iosk"))
+            .await;
+        daemon
+            .handle_request(UID, request("cli-3-1", "日本語"))
+            .await;
+        let cases: [(&str, &[&str]); 5] = [
+            ("école", &["ÉCOLE"]),
+            ("caf\u{e9}", &["caf\u{e9}"]),
+            ("cafe", &[]),
+            ("kiosk", &["Kiosk"]),
+            ("日本", &["日本"]),
+        ];
+        for (words, want) in cases {
+            let Response::FoundPast { hits, .. } = daemon
+                .handle_request(
+                    UID,
+                    Request::FindPast {
+                        words: words.to_owned(),
+                    },
+                )
+                .await
+            else {
+                panic!("a find");
+            };
+            let got: Vec<&str> = hits.iter().map(|hit| hit.snippet.hit.as_str()).collect();
+            assert_eq!(got, want, "{words}");
+        }
     }
 
     #[cfg(feature = "history-find")]
@@ -6251,7 +6466,9 @@ mod tests {
             let wait = crate::client::DAEMON_START_WAIT;
             // Issue #126: the daemon answers and closes before it reads a
             // large line. The client still gets the reason.
-            let huge = crate::client::exchange(&socket, &vec![b'x'; 1 << 20], wait).await;
+            // The line passes the read limit of the owner too (issue #305).
+            let huge_len = littleguy_core::request_size::MAX_ANSWER_BYTES + (1 << 20);
+            let huge = crate::client::exchange(&socket, &vec![b'x'; huge_len], wait).await;
             // The cap cuts a character in two. The daemon still answers.
             let mut cut = vec![b'x'; MAX_REQUEST_BYTES];
             cut.extend("é".repeat(1 << 18).bytes());
@@ -6285,7 +6502,16 @@ mod tests {
             "{too_long:?}"
         );
         let too_long = Ok(too_long);
-        assert_eq!(huge.map_err(|e| format!("{e:#}")), too_long, "a huge line");
+        // Only a build with `acp` gives the owner the large read limit.
+        let read_limit = littleguy_core::request_size::read_limit(cfg!(feature = "acp"));
+        let above_read = Ok(Response::Error {
+            message: crate::protocol::too_long_for(read_limit),
+        });
+        assert_eq!(
+            huge.map_err(|e| format!("{e:#}")),
+            above_read,
+            "a huge line"
+        );
         assert_eq!(
             cut.map_err(|e| format!("{e:#}")),
             too_long,
@@ -11777,6 +12003,8 @@ mod tests {
     // follow-ups.
     #[cfg(all(feature = "jobs", feature = "scripts", feature = "followups"))]
     mod jobs;
+    #[cfg(feature = "mutants")]
+    mod mutants;
     mod one_shot;
     #[cfg(feature = "patches")]
     mod patches;

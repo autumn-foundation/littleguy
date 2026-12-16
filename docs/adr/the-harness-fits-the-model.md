@@ -133,11 +133,15 @@ Built 2026-12-12, after the design merged.
   signed Claude turn replays after the bytes it was signed after. Each
   block stays in the window of the op.
 - The engine does not count the blocks, because they are not in its
-  history. So with the plan on, the engine gets a cap 5% smaller than the
-  cap of the model, and the blocks and save hints of one request stop at
-  that 5%. A plan that a block showed in full shows again in one short
-  line, until it changes. A long op then spends a few dozen bytes a
-  round, and a request with its blocks stays under the cap of the model.
+  history. So with the plan on, the engine gets a smaller cap. The
+  difference has two parts: 5% of the model cap for the blocks, and the
+  room for the largest save hint. The blocks of one request stop at that
+  5%. So the hint fits after them (issue 326). A cap under about
+  9.4 KB gets the share alone, so the engine keeps at least half of
+  each cap. A plan that a block showed in full shows again in one
+  short line, until it changes. A long op then spends a few dozen bytes
+  a round, and a request with its blocks and its hint stays under the
+  cap of the model.
 - The wrapper keeps no state. It reads the newest valid `update_plan`
   call (also one sent through `execute_tool` of the catalog), or the plan
   section of the restored notes.

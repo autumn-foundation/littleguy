@@ -785,7 +785,9 @@ fn the_process_backend_does_not_open_off_linux() {
 #[test]
 fn the_process_backend_opens_with_the_development_policy() {
     let settings = sandbox_config(None, 60).sandbox.unwrap();
-    let runtime = crate::sandbox::runtime(&settings, &[]).unwrap();
+    let runtime =
+        crate::sandbox::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+            .unwrap();
     assert_eq!(runtime.isolation(), IsolationLevel::Process);
     assert_eq!(
         runtime.policy().network,
@@ -1827,7 +1829,12 @@ async fn the_host_backend_runs_code_in_its_work_dir_after_outside_text() {
         limits: littleguy_core::SandboxLimits::default(),
         env: littleguy_core::RunEnv::default(),
     });
-    let runtime = crate::sandbox::runtime(config.sandbox.as_ref().unwrap(), &[]).unwrap();
+    let runtime = crate::sandbox::runtime(
+        config.sandbox.as_ref().unwrap(),
+        &[],
+        &crate::sandbox::ToolchainWatch::default(),
+    )
+    .unwrap();
     let page = Page::outside("page");
     let extras = Extras {
         sandbox: Some(runtime),
@@ -2037,6 +2044,7 @@ fn coding_config(on: bool) -> Config {
         env: littleguy_core::RunEnv::default(),
     });
     config.projects = Some(littleguy_core::ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example/git"),
         tools: littleguy_core::ProjectTools::Typed,

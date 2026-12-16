@@ -83,7 +83,7 @@ disk = []
 # and a context reset keeps it (ADR `the-harness-fits-the-model`).
 op-plan = []
 # Every integration.
-full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "durability"]
+full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "durability"]
 # Discord direct messages over the gateway.
 discord = ["littleguy-channels/discord"]
 # Slack direct messages over Socket Mode, or over the Events API as a hook.
@@ -152,9 +152,10 @@ memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # too, dropped after the task (ADR `a-metaskill-writes-the-skill`).
 skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
 # `lg ahead` and the Ahead page: one list of what wakes the assistant
-# next, the booked wakes, the goal checks, the brief slots and the armed
-# heartbeat, and whether that heartbeat spends a model call (ADR
-# `the-owner-looks-ahead`). It reads the stores of `plans` and `followups`.
+# next, the booked wakes, the goal checks, the brief slots, the memory pass
+# and the armed heartbeat, and whether that heartbeat spends a model call
+# (ADR `the-owner-looks-ahead`). It reads the stores of `plans` and
+# `followups`.
 ahead = ["plans", "followups"]
 # `lg ahead --ics` and the calendar link of the Ahead page: the Ahead list
 # as an iCalendar file, one event for each wake, so a calendar shows what
@@ -356,6 +357,10 @@ patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # issues of each project (ADR `an-agent-files-issues`). Needs `patches`
 # for its edit kernel.
 projects = ["patches"]
+# `[projects.mutants]`: a pushed branch that changes tests runs the mutant
+# gate, and `open_pr` waits for its verdict (ADR `a-test-proves-its-kills`).
+# The runner runs `cargo mutants` on the `host` backend. Needs `projects`.
+mutants = ["projects", "jobs", "host-code", "littleguy-stores/mutants"]
 # `[durability]`: the memory, the episodes, the approvals, the refine
 # overlays and the OAuth connections live in a tenant database. It ships
 # with the runtime to a directory or an S3-compatible store, and comes

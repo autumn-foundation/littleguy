@@ -177,6 +177,14 @@ impl Live {
         })
     }
 
+    /// Whether an editor sent the message of the op of `run_id`, also an
+    /// editor that lends no folder.
+    #[cfg(feature = "acp")]
+    pub fn sent_by_editor(&self, run_id: &str) -> bool {
+        self.with_reader(run_id, |reader| reader.tools.then_some(()))
+            .is_some()
+    }
+
     /// A new editor call id, and the receiver of its answer.
     #[cfg(feature = "acp")]
     pub fn ask(

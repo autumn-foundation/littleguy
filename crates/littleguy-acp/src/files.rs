@@ -33,9 +33,12 @@ pub const ALLOW: &str = "allow";
 /// The option id that refuses the edits.
 pub const REJECT: &str = "reject";
 
-/// How long a command may run. Then the bridge kills it. The daemon waits
-/// longer, so the owner has time to decide first.
-pub const RUN_LIMIT: std::time::Duration = std::time::Duration::from_mins(10);
+/// How long a command may run. Then the bridge kills it.
+///
+/// The daemon waits longer, so the owner has time to decide first. The
+/// permission and the run together end before the engine gives up on the
+/// tool call.
+pub const RUN_LIMIT: std::time::Duration = std::time::Duration::from_mins(4);
 
 /// The most bytes of output that the editor keeps for the assistant.
 pub const OUTPUT_LIMIT: u64 = 256 * 1024;
@@ -108,9 +111,20 @@ pub fn inside(root: &Path, path: &Path) -> bool {
     false
 }
 
-/// How long the owner may take to allow an edit. It is shorter than the
-/// wait of the tool, so an edit never lands after the tool gave up.
-pub const PERMISSION_LIMIT: Duration = Duration::from_mins(10);
+/// How long the owner may take to allow an edit or a command. No answer
+/// in time counts as a refusal.
+pub const PERMISSION_LIMIT: Duration = Duration::from_mins(4);
+
+/// How long an edit may take from its call to its first write.
+///
+/// It covers the permission, then the check that no file changed. It is
+/// shorter than the wait of the tool, so an edit never lands after the
+/// tool gave up.
+pub const WRITE_LIMIT: Duration = Duration::from_mins(5);
+
+/// Why an edit that got to its window end wrote nothing.
+const LATE: &str = "the edit took too long before its write, so no file changed. Read the files \
+                    again and redo the edit";
 
 /// The update that shows `diffs` on the tool call `tool_call`.
 fn diffs(session: &str, tool_call: &str, files: &[(PathBuf, &FileWrite)]) -> serde_json::Value {
@@ -406,6 +420,7 @@ async fn write(
             ));
         }
     }
+    let deadline = tokio::time::Instant::now() + WRITE_LIMIT;
     peer.notify("session/update", diffs(session, tool_call, &full));
     if mode == Mode::Ask {
         let asked = tokio::time::timeout(
@@ -420,8 +435,10 @@ async fn write(
             Ok(Err(error)) => return failed(error.message),
         }
     }
-    if let Err(answer) = unchanged(peer, session, &full).await {
-        return answer;
+    match tokio::time::timeout_at(deadline, unchanged(peer, session, &full)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(answer)) => return answer,
+        Err(_) => return failed(LATE),
     }
     for (done, (path, file)) in full.iter().enumerate() {
         if let Err(error) = put(peer, session, path, &file.new).await {

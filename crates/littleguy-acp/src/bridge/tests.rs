@@ -1278,3 +1278,66 @@ async fn a_stalled_stop_does_not_hold_the_cancel() {
     assert_eq!(done["result"]["stopReason"], "cancelled");
     assert!(matches!(script.seen()[1], Request::EditorStop { .. }));
 }
+
+/// Issue 318: an allow that comes late leaves too little of the wait of
+/// the tool. The check after the allow ends with the write window, and no
+/// file changes.
+#[tokio::test(start_paused = true)]
+async fn an_edit_writes_nothing_after_its_window() {
+    use crate::files::WRITE_LIMIT;
+    use crate::wire::{EditorAnswer, EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let write = editor_call(EditorOp::Write {
+        files: vec![FileWrite {
+            path: String::from("a.rs"),
+            old: Some(String::from("x\n")),
+            new: String::from("y\n"),
+        }],
+    });
+    let script = Script::default()
+        .stream(vec![write, Line::Response(reply("Late."))])
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "edit a.rs").await;
+    let ask = editor.asked("session/request_permission").await;
+    editor
+        .answer(
+            &ask,
+            json!({"outcome": {"outcome": "selected", "optionId": "allow"}}),
+        )
+        .await;
+    // The editor does not answer the check, and the window ends.
+    editor.asked("fs/read_text_file").await;
+    tokio::time::sleep(WRITE_LIMIT).await;
+    let (_, before) = editor.until(id).await;
+    assert!(
+        before.iter().all(|m| m["method"] != "fs/write_text_file"),
+        "{before:?}"
+    );
+    match answers(&script).as_slice() {
+        [EditorAnswer::Failed { message }] => {
+            assert!(message.contains("no file changed"), "{message}");
+        }
+        other => panic!("not a failure: {other:?}"),
+    }
+}
+
+/// An empty prompt starts no op: the model gets no empty owner turn.
+#[tokio::test]
+async fn an_empty_prompt_starts_no_op() {
+    let script = Script::default();
+    let mut editor = start(script.clone());
+    let session = editor.session().await;
+    for prompt in [json!([]), json!([{"type": "text", "text": " \n"}])] {
+        let id = editor
+            .ask(
+                "session/prompt",
+                json!({"sessionId": session, "prompt": prompt}),
+            )
+            .await;
+        let (done, _) = editor.until(id).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    }
+    assert_eq!(script.seen(), Vec::new());
+}

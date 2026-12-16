@@ -692,3 +692,29 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
         assert!(result.contains("stopped this op"), "{result}");
     }
 }
+
+/// Issue 317: the bridge closes its write side once it sent its request,
+/// and it reads on. That is no hang-up. When the bridge goes, its reader
+/// goes too, so each editor call of the op ends at once.
+#[tokio::test]
+async fn a_bridge_that_goes_takes_its_reader_with_it() {
+    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let (_read, mut write) = ours.into_split();
+    let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
+    let (reply, answer) = oneshot::channel();
+    let relayed = tokio::spawn(async move { relay(answer, taken, &mut write).await });
+    let (their_read, their_write) = theirs.into_split();
+    drop(their_write);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pieces.is_closed(), "a closed write side is no hang-up");
+    drop(their_read);
+    tokio::time::timeout(Duration::from_secs(5), pieces.closed())
+        .await
+        .expect("the reader goes with the bridge");
+    reply.send(Response::Answered).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), relayed)
+        .await
+        .expect("the relay ends with the answer")
+        .unwrap()
+        .ok();
+}

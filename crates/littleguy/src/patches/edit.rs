@@ -129,6 +129,38 @@ pub enum EditError {
     NoChange,
 }
 
+impl EditError {
+    /// The error with `f` of each path that it names.
+    #[must_use]
+    pub fn map_path(self, f: impl FnOnce(&str) -> String) -> Self {
+        match self {
+            Self::Path { index, path } => Self::Path {
+                index,
+                path: f(&path),
+            },
+            Self::Missing { index, path } => Self::Missing {
+                index,
+                path: f(&path),
+            },
+            Self::Exists { index, path } => Self::Exists {
+                index,
+                path: f(&path),
+            },
+            Self::Binary { index, path } => Self::Binary {
+                index,
+                path: f(&path),
+            },
+            Self::Matches { index, path, found } => Self::Matches {
+                index,
+                path: f(&path),
+                found,
+            },
+            other
+            @ (Self::Empty | Self::Delete { .. } | Self::EmptyOld { .. } | Self::NoChange) => other,
+        }
+    }
+}
+
 /// A file at the base: its text, or `None` when it does not exist. A file
 /// that is not UTF-8 text is `Some(Err(()))`.
 pub type BaseFile = Option<Result<String, ()>>;

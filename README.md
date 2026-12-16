@@ -1363,11 +1363,12 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   in a terminal of the editor, in the folder of the session, and the
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each
-  mode. The bridge stops a command after 10 minutes. It is off by
+  mode. The bridge stops a command after 4 minutes. It is off by
   default, and an editor that offers no terminal never gets one.
 - **Modes.** In `Ask` mode, the default, each edit shows its diff and
-  waits for your permission in the editor. In `Edit` mode, edits go at
-  once, and the editor still shows each diff for review.
+  waits for your permission in the editor. No answer in 4 minutes counts
+  as a refusal. In `Edit` mode, edits go at once, and the editor still
+  shows each diff for review.
 - **MCP servers.** The MCP servers of the editor are not used: the tools
   of the assistant come from its own config.
 

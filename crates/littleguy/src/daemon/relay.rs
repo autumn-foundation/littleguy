@@ -10,7 +10,9 @@ use std::sync::Arc;
 use littleguy_channels::{DmMessage, RelayApi, Service};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{ChatFailure, Daemon, Handle, Job, Press, Sent, decide_press, gate, try_deliver};
+use super::{
+    ChatFailure, Daemon, Handle, HookStatus, Job, Press, Sent, decide_press, gate, try_deliver,
+};
 use crate::chats::Chats;
 
 /// Gives the chat clients of `daemon` the relay `api`.
@@ -52,15 +54,15 @@ impl RelayInbox {
         try_deliver(&self.chats, &self.jobs, service, message, true).await
     }
 
-    /// Decides one button press on `service`. `None` means the daemon
-    /// stopped.
+    /// Decides one button press on `service`. Returns the answer and the
+    /// status after the press. `None` means the daemon stopped.
     pub async fn press(
         &self,
         service: Service,
         user_id: String,
         custom_id: String,
         channel_id: String,
-    ) -> Option<RelayAnswer> {
+    ) -> Option<(RelayAnswer, HookStatus)> {
         let press = Press {
             service,
             user_id,
@@ -68,20 +70,28 @@ impl RelayInbox {
             channel_id,
         };
         let answer = decide_press(&self.jobs, press).await?;
-        // The job loop runs one job at a time. So the answer to the next
-        // job comes after the press job resumed the approved run and sent
-        // its replies. The hook stays open until then, which keeps the
-        // Sprite awake for the resumed work.
-        let (reply, settled) = oneshot::channel();
-        self.jobs
-            .send(Sent::from(Job::Cursors { service, reply }))
-            .await
-            .ok()?;
-        settled.await.ok()?;
-        Some(match answer {
+        // The job loop runs one job at a time. So the status comes after
+        // the press job resumed the approved run and sent its replies. The
+        // hook stays open until then, which keeps the Sprite awake for the
+        // resumed work.
+        let status = self.status().await?;
+        let answer = match answer {
             gate::PressAnswer::Update(text) => RelayAnswer::Update(text),
             gate::PressAnswer::Private(text) => RelayAnswer::Private(text),
-        })
+        };
+        Some((answer, status))
+    }
+
+    /// The next wake and the waiting counts, after the jobs that wait now.
+    /// zerg wakes the Sprite at the next wake, such as the next try of a
+    /// kept answer. `None` means the daemon stopped.
+    pub async fn status(&self) -> Option<HookStatus> {
+        let (reply, status) = oneshot::channel();
+        self.jobs
+            .send(Sent::from(Job::Status { reply }))
+            .await
+            .ok()?;
+        status.await.ok()
     }
 }
 

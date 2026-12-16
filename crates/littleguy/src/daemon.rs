@@ -1604,6 +1604,7 @@ impl Daemon {
             owner_uid: self.owner_uid,
             next_wake_kind: self.next_wake_kind(next_wake_ms),
             next_wake_ms,
+            next_answer_ms: self.next_answer_ms(),
             #[cfg(feature = "ahead")]
             armed_beat_ms: self.armed_beat_ms(),
             waiting_kinds: self.waiting_kinds(),
@@ -3279,6 +3280,13 @@ impl Daemon {
         })
     }
 
+    /// When the daemon needs a tick next, in epoch milliseconds: the next
+    /// wake of the runtime, or the next try of a kept answer (ADR
+    /// `a-lost-answer-goes-out-again`), whichever is first.
+    fn next_tick_ms(&self) -> Option<i64> {
+        earlier(self.next_wake_ms(), self.next_answer_ms())
+    }
+
     /// The kind of the wake at `next_ms`, when the armed wake is due then
     /// (ADR `the-next-wake-names-its-kind`). Another timer of the engine,
     /// such as a schedule slot, has no kind here.
@@ -3352,7 +3360,7 @@ impl Daemon {
     /// What a hook answer says about this daemon.
     #[must_use]
     pub fn hook_status(&self) -> HookStatus {
-        let next_wake_ms = self.next_wake_ms();
+        let next_wake_ms = self.next_tick_ms();
         HookStatus {
             next_wake_kind: self.next_wake_kind(next_wake_ms),
             next_wake_ms,
@@ -3540,6 +3548,21 @@ impl Daemon {
     ///
     /// Returns an error when the runtime cannot drive the run.
     pub async fn tick(&mut self) -> Result<()> {
+        let ticked = Box::pin(self.tick_runs()).await;
+        // A failed step stops the tick before its release. The kept answers
+        // still go, so a broken run does not hold them.
+        if ticked.is_err() {
+            self.send_kept_answers().await;
+        }
+        ticked
+    }
+
+    /// The steps of [`Self::tick`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot drive the run.
+    async fn tick_runs(&mut self) -> Result<()> {
         self.know_marks().await?;
         #[cfg(feature = "council")]
         let started = (self.clock)();
@@ -3577,6 +3600,7 @@ impl Daemon {
         // A wait can start or end without a message: a brief tick asks, or
         // a deadline passes.
         self.settle(run.as_ref(), None).await?;
+        // The release sends the kept answers first.
         self.release_held().await;
         // The proposals of the ops of this tick get their marks, and then
         // the council decides one that is clean.
@@ -3851,6 +3875,14 @@ impl From<Job> for Sent {
     }
 }
 
+/// The earlier of two times. A missing time does not count.
+fn earlier(one: Option<i64>, other: Option<i64>) -> Option<i64> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.min(other)),
+        (one, other) => one.or(other),
+    }
+}
+
 /// What a tick from outside did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticked {
@@ -3863,9 +3895,10 @@ pub struct Ticked {
 /// What each hook answer says about a daemon.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HookStatus {
-    /// When the runtime wakes next, in epoch milliseconds: the first
-    /// unfired timer or schedule slot (autumn-harvest #2650). A host that
-    /// sleeps needs a tick from outside then.
+    /// When the daemon needs a tick next, in epoch milliseconds: the first
+    /// unfired timer or schedule slot (autumn-harvest #2650), or the next
+    /// try of a kept answer. A host that sleeps needs a tick from outside
+    /// then.
     pub next_wake_ms: Option<i64>,
     /// The kind of that wake, when the armed wake is due then: `heartbeat`,
     /// `brief`, `reflection` or `follow-up` (ADR
@@ -9494,6 +9527,15 @@ mod tests {
             .unwrap()
             .and_then(|state| state.next_heartbeat_ms);
         assert_eq!(booked, None, "no plan, no tick");
+    }
+
+    #[test]
+    fn the_next_tick_is_the_earlier_of_two_times() {
+        assert_eq!(earlier(Some(5), Some(3)), Some(3));
+        assert_eq!(earlier(Some(3), Some(5)), Some(3));
+        assert_eq!(earlier(None, Some(5)), Some(5));
+        assert_eq!(earlier(Some(5), None), Some(5));
+        assert_eq!(earlier(None, None), None);
     }
 
     #[cfg(any(feature = "discord", feature = "sandbox"))]

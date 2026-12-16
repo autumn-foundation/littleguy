@@ -56,4 +56,12 @@ that the running `lg` refuses.
   required key with a default. The other fails on a required key that
   a test config leaves out. A third test fails when no test config holds
   a section with a required key.
+- When the parse bounds a number key, its raw field sets the same bound
+  with `schemars(range)`. Use the constant of the parse where one
+  exists. A test writes each bound of the schema into a config. The
+  parse must take the bound and refuse one step past it (issue 171). A
+  rule across two keys, such as `soft_percent` under `at_percent`, is
+  not in the schema. The test sets the other key, and a comment names
+  the rule. A derive cannot bound the value of a map, such as
+  `[permissions.caps]`. `config::schema` sets that bound.
 - `littleguy-core` depends on `schemars`.

@@ -8,11 +8,14 @@ use vstd::prelude::*;
 
 pub mod addr;
 pub mod ahead;
+pub mod answer_retry;
 pub mod argv;
 pub mod build_sweep;
 pub mod as_of;
 pub mod batch_wait;
+pub mod branch_topic;
 pub mod brief_wait;
+pub mod byte_cut;
 pub mod catalog;
 pub mod code_text;
 pub mod colleague;

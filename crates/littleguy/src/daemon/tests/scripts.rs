@@ -533,6 +533,109 @@ async fn the_owner_adds_and_retires_a_script_through_the_socket() {
     assert_eq!(scripts, []);
 }
 
+/// Issue 202: the repro of the report, through the socket. The owner
+/// reads a draft, then an add writes a script of its name. The press of
+/// the old page is refused, and the added script stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_read_before_an_add_of_its_name_is_not_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(EchoBackend::default());
+    let mut config = scripts_config(dir.path());
+    config.skills.vet.on = false;
+    let mut daemon = open_scripted(
+        dir.path(),
+        &config,
+        &backend,
+        Arc::new(MemoryModel::default()),
+    );
+    daemon.handle_request(UID, request("p-1", PROPOSE)).await;
+    let Response::Scripts { drafts, .. } = daemon.handle_request(UID, Request::Scripts).await
+    else {
+        panic!("not a listing");
+    };
+    assert!(!drafts[0].revises);
+    let read = drafts[0].clone();
+    let add = Request::AddScript {
+        name: String::from("walk-repo"),
+        runtime: String::from("sh"),
+        description: String::from("The owner's walk."),
+        code: String::from("echo mine\n"),
+        replace: None,
+    };
+    let Response::Scripts { drafts, .. } = daemon.handle_request(UID, add).await else {
+        panic!("not added");
+    };
+    assert!(drafts[0].revises);
+    assert_ne!(drafts[0].digest, read.digest);
+    let stale = Request::AcceptScript {
+        id: read.id,
+        digest: read.digest,
+        clear_flags: Vec::new(),
+    };
+    let Response::Error { message } = daemon.handle_request(UID, stale).await else {
+        panic!("an accept of the old page went through");
+    };
+    // The assert prints no response text: a response can hold a secret.
+    assert!(
+        message.contains("changed since you read it"),
+        "the refusal must say that the draft changed"
+    );
+    let Response::Scripts { scripts, .. } = daemon.handle_request(UID, Request::Scripts).await
+    else {
+        panic!("not a listing");
+    };
+    assert_eq!(scripts[0].description, "The owner's walk.");
+}
+
+/// Issue 202: the council accepts a draft that revises a script, with the
+/// digest of the script as it is now.
+#[cfg(feature = "council")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_council_accepts_a_draft_that_revises_a_script() {
+    use std::sync::atomic::Ordering;
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(EchoBackend::default());
+    let mut config = scripts_config(dir.path());
+    config.council = Some(littleguy_core::CouncilConfig {
+        accept: vec![littleguy_core::CouncilAccepts::Scripts],
+        members: 1,
+        charter: None,
+        tainted: Vec::new(),
+        split: littleguy_core::CouncilSplit::Decline,
+    });
+    config.skills.vet.on = false;
+    let model = Arc::new(CouncilModel::default());
+    model.accept.store(true, Ordering::SeqCst);
+    let mut daemon = open_scripted(
+        dir.path(),
+        &config,
+        &backend,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+    );
+    let add = Request::AddScript {
+        name: String::from("walk-repo"),
+        runtime: String::from("sh"),
+        description: String::from("The owner's walk."),
+        code: String::from("echo mine\n"),
+        replace: None,
+    };
+    assert!(matches!(
+        daemon.handle_request(UID, add).await,
+        Response::Scripts { .. }
+    ));
+    daemon.handle_request(UID, request("p-1", PROPOSE)).await;
+    daemon.tick().await.unwrap();
+    let Response::Scripts {
+        scripts, drafts, ..
+    } = daemon.handle_request(UID, Request::Scripts).await
+    else {
+        panic!("not a listing");
+    };
+    assert_eq!(drafts, [], "the council accepted the draft");
+    assert_eq!(scripts.len(), 1);
+    assert_eq!(scripts[0].description, "Print each argument.");
+}
+
 /// Codex review of step 3b: an accept fills the sections of a draft again,
 /// but a filled body that the engine would refuse falls back to the body
 /// as drafted. So an accept never lands nothing, and a merge never

@@ -47,8 +47,9 @@ use crate::protocol::{Request, Response as Answer};
 /// that the host proxy takes for itself.
 pub const TOKEN_HEADER: &str = "x-lg-hook-token";
 
-/// The header of a hook answer that holds the next wake of the runtime, in
-/// epoch milliseconds. It is absent when nothing waits.
+/// The header of a hook answer that holds the next wake of the runtime, or
+/// the next try of a kept answer, in epoch milliseconds. It is absent when
+/// nothing waits.
 pub const NEXT_WAKE_HEADER: &str = "x-lg-next-wake";
 
 /// The header of a hook answer that holds the kind of the next wake:
@@ -417,7 +418,7 @@ fn stopping() -> Response {
 
 /// `response` with the next wake in [`NEXT_WAKE_HEADER`] and the waiting
 /// counts in [`WAITING_HEADER`].
-fn with_status(mut response: Response, status: HookStatus) -> Response {
+pub(super) fn with_status(mut response: Response, status: HookStatus) -> Response {
     if let Some(next) = status.next_wake_ms {
         response
             .headers_mut()

@@ -54,7 +54,7 @@ use camel_core::CamelContext;
 use harvest_camel::sqlite::{AppliedBatch, InboundBatch, SqliteDeadLetters, SqliteInbound};
 use harvest_camel::{CamelSource, HarvestBridge, check_route};
 use littleguy_core::{
-    CamelReply, CamelRoute, ChannelId, Inbound, MessageId, Route, Routing, SenderId,
+    CamelReply, CamelRoute, ChannelId, Inbound, MessageId, Route, Routing, SenderId, byte_cut,
     ids::MAX_ID_BYTES, route,
 };
 use tokio::sync::{mpsc, oneshot, watch};
@@ -142,10 +142,7 @@ fn agent_message_id(route_id: &str, message_id: &str) -> Result<MessageId, Mappi
         full
     } else {
         let hash = format!(":{:016x}", fnv1a(&full));
-        let mut end = MAX_ID_BYTES - hash.len();
-        while !full.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = byte_cut::fit(&full, MAX_ID_BYTES - hash.len());
         format!("{}{hash}", &full[..end])
     };
     MessageId::new(text).map_err(|error| MappingError::Deserialize(error.to_string()))
@@ -955,6 +952,20 @@ mod tests {
         assert!(a.as_str().len() <= MAX_ID_BYTES);
         assert_ne!(a, b);
         assert_eq!(a, agent_message_id("inbox", &long).unwrap(), "stable");
+    }
+
+    #[test]
+    fn a_long_id_that_is_not_ascii_is_an_error_not_a_panic() {
+        // Each "é" is 2 bytes. With a pad of 0 or 1, one cut falls on a
+        // character boundary and one falls inside an "é". An id holds only
+        // printable ASCII, so both are errors.
+        for pad in 0..2 {
+            let long = format!("{}{}", "p".repeat(pad), "é".repeat(200));
+            assert!(matches!(
+                agent_message_id("inbox", &long),
+                Err(MappingError::Deserialize(m)) if m.contains("printable ASCII")
+            ));
+        }
     }
 
     #[test]

@@ -23,7 +23,8 @@
 //! `camel` feature.
 //!
 //! The file also keeps each tool call that waits for an approval
-//! ([`approvals`]), and the goals and ideas of the assistant (`plans`,
+//! ([`approvals`]), the answers of approvals that did not go out yet
+//! ([`kept_answers`]), and the goals and ideas of the assistant (`plans`,
 //! with the `plans` feature).
 //!
 //! `RunLog`, with the `self-debug` feature, is the one reader of `lg.db` itself. It opens the file read
@@ -60,6 +61,7 @@ mod digest;
 pub mod fetch_log;
 pub mod gate_log;
 pub mod held;
+pub mod kept_answers;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
@@ -150,6 +152,14 @@ CREATE TABLE IF NOT EXISTS approvals (
     requester TEXT,
     verdict   TEXT,
     closed    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS kept_answers (
+    approval INTEGER PRIMARY KEY,
+    service  TEXT NOT NULL,
+    channel  TEXT NOT NULL,
+    text     TEXT NOT NULL,
+    tries    INTEGER NOT NULL DEFAULT 0,
+    next_ms  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ideas (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -659,6 +669,8 @@ impl From<rusqlite::Error> for StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
+/// `kept_answers` is not copied. Each send changes or deletes a row after
+/// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
 const TABLES: [&str; 39] = [
     "memory_scopes",
     "memory_edits",

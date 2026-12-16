@@ -361,6 +361,17 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "host-code",
         ),
         (config.model.batches(), "[model] batch", "batch"),
+        // A side model of a missing feature would apply nothing (issue 171).
+        (
+            config.model.council_name.is_some(),
+            "[model] council_name",
+            "council",
+        ),
+        (
+            config.model.reviewer_name.is_some(),
+            "[model] reviewer_name",
+            "auto-approve",
+        ),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
@@ -535,92 +546,105 @@ mod tests {
         check(&config).unwrap();
     }
 
+    /// Each config with a section that needs a feature: the config, the
+    /// name of the section in the error and the feature.
+    const SECTION_CASES: &[(&str, &str, &str)] = &[
+        (
+            "owner = \"mark\"\n[sandbox]\nbackend = \"process\"",
+            "[sandbox]",
+            "sandbox",
+        ),
+        (
+            "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true",
+            "backend = \"host\"",
+            "host-code",
+        ),
+        (
+            "owner = \"mark\"\n[[mcp.server]]\nid = \"m\"\ncommand = \"m\"",
+            "[[mcp.server]]",
+            "mcp",
+        ),
+        ("owner = \"mark\"\n[refine]", "[refine]", "refine"),
+        (
+            "owner = \"mark\"\n[model]\nbatch = \"unattended\"",
+            "[model] batch",
+            "batch",
+        ),
+        (
+            "owner = \"mark\"\n[model]\ncouncil_name = \"vendor/small\"",
+            "[model] council_name",
+            "council",
+        ),
+        (
+            "owner = \"mark\"\n[model]\nreviewer_name = \"vendor/judge\"",
+            "[model] reviewer_name",
+            "auto-approve",
+        ),
+        ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),
+        (
+            "owner = \"mark\"\n[skills]\ndir = \"/tmp/skills\"",
+            "[skills]",
+            "skills",
+        ),
+        ("owner = \"mark\"\n[council]", "[council]", "council"),
+        (
+            "owner = \"mark\"\n[compaction]",
+            "[compaction]",
+            "compaction",
+        ),
+        ("owner = \"mark\"\n[plan]", "[plan]", "op-plan"),
+        ("owner = \"mark\"\n[disk]", "[disk]", "disk"),
+        (
+            "owner = \"mark\"\n[research]\nmax_tokens_per_call = 1000",
+            "[research]",
+            "research",
+        ),
+        (
+            "owner = \"mark\"\n[[camel.route]]\nid = \"inbox\"\nfrom = \"file:/tmp/in\"",
+            "[[camel.route]]",
+            "camel",
+        ),
+        (
+            "owner = \"mark\"\n[[camel.route]]\nid = \"gh\"\nfrom = \"timer:gh?period=60000\"\n\
+             to = [\"san-mateo:github?path=/notifications\"]",
+            "san-mateo:",
+            "camel-san-mateo",
+        ),
+        (
+            "owner = \"mark\"\n[memory]\nbackend = \"aletheia\"",
+            "memory.backend",
+            "aletheia",
+        ),
+        (
+            "owner = \"mark\"\n[tools]\ncatalog = true",
+            "catalog = true",
+            "catalog",
+        ),
+        (
+            "owner = \"mark\"\n[tools]\ncatalog_keep = [\"run_log\"]",
+            "catalog_keep",
+            "catalog",
+        ),
+        (
+            "owner = \"mark\"\n[skills]\ncatalog = true",
+            "[skills] catalog = true",
+            "skill-catalog",
+        ),
+        (
+            "owner = \"mark\"\n[skills]\ncatalog_keep = [\"triage-inbox\"]",
+            "[skills] catalog_keep",
+            "skill-catalog",
+        ),
+        (
+            "owner = \"mark\"\n[gate]\nbackend = \"words\"",
+            "[gate]",
+            "gate",
+        ),
+    ];
+
     #[test]
     fn each_section_needs_its_feature() {
-        let cases = [
-            (
-                "owner = \"mark\"\n[sandbox]\nbackend = \"process\"",
-                "[sandbox]",
-                "sandbox",
-            ),
-            (
-                "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true",
-                "backend = \"host\"",
-                "host-code",
-            ),
-            (
-                "owner = \"mark\"\n[[mcp.server]]\nid = \"m\"\ncommand = \"m\"",
-                "[[mcp.server]]",
-                "mcp",
-            ),
-            ("owner = \"mark\"\n[refine]", "[refine]", "refine"),
-            (
-                "owner = \"mark\"\n[model]\nbatch = \"unattended\"",
-                "[model] batch",
-                "batch",
-            ),
-            ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),
-            (
-                "owner = \"mark\"\n[skills]\ndir = \"/tmp/skills\"",
-                "[skills]",
-                "skills",
-            ),
-            ("owner = \"mark\"\n[council]", "[council]", "council"),
-            (
-                "owner = \"mark\"\n[compaction]",
-                "[compaction]",
-                "compaction",
-            ),
-            ("owner = \"mark\"\n[plan]", "[plan]", "op-plan"),
-            ("owner = \"mark\"\n[disk]", "[disk]", "disk"),
-            (
-                "owner = \"mark\"\n[research]\nmax_tokens_per_call = 1000",
-                "[research]",
-                "research",
-            ),
-            (
-                "owner = \"mark\"\n[[camel.route]]\nid = \"inbox\"\nfrom = \"file:/tmp/in\"",
-                "[[camel.route]]",
-                "camel",
-            ),
-            (
-                "owner = \"mark\"\n[[camel.route]]\nid = \"gh\"\nfrom = \"timer:gh?period=60000\"\n\
-                 to = [\"san-mateo:github?path=/notifications\"]",
-                "san-mateo:",
-                "camel-san-mateo",
-            ),
-            (
-                "owner = \"mark\"\n[memory]\nbackend = \"aletheia\"",
-                "memory.backend",
-                "aletheia",
-            ),
-            (
-                "owner = \"mark\"\n[tools]\ncatalog = true",
-                "catalog = true",
-                "catalog",
-            ),
-            (
-                "owner = \"mark\"\n[tools]\ncatalog_keep = [\"run_log\"]",
-                "catalog_keep",
-                "catalog",
-            ),
-            (
-                "owner = \"mark\"\n[skills]\ncatalog = true",
-                "[skills] catalog = true",
-                "skill-catalog",
-            ),
-            (
-                "owner = \"mark\"\n[skills]\ncatalog_keep = [\"triage-inbox\"]",
-                "[skills] catalog_keep",
-                "skill-catalog",
-            ),
-            (
-                "owner = \"mark\"\n[gate]\nbackend = \"words\"",
-                "[gate]",
-                "gate",
-            ),
-        ];
-        for (text, section, feature) in cases {
+        for &(text, section, feature) in SECTION_CASES {
             let result = check(&parse(text));
             if has(feature) {
                 result.unwrap();

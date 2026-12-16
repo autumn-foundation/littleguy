@@ -1008,6 +1008,7 @@ struct RawDurability {
     /// Whether a missing tenant file comes back from the replica at start.
     restore_missing: Option<bool>,
     /// How much time of writes a lost volume can lose, in seconds.
+    #[schemars(range(min = 1))]
     rpo_secs: Option<u64>,
     /// Where the tenant database ships.
     replica: Option<RawReplica>,
@@ -1027,6 +1028,7 @@ struct RawOwnership {
     /// The id of this host: its Sprite name.
     host: String,
     /// The slot lease, in seconds: 3 to 3600.
+    #[schemars(range(min = 3, max = 3_600))]
     lease_secs: Option<u64>,
 }
 
@@ -1069,9 +1071,15 @@ fn durability(raw: RawDurability) -> Result<DurabilityConfig, ConfigError> {
     };
     let prefix = replica_prefix(raw_replica.prefix)?;
     let replica = match (raw_replica.path, raw_replica.s3) {
-        (Some(path), None) if !path.trim().is_empty() => Replica::Path(path.trim().into()),
+        (Some(path), None) if path.trim().is_empty() => {
+            return bad("[durability.replica] path is empty");
+        }
+        (Some(path), None) => Replica::Path(path.trim().into()),
         (None, Some(s3)) => Replica::S3(s3_replica(s3)?),
-        _ => return bad("[durability.replica] takes a path or an s3 table, not both"),
+        (None, None) => return bad("[durability.replica] needs a path or an s3 table"),
+        (Some(_), Some(_)) => {
+            return bad("[durability.replica] takes a path or an s3 table, not both");
+        }
     };
     let rpo_secs = raw.rpo_secs.unwrap_or(DEFAULT_DURABILITY_RPO_SECS);
     if rpo_secs == 0 {
@@ -1291,18 +1299,24 @@ struct RawOptimize {
     /// Whether runs may start. On by default.
     on: Option<bool>,
     /// Trials per arm per case, from 5 to 20. 5 by default.
+    #[schemars(range(min = crate::skill_gate::MIN_TRIALS, max = crate::skill_gate::MAX_TRIALS))]
     trials: Option<u32>,
     /// The candidate overlays that one run writes, one per diagnosed cause,
     /// from 1 to 5. 3 by default.
+    #[schemars(range(min = 1, max = 5))]
     k: Option<u32>,
     /// How far a case mean must move to count as fixed or broken, in
     /// percent of a full score, from 0 to 100. 10 by default.
+    #[schemars(range(max = 100))]
     margin_percent: Option<u32>,
     /// The cap of one trial, in seconds. 300 by default.
+    #[schemars(range(min = 1))]
     timeout_secs: Option<u64>,
     /// The tool rounds of one trial. 20 by default.
+    #[schemars(range(min = 1))]
     max_steps: Option<u32>,
     /// The most trials of one run. No bound by default.
+    #[schemars(range(min = 1))]
     max_trials: Option<u32>,
 }
 
@@ -1344,6 +1358,7 @@ fn optimize(raw: RawOptimize) -> Result<OptimizeConfig, ConfigError> {
 #[serde(deny_unknown_fields)]
 struct RawRefine {
     /// The last transcript messages that a proposal reads.
+    #[schemars(range(min = 1))]
     messages: Option<u32>,
     /// The part of the setup that a proposal edits.
     dimension: Option<RefineDimension>,
@@ -1556,6 +1571,7 @@ struct RawCouncil {
     accept: Option<Vec<CouncilAccepts>>,
     /// The independent model calls for each proposal. More than half must
     /// accept.
+    #[schemars(range(min = 1))]
     members: Option<u32>,
     /// What the agent is for. When unset, it is the system prompt.
     charter: Option<String>,
@@ -1780,17 +1796,21 @@ struct RawMemory {
     cleanup: Option<bool>,
     /// The size of the `memory` block, in characters. It goes into every
     /// model call, so it costs about a token for each four characters.
+    #[schemars(range(min = 1))]
     memory_chars: Option<usize>,
     /// The size of the `user` block, in characters.
+    #[schemars(range(min = 1))]
     user_chars: Option<usize>,
     /// The most episodes that one consolidation pass reads. Its reply has a
     /// fixed output cap in the engine, so a smaller batch fits a reply that
     /// a large one would cut off (ADR 0030).
+    #[schemars(range(min = 1))]
     pass_episodes: Option<u32>,
     /// The output cap of the model call of a consolidation pass. When unset, it
     /// sends no cap, so the limit of the provider applies. It replaces the
     /// fixed cap of the engine, which a model that reasons fills before it
     /// writes the reply (ADR 0034).
+    #[schemars(range(min = 1))]
     pass_tokens: Option<u32>,
     /// The store of the blocks and the episode log (ADR 0047). When unset, it takes
     /// the default of the build: AletheiaDB with the `aletheia` feature,
@@ -1808,6 +1828,7 @@ struct RawMemory {
     /// it drops. When unset, no hit drops on its score. Scores of the
     /// hashing embedder and of a model embedder do not compare, so pick it
     /// for the embedder in use.
+    #[schemars(range(min = 0.0, max = 1.0))]
     recall_floor: Option<f64>,
     /// What a write to the `memory` or the `user` block does when it comes
     /// from a conversation that read outside text: `hold` waits for the
@@ -1817,9 +1838,11 @@ struct RawMemory {
     /// The similarity floor, from 0 to 1, of an older entry that a new
     /// fact may make false (ADR `a-fact-ends-what-it-makes-false`). The
     /// check asks a model only about an entry over it. When unset, 0.55.
+    #[schemars(range(min = 0.0, max = 1.0))]
     conflict_floor: Option<f64>,
     /// The most new facts that the check after one consolidation pass
     /// reads. The rest wait for the next pass. When unset, 20.
+    #[schemars(range(min = 1))]
     conflict_checks: Option<u32>,
 }
 
@@ -1833,6 +1856,7 @@ struct RawEmbeddings {
     /// The model name, for example `text-embedding-3-small`.
     model: String,
     /// The length of each vector that the model returns.
+    #[schemars(range(min = 1, max = MAX_EMBEDDING_DIMENSIONS))]
     dimensions: u32,
     /// The house key that holds the bearer token. When unset, it sends no token,
     /// for a local server such as Ollama.
@@ -2036,6 +2060,7 @@ struct RawTools {
     /// Keep ideas and propose goals, which the owner accepts.
     plans: Option<bool>,
     /// The most characters of one fetched page.
+    #[schemars(range(min = 1))]
     fetch_max_chars: Option<usize>,
     /// A retired key: `[permissions] unattended` holds "workspace" now
     /// (ADR `one-permission-model`). lg still reads it, with a note. The
@@ -2201,6 +2226,7 @@ pub struct HeartbeatConfig {
 #[serde(deny_unknown_fields)]
 struct RawHeartbeat {
     /// The time between two ticks, in minutes.
+    #[schemars(range(min = 1))]
     every_minutes: Option<u32>,
     /// The hours with no tick, in `timezone`.
     quiet: Option<String>,
@@ -2306,7 +2332,8 @@ pub struct CompactionConfig {
     /// without the `compaction` feature refuses a section that is on.
     pub enabled: bool,
     /// A request that reaches this percent of the request cap makes a reset
-    /// due. From 1 to 100.
+    /// due. From 1 to 100. At 100 the notes have no room, so 100 needs
+    /// `enabled = false`.
     pub at_percent: u8,
     /// A request that reaches this percent of the request cap moves the
     /// mask of old tool results inside the op. `None` keeps the mask at the
@@ -2378,15 +2405,20 @@ struct RawCompaction {
     /// Whether compaction runs. It is on by default. `false` turns it off.
     enabled: Option<bool>,
     /// A request that reaches this percent of the request cap makes a reset
-    /// due. From 1 to 100.
+    /// due. From 1 to 100. At 100 the notes have no room, so 100 needs
+    /// `enabled = false`.
+    #[schemars(range(min = 1, max = 100))]
     at_percent: Option<u8>,
     /// A request that reaches this percent of the request cap moves the
     /// mask of old tool results inside the op. 60 by default. 0 turns it
     /// off. Under `at_percent`.
+    #[schemars(range(max = 99))]
     soft_percent: Option<u8>,
     /// The most resets of one op. When unset, it sets no bound (ADR 0034).
+    #[schemars(range(min = 1))]
     max_resets: Option<u32>,
     /// The bound on the progress notes, in bytes.
+    #[schemars(range(min = 1))]
     notes_bytes: Option<u32>,
 }
 
@@ -2500,14 +2532,19 @@ pub const DEFAULT_WARM_WAIT_SECS: u64 = 120;
 struct RawResearch {
     /// The token ceiling of one `sweep` call, over every source it reads.
     /// When unset, it sets no ceiling.
+    #[schemars(range(min = 1))]
     max_tokens_per_call: Option<u32>,
     /// The token cap of one source run. When unset, it sets no cap of its own.
+    #[schemars(range(min = 1))]
     max_tokens_per_item: Option<u32>,
     /// The most tool rounds of one source run. When unset, it sets no bound.
+    #[schemars(range(min = 1))]
     max_steps_per_item: Option<u32>,
     /// The source runs at the same time. 1 by default, as in the engine.
+    #[schemars(range(min = 1, max = autumn_harvest_agent::MAX_PARALLEL_CHILDREN))]
     concurrency: Option<u32>,
     /// The most sources of one call. When unset, it keeps the engine bound.
+    #[schemars(range(min = 1, max = autumn_harvest_agent::sampling::MAX_SWEEP_ITEMS))]
     max_items: Option<u32>,
     /// Whether the first call of a wave of source runs warms the prompt
     /// cache before the others start. The others then read the tools and
@@ -2515,6 +2552,7 @@ struct RawResearch {
     warm_first: Option<bool>,
     /// The longest time, in seconds, that a source run waits for the first
     /// call of its wave. When unset, it is 120.
+    #[schemars(range(min = 1))]
     warm_wait_secs: Option<u32>,
     /// Whether a judge grades how well the quote of each new finding
     /// supports its claim, and marks findings that contradict each other.
@@ -2786,15 +2824,19 @@ struct RawSkillConsolidate {
     on: Option<bool>,
     /// The overlap of the tools of two skills, from 0 to 1000, at or above
     /// which a draft is a variant of a kept skill. It is 600 by default.
+    #[schemars(range(max = crate::skill_overlap::FULL))]
     distinct_below: Option<u32>,
     /// The overlap, from 0 to 1000, at or above which two skills link
     /// into one cluster. It is 450 by default.
+    #[schemars(range(max = crate::skill_overlap::FULL))]
     cluster_at: Option<u32>,
     /// The members, from 2 to 10, that a cluster needs before a merge is
     /// proposed. It is 3 by default.
+    #[schemars(range(min = 2, max = 10))]
     cluster_min: Option<u32>,
     /// The kept skills of one category, from 1 to 32, before the tab warns
     /// and the next merge of that category goes first. It is 5 by default.
+    #[schemars(range(min = 1, max = 32))]
     per_category: Option<u32>,
 }
 
@@ -2856,17 +2898,22 @@ struct RawSkillEvals {
     /// unmeasured, as before. It is on by default.
     on: Option<bool>,
     /// Trials per arm per case, from 5 to 20. It is 5 by default.
+    #[schemars(range(min = crate::skill_gate::MIN_TRIALS, max = crate::skill_gate::MAX_TRIALS))]
     trials: Option<u32>,
     /// How far one trial with the skill may fall below the mean without it,
     /// in percent of a full score, from 0 to 100. It is 20 by default.
+    #[schemars(range(max = 100))]
     margin_percent: Option<u32>,
     /// The cap of one trial in seconds, from 10 to 3600. It is 300 by
     /// default.
+    #[schemars(range(min = 10, max = 3_600))]
     timeout_secs: Option<u64>,
     /// The tool rounds of one trial, from 1 to 200. It is 20 by default.
+    #[schemars(range(min = 1, max = 200))]
     max_steps: Option<u32>,
     /// The trials that may start in one day, from 10 to 2000. The trials
     /// cost the model calls of this agent. It is 100 by default.
+    #[schemars(range(min = 10, max = 2_000))]
     daily_trials: Option<u32>,
 }
 
@@ -3011,6 +3058,7 @@ struct RawApi {
     /// The San Mateo integrations that the tools call.
     integrations: Option<Vec<String>>,
     /// The most characters of one answer, or no bound. An owner sets it.
+    #[schemars(range(min = 1))]
     max_chars: Option<usize>,
 }
 
@@ -3641,6 +3689,7 @@ struct RawApprovals {
     approver: Option<String>,
     /// How long a call waits for a decision. A call with no decision is
     /// denied.
+    #[schemars(range(min = 1))]
     timeout_secs: Option<u64>,
 }
 
@@ -3797,6 +3846,7 @@ struct RawMcpServer {
     /// The tools to keep, by their MCP names. When unset, it keeps every tool.
     tools: Option<Vec<String>>,
     /// How long one call may take, in seconds.
+    #[schemars(range(min = 1))]
     timeout_secs: Option<u64>,
 }
 
@@ -3943,14 +3993,17 @@ struct Raw {
     #[serde(default)]
     model: ModelConfig,
     /// The transcript bound of the assistant, in messages.
+    #[schemars(range(min = 1))]
     window: Option<u32>,
     /// The most tool rounds of one op, a message or a tick. An op that
     /// needs more stops and says so. When unset, it sets no bound: the op runs
     /// until the model answers (ADR 0034).
+    #[schemars(range(min = 1))]
     max_steps: Option<u32>,
     /// The cap of one model request, in bytes. When unset, it keeps the engine cap
     /// of 2 MiB. A request
     /// over the cap is not sent, and the op stops.
+    #[schemars(range(min = 1))]
     max_request_bytes: Option<u64>,
     /// Put the current time at the head of each message and wake, and offer
     /// the `now` tool (ADR 0065). When unset, it is on. Turn it off for an
@@ -4298,6 +4351,7 @@ struct RawCamelTool {
     /// What the route does, for the model.
     description: String,
     /// How long a call waits for the steps, in seconds.
+    #[schemars(range(min = 1, max = MAX_CAMEL_TOOL_SECS))]
     timeout_secs: Option<u64>,
 }
 
@@ -4307,6 +4361,7 @@ struct RawCamelTool {
 #[serde(deny_unknown_fields)]
 struct RawCamelReply {
     /// How long the route waits for the answer, in seconds.
+    #[schemars(range(min = 1, max = MAX_CAMEL_REPLY_SECS))]
     timeout_secs: Option<u64>,
     /// Whether the run of the message may write or act outside. The run is
     /// unattended, so it is read-only by default.
@@ -5527,6 +5582,25 @@ mod tests {
         }
     }
 
+    /// The refusal of a replica names the real fault: no target, two
+    /// targets or an empty path (issue 171).
+    #[test]
+    fn the_replica_refusal_names_the_fault() {
+        let error = |replica: &str| {
+            Config::parse(&format!("owner = \"mark\"\n{replica}"))
+                .unwrap_err()
+                .to_string()
+        };
+        let neither = error("[durability.replica]\nprefix = \"a\"");
+        assert!(neither.contains("needs a path or an s3 table"), "{neither}");
+        assert!(!neither.contains("not both"), "{neither}");
+        let both =
+            error("[durability.replica]\npath = \"/r\"\n[durability.replica.s3]\nbucket = \"b\"");
+        assert!(both.contains("not both"), "{both}");
+        let empty = error("[durability.replica]\npath = \" \"");
+        assert!(empty.contains("path is empty"), "{empty}");
+    }
+
     #[test]
     fn the_durability_ownership_names_zerg_and_this_sprite() {
         let durability = Config::parse(
@@ -6583,6 +6657,9 @@ mod tests {
             all.durability
                 .is_some_and(|durability| durability.ownership.is_some())
         );
+        // The example shows how to pick the model in `[model]` (issue 171).
+        assert!(all.model.provider.is_some() && all.model.name.is_some());
+        assert_eq!(all.model.window, None, "no retired key");
         assert_eq!(all.max_request_bytes, Some(600_000));
         assert!(all.compaction.is_some_and(|c| c.max_resets == Some(20)));
         assert!(
@@ -6597,6 +6674,7 @@ mod tests {
     fn each_readme_config_block_parses() {
         let readme = include_str!("../../../README.md");
         let mut blocks = 0;
+        let mut model_blocks = 0;
         for block in readme.split("```toml\n").skip(1) {
             let body = block.split("```").next().unwrap_or_default();
             let text = if body.contains("owner =") {
@@ -6604,12 +6682,20 @@ mod tests {
             } else {
                 format!("owner = \"m\"\n{body}")
             };
-            if let Err(error) = Config::parse(&text) {
-                panic!("a README block does not parse: {error}\n{body}");
+            match Config::parse(&text) {
+                Ok(config) if config.model.provider.is_some() => model_blocks += 1,
+                Ok(_) => {}
+                Err(error) => panic!("a README block does not parse: {error}\n{body}"),
             }
             blocks += 1;
         }
         assert!(blocks >= 5, "the README lost its config blocks");
+        // The README shows how to pick the model in `[model]`, and not the
+        // retired `window` key (issue 171).
+        assert!(model_blocks >= 1, "no README block sets [model] provider");
+        for retired in ["[model] window", "# [model]\n# window"] {
+            assert!(!readme.contains(retired), "the README names {retired}");
+        }
     }
 
     #[test]

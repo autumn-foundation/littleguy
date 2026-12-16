@@ -192,7 +192,7 @@ async fn message(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
     };
     // A held message answers 409 and a failure 503. zerg keeps the
     // message either way and tries again.
-    match inbox.message(service, message).await {
+    let response = match inbox.message(service, message).await {
         Ok(()) => Json(json!({})).into_response(),
         Err(error @ ChatFailure::Held) => {
             (StatusCode::CONFLICT, format!("{error}\n")).into_response()
@@ -200,7 +200,11 @@ async fn message(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
         Err(error @ ChatFailure::Failed(_)) => {
             (StatusCode::SERVICE_UNAVAILABLE, format!("{error}\n")).into_response()
         }
-    }
+    };
+    // zerg wakes the Sprite at the next wake in the status, such as the
+    // next try of a kept answer.
+    let status = inbox.status().await.unwrap_or_default();
+    super::hooks::with_status(response, status)
 }
 
 /// Decides one relayed button press, and answers what zerg shows.
@@ -219,12 +223,16 @@ async fn press(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -
     let answer = inbox
         .press(service, call.user_id, call.custom_id, call.channel_id)
         .await;
-    let body = match answer {
-        Some(RelayAnswer::Update(text)) => json!({"update": text}),
-        Some(RelayAnswer::Private(text)) => json!({"private": text}),
-        None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    let Some((answer, status)) = answer else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    Json(body).into_response()
+    let body = match answer {
+        RelayAnswer::Update(text) => json!({"update": text}),
+        RelayAnswer::Private(text) => json!({"private": text}),
+    };
+    // zerg wakes the Sprite at the next wake in the status, such as the
+    // next try of a kept answer.
+    super::hooks::with_status(Json(body).into_response(), status)
 }
 
 /// The relay side of the hooks: the owner of the host and its inbox.

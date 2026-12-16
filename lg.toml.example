@@ -14,7 +14,7 @@
 ## No key or token ever goes in this file. Each one comes from an
 ## environment variable, and the file names only the variable.
 ##
-## The model is not in this file either. Pick it when you start the daemon:
+## Pick the model in [model] below, or with flags when you start the daemon:
 ##
 ##   lg serve                                    # offline echo, no key
 ##   ANTHROPIC_API_KEY=... lg serve --model claude
@@ -71,6 +71,17 @@ window = 80
 ## holds across messages. Each model call then sees between half the
 ## window and the whole window. false sends the whole window each time.
 # steady_window = false
+
+## ----------------------------------------------------------------- model
+
+## The model of this agent (ADR 0060). Each setting is optional and wins
+## over its flag. A change applies at the next start of `lg serve`.
+# [model]
+# provider = "openrouter"             # offline, claude, openai or openrouter; --model
+# name = "vendor/model"               # --model-name
+# reasoning = "low"                   # none, minimal, low, medium or high; openai and openrouter only
+# council_name = "vendor/small-model" # the model of [council]; --council-model-name
+# reviewer_name = "vendor/judge"      # the model of approve = "auto"; --reviewer-model-name
 
 ## ------------------------------------------------------------------ user
 

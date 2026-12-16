@@ -372,7 +372,14 @@ impl AletheiaStores {
         let stats = self
             .db
             .with_engine("memory_health", |engine| {
-                let stats = engine.stats();
+                // Counters that disagree make `stats()` panic in a debug
+                // build, and give an incorrect count in a release build
+                // (issue #228).
+                let Some(stats) = super::recount::checked_stats(engine) else {
+                    return Err(AletheiaDbError::Unavailable(
+                        super::recount::DISAGREE.to_owned(),
+                    ));
+                };
                 // The planner counts the labels and the vectors. A refresh
                 // reads index lengths, never each node.
                 engine.refresh_statistics();

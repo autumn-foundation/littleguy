@@ -69,6 +69,20 @@ prefix_cache_ttl`) keeps the five-minute default, for an owner who writes
 once an hour or less
 ([ADR](docs/adr/a-frozen-prefix-for-the-cache.md)).
 
+`[model]` in `lg.toml` holds the same settings: `provider` (`--model`),
+`name` (`--model-name`), `reasoning` and `prefix_cache_ttl`. A setting in
+`[model]` wins over its flag and its variable. So each agent of a fleet can
+run its own model ([ADR 0060](docs/adr/0060-the-model-in-the-config.md)).
+The API key never goes in `lg.toml`. A change applies at the next start of
+`lg serve`:
+
+```toml
+[model]
+provider = "openrouter"       # offline, claude, openai or openrouter
+name = "vendor/model"
+reasoning = "low"             # openai and openrouter only
+```
+
 ## Build features
 
 Each integration is a cargo feature, so a build carries only the crates it
@@ -1985,8 +1999,9 @@ window = 80
 # max_steps = 50                      # tool rounds per message or tick; no bound by default
 # max_request_bytes = 600000          # bytes of one model request; 3 bytes a token of the model window by default
 
-# [model]
-# window = 200000                     # the window in tokens; looked up when unset
+# [model]                             # the model; each setting wins over its flag (ADR 0060)
+# provider = "openrouter"             # offline, claude, openai or openrouter
+# name = "vendor/model"
 
 # [compaction]                        # on by default: save notes and reset near the cap (ADR 0043)
 # enabled = true                      # false turns it off
@@ -2019,12 +2034,13 @@ A long op can grow its window until a request passes the request cap.
 The engine then does not send it, and the op stops: "the conversation got
 too long". A model also refuses a request over its own window. lg then
 ends the op with `window_full` in its reason. So the request cap follows
-the window of the model: three bytes for each token. lg reads the window
-from `[model] window`, from the model list of OpenRouter (kept in the data
-folder for a day), or from its own table, at start. `max_request_bytes`
-wins over it. `config_summary` shows the cap, the window and where the
-window came from. A model with no known window keeps the engine cap of
-2 MiB: set `[model] window` for it.
+the window of the model: three bytes for each token. At start, lg reads
+the window from the model list of OpenRouter, for provider `openrouter`,
+or from its own table. It keeps the list in the data folder for a day.
+`max_request_bytes` wins over it. `config_summary` shows the cap, the
+window and where the window came from. A model that neither knows gets one
+million tokens, so the engine cap of 2 MiB applies. Set
+`max_request_bytes` for a model with a smaller window.
 
 Compaction is on by default. The assistant gets a `save_progress` tool.
 When a request reaches `at_percent` of the cap, the assistant saves its
@@ -2118,6 +2134,10 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | none | `LG_SAN_MATEO_KEY_ID`, `LG_SAN_MATEO_KEY_RETIRED` | `k1`, unset: only for a rotation |
 | none | `LG_HOOK_TOKEN` | required with `[hooks]` |
 | none | `LG_REPLICA_ACCESS_KEY_ID`, `LG_REPLICA_SECRET_ACCESS_KEY` | required with `[durability.replica.s3]` |
+
+An empty variable counts as unset: `LG_DB=` is the same as no `LG_DB`.
+An empty `LG_BASE_URL` or `LG_CLAUDE_ENDPOINT` stops the start, because
+it tells where a model key goes.
 
 `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share`. `<config home>` is
 `$XDG_CONFIG_HOME`, or `~/.config`.

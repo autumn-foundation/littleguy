@@ -939,9 +939,7 @@ fn retire_files(dir: &Path, name: &str) -> std::io::Result<()> {
 
 /// The text field `field` of `input`.
 fn text<'a>(input: &'a Value, field: &str) -> Result<&'a str, AgentError> {
-    input[field]
-        .as_str()
-        .ok_or_else(|| refuse(format!("`{field}` must be text")))
+    littleguy_core::tool_args::text(input, field).map_err(refuse)
 }
 
 /// The arguments of a `run_script` call: a list of strings.

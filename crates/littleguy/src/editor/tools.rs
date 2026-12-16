@@ -354,10 +354,7 @@ impl EditorTool {
         if !folder.read {
             return Err(refuse("this editor does not let the assistant read files"));
         }
-        let asked = input
-            .get("path")
-            .and_then(Value::as_str)
-            .ok_or_else(|| refuse("`path` is a string"))?;
+        let asked = littleguy_core::tool_args::text(&input, "path").map_err(refuse)?;
         let path = relative(&folder.cwd, asked).map_err(refuse)?;
         let op = EditorOp::Read {
             path: path.clone(),

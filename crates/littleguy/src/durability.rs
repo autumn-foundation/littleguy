@@ -52,7 +52,7 @@ use autumn_web::replication::restore::restore;
 use autumn_web::replication::segment::{epochs_prefix, parse_epoch_marker_key};
 use autumn_web::replication::{
     DestinationError, ReplicaDestination, ReplicationSettings, ReplicationStatus, Replicator,
-    RestoreError,
+    RestoreError, TickReport,
 };
 use autumn_web::sharding::ShardLease;
 use autumn_web::time::{ClockSource, SystemClock};
@@ -858,6 +858,62 @@ async fn reopen_closed(fleet: &DatabaseFleet, key: &FleetDbKey, open: &Mutex<Ope
     }
 }
 
+/// What a ship that checkpointed did, for the log and the slow page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShipKind {
+    /// The ship folded the WAL into the file and truncated it.
+    Checkpoint,
+    /// The ship checkpointed, then uploaded a new base snapshot.
+    Snapshot,
+}
+
+/// What `report` did to the runtime file, when it checkpointed.
+const fn ship_kind(report: &TickReport) -> Option<ShipKind> {
+    if report.snapshot_taken {
+        Some(ShipKind::Snapshot)
+    } else if report.checkpointed {
+        Some(ShipKind::Checkpoint)
+    } else {
+        None
+    }
+}
+
+/// Records a ship of the runtime that took `took`, when it checkpointed
+/// (ADR `a-busy-runtime-drives-again`).
+///
+/// A checkpoint holds the write lock of the runtime file. The engine waits
+/// 5 s for that lock, and its drive fails after that. The replicator does
+/// not time its checkpoint alone, so the time of the whole ship stands in
+/// for it. It is an upper bound: the upload of a ship holds no lock. Each
+/// such ship goes in the log. One that the profiler counts as slow goes on
+/// the slow page too, beside the busy drives of the engine.
+fn note_ship(owner: &OwnerName, report: &TickReport, took: Duration) {
+    let Some(kind) = ship_kind(report) else {
+        return;
+    };
+    let what = match kind {
+        ShipKind::Checkpoint => "checkpoint",
+        ShipKind::Snapshot => "checkpoint and snapshot",
+    };
+    tracing::info!(
+        %owner,
+        ship = what,
+        took_ms = took.as_millis(),
+        bytes = report.bytes,
+        pending_bytes = report.pending_bytes,
+        "the runtime ship checkpointed the WAL"
+    );
+    let profiler = littleguy_stores::sql_profile::global();
+    if took >= profiler.slow() {
+        profiler.note(
+            littleguy_stores::sql_profile::DbName::Runtime,
+            littleguy_stores::sql_profile::SlowKind::Checkpoint,
+            took,
+            Some(format!("replicator {what}")),
+        );
+    }
+}
+
 /// Ships one runtime every `interval` until `stop`, then ships what is
 /// left. A newer epoch at the replica raises `fence`.
 fn ship_runtime_loop(
@@ -870,8 +926,10 @@ fn ship_runtime_loop(
     while !stop.load(Ordering::Acquire) {
         // A pause in the middle of a ship cuts its upload (issue #289).
         let shipping = littleguy_core::sprite_hold::busy_soon();
-        if let Err(error) = replicator.tick() {
-            tracing::warn!(%owner, %error, "the runtime did not ship");
+        let started = Instant::now();
+        match replicator.tick() {
+            Ok(report) => note_ship(owner, &report, started.elapsed()),
+            Err(error) => tracing::warn!(%owner, %error, "the runtime did not ship"),
         }
         drop(shipping);
         if let Some(newest) = replicator.fenced_by() {
@@ -890,9 +948,14 @@ fn ship_runtime_loop(
     let deadline = std::time::Instant::now() + FINAL_FLUSH;
     let _shipping = littleguy_core::sprite_hold::busy_soon();
     loop {
+        let started = Instant::now();
         match replicator.tick() {
-            Ok(report) if report.segments == 0 && report.pending_bytes == 0 => return,
-            Ok(_) => {}
+            Ok(report) => {
+                note_ship(owner, &report, started.elapsed());
+                if report.segments == 0 && report.pending_bytes == 0 {
+                    return;
+                }
+            }
             Err(error) => tracing::warn!(%owner, %error, "the last runtime frames did not ship"),
         }
         if replicator.fenced_by().is_some() || std::time::Instant::now() >= deadline {

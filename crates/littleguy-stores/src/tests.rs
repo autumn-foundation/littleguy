@@ -908,3 +908,18 @@ fn opening_a_current_store_file_writes_nothing() {
     assert_eq!(version(&watcher), before);
     drop((first, again));
 }
+
+#[test]
+fn a_lock_that_does_not_come_is_busy_and_another_failure_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("busy.db");
+    let first = rusqlite::Connection::open(&db).unwrap();
+    first
+        .execute_batch("PRAGMA journal_mode = wal; BEGIN IMMEDIATE")
+        .unwrap();
+    let second = rusqlite::Connection::open(&db).unwrap();
+    second.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let busy = second.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+    assert!(crate::is_busy(&busy));
+    assert!(!crate::is_busy(&rusqlite::Error::QueryReturnedNoRows));
+}

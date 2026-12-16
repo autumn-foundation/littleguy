@@ -1765,7 +1765,7 @@ impl Daemon {
     ///
     /// Returns an error when the runtime fails.
     pub(crate) async fn drive_op(&mut self, id: &AgentId) -> Result<Option<RunState>> {
-        let run = sqlite::drive(&mut self.rt, id).await?;
+        let run = busy::drive(&mut self.rt, &self.kit.runtime, id).await?;
         #[cfg(feature = "acp")]
         if self.live.take_stop()
             && let Some(exec) = sqlite::current_run(&self.rt, id)?
@@ -1778,7 +1778,7 @@ impl Daemon {
                 interrupt,
                 Some(&key),
             )?;
-            return Ok(sqlite::drive(&mut self.rt, id).await?);
+            return Ok(busy::drive(&mut self.rt, &self.kit.runtime, id).await?);
         }
         Ok(run)
     }
@@ -2265,7 +2265,7 @@ impl Daemon {
         self.roll().await?;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
-        sqlite::drive(&mut self.rt, &id).await?;
+        busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
         let before = sqlite::state(&self.rt, &id).await?;
         // A tick that ran first can bring news. Keep it before the op can
         // push it out of the window or wait for a decision.
@@ -2649,7 +2649,7 @@ impl Daemon {
         }
         let id = self.assistant().clone();
         // A due tick runs before the clear, so its news is in the state.
-        sqlite::drive(&mut self.rt, &id).await?;
+        busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
         // With no run, there is no transcript to clear.
         if let Some(state) = sqlite::state(&self.rt, &id).await? {
             // The research of the old conversation outlives the clear.
@@ -2660,7 +2660,7 @@ impl Daemon {
             let key = format!("new-conversation:{}", state.segments);
             let op = AgentOp::Control(Control::ClearTranscript);
             sqlite::send(&mut self.rt, &id, &op, Some(&key))?;
-            sqlite::drive(&mut self.rt, &id).await?;
+            busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
         }
         self.kit.untrusted.reset(&[]);
         self.kit.untrusted.colleague().reset(&[]);
@@ -3508,7 +3508,7 @@ impl Daemon {
         {
             self.idle_drives += 1;
         }
-        let state = drive_run(&mut self.rt, Some(exec)).await?;
+        let state = busy::drive_run(&mut self.rt, &self.kit.runtime, Some(exec)).await?;
         let after = self.commit_count();
         let wait = state.as_ref().and_then(Wait::of);
         if let (Some(wait), Some(before), Some(after)) = (wait, before, after)
@@ -3553,7 +3553,7 @@ impl Daemon {
         let first = match self.poll_plan()? {
             Poll::Needed => {
                 self.rt.poll_once().await?;
-                sqlite::drive(&mut self.rt, self.routing.assistant()).await?
+                busy::drive(&mut self.rt, &self.kit.runtime, self.routing.assistant()).await?
             }
             Poll::Idle(run) => self.idle_drive(run).await?,
         };
@@ -3566,7 +3566,7 @@ impl Daemon {
         // The arm comes after the drive, so a due brief tick runs first. A
         // second drive books the armed tick at once.
         let run = if self.arm_wake().await?.is_some() {
-            sqlite::drive(&mut self.rt, self.routing.assistant()).await?
+            busy::drive(&mut self.rt, &self.kit.runtime, self.routing.assistant()).await?
         } else {
             first
         };
@@ -3663,24 +3663,6 @@ impl Wait {
         match self {
             Self::Signal(name) => RunState::WaitingSignal(name.clone()),
             Self::Timer => RunState::WaitingTimer,
-        }
-    }
-}
-
-/// Drives the run `exec` until it blocks, as `sqlite::drive` does. Each
-/// checkpoint leads to the next run. Returns `None` with no run.
-///
-/// # Errors
-///
-/// Returns an error when the runtime cannot drive the run.
-async fn drive_run(rt: &mut SqliteRuntime, exec: Option<ExecutionId>) -> Result<Option<RunState>> {
-    let Some(mut exec) = exec else {
-        return Ok(None);
-    };
-    loop {
-        match rt.run_until_blocked(exec).await? {
-            RunState::ContinuedAsNew(next) => exec = next,
-            other => return Ok(Some(other)),
         }
     }
 }
@@ -5077,6 +5059,7 @@ mod namespace_tests {
 mod ahead;
 #[cfg(feature = "brief-wait")]
 mod brief_wait;
+mod busy;
 mod conflicts;
 #[cfg(feature = "gate")]
 mod context_gate;
@@ -11572,6 +11555,7 @@ mod tests {
         any(feature = "discord", feature = "sandbox", feature = "clock")
     ))]
     mod batch;
+    mod busy;
     #[cfg(feature = "catalog")]
     mod catalog;
     #[cfg(feature = "claude")]

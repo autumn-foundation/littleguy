@@ -132,6 +132,29 @@ fn a_slow_statement_and_call_are_kept_with_their_site() {
 }
 
 #[test]
+fn a_noted_event_goes_on_the_slow_list_whatever_the_threshold() {
+    // The threshold is far above the event: the caller decided it is slow.
+    let (profiler, _conn) = profiled(Duration::from_secs(3_600));
+    let took = Duration::from_millis(5_004);
+    profiler.note(
+        DbName::Runtime,
+        SlowKind::Busy,
+        took,
+        Some(String::from("drive 1, WAL 4096 bytes")),
+    );
+    profiler.note(DbName::Runtime, SlowKind::Checkpoint, took, None);
+    let slow = profiler.snapshot().slow_list;
+    assert_eq!(slow.len(), 2);
+    // The newest comes first.
+    assert_eq!(slow[0].kind, SlowKind::Checkpoint);
+    assert_eq!(slow[0].site, None);
+    assert_eq!(slow[1].kind, SlowKind::Busy);
+    assert_eq!(slow[1].db, DbName::Runtime);
+    assert_eq!(slow[1].took, took);
+    assert_eq!(slow[1].site.as_deref(), Some("drive 1, WAL 4096 bytes"));
+}
+
+#[test]
 fn the_slow_list_keeps_the_last_ones() {
     let profiler = Profiler::new(Duration::ZERO);
     for n in 0..(RECENT_SLOW + 5) {

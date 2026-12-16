@@ -26,9 +26,7 @@ fn refuse(message: impl Into<String>) -> AgentError {
 }
 
 fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
-    input[name]
-        .as_str()
-        .ok_or_else(|| refuse(format!("`{name}` must be text")))
+    littleguy_core::tool_args::text(input, name).map_err(refuse)
 }
 
 /// Up to `most` kept cases of the skill evals: the first case

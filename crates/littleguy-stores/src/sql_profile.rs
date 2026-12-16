@@ -307,6 +307,14 @@ pub enum SlowKind {
     Call,
     /// One store call, which waited for the connection.
     Wait,
+    /// One drive of the engine, which met a busy runtime file. It waited
+    /// for the write lock this long, then failed. Then the drive ran again
+    /// (ADR `a-busy-runtime-drives-again`).
+    Busy,
+    /// One ship of the replicator that checkpointed the runtime WAL. The
+    /// checkpoint holds the write lock of the file for part of the ship, so
+    /// the time is an upper bound of that hold.
+    Checkpoint,
 }
 
 /// One slow statement or call.
@@ -668,6 +676,22 @@ impl Profiler {
                 paused,
             });
         }
+    }
+
+    /// Records one slow event outside a store call, which ended now and
+    /// took `took`: a busy drive of the engine, or a checkpoint of the
+    /// replicator. Each one goes on the list, whatever the threshold. The
+    /// caller decides what is slow.
+    pub fn note(&self, db: DbName, kind: SlowKind, took: Duration, site: Option<String>) {
+        let paused = self.paused_before(Instant::now(), took);
+        self.book().push_slow(Slow {
+            at_ms: now_ms(),
+            db,
+            kind,
+            took,
+            site,
+            paused,
+        });
     }
 
     /// Records one store call of `site`, which waited `waited` for the

@@ -70,6 +70,13 @@ async fn site() -> SocketAddr {
                 let body = "a".repeat(MAX_BODY_BYTES + 10);
                 ([(header::CONTENT_TYPE, "text/plain")], body)
             }),
+        )
+        .route(
+            "/exact",
+            get(|| async {
+                let body = "a".repeat(MAX_BODY_BYTES);
+                ([(header::CONTENT_TYPE, "text/plain")], body)
+            }),
         );
     serve(router).await
 }
@@ -221,6 +228,17 @@ async fn long_pages_are_cut() {
         .unwrap();
     assert_eq!(big["text"].as_str().unwrap().len(), MAX_BODY_BYTES);
     assert_eq!(big["truncated"], true);
+}
+
+#[tokio::test]
+async fn a_page_at_the_byte_cap_is_not_cut() {
+    let addr = site().await;
+    let page = local_fetch(usize::MAX)
+        .fetch(&format!("http://{addr}/exact"))
+        .await
+        .unwrap();
+    assert_eq!(page["text"].as_str().unwrap().len(), MAX_BODY_BYTES);
+    assert_eq!(page["truncated"], false);
 }
 
 #[tokio::test]

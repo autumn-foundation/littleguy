@@ -250,7 +250,13 @@ async fn read_capped(mut response: reqwest::Response) -> Result<(String, bool), 
         let room = MAX_BODY_BYTES - bytes.len();
         if chunk.len() >= room {
             bytes.extend_from_slice(&chunk[..room]);
-            return Ok((String::from_utf8_lossy(&bytes).into_owned(), true));
+            let cut = chunk.len() > room
+                || response
+                    .chunk()
+                    .await
+                    .map_err(|e| refuse(format!("the page was cut off: {e}")))?
+                    .is_some();
+            return Ok((String::from_utf8_lossy(&bytes).into_owned(), cut));
         }
         bytes.extend_from_slice(&chunk);
     }

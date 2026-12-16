@@ -669,22 +669,19 @@ impl AletheiaStores {
                 let at = now()?;
                 let mut unread = Vec::new();
                 for node in find_all(tx, SCOPE, "kind", SCOPE)? {
-                    let Some(stored) = text(&node, "blocks") else {
-                        continue;
-                    };
                     // The resize writes a rebuilt scope, so the repair
-                    // lasts. A scope that cannot be rebuilt does not stop
-                    // the resize of the others.
-                    let (mut blocks, rebuilt) =
-                        match rebuild::decode(tx, &node, &stored, &template)? {
-                            Read::Stored(blocks) => (blocks, false),
-                            Read::Rebuilt(blocks) => (blocks, true),
-                            Read::Broken(error) => {
-                                let scope = text(&node, "scope").unwrap_or_default();
-                                unread.push((scope, node.id, error));
-                                continue;
-                            }
-                        };
+                    // lasts. A scope that the rebuild cannot make does not
+                    // stop the resize of the others.
+                    let (mut blocks, rebuilt) = match rebuild::decode(tx, &node, &template)? {
+                        None => continue,
+                        Some(Read::Stored(blocks)) => (blocks, false),
+                        Some(Read::Rebuilt(blocks)) => (blocks, true),
+                        Some(Read::Broken(error)) => {
+                            let scope = text(&node, "scope").unwrap_or_default();
+                            unread.push((scope, node.id, error));
+                            continue;
+                        }
+                    };
                     let before = blocks.clone();
                     resize(&mut blocks, true);
                     if blocks == before && !rebuilt {
@@ -931,8 +928,9 @@ impl AletheiaStores {
     }
 }
 
-/// The blocks of `scope`, or `None` for a new scope. Blocks that do not
-/// decode come back from the live facts (issue 239).
+/// The blocks of `scope`, or `None` for a new scope. When they do not
+/// decode, the rebuild makes them from the live facts (ADR
+/// `a-scope-that-does-not-decode`).
 fn scope_blocks(
     tx: &impl Reads,
     scope: &str,

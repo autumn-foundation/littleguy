@@ -1,4 +1,5 @@
-//! The size of a rebuilt memory block (issue 239).
+//! The size of a rebuilt memory block (issue 239, ADR
+//! `a-scope-that-does-not-decode`).
 //!
 //! Each function mirrors `littleguy-core/src/scope_rebuild.rs`. The bodies
 //! between the mirror markers must match the Rust source token for token.

@@ -1,4 +1,5 @@
-//! The size of a rebuilt memory block (issue 239).
+//! The size of a rebuilt memory block (issue 239, ADR
+//! `a-scope-that-does-not-decode`).
 //!
 //! A scope whose stored blocks do not decode gets its blocks again from
 //! its live facts. Each block takes its configured size, but never less

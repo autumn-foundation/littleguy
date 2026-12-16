@@ -285,7 +285,8 @@ async fn ask_until(
     let (call, answer) = live.ask();
     let piece = Piece::EditorCall(EditorCall {
         call: call.clone(),
-        tool_call: ctx.call_id.clone(),
+        // The key that `Watched` gives the call, so the editor finds it.
+        tool_call: littleguy_core::call_key(ctx),
         op,
     });
     if reader.send(piece).await.is_err() {

@@ -1717,6 +1717,18 @@ and `project_drop`. No tool merges, marks a PR ready or pushes another
 branch, and zerg refuses such a push too. The git folder of a project
 lives outside its checkout, and each git call runs no hook.
 
+The issue tools (ADR `an-agent-files-issues`): `read_issues` lists the
+issues of a project, reads one with its comments, or lists the labels and
+milestones of the repository. `issues` opens an issue, comments on one, or
+triages one: labels, milestone, and close or reopen. Each body ends with a
+line that names the agent, since the token of the owner signs it. No tool
+edits the text of a person, assigns, locks, deletes or writes to a pull
+request through the issue API, and zerg refuses each of those too. Issue
+text is outside text, so both tools carry `untrusted_input`. With
+`[permissions] tools = ["issues"]`, a heartbeat writes issues in every
+project, whether it is on or not. zerg names it for each agent with a
+project.
+
 A heartbeat works in a project only with `unattended = true`. Then it
 may sync, edit, run code, push and open draft PRs there, with no
 approval and no cap (ADR `one-permission-model`). On the `host` backend

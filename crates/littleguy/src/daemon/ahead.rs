@@ -1,9 +1,10 @@
 //! The look-ahead list of the owner (ADR `the-owner-looks-ahead`).
 //!
-//! The assistant wakes on its own for four reasons, and each lives in its
-//! own place: the booked wakes and the goals in the stores, the brief and
-//! the heartbeat in the config and the wake plan. This read puts them on
-//! one list, the soonest first, and changes nothing.
+//! The assistant wakes on its own for four reasons, and a goal check comes
+//! due between them. Each lives in its own place. The stores hold the
+//! booked wakes and the goals. The config and the wake plan hold the brief
+//! and the heartbeat. An engine schedule holds the nightly memory pass.
+//! This read puts them on one list, the soonest first, and changes nothing.
 //!
 //! A goal check wakes nothing itself. The list shows the time that it
 //! comes due, and the next heartbeat after that time runs it. With no
@@ -28,9 +29,9 @@ use littleguy_stores::plans::GoalStatus;
 
 use crate::protocol::{AheadBeat, Response};
 
-/// The most slots of the brief that the list holds. A brief of every
+/// The most slots of one schedule that the list holds. A brief of every
 /// minute would fill the list otherwise.
-const MAX_BRIEF_SLOTS: usize = 14;
+const MAX_SLOTS: usize = 14;
 
 /// The timers of the runtime when the view was published.
 #[derive(Debug, Clone, Copy, Default)]
@@ -70,7 +71,7 @@ pub(super) fn answer(
             spends: None,
         }));
         {
-            let plans = stores.plans()?;
+            let plans = stores.current_plans()?;
             ideas = !plans.ideas.is_empty();
             for goal in plans.goals {
                 let (GoalStatus::Active, Some(at_ms)) = (goal.status, goal.next_check_ms) else {
@@ -93,12 +94,25 @@ pub(super) fn answer(
             }
         }
     }
+    let until_ms = now_ms.saturating_add(horizon);
     if let Some(brief) = &config.brief {
-        entries.extend(brief_slots(
+        entries.extend(slots(
             &brief.schedule,
             &brief.timezone,
+            Reason::Brief,
             now_ms,
-            now_ms.saturating_add(horizon),
+            until_ms,
+        ));
+    }
+    // The memory pass is an engine schedule, so it sets the engine timer
+    // too. The list shows it, so each time of that timer has an entry.
+    if config.memory.enabled {
+        entries.extend(slots(
+            &config.memory.consolidate,
+            &config.memory.timezone,
+            Reason::Memory,
+            now_ms,
+            until_ms,
         ));
     }
     let heartbeat = config.heartbeat.as_ref().map(|beat| AheadBeat {
@@ -135,10 +149,10 @@ pub(super) fn answer(
     })
 }
 
-/// The slots of the brief `schedule` in `timezone` after `now_ms` and no
-/// later than `until_ms`. A schedule that does not parse has none: the
-/// daemon refuses it at start.
-fn brief_slots(schedule: &str, timezone: &str, now_ms: i64, until_ms: i64) -> Vec<Entry> {
+/// The slots of `schedule` in `timezone` after `now_ms` and no later than
+/// `until_ms`, each with `reason`. A schedule that does not parse has
+/// none: the daemon refuses it at start.
+fn slots(schedule: &str, timezone: &str, reason: Reason, now_ms: i64, until_ms: i64) -> Vec<Entry> {
     let schedule = Schedule::CronInTimezone {
         expr: schedule.to_owned(),
         tz: timezone.to_owned(),
@@ -147,7 +161,7 @@ fn brief_slots(schedule: &str, timezone: &str, now_ms: i64, until_ms: i64) -> Ve
         return Vec::new();
     };
     let mut slots = Vec::new();
-    while slots.len() < MAX_BRIEF_SLOTS {
+    while slots.len() < MAX_SLOTS {
         let Some(next) = next_fire_after(&schedule, at) else {
             break;
         };
@@ -156,7 +170,7 @@ fn brief_slots(schedule: &str, timezone: &str, now_ms: i64, until_ms: i64) -> Ve
         }
         slots.push(Entry {
             at_ms: next.as_millisecond(),
-            reason: Reason::Brief,
+            reason,
             id: None,
             about: String::new(),
             spends: None,
@@ -185,6 +199,8 @@ mod tests {
     fn config(plans: bool) -> Config {
         let mut config = Config::for_owner(littleguy_core::OwnerName::new("mark").unwrap());
         config.tools.plans = plans;
+        // Each test of the memory pass turns it on.
+        config.memory.enabled = false;
         config
     }
 
@@ -382,8 +398,30 @@ mod tests {
 
     #[test]
     fn a_brief_of_every_minute_fills_no_more_than_its_share() {
-        let slots = brief_slots("* * * * *", "UTC", NOW, NOW + 24 * HOUR);
-        assert_eq!(slots.len(), MAX_BRIEF_SLOTS);
-        assert_eq!(brief_slots("not cron", "UTC", NOW, NOW + HOUR), []);
+        let filled = slots("* * * * *", "UTC", Reason::Brief, NOW, NOW + 24 * HOUR);
+        assert_eq!(filled.len(), MAX_SLOTS);
+        assert_eq!(slots("not cron", "UTC", Reason::Brief, NOW, NOW + HOUR), []);
+    }
+
+    /// Issue 237: the engine timer aims at the nightly memory pass, so the
+    /// list shows it in its own zone. With memory off, it is left out.
+    #[test]
+    fn the_memory_pass_is_on_the_list_in_its_zone() {
+        let mut config = config(false);
+        config.memory.enabled = true;
+        config.memory.consolidate = String::from("0 3 * * *");
+        config.memory.timezone = String::from("America/New_York");
+        let on = answer(&config, None, Timers::default(), None, NOW).unwrap();
+        assert_eq!(
+            entries(&on),
+            [
+                (Reason::Memory, 2 * HOUR, None),
+                (Reason::Memory, 26 * HOUR, None)
+            ],
+            "03:00 in New York is 08:00 UTC in November"
+        );
+        config.memory.enabled = false;
+        let off = answer(&config, None, Timers::default(), None, NOW).unwrap();
+        assert_eq!(entries(&off), []);
     }
 }

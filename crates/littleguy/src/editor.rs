@@ -121,10 +121,12 @@ impl Socket {
 
     /// Connects, and sends the line of `request`. The write side closes,
     /// so the daemon reads the end of the line.
-    async fn send(
-        &self,
-        request: &WireRequest,
-    ) -> Result<BufReader<tokio::net::unix::OwnedReadHalf>, DaemonError> {
+    ///
+    /// The daemon can refuse a long line and close before it reads all of
+    /// it. Then the write fails, but its answer can still arrive. So the
+    /// write error comes back beside the reader. It counts only when no
+    /// answer arrives, as in `client::exchange` (issue #126).
+    async fn send(&self, request: &WireRequest) -> Result<(Reader, Option<String>), DaemonError> {
         let mut line =
             serde_json::to_vec(request).map_err(|e| DaemonError::Invalid(e.to_string()))?;
         line.push(b'\n');
@@ -132,22 +134,24 @@ impl Socket {
             .await
             .map_err(|e| DaemonError::Unreachable(format!("{e:#}")))?;
         let (read, mut write) = stream.into_split();
-        write
-            .write_all(&line)
-            .await
-            .map_err(|e| DaemonError::Unreachable(e.to_string()))?;
+        let sent = write.write_all(&line).await.err().map(|e| e.to_string());
         drop(write);
-        Ok(BufReader::new(read))
+        Ok((BufReader::new(read), sent))
     }
 }
 
+/// The read side of a connection to the daemon.
+type Reader = BufReader<tokio::net::unix::OwnedReadHalf>;
+
 impl Daemon for Socket {
     async fn call(&self, request: WireRequest) -> Result<WireResponse, DaemonError> {
-        let mut read = self.send(&request).await?;
+        let (mut read, sent) = self.send(&request).await?;
         let mut line = String::new();
-        read.read_line(&mut line)
-            .await
-            .map_err(|e| DaemonError::Unreachable(e.to_string()))?;
+        let got = read.read_line(&mut line).await;
+        if let (false, Some(error)) = (line.ends_with('\n'), sent) {
+            return Err(DaemonError::Unreachable(error));
+        }
+        got.map_err(|e| DaemonError::Unreachable(e.to_string()))?;
         if line.is_empty() {
             return Err(DaemonError::Closed);
         }
@@ -158,16 +162,23 @@ impl Daemon for Socket {
         &self,
         request: WireRequest,
     ) -> Result<mpsc::Receiver<Result<Line, DaemonError>>, DaemonError> {
-        let read = self.send(&request).await?;
+        let (read, mut sent) = self.send(&request).await?;
         let (tx, rx) = mpsc::channel(littleguy_acp::bridge::STREAM_LINES);
         tokio::spawn(async move {
             let mut lines = read.lines();
             loop {
                 let line = match lines.next_line().await {
                     Ok(Some(line)) => {
+                        // An answer came, so a failed write does not count.
+                        sent = None;
                         Line::parse(&line).map_err(|e| DaemonError::Invalid(e.to_string()))
                     }
-                    Ok(None) => return,
+                    Ok(None) => {
+                        if let Some(error) = sent {
+                            let _ = tx.send(Err(DaemonError::Unreachable(error))).await;
+                        }
+                        return;
+                    }
                     Err(error) => Err(DaemonError::Unreachable(error.to_string())),
                 };
                 let last = !matches!(line, Ok(Line::Piece(_)));

@@ -90,6 +90,9 @@ impl<D: std::fmt::Debug> std::fmt::Debug for Source<D> {
 /// assistant stalls.
 pub const STOP_WAIT: Duration = Duration::from_secs(3);
 
+/// The most characters of a refusal that a failure answer repeats.
+const MAX_REASON_CHARS: usize = 1_000;
+
 /// One session of the editor.
 #[derive(Debug)]
 struct Session<D> {
@@ -536,7 +539,48 @@ impl<D: Daemon> Bridge<D> {
             .map_err(|e| daemon_error(&e))
     }
 
-    /// Streams `request`, and returns the response that ends it.
+    /// Sends `answer` to the editor call `call`. If the assistant refuses
+    /// the answer, or the send fails, the bridge sends one failure with the
+    /// reason. It does not send a refused failure again. Thus the tool fails
+    /// at once and does not wait 60 seconds (issue #305).
+    async fn give(
+        &self,
+        session: &Session<D>,
+        call: String,
+        answer: EditorAnswer,
+    ) -> Result<(), RpcError> {
+        let request = Request::editor_answer(call.clone(), answer);
+        let failed = matches!(
+            request,
+            Request::EditorAnswer {
+                answer: EditorAnswer::Failed { .. },
+                ..
+            }
+        );
+        let reason = match self.call(session, request).await {
+            Ok(Response::Error { message }) => message,
+            Ok(_) => return Ok(()),
+            Err(error) if !failed => error.message,
+            Err(error) => return Err(error),
+        };
+        tracing::warn!(message = %reason, "the assistant did not take an editor answer");
+        if failed {
+            return Ok(());
+        }
+        // A relay can give a whole error page, so the reason is cut.
+        let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
+        let answer = EditorAnswer::Failed {
+            message: format!("the assistant did not take the answer of the editor: {reason}"),
+        };
+        if let Response::Error { message } = self
+            .call(session, Request::editor_answer(call, answer))
+            .await?
+        {
+            tracing::warn!(%message, "the assistant did not take the failure either");
+        }
+        Ok(())
+    }
+
     /// Stops the op of `message_id`. An assistant that cannot stop it
     /// leaves it running, as before, so a failure only logs.
     async fn stop(&self, session: &Session<D>, message_id: String) {
@@ -555,6 +599,7 @@ impl<D: Daemon> Bridge<D> {
         }
     }
 
+    /// Streams `request`, and returns the response that ends it.
     async fn streamed(
         &self,
         peer: &Peer,
@@ -616,12 +661,7 @@ impl<D: Daemon> Bridge<D> {
                     *calling() = Some(name.clone());
                     let answer = files::run(peer, id, &cwd, session.mode(), call).await;
                     calling().take();
-                    let sent = self
-                        .call(session, Request::EditorAnswer { call: name, answer })
-                        .await?;
-                    if let Response::Error { message } = sent {
-                        tracing::warn!(%message, "the assistant did not take an editor answer");
-                    }
+                    self.give(session, name, answer).await?;
                 }
                 Line::Response(Response::Reply { text }) => {
                     if let Some(rest) = answer.missing(&text) {

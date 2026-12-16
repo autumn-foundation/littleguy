@@ -8,7 +8,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use autumn_harvest_agent::AgentError;
-use autumn_plugin_aletheiadb::{AletheiaDbError, EdgeView, ReadTx};
+use autumn_plugin_aletheiadb::{AletheiaDbError, EdgeView, ErrorKind as DbErrorKind, ReadTx};
 use littleguy_core::entity::triple;
 use serde_json::Value;
 
@@ -26,6 +26,24 @@ pub const MAX_VISITS: usize = 2_000;
 /// An entity of more facts than this is never the middle of a path.
 pub const MAX_HUB: usize = 64;
 
+/// The most reads of nodes and edge lists that one search makes. A start
+/// entity can be a hub, and the visit cap counts no read.
+pub const MAX_READS: usize = 20_000;
+
+/// The reads that a search has left.
+struct Budget(usize);
+
+impl Budget {
+    /// Spends one read. Returns `false` when none was left.
+    const fn spend(&mut self) -> bool {
+        if self.0 == 0 {
+            return false;
+        }
+        self.0 -= 1;
+        true
+    }
+}
+
 /// The entities that `topic` names: the entity of its key and its group,
 /// else the clean entities of its seed fact.
 fn resolve(
@@ -40,8 +58,11 @@ fn resolve(
     let Some(seed) = seed else {
         return Ok(Vec::new());
     };
-    if tx.node(seed)?.label != FACT {
-        return Ok(Vec::new());
+    // A clear can retract the seed after the recall that found it.
+    match tx.get_node(seed) {
+        Ok(node) if node.label == FACT => {}
+        Err(error) if error.kind() != DbErrorKind::NotFound => return Err(error),
+        _ => return Ok(Vec::new()),
     }
     let mut links = tx.out(seed, SUBJECT)?;
     links.extend(tx.out(seed, OBJECT)?);
@@ -116,6 +137,7 @@ fn search(
         queue.push_back((*start, 0));
     }
     let mut visits = 0;
+    let mut budget = Budget(MAX_READS);
     while let Some((at, depth)) = queue.pop_front() {
         // A shorter route reached this entity after the push.
         if best.get(&at).is_some_and(|(known, _)| *known < depth) {
@@ -125,7 +147,7 @@ fn search(
             return Ok(Some(walk(&best, at)));
         }
         visits += 1;
-        if visits > MAX_VISITS {
+        if visits > MAX_VISITS || !budget.spend() {
             break;
         }
         let node = tx.node(at)?;
@@ -133,19 +155,30 @@ fn search(
             continue;
         }
         let name = text(&node, "name").unwrap_or_default();
-        if depth < MAX_PATH {
-            let mut naming: Vec<(EdgeView, bool)> = tx
-                .inward(at, SUBJECT)?
-                .into_iter()
-                .map(|e| (e, true))
-                .chain(tx.inward(at, OBJECT)?.into_iter().map(|e| (e, false)))
-                .filter(|(e, _)| !outside_of(e))
-                .collect();
-            if depth > 0 && naming.len() > MAX_HUB {
-                continue;
+        if !budget.spend() {
+            break;
+        }
+        // One read of the edges into the entity gives its facts and its
+        // merges.
+        let mut naming: Vec<(EdgeView, bool)> = Vec::new();
+        let mut same: Vec<u64> = Vec::new();
+        for edge in tx.incoming(at, None)? {
+            match edge.label.as_str() {
+                SUBJECT if !outside_of(&edge) => naming.push((edge, true)),
+                OBJECT if !outside_of(&edge) => naming.push((edge, false)),
+                SAME_AS => same.push(edge.source),
+                _ => {}
             }
+        }
+        if depth > 0 && naming.len() > MAX_HUB {
+            continue;
+        }
+        if depth < MAX_PATH {
             naming.sort_by_key(|(e, _)| e.source);
             for (edge, subject) in naming {
+                if !budget.spend() {
+                    return Ok(None);
+                }
                 let fact = tx.node(edge.source)?;
                 if !fact.properties.get("ended_ms").is_none_or(Value::is_null) {
                     continue;
@@ -153,6 +186,9 @@ fn search(
                 let Some(triple) = text(&fact, "text").and_then(|t| triple(&t)) else {
                     continue;
                 };
+                if !budget.spend() {
+                    return Ok(None);
+                }
                 let mut others = if subject {
                     tx.out(edge.source, OBJECT)?
                 } else {
@@ -162,6 +198,9 @@ fn search(
                 for other in others {
                     if outside_of(&other) {
                         continue;
+                    }
+                    if !budget.spend() {
+                        return Ok(None);
                     }
                     let step = Step {
                         from: name.clone(),
@@ -180,16 +219,18 @@ fn search(
                 }
             }
         }
-        let mut same: Vec<u64> = tx
-            .out(at, SAME_AS)?
-            .iter()
-            .map(|e| e.target)
-            .chain(tx.inward(at, SAME_AS)?.iter().map(|e| e.source))
-            .collect();
+        if !budget.spend() {
+            break;
+        }
+        same.extend(tx.out(at, SAME_AS)?.iter().map(|e| e.target));
         same.sort_unstable();
+        same.dedup();
         // The front of the queue pops last pushed first, so push in reverse
         // to keep the lowest id first.
         for other in same.into_iter().rev() {
+            if !budget.spend() {
+                return Ok(None);
+            }
             let step = Step {
                 from: name.clone(),
                 relation: String::from("same as"),
@@ -221,8 +262,11 @@ impl AletheiaStores {
                 let mut links = Vec::new();
                 for i in 0..topics.len() {
                     for j in i + 1..topics.len() {
+                        let shared = ends[i].iter().find(|id| ends[j].contains(id));
                         let found = if ends[i].is_empty() || ends[j].is_empty() {
                             Found::NoEntity
+                        } else if let Some(id) = shared {
+                            Found::SameEntity(name_of(tx, *id)?)
                         } else {
                             search(tx, &ends[i], &ends[j])?.map_or(Found::NoPath, Found::Path)
                         };

@@ -498,6 +498,8 @@ impl AletheiaStores {
             _lock: lock,
         };
         let embedded_ms = store.check_meta().await?;
+        #[cfg(feature = "entity-graph")]
+        entities::index(&store.db).await?;
         if history > 0 {
             store.history_from_ms.store(embedded_ms, Ordering::Relaxed);
         }
@@ -1036,6 +1038,9 @@ fn write_facts(
         }
     }
     let replaces = (replace && gone.len() == 1 && changes.added.len() == 1).then(|| gone[0]);
+    // The mentions of this write: it reads no edge that it made itself.
+    #[cfg(feature = "entity-graph")]
+    let mut made = entities::Made::default();
     let run = key.and_then(littleguy_core::run_key::run_of);
     // The engine appends the episode at the end of the op, so it is most
     // often not there yet. Then the episode write links the fact.
@@ -1077,7 +1082,7 @@ fn write_facts(
         }
         #[cfg(feature = "entity-graph")]
         if !undated {
-            entities::link_fact(tx, scope, fact, &entry.text)?;
+            entities::link_fact(tx, scope, fact, &entry.text, &mut made)?;
         }
     }
     Ok(())
@@ -1235,7 +1240,7 @@ fn write_log(
     let mut last = chain_end(tx, scope, old, cleared)?;
     // The entities that a new episode can mention, read once per write.
     #[cfg(feature = "entity-graph")]
-    let mut needles = None;
+    let mut needles = entities::LogMentions::default();
     for (n, entry) in new.entries[kept..].iter().enumerate() {
         let (episode, created) = episode_node(tx, scope, &entry.episode, vectors.get(n))?;
         if created {
@@ -1418,10 +1423,25 @@ impl MemoryStore for AletheiaStores {
             // The names of a cleared memory go with it: the entities, their
             // mentions and their merges.
             self.end_edges(ENTITY, &scope).await?;
+            // The entities go in writes of their own, so the entity graph
+            // does not make the last write of a clear larger.
+            let names = scope.clone();
+            let entities = self
+                .db
+                .read(move |tx| tx.find(ENTITY, "scope", &Value::from(names)))
+                .await
+                .map_err(|e| agent(&e))?;
+            for chunk in entities.chunks(edges::EDGES_PER_WRITE) {
+                let chunk = chunk.to_vec();
+                self.db
+                    .write(move |tx| edges::retract(tx, &chunk, now()?))
+                    .await
+                    .map_err(|e| agent(&e))?;
+            }
             self.db
                 .write(move |tx| {
                     let at = now()?;
-                    for label in [FACT, EDIT_KEY, SCOPE, ENTITY] {
+                    for label in [FACT, EDIT_KEY, SCOPE] {
                         retract_all(tx, &find_all(tx, label, "scope", &scope)?, at)?;
                     }
                     edges::set_layout(tx, layout)

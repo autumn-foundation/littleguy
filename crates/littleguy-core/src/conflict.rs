@@ -70,12 +70,19 @@ pub const fn retires(errors: u32) -> bool {
     // mirror-end retires
 }
 
+/// Where the episode list ` [episodes: <id>, ...]` of `entry` starts, or
+/// `None`. The list is the end of the entry, and no `[` or `]` is in it.
+/// So text after a list is never read as a list, and the outside tag
+/// after such text stays a tag.
+pub(crate) fn episodes_at(entry: &str) -> Option<usize> {
+    let at = entry.rfind(EPISODES)?;
+    let list = entry[at + EPISODES.len()..].strip_suffix(']')?;
+    (!list.contains(['[', ']'])).then_some(at)
+}
+
 /// `entry` split into its text, its outside tag and its episode list.
 pub(crate) fn split(entry: &str) -> (&str, &str, &str) {
-    let (head, episodes) = match entry.rfind(EPISODES) {
-        Some(at) if entry.ends_with(']') => entry.split_at(at),
-        _ => (entry, ""),
-    };
+    let (head, episodes) = episodes_at(entry).map_or((entry, ""), |at| entry.split_at(at));
     head.strip_suffix(TAG)
         .map_or((head, "", episodes), |text| (text, TAG, episodes))
 }

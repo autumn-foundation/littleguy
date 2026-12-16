@@ -231,12 +231,22 @@ impl Filter {
         }
         let offered = hits.len();
         // The floor measures likeness. A hit of the entity graph has a
-        // link, not a likeness, so the floor keeps it, and the gate judges.
+        // link, not a likeness. So it stays when its seed stays, and the gate
+        // judges it.
         let hits: Vec<Recalled> = match self.floor {
-            Some(floor) => hits
-                .into_iter()
-                .filter(|hit| hit.via.is_some() || permille(hit.score) >= floor)
-                .collect(),
+            Some(floor) => {
+                let seeds: Vec<String> = hits
+                    .iter()
+                    .filter(|hit| hit.via.is_none() && permille(hit.score) >= floor)
+                    .map(|hit| hit.text.clone())
+                    .collect();
+                hits.into_iter()
+                    .filter(|hit| match &hit.via {
+                        Some(via) => seeds.contains(&via.seed),
+                        None => permille(hit.score) >= floor,
+                    })
+                    .collect()
+            }
             None => hits,
         };
         let mut dropped = RecallDropped {
@@ -1258,20 +1268,35 @@ mod tests {
     #[tokio::test]
     async fn the_floor_keeps_a_hit_of_the_graph() {
         let hits = vec![
-            found("Mark's dentist is Dr Silva", 0.9),
+            found("zerg | depends on | littleguy", 0.9),
             reached("littleguy | runs on | AletheiaDB", 0.2),
             found("The boiler was serviced in May", 0.2),
         ];
-        let filtered = Filter::new(Some(500), None).apply("dentist", hits).await;
+        let filtered = Filter::new(Some(500), None).apply("zerg", hits).await;
         let texts: Vec<&str> = filtered.hits.iter().map(|h| h.text.as_str()).collect();
         assert_eq!(
             texts,
             vec![
-                "Mark's dentist is Dr Silva",
+                "zerg | depends on | littleguy",
                 "littleguy | runs on | AletheiaDB"
             ]
         );
         assert_eq!(filtered.dropped.unwrap().floor, 1);
+    }
+
+    /// A hit of the graph is only as good as its seed. A seed under the
+    /// floor gives no hit.
+    #[tokio::test]
+    async fn the_floor_drops_a_hit_of_the_graph_whose_seed_it_drops() {
+        let hits = vec![
+            found("Mark's dentist is Dr Silva", 0.9),
+            found("zerg | depends on | littleguy", 0.2),
+            reached("littleguy | runs on | AletheiaDB", 0.2),
+        ];
+        let filtered = Filter::new(Some(500), None).apply("dentist", hits).await;
+        let texts: Vec<&str> = filtered.hits.iter().map(|h| h.text.as_str()).collect();
+        assert_eq!(texts, vec!["Mark's dentist is Dr Silva"]);
+        assert_eq!(filtered.dropped.unwrap().floor, 2);
     }
 
     #[test]

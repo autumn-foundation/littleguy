@@ -92,29 +92,26 @@ pub fn guarded(block: &str) -> bool {
 /// Whether `entry` holds the outside tag.
 #[must_use]
 pub fn tagged(entry: &str) -> bool {
-    entry
-        .split(" [episodes: ")
-        .next()
-        .is_some_and(|head| head.ends_with(OUTSIDE_TAG))
+    let head = crate::conflict::episodes_at(entry).map_or(entry, |at| &entry[..at]);
+    head.ends_with(OUTSIDE_TAG)
 }
 
 /// `entry` with the outside tag.
 ///
 /// In a fact of consolidation, the tag goes
 /// before ` [episodes: ...]`, so the entry still ends with `]` and stays a
-/// fact (`fact_key::is_fact`). Another entry takes the tag at its end. An
+/// fact (`fact_key::is_fact`). Another entry takes the tag at its end.
+/// Text after an episode list makes the list text, so the tag goes last. An
 /// entry that holds the tag already stays as it is.
 #[must_use]
 pub fn with_tag(entry: &str) -> String {
     if tagged(entry) {
         return entry.to_owned();
     }
-    match entry.rfind(" [episodes: ") {
-        Some(at) if entry.ends_with(']') => {
-            format!("{} {OUTSIDE_TAG}{}", &entry[..at], &entry[at..])
-        }
-        _ => format!("{entry} {OUTSIDE_TAG}"),
-    }
+    crate::conflict::episodes_at(entry).map_or_else(
+        || format!("{entry} {OUTSIDE_TAG}"),
+        |at| format!("{} {OUTSIDE_TAG}{}", &entry[..at], &entry[at..]),
+    )
 }
 
 #[cfg(test)]

@@ -107,6 +107,10 @@ fn path(link: &Link) -> Value {
         }
         Found::NoPath => row["outcome"] = json!("no_path"),
         Found::NoEntity => row["outcome"] = json!("no_entity"),
+        Found::SameEntity(name) => {
+            row["outcome"] = json!("same_entity");
+            row["entity"] = json!(name);
+        }
     }
     row
 }
@@ -131,7 +135,9 @@ pub fn tool(
          closest current fact, episode, note, idea, goal, skill, script, finding or page, the seed, and the tool returns \
          what sits between the seeds in meaning. A high novelty means nothing you know links \
          them yet. `paths` gives the shortest chain of facts between each pair of topics, as \
-         `a -relation-> b` steps, or `no_path` or `no_entity`. Use it to join threads of your \
+         `a -relation-> b` steps (`a <-relation- b` when the fact reads the other way, \
+         `a -same as-> b` for two names that the owner merged), or `no_path`, `no_entity` or \
+         `same_entity`. Use it to join threads of your \
          memory, or before you file an idea. A fact \
          with \"undated\": true came from your old memory store: you learned it at or \
          before its \"at\" time.",
@@ -232,6 +238,11 @@ mod tests {
                     to: String::from("qwxyz"),
                     found: Found::NoEntity,
                 },
+                Link {
+                    from: String::from("Mark"),
+                    to: String::from("the owner"),
+                    found: Found::SameEntity(String::from("Mark")),
+                },
             ],
         };
         assert_eq!(
@@ -245,6 +256,7 @@ mod tests {
                 },
                 {"from": "zerg", "to": "tea", "outcome": "no_path"},
                 {"from": "zerg", "to": "qwxyz", "outcome": "no_entity"},
+                {"from": "Mark", "to": "the owner", "outcome": "same_entity", "entity": "Mark"},
             ])
         );
     }

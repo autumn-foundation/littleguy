@@ -410,7 +410,13 @@ impl AletheiaStores {
             })
             .await
             .map_err(|e| agent(&e))?;
-        let (entities, relations) = self.entity_counts().await?;
+        // The planner counts the entities as it counts each label.
+        let entities = stats
+            .labels
+            .iter()
+            .find(|label| label.label == ENTITY)
+            .map_or(0, |label| label.nodes);
+        let relations = self.relations().await?;
         let history = self.history_snapshots().await?.map(|snapshots| History {
             snapshots: count(snapshots),
             max_snapshots: count(self.history),
@@ -447,18 +453,18 @@ impl AletheiaStores {
         })
     }
 
-    /// The current entities, and the `SUBJECT` edges into them: one for
-    /// each fact that links entities (ADR `memory-is-an-entity-graph`). It
-    /// reads the edges of each entity once.
-    async fn entity_counts(&self) -> Result<(u64, u64), AgentError> {
+    /// The `SUBJECT` edges into the current entities: one for each fact
+    /// version that links entities (ADR `memory-is-an-entity-graph`). The
+    /// engine keeps no count of an edge label, so it reads the edges of
+    /// each entity once.
+    async fn relations(&self) -> Result<u64, AgentError> {
         self.db
             .read(|tx| {
-                let ids = tx.find_nodes(ENTITY, "kind", &Value::from(ENTITY))?;
                 let mut relations = 0;
-                for id in &ids {
-                    relations += count(tx.incoming(*id, Some(SUBJECT))?.len());
+                for id in tx.find_nodes(ENTITY, "kind", &Value::from(ENTITY))? {
+                    relations += count(tx.incoming(id, Some(SUBJECT))?.len());
                 }
-                Ok((count(ids.len()), relations))
+                Ok(relations)
             })
             .await
             .map_err(|e| agent(&e))

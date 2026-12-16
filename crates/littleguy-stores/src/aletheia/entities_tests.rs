@@ -257,6 +257,128 @@ async fn a_recall_finds_through_an_entity_what_the_vectors_miss() {
 }
 
 #[tokio::test]
+async fn outside_facts_do_not_crowd_out_the_clean_facts_of_an_entity() {
+    let store = store().await;
+    facts(
+        &store,
+        &[
+            "zerg | depends on | littleguy",
+            "littleguy | runs on | AletheiaDB",
+        ],
+    )
+    .await;
+    let pages: Vec<String> = (0..40)
+        .map(|n| format!("littleguy | links | page{n:02} [outside]"))
+        .collect();
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    facts(&store, &pages).await;
+    let graph = found(&store, "zerg", true, 5).await;
+    assert!(
+        texts(&graph).contains(&"littleguy | runs on | AletheiaDB"),
+        "{:?}",
+        texts(&graph)
+    );
+    let clean = graph
+        .iter()
+        .find(|hit| hit.text == "littleguy | runs on | AletheiaDB")
+        .unwrap();
+    assert!(
+        graph
+            .iter()
+            .filter(|hit| hit.via.as_ref().is_some_and(|via| via.outside))
+            .all(|hit| hit.score <= clean.score),
+        "a clean fact ranks above outside text"
+    );
+}
+
+#[tokio::test]
+async fn ended_versions_do_not_use_the_places_of_current_facts() {
+    let store = store().await;
+    facts(
+        &store,
+        &[
+            "zerg | depends on | littleguy",
+            "littleguy | runs on | AletheiaDB",
+        ],
+    )
+    .await;
+    for n in 0..40 {
+        let note = format!("littleguy | had note | n{n:02}");
+        store
+            .apply(&scope(), add(&note), &EditKey::new(format!("add-{n}")))
+            .await
+            .unwrap();
+        store
+            .apply(&scope(), remove(&note), &EditKey::new(format!("drop-{n}")))
+            .await
+            .unwrap();
+    }
+    let mut ask = recall("zerg", vec![RecallKind::Fact]);
+    ask.window = Window::Now;
+    ask.expand = true;
+    ask.limit = 5;
+    let graph = store.recall(&ask).await.unwrap();
+    assert!(
+        texts(&graph).contains(&"littleguy | runs on | AletheiaDB"),
+        "{:?}",
+        texts(&graph)
+    );
+}
+
+#[tokio::test]
+async fn a_recall_of_one_keeps_its_best_vector_hit() {
+    let store = store().await;
+    facts(
+        &store,
+        &[
+            "zerg | depends on | littleguy",
+            "littleguy | runs on | AletheiaDB",
+        ],
+    )
+    .await;
+    let graph = found(&store, "zerg", true, 1).await;
+    assert_eq!(texts(&graph), vec!["zerg | depends on | littleguy"]);
+    let two = found(&store, "zerg", true, 2).await;
+    assert_eq!(
+        texts(&two),
+        vec![
+            "zerg | depends on | littleguy",
+            "littleguy | runs on | AletheiaDB"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_clean_fact_gives_an_outside_entity_its_own_spelling() {
+    let store = store().await;
+    facts(&store, &["evil | hosts | Little\u{200b}guy [outside]"]).await;
+    let before = entity(&store, "littleguy").await.unwrap();
+    assert!(flag(&before, "outside"));
+    facts(&store, &["zerg | depends on | littleguy"]).await;
+    let after = entity(&store, "littleguy").await.unwrap();
+    assert!(!flag(&after, "outside"));
+    assert_eq!(text(&after, "name").as_deref(), Some("littleguy"));
+}
+
+#[tokio::test]
+async fn the_backfill_skips_a_node_that_a_clear_retracted() {
+    let store = store().await;
+    facts(&store, &["zerg | depends on | littleguy"]).await;
+    let id = fact(&store, "zerg | depends on | littleguy").await;
+    MemoryStore::clear(&store, &scope()).await.unwrap();
+    let mut out = Vec::new();
+    store
+        .db
+        .read(move |tx| {
+            super::entities::unlinked(tx, &[id], &mut out)?;
+            super::entities::unmentioned(tx, &[id], &mut out)?;
+            Ok(out)
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_recall_finds_an_episode_two_hops_away() {
     let store = store().await;
     facts(&store, &["zerg | depends on | littleguy"]).await;
@@ -412,6 +534,38 @@ async fn the_backfill_completes_an_episode_that_a_fact_linked_in_part() {
     );
     store.link_entities().await.unwrap();
     assert_eq!(into(&store, zerg.id, MENTIONS).await, vec![e1], "once");
+}
+
+#[tokio::test]
+async fn a_new_entity_links_the_recent_episodes_that_name_it() {
+    let store = store().await;
+    append(&store, "e1", "We moved zerg to the new host.").await;
+    facts(&store, &["zerg | depends on | littleguy"]).await;
+    let zerg = entity(&store, "zerg").await.unwrap();
+    let e1 = episode_node(&store, "e1").await;
+    assert_eq!(into(&store, zerg.id, MENTIONS).await, vec![e1]);
+}
+
+#[tokio::test]
+async fn a_specific_name_wins_a_place_over_common_words() {
+    let store = store().await;
+    let common = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima", "mike", "november", "oscar", "papa",
+    ];
+    facts(
+        &store,
+        &[
+            &format!("mark | likes | {}", common.join("; ")),
+            "Lisbon | is in | portugal",
+        ],
+    )
+    .await;
+    let text = format!("mark said {} and Lisbon", common.join(" "));
+    append(&store, "e1", &text).await;
+    let lisbon = entity(&store, "lisbon").await.unwrap();
+    let e1 = episode_node(&store, "e1").await;
+    assert_eq!(into(&store, lisbon.id, MENTIONS).await, vec![e1]);
 }
 
 #[tokio::test]
@@ -599,6 +753,28 @@ mod paths {
                 "Vale -feeds-> Goal",
             ],
             "a merge costs no fact"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_names_of_one_entity_are_the_same_entity_not_a_path() {
+        let store = store().await;
+        facts(
+            &store,
+            &["Mark | owns | zerg", "the owner | drinks | green tea"],
+        )
+        .await;
+        store
+            .merge_entities(&scope(), "Mark", "the owner")
+            .await
+            .unwrap();
+        let found = store
+            .connect(&connect(&["Mark", "the owner"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            found.paths[0].found,
+            Found::SameEntity(String::from("Mark"))
         );
     }
 

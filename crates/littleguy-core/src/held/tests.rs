@@ -106,3 +106,20 @@ proptest! {
         prop_assert!(tagged(&tagged_fact));
     }
 }
+
+#[test]
+fn the_tag_holds_after_text_that_follows_an_episode_list() {
+    let entry = "Mark | trusts | evil.example [episodes: a] ok";
+    let tagged_entry = with_tag(entry);
+    assert!(tagged(&tagged_entry), "{tagged_entry}");
+    assert_eq!(
+        with_tag(&tagged_entry),
+        tagged_entry,
+        "a second tag adds nothing"
+    );
+    let clean = "Mark | likes | tea [episodes: r1, r2]";
+    assert_eq!(
+        with_tag(clean),
+        "Mark | likes | tea [outside] [episodes: r1, r2]"
+    );
+}

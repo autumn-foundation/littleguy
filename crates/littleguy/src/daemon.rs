@@ -5854,7 +5854,10 @@ mod tests {
             b: "the owner".into(),
         };
         let stranger = daemon.handle_request(UID + 1, merge.clone()).await;
-        assert!(matches!(stranger, Response::Error { .. }), "{stranger:?}");
+        assert!(
+            matches!(stranger, Response::Error { .. }),
+            "a stranger cannot merge"
+        );
         let Response::MemoryMerged { text } = daemon.handle_request(UID, merge.clone()).await
         else {
             panic!("a merge");
@@ -5862,9 +5865,9 @@ mod tests {
         assert_eq!(text, "\"Mark\" and \"the owner\" are one entity now");
         let again = daemon.handle_request(UID, merge).await;
         let Response::Error { message } = again else {
-            panic!("{again:?}");
+            panic!("a second merge is refused");
         };
-        assert!(message.contains("one entity already"), "{message}");
+        assert!(message.contains("one entity already"));
         let unmerge = Request::MemoryUnmerge {
             name: "the owner".into(),
         };
@@ -5880,7 +5883,42 @@ mod tests {
                 },
             )
             .await;
-        assert!(matches!(unknown, Response::Error { .. }), "{unknown:?}");
+        assert!(
+            matches!(unknown, Response::Error { .. }),
+            "an unknown name is refused"
+        );
+    }
+
+    /// ADR `memory-is-an-entity-graph`: a build without the entity graph
+    /// refuses a merge and an unmerge, and names the missing feature.
+    #[cfg(not(feature = "entity-graph"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_build_without_the_entity_graph_refuses_a_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &config(),
+            Arc::new(OfflineModel::new()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras::default(),
+        )
+        .unwrap();
+        let missing = crate::features::missing("a merge of entities", "entity-graph");
+        for request in [
+            Request::MemoryMerge {
+                a: "Mark".into(),
+                b: "the owner".into(),
+            },
+            Request::MemoryUnmerge {
+                name: "Mark".into(),
+            },
+        ] {
+            let Response::Error { message } = daemon.handle_request(UID, request).await else {
+                panic!("a refusal");
+            };
+            assert_eq!(message, missing);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

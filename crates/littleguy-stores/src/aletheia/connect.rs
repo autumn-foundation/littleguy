@@ -84,6 +84,8 @@ pub enum Found {
     NoPath,
     /// A topic names no entity.
     NoEntity,
+    /// Both topics name this entity, or two names that a merge joined.
+    SameEntity(String),
 }
 
 /// One step of a path: a fact between two entities.

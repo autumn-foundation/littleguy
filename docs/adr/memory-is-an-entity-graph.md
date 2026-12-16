@@ -66,7 +66,7 @@ The research behind this ADR:
 
 | Node or edge | From | To | Holds |
 |---|---|---|---|
-| `Entity` | | | `scope`, `key`, `name`, `outside` |
+| `Entity` | | | `scope`, `key`, `eid`, `name`, `outside` |
 | `SUBJECT` | a `Fact` | its subject | `outside` |
 | `OBJECT` | a `Fact` | each object | `outside` |
 | `MENTIONS` | an `Episode` | an entity that it names | |
@@ -78,9 +78,12 @@ The research behind this ADR:
 - An entity lives in the memory scope of its facts (`agent:<id>`). An
   episode of `agent:<id>:episodes` mentions the entities of `agent:<id>`.
 - An entity has no embedding. Recall finds it through its facts.
-- The node id is the identity. The key is a lookup. An entity changes in
-  place at most once: `outside` goes from true to false when a clean fact
-  first names it.
+- The node id is the identity. The `eid` is the scope and the key,
+  joined: a write and a lookup find an entity by it. An entity changes in
+  place at most once: when a clean fact first names it, `outside` goes
+  from true to false, and `name` takes the spelling of the clean fact.
+- The engine indexes `Entity` by `eid` and by `scope`, and `Episode` by
+  `scope`. It keeps no index on disk, so each open enables them again.
 
 ### 3. Resolution: exact keys, and merges by the owner only
 
@@ -104,6 +107,9 @@ The research behind this ADR:
 
 - A fact with the outside tag marks its `SUBJECT` and `OBJECT` edges
   `outside`. An entity that only such facts name is `outside`.
+- An episode list is only a list at the end of an entry, with no `[` or
+  `]` in it. So the outside tag that `held::with_tag` puts after other
+  text stays a tag, and `triple` and `held::tagged` read the same mark.
 - Recall never expands from an outside fact, and never through an
   outside entity. An outside fact can be the end of a path, never its
   middle. So a page cannot plant a hub that pulls its text into each
@@ -117,10 +123,24 @@ The research behind this ADR:
   letter matches only as written, so "the outside mark" does not mention
   the owner. A mention stands at word bounds, and `.`, `-`, `/`, `@`,
   `:`, `_` and `\` join words, so "littleguy-stores" does not mention
-  littleguy. An episode holds at most 16 mentions.
+  littleguy. An episode holds at most 16 mentions. A specific name, of two
+  words or more or with a capital letter, takes a place first, then the
+  newest entity. So the common words of early facts do not take each
+  place.
+- A search reads the text once: it keeps the runs of word bytes of the
+  text, and only a needle whose first run is there gets a full match. A
+  match at word bounds starts with that run, so the check hides no
+  mention. A property test checks it.
+- A new clean entity links the newest 64 episodes that name it. So an
+  episode that named a thing before it was an entity mentions it.
+- A write reads only the edges of the writes before it. So each write
+  keeps the mentions that it made, and makes no second edge.
+- Outside text that names a clean entity gives the entity no degree,
+  comes after its clean facts, and scores half as much. So a page that
+  names a hub of the owner many times does not push the clean facts out.
 - Each graph hit carries `via`: the entity that reached it, the fact of
-  the vectors that named the entity (the seed), and `outside`. The `recall` and `connect` tools keep their
-  `untrusted_input` label.
+  the vectors that named the entity (the seed), and `outside`. The
+  `recall` and `connect` tools keep their `untrusted_input` label.
 - Under `[memory] outside = "hold"`, the default, an outside fact is not
   in the store. Under `"off"`, an outside fact has no tag, so its edges
   show clean. The tag is the only signal that the store reads.
@@ -131,6 +151,10 @@ The research behind this ADR:
   edge, the ended facts too. It reads 512 nodes at a time. It runs at
   each open and does not block the open. So a fact that an older build
   or a build without the feature wrote gets its edges at the next open.
+  It reads each fact at each open: the engine gives no sure order of node
+  ids, so a mark of the last fact read could skip one.
+- The mention step of the pass reads the texts with no lock. Only the
+  writes of its edges, 256 episodes at a time, hold the write lock.
 - Once, the pass then links the mentions of each episode, and records
   `entities = 1` on the `Meta` node. A new directory records it at once.
   The pass also completes an episode that a fact linked in part. It adds
@@ -145,7 +169,8 @@ The research behind this ADR:
 - A fact that ends keeps its edges. An end retracts no edge, so `as_of`
   and a recall of every time still reach it. Only a clear ends edges: a
   memory clear retracts the entities of its scope too, so the names of a
-  cleared memory do not stay.
+  cleared memory do not stay. It retracts them in writes of their own, so
+  the last write of a clear stays the size that it had.
 
 ### 6. Engine rules: the store writes, Muse stays
 
@@ -160,21 +185,25 @@ The research behind this ADR:
 1. The vector search finds the seeds, as before.
 2. Each of the 8 best seeds that is a clean fact gives its entities.
    Each clean entity and its `SAME_AS` group give the other facts that
-   name them, and the episodes that mention them: at most 32, newest
-   first.
+   name them, and the episodes that mention them: at most 32 hits that
+   pass `keep`, newest first. It reads at most 256 edges of one entity
+   for them, so an ended fact or a hit out of the window does not take a
+   place. The entity reads its edges once.
 3. A hit of the graph scores `weigh(hop_score(seed, hops), degree)` in
    thousandths. A fact is one hop away, an episode two. `weigh` divides
-   by `1 + log2(degree + 1)`, so a hub gives less.
+   by `1 + log2(degree + 1)`, so a hub gives less. The degree counts the
+   clean facts that name the entity, each version once.
    `formal/verus/src/entity.rs` proves that a graph hit never scores
    above its seed, that a longer path never scores more, and that a
    larger degree never gives more.
 4. Each hit passes `keep`: the scope, the kind and the time of the
    recall.
-5. Graph hits take at most a third of the limit, rounded up. The vector
-   hits keep the rest. A node that the vector search found keeps its
-   vector score.
-6. The `recall_floor` does not drop a graph hit: its score measures a
-   link, not likeness. The gate still asks if it fits.
+5. Graph hits take at most a third of the limit, rounded up, and never
+   the place of the best vector hit. The vector hits keep the rest. A
+   node that the vector search found keeps its vector score.
+6. The `recall_floor` keeps a graph hit when its seed passes the floor:
+   its score measures a link, not likeness. A seed under the floor gives
+   no hit. The gate still asks if a hit fits.
 7. The conflict check of a new fact recalls with no expansion. So graph
    hits do not change the facts that it compares.
 
@@ -185,20 +214,24 @@ The research behind this ADR:
 - For each pair of topics, a breadth-first search finds the shortest
   chain of clean, current facts between them, at most 4 facts long. A
   `SAME_AS` step adds no fact, so the search puts it at the front of its
-  queue (a 0-1 search). It visits at most 2 000 nodes. An entity of more than 64 facts is never
-  the middle of a path. Ties go to the lowest node ids.
-- Each pair has an outcome: `path`, `no_path` or `no_entity`. The answer
-  never hides an empty result. A step shows the fact as it states the
-  relation, `zerg -depends on-> littleguy`, and a step read backwards as
-  `<-`.
+  queue (a 0-1 search). It visits at most 2 000 nodes and makes at most
+  20 000 reads. An entity of more than 64 facts is never the middle of a
+  path. Ties go to the lowest node ids.
+- Each pair has an outcome: `path`, `no_path`, `no_entity` or
+  `same_entity`, when both topics name one entity or one `SAME_AS`
+  group. The answer never hides an empty result. A step shows the fact as
+  it states the relation, `zerg -depends on-> littleguy`, a step read
+  backwards as `<-`, and a merge as `-same as->`.
 - The Muse bridges stay.
 
 ### 9. Health
 
-- `memory_health` reports `entities` (the `Entity` label count) and
-  `relations` (the `SUBJECT` edges: the facts that link entities). The
-  hourly sample keeps both, so zerg can chart them. The health reads the
-  edges of each entity once, so its cost grows with the entities.
+- `memory_health` reports `entities` (the `Entity` label count of the
+  planner) and `relations` (the `SUBJECT` edges: each fact version that
+  links entities). The hourly sample keeps both, so zerg can chart them.
+  The engine keeps no count of an edge label, so the health reads the
+  `SUBJECT` edges of each entity once. An edit of a fact adds a relation,
+  and an end removes none: the graph keeps each version.
 - `Entity` browses as the other labels do.
 
 ### 10. A cargo feature
@@ -214,10 +247,9 @@ A build without it writes no entity, expands no recall, and refuses
   `a_recall_finds_through_an_entity_what_the_vectors_miss` shows it.
 - `connect` explains a link as a chain of facts, or says that none is
   there.
-- An append reads the entities of its scope, so its cost grows with them.
-  An engine property index removes the scan.
-- Each fact write looks up its entities by key, with a scan of the
-  `Entity` label.
+- An append reads the entities of its scope once, through the property
+  index, and its text once. Its cost grows with the entities that the
+  text can name, not with each byte of each name.
 - The mention rules miss names of one short word, names in scripts
   without spaces, and names that the owner writes in another case.
 - Later work: mentions from notes, ideas, goals and findings; a merge

@@ -13,6 +13,8 @@
 //! `formal/verus/src/entity.rs` proves [`at_word`], [`hop_score`] and
 //! [`weigh`]. Each body between the mirror markers matches the proof.
 
+use std::collections::HashSet;
+
 use crate::conflict;
 use crate::fact_key;
 
@@ -62,7 +64,8 @@ pub struct Triple {
 }
 
 /// The relation that `entry` states, or `None` when the entry has no key,
-/// or its subject or relation is not a name.
+/// when its subject is not a name, or when its relation is empty or longer
+/// than [`MAX_RELATION_CHARS`].
 ///
 /// The object splits at each `;`. A part splits at each `,` only into
 /// three parts or more of at most three words, with no number: so
@@ -73,7 +76,7 @@ pub fn triple(entry: &str) -> Option<Triple> {
     if entry.len() > fact_key::MAX_ENTRY {
         return None;
     }
-    let (text, tag, _) = conflict::split(entry);
+    let (text, _, _) = conflict::split(entry);
     let text = &text[..text.len() - conflict::date_len(text)];
     let at = fact_key::key_len(text.as_bytes());
     if at == 0 {
@@ -105,7 +108,7 @@ pub fn triple(entry: &str) -> Option<Triple> {
         subject: subject.to_owned(),
         relation: relation.to_owned(),
         objects,
-        outside: !tag.is_empty(),
+        outside: crate::held::tagged(entry),
     })
 }
 
@@ -173,7 +176,8 @@ const fn plain(c: char) -> char {
 /// ("it", "they").
 ///
 /// Lower case is not full case folding: "Straße" and "STRASSE" keep two
-/// keys. The kernel uses no Unicode tables.
+/// keys. Lower case comes from `to_lowercase` of std, so a new Unicode
+/// version of std can change a key.
 #[must_use]
 pub fn key(name: &str) -> Option<String> {
     let cleaned: String = name.chars().filter(|c| !invisible(*c)).map(plain).collect();
@@ -236,11 +240,22 @@ pub const fn at_word(p: &[u8], i: usize, n: usize) -> bool {
 }
 
 /// A text that a mention search reads: its first [`MAX_TEXT_BYTES`], with
-/// one space between words, as written and in lower case.
+/// one space between words, as written and in lower case. It also keeps
+/// the runs of word bytes of each form, so a search of many needles reads
+/// the text once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Text {
     exact: String,
     folded: String,
+    exact_runs: HashSet<String>,
+    folded_runs: HashSet<String>,
+}
+
+/// The runs of word bytes of `text`. A byte is a word byte when it is an
+/// ASCII letter or digit, or a byte of a character outside ASCII.
+fn runs(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric())
+        .filter(|run| !run.is_empty())
 }
 
 impl Text {
@@ -260,7 +275,14 @@ impl Text {
             .collect::<Vec<_>>()
             .join(" ");
         let folded = exact.to_lowercase();
-        Self { exact, folded }
+        let exact_runs = runs(&exact).map(str::to_owned).collect();
+        let folded_runs = runs(&folded).map(str::to_owned).collect();
+        Self {
+            exact,
+            folded,
+            exact_runs,
+            folded_runs,
+        }
     }
 }
 
@@ -269,6 +291,7 @@ impl Text {
 pub struct Needle {
     words: String,
     exact: bool,
+    head: String,
 }
 
 impl Needle {
@@ -294,12 +317,39 @@ impl Needle {
         } else {
             key.to_owned()
         };
-        (!words.is_empty()).then_some(Self { words, exact })
+        let head = runs(&words).next()?.to_owned();
+        Some(Self { words, exact, head })
+    }
+
+    /// Whether a match of the needle names it more surely than a common
+    /// word does: a name of two words or more, or a name with a capital
+    /// letter.
+    #[must_use]
+    pub fn specific(&self) -> bool {
+        self.exact || self.words.contains(' ')
     }
 
     /// Whether `text` mentions the needle at word bounds.
+    ///
+    /// A match at word bounds starts with the first run of word bytes of
+    /// the needle. The needle starts with a word byte, a byte that is not
+    /// a word byte bounds the match on its left, and a byte that is not a
+    /// word byte or the end bounds the run on its right. So the run of the
+    /// text at the match is that first run, and a text without it has no
+    /// match.
     #[must_use]
     pub fn in_text(&self, text: &Text) -> bool {
+        let runs = if self.exact {
+            &text.exact_runs
+        } else {
+            &text.folded_runs
+        };
+        runs.contains(&self.head) && self.scan(text)
+    }
+
+    /// Whether `text` mentions the needle at word bounds, by a scan of all
+    /// of the text.
+    fn scan(&self, text: &Text) -> bool {
         let hay = if self.exact {
             &text.exact
         } else {
@@ -353,6 +403,25 @@ pub const fn weigh(score: u16, degree: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tag_after_a_broken_episode_list_still_marks_the_fact() {
+        let entry = crate::held::with_tag("Mark | trusts | evil.example [episodes: a] ok");
+        assert!(triple(&entry).unwrap().outside, "{entry}");
+        assert!(
+            triple("Mark | trusts | evil.example [episodes: a] ok [outside]")
+                .unwrap()
+                .outside
+        );
+        assert_eq!(
+            episode_ids("a | b | c [episodes: a] ok [outside]"),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            episode_ids("a | b | c [outside] [episodes: r1]"),
+            vec!["r1"]
+        );
+    }
     use proptest::prelude::*;
 
     #[test]
@@ -552,6 +621,18 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn the_run_check_never_hides_a_mention(
+            text in "[A-Za-z .,'_@/:\\-]{0,40}( zerg| Zerg| new york| x.example)?[A-Za-z .,'_@/:-]{0,10}",
+            name in "(zerg|Zerg|new york|New York|x.example|zerg-io|o'neil)",
+        ) {
+            let key = key(&name).unwrap();
+            if let Some(needle) = Needle::new(&name, &key) {
+                let text = Text::new(&text);
+                prop_assert_eq!(needle.in_text(&text), needle.scan(&text));
+            }
+        }
+
         #[test]
         fn a_hop_never_raises_the_score(seed in any::<u16>(), hops in 0u16..64) {
             prop_assert!(hop_score(seed, hops) <= seed);

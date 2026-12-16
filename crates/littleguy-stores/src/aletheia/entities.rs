@@ -19,11 +19,12 @@
 //! The paths of `connect` are in `paths`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{
-    AletheiaDbError, EdgeView, ErrorKind as DbErrorKind, ReadTx, WriteTx,
+    AletheiaDbError, EdgeView, ErrorKind as DbErrorKind, ReadTx, WriteTx, aletheiadb,
 };
 use littleguy_core::entity::{Needle, Text, episode_ids, hop_score, key, triple, weigh};
 use serde_json::{Map, Value};
@@ -52,6 +53,14 @@ pub const MAX_SEEDS: usize = 8;
 /// The most facts, and the most episodes, that one entity gives a recall.
 pub const MAX_NEIGHBOURS: usize = 32;
 
+/// The most edges of one entity that a recall reads to find its
+/// [`MAX_NEIGHBOURS`]. An ended fact or a hit out of the window costs a
+/// read and gives no place.
+pub const MAX_INSPECT: usize = 256;
+
+/// The newest episodes that a new entity reads for its mentions.
+pub const RECENT_EPISODES: usize = 64;
+
 /// The most facts or episodes in one write of the background pass.
 const LINKS_PER_WRITE: usize = 256;
 
@@ -77,25 +86,55 @@ fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
 }
 
+/// The property lookups of the entity graph that the engine indexes. The
+/// engine keeps no index on disk, so each open enables them again.
+const INDEXED: [(&str, &str); 3] = [(ENTITY, "eid"), (ENTITY, "scope"), (EPISODE, "scope")];
+
+/// Enables the property indexes of [`INDEXED`], so a write finds an entity,
+/// and the entities or the episodes of a scope, with no scan of the label.
+///
+/// # Errors
+///
+/// Returns an error when the engine refuses an index for another reason
+/// than that it has it already.
+pub(super) async fn index(db: &super::health::Db) -> Result<(), AletheiaDbError> {
+    db.with_engine("entity_index", |engine| {
+        for (label, property) in INDEXED {
+            match engine.property_index(label, property).enable() {
+                Err(aletheiadb::Error::FailedPrecondition(_)) | Ok(()) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok::<_, aletheiadb::Error>(())
+    })
+    .await
+}
+
 /// The entity of `name` in `scope`: the one with its key, or a new one. A
-/// clean fact makes an outside entity clean. An entity changes only then.
+/// clean fact makes an outside entity clean and gives it its own
+/// spelling. An entity changes only then.
+///
+/// Returns the entity and whether it is clean from this write on: new and
+/// clean, or clean now and outside before.
 fn entity(
     tx: &mut WriteTx<'_>,
     scope: &str,
     name: &str,
     key: &str,
     outside: bool,
-) -> Result<u64, AletheiaDbError> {
+) -> Result<(u64, bool), AletheiaDbError> {
     let eid = join(&[scope, key]);
     if let Some(node) = find_one(tx, ENTITY, "eid", &eid)? {
-        if !outside && flag(&node, "outside") {
+        let cleaned = !outside && flag(&node, "outside");
+        if cleaned {
             let mut clean = Map::new();
             clean.insert("outside".to_owned(), Value::Bool(false));
+            clean.insert("name".to_owned(), Value::from(name));
             tx.update_node(node.id, &clean)?;
         }
-        return Ok(node.id);
+        return Ok((node.id, cleaned));
     }
-    tx.create_node(
+    let id = tx.create_node(
         ENTITY,
         &props(
             ENTITY,
@@ -107,7 +146,8 @@ fn entity(
                 ("outside", Value::Bool(outside)),
             ],
         ),
-    )
+    )?;
+    Ok((id, !outside))
 }
 
 /// Writes the edge `label` from `source` to `target`, with its mark.
@@ -123,6 +163,11 @@ fn marked(
     tx.create_edge(source, target, label, &map).map(drop)
 }
 
+/// The mentions that one write made. A write reads only the edges that a
+/// write before it made, so it checks its own here.
+#[derive(Debug, Default)]
+pub(super) struct Made(HashSet<(u64, u64)>);
+
 /// Links the fact `fact` of `scope` to its entities. Then it links each
 /// episode of its list to each entity of the fact that the episode names.
 /// Returns whether the fact names entities.
@@ -131,6 +176,7 @@ pub(super) fn link_fact(
     scope: &str,
     fact: u64,
     entry: &str,
+    made: &mut Made,
 ) -> Result<bool, AletheiaDbError> {
     let Some(triple) = triple(entry) else {
         return Ok(false);
@@ -139,17 +185,17 @@ pub(super) fn link_fact(
         return Ok(false);
     };
     let outside = triple.outside;
-    let subject = entity(tx, scope, &triple.subject, &subject_key, outside)?;
+    let (subject, fresh) = entity(tx, scope, &triple.subject, &subject_key, outside)?;
     marked(tx, fact, subject, SUBJECT, outside)?;
-    let mut named = vec![(subject, Needle::new(&triple.subject, &subject_key))];
+    let mut named = vec![(subject, Needle::new(&triple.subject, &subject_key), fresh)];
     for object in &triple.objects {
         // A fact about itself names its entity once.
         let Some(object_key) = key(object).filter(|k| *k != subject_key) else {
             continue;
         };
-        let id = entity(tx, scope, object, &object_key, outside)?;
+        let (id, fresh) = entity(tx, scope, object, &object_key, outside)?;
         marked(tx, fact, id, OBJECT, outside)?;
-        named.push((id, Needle::new(object, &object_key)));
+        named.push((id, Needle::new(object, &object_key), fresh));
     }
     // An outside fact names outside entities, and no episode mentions one.
     if outside {
@@ -163,23 +209,80 @@ pub(super) fn link_fact(
                 continue;
             }
             let body = Text::new(&text(&node, "text").unwrap_or_default());
-            let mut held: Vec<u64> = tx
-                .out(episode, MENTIONS)?
+            let found = named
                 .iter()
-                .map(|e| e.target)
+                .filter_map(|(id, needle, _)| needle.as_ref().map(|n| (*id, n)))
+                .filter(|(_, needle)| needle.in_text(&body))
+                .map(|(id, needle)| (id, needle.specific()))
                 .collect();
-            for (id, needle) in &named {
-                if held.len() >= MAX_MENTIONS {
-                    break;
-                }
-                if !held.contains(id) && needle.as_ref().is_some_and(|n| n.in_text(&body)) {
-                    link(tx, episode, *id, MENTIONS)?;
-                    held.push(*id);
-                }
-            }
+            add_mentions(tx, episode, found, made)?;
+        }
+    }
+    // An entity that is new to the memory links the recent episodes that
+    // name it. An older episode named it before it was an entity.
+    for (id, needle, fresh) in &named {
+        if let (Some(needle), true) = (needle, fresh) {
+            mention_recent(tx, &episodes, *id, needle, made)?;
         }
     }
     Ok(true)
+}
+
+/// Links the episode `episode` to each entity of `found` that it does not
+/// mention yet, until it holds [`MAX_MENTIONS`]. A specific name goes
+/// first, then the newest entity. So the common words of early facts do
+/// not take each place.
+fn add_mentions(
+    tx: &mut WriteTx<'_>,
+    episode: u64,
+    mut found: Vec<(u64, bool)>,
+    made: &mut Made,
+) -> Result<(), AletheiaDbError> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    let mut held: Vec<u64> = tx
+        .out(episode, MENTIONS)?
+        .iter()
+        .map(|e| e.target)
+        .collect();
+    held.extend(
+        made.0
+            .iter()
+            .filter(|(from, _)| *from == episode)
+            .map(|(_, to)| *to),
+    );
+    found.sort_by_key(|(id, specific)| (std::cmp::Reverse(*specific), std::cmp::Reverse(*id)));
+    for (id, _) in found {
+        if held.len() >= MAX_MENTIONS {
+            break;
+        }
+        if !held.contains(&id) {
+            link(tx, episode, id, MENTIONS)?;
+            made.0.insert((episode, id));
+            held.push(id);
+        }
+    }
+    Ok(())
+}
+
+/// Links the entity `id` to the newest [`RECENT_EPISODES`] episodes of the
+/// log scope `episodes` that name it with `needle`.
+fn mention_recent(
+    tx: &mut WriteTx<'_>,
+    episodes: &str,
+    id: u64,
+    needle: &Needle,
+    made: &mut Made,
+) -> Result<(), AletheiaDbError> {
+    let ids = tx.find(EPISODE, "scope", &Value::from(episodes))?;
+    for episode in ids.iter().rev().take(RECENT_EPISODES) {
+        let body = Text::new(&text(&tx.node(*episode)?, "text").unwrap_or_default());
+        if needle.in_text(&body) {
+            add_mentions(tx, *episode, vec![(id, needle.specific())], made)?;
+        }
+    }
+    Ok(())
 }
 
 /// The clean entities of the memory scope `scope` that an episode can
@@ -195,52 +298,46 @@ pub(super) fn needles(tx: &impl Reads, scope: &str) -> Result<Vec<(u64, Needle)>
         .collect())
 }
 
-/// Links the episode `episode` to each entity of `needles` that `body`
-/// names. The episode keeps at most [`MAX_MENTIONS`] mentions, and an
-/// entity that it mentions already gets no second edge.
-pub(super) fn link_mentions(
-    tx: &mut WriteTx<'_>,
-    needles: &[(u64, Needle)],
-    episode: u64,
-    body: &str,
-) -> Result<(), AletheiaDbError> {
-    let body = Text::new(body);
-    let mut held: Vec<u64> = tx
-        .out(episode, MENTIONS)?
+/// The entities of `needles` that `body` names, each with whether its name
+/// is specific.
+fn matches(needles: &[(u64, Needle)], body: &Text) -> Vec<(u64, bool)> {
+    needles
         .iter()
-        .map(|e| e.target)
-        .collect();
-    for (id, needle) in needles {
-        if held.len() >= MAX_MENTIONS {
-            break;
-        }
-        if !held.contains(id) && needle.in_text(&body) {
-            link(tx, episode, *id, MENTIONS)?;
-            held.push(*id);
-        }
-    }
-    Ok(())
+        .filter(|(_, needle)| needle.in_text(body))
+        .map(|(id, needle)| (*id, needle.specific()))
+        .collect()
+}
+
+/// The entities that the new episodes of one log write can mention, read
+/// once, and the mentions that the write made.
+#[derive(Debug, Default)]
+pub(super) struct LogMentions {
+    needles: Option<Vec<(u64, Needle)>>,
+    made: Made,
 }
 
 /// Links a new episode of the log of `scope` to the entities that its
-/// text names. `cache` keeps the entities of the memory for the rest of
+/// text names. `state` keeps the entities of the memory for the rest of
 /// the write, so a write reads them once.
 pub(super) fn mention_new(
     tx: &mut WriteTx<'_>,
     scope: &str,
-    cache: &mut Option<Vec<(u64, Needle)>>,
+    state: &mut LogMentions,
     episode: u64,
     body: &str,
 ) -> Result<(), AletheiaDbError> {
     let Some(memory) = memory_scope(scope) else {
         return Ok(());
     };
-    if cache.is_none() {
-        *cache = Some(needles(tx, memory)?);
+    if state.needles.is_none() {
+        state.needles = Some(needles(tx, memory)?);
     }
-    cache
+    let found = state
+        .needles
         .as_deref()
-        .map_or(Ok(()), |found| link_mentions(tx, found, episode, body))
+        .map(|needles| matches(needles, &Text::new(body)))
+        .unwrap_or_default();
+    add_mentions(tx, episode, found, &mut state.made)
 }
 
 /// Records the mention layout `version` in the `Meta` node. It writes
@@ -262,9 +359,18 @@ pub fn set_marker(tx: &mut WriteTx<'_>, version: i64) -> Result<(), AletheiaDbEr
 }
 
 /// The facts of `ids` that name entities and have no `SUBJECT` edge.
-fn unlinked(tx: &ReadTx<'_>, ids: &[u64], out: &mut Vec<u64>) -> Result<(), AletheiaDbError> {
+pub(super) fn unlinked(
+    tx: &ReadTx<'_>,
+    ids: &[u64],
+    out: &mut Vec<u64>,
+) -> Result<(), AletheiaDbError> {
     for id in ids {
-        let Some(entry) = text(&tx.node(*id)?, "text") else {
+        // A clear can retract a node after the read of its id.
+        let node = match tx.get_node(*id) {
+            Err(error) if error.kind() == DbErrorKind::NotFound => continue,
+            other => other?,
+        };
+        let Some(entry) = text(&node, "text") else {
             continue;
         };
         if triple(&entry).is_some() && tx.out(*id, SUBJECT)?.is_empty() {
@@ -276,8 +382,17 @@ fn unlinked(tx: &ReadTx<'_>, ids: &[u64], out: &mut Vec<u64>) -> Result<(), Alet
 
 /// The episodes of `ids` that can take one more mention. A fact that
 /// lists an episode links some of its mentions before this pass.
-fn unmentioned(tx: &ReadTx<'_>, ids: &[u64], out: &mut Vec<u64>) -> Result<(), AletheiaDbError> {
+pub(super) fn unmentioned(
+    tx: &ReadTx<'_>,
+    ids: &[u64],
+    out: &mut Vec<u64>,
+) -> Result<(), AletheiaDbError> {
     for id in ids {
+        // A clear can retract a node after the read of its id.
+        match tx.get_node(*id) {
+            Err(error) if error.kind() == DbErrorKind::NotFound => continue,
+            other => drop(other?),
+        }
         if tx.out(*id, MENTIONS)?.len() < MAX_MENTIONS {
             out.push(*id);
         }
@@ -353,7 +468,7 @@ fn permille(score: f32) -> u16 {
 type Seed = (u64, u16, String);
 
 /// Keeps the hit `id` of `score` thousandths, when it fits `recall` and no
-/// other path gave it more.
+/// other path gave it more. Returns whether the hit fits `recall`.
 fn offer(
     tx: &ReadTx<'_>,
     best: &mut BTreeMap<u64, Recalled>,
@@ -361,16 +476,53 @@ fn offer(
     recall: &Recall,
     kinds: &[RecallKind],
     via: Via,
-) -> Result<(), AletheiaDbError> {
+) -> Result<bool, AletheiaDbError> {
     let score = f32::from(score) / 1000.0;
-    if score <= 0.0 || best.get(&id).is_some_and(|hit| hit.score >= score) {
-        return Ok(());
+    if score <= 0.0 {
+        return Ok(false);
     }
-    if let Some(mut hit) = keep(&tx.node(id)?, score, recall.window, recall, kinds) {
-        hit.via = Some(via);
-        best.insert(id, hit);
+    if best.contains_key(&id) {
+        if best.get(&id).is_some_and(|hit| hit.score < score)
+            && let Some(hit) = best.get_mut(&id)
+        {
+            hit.score = score;
+            hit.via = Some(via);
+        }
+        return Ok(true);
     }
-    Ok(())
+    let Some(mut hit) = keep(&tx.node(id)?, score, recall.window, recall, kinds) else {
+        return Ok(false);
+    };
+    hit.via = Some(via);
+    best.insert(id, hit);
+    Ok(true)
+}
+
+/// The edges into the entity `id`, read once: the facts that name it,
+/// clean ones first, and the episodes that mention it. Each list is newest
+/// first, each source once.
+fn neighbours(tx: &ReadTx<'_>, id: u64) -> Result<(Vec<EdgeView>, Vec<u64>), AletheiaDbError> {
+    let mut clean = Vec::new();
+    let mut outside = Vec::new();
+    let mut mentions = Vec::new();
+    for edge in tx.incoming(id, None)? {
+        match edge.label.as_str() {
+            SUBJECT | OBJECT if outside_of(&edge) => outside.push(edge),
+            SUBJECT | OBJECT => clean.push(edge),
+            MENTIONS => mentions.push(edge.source),
+            _ => {}
+        }
+    }
+    for list in [&mut clean, &mut outside] {
+        list.sort_by_key(|e| std::cmp::Reverse(e.source));
+        list.dedup_by_key(|e| e.source);
+    }
+    // A fact that names the entity as clean text is not outside text too.
+    outside.retain(|e| !clean.iter().any(|c| c.source == e.source));
+    clean.extend(outside);
+    mentions.sort_unstable_by(|a, b| b.cmp(a));
+    mentions.dedup();
+    Ok((clean, mentions))
 }
 
 /// The hits that the entities of `seeds` reach, best first. No node of
@@ -407,45 +559,54 @@ fn reach(
                     continue;
                 }
                 let name = text(&node, "name").unwrap_or_default();
-                let mut naming = tx.inward(member, SUBJECT)?;
-                naming.extend(tx.inward(member, OBJECT)?);
-                let degree = u32::try_from(naming.len()).unwrap_or(u32::MAX);
-                naming.sort_by_key(|e| std::cmp::Reverse(e.source));
-                naming.dedup_by_key(|e| e.source);
+                let (naming, mentions) = neighbours(tx, member)?;
+                // Outside text gives the entity no weight: only the clean
+                // facts count toward its degree.
+                let clean = naming.iter().filter(|e| !outside_of(e)).count();
+                let degree = u32::try_from(clean).unwrap_or(u32::MAX);
                 let fact_score = weigh(hop_score(*score, 1), degree);
+                let mut taken = 0;
                 for edge in naming
                     .iter()
                     .filter(|e| !known.contains(&e.source))
-                    .take(MAX_NEIGHBOURS)
+                    .take(MAX_INSPECT)
                 {
                     let via = Via {
                         entity: name.clone(),
                         seed: seed_text.clone(),
                         outside: outside_of(edge),
                     };
-                    offer(tx, &mut best, (edge.source, fact_score), recall, kinds, via)?;
+                    // Outside text scores less than each clean fact.
+                    let score = if via.outside {
+                        fact_score / 2
+                    } else {
+                        fact_score
+                    };
+                    if offer(tx, &mut best, (edge.source, score), recall, kinds, via)? {
+                        taken += 1;
+                        if taken == MAX_NEIGHBOURS {
+                            break;
+                        }
+                    }
                 }
-                let mut mentions = tx.inward(member, MENTIONS)?;
-                mentions.sort_by_key(|e| std::cmp::Reverse(e.source));
                 let episode_score = weigh(hop_score(*score, 2), degree);
-                for edge in mentions
+                let mut taken = 0;
+                for source in mentions
                     .iter()
-                    .filter(|e| !known.contains(&e.source))
-                    .take(MAX_NEIGHBOURS)
+                    .filter(|id| !known.contains(id))
+                    .take(MAX_INSPECT)
                 {
                     let via = Via {
                         entity: name.clone(),
                         seed: seed_text.clone(),
                         outside: false,
                     };
-                    offer(
-                        tx,
-                        &mut best,
-                        (edge.source, episode_score),
-                        recall,
-                        kinds,
-                        via,
-                    )?;
+                    if offer(tx, &mut best, (*source, episode_score), recall, kinds, via)? {
+                        taken += 1;
+                        if taken == MAX_NEIGHBOURS {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -453,6 +614,42 @@ fn reach(
     let mut hits: Vec<(u64, Recalled)> = best.into_iter().collect();
     hits.sort_by(|(a, x), (b, y)| y.score.total_cmp(&x.score).then(a.cmp(b)));
     Ok(hits)
+}
+
+/// The entities of each memory, by its scope.
+type ByScope = HashMap<String, Arc<Vec<(u64, Needle)>>>;
+
+/// The entities that each episode of `ids` names. `known` holds the
+/// entities of each memory that an earlier chunk read; the answer gives it
+/// back with the scopes of this chunk.
+fn mentions_of(
+    tx: &ReadTx<'_>,
+    ids: &[u64],
+    mut known: ByScope,
+) -> Result<(Vec<(u64, Vec<(u64, bool)>)>, ByScope), AletheiaDbError> {
+    let mut found = Vec::new();
+    for id in ids {
+        // A clear can retract a node after the read of its id.
+        let node = match tx.get_node(*id) {
+            Err(error) if error.kind() == DbErrorKind::NotFound => continue,
+            other => other?,
+        };
+        let scope = text(&node, "scope").unwrap_or_default();
+        let Some(memory) = memory_scope(&scope) else {
+            continue;
+        };
+        if !known.contains_key(memory) {
+            known.insert(memory.to_owned(), Arc::new(needles(tx, memory)?));
+        }
+        let body = Text::new(&text(&node, "text").unwrap_or_default());
+        if let Some(needles) = known.get(memory) {
+            let names = matches(needles, &body);
+            if !names.is_empty() {
+                found.push((*id, names));
+            }
+        }
+    }
+    Ok((found, known))
 }
 
 impl AletheiaStores {
@@ -489,6 +686,7 @@ impl AletheiaStores {
                 .db
                 .write(move |tx| {
                     let mut linked = 0;
+                    let mut made = Made::default();
                     for id in chunk {
                         let Some(node) = still_there(tx, id)? else {
                             continue;
@@ -498,7 +696,9 @@ impl AletheiaStores {
                         else {
                             continue;
                         };
-                        if tx.out(id, SUBJECT)?.is_empty() && link_fact(tx, &scope, id, &entry)? {
+                        if tx.out(id, SUBJECT)?.is_empty()
+                            && link_fact(tx, &scope, id, &entry, &mut made)?
+                        {
                             linked += 1;
                         }
                     }
@@ -510,30 +710,30 @@ impl AletheiaStores {
         if marker >= ENTITIES_VERSION {
             return Ok(linked);
         }
+        // The entities of each memory, read once for the pass. An entity
+        // that a write makes during the pass links its recent episodes
+        // itself.
+        let mut by_scope = ByScope::new();
         for chunk in paged(self, &episodes, unmentioned)
             .await?
             .chunks(LINKS_PER_WRITE)
         {
-            let chunk = chunk.to_vec();
+            // The text search reads with no lock. Only the writes of the
+            // edges hold the write lock.
+            let (chunk, known) = (chunk.to_vec(), by_scope.clone());
+            let (found, known) = self
+                .db
+                .read(move |tx| mentions_of(tx, &chunk, known))
+                .await
+                .map_err(|e| agent(&e))?;
+            by_scope = known;
             let _writer = self.writer.lock().await;
             self.db
                 .write(move |tx| {
-                    let mut by_scope: HashMap<String, Vec<(u64, Needle)>> = HashMap::new();
-                    for id in chunk {
-                        let Some(node) = still_there(tx, id)? else {
-                            continue;
-                        };
-                        let scope = text(&node, "scope").unwrap_or_default();
-                        let Some(memory) = memory_scope(&scope) else {
-                            continue;
-                        };
-                        if !by_scope.contains_key(memory) {
-                            let found = needles(tx, memory)?;
-                            by_scope.insert(memory.to_owned(), found);
-                        }
-                        let body = text(&node, "text").unwrap_or_default();
-                        if let Some(found) = by_scope.get(memory) {
-                            link_mentions(tx, found, id, &body)?;
+                    let mut made = Made::default();
+                    for (id, names) in found {
+                        if still_there(tx, id)?.is_some() {
+                            add_mentions(tx, id, names, &mut made)?;
                         }
                     }
                     Ok(())
@@ -681,7 +881,9 @@ impl AletheiaStores {
             .read(move |tx| reach(tx, &seeds, &known, &recall, &kinds))
             .await
             .map_err(|e| agent(&e))?;
-        graph.truncate(limit.div_ceil(3));
+        // The graph takes at most a third of the places, and never the
+        // place of the best vector hit.
+        graph.truncate(limit.div_ceil(3).min(limit.saturating_sub(1)));
         shown.truncate(limit.saturating_sub(graph.len()));
         shown.extend(graph);
         shown.sort_by(|(_, a), (_, b)| b.score.total_cmp(&a.score));

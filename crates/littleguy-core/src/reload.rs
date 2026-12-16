@@ -7,7 +7,9 @@
 //! old value until the next start, and the reload names them.
 //!
 //! The kernel is pure: [`merge`] compares two configs and returns the one
-//! to run, with the names of the sections that changed.
+//! to run, with the names of the sections that changed. The daemon can
+//! add a part of a restart section that changed on the host
+//! ([`Merge::restart_in`]).
 
 use crate::Config;
 
@@ -20,6 +22,8 @@ pub struct Merge {
     /// The sections that changed and apply now, in file order.
     pub applied: Vec<&'static str>,
     /// The sections that changed and wait for a restart, in file order.
+    /// A part of a section that changed on the host waits too. Its name is
+    /// `<section>.<part>`, such as `sandbox.toolchains`.
     pub restart: Vec<&'static str>,
     /// The sections that changed and shape the agent profile, in file
     /// order. autumn-harvest reads the profile once per run (autumn-harvest
@@ -33,6 +37,22 @@ impl Merge {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.applied.is_empty() && self.profile.is_empty()
+    }
+
+    /// Adds `name` to [`Merge::restart`] in file order, as a part of the
+    /// restart section `section`. `section` is one of
+    /// [`RESTART_SECTIONS`]. The daemon names a change on the host this
+    /// way, such as a new toolchain of `sandbox` (issue #268).
+    pub fn restart_in(&mut self, section: &str, name: &'static str) {
+        let rank = |name: &str| RESTART_SECTIONS.iter().position(|key| *key == name);
+        let after = rank(section);
+        debug_assert!(after.is_some(), "`{section}` is no restart section");
+        let at = self
+            .restart
+            .iter()
+            .position(|other| rank(other) > after)
+            .unwrap_or(self.restart.len());
+        self.restart.insert(at, name);
     }
 }
 
@@ -95,7 +115,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     );
     live!(discord, slack, camel);
     keep!(san_mateo, google);
-    live!(memory, brief, heartbeat, skills, projects);
+    live!(memory, brief, heartbeat, skills, projects, permissions);
     profile!(tools);
     keep!(sandbox, scripts, jobs);
     live!(approvals, flow);
@@ -186,6 +206,41 @@ mod tests {
     }
 
     #[test]
+    fn a_part_of_a_restart_section_waits_in_file_order() {
+        let config = parse("");
+        let mut merge = merge(&config, config.clone());
+        merge.restart_in("sandbox", "sandbox.toolchains");
+        assert_eq!(merge.restart, ["sandbox.toolchains"]);
+        assert!(merge.is_empty());
+
+        merge.restart = vec!["model", "skills.vet.model", "sandbox", "mcp", "ui"];
+        merge.restart_in("sandbox", "sandbox.toolchains");
+        assert_eq!(
+            merge.restart,
+            [
+                "model",
+                "skills.vet.model",
+                "sandbox",
+                "sandbox.toolchains",
+                "mcp",
+                "ui"
+            ]
+        );
+
+        merge.restart = vec!["owner", "jobs"];
+        merge.restart_in("sandbox", "sandbox.toolchains");
+        assert_eq!(merge.restart, ["owner", "sandbox.toolchains", "jobs"]);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "is no restart section")]
+    fn a_part_of_a_live_section_is_refused() {
+        let config = parse("");
+        merge(&config, config.clone()).restart_in("memory", "memory.x");
+    }
+
+    #[test]
     fn the_same_config_changes_nothing() {
         let config = parse("system = \"hi\"");
         let merge = merge(&config, config.clone());
@@ -205,6 +260,19 @@ mod tests {
             parse(&format!("{head}ticks = false")),
         );
         assert_eq!(merge.applied, ["projects"]);
+    }
+
+    #[test]
+    fn a_permission_change_applies_at_once() {
+        // A grant that the owner takes away must stop at the reload, and a
+        // new grant must start there (littleguy#367).
+        let granted = parse("[permissions]\nunattended = [\"workspace\"]");
+        let merge = merge(&granted, parse(""));
+        assert_eq!(merge.applied, ["permissions"]);
+        assert!(!merge.config.permissions.workspace);
+        let merge = super::merge(&parse(""), granted);
+        assert_eq!(merge.applied, ["permissions"]);
+        assert!(merge.config.permissions.workspace);
     }
 
     #[test]

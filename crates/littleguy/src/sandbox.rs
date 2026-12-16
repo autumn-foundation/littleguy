@@ -56,6 +56,42 @@ mod owner_env;
 #[cfg(feature = "sandbox")]
 mod toolchain;
 
+/// The toolchains of `[sandbox]` as the host gave them at start.
+#[cfg(feature = "sandbox")]
+pub use toolchain::Watch as ToolchainWatch;
+/// A fake rustup for tests.
+#[cfg(all(test, feature = "sandbox", target_os = "linux"))]
+pub use toolchain::fake::Rustup as FakeRustup;
+
+/// The toolchains of `[sandbox]`. This build has no sandbox, so it finds
+/// none.
+#[cfg(not(feature = "sandbox"))]
+#[derive(Debug, Default)]
+pub struct ToolchainWatch;
+
+#[cfg(not(feature = "sandbox"))]
+impl ToolchainWatch {
+    /// No toolchain, because this build has no sandbox.
+    #[must_use]
+    pub const fn start(_config: Option<&SandboxConfig>) -> Self {
+        Self
+    }
+
+    /// Never, because this build has no sandbox.
+    #[must_use]
+    #[expect(
+        clippy::unused_self,
+        reason = "the method matches the watch of a build with the sandbox"
+    )]
+    pub const fn changed(&self) -> bool {
+        false
+    }
+}
+
+/// The part of a reload that waits for a restart because the host gives
+/// a different toolchain from the one at start (issue #268).
+pub const NEW_TOOLCHAIN: &str = "sandbox.toolchains";
+
 /// The name of the tool. The engine names it the same way, and a test
 /// checks that.
 pub const TOOL: &str = "run_code";
@@ -165,20 +201,28 @@ pub const fn give(
 ///
 /// Always.
 #[cfg(not(feature = "sandbox"))]
-pub fn runtime(_config: &SandboxConfig, _secrets: &[String]) -> Result<Runtime> {
+pub fn runtime(
+    _config: &SandboxConfig,
+    _secrets: &[String],
+    _toolchains: &ToolchainWatch,
+) -> Result<Runtime> {
     anyhow::bail!(crate::features::missing("[sandbox]", "sandbox"))
 }
 
 #[cfg(feature = "sandbox")]
-/// Builds the runtime of `config`, with each toolchain of the host that it
-/// names (ADR `sandbox-toolchains`).
+/// Builds the runtime of `config`, with each toolchain of `toolchains`
+/// (ADR `sandbox-toolchains`).
 ///
 /// # Errors
 ///
 /// Returns an error when the backend does not start, for example a missing
 /// Firecracker binary or image, or when the backend cannot meet the policy.
-pub fn runtime(config: &SandboxConfig, secrets: &[String]) -> Result<Arc<SandboxRuntime>> {
-    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
+pub fn runtime(
+    config: &SandboxConfig,
+    secrets: &[String],
+    toolchains: &ToolchainWatch,
+) -> Result<Arc<SandboxRuntime>> {
+    let config = &toolchains.apply(config);
     if config.approve == SandboxApprove::Dangerous {
         tracing::warn!(
             "approve = \"dangerous\": each run_code call runs at once, with no wait and no review, even after outside text such as a web page; use it only on a machine or container that is thrown away after the task"
@@ -236,13 +280,25 @@ pub fn runtime_on(
 ) -> Result<Arc<SandboxRuntime>> {
     let backend = owner_env::OwnerEnv::wrap(backend, &config.env.vars);
     let policy = policy_of(config);
-    let default_limits = overlay(policy.default_limits, &config.limits.default);
-    let max_limits = at_least(
-        overlay(policy.max_limits, &config.limits.max),
-        default_limits,
-        &config.limits.max,
-    );
+    let (default_limits, max_limits) = limits_of(&policy, &config.limits);
     runtime_with(backend, policy.with_limits(default_limits, max_limits))
+}
+
+#[cfg(feature = "sandbox")]
+/// The default and the max limits of `policy` with the owner `limits`. A
+/// key that the owner names in one table moves the other table, unless
+/// the owner names the key there too.
+fn limits_of(
+    policy: &SandboxPolicy,
+    limits: &littleguy_core::SandboxLimits,
+) -> (EngineLimits, EngineLimits) {
+    let default = overlay(policy.default_limits, &limits.default);
+    let max = at_least(
+        overlay(policy.max_limits, &limits.max),
+        default,
+        &limits.max,
+    );
+    (at_most(default, max, &limits.default), max)
 }
 
 #[cfg(feature = "sandbox")]
@@ -281,6 +337,45 @@ fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     }
 }
 
+#[cfg(all(feature = "mutants", target_os = "linux"))]
+/// The runtime of one arm of a mutant run (ADR `a-test-proves-its-kills`):
+/// the `host` backend in `dir`, with the toolchains and the environment of
+/// `config`, and `timeout` as its wall clock. The code never gets the
+/// variables of `secrets`.
+///
+/// # Errors
+///
+/// Returns an error when the runtime does not start.
+pub fn arm_runtime(
+    config: &SandboxConfig,
+    secrets: &[String],
+    dir: PathBuf,
+    timeout: std::time::Duration,
+) -> Result<Arc<SandboxRuntime>> {
+    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
+    let backend: Arc<dyn Backend> = Arc::new(host::HostBackend::new(dir, secrets));
+    let limits = littleguy_core::RunLimits {
+        timeout_secs: Some(timeout.as_secs().max(1)),
+        ..littleguy_core::RunLimits::default()
+    };
+    job_runtime_on(backend, config, &limits, 1)
+}
+
+#[cfg(all(feature = "mutants", not(target_os = "linux")))]
+/// Refuses an arm of a mutant run: the `host` backend runs only on Linux.
+///
+/// # Errors
+///
+/// Always.
+pub fn arm_runtime(
+    _config: &SandboxConfig,
+    _secrets: &[String],
+    _dir: PathBuf,
+    _timeout: std::time::Duration,
+) -> Result<Arc<SandboxRuntime>> {
+    anyhow::bail!(only_on_linux("host"))
+}
+
 #[cfg(feature = "jobs")]
 /// The limits of a job when `[jobs] limits` leaves a key out (ADR
 /// `background-jobs`). A cargo build of a real workspace fits them.
@@ -298,8 +393,10 @@ pub const JOB_LIMITS: EngineLimits = EngineLimits {
 /// The runtime of the jobs: the backend and the network of `config`, and
 /// `limits` over [`JOB_LIMITS`] as both the default and the maximum. So a
 /// job gets the full limits when it asks for nothing, and may ask for less.
-/// It gets each toolchain of the host that `config` names, as `run_code`
-/// does.
+/// It gets each toolchain of `toolchains`, as `run_code` does. On the host
+/// backend, a job runs in the work folder, so a build in a checkout keeps
+/// its target folder (ADR `jobs-run-on-the-host`). It never gets the
+/// variables of `secrets`.
 ///
 /// # Errors
 ///
@@ -307,16 +404,16 @@ pub const JOB_LIMITS: EngineLimits = EngineLimits {
 /// policy.
 pub fn job_runtime(
     config: &SandboxConfig,
+    secrets: &[String],
     limits: &littleguy_core::RunLimits,
     running: u32,
+    toolchains: &ToolchainWatch,
 ) -> Result<Arc<SandboxRuntime>> {
-    let config = &toolchain::resolve(config, &toolchain::Host::of_daemon());
+    let config = &toolchains.apply(config);
     let backend: Arc<dyn Backend> = match &config.backend {
         SandboxBackend::Process => process(&config.files)?,
         SandboxBackend::Firecracker(fc) => firecracker(fc)?,
-        // The config check refuses `[jobs]` with the host backend: a job
-        // would outlive its turn as the owner.
-        SandboxBackend::Host { .. } => anyhow::bail!("the host backend runs no jobs"),
+        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)), secrets)?,
     };
     job_runtime_on(backend, config, limits, running)
 }
@@ -416,6 +513,55 @@ pub fn overlay(base: EngineLimits, limits: &littleguy_core::RunLimits) -> Engine
         max_file_bytes: limits.file_mib.map_or(base.max_file_bytes, mib),
         max_open_files: limits.open_files.unwrap_or(base.max_open_files),
         max_output_bytes: limits.output_kib.map_or(base.max_output_bytes, kib),
+    }
+}
+
+#[cfg(feature = "sandbox")]
+/// `default`, lowered to `max` in each key that `set` leaves out. An owner
+/// who lowers a max and names no default means the max to hold. A key
+/// that `set` names stays as it is, and the config check already refuses
+/// a default above its max.
+#[must_use]
+pub fn at_most(
+    default: EngineLimits,
+    max: EngineLimits,
+    set: &littleguy_core::RunLimits,
+) -> EngineLimits {
+    let pick = |default: u64, max: u64, named: bool| if named { default } else { default.min(max) };
+    let pick32 =
+        |default: u32, max: u32, named: bool| if named { default } else { default.min(max) };
+    EngineLimits {
+        wall_clock_ms: pick(
+            default.wall_clock_ms,
+            max.wall_clock_ms,
+            set.timeout_secs.is_some(),
+        ),
+        cpu_seconds: pick(default.cpu_seconds, max.cpu_seconds, set.cpu_secs.is_some()),
+        memory_bytes: pick(
+            default.memory_bytes,
+            max.memory_bytes,
+            set.memory_mib.is_some(),
+        ),
+        max_processes: pick32(
+            default.max_processes,
+            max.max_processes,
+            set.processes.is_some(),
+        ),
+        max_file_bytes: pick(
+            default.max_file_bytes,
+            max.max_file_bytes,
+            set.file_mib.is_some(),
+        ),
+        max_open_files: pick32(
+            default.max_open_files,
+            max.max_open_files,
+            set.open_files.is_some(),
+        ),
+        max_output_bytes: pick(
+            default.max_output_bytes,
+            max.max_output_bytes,
+            set.output_kib.is_some(),
+        ),
     }
 }
 
@@ -560,6 +706,10 @@ fn firecracker(config: &FirecrackerConfig) -> Result<Arc<dyn Backend>> {
 mod tests {
     use autumn_harvest::sandbox::policy::{DEFAULT_LIMITS, MAX_LIMITS};
     use littleguy_core::RunLimits;
+    use littleguy_core::config::{
+        MAX_LIMIT_CPU_SECS, MAX_LIMIT_MIB, MAX_LIMIT_OPEN_FILES, MAX_LIMIT_OUTPUT_KIB,
+        MAX_LIMIT_TIMEOUT_SECS, MIN_LIMIT_OPEN_FILES,
+    };
 
     use super::*;
 
@@ -626,6 +776,128 @@ mod tests {
     }
 
     #[test]
+    fn the_config_bounds_are_the_engine_bounds() {
+        use autumn_harvest::sandbox::MAX_TIMEOUT;
+        use autumn_harvest::sandbox::policy::{
+            MAX_CPU_SECONDS, MAX_LIMIT_BYTES, MAX_OPEN_FILES, MIN_OPEN_FILES,
+        };
+        assert_eq!(MAX_LIMIT_CPU_SECS, MAX_CPU_SECONDS);
+        assert_eq!(MAX_LIMIT_MIB << 20, MAX_LIMIT_BYTES);
+        assert_eq!(MAX_LIMIT_OPEN_FILES, MAX_OPEN_FILES);
+        assert_eq!(MIN_LIMIT_OPEN_FILES, MIN_OPEN_FILES);
+        assert_eq!(
+            std::time::Duration::from_secs(MAX_LIMIT_TIMEOUT_SECS),
+            MAX_TIMEOUT
+        );
+    }
+
+    /// Each key with a config bound: the least and the most value that the
+    /// config check accepts.
+    fn bounds() -> [(&'static str, u64, u64); 6] {
+        [
+            ("timeout_secs", 1, MAX_LIMIT_TIMEOUT_SECS),
+            ("cpu_secs", 1, MAX_LIMIT_CPU_SECS),
+            ("memory_mib", 1, MAX_LIMIT_MIB),
+            ("file_mib", 1, MAX_LIMIT_MIB),
+            (
+                "open_files",
+                u64::from(MIN_LIMIT_OPEN_FILES),
+                u64::from(MAX_LIMIT_OPEN_FILES),
+            ),
+            ("output_kib", 1, MAX_LIMIT_OUTPUT_KIB),
+        ]
+    }
+
+    /// Limits with only `key` set to `value`.
+    fn one(key: &str, value: u64) -> RunLimits {
+        let mut limits = RunLimits::default();
+        match key {
+            "timeout_secs" => limits.timeout_secs = Some(value),
+            "cpu_secs" => limits.cpu_secs = Some(value),
+            "memory_mib" => limits.memory_mib = Some(value),
+            "file_mib" => limits.file_mib = Some(value),
+            // A value past `u32` stays past the bound.
+            "open_files" => limits.open_files = Some(u32::try_from(value).unwrap_or(u32::MAX)),
+            "output_kib" => limits.output_kib = Some(value),
+            _ => panic!("no key {key}"),
+        }
+        limits
+    }
+
+    /// The policy that `runtime_on` builds for `limits` on the process
+    /// backend.
+    fn policy_with(limits: littleguy_core::SandboxLimits) -> SandboxPolicy {
+        let policy = policy_of(&config(limits));
+        let (default, max) = limits_of(&policy, &limits);
+        policy.with_limits(default, max)
+    }
+
+    /// The owner limits with `key` set to `value` in `default`, then in
+    /// `max`.
+    fn in_each_table(key: &str, value: u64) -> [littleguy_core::SandboxLimits; 2] {
+        [
+            littleguy_core::SandboxLimits {
+                default: one(key, value),
+                ..littleguy_core::SandboxLimits::default()
+            },
+            littleguy_core::SandboxLimits {
+                max: one(key, value),
+                ..littleguy_core::SandboxLimits::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn the_engine_takes_each_limit_at_its_config_bounds() {
+        for (key, min, max) in bounds() {
+            for value in [min, max] {
+                for limits in in_each_table(key, value) {
+                    let policy = policy_with(limits);
+                    assert!(
+                        policy.validate().is_ok(),
+                        "{key} = {value}: {:?}",
+                        policy.validate()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_engine_refuses_each_limit_past_its_config_bounds() {
+        for (key, min, max) in bounds() {
+            for value in [min - 1, max + 1] {
+                for limits in in_each_table(key, value) {
+                    assert!(policy_with(limits).validate().is_err(), "{key} = {value}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lowered_max_lowers_a_default_that_the_owner_left_out() {
+        let limits = littleguy_core::SandboxLimits {
+            max: one("timeout_secs", 10),
+            ..littleguy_core::SandboxLimits::default()
+        };
+        let policy = policy_with(limits);
+        assert_eq!(policy.default_limits.wall_clock_ms, 10_000);
+        assert_eq!(
+            policy.default_limits.cpu_seconds,
+            DEFAULT_LIMITS.cpu_seconds
+        );
+        let named = littleguy_core::SandboxLimits {
+            default: one("timeout_secs", 5),
+            ..limits
+        };
+        assert_eq!(
+            policy_with(named).default_limits.wall_clock_ms,
+            5_000,
+            "a named default stays"
+        );
+    }
+
+    #[test]
     fn the_config_check_refuses_each_env_name_that_the_engine_refuses() {
         use autumn_harvest::sandbox::request::{EXECUTOR_ENV, validate_env_name};
         assert_eq!(littleguy_core::config::EXECUTOR_ENV, EXECUTOR_ENV);
@@ -664,11 +936,22 @@ mod tests {
         let mut settings = config(littleguy_core::SandboxLimits::default());
         settings.env.path = vec!["/opt/rust/bin".into()];
         let engine = SandboxPolicy::for_development().path_env;
-        let path = runtime(&settings, &[]).unwrap().policy().path_env.clone();
+        let path = runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+            .unwrap()
+            .policy()
+            .path_env
+            .clone();
         assert_eq!(path, format!("/opt/rust/bin:{engine}"));
         #[cfg(feature = "jobs")]
         {
-            let job = job_runtime(&settings, &RunLimits::default(), 1).unwrap();
+            let job = job_runtime(
+                &settings,
+                &[],
+                &RunLimits::default(),
+                1,
+                &crate::sandbox::ToolchainWatch::default(),
+            )
+            .unwrap();
             assert_eq!(job.policy().path_env, path);
         }
     }
@@ -686,7 +969,12 @@ mod tests {
                 ..RunLimits::default()
             },
         };
-        let runtime = runtime(&config(limits), &[]).unwrap();
+        let runtime = runtime(
+            &config(limits),
+            &[],
+            &crate::sandbox::ToolchainWatch::default(),
+        )
+        .unwrap();
         let policy = runtime.policy();
         assert_eq!(policy.default_limits.cpu_seconds, 120);
         assert_eq!(policy.default_limits.max_file_bytes, 512 << 20);
@@ -699,8 +987,10 @@ mod tests {
     fn the_job_runtime_gives_the_job_limits_to_a_call_that_asks_none() {
         let runtime = job_runtime(
             &config(littleguy_core::SandboxLimits::default()),
+            &[],
             &RunLimits::default(),
             2,
+            &crate::sandbox::ToolchainWatch::default(),
         )
         .unwrap();
         let policy = runtime.policy();
@@ -714,8 +1004,10 @@ mod tests {
         };
         let runtime = job_runtime(
             &config(littleguy_core::SandboxLimits::default()),
+            &[],
             &raised,
             2,
+            &crate::sandbox::ToolchainWatch::default(),
         )
         .unwrap();
         assert_eq!(runtime.policy().default_limits.wall_clock_ms, 7_200_000);
@@ -731,8 +1023,10 @@ mod tests {
         // `ulimit -f` counts blocks of 512 bytes.
         let runtime = job_runtime(
             &config(littleguy_core::SandboxLimits::default()),
+            &[],
             &RunLimits::default(),
             1,
+            &crate::sandbox::ToolchainWatch::default(),
         )
         .unwrap();
         let out = runtime
@@ -766,7 +1060,14 @@ mod tests {
             .env
             .vars
             .insert(String::from("CARGO_HOME"), String::from("/opt/cargo"));
-        let runtime = job_runtime(&settings, &RunLimits::default(), 1).unwrap();
+        let runtime = job_runtime(
+            &settings,
+            &[],
+            &RunLimits::default(),
+            1,
+            &crate::sandbox::ToolchainWatch::default(),
+        )
+        .unwrap();
         let out = runtime
             .run(
                 &SandboxRequest::new("sh", "echo \"$CARGO_HOME\""),
@@ -790,7 +1091,12 @@ mod tests {
             },
             max: RunLimits::default(),
         };
-        let runtime = runtime(&config(limits), &[]).unwrap();
+        let runtime = runtime(
+            &config(limits),
+            &[],
+            &crate::sandbox::ToolchainWatch::default(),
+        )
+        .unwrap();
         let out = runtime
             .run(
                 &SandboxRequest::new("sh", "ulimit -f; ulimit -t"),
@@ -843,6 +1149,7 @@ mod tests {
                     env: littleguy_core::RunEnv::default(),
                 },
                 &[],
+                &crate::sandbox::ToolchainWatch::default(),
             )
             .unwrap();
             let out = runtime
@@ -911,7 +1218,9 @@ mod tests {
                     toolchains: Vec::new(),
                 },
             };
-            let runtime = super::super::runtime(&settings, &[]).unwrap();
+            let runtime =
+                super::super::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+                    .unwrap();
             let out = runtime
                 .run(
                     &SandboxRequest::new("sh", "greet; echo \"$PATH\""),
@@ -967,7 +1276,12 @@ cargo build --offline -q 2>&1 && ./target/debug/hi"#;
                     ..littleguy_core::RunEnv::default()
                 },
             };
-            let runtime = super::super::runtime(&settings, &[]).unwrap();
+            let runtime = super::super::runtime(
+                &settings,
+                &[],
+                &super::super::ToolchainWatch::start(Some(&settings)),
+            )
+            .unwrap();
             let out = runtime
                 .run(
                     &SandboxRequest::new("sh", HELLO_CRATE),

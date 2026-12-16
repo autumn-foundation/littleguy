@@ -23,7 +23,8 @@
 //! `camel` feature.
 //!
 //! The file also keeps each tool call that waits for an approval
-//! ([`approvals`]), and the goals and ideas of the assistant (`plans`,
+//! ([`approvals`]), the answers of approvals that did not go out yet
+//! ([`kept_answers`]), and the goals and ideas of the assistant (`plans`,
 //! with the `plans` feature).
 //!
 //! `RunLog`, with the `self-debug` feature, is the one reader of `lg.db` itself. It opens the file read
@@ -54,13 +55,20 @@ pub mod conflict;
 pub mod conversations;
 #[cfg(feature = "council")]
 pub mod council;
+#[cfg(feature = "aletheia")]
+mod digest;
 #[cfg(feature = "self-debug")]
 pub mod fetch_log;
 pub mod gate_log;
 pub mod held;
+pub mod kept_answers;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
+#[cfg(feature = "skills")]
+pub mod metaskill_edits;
+#[cfg(feature = "mutants")]
+pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
 #[cfg(feature = "patches")]
@@ -84,6 +92,8 @@ pub mod skill_evals;
 #[cfg(feature = "skills")]
 pub mod skill_vets;
 pub mod sql_profile;
+#[cfg(feature = "skills")]
+pub mod task_skills;
 pub mod tick_calls;
 #[cfg(feature = "self-debug")]
 pub mod tick_log;
@@ -96,12 +106,15 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 25;
+pub const SCHEMA_VERSION: i64 = 32;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
 /// the same bound for the episode log.
 pub const MAX_EDIT_KEYS: i64 = 4_096;
+
+#[cfg(feature = "aletheia")]
+pub use digest::EMPTY_MEMORY_DIGEST;
 
 /// The tables of the stores, and the indexes that the SQL profile asked
 /// for (ADR sql-profiling). An index serves a lookup by status, by owner
@@ -141,6 +154,14 @@ CREATE TABLE IF NOT EXISTS approvals (
     requester TEXT,
     verdict   TEXT,
     closed    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS kept_answers (
+    approval INTEGER PRIMARY KEY,
+    service  TEXT NOT NULL,
+    channel  TEXT NOT NULL,
+    text     TEXT NOT NULL,
+    tries    INTEGER NOT NULL DEFAULT 0,
+    next_ms  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ideas (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -189,7 +210,8 @@ CREATE TABLE IF NOT EXISTS skill_drafts (
     trace       TEXT NOT NULL DEFAULT '[]',
     variant_of  TEXT NOT NULL DEFAULT '',
     proposed_name TEXT NOT NULL DEFAULT '',
-    merge_of    TEXT NOT NULL DEFAULT ''
+    merge_of    TEXT NOT NULL DEFAULT '',
+    scope       TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_eval_runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -265,6 +287,41 @@ CREATE TABLE IF NOT EXISTS skill_vets (
     at_ms           INTEGER NOT NULL,
     owner           TEXT
 );
+CREATE TABLE IF NOT EXISTS task_skills (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    source          TEXT NOT NULL,
+    task_digest     TEXT NOT NULL,
+    metaskill       TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    outcome         TEXT,
+    model           TEXT NOT NULL,
+    input_tokens    INTEGER,
+    output_tokens   INTEGER,
+    cost_usd_micros INTEGER,
+    at_ms           INTEGER NOT NULL,
+    key             TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS metaskill_edits (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    key             TEXT NOT NULL,
+    section         TEXT NOT NULL,
+    body            TEXT NOT NULL,
+    text            TEXT NOT NULL,
+    base            TEXT NOT NULL,
+    null_hypothesis TEXT NOT NULL,
+    evals           TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'draft',
+    created_ms      INTEGER NOT NULL,
+    decided_ms      INTEGER
+);
+CREATE TABLE IF NOT EXISTS vet_queue (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject   TEXT NOT NULL,
+    name      TEXT NOT NULL,
+    use_text  TEXT NOT NULL,
+    text      TEXT NOT NULL,
+    queued_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS skill_merge_declines (
     digest      TEXT PRIMARY KEY,
     members     TEXT NOT NULL,
@@ -294,7 +351,8 @@ CREATE TABLE IF NOT EXISTS prompt_runs (
     report      TEXT NOT NULL DEFAULT '{}',
     version     INTEGER,
     created_ms  INTEGER NOT NULL,
-    finished_ms INTEGER
+    finished_ms INTEGER,
+    key         TEXT
 );
 CREATE TABLE IF NOT EXISTS prompt_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -398,6 +456,37 @@ CREATE TABLE IF NOT EXISTS patches (
     updated_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS mutant_runs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project    TEXT NOT NULL,
+    branch     TEXT NOT NULL,
+    head       TEXT NOT NULL,
+    fork       TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    verdict    TEXT,
+    reason     TEXT NOT NULL DEFAULT '',
+    counted    INTEGER NOT NULL DEFAULT 0,
+    lost       INTEGER NOT NULL DEFAULT 0,
+    gained     INTEGER NOT NULL DEFAULT 0,
+    missed     INTEGER NOT NULL DEFAULT 0,
+    survivors  TEXT NOT NULL DEFAULT '[]',
+    files      TEXT NOT NULL DEFAULT '[]',
+    tests      TEXT NOT NULL DEFAULT '[]',
+    note       TEXT NOT NULL DEFAULT '',
+    queued_ms  INTEGER NOT NULL,
+    started_ms INTEGER,
+    ended_ms   INTEGER,
+    pr_url     TEXT,
+    opened_by  TEXT,
+    tries      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mutant_gate_fired (
+    project    TEXT PRIMARY KEY,
+    fired      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mutant_run_starts (
+    started_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL,
@@ -407,7 +496,9 @@ CREATE TABLE IF NOT EXISTS script_drafts (
     status      TEXT NOT NULL DEFAULT 'draft',
     created_ms  INTEGER NOT NULL,
     key         TEXT UNIQUE,
-    usage       TEXT NOT NULL DEFAULT ''
+    usage       TEXT NOT NULL DEFAULT '',
+    purpose     TEXT NOT NULL DEFAULT '',
+    vet_verdict TEXT
 );
 CREATE TABLE IF NOT EXISTS scripts (
     name        TEXT PRIMARY KEY,
@@ -428,7 +519,8 @@ CREATE TABLE IF NOT EXISTS script_runs (
     outcome     TEXT NOT NULL,
     duration_ms INTEGER NOT NULL,
     at_ms       INTEGER NOT NULL,
-    key         TEXT UNIQUE
+    key         TEXT UNIQUE,
+    runs        INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS wakes (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -438,10 +530,20 @@ CREATE TABLE IF NOT EXISTS wakes (
     created_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS wake_chain (
+    id        INTEGER PRIMARY KEY CHECK (id = 1),
+    last_wake INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS seen_marks (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
     turns INTEGER NOT NULL,
     tail  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS kept_news (
+    id    INTEGER PRIMARY KEY AUTOINCREMENT,
+    turns INTEGER NOT NULL,
+    tail  TEXT NOT NULL,
+    text  TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS camel_replies (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -457,7 +559,9 @@ CREATE TABLE IF NOT EXISTS memory_samples (
     edges    INTEGER NOT NULL,
     vectors  INTEGER NOT NULL,
     versions INTEGER NOT NULL,
-    bytes    INTEGER NOT NULL
+    bytes    INTEGER NOT NULL,
+    entities  INTEGER NOT NULL DEFAULT 0,
+    relations INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS model_batches (
     key      TEXT PRIMARY KEY,
@@ -536,7 +640,13 @@ CREATE INDEX IF NOT EXISTS skill_trials_started ON skill_trials (started_ms);
 CREATE INDEX IF NOT EXISTS skill_trial_usage_at ON skill_trial_usage (at_ms);
 CREATE INDEX IF NOT EXISTS skill_vets_draft ON skill_vets (subject, draft, id);
 CREATE INDEX IF NOT EXISTS skill_vets_at ON skill_vets (at_ms);
+CREATE INDEX IF NOT EXISTS skill_vets_name ON skill_vets (subject, name, id);
+CREATE INDEX IF NOT EXISTS vet_queue_name ON vet_queue (subject, name);
+CREATE INDEX IF NOT EXISTS task_skills_at ON task_skills (at_ms);
+CREATE INDEX IF NOT EXISTS task_skills_key ON task_skills (key);
+CREATE INDEX IF NOT EXISTS metaskill_edits_key ON metaskill_edits (key);
 CREATE INDEX IF NOT EXISTS prompt_runs_state ON prompt_runs (state, id);
+CREATE UNIQUE INDEX IF NOT EXISTS prompt_runs_key ON prompt_runs (key);
 CREATE INDEX IF NOT EXISTS prompt_trials_run ON prompt_trials (run, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
@@ -547,8 +657,12 @@ CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
 CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
+CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
+CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
+CREATE INDEX IF NOT EXISTS mutant_run_starts_at ON mutant_run_starts (started_ms);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
-CREATE INDEX IF NOT EXISTS wakes_created ON wakes (created_ms);
+-- Version 29 counts a wake chain by id, so this index serves no read.
+DROP INDEX IF EXISTS wakes_created;
 CREATE INDEX IF NOT EXISTS camel_runs_message ON camel_runs (message_id, id);
 CREATE INDEX IF NOT EXISTS camel_runs_held ON camel_runs (held, id);
 CREATE INDEX IF NOT EXISTS held_entries_state ON held_entries (state, at_ms);
@@ -562,7 +676,7 @@ CREATE INDEX IF NOT EXISTS fact_ends_at ON fact_ends (at_ms);
 pub enum StoreError {
     /// SQLite failed.
     #[error("the memory store failed: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
     /// The file holds a newer schema than this build knows.
     #[error("the memory store has schema {found}, and this build knows {SCHEMA_VERSION} only")]
     Schema {
@@ -571,9 +685,18 @@ pub enum StoreError {
     },
 }
 
+// The message prints the cause. So the cause is not the `source` of the
+// error, and a `{:#}` chain prints it once (issue 130).
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
 /// The tables of the stores, in the order an import copies them.
 ///
-/// Some rows change after a copy, such as the one row of `seen_marks`.
+/// Some rows change after a copy, such as the one row of `seen_marks` or
+/// of `wake_chain`, and the rows of `kept_news`.
 /// Then [`holds_rows`] is false, and the daemon keeps the old file.
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
@@ -584,7 +707,9 @@ pub enum StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
-const TABLES: [&str; 34] = [
+/// `kept_answers` is not copied. Each send changes or deletes a row after
+/// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
+const TABLES: [&str; 39] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -596,6 +721,7 @@ const TABLES: [&str; 34] = [
     "goals",
     "goal_notes",
     "wakes",
+    "wake_chain",
     "skill_drafts",
     "skill_eval_runs",
     "skill_trials",
@@ -603,6 +729,9 @@ const TABLES: [&str; 34] = [
     "skill_records",
     "skill_merge_declines",
     "skill_vets",
+    "vet_queue",
+    "task_skills",
+    "metaskill_edits",
     "tick_log",
     "council_marks",
     "council_log",
@@ -612,6 +741,7 @@ const TABLES: [&str; 34] = [
     "scripts",
     "script_runs",
     "seen_marks",
+    "kept_news",
     "camel_replies",
     "camel_runs",
     "memory_left",
@@ -623,10 +753,14 @@ const TABLES: [&str; 34] = [
 
 /// Where the stores get a connection.
 enum Source {
-    /// One connection for the life of the stores.
-    Held(Connection),
+    /// One connection for the life of the stores. The lock lets one call
+    /// use it at a time.
+    Held(Mutex<Connection>),
     /// A file that another part keeps open and checkpoints. Each call opens
-    /// its own connection, and closes it before it returns.
+    /// its own connection, and closes it before it returns. The calls do
+    /// not wait for each other: the locks of the file in WAL mode keep them
+    /// apart. A read runs beside a write, and a write waits for the lock of
+    /// the file ([`BUSY_TIMEOUT`]).
     Shared(PathBuf),
 }
 
@@ -635,7 +769,7 @@ enum Source {
 /// Its `Debug` output shows no entry and no episode, because both can hold
 /// personal data.
 pub struct SqliteStores {
-    source: Mutex<Source>,
+    source: Source,
     /// The blocks of a new scope. [`SqliteStores::set_limits`] sizes them.
     template: Mutex<Vec<MemoryBlock>>,
 }
@@ -684,7 +818,7 @@ impl SqliteStores {
         let path = path.as_ref().to_path_buf();
         prepare(&connect_shared(&path)?)?;
         Ok(Self {
-            source: Mutex::new(Source::Shared(path)),
+            source: Source::Shared(path),
             template: Mutex::new(MemoryBlock::defaults()),
         })
     }
@@ -720,7 +854,7 @@ impl SqliteStores {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         prepare(&conn)?;
         Ok(Self {
-            source: Mutex::new(Source::Held(conn)),
+            source: Source::Held(Mutex::new(conn)),
             template: Mutex::new(MemoryBlock::defaults()),
         })
     }
@@ -812,8 +946,81 @@ impl SqliteStores {
         })
     }
 
+    /// The digest of the rows that [`memory_rows`](Self::memory_rows)
+    /// reads. A row of another table does not change it. The move to
+    /// AletheiaDB keeps it, so a later start sees an edit made after the
+    /// move (issue 130).
+    ///
+    /// Of each block, the digest reads what the owner wrote: the label, the
+    /// entries and their flow labels. It does not read the size or the
+    /// description. Each start sets the sizes in this file, also on
+    /// AletheiaDB, so a new size is no edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read, or a block does not
+    /// decode.
+    #[cfg(feature = "aletheia")]
+    pub fn memory_digest(&self) -> Result<String, AgentError> {
+        // Each query has three columns, so each row frames the same way.
+        const QUERIES: [(&str, &str); 3] = [
+            (
+                "memory_edits",
+                "SELECT scope, key, error FROM memory_edits ORDER BY scope, key \
+                 /* scan: the digest reads each row */",
+            ),
+            (
+                "episode_logs",
+                "SELECT scope, log, NULL FROM episode_logs ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            ),
+            (
+                "episode_clears",
+                "SELECT scope, key, cleared FROM episode_clears ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            ),
+        ];
+        self.read(|conn| {
+            let mut digest = digest::Digest::default();
+            let mut statement = conn.prepare(
+                "SELECT scope, blocks FROM memory_scopes ORDER BY scope \
+                 /* scan: the digest reads each row */",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                digest.frame(Some("memory_scopes"));
+                digest.frame(Some(&row.get::<_, String>(0)?));
+                let blocks: Vec<MemoryBlock> = decode(&row.get::<_, String>(1)?)?;
+                digest.frame(Some(&blocks.len().to_string()));
+                for block in &blocks {
+                    digest.frame(Some(&block.label));
+                    digest.frame(Some(&block.entries.len().to_string()));
+                    for entry in &block.entries {
+                        digest.frame(Some(entry));
+                    }
+                    digest.frame(Some(&encode(&block.labels)?));
+                }
+            }
+            for (table, sql) in QUERIES {
+                let mut statement = conn.prepare(sql)?;
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    digest.frame(Some(table));
+                    for column in 0..3 {
+                        digest.frame(row.get::<_, Option<String>>(column)?.as_deref());
+                    }
+                }
+            }
+            Ok(digest.to_string())
+        })
+    }
+
     /// Runs `f` on a connection of the stores. The SQL profile records the
     /// call under the file and line of its caller (ADR sql-profiling).
+    ///
+    /// The call waits for the connection: for the lock of the held one, or
+    /// for the open of its own on the shared file. The profile counts that
+    /// time as the wait of the call.
     #[track_caller]
     fn connected<T, E: From<rusqlite::Error>>(
         &self,
@@ -823,14 +1030,15 @@ impl SqliteStores {
         let profiler = sql_profile::global();
         let db = sql_profile::DbName::Stores;
         let asked = std::time::Instant::now();
-        let mut source = self.source.lock().unwrap_or_else(PoisonError::into_inner);
-        let waited = asked.elapsed();
-        match &mut *source {
-            Source::Held(conn) => profiler.run(db, site, waited, conn, f),
+        match &self.source {
+            Source::Held(conn) => {
+                let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+                profiler.run(db, site, asked.elapsed(), &mut conn, f)
+            }
             Source::Shared(path) => {
                 let mut conn = connect_shared(path)?;
                 profiler.attach(&mut conn, db)?;
-                profiler.run(db, site, waited, &mut conn, f)
+                profiler.run(db, site, asked.elapsed(), &mut conn, f)
             }
         }
     }
@@ -850,10 +1058,25 @@ impl SqliteStores {
         .map_err(Failure::into_agent)
     }
 
-    /// Runs `f` on the connection, for a read.
+    /// Runs `f` on the connection, for a read. Each statement of `f` reads
+    /// one snapshot, so a write that commits in the middle of `f` stays out
+    /// of it. The lock of a held connection keeps every other call out. A
+    /// call on the shared file runs beside other calls, so it reads in one
+    /// deferred transaction. In WAL mode that read takes no lock that a
+    /// write waits for.
     #[track_caller]
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T, Failure>) -> Result<T, AgentError> {
-        self.connected(|conn| f(conn)).map_err(Failure::into_agent)
+        let shared = matches!(self.source, Source::Shared(_));
+        self.connected(|conn| {
+            if !shared {
+                return f(conn);
+            }
+            let tx = conn.transaction()?;
+            let value = f(&tx)?;
+            tx.commit()?;
+            Ok(value)
+        })
+        .map_err(Failure::into_agent)
     }
 
     /// Sets the size of each block that `limits` names, in characters: for
@@ -1167,6 +1390,18 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Failure> {
 /// How long a call waits for the lock of another writer.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Whether `error` is a busy file: a lock of the file did not come within
+/// the busy timeout of the connection. A later try can succeed (ADR
+/// `a-busy-runtime-drives-again`).
+#[must_use]
+pub fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.code == rusqlite::ErrorCode::DatabaseBusy
+    )
+}
+
 /// Opens one connection to the file at `path`. Another connection of the
 /// app keeps the file open in WAL mode and checkpoints it. The tenant
 /// database of a fleet is such a file (ADR 0017).
@@ -1204,6 +1439,16 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
     }
     add_missing_columns(conn)?;
     conn.execute_batch(SCHEMA)?;
+    if found < 29 {
+        // Version 29 (issue 120): an old row that is not a refusal ran
+        // once. So a retry of its call counts 2, not 1.
+        conn.execute(
+            "UPDATE script_runs SET runs = 1 WHERE runs = 0 AND outcome NOT LIKE 'refused%'",
+            [],
+        )?;
+    }
+    #[cfg(feature = "plans")]
+    plans::repair_goals(conn, sql_profile::now_ms())?;
     // A current file takes no write, so a start does not wait for a lock.
     if found != SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -1235,6 +1480,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 22 (ADR `skills-consolidate-before-accept`): the kept skills
     // that a draft merges.
     ("skill_drafts", "merge_of", "TEXT NOT NULL DEFAULT ''"),
+    // Version 29 (ADR `a-metaskill-writes-the-skill`): whether a draft is a
+    // rule for every task or the steps of a kind of task.
+    ("skill_drafts", "scope", "TEXT NOT NULL DEFAULT ''"),
     // Version 23 (ADR `skills-consolidate-before-accept`): the declared
     // interface of a script.
     ("script_drafts", "usage", "TEXT NOT NULL DEFAULT ''"),
@@ -1248,6 +1496,19 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("skill_evals", "validated_ms", "INTEGER"),
     ("skill_eval_runs", "text_digest", "TEXT"),
     ("skill_evals", "validated_text", "TEXT NOT NULL DEFAULT ''"),
+    // Version 26 (ADR `a-skill-is-vetted-for-its-use`): the task that a
+    // script draft serves.
+    ("script_drafts", "purpose", "TEXT NOT NULL DEFAULT ''"),
+    ("script_drafts", "vet_verdict", "TEXT"),
+    // Version 29 (issue 120): how many times a call started the sandbox.
+    ("script_runs", "runs", "INTEGER NOT NULL DEFAULT 0"),
+    // Version 31 (ADR `memory-is-an-entity-graph`): the entities and the
+    // relations of the memory.
+    ("memory_samples", "entities", "INTEGER NOT NULL DEFAULT 0"),
+    ("memory_samples", "relations", "INTEGER NOT NULL DEFAULT 0"),
+    // Version 32 (issue 313): the key of the request that queued a prompt
+    // run.
+    ("prompt_runs", "key", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

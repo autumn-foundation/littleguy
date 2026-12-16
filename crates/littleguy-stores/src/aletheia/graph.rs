@@ -49,6 +49,9 @@ pub const FINDING: &str = "Finding";
 pub const PAGE: &str = "Page";
 /// The label of the one node that describes the directory.
 pub const META: &str = "Meta";
+/// The label of one thing that facts name: a person, a project, a place
+/// (ADR `memory-is-an-entity-graph`).
+pub const ENTITY: &str = "Entity";
 
 /// The label of the edge from a new version to the version it replaces.
 pub const REPLACES: &str = "REPLACES";
@@ -65,9 +68,26 @@ pub const NEXT: &str = "NEXT";
 /// fact made false (ADR `a-fact-ends-what-it-makes-false`).
 pub const ENDS: &str = "ENDS";
 
+/// The edge from a fact to the entity that it is about.
+pub const SUBJECT: &str = "SUBJECT";
+/// The edge from a fact to each entity that it relates its subject to.
+#[cfg(feature = "entity-graph")]
+pub const OBJECT: &str = "OBJECT";
+/// The edge from an episode to an entity that its text names.
+#[cfg(feature = "entity-graph")]
+pub const MENTIONS: &str = "MENTIONS";
+/// The edge from an entity to another name of the same thing. Only the
+/// owner writes it.
+#[cfg(feature = "entity-graph")]
+pub const SAME_AS: &str = "SAME_AS";
+
 /// The property of the `Meta` node that records the edge layout of the
 /// directory.
 pub const EDGES: &str = "edges";
+
+/// The property of the `Meta` node that records that the episodes of the
+/// directory link their mentions.
+pub const ENTITIES: &str = "entities";
 
 /// The property that carries the embedding of a fact, an episode or a
 /// note.
@@ -99,6 +119,9 @@ pub trait Reads {
     -> Result<Vec<u64>, AletheiaDbError>;
     /// The current edges `label` out of the node `id`.
     fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError>;
+    /// The current edges `label` into the node `id`.
+    #[cfg(feature = "entity-graph")]
+    fn inward(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError>;
 }
 
 impl Reads for WriteTx<'_> {
@@ -118,6 +141,11 @@ impl Reads for WriteTx<'_> {
     fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
         self.outgoing(id, Some(label))
     }
+
+    #[cfg(feature = "entity-graph")]
+    fn inward(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
+        self.incoming(id, Some(label))
+    }
 }
 
 impl Reads for ReadTx<'_> {
@@ -136,6 +164,11 @@ impl Reads for ReadTx<'_> {
 
     fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
         self.outgoing(id, Some(label))
+    }
+
+    #[cfg(feature = "entity-graph")]
+    fn inward(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
+        self.incoming(id, Some(label))
     }
 }
 
@@ -161,6 +194,30 @@ pub fn find_all(
         .into_iter()
         .map(|id| tx.node(id))
         .collect()
+}
+
+/// The 64-bit FNV-1a hash. It is stable across builds, so a journal keeps
+/// its meaning after an upgrade.
+pub struct Fnv(u64);
+
+impl Fnv {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    /// Adds `part`, then a separator, so two parts never read as one.
+    pub fn add(&mut self, part: &str) {
+        for byte in part.bytes().chain(std::iter::once(0x1f)) {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    #[must_use]
+    pub const fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// The properties of a new node: `kind`, `scope`, then `more`.

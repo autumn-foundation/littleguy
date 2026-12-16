@@ -28,6 +28,13 @@
 //! Each integration is a cargo feature ([`features`]). A config that needs
 //! a feature that this build leaves out fails at start.
 
+// The allocator of each `lg` process (ADR `lg-allocates-with-mimalloc`).
+// Valgrind tools that replace malloc, such as DHAT and memcheck, see no
+// call of it. `cargo xtask profile` builds those runs without the feature.
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(feature = "ahead-ics")]
 mod ahead_ics;
 mod approvals;
@@ -62,6 +69,7 @@ mod disk;
 mod durability;
 #[cfg(feature = "acp")]
 mod editor;
+mod empty_vars;
 #[cfg(feature = "fact-overwrite")]
 mod facts;
 mod features;
@@ -80,8 +88,12 @@ mod jobs;
 mod masking;
 mod memory;
 mod memory_health;
+#[cfg(feature = "skills")]
+mod metaskill;
 #[cfg(feature = "aletheia")]
 mod mirror;
+#[cfg(feature = "mutants")]
+mod mutants;
 #[cfg(feature = "notes")]
 mod notes;
 #[cfg(feature = "oauth")]
@@ -131,15 +143,30 @@ mod skill_vet;
 #[cfg(feature = "skills")]
 mod skills;
 mod sprite_task;
+#[cfg(feature = "stale-notes")]
+mod stale_notes;
 mod stamp;
 #[cfg(feature = "steady-window")]
 mod steady_window;
 #[cfg(all(feature = "research", feature = "aletheia"))]
 mod support;
+#[cfg(feature = "skills")]
+mod task_skill;
 mod telemetry;
 mod ticks;
+#[cfg(any(feature = "plans", feature = "patches", feature = "notes"))]
+mod tool_input;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
 mod tool_name;
+#[cfg(any(
+    feature = "aletheia",
+    feature = "compaction",
+    feature = "history",
+    feature = "masking",
+    feature = "skills",
+    feature = "trajectory"
+))]
+mod tool_pairs;
 mod tools;
 #[cfg(feature = "self-debug")]
 mod trace;
@@ -163,7 +190,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use littleguy_channels::{DiscordRest, discord};
 #[cfg(feature = "slack")]
 use littleguy_channels::{SlackApi, slack};
-use littleguy_core::{Config, OwnerName};
+use littleguy_core::Config;
 #[cfg(feature = "claude")]
 use littleguy_models::ClaudeModel;
 use littleguy_models::OfflineModel;
@@ -264,6 +291,22 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::diary::DEFAULT_DAYS)]
         days: u32,
     },
+    /// Show when in the week you write, by local weekday and hour, and the
+    /// hours when you never do, with the `[heartbeat] quiet` line that
+    /// keeps the heartbeat still then (ADR `the-owner-sees-when-they-write`).
+    Rhythm {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::rhythm::DEFAULT_DAYS)]
+        days: u32,
+    },
+    /// Show how long the morning brief waited each day before you first
+    /// wrote, and the `[brief] schedule` line that has it ready a quarter
+    /// hour before you (ADR `the-brief-meets-the-owner`).
+    BriefWait {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::brief_wait::DEFAULT_DAYS)]
+        days: u32,
+    },
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
@@ -277,10 +320,11 @@ enum Command {
     History {
         /// The id of the conversation to show.
         id: Option<i64>,
-        /// Find the turns that you wrote that hold these words, newest
+        /// Find the turns that you wrote that hold this phrase, newest
         /// first, each with the id of its conversation (ADR
-        /// `the-owner-finds-a-past-conversation`). ASCII letters match in
-        /// either case.
+        /// `the-owner-finds-a-past-conversation`). Letters match in either
+        /// case. The phrase also matches inside a word, so `number 1`
+        /// finds `number 19`.
         #[arg(long, conflicts_with = "id", value_name = "WORDS")]
         find: Option<String>,
     },
@@ -356,6 +400,16 @@ enum Command {
     /// Show, open or decline one patch of the assistant.
     #[command(subcommand)]
     Patch(PatchCommand),
+    /// List the mutant runs of the pushed branches: the no-gain log. With
+    /// `--open`, open the branch of a no-gain run as a draft PR anyway.
+    Mutants {
+        /// Only the runs of this project.
+        #[arg(long, conflicts_with = "open")]
+        project: Option<String>,
+        /// The run whose branch to open anyway.
+        #[arg(long)]
+        open: Option<i64>,
+    },
     /// Read the skills of the assistant.
     #[command(subcommand)]
     Skills(SkillsCommand),
@@ -401,8 +455,11 @@ fn embeddings(args: &EmbeddingsArgs, env: &Env) -> Result<bool> {
         Some(db) => db.clone(),
         None => env.db()?,
     };
-    // A home with no config keeps its memory beside the database.
-    let config = load_config(args.config.as_deref(), env).ok();
+    // A home with no config keeps its memory beside the database. Two
+    // sources of one config are still an error.
+    let config = env
+        .text_config(args.config.as_deref(), env.user.as_deref())?
+        .or_else(|| load_config(args.config.as_deref(), env).ok());
     let dir = memory::directory(config.as_ref(), &db);
     println!("{}", memory::move_status(&dir, args.json)?);
     Ok(true)
@@ -430,10 +487,9 @@ fn keys(args: KeysArgs, env: &Env) -> Result<bool> {
         None => env.db()?,
     };
     let config = match &args.command {
-        house_keys::cli::KeysCommand::Import { names } if names.is_empty() => Some(load_config(
-            env.explicit_config(args.config.as_deref())?.as_deref(),
-            env,
-        )?),
+        house_keys::cli::KeysCommand::Import { names } if names.is_empty() => {
+            Some(load_config(args.config.as_deref(), env)?)
+        }
         _ => None,
     };
     let store = house_keys::Store::beside(&db);
@@ -559,7 +615,7 @@ impl RefineCommand {
                 CaseCommand::List => Request::PromptCases,
                 CaseCommand::Rm { id } => Request::PromptCaseDelete { id },
             },
-            Self::Optimize => Request::PromptOptimize,
+            Self::Optimize => Request::PromptOptimize { key: None },
             Self::Runs => Request::PromptCases,
             Self::Run { id } => Request::PromptRun { id },
         })
@@ -587,6 +643,13 @@ enum PatchCommand {
         #[arg(long)]
         reason: Option<String>,
     },
+}
+
+/// The request of `lg mutants`: an open of the run `open`, or the log.
+fn mutants_request(project: Option<String>, open: Option<i64>) -> Request {
+    open.map_or(Request::MutantRuns { project }, |id| {
+        Request::OpenMutantBranch { id }
+    })
 }
 
 /// Runs one `lg patch` command. An open prints the diff and opens only on
@@ -635,8 +698,9 @@ async fn patch(socket: &Path, command: PatchCommand) -> Result<bool> {
 }
 
 /// The memory writes from outside text that wait for the owner (ADR
-/// `outside-text-is-held-apart`), and the entries that a newer fact ended
-/// (ADR `a-fact-ends-what-it-makes-false`).
+/// `outside-text-is-held-apart`), the entries that a newer fact ended (ADR
+/// `a-fact-ends-what-it-makes-false`), and the merges of entities (ADR
+/// `memory-is-an-entity-graph`).
 #[derive(Debug, Subcommand)]
 enum HeldCommand {
     /// List the writes that wait, oldest first.
@@ -658,6 +722,19 @@ enum HeldCommand {
         /// The end id, from `lg memory ended`.
         id: i64,
     },
+    /// Record that two names are one thing, such as "Mark" and "the
+    /// owner". A recall then follows both.
+    Merge {
+        /// The first name, as a fact writes it.
+        a: String,
+        /// The second name.
+        b: String,
+    },
+    /// End each merge of one name.
+    Unmerge {
+        /// The name.
+        name: String,
+    },
 }
 
 /// Runs one `lg memory held` command. A keep prints the write and keeps it
@@ -668,6 +745,10 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
         HeldCommand::Drop { id } => return ask(socket, &Request::MemoryDrop { id }).await,
         HeldCommand::Ended => return ask(socket, &Request::MemoryEnded).await,
         HeldCommand::Restore { id } => return ask(socket, &Request::MemoryRestore { id }).await,
+        HeldCommand::Merge { a, b } => return ask(socket, &Request::MemoryMerge { a, b }).await,
+        HeldCommand::Unmerge { name } => {
+            return ask(socket, &Request::MemoryUnmerge { name }).await;
+        }
         HeldCommand::Keep { id } => id,
     };
     let listing = client::send(socket, &Request::MemoryHeld).await?;
@@ -702,6 +783,100 @@ enum SkillsCommand {
     /// Print the clusters of skills that do the same thing, their
     /// overlaps, and the categories over their cap. It writes nothing.
     Cluster,
+    /// Print each kept skill beside the message ops that loaded it, the
+    /// idle skills first, and what the idle ones cost each system prompt
+    /// (ADR `the-owner-sees-which-skills-earn-their-place`). It writes
+    /// nothing.
+    Shelf {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::shelf::DEFAULT_DAYS)]
+        days: u32,
+    },
+    /// Vet each kept skill and script, or the one named, as a dry run
+    /// (ADR `a-skill-is-vetted-for-its-use`). It prints each verdict and
+    /// its ops, and changes no listing, label or accept.
+    Vet {
+        /// The skill or script to vet.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        name: Option<String>,
+        /// Vet every kept skill and script.
+        #[arg(long)]
+        all: bool,
+        /// Print the verdicts only. The vet has no other mode yet.
+        #[arg(long, required = true)]
+        dry_run: bool,
+    },
+    /// Print the metaskill: the guide that a task skill is written from
+    /// (ADR `a-metaskill-writes-the-skill`), with the edits that the agent
+    /// proposed. With `--write`, check the text of a file and write it as
+    /// the metaskill. With `--accept` or `--decline`, decide an edit. A
+    /// write or an accept moves the last version to the retired folder.
+    /// With `--compare`, compare the shelf of skills with task skills on
+    /// the kept eval cases; the metaskill prints the result.
+    Metaskill {
+        /// The file to write as the metaskill.
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["accept", "decline", "compare"])]
+        write: Option<PathBuf>,
+        /// Compare the skill modes on the kept eval cases of every skill.
+        #[arg(long, conflicts_with_all = ["accept", "decline"])]
+        compare: bool,
+        /// Accept the edit with this number. It needs a gain, or
+        /// `--anyway`.
+        #[arg(long, value_name = "EDIT", conflicts_with = "decline")]
+        accept: Option<i64>,
+        /// Accept the edit even with no gain.
+        #[arg(long, requires = "accept")]
+        anyway: bool,
+        /// Decline the edit with this number.
+        #[arg(long, value_name = "EDIT")]
+        decline: Option<i64>,
+    },
+}
+
+/// Sends one skills command of the owner, and prints its answer.
+///
+/// # Errors
+///
+/// Returns an error when a file does not read or the daemon is down.
+async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
+    match command {
+        SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
+        SkillsCommand::Shelf { days } => ask(socket, &Request::Shelf { days: Some(days) }).await,
+        SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
+        SkillsCommand::Metaskill {
+            write: Some(file), ..
+        } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            ask(socket, &Request::SetMetaskill { text }).await
+        }
+        SkillsCommand::Metaskill {
+            accept: Some(id),
+            anyway,
+            ..
+        } => {
+            let request = Request::DecideMetaskillEdit {
+                id,
+                accept: true,
+                anyway,
+            };
+            ask(socket, &request).await
+        }
+        SkillsCommand::Metaskill {
+            decline: Some(id), ..
+        } => {
+            let request = Request::DecideMetaskillEdit {
+                id,
+                accept: false,
+                anyway: false,
+            };
+            ask(socket, &request).await
+        }
+        SkillsCommand::Metaskill { compare: true, .. } => {
+            ask(socket, &Request::CompareSkillModes).await
+        }
+        SkillsCommand::Metaskill { .. } => ask(socket, &Request::Metaskill).await,
+    }
 }
 
 /// One saved script of the assistant (ADR 0046).
@@ -773,9 +948,30 @@ async fn script(socket: &Path, command: ScriptCommand) -> Result<bool> {
         println!("draft {id} still waits");
         return Ok(false);
     }
+    // A flagged draft needs each flag named (ADR
+    // `a-skill-is-vetted-for-its-use`).
+    let flags = found
+        .vet
+        .as_ref()
+        .map(|vet| vet.flags.clone())
+        .unwrap_or_default();
+    if !flags.is_empty() {
+        print!(
+            "The vet flagged {}. Type `accept flagged` to accept it all the same: ",
+            flags.join(", ")
+        );
+        std::io::Write::flush(&mut std::io::stdout())?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if line.trim() != "accept flagged" {
+            println!("draft {id} still waits");
+            return Ok(false);
+        }
+    }
     let request = Request::AcceptScript {
         id,
         digest: found.digest.clone(),
+        clear_flags: flags,
     };
     ask(socket, &request).await
 }
@@ -916,7 +1112,7 @@ struct ServeArgs {
     council_model_name: Option<String>,
     /// The base URL of an OpenAI-compatible server, such as a local one.
     /// Defaults to the provider's own.
-    #[arg(long, env = "LG_BASE_URL")]
+    #[arg(long, env = "LG_BASE_URL", value_parser = empty_vars::key_route)]
     base_url: Option<String>,
     /// How hard a reasoning model thinks before it answers, for
     /// `--model openai` and `openrouter`. Hidden reasoning is output, so
@@ -929,7 +1125,7 @@ struct ServeArgs {
     #[arg(long, env = "LG_PREFIX_CACHE_TTL", value_enum)]
     prefix_cache_ttl: Option<CacheTtlChoice>,
     /// The Messages API endpoint. For tests.
-    #[arg(long, env = "LG_CLAUDE_ENDPOINT", hide = true)]
+    #[arg(long, env = "LG_CLAUDE_ENDPOINT", hide = true, value_parser = empty_vars::key_route)]
     claude_endpoint: Option<String>,
     /// The Discord REST base URL. For tests.
     #[arg(long, env = "LG_DISCORD_API", hide = true)]
@@ -950,27 +1146,60 @@ struct ChatArgs {
     /// The message.
     text: String,
     /// The message id. A retry with the same id delivers the message once.
+    /// The id takes at most 121 bytes.
     #[arg(long)]
     message_id: Option<String>,
 }
 
-/// Reads the config. Without `--config` and with no default file, the owner
-/// is `$USER` and every other key takes its default.
+/// Reads the config: the text of `LG_CONFIG_TOML`, `--config` or the
+/// default file. It writes no file. When the config names no owner, the
+/// owner is `$USER`. With no config, each other key takes its default too.
 fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
+    let user = env.user.as_deref();
+    if let Some(config) = env.text_config(explicit, user)? {
+        return Ok(config);
+    }
     if let Some(path) = explicit {
-        return Ok(Config::load(path)?);
+        return Ok(Config::load_with_owner(path, user)?);
     }
     let path = env.config()?;
     if path.exists() {
-        return Ok(Config::load(&path)?);
+        return Ok(Config::load_with_owner(&path, user)?);
     }
-    let user = std::env::var("USER").context("set USER, or write a config with `owner`")?;
-    Ok(Config::for_owner(OwnerName::new(user)?))
+    Ok(Config::parse_with_owner("", user)?)
 }
 
-/// The config file that a reload reads: the explicit one, or the default
+/// The config folder of `lg serve`, absolute. For the text of
+/// `LG_CONFIG_TOML`, it is the data folder (issue #163). Else it is the
+/// folder of the explicit file, or of the default file.
+fn config_folder(explicit: Option<&Path>, env: &Env) -> Option<PathBuf> {
+    let folder = if env.config_text.is_some() {
+        env.data().ok()
+    } else {
+        explicit
+            .map(Path::to_path_buf)
+            .or_else(|| env.config().ok())
+            .and_then(|file| file.parent().map(Path::to_path_buf))
+    };
+    folder.map(|folder| paths::absolute_folder(&folder))
+}
+
+/// The config of `lg serve`, with its folders expanded from `folder` (ADR
+/// `folders-the-config-names`). A reload expands the folders from the same
+/// folder and the same `HOME`.
+fn serve_config(explicit: Option<&Path>, env: &Env, folder: Option<&Path>) -> Result<Config> {
+    let mut config = load_config(explicit, env)?;
+    config.expand_folders(folder, env.home.as_deref())?;
+    Ok(config)
+}
+
+/// The config file that a reload reads. For the text of `LG_CONFIG_TOML`,
+/// it is the file beside `db`. Else it is the explicit file, or the default
 /// path, even before it exists.
-fn config_file(explicit: Option<&Path>, env: &Env) -> Option<PathBuf> {
+fn config_file(explicit: Option<&Path>, env: &Env, db: &Path) -> Option<PathBuf> {
+    if env.config_text.is_some() {
+        return Some(paths::env_config_file(db));
+    }
     explicit
         .map(Path::to_path_buf)
         .or_else(|| env.config().ok())
@@ -1004,7 +1233,9 @@ fn build_bare_model(
     let key_of = |var: &str, model: &str| {
         key(var)
             .filter(|key| !key.trim().is_empty())
-            .with_context(|| format!("set {var} to run --model {model}"))
+            .with_context(|| {
+                format!("set {var} to use provider {model} ([model] provider, --model or LG_MODEL)")
+            })
     };
     #[cfg(not(any(feature = "claude", feature = "openai")))]
     let _ = (&key, db);
@@ -1014,7 +1245,10 @@ fn build_bare_model(
     if args.reasoning.is_some()
         && !matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter)
     {
-        anyhow::bail!("--reasoning works with --model openai and --model openrouter only");
+        anyhow::bail!(
+            "reasoning ([model] reasoning, --reasoning or LG_REASONING) works only with provider \
+             openai or openrouter"
+        );
     }
     Ok(match args.model {
         ModelChoice::Offline => Arc::new(
@@ -1023,12 +1257,21 @@ fn build_bare_model(
                 .map_or_else(OfflineModel::new, OfflineModel::with_call_log),
         ),
         #[cfg(not(feature = "claude"))]
-        ModelChoice::Claude => anyhow::bail!(features::missing("--model claude", "claude")),
+        ModelChoice::Claude => anyhow::bail!(features::missing(
+            "provider claude ([model] provider, --model or LG_MODEL)",
+            "claude"
+        )),
         #[cfg(not(feature = "openai"))]
-        ModelChoice::OpenAi => anyhow::bail!(features::missing("--model openai", "openai")),
+        ModelChoice::OpenAi => anyhow::bail!(features::missing(
+            "provider openai ([model] provider, --model or LG_MODEL)",
+            "openai"
+        )),
         #[cfg(not(feature = "openai"))]
         ModelChoice::OpenRouter => {
-            anyhow::bail!(features::missing("--model openrouter", "openai"))
+            anyhow::bail!(features::missing(
+                "provider openrouter ([model] provider, --model or LG_MODEL)",
+                "openai"
+            ))
         }
         #[cfg(feature = "claude")]
         ModelChoice::Claude => {
@@ -1046,16 +1289,18 @@ fn build_bare_model(
         }
         #[cfg(feature = "openai")]
         ModelChoice::OpenAi | ModelChoice::OpenRouter => {
-            let (provider, flag) = if args.model == ModelChoice::OpenAi {
+            let (provider, label) = if args.model == ModelChoice::OpenAi {
                 (Provider::OpenAi, "openai")
             } else {
                 (Provider::OpenRouter, "openrouter")
             };
-            let api_key = key_of(provider.key_var(), flag)?;
-            let name = args
-                .model_name
-                .as_deref()
-                .with_context(|| format!("--model {flag} needs --model-name"))?;
+            let api_key = key_of(provider.key_var(), label)?;
+            let name = args.model_name.as_deref().with_context(|| {
+                format!(
+                    "provider {label} needs a model name: set [model] name, --model-name or \
+                     LG_MODEL_NAME"
+                )
+            })?;
             // The `:batch` name answers 404 on the live endpoint, so the
             // model calls the base name (ADR `unhurried-turns-go-by-batch`).
             if provider == Provider::OpenRouter
@@ -1086,7 +1331,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 }
 
 /// The model `name`, when set: the provider of the assistant with another
-/// model name. `flag` names the setting in an error.
+/// model name. `setting` names the setting in an error.
 #[cfg(any(
     feature = "auto-approve",
     feature = "council",
@@ -1096,7 +1341,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 fn build_side_model(
     args: &ServeArgs,
     name: Option<&String>,
-    flag: &'static str,
+    setting: &'static str,
     db: &Path,
     key: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Arc<dyn AgentModel>>> {
@@ -1110,7 +1355,7 @@ fn build_side_model(
         reasoning: None,
         ..args.clone()
     };
-    build_model(&side, db, key).map(Some).context(flag)
+    build_model(&side, db, key).map(Some).context(setting)
 }
 
 /// The model of the reviewer, when `args` names one (ADR 0037).
@@ -1123,7 +1368,7 @@ fn build_reviewer(
     build_side_model(
         args,
         args.reviewer_model_name.as_ref(),
-        "--reviewer-model-name",
+        "[model] reviewer_name or --reviewer-model-name",
         db,
         key,
     )
@@ -1139,7 +1384,7 @@ fn build_council(
     build_side_model(
         args,
         args.council_model_name.as_ref(),
-        "--council-model-name",
+        "[model] council_name or --council-model-name",
         db,
         key,
     )
@@ -1465,13 +1710,22 @@ struct HookTokens {
 }
 
 /// The daemon with its config file, which it watches and `lg reload`
-/// reads, and the folders beside the file (see [`with_config_folder`]).
-fn with_config_file(daemon: daemon::Daemon, file: Option<PathBuf>) -> daemon::Daemon {
+/// reads, and the folders in the config folder (see
+/// [`with_config_folder`]). The config folder is `folder`, else the folder
+/// of the file. `default_owner` is the owner when the file names none.
+fn with_config_file(
+    daemon: daemon::Daemon,
+    file: Option<PathBuf>,
+    folder: Option<&Path>,
+    default_owner: Option<String>,
+) -> daemon::Daemon {
     let Some(file) = file else {
         return daemon;
     };
-    let folder = file.parent().map(Path::to_path_buf);
-    let daemon = daemon.with_config_file(file);
+    let folder = folder
+        .map(Path::to_path_buf)
+        .or_else(|| file.parent().map(paths::absolute_folder));
+    let daemon = daemon.with_config_file(file, default_owner);
     match folder {
         Some(folder) => with_config_folder(daemon, &folder),
         None => daemon,
@@ -1479,25 +1733,18 @@ fn with_config_file(daemon: daemon::Daemon, file: Option<PathBuf>) -> daemon::Da
 }
 
 /// The daemon with the folders beside a config file in `folder`: the
-/// skills and scripts folders, unless `[skills]` or `[scripts]` names one,
-/// and the base of a relative `[projects] dir`. It arms no watcher, so
-/// `lg run` uses it too.
-#[cfg_attr(
-    not(any(feature = "skills", feature = "scripts", feature = "projects")),
-    expect(
-        clippy::missing_const_for_fn,
-        reason = "a build with the skills, the scripts or the projects sets a folder, which is not const"
-    )
-)]
+/// folder that a reload expands, the skills and scripts folders, unless
+/// `[skills]` or `[scripts]` names one, the base of a relative
+/// `[projects] dir`, and the base of the build sweep. It arms no watcher,
+/// so `lg run` uses it too.
 fn with_config_folder(daemon: daemon::Daemon, folder: &Path) -> daemon::Daemon {
+    let daemon = daemon.with_config_dir(folder.to_path_buf());
     #[cfg(feature = "projects")]
     let daemon = daemon.with_projects_base(folder.to_path_buf());
     #[cfg(feature = "skills")]
     let daemon = daemon.with_skills_dir(folder.join("skills"));
     #[cfg(feature = "scripts")]
     let daemon = daemon.with_scripts_dir(folder.join("scripts"));
-    #[cfg(not(any(feature = "skills", feature = "scripts", feature = "projects")))]
-    let _ = folder;
     daemon
 }
 
@@ -1673,6 +1920,16 @@ struct Owner {
     config: Config,
     /// The config file that a reload reads.
     file: Option<PathBuf>,
+    /// `$USER`: the owner when the config file names none.
+    user: Option<String>,
+    /// The text of `LG_CONFIG_TOML`. The daemon writes it to `file` after it
+    /// opens the database.
+    text: Option<String>,
+    /// The config folder, absolute. For the text of `LG_CONFIG_TOML`, it is
+    /// the data folder, as before issue #163.
+    folder: Option<PathBuf>,
+    /// `$HOME`. A reload expands `~` in a folder of the config to it.
+    home: Option<PathBuf>,
     /// The database path. Its folder is the home of the owner.
     db: PathBuf,
     /// The socket of the owner.
@@ -1934,21 +2191,29 @@ struct Snapshot {
 }
 
 /// Copies the config file `file` beside the database `db`, for the eval
-/// trials. A trial runs in its own folder, so each path is absolute. A
+/// trials. The config folder is `folder`, else the folder of `file`. A
+/// trial runs in its own folder, so each path is absolute. A
 /// reload writes the copy again as the config that runs, so a trial never
 /// runs on a `[model]` that waits for a restart (see
 /// [`skill_evals::ConfigCopy`]).
 #[cfg(feature = "skills")]
-fn config_snapshot(db: &Path, file: Option<&Path>) -> Result<Option<Snapshot>> {
+fn config_snapshot(
+    db: &Path,
+    file: Option<&Path>,
+    folder: Option<&Path>,
+) -> Result<Option<Snapshot>> {
     let Some(file) = file.filter(|file| file.exists()) else {
         return Ok(None);
     };
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let original = std::path::absolute(file).context("finding the config folder")?;
-    let folder = original
-        .parent()
-        .map_or_else(|| PathBuf::from("/"), Path::to_path_buf);
+    let folder = match folder {
+        Some(folder) => std::path::absolute(folder).context("finding the config folder")?,
+        None => std::path::absolute(file)
+            .context("finding the config folder")?
+            .parent()
+            .map_or_else(|| PathBuf::from("/"), Path::to_path_buf),
+    };
     let copy = std::path::absolute(db.with_extension("evals-config.toml"))
         .context("finding the folder of the database")?;
     std::fs::write(&copy, &text).with_context(|| format!("writing {}", copy.display()))?;
@@ -2058,10 +2323,13 @@ async fn shared_extras(
     // The code of the host backend never gets a variable that the config
     // names for a secret.
     let secrets = config.secret_vars();
+    // One probe of the host toolchains serves each sandbox runtime and the
+    // reload check (issue #268).
+    let toolchains = sandbox::ToolchainWatch::start(config.sandbox.as_ref());
     let sandbox = config
         .sandbox
         .as_ref()
-        .map(|section| sandbox::runtime(section, &secrets))
+        .map(|section| sandbox::runtime(section, &secrets, &toolchains))
         .transpose()?;
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
     #[cfg(feature = "aletheia")]
@@ -2080,9 +2348,10 @@ async fn shared_extras(
         window,
         sandbox,
         #[cfg(feature = "scripts")]
-        scripts: scripts::runtime(config)?,
+        scripts: scripts::runtime(config, &toolchains)?,
         #[cfg(feature = "jobs")]
-        jobs: jobs::runtime(config)?,
+        jobs: jobs::runtime(config, &toolchains)?,
+        toolchains,
         mcp,
         #[cfg(feature = "auto-approve")]
         reviewer: build_reviewer(args, db, secret)?,
@@ -2140,6 +2409,11 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
         ),
         _ => args.model_name.as_deref(),
     };
+    // An old key still loads, so the agent starts (ADR
+    // `one-permission-model`). Each note says what to write instead.
+    for note in &config.retired {
+        tracing::warn!("{note}");
+    }
     if let Some(key) = config.model.window {
         tracing::warn!(
             window = key,
@@ -2187,6 +2461,10 @@ async fn start_owner(
     let Owner {
         config,
         file,
+        user,
+        text,
+        folder,
+        home,
         db,
         socket,
     } = owner;
@@ -2238,6 +2516,11 @@ async fn start_owner(
         // daemon opens its database.
         let tokens = hook_tokens(&config, &keys)?;
         let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
+        // The daemon holds the lock of the database now. No other
+        // `lg serve` writes this file, so a reload reads only this text.
+        if let (Some(text), Some(file)) = (&text, &file) {
+            paths::write_env_config(file, text)?;
+        }
         // The runtime is open now, so it can ship beside its tenant (ADR 0053).
         #[cfg(feature = "durability")]
         if let Some(host) = durable {
@@ -2248,7 +2531,7 @@ async fn start_owner(
         // They read a copy of the config that runs: each reload writes it
         // again, with the sections that wait for a restart as they started.
         #[cfg(feature = "skills")]
-        let snapshot = config_snapshot(&db, file.as_deref())?;
+        let snapshot = config_snapshot(&db, file.as_deref(), folder.as_deref())?;
         #[cfg(feature = "skills")]
         let daemon = daemon.with_skill_evals(
             skill_evals::Link::new(
@@ -2266,7 +2549,7 @@ async fn start_owner(
             })),
         );
         // The daemon watches its config file, and `lg reload` reads it too.
-        let daemon = with_config_file(daemon, file);
+        let daemon = with_config_file(daemon.with_home(home), file, folder.as_deref(), user);
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
@@ -2344,9 +2627,30 @@ async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<(
     .await
 }
 
+/// Logs the owner, the database, the socket and the model of `lg serve`.
+/// The owner can come from USER (issue 123), and an empty variable gives
+/// a default (issue #164). So the log names each value, and a change that
+/// nobody wanted is easy to see.
+fn log_start(args: &ServeArgs, config: &Config, db: &Path, socket: &Path) {
+    tracing::info!(owner = %config.owner, "lg serve starts for this owner");
+    let model = with_model(args, &config.model);
+    let provider = model
+        .model
+        .to_possible_value()
+        .map(|value| value.get_name().to_owned())
+        .unwrap_or_default();
+    tracing::info!(
+        db = %db.display(),
+        socket = %socket.display(),
+        model = provider,
+        model_name = model.model_name.as_deref().unwrap_or("default"),
+        "lg serve uses this database, socket and model"
+    );
+}
+
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
-    let explicit = env.explicit_config(args.config.as_deref())?;
-    let config = load_config(explicit.as_deref(), env)?;
+    let folder = config_folder(args.config.as_deref(), env);
+    let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
     features::check(&config)?;
     // The exporters send what waits when `serve` returns.
     let _telemetry = start_telemetry(&config)?;
@@ -2361,7 +2665,8 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         Some(db) => db,
         None => env.db()?,
     };
-    let file = config_file(explicit.as_deref(), env);
+    let file = config_file(args.config.as_deref(), env, &db);
+    log_start(&args, &config, &db, &socket);
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move
@@ -2369,6 +2674,11 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     // A second daemon on one database still fails before it binds. The check
     // runs before durability takes its home lock, so it never meets its own.
     check_free(&db)?;
+    // autumn-web stops the process on a failed bind and gives no hint.
+    // This check runs before the stores open and names the config key
+    // (issue 130).
+    let plan = web::Plan::of(&config);
+    web::check_port(&plan)?;
     // The tenant database opens before the daemon, which keeps its stores
     // there.
     // Background work holds the Sprite from here on: each store call,
@@ -2376,13 +2686,16 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     sprite_task::install();
     let durable = open_durability(&config, &db).await?;
     let fence = watch_fence(durable.as_ref());
-    let plan = web::Plan::of(&config);
     let starting = web::Starting::new(memory_dirs(&config, &db));
     // The handoff serves only beside the owner hook, which the start makes.
     let claims_handoff = handoff_of(&config, &db, true);
     let owner = Owner {
         config,
         file,
+        user: env.user.clone(),
+        text: env.config_text.clone(),
+        folder,
+        home: env.home.clone(),
         db,
         socket: socket.clone(),
     };
@@ -2442,6 +2755,11 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         })
     })
     .await;
+    // A job of the host backend runs as a process group of `lg`. The
+    // daemon has stopped, so no job outlives it (ADR
+    // `jobs-run-on-the-host`).
+    #[cfg(all(feature = "host-code", target_os = "linux"))]
+    sandbox::host::close();
     // The daemon has stopped, so the durable files ship the last writes.
     if let Ok(durable) = Arc::try_unwrap(durable) {
         close_durability(durable).await;
@@ -2551,7 +2869,7 @@ async fn run(cli: Cli) -> Result<bool> {
             .map_err(Into::into),
         Command::Chat(args) => {
             let request = Request::Chat {
-                message_id: args.message_id.unwrap_or_else(client::fresh_message_id),
+                message_id: client::message_key(args.message_id)?,
                 text: args.text,
             };
             ask(&socket, &request).await
@@ -2577,6 +2895,8 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
+        Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
+        Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
                 since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
@@ -2609,10 +2929,11 @@ async fn run(cli: Cli) -> Result<bool> {
         } => memory(&socket, label, node, limit, held).await,
         Command::Disk { sweep, idle } => ask(&socket, &disk_request(sweep, idle)).await,
         Command::Patches => ask(&socket, &Request::Patches).await,
-        Command::Skills(SkillsCommand::Cluster) => ask(&socket, &Request::SkillConsolidation).await,
+        Command::Skills(command) => skills(&socket, command).await,
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,
         Command::Patch(command) => patch(&socket, command).await,
+        Command::Mutants { project, open } => ask(&socket, &mutants_request(project, open)).await,
         Command::Ui => ask(&socket, &Request::UiLink).await,
         Command::Reload => ask(&socket, &Request::Reload).await,
         Command::New => ask(&socket, &Request::NewConversation).await,
@@ -2691,7 +3012,7 @@ async fn main() -> ExitCode {
     if let Some(late) = late {
         let _ = LATE.set(late);
     }
-    match Box::pin(run(Cli::parse())).await {
+    match Box::pin(run(empty_vars::parse::<Cli>())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
@@ -2715,8 +3036,118 @@ fn spend_since(now_ms: i64, days: u32) -> i64 {
     now_ms.saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
 }
 
+/// The lock of the tests that read or reset the global SQL profile. Each
+/// test of this binary shares the profile, so a reset in one test clears
+/// what another test reads.
+#[cfg(test)]
+static SQL_PROFILE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_shelf_takes_a_count_of_days() {
+        let shelf = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Skills(SkillsCommand::Shelf { days }) => days,
+            _ => panic!("not the shelf"),
+        };
+        assert_eq!(shelf(&["lg", "skills", "shelf", "--days", "7"]), 7);
+        assert_eq!(shelf(&["lg", "skills", "shelf"]), 28);
+    }
+
+    #[test]
+    fn brief_wait_takes_a_count_of_days() {
+        match Cli::try_parse_from(["lg", "brief-wait", "--days", "14"])
+            .unwrap()
+            .command
+        {
+            Command::BriefWait { days } => assert_eq!(days, 14),
+            _ => panic!("not the brief wait"),
+        }
+        match Cli::try_parse_from(["lg", "brief-wait"]).unwrap().command {
+            Command::BriefWait { days } => assert_eq!(days, 28),
+            _ => panic!("not the brief wait"),
+        }
+    }
+
+    #[test]
+    fn the_vet_of_the_kept_library_runs_only_as_a_dry_run() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        match parse(&["lg", "skills", "vet", "--all", "--dry-run"]).unwrap() {
+            Command::Skills(SkillsCommand::Vet { name, all, .. }) => {
+                assert_eq!(name, None);
+                assert!(all);
+            }
+            _ => panic!("not the vet"),
+        }
+        match parse(&["lg", "skills", "vet", "rotate", "--dry-run"]).unwrap() {
+            Command::Skills(SkillsCommand::Vet { name, .. }) => {
+                assert_eq!(name.as_deref(), Some("rotate"));
+            }
+            _ => panic!("not the vet"),
+        }
+        assert!(parse(&["lg", "skills", "vet", "--all"]).is_err());
+        assert!(parse(&["lg", "skills", "vet", "--dry-run"]).is_err());
+        assert!(parse(&["lg", "skills", "vet", "rotate", "--all", "--dry-run"]).is_err());
+        match parse(&["lg", "skills", "metaskill", "--write", "guide"]).unwrap() {
+            Command::Skills(SkillsCommand::Metaskill { write, .. }) => {
+                assert_eq!(write, Some(PathBuf::from("guide")));
+            }
+            _ => panic!("not the metaskill"),
+        }
+        match parse(&["lg", "skills", "metaskill", "--accept", "4", "--anyway"]).unwrap() {
+            Command::Skills(SkillsCommand::Metaskill { accept, anyway, .. }) => {
+                assert_eq!(accept, Some(4));
+                assert!(anyway);
+            }
+            _ => panic!("not the metaskill"),
+        }
+        assert!(parse(&["lg", "skills", "metaskill", "--anyway"]).is_err());
+        match parse(&["lg", "skills", "metaskill", "--compare"]).unwrap() {
+            Command::Skills(SkillsCommand::Metaskill { compare, .. }) => assert!(compare),
+            _ => panic!("not the metaskill"),
+        }
+        assert!(parse(&["lg", "skills", "metaskill", "--compare", "--accept", "1"]).is_err());
+        assert!(
+            parse(&[
+                "lg",
+                "skills",
+                "metaskill",
+                "--accept",
+                "1",
+                "--decline",
+                "2"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "lg",
+                "skills",
+                "metaskill",
+                "--write",
+                "g",
+                "--decline",
+                "2"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rhythm_takes_a_count_of_days() {
+        match Cli::try_parse_from(["lg", "rhythm", "--days", "60"])
+            .unwrap()
+            .command
+        {
+            Command::Rhythm { days } => assert_eq!(days, 60),
+            _ => panic!("not the rhythm"),
+        }
+        match Cli::try_parse_from(["lg", "rhythm"]).unwrap().command {
+            Command::Rhythm { days } => assert_eq!(days, 28),
+            _ => panic!("not the rhythm"),
+        }
+    }
+
     #[test]
     fn diary_takes_a_count_of_days() {
         match Cli::try_parse_from(["lg", "diary", "--days", "14"])
@@ -2764,7 +3195,9 @@ mod tests {
         let file = dir.path().join("lg.toml");
         std::fs::write(&file, "[model]\nname = \"a\"\n").unwrap();
         let db = dir.path().join("lg.db");
-        let snapshot = super::config_snapshot(&db, Some(&file)).unwrap().unwrap();
+        let snapshot = super::config_snapshot(&db, Some(&file), None)
+            .unwrap()
+            .unwrap();
         // Relative paths of the config keep the folder of the original.
         assert_eq!(snapshot.folder, std::path::absolute(dir.path()).unwrap());
         let copy = snapshot.file.clone();
@@ -2809,9 +3242,19 @@ mod tests {
             digest,
             "the same config, the same digest"
         );
-        assert_eq!(super::config_snapshot(&db, None).unwrap(), None);
+        assert_eq!(super::config_snapshot(&db, None, None).unwrap(), None);
         let missing = dir.path().join("none.toml");
-        assert_eq!(super::config_snapshot(&db, Some(&missing)).unwrap(), None);
+        assert_eq!(
+            super::config_snapshot(&db, Some(&missing), None).unwrap(),
+            None
+        );
+        // The config folder of the text of `LG_CONFIG_TOML` is the data
+        // folder, not the folder of the file beside the database.
+        let data = dir.path().join("data");
+        let snapshot = super::config_snapshot(&db, Some(&file), Some(&data))
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.folder, std::path::absolute(&data).unwrap());
     }
 
     #[test]
@@ -2956,7 +3399,10 @@ mod tests {
                     id: String::from("case-1"),
                 },
             ),
-            (vec!["lg", "refine", "optimize"], Request::PromptOptimize),
+            (
+                vec!["lg", "refine", "optimize"],
+                Request::PromptOptimize { key: None },
+            ),
             (vec!["lg", "refine", "runs"], Request::PromptCases),
             (
                 vec!["lg", "refine", "run", "4"],
@@ -3018,7 +3464,9 @@ mod tests {
         let reviewer = build_reviewer(&args, db, key).unwrap().unwrap();
         assert_eq!(reviewer.model_id(), Some("openrouter:typesafe/jev-router"));
         let error = build_reviewer(&args, db, |_| None).err().unwrap();
-        assert!(format!("{error:#}").contains("--reviewer-model-name"));
+        let error = format!("{error:#}");
+        assert!(error.contains("--reviewer-model-name"), "{error}");
+        assert!(error.contains("[model] reviewer_name"), "{error}");
     }
 
     #[cfg(all(feature = "council", feature = "openai"))]
@@ -3051,7 +3499,9 @@ mod tests {
         let council = build_council(&args, db, key).unwrap().unwrap();
         assert_eq!(council.model_id(), Some("openrouter:small/voter"));
         let error = build_council(&args, db, |_| None).err().unwrap();
-        assert!(format!("{error:#}").contains("--council-model-name"));
+        let error = format!("{error:#}");
+        assert!(error.contains("--council-model-name"), "{error}");
+        assert!(error.contains("[model] council_name"), "{error}");
     }
 
     #[cfg(feature = "openai")]
@@ -3213,6 +3663,34 @@ mod tests {
         assert!(error.to_string().contains("--model-name"));
     }
 
+    /// A model error names the `[model]` key beside the flag. An owner
+    /// who sets only the config then knows what to change (issue 171).
+    #[cfg(feature = "openai")]
+    #[test]
+    fn a_model_error_names_the_config_key_and_the_flag() {
+        let args = serve_args(&["lg", "serve", "--model", "offline"]);
+        let db = Path::new("/d/lg.db");
+        let pick = |text: &str| {
+            let config =
+                littleguy_core::Config::parse(&format!("owner = \"mark\"\n[model]\n{text}"))
+                    .unwrap();
+            with_model(&args, &config.model)
+        };
+        let fail = |args: &ServeArgs, key: Option<&str>| {
+            let key = key.map(str::to_owned);
+            format!(
+                "{:#}",
+                build_model(args, db, |_| key.clone()).err().unwrap()
+            )
+        };
+        let nameless = fail(&pick("provider = \"openai\""), Some("k"));
+        assert!(nameless.contains("[model] name"), "{nameless}");
+        assert!(nameless.contains("--model-name"), "{nameless}");
+        let keyless = fail(&pick("provider = \"openai\"\nname = \"gpt-x\""), None);
+        assert!(keyless.contains("OPENAI_API_KEY"), "{keyless}");
+        assert!(keyless.contains("[model] provider"), "{keyless}");
+    }
+
     #[test]
     fn the_prefix_cache_ttl_flag_takes_an_hour_or_five_minutes() {
         let args = serve_args(&["lg", "serve", "--prefix-cache-ttl", "5m"]);
@@ -3238,7 +3716,8 @@ mod tests {
         let error = build_model(&args, Path::new("/d/lg.db"), |_| None)
             .err()
             .unwrap();
-        assert!(error.to_string().contains("--model openai"), "{error}");
+        assert!(error.to_string().contains("provider openai"), "{error}");
+        assert!(error.to_string().contains("[model] reasoning"), "{error}");
         assert!(Cli::try_parse_from(["lg", "serve", "--reasoning", "lots"]).is_err());
         #[cfg(feature = "openai")]
         {
@@ -3454,6 +3933,119 @@ mod tests {
         assert_eq!(config.window, 3);
     }
 
+    /// Issue 123: a file that names no owner takes `$USER`. A missing file
+    /// does the same.
+    #[test]
+    fn a_config_without_owner_takes_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("littleguy").join("lg.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "system = \"hi\"\n").unwrap();
+        let env = Env {
+            config_home: Some(dir.path().to_path_buf()),
+            user: Some(String::from("snag")),
+            ..Env::default()
+        };
+        let config = load_config(None, &env).unwrap();
+        assert_eq!(config.owner.as_str(), "snag");
+        assert_eq!(config.system, "hi");
+        let config = load_config(Some(&file), &env).unwrap();
+        assert_eq!(config.owner.as_str(), "snag");
+        // A named owner wins over `$USER`.
+        std::fs::write(&file, "owner = \"mark\"\n").unwrap();
+        assert_eq!(load_config(None, &env).unwrap().owner.as_str(), "mark");
+    }
+
+    #[test]
+    fn a_config_without_owner_and_no_user_gives_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lg.toml");
+        std::fs::write(&path, "system = \"hi\"\n").unwrap();
+        let error = load_config(Some(&path), &Env::default()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("there is no owner"), "{text}");
+    }
+
+    #[test]
+    fn with_no_config_file_the_owner_is_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            config_home: Some(dir.path().to_path_buf()),
+            ..Env::default()
+        };
+        let error = format!("{:#}", load_config(None, &env).unwrap_err());
+        assert!(error.contains("there is no owner"), "{error}");
+        let env = Env {
+            user: Some(String::from("snag")),
+            ..env
+        };
+        let config = load_config(None, &env).unwrap();
+        assert_eq!(
+            config,
+            Config::for_owner(littleguy_core::OwnerName::new("snag").unwrap())
+        );
+    }
+
+    #[test]
+    fn the_folders_of_the_config_are_placed_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lg.toml");
+        std::fs::write(
+            &path,
+            "owner = \"qa\"\n[sandbox]\nbackend = \"process\"\n\
+             [scripts]\ndir = \"scripts\"\n[skills]\ndir = \"~/notes/skills\"",
+        )
+        .unwrap();
+        let env = Env {
+            home: Some(PathBuf::from("/home/qa")),
+            ..Env::default()
+        };
+        let folder = config_folder(Some(&path), &env);
+        assert_eq!(folder.as_deref(), Some(dir.path()));
+        let config = serve_config(Some(&path), &env, folder.as_deref()).unwrap();
+        assert_eq!(
+            config.skills.dir,
+            Some(PathBuf::from("/home/qa/notes/skills"))
+        );
+        assert_eq!(
+            config.scripts.unwrap().dir,
+            Some(dir.path().join("scripts"))
+        );
+        // With no HOME, `~` fails the start and names the key. Other
+        // commands read the config as it is.
+        assert!(load_config(Some(&path), &Env::default()).is_ok());
+        let error = serve_config(Some(&path), &Env::default(), folder.as_deref()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("[skills] dir starts with `~`"),
+            "{error:#}"
+        );
+    }
+
+    /// For the text of `LG_CONFIG_TOML`, the config folder is the data
+    /// folder. The file is beside the database, so its folder is not the
+    /// config folder (issue #163).
+    #[test]
+    fn the_folders_of_the_config_text_start_at_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            data_home: Some(dir.path().to_path_buf()),
+            config_text: Some(String::from(
+                "owner = \"qa\"\n[sandbox]\nbackend = \"process\"\n[scripts]\ndir = \"scripts\"\n",
+            )),
+            ..Env::default()
+        };
+        let data = dir.path().join("littleguy");
+        let folder = config_folder(None, &env);
+        assert_eq!(folder.as_deref(), Some(data.as_path()));
+        let config = serve_config(None, &env, folder.as_deref()).unwrap();
+        assert_eq!(config.scripts.unwrap().dir, Some(data.join("scripts")));
+        let db = dir.path().join("other").join("lg.db");
+        assert_eq!(
+            config_file(None, &env, &db),
+            Some(dir.path().join("other").join("lg.env.toml"))
+        );
+    }
+
     #[test]
     fn a_bad_explicit_config_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -3483,6 +4075,23 @@ mod tests {
             Command::Run(args) => args,
             other => panic!("not run: {other:?}"),
         }
+    }
+
+    /// A trial of the metaskill asks for a task skill in each op (ADR
+    /// `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn the_cli_parses_a_trial_of_the_metaskill() {
+        let args = run_args(&["lg", "run", "--trial", "--task-skill", "-"]);
+        assert!(args.trial);
+        assert!(args.task_skill);
+        assert!(!run_args(&["lg", "run", "-"]).task_skill);
+        let args = run_args(&["lg", "run", "--trial", "--shelf", "-"]);
+        assert!(args.shelf && !args.task_skill);
+        assert!(
+            Cli::try_parse_from(["lg", "run", "--task-skill", "--shelf", "-"]).is_err(),
+            "a trial is one mode or the other"
+        );
     }
 
     #[test]

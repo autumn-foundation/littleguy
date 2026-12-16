@@ -50,7 +50,9 @@ it can read files, answer the owner, or wait on purpose.
 
   The keys are `timeout_secs`, `cpu_secs`, `memory_mib`, `file_mib`,
   `processes`, `open_files` and `output_kib`. A `default` above its `max`
-  fails `lg serve` at start.
+  fails `lg serve` at start. So does a key outside its engine bounds,
+  and the error names the key. A `max` that the owner names lowers a
+  `default` that the owner leaves out.
 
 ### A job runs in the background
 
@@ -116,7 +118,9 @@ sequenceDiagram
 - **A job writes no workspace file.** The engine writes the files of a
   `run_code` call back when the call ends. A job ends after its call, so
   its changes to the copied workspace are lost. A job that must keep
-  files works in a project folder, once a run can bind one.
+  files works in a project folder, once a run can bind one. On the host
+  backend, a job runs in `work_dir`, and its files there stay
+  ([ADR: Jobs run on the host](jobs-run-on-the-host.md)).
 - **A job does not outlive the daemon.** The registry is in memory, and
   the engine kills the process when the daemon stops. After a restart,
   `job_status` does not know the old ids. The ids carry the start time of

@@ -66,6 +66,47 @@ pub struct Untrusted {
     /// The tools that bring no outside text. A name in both sets brings
     /// outside text.
     clean: Mutex<BTreeSet<String>>,
+    /// The code calls that an unattended grant approved ahead of time.
+    preapproved: Arc<Preapproved>,
+}
+
+/// The code calls that the owner approved ahead of time, with an
+/// unattended grant (ADR `one-permission-model`).
+///
+/// The tick rule adds a granted code call before the gate decides it, and
+/// removes it after. The gate then skips only the sandbox question for that
+/// call. The colleague mark and the flow rules still hold.
+///
+/// A provider can use one call id in two runs at the same time. So a mark
+/// holds the run and the call id, and a call of another run never finds it.
+#[derive(Debug, Default)]
+pub struct Preapproved {
+    calls: Mutex<BTreeSet<(String, String)>>,
+}
+
+impl Preapproved {
+    /// Marks the call `id` of the run `run` as approved ahead of time.
+    pub fn grant(&self, run: &str, id: &str) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.insert((run.to_owned(), id.to_owned()));
+        }
+    }
+
+    /// Removes the mark of the call `id` of the run `run`.
+    pub fn clear(&self, run: &str, id: &str) {
+        if let Ok(mut calls) = self.calls.lock() {
+            calls.remove(&(run.to_owned(), id.to_owned()));
+        }
+    }
+
+    /// Whether the call `id` of the run `run` is approved ahead of time. A
+    /// poisoned lock holds no approval, so the call asks.
+    #[must_use]
+    pub fn holds(&self, run: &str, id: &str) -> bool {
+        self.calls
+            .lock()
+            .is_ok_and(|calls| calls.contains(&(run.to_owned(), id.to_owned())))
+    }
 }
 
 /// The tools that the engine adds to the harness itself, and `run_code`.
@@ -97,6 +138,12 @@ impl Untrusted {
     #[must_use]
     pub const fn colleague(&self) -> &Arc<Colleague> {
         &self.colleague
+    }
+
+    /// The code calls that an unattended grant approved ahead of time.
+    #[must_use]
+    pub const fn preapproved(&self) -> &Arc<Preapproved> {
+        &self.preapproved
     }
 
     /// Learns which of `tools` bring outside text, and which do not.
@@ -277,6 +324,8 @@ pub struct Guard {
     /// The mark of a message from a colleague. While it holds, each call
     /// that does more than read waits for the owner.
     pub colleague: Arc<Colleague>,
+    /// The code calls that an unattended grant approved ahead of time.
+    pub preapproved: Arc<Preapproved>,
 }
 
 /// The integration tools that are on. Each one has calls that always wait
@@ -340,7 +389,8 @@ impl Guard {
         };
         harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref());
         let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow)
-            .with_colleague(self.colleague);
+            .with_colleague(self.colleague)
+            .with_preapproved(self.preapproved);
         if !self.flow.is_empty() {
             harness = harness.flow_rules(self.flow);
         }
@@ -364,9 +414,15 @@ pub struct Holds {
     pub mark: Arc<Untrusted>,
     /// The mark of a message from a colleague.
     pub colleague: Arc<Colleague>,
-    /// The tools that a tick may call beyond its workspace.
+    /// The code calls that an unattended grant approved ahead of time.
+    pub preapproved: Arc<Preapproved>,
+    /// The daily caps of the tools that the owner capped.
     pub tick_calls: Option<crate::ticks::TickCalls>,
-    /// The projects where a tick may work (ADR `coding-in-a-project`).
+    /// What the owner grants to unattended runs (ADR
+    /// `one-permission-model`).
+    pub grants: littleguy_core::permissions::PermissionsConfig,
+    /// The projects where an unattended run may code (ADR
+    /// `one-permission-model`).
     pub project_ticks: crate::ticks::ProjectTicks,
 }
 
@@ -564,6 +620,7 @@ pub struct ApprovalGate {
     always: Always,
     watched: BTreeSet<String>,
     colleague: Arc<Colleague>,
+    preapproved: Arc<Preapproved>,
 }
 
 impl ApprovalGate {
@@ -585,7 +642,16 @@ impl ApprovalGate {
             always,
             watched,
             colleague: Arc::default(),
+            preapproved: Arc::default(),
         }
+    }
+
+    /// The gate, with the code calls that the tick rule approves ahead of
+    /// time (ADR `one-permission-model`).
+    #[must_use]
+    pub fn with_preapproved(mut self, preapproved: Arc<Preapproved>) -> Self {
+        self.preapproved = preapproved;
+        self
     }
 
     /// The gate, with the colleague mark that the daemon sets.
@@ -595,9 +661,9 @@ impl ApprovalGate {
         self
     }
 
-    /// Why `call` always waits for a person, or `None`.
-    fn ask_reason(&self, call: &ToolCall) -> Option<&'static str> {
-        if is_code(&call.name) {
+    /// Why `call` of the run `run` always waits for a person, or `None`.
+    fn ask_reason(&self, run: &str, call: &ToolCall) -> Option<&'static str> {
+        if is_code(&call.name) && !self.preapproved.holds(run, &call.id) {
             match &self.code {
                 Code::Off | Code::Never => {}
                 Code::Always => return Some(ASK_REASON),
@@ -652,11 +718,19 @@ impl ApprovalGate {
         }
     }
 
-    /// The decision on `call`. The policy runs inside the model-turn
-    /// activity, and replay reads its answer. So a call is recorded once
-    /// for each attempt of that activity.
+    /// The decision on `call` outside a run: no approval ahead of time
+    /// holds for it.
+    #[cfg(test)]
     #[must_use]
     pub fn decide_call(&self, call: &ToolCall, tool: Option<&dyn Tool>) -> ToolDecision {
+        self.decide_in("", call, tool)
+    }
+
+    /// The decision on `call` of the run `run`. The policy runs inside the
+    /// model-turn activity, and replay reads its answer. So a call is
+    /// recorded once for each attempt of that activity.
+    #[must_use]
+    pub fn decide_in(&self, run: &str, call: &ToolCall, tool: Option<&dyn Tool>) -> ToolDecision {
         let refused = || ToolDecision::Deny {
             reason: String::from("the call could not be recorded for approval, so it did not run"),
         };
@@ -667,7 +741,7 @@ impl ApprovalGate {
         {
             seen.see();
         }
-        if let Some(reason) = self.ask_reason(call) {
+        if let Some(reason) = self.ask_reason(run, call) {
             if !self.record(call, reason) {
                 return refused();
             }
@@ -695,9 +769,13 @@ impl ToolPolicy for ApprovalGate {
         &'a self,
         call: &'a ToolCall,
         tool: Option<&'a dyn Tool>,
-        _info: &'a RunInfo,
+        info: &'a RunInfo,
     ) -> BoxFuture<'a, ToolDecision> {
-        Box::pin(std::future::ready(self.decide_call(call, tool)))
+        Box::pin(std::future::ready(self.decide_in(
+            info.run_id.as_str(),
+            call,
+            tool,
+        )))
     }
 }
 

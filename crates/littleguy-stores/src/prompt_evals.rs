@@ -85,6 +85,24 @@ impl PromptRun {
     }
 }
 
+/// A run to queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewRun<'a> {
+    /// [`OPTIMIZE`] or [`CHECK`].
+    pub kind: &'a str,
+    /// Why it runs.
+    pub reason: &'a str,
+    /// The trials per arm per case.
+    pub trials: u32,
+    /// The margin, where a full score is 1000.
+    pub margin: u32,
+    /// The candidates that the edit step writes.
+    pub k: u32,
+    /// The key of the request, if any. A second request with the same key
+    /// gets this run.
+    pub key: Option<&'a str>,
+}
+
 /// One trial of a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptTrial {
@@ -161,6 +179,16 @@ fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<PromptRun> {
         created_ms: row.get(10)?,
         finished_ms: row.get(11)?,
     })
+}
+
+/// The id of the run that has `key`, if any.
+fn keyed(conn: &rusqlite::Connection, key: &str) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM prompt_runs WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 fn case_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<PromptCase> {
@@ -248,22 +276,31 @@ impl SqliteStores {
         })
     }
 
-    /// Queues a run of `kind` for `reason`, unless a run is open. Returns
-    /// the new run, or `None` when one is open.
+    /// Queues a run and returns its id. If an earlier run has the key of
+    /// `run`, it queues no run and returns the id of that run, also after
+    /// that run ends. The key lookup ignores the kind. Otherwise, if a run
+    /// is open, it returns `None`.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn queue_prompt_run(
         &self,
-        kind: &str,
-        reason: &str,
-        trials: u32,
-        margin: u32,
-        k: u32,
+        run: &NewRun<'_>,
         now_ms: i64,
     ) -> Result<Option<i64>, AgentError> {
+        let NewRun {
+            kind,
+            reason,
+            trials,
+            margin,
+            k,
+            key,
+        } = *run;
         self.write(|tx| {
+            if let Some(id) = key.map(|key| keyed(tx, key)).transpose()?.flatten() {
+                return Ok(Some(id));
+            }
             let open: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM prompt_runs WHERE state IN ('queued', 'running') LIMIT 1",
@@ -275,12 +312,22 @@ impl SqliteStores {
                 return Ok(None);
             }
             tx.execute(
-                "INSERT INTO prompt_runs (kind, reason, trials, margin, k, created_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![kind, reason, trials, margin, k, now_ms],
+                "INSERT INTO prompt_runs (kind, reason, trials, margin, k, created_ms, key) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![kind, reason, trials, margin, k, now_ms, key],
             )?;
             Ok(Some(tx.last_insert_rowid()))
         })
+    }
+
+    /// The id of the run that has the request key `key`, if any. The
+    /// prune deletes the key with its run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn keyed_prompt_run(&self, key: &str) -> Result<Option<i64>, AgentError> {
+        self.read(|conn| Ok(keyed(conn, key)?))
     }
 
     /// The oldest open run, if any.

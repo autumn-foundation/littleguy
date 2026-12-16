@@ -2,3 +2,9 @@
 # Repository automation. Every CI gate runs through it, for example
 # `cargo xtask ci`. `cargo xtask --help` lists each command.
 xtask = ["run", "--quiet", "--package", "xtask", "--"]
+
+[env]
+# Build SQLite with the query planner stability guarantee on. A plan then
+# never depends on a bound value, so a cached statement compiles once.
+# See ADR `sqlite-keeps-its-plans`.
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_QPSG"

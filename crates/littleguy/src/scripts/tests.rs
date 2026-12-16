@@ -1,5 +1,7 @@
 //! The saved scripts: the proposal, the acceptance, the pin and the run.
 
+use std::sync::atomic::Ordering;
+
 use autumn_harvest::sandbox::SandboxBackend;
 use autumn_harvest_agent::RunId;
 use littleguy_core::{SandboxApprove, SandboxBackend as BackendKind, SandboxConfig};
@@ -71,6 +73,7 @@ impl Bench {
                 "propose_script",
                 json!({
                     "name": name,
+                    "purpose": "Serve a test.",
                     "runtime": "sh",
                     "description": "Print each argument on a line.",
                     "code": code,
@@ -95,8 +98,10 @@ impl Bench {
         }
     }
 
+    /// The digest of draft `id` as the listing shows it now.
     fn digest(&self, id: i64) -> String {
-        digest(&self.scripts.stores.script_draft(id).unwrap().unwrap())
+        let draft = self.scripts.stores.script_draft(id).unwrap().unwrap();
+        self.scripts.draft_digest(&draft).unwrap()
     }
 
     /// Proposes and accepts `name`.
@@ -155,6 +160,11 @@ fn the_tools_are_safe_on_a_tick_and_mark_what_they_read() {
             .description()
             .contains("no network")
     );
+    // Issue 120: a script with a side effect can do it once.
+    let propose = bench.tool("propose_script");
+    for name in [IDEMPOTENCY_KEY_ENV, ATTEMPT_ENV] {
+        assert!(propose.description().contains(name), "{name}");
+    }
 }
 
 #[tokio::test]
@@ -170,7 +180,7 @@ async fn a_bad_name_runtime_or_description_is_refused() {
         let error = bench
             .call(
                 "propose_script",
-                json!({"name": name, "runtime": runtime, "description": description, "code": "x", "usage": open_usage()}),
+                json!({"name": name, "purpose": "Serve a test.", "runtime": runtime, "description": description, "code": "x", "usage": open_usage()}),
                 name,
             )
             .await
@@ -209,6 +219,7 @@ async fn a_reused_call_id_in_a_later_round_revises_the_draft() {
     };
     let draft = json!({
         "name": "echo-args",
+        "purpose": "Serve a test.",
         "runtime": "sh",
         "description": "Print each argument on a line.",
         "code": "echo two\n",
@@ -255,11 +266,11 @@ async fn acceptance_needs_the_digest_that_the_owner_read() {
 #[tokio::test]
 async fn a_draft_must_declare_a_valid_usage() {
     let bench = Bench::new(false);
-    let draft = |usage: Value| json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": "x", "usage": usage});
+    let draft = |usage: Value| json!({"name": "walk", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk.", "code": "x", "usage": usage});
     let missing = bench
         .call(
             "propose_script",
-            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": "x"}),
+            json!({"name": "walk", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk.", "code": "x"}),
             "u1",
         )
         .await
@@ -307,7 +318,7 @@ async fn a_call_that_does_not_fit_the_usage_never_runs() {
     let answer = bench
         .call(
             "propose_script",
-            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
+            json!({"name": "walk", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
             "p1",
         )
         .await
@@ -439,6 +450,81 @@ async fn the_run_log_shows_what_ran_and_with_what_arguments() {
     assert_eq!(runs[0].args, ["owner/repo"]);
     assert_eq!(runs[0].stdin.as_deref(), Some("x"));
     assert_eq!(runs[0].outcome, "exited 0");
+}
+
+/// The engine variables of job `n` of the bench.
+fn engine_var(bench: &Bench, n: usize, name: &str) -> Option<String> {
+    bench.backend.jobs.lock().unwrap()[n]
+        .plan
+        .env
+        .get(name)
+        .cloned()
+}
+
+/// Issue 120: a retry runs the code again. The row of the call counts
+/// each run, and the script gets its run number.
+#[tokio::test]
+async fn a_retried_call_that_runs_again_shows_in_the_log() {
+    let bench = Bench::new(false);
+    bench.accepted("count", ECHO).await;
+    for _ in 0..2 {
+        bench
+            .call("run_script", json!({"name": "count"}), "same")
+            .await
+            .unwrap();
+    }
+    assert_eq!(bench.jobs(), 2, "a retry runs again");
+    let (_, _, runs) = bench.listing();
+    assert_eq!(runs.len(), 1, "a call keeps one row");
+    assert_eq!(runs[0].runs, 2);
+    assert_eq!(runs[0].outcome, "exited 0");
+    let key = engine_var(&bench, 0, IDEMPOTENCY_KEY_ENV);
+    assert_eq!(engine_var(&bench, 1, IDEMPOTENCY_KEY_ENV), key);
+    assert_eq!(engine_var(&bench, 0, ATTEMPT_ENV).as_deref(), Some("1"));
+    assert_eq!(engine_var(&bench, 1, ATTEMPT_ENV).as_deref(), Some("2"));
+}
+
+/// Issue 120: the log has the start before the code runs. So a run that
+/// stops with no end, as in a crash, still shows.
+#[tokio::test]
+async fn a_run_that_stops_with_no_end_shows_that_it_started() {
+    let bench = Bench::new(false);
+    bench.accepted("count", ECHO).await;
+    bench.backend.hang.store(true, Ordering::SeqCst);
+    let call = bench.call("run_script", json!({"name": "count"}), "cut");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), call)
+            .await
+            .is_err(),
+        "the run does not end"
+    );
+    assert_eq!(bench.jobs(), 1, "the code started");
+    let (_, _, runs) = bench.listing();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].outcome, STARTED);
+    assert_eq!(runs[0].runs, 1);
+}
+
+/// Issue 120: a retry that is refused after a run keeps the count. The
+/// row shows the refusal and the run before it.
+#[tokio::test]
+async fn a_retry_refused_after_a_run_keeps_the_run() {
+    let bench = Bench::new(false);
+    bench.accepted("count", ECHO).await;
+    let call = || bench.call("run_script", json!({"name": "count"}), "same");
+    call().await.unwrap();
+    std::fs::write(bench.folder().join("count.sh"), "true\n").unwrap();
+    call().await.unwrap_err();
+    assert_eq!(bench.jobs(), 1, "the retry did not run");
+    let (_, _, runs) = bench.listing();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].runs, 1);
+    assert!(
+        runs[0].outcome.starts_with("refused: "),
+        "{}",
+        runs[0].outcome
+    );
+    assert_eq!(runs[0].runs_note().as_deref(), Some("ran 1 time before"));
 }
 
 #[tokio::test]
@@ -726,26 +812,118 @@ fn the_digest_covers_every_field_and_their_bounds() {
         code: code.to_owned(),
         created_ms: 0,
         usage: String::new(),
+        purpose: String::new(),
     };
-    assert_eq!(digest(&draft("a", "b")), digest(&draft("a", "b")));
-    assert_ne!(digest(&draft("a", "b")), digest(&draft("a", "c")));
-    assert_ne!(digest(&draft("ab", "")), digest(&draft("a", "b")));
-    assert_eq!(digest(&draft("a", "b")).len(), 64);
+    assert_eq!(
+        digest(&draft("a", "b"), None),
+        digest(&draft("a", "b"), None)
+    );
+    assert_ne!(
+        digest(&draft("a", "b"), None),
+        digest(&draft("a", "c"), None)
+    );
+    assert_ne!(
+        digest(&draft("ab", ""), None),
+        digest(&draft("a", "b"), None)
+    );
+    assert_eq!(digest(&draft("a", "b"), None).len(), 64);
     let declared = ScriptDraft {
         usage: String::from(r#"{"args":[],"exits":[]}"#),
         ..draft("a", "b")
     };
     assert_ne!(
-        digest(&declared),
-        digest(&draft("a", "b")),
+        digest(&declared, None),
+        digest(&draft("a", "b"), None),
         "the usage counts"
+    );
+    let purposed = ScriptDraft {
+        purpose: String::from("List the biggest files."),
+        ..draft("a", "b")
+    };
+    assert_ne!(
+        digest(&purposed, None),
+        digest(&draft("a", "b"), None),
+        "the purpose counts"
+    );
+}
+
+/// Issue 202: the digest covers the hash of the script that a draft
+/// revises. A draft that revises nothing keeps the digest that it had.
+#[test]
+fn the_digest_covers_the_script_that_a_draft_revises() {
+    let draft = |purpose: &str| ScriptDraft {
+        id: 1,
+        name: String::from("a"),
+        runtime: String::from("sh"),
+        description: String::from("d"),
+        code: String::from("b"),
+        created_ms: 0,
+        usage: String::new(),
+        purpose: purpose.to_owned(),
+    };
+    assert_eq!(
+        digest(&draft(""), None),
+        "20a5e83f3c49639725d61d7bbdad8dfea6952e6d5a07b331392e45db57f02d40",
+        "a draft that revises nothing keeps its digest"
+    );
+    let old = sha256(b"old");
+    let new = sha256(b"new");
+    assert_ne!(digest(&draft(""), Some(&old)), digest(&draft(""), None));
+    assert_ne!(
+        digest(&draft(""), Some(&old)),
+        digest(&draft(""), Some(&new))
+    );
+    assert_ne!(
+        digest(&draft(&old), None),
+        digest(&draft(""), Some(&old)),
+        "a purpose that reads as a hash is not the revised hash"
+    );
+}
+
+/// Review of issue 202: a usage and a purpose never share a slot. Else
+/// code in the sandbox moves the usage into the purpose, and the digest
+/// that the owner read still matches a draft with no usage.
+#[test]
+fn a_usage_moved_into_the_purpose_changes_the_digest() {
+    let usage = r#"{"args":[{"name":"repo","pattern":"[a-z]+"}],"exits":[]}"#;
+    let draft = |usage: &str, purpose: &str| ScriptDraft {
+        id: 1,
+        name: String::from("a"),
+        runtime: String::from("sh"),
+        description: String::from("d"),
+        code: String::from("b"),
+        created_ms: 0,
+        usage: usage.to_owned(),
+        purpose: purpose.to_owned(),
+    };
+    assert_ne!(
+        digest(&draft(usage, ""), None),
+        digest(&draft("", usage), None)
+    );
+    let both = draft(usage, "List files.");
+    let read = digest(&both, None);
+    assert_eq!(
+        read,
+        {
+            let mut hash = Sha256::new();
+            for part in ["a", "sh", "d", "b", usage, "List files."] {
+                hash.update((part.len() as u64).to_be_bytes());
+                hash.update(part.as_bytes());
+            }
+            hex(&hash.finalize())
+        },
+        "a draft with a usage keeps its digest"
     );
 }
 
 #[test]
 fn the_runtime_follows_the_config() {
     let plain = Config::parse("owner = \"mark\"").unwrap();
-    assert!(runtime(&plain).unwrap().is_none());
+    assert!(
+        runtime(&plain, &crate::sandbox::ToolchainWatch::default())
+            .unwrap()
+            .is_none()
+    );
 }
 
 impl Bench {
@@ -755,7 +933,7 @@ impl Bench {
             .stores
             .script_draft(id)
             .unwrap()
-            .map(|draft| digest(&draft))
+            .map(|draft| self.scripts.draft_digest(&draft).unwrap())
             .unwrap_or_default()
     }
 }
@@ -934,7 +1112,7 @@ async fn the_skills_that_mark_a_script_get_its_section() {
     let answer = bench
         .call(
             "propose_script",
-            json!({"name": "walk", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
+            json!({"name": "walk", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk.", "code": ECHO, "usage": repo_usage()}),
             "p1",
         )
         .await
@@ -993,4 +1171,83 @@ async fn the_skills_that_mark_a_script_get_its_section() {
         other,
         "a skill that marks no script is not written"
     );
+}
+
+/// Issue 202: a caller that writes the hash in upper-case hex sends the
+/// same hash. The add, the retire and the accept each take it.
+#[tokio::test]
+async fn a_hash_in_upper_case_is_the_same_hash() {
+    let bench = Bench::new(false);
+    bench
+        .scripts
+        .add(&owner_script("echo-args", ECHO), None)
+        .unwrap();
+    let upper = sha256(ECHO.as_bytes()).to_ascii_uppercase();
+    bench
+        .scripts
+        .add(&owner_script("echo-args", "echo two\n"), Some(&upper))
+        .unwrap();
+    assert_eq!(bench.listing().1[0].sha256, sha256(b"echo two\n"));
+    let upper = sha256(b"echo two\n").to_ascii_uppercase();
+    bench.scripts.retire("echo-args", Some(&upper)).unwrap();
+    assert_eq!(bench.listing().1, []);
+    let id = bench.propose("echo-args", ECHO, "p1").await;
+    let upper = bench.digest(id).to_ascii_uppercase();
+    assert_eq!(bench.scripts.accept(id, &upper).as_deref(), Ok("echo-args"));
+    // A wrong hash in upper case is still a wrong hash.
+    let wrong = sha256(b"other").to_ascii_uppercase();
+    let error = bench.scripts.retire("echo-args", Some(&wrong)).unwrap_err();
+    assert!(error.contains("changed since you read it"), "{error}");
+}
+
+/// Issue 202: a retire of a name that no script has says so, with or
+/// without a hash. So a retry after a lost answer reads "gone", not
+/// "changed".
+#[tokio::test]
+async fn a_retire_of_a_missing_script_says_that_no_script_has_the_name() {
+    let bench = Bench::new(false);
+    let any = sha256(ECHO.as_bytes());
+    let error = bench.scripts.retire("nope", Some(&any)).unwrap_err();
+    assert_eq!(error, "no accepted script is named nope");
+    let plain = bench.scripts.retire("nope", None).unwrap_err();
+    assert_eq!(plain, error, "the same answer with no hash");
+    bench.accepted("echo-args", ECHO).await;
+    bench.scripts.retire("echo-args", Some(&any)).unwrap();
+    let again = bench.scripts.retire("echo-args", Some(&any)).unwrap_err();
+    assert_eq!(again, "no accepted script is named echo-args");
+}
+
+/// Issue 202: an accept never replaces a script that the owner did not
+/// read. An add after the read changes the digest of the draft, so the
+/// press of the old page is refused and the added script stays.
+#[tokio::test]
+async fn an_accept_never_replaces_a_script_that_the_owner_did_not_read() {
+    let bench = Bench::new(false);
+    let id = bench.propose("fresh", ECHO, "p1").await;
+    let (drafts, _, _) = bench.listing();
+    assert!(!drafts[0].revises);
+    let read = drafts[0].digest.clone();
+    bench
+        .scripts
+        .add(&owner_script("fresh", "echo mine\n"), None)
+        .unwrap();
+    let (drafts, _, _) = bench.listing();
+    assert!(drafts[0].revises);
+    assert_ne!(drafts[0].digest, read, "the listing shows a new digest");
+    let error = bench.scripts.accept(id, &read).unwrap_err();
+    assert!(error.contains("changed since you read it"), "{error}");
+    let (_, scripts, _) = bench.listing();
+    assert_eq!(scripts[0].sha256, sha256(b"echo mine\n"), "the add stays");
+    // A replace of the revised script changes the digest again.
+    let read = drafts[0].digest.clone();
+    let pinned = sha256(b"echo mine\n");
+    bench
+        .scripts
+        .add(&owner_script("fresh", "echo other\n"), Some(&pinned))
+        .unwrap();
+    assert!(bench.scripts.accept(id, &read).is_err());
+    // An accept with the digest that the listing shows now goes through.
+    let current = bench.listing().0[0].digest.clone();
+    assert_eq!(bench.scripts.accept(id, &current).as_deref(), Ok("fresh"));
+    assert_eq!(bench.listing().1[0].sha256, sha256(ECHO.as_bytes()));
 }

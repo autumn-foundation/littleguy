@@ -168,3 +168,158 @@ experiment: it runs on the agent's own cases, not on a benchmark.
 4. `scope` on `propose_skill`, `[skills] mode` and
    `compare_skill_modes`. zerg renders the switch and the comparison
    (zerg ADR `skills-merge-with-evidence`).
+
+## Build notes
+
+Step 1, the metaskill file (2026-12-14):
+
+- `littleguy_core::metaskill::parse` reads the six sections and names
+  every problem of a text: a section missing, moved or added, a section
+  that is empty or over 1,500 characters, a line before the first
+  section other than a `# ` title, and a line that names a path or a
+  file. The path rule finds an absolute, home, drive or relative path, a
+  path of folders, and a file name with a known extension. It leaves
+  words like "and/or" alone. A rule cannot find every column or person,
+  so those stay with the owner and the eval gate.
+- `crates/littleguy/src/metaskill/METASKILL.md` is the starting text,
+  written by hand from the fleet's skill authoring guide and the paper's
+  six parts. A test checks that it passes its own check.
+- `crate::metaskill` reads `<skills dir>/.metaskill/METASKILL.md` at
+  each use, so an edit counts at the next use with no reload. With no
+  file, the starting text counts. A file that the check refuses is shown
+  with its problems, and the starting text counts until it is fixed. A
+  write checks the text first, turns Windows line ends into Unix ones,
+  and moves the last file into `.metaskill/.retired/`. The digest of the
+  text in use names its version, for the `task_skills` rows of step 2.
+- The owner requests are `Metaskill` and `SetMetaskill { text }`. The
+  skills listing carries the metaskill too. The Skills tab shows it as
+  the item "Metaskill" with a form, and a refused save keeps the text
+  that the owner sent. `lg skills metaskill` prints it, and
+  `lg skills metaskill --write FILE` writes it.
+
+Step 2, task skills (2026-12-14):
+
+- `[skills] mode` comes in this step, not in step 4, so task skills are
+  off until the owner sets `mode = "metaskill"`. Each task skill is one
+  more model call, and the default stays `shelf` as decided above. The
+  `scope` rule and `compare_skill_modes` stay in step 4.
+- `Kind::Procedure` is a need with no pieces. With `mode = "metaskill"`,
+  the gate asks it last: "Is this message a task with several steps, one
+  that a written procedure would help the assistant to do well?" Only a
+  gate that asks coarse questions asks it. The words gate answers every
+  need with a sure yes, so it never asks. A yes, with no kept skill in the
+  gate line, writes a task skill before the op.
+- `write_task_skill` (`Internal`) is offered when no gate can ask: no
+  `[gate]`, the words backend, or a Jev gate with no key. Its answer is the
+  skill, inside the turn.
+- One call of the model of the assistant writes the skill. It reads the
+  metaskill in use, the task, the name and first sentence of each tool of
+  the run, and the names of the kept skills. It never reads the
+  transcript or an earlier task skill.
+- The block goes under the gate line, between `[littleguy task skill]`
+  and `[/littleguy task skill]`. `littleguy_core::task_skill` cuts the
+  text at 6,000 characters and drops any end line inside it, and
+  `clock::unstamped` takes the block off for the pages and the answer
+  lookup.
+- The engine keeps the block in its history. So a model wrapper,
+  `task_skill::wrap`, drops it from each request once its message ends:
+  the block at the head of a user message goes, and each result of
+  `write_task_skill` becomes a short note. The clock and gate lines stay.
+  The message ends at the last answer with no tool call, as for the mask
+  of old results, so the requests of one op keep one prefix. The wrapper
+  sits outside the lens of the tool catalog, so it reads the real name of
+  a call that went through `execute_tool`. The wrapper
+  runs in each mode, so a switch back to `shelf` drops what the history
+  still holds.
+- `task_skills` (schema 27) keeps the key of the call or the op, the
+  source (`gate` or `tool`), the task digest, the metaskill digest, the
+  text, the model and the usage. A retry with the same key reads the row
+  and calls no model. After the op, each row of the op gets its outcome:
+  `answered`, `no_answer`, `waiting` or `failed`. A row of the op is its
+  gate row, or a call of its run: a call key starts with the run id. The
+  op notes the newest row after the ticks that ran first. So a tick before
+  or after the op leaves its rows empty.
+  The log keeps the newest 1,000 rows.
+- The Spend answer shows the calls as "(task skills)". The metaskill item
+  of the Skills tab, and `lg skills metaskill`, show the mode and the
+  newest 10 task skills with their outcome and version.
+
+Step 3, edits of the metaskill (2026-12-14):
+
+- `littleguy_core::metaskill_gate` marks each case `Fixed`, `Broken` or
+  `Held`. A case is fixed when `with_sum * without_n` is above
+  `without_sum * with_n + margin * with_n * without_n`, and broken the
+  other way round. The counts are `u32` and the sums `u64`, so each
+  product fits in `u128`. A gain needs at least one fixed case and
+  `fixed > 2 * broken`. `formal/verus/src/metaskill_gate.rs` proves that
+  each mark is the plain reading of the means, that no case is both fixed
+  and broken, and that a gain means the ratio. Fewer than 5 trials per arm
+  is `unmeasured`.
+- `propose_metaskill_edit` (`Internal`) is offered in `metaskill` mode.
+  It takes `section`, `text`, `null_hypothesis` and 1 to 5 `evals`. The
+  section name matches in any case. The edited metaskill must pass the
+  check of step 1, and an edit that changes nothing is refused. The kept
+  cases are the first case of each kept skill, then the second ones, up
+  to 10. A new edit of a section replaces the waiting one.
+- `metaskill_edits` (schema 28) keeps the section, the new text, the whole
+  edited metaskill and the digest of the metaskill that it edits. Its run
+  is a row of `skill_eval_runs` with the subject `metaskill` and the name
+  `metaskill:<id>`. A skill name never holds a `:`, and each copy of a run
+  keeps its name, so a restart keeps its edit. The runs share the daily
+  trial cap and the spend of the skill evals.
+- A trial of an edit runs `lg run --trial --task-skill`. The flag turns
+  on `metaskill` mode and writes a task skill for each op, with no gate to
+  ask. Its rows take the source `trial`. The trial offers neither
+  `write_task_skill` nor `propose_metaskill_edit`. The calls that wrote
+  its task skills count in its usage, since the cost ledger does not hold
+  them. The `with` arm holds the edited metaskill and the `without` arm
+  the one in use. The basis of a run counts the metaskill of each arm that
+  has a file, so an arm with no file keeps the basis of before.
+- An edit whose base is not the metaskill in use goes `stale`: at its run,
+  at an owner write of the metaskill, and at an accept. A stale edit never
+  runs and never writes.
+- The owner request `DecideMetaskillEdit { id, accept, anyway }` accepts
+  or declines an edit. An accept needs a `gain`, or `anyway`. It writes the
+  edited metaskill through the check, and the last version goes to the
+  retired folder. A `no_gain` run marks its edit, and the owner may still
+  accept it. The metaskill item of the Skills tab lists the newest 10
+  edits with their verdict, the counts of the cases, the means, Accept (or
+  Accept anyway) and Decline. `lg skills metaskill` prints them, and
+  `--accept EDIT [--anyway]` or `--decline EDIT` decides one.
+
+Left for step 4: `scope` on `propose_skill` and `compare_skill_modes`.
+
+Step 4, scope and the comparison of the modes (2026-12-14):
+
+- `propose_skill` requires `scope`: `invariant` or `procedure`. Any
+  other value, or none, is refused with both words explained. In
+  `metaskill` mode a `procedure` is refused with a message that names
+  `propose_metaskill_edit` and the `invariant` scope. `skill_drafts`
+  keeps the scope (schema 29, `''` for an old draft or an owner draft).
+  `list_plans` shows it on a draft.
+- The scope of a kept skill is the scope of the draft that its file
+  holds: an accept clears the scope of the other accepted drafts of the
+  name, since the owner may accept an older draft over a newer one. An
+  owner add and a retire clear it too. A skill that the owner added, that zerg pushed, or whose draft came
+  before this step has no scope, and both arms keep it.
+- The owner request `CompareSkillModes` queues one eval run with the
+  subject `modes` and the name `modes:compare`. Its cases are the kept
+  cases of every skill, the first of each skill first, up to 30. An open
+  comparison is not queued twice. It needs the skill evals on and at
+  least one kept case. The newest comparison stays past the bound of the
+  run log.
+- The `with` arm is the skills folder without the procedure skills, and
+  each op writes a task skill (`lg run --trial --task-skill`). The
+  `without` arm is the folder as it is, in shelf mode (`lg run --trial
+  --shelf`), whatever the mode of the agent. The verdict is the
+  `metaskill_gate` of step 3: the metaskill wins when it fixes more than
+  twice as many cases as it breaks.
+- The metaskill item of the Skills tab shows the procedure skills that
+  the metaskill arm drops, the newest comparison with its verdict, its
+  means and the means of each case, and a button that asks for a new one
+  while none runs. lg has no config writer, so the switch is the
+  `[skills] mode` key on the Config tab, and zerg renders it.
+  `lg skills metaskill --compare` asks from the command line, and
+  `lg skills metaskill` prints the result.
+
+Left for zerg: the mode switch and the comparison on its Skills page.

@@ -44,11 +44,17 @@ impl Outside {
 fn tick_config(writes: TickWrites, prompt: &str) -> Config {
     let mut config = heartbeat_config();
     config.tools.files = true;
-    config.tools.tick_writes = writes;
+    config.permissions.workspace = writes == TickWrites::Workspace;
     if let Some(beat) = config.heartbeat.as_mut() {
         beat.prompt = String::from(prompt);
     }
     config
+}
+
+/// Lets a tick call `tool`, up to `cap` calls a day.
+fn name_with_cap(config: &mut Config, tool: &str, cap: u32) {
+    config.permissions.tools.insert(tool.to_owned());
+    config.permissions.caps.insert(tool.to_owned(), cap);
 }
 
 fn open_at(dir: &Path, config: &Config, outside: &Outside, clock: &HandClock) -> Daemon {
@@ -275,7 +281,7 @@ async fn a_tick_calls_a_named_tool_up_to_its_cap() {
     let dir = tempfile::tempdir().unwrap();
     let outside = Outside::default();
     let mut config = tick_config(TickWrites::Workspace, "use send {}");
-    config.tools.tick_calls = std::collections::BTreeMap::from([(String::from("send"), 1)]);
+    name_with_cap(&mut config, "send", 1);
     let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
     run_the_tick(&mut daemon, &clock).await;
     assert_eq!(
@@ -309,7 +315,7 @@ async fn a_named_tool_leaves_each_other_tool_refused() {
     let dir = tempfile::tempdir().unwrap();
     let outside = Outside::default();
     let mut config = tick_config(TickWrites::Workspace, "use draft {}");
-    config.tools.tick_calls = std::collections::BTreeMap::from([(String::from("send"), 5)]);
+    name_with_cap(&mut config, "send", 5);
     let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
     run_the_tick(&mut daemon, &clock).await;
     assert_eq!(outside.calls(), 0, "the tick ran a tool that no one named");
@@ -514,7 +520,7 @@ async fn a_tick_cap_holds_through_execute_tool() {
     let dir = tempfile::tempdir().unwrap();
     let outside = Outside::default();
     let mut config = tick_config(TickWrites::Workspace, EXECUTE_SEND);
-    config.tools.tick_calls = std::collections::BTreeMap::from([(String::from("send"), 1)]);
+    name_with_cap(&mut config, "send", 1);
     let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
     run_the_tick(&mut daemon, &clock).await;
     assert_eq!(

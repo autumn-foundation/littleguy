@@ -75,12 +75,12 @@
 //! runs = true
 //! plans = true
 //! fetch_max_chars = 20000
-//! tick_writes = "workspace"
 //! catalog = true
 //! catalog_keep = ["run_log"]
 //!
-//! [tools.tick_calls]
-//! fleet__fleet_chat = 6
+//! [permissions]
+//! unattended = ["workspace"]
+//! tools = ["fleet__fleet_chat"]
 //!
 //! [approvals]
 //! approver = "123456789012345678"
@@ -314,8 +314,11 @@ use crate::ids::{IdError, OwnerName, SenderId};
 mod chat_relay;
 mod disk;
 mod editor;
+mod folders;
 mod gate;
 mod jobs;
+mod owner;
+mod permissions;
 mod plan;
 mod projects;
 mod run_env;
@@ -332,12 +335,14 @@ pub use disk::{
 pub use editor::EditorConfig;
 pub use gate::{GateBackend, GateConfig};
 pub use jobs::{
-    DEFAULT_JOBS_RUNNING, JobsConfig, MAX_JOBS_RUNNING, MAX_LIMIT_MIB, RunLimits, SandboxLimits,
+    DEFAULT_JOBS_RUNNING, JobsConfig, MAX_JOBS_RUNNING, MAX_LIMIT_CPU_SECS, MAX_LIMIT_MIB,
+    MAX_LIMIT_OPEN_FILES, MAX_LIMIT_OUTPUT_KIB, MAX_LIMIT_TIMEOUT_SECS, MIN_LIMIT_OPEN_FILES,
+    RunLimits, SandboxLimits,
 };
 pub use plan::{PlanConfig, PlanOps};
 pub use projects::{
-    DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, Project, ProjectTools, ProjectsConfig,
-    is_project_name,
+    DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools,
+    ProjectsConfig, is_project_name,
 };
 pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
 pub use schema::{SCHEMA_FILE, config_schema};
@@ -378,12 +383,12 @@ pub const DEFAULT_MASK_OVER: u32 = 1000;
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// The file did not read.
-    #[error("cannot read {path}: {source}")]
+    #[error("cannot read {path}: {error}")]
     Read {
         /// The path of the file.
         path: String,
-        /// The read error.
-        source: std::io::Error,
+        /// The read error. The message prints it, so it is not the `source`.
+        error: std::io::Error,
     },
     /// A model name is empty.
     #[error("model.{0} must not be empty. Remove the key to use the default")]
@@ -391,12 +396,25 @@ pub enum ConfigError {
     /// The wait budget of a batched tick is out of its bounds.
     #[error("model.batch_wait_minutes is {0}. Give 1 to 25 minutes, or remove the key")]
     BatchWait(u32),
+    /// The config names no `owner`, and the caller gives no default owner.
+    #[error("there is no owner: add `owner = \"<name>\"` to the config, or start lg with USER set")]
+    NoOwner,
+    /// The config names no `owner`, and `$USER` is not a valid owner name.
+    #[error(
+        "USER `{user}` is not a valid owner name ({reason}). Add `owner = \"<name>\"` to the config"
+    )]
+    BadUser {
+        /// The value of `$USER`.
+        user: String,
+        /// Why it is not a valid owner name.
+        reason: IdError,
+    },
     /// The text is not valid TOML for this config.
     #[error("the config is not valid: {0}")]
-    Parse(#[from] toml::de::Error),
+    Parse(toml::de::Error),
     /// An id in the config is not valid.
     #[error("the config holds a bad id: {0}")]
-    Id(#[from] IdError),
+    Id(IdError),
     /// The window is zero.
     #[error("window must be at least 1")]
     Window,
@@ -533,18 +551,22 @@ pub enum ConfigError {
     /// The page size of the fetch tool is zero.
     #[error("tools.fetch_max_chars must be at least 1")]
     FetchMaxChars,
-    /// A tick may write the workspace, but the file tools are off.
-    #[error("tools.tick_writes = \"workspace\" needs tools.files = true")]
+    /// An unattended run may write the workspace, but the file tools are
+    /// off.
+    #[error("permissions.unattended holds \"workspace\", which needs tools.files = true")]
     TickWritesNoFiles,
-    /// A tick may call a named tool, but ticks run read-only.
-    #[error("tools.tick_calls needs tools.tick_writes = \"workspace\"")]
-    TickCallsNoWrites,
-    /// A name in `[tools.tick_calls]` cannot be a tool name.
+    /// A name in `[permissions] tools` cannot be a tool name.
     #[error(
-        "tools.tick_calls: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`, \
+        "permissions.tools: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`, \
          such as fleet__fleet_chat"
     )]
     TickCallName(String),
+    /// A cap in `[permissions.caps]` names a tool that no grant names.
+    #[error(
+        "permissions.caps.{0} caps a tool that [permissions] tools does not name, so no \
+         unattended run calls it"
+    )]
+    CapUnnamed(String),
     /// A name in `[tools] catalog_keep` cannot be a tool name.
     #[error(
         "tools.catalog_keep: `{0}` is not a tool name. Use 1 to 64 letters, digits, `_` or `-`"
@@ -573,8 +595,8 @@ pub enum ConfigError {
         /// The highest value.
         high: u64,
     },
-    /// A cap in `[tools.tick_calls]` is out of range.
-    #[error("tools.tick_calls.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
+    /// A cap in `[permissions.caps]` is out of range.
+    #[error("permissions.caps.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
     TickCallCap(String),
     /// The sandbox section is not valid.
     #[error("the sandbox section is not valid: {0}")]
@@ -582,6 +604,15 @@ pub enum ConfigError {
     /// The scripts section is not valid.
     #[error("the scripts section is not valid: {0}")]
     Scripts(String),
+    /// A folder path in the config is not valid (ADR
+    /// `folders-the-config-names`).
+    #[error("{key} {reason}")]
+    Folder {
+        /// The key, such as `[skills] dir`.
+        key: &'static str,
+        /// Why the path is not valid.
+        reason: crate::folder_path::FolderError,
+    },
     /// The jobs section is not valid.
     #[error("the jobs section is not valid: {0}")]
     Jobs(String),
@@ -659,6 +690,20 @@ pub enum ConfigError {
         /// What is wrong.
         why: String,
     },
+}
+
+// The messages of `Parse` and `Id` print the cause. So the cause is not the
+// `source` of the error, and a `{:#}` chain prints it once (issue 130).
+impl From<toml::de::Error> for ConfigError {
+    fn from(error: toml::de::Error) -> Self {
+        Self::Parse(error)
+    }
+}
+
+impl From<IdError> for ConfigError {
+    fn from(error: IdError) -> Self {
+        Self::Id(error)
+    }
 }
 
 /// A San Mateo setting is not valid.
@@ -965,6 +1010,7 @@ struct RawDurability {
     /// Whether a missing tenant file comes back from the replica at start.
     restore_missing: Option<bool>,
     /// How much time of writes a lost volume can lose, in seconds.
+    #[schemars(range(min = 1))]
     rpo_secs: Option<u64>,
     /// Where the tenant database ships.
     replica: Option<RawReplica>,
@@ -984,6 +1030,7 @@ struct RawOwnership {
     /// The id of this host: its Sprite name.
     host: String,
     /// The slot lease, in seconds: 3 to 3600.
+    #[schemars(range(min = 3, max = 3_600))]
     lease_secs: Option<u64>,
 }
 
@@ -1026,9 +1073,15 @@ fn durability(raw: RawDurability) -> Result<DurabilityConfig, ConfigError> {
     };
     let prefix = replica_prefix(raw_replica.prefix)?;
     let replica = match (raw_replica.path, raw_replica.s3) {
-        (Some(path), None) if !path.trim().is_empty() => Replica::Path(path.trim().into()),
+        (Some(path), None) if path.trim().is_empty() => {
+            return bad("[durability.replica] path is empty");
+        }
+        (Some(path), None) => Replica::Path(path.trim().into()),
         (None, Some(s3)) => Replica::S3(s3_replica(s3)?),
-        _ => return bad("[durability.replica] takes a path or an s3 table, not both"),
+        (None, None) => return bad("[durability.replica] needs a path or an s3 table"),
+        (Some(_), Some(_)) => {
+            return bad("[durability.replica] takes a path or an s3 table, not both");
+        }
     };
     let rpo_secs = raw.rpo_secs.unwrap_or(DEFAULT_DURABILITY_RPO_SECS);
     if rpo_secs == 0 {
@@ -1248,18 +1301,24 @@ struct RawOptimize {
     /// Whether runs may start. On by default.
     on: Option<bool>,
     /// Trials per arm per case, from 5 to 20. 5 by default.
+    #[schemars(range(min = crate::skill_gate::MIN_TRIALS, max = crate::skill_gate::MAX_TRIALS))]
     trials: Option<u32>,
     /// The candidate overlays that one run writes, one per diagnosed cause,
     /// from 1 to 5. 3 by default.
+    #[schemars(range(min = 1, max = 5))]
     k: Option<u32>,
     /// How far a case mean must move to count as fixed or broken, in
     /// percent of a full score, from 0 to 100. 10 by default.
+    #[schemars(range(max = 100))]
     margin_percent: Option<u32>,
     /// The cap of one trial, in seconds. 300 by default.
+    #[schemars(range(min = 1))]
     timeout_secs: Option<u64>,
     /// The tool rounds of one trial. 20 by default.
+    #[schemars(range(min = 1))]
     max_steps: Option<u32>,
     /// The most trials of one run. No bound by default.
+    #[schemars(range(min = 1))]
     max_trials: Option<u32>,
 }
 
@@ -1301,6 +1360,7 @@ fn optimize(raw: RawOptimize) -> Result<OptimizeConfig, ConfigError> {
 #[serde(deny_unknown_fields)]
 struct RawRefine {
     /// The last transcript messages that a proposal reads.
+    #[schemars(range(min = 1))]
     messages: Option<u32>,
     /// The part of the setup that a proposal edits.
     dimension: Option<RefineDimension>,
@@ -1513,6 +1573,7 @@ struct RawCouncil {
     accept: Option<Vec<CouncilAccepts>>,
     /// The independent model calls for each proposal. More than half must
     /// accept.
+    #[schemars(range(min = 1))]
     members: Option<u32>,
     /// What the agent is for. When unset, it is the system prompt.
     charter: Option<String>,
@@ -1688,6 +1749,14 @@ pub const DEFAULT_USER_CHARS: usize = 4_000;
 /// engine reads 20, and a reply to 20 can pass its 2048-token cap.
 pub const DEFAULT_PASS_EPISODES: u32 = 8;
 
+impl MemoryConfig {
+    /// The size of each block, in characters, by its label.
+    #[must_use]
+    pub const fn block_sizes(&self) -> [(&'static str, usize); 2] {
+        [("memory", self.memory_chars), ("user", self.user_chars)]
+    }
+}
+
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
@@ -1729,17 +1798,21 @@ struct RawMemory {
     cleanup: Option<bool>,
     /// The size of the `memory` block, in characters. It goes into every
     /// model call, so it costs about a token for each four characters.
+    #[schemars(range(min = 1))]
     memory_chars: Option<usize>,
     /// The size of the `user` block, in characters.
+    #[schemars(range(min = 1))]
     user_chars: Option<usize>,
     /// The most episodes that one consolidation pass reads. Its reply has a
     /// fixed output cap in the engine, so a smaller batch fits a reply that
     /// a large one would cut off (ADR 0030).
+    #[schemars(range(min = 1))]
     pass_episodes: Option<u32>,
     /// The output cap of the model call of a consolidation pass. When unset, it
     /// sends no cap, so the limit of the provider applies. It replaces the
     /// fixed cap of the engine, which a model that reasons fills before it
     /// writes the reply (ADR 0034).
+    #[schemars(range(min = 1))]
     pass_tokens: Option<u32>,
     /// The store of the blocks and the episode log (ADR 0047). When unset, it takes
     /// the default of the build: AletheiaDB with the `aletheia` feature,
@@ -1757,6 +1830,7 @@ struct RawMemory {
     /// it drops. When unset, no hit drops on its score. Scores of the
     /// hashing embedder and of a model embedder do not compare, so pick it
     /// for the embedder in use.
+    #[schemars(range(min = 0.0, max = 1.0))]
     recall_floor: Option<f64>,
     /// What a write to the `memory` or the `user` block does when it comes
     /// from a conversation that read outside text: `hold` waits for the
@@ -1766,9 +1840,11 @@ struct RawMemory {
     /// The similarity floor, from 0 to 1, of an older entry that a new
     /// fact may make false (ADR `a-fact-ends-what-it-makes-false`). The
     /// check asks a model only about an entry over it. When unset, 0.55.
+    #[schemars(range(min = 0.0, max = 1.0))]
     conflict_floor: Option<f64>,
     /// The most new facts that the check after one consolidation pass
     /// reads. The rest wait for the next pass. When unset, 20.
+    #[schemars(range(min = 1))]
     conflict_checks: Option<u32>,
 }
 
@@ -1782,6 +1858,7 @@ struct RawEmbeddings {
     /// The model name, for example `text-embedding-3-small`.
     model: String,
     /// The length of each vector that the model returns.
+    #[schemars(range(min = 1, max = MAX_EMBEDDING_DIMENSIONS))]
     dimensions: u32,
     /// The house key that holds the bearer token. When unset, it sends no token,
     /// for a local server such as Ollama.
@@ -1917,11 +1994,6 @@ pub struct ToolsConfig {
     pub plans: bool,
     /// The most characters of one fetched page.
     pub fetch_max_chars: usize,
-    /// What a tick may change (ADR `a-tick-writes-its-workspace`).
-    pub tick_writes: TickWrites,
-    /// The tools that a tick may call beyond its workspace, each with the
-    /// most calls that ticks make in a day (ADR `a-tick-calls-named-tools`).
-    pub tick_calls: BTreeMap<String, u32>,
     /// Whether the tools that are not core wait behind the meta tools (ADR
     /// `tools-behind-a-catalog`). `None` means on.
     pub catalog: Option<bool>,
@@ -1961,8 +2033,6 @@ impl Default for ToolsConfig {
             runs: true,
             plans: true,
             fetch_max_chars: DEFAULT_FETCH_MAX_CHARS,
-            tick_writes: TickWrites::None,
-            tick_calls: BTreeMap::new(),
             catalog: None,
             catalog_keep: Vec::new(),
         }
@@ -1992,14 +2062,16 @@ struct RawTools {
     /// Keep ideas and propose goals, which the owner accepts.
     plans: Option<bool>,
     /// The most characters of one fetched page.
+    #[schemars(range(min = 1))]
     fetch_max_chars: Option<usize>,
-    /// What a tick may change: "none", or "workspace" for the files of its
-    /// own workspace. Each other tool that writes or acts outside stays
-    /// refused on a tick.
+    /// A retired key: `[permissions] unattended` holds "workspace" now
+    /// (ADR `one-permission-model`). lg still reads it, with a note. The
+    /// schema leaves it out, so no form shows it.
+    #[schemars(skip)]
     tick_writes: Option<TickWrites>,
-    /// Tools that a tick may call beyond its workspace, each with the most
-    /// calls that ticks make in a day, such as `fleet__fleet_chat = 6`. It
-    /// needs `tick_writes = "workspace"`.
+    /// A retired key: `[permissions] tools` and `[permissions.caps]` now.
+    /// lg still reads it, with a note. The schema leaves it out.
+    #[schemars(skip)]
     tick_calls: Option<BTreeMap<String, u32>>,
     /// Whether the tools that are not core wait behind `discover_tools`,
     /// `describe_tool` and `execute_tool`. It is on by default.
@@ -2009,29 +2081,6 @@ struct RawTools {
     catalog_keep: Option<Vec<String>>,
 }
 
-/// Checks `[tools.tick_calls]`. A name is one that a tool can have, and a
-/// cap is from 1 to the proved bound.
-fn tick_calls(
-    raw: Option<&BTreeMap<String, u32>>,
-    writes: TickWrites,
-) -> Result<BTreeMap<String, u32>, ConfigError> {
-    let calls = raw.cloned().unwrap_or_default();
-    // Without actions on a tick, the engine refuses each call that writes.
-    // The key would then promise what it cannot keep.
-    if !calls.is_empty() && !writes.workspace() {
-        return Err(ConfigError::TickCallsNoWrites);
-    }
-    for (name, cap) in &calls {
-        if !crate::catalog::is_tool_name(name) {
-            return Err(ConfigError::TickCallName(name.clone()));
-        }
-        if !(1..=crate::tick_calls::MAX_TICK_CALLS).contains(cap) {
-            return Err(ConfigError::TickCallCap(name.clone()));
-        }
-    }
-    Ok(calls)
-}
-
 fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
     let defaults = ToolsConfig::default();
     let fetch_max_chars = raw.fetch_max_chars.unwrap_or(defaults.fetch_max_chars);
@@ -2039,13 +2088,6 @@ fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
         return Err(ConfigError::FetchMaxChars);
     }
     let files = raw.files.unwrap_or(defaults.files);
-    let tick_writes = raw.tick_writes.unwrap_or(defaults.tick_writes);
-    // With no file tools, nothing on a tick can change the workspace. The
-    // key would then promise what it cannot keep.
-    if tick_writes.workspace() && !files {
-        return Err(ConfigError::TickWritesNoFiles);
-    }
-    let tick_calls = tick_calls(raw.tick_calls.as_ref(), tick_writes)?;
     Ok(ToolsConfig {
         web_fetch: raw.web_fetch.unwrap_or(defaults.web_fetch),
         web_search: raw.web_search.unwrap_or(defaults.web_search),
@@ -2053,8 +2095,6 @@ fn tools(raw: &RawTools) -> Result<ToolsConfig, ConfigError> {
         runs: raw.runs.unwrap_or(defaults.runs),
         plans: raw.plans.unwrap_or(defaults.plans),
         fetch_max_chars,
-        tick_writes,
-        tick_calls,
         catalog: raw.catalog,
         catalog_keep: catalog_keep(raw.catalog_keep.as_ref())?,
     })
@@ -2188,6 +2228,7 @@ pub struct HeartbeatConfig {
 #[serde(deny_unknown_fields)]
 struct RawHeartbeat {
     /// The time between two ticks, in minutes.
+    #[schemars(range(min = 1))]
     every_minutes: Option<u32>,
     /// The hours with no tick, in `timezone`.
     quiet: Option<String>,
@@ -2293,7 +2334,8 @@ pub struct CompactionConfig {
     /// without the `compaction` feature refuses a section that is on.
     pub enabled: bool,
     /// A request that reaches this percent of the request cap makes a reset
-    /// due. From 1 to 100.
+    /// due. From 1 to 100. At 100 the notes have no room, so 100 needs
+    /// `enabled = false`.
     pub at_percent: u8,
     /// A request that reaches this percent of the request cap moves the
     /// mask of old tool results inside the op. `None` keeps the mask at the
@@ -2365,15 +2407,20 @@ struct RawCompaction {
     /// Whether compaction runs. It is on by default. `false` turns it off.
     enabled: Option<bool>,
     /// A request that reaches this percent of the request cap makes a reset
-    /// due. From 1 to 100.
+    /// due. From 1 to 100. At 100 the notes have no room, so 100 needs
+    /// `enabled = false`.
+    #[schemars(range(min = 1, max = 100))]
     at_percent: Option<u8>,
     /// A request that reaches this percent of the request cap moves the
     /// mask of old tool results inside the op. 60 by default. 0 turns it
     /// off. Under `at_percent`.
+    #[schemars(range(max = 99))]
     soft_percent: Option<u8>,
     /// The most resets of one op. When unset, it sets no bound (ADR 0034).
+    #[schemars(range(min = 1))]
     max_resets: Option<u32>,
     /// The bound on the progress notes, in bytes.
+    #[schemars(range(min = 1))]
     notes_bytes: Option<u32>,
 }
 
@@ -2487,14 +2534,19 @@ pub const DEFAULT_WARM_WAIT_SECS: u64 = 120;
 struct RawResearch {
     /// The token ceiling of one `sweep` call, over every source it reads.
     /// When unset, it sets no ceiling.
+    #[schemars(range(min = 1))]
     max_tokens_per_call: Option<u32>,
     /// The token cap of one source run. When unset, it sets no cap of its own.
+    #[schemars(range(min = 1))]
     max_tokens_per_item: Option<u32>,
     /// The most tool rounds of one source run. When unset, it sets no bound.
+    #[schemars(range(min = 1))]
     max_steps_per_item: Option<u32>,
     /// The source runs at the same time. 1 by default, as in the engine.
+    #[schemars(range(min = 1, max = autumn_harvest_agent::MAX_PARALLEL_CHILDREN))]
     concurrency: Option<u32>,
     /// The most sources of one call. When unset, it keeps the engine bound.
+    #[schemars(range(min = 1, max = autumn_harvest_agent::sampling::MAX_SWEEP_ITEMS))]
     max_items: Option<u32>,
     /// Whether the first call of a wave of source runs warms the prompt
     /// cache before the others start. The others then read the tools and
@@ -2502,6 +2554,7 @@ struct RawResearch {
     warm_first: Option<bool>,
     /// The longest time, in seconds, that a source run waits for the first
     /// call of its wave. When unset, it is 120.
+    #[schemars(range(min = 1))]
     warm_wait_secs: Option<u32>,
     /// Whether a judge grades how well the quote of each new finding
     /// supports its claim, and marks findings that contradict each other.
@@ -2567,7 +2620,8 @@ fn research(raw: &RawResearch) -> Result<ResearchConfig, ConfigError> {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SkillsConfig {
     /// The folder of the `SKILL.md` files. `None` is `skills/` next to
-    /// the config file.
+    /// the config file. [`Config::expand_folders`] expands `~` and joins a
+    /// relative path to the config folder.
     pub dir: Option<std::path::PathBuf>,
     /// Whether the skills that are not core wait behind `discover_skills`
     /// (ADR `skills-behind-a-catalog`). `None` means on.
@@ -2583,6 +2637,32 @@ pub struct SkillsConfig {
     /// The vet of each draft for its declared use (ADR
     /// `a-skill-is-vetted-for-its-use`).
     pub vet: SkillVetConfig,
+    /// Where the procedures of a task come from (ADR
+    /// `a-metaskill-writes-the-skill`).
+    pub mode: SkillMode,
+}
+
+/// Where the procedures of a task come from (ADR
+/// `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SkillMode {
+    /// The kept skills only, as before the metaskill.
+    #[default]
+    Shelf,
+    /// A task skill written for each task from the metaskill, beside the
+    /// kept skills. A routed kept skill wins.
+    Metaskill,
+}
+
+impl SkillMode {
+    /// The name of the mode in the config.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Shelf => "shelf",
+            Self::Metaskill => "metaskill",
+        }
+    }
 }
 
 /// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
@@ -2685,7 +2765,8 @@ impl SkillsConfig {
 #[serde(deny_unknown_fields)]
 struct RawSkills {
     /// The folder of the `SKILL.md` files. When unset, it is `skills/` next to
-    /// the config file.
+    /// the config file. `~` is the home folder. A relative path starts at the
+    /// folder of the config.
     dir: Option<String>,
     /// Whether the skills that are not core wait behind `discover_skills`,
     /// so a new skill leaves the system prompt as it was. It is on by
@@ -2706,6 +2787,21 @@ struct RawSkills {
     /// use that it declares.
     #[serde(default)]
     vet: RawSkillVet,
+    /// Where the steps of a task come from. `shelf` uses the kept skills
+    /// only. `metaskill` also writes a skill for each task from the
+    /// metaskill, and drops it after the task. Each written skill is one
+    /// more model call. It is `shelf` by default.
+    mode: Option<RawSkillMode>,
+}
+
+/// The name of a skill mode.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum RawSkillMode {
+    /// The kept skills only.
+    Shelf,
+    /// A skill written for each task from the metaskill, too.
+    Metaskill,
 }
 
 /// The vet of the skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
@@ -2730,15 +2826,19 @@ struct RawSkillConsolidate {
     on: Option<bool>,
     /// The overlap of the tools of two skills, from 0 to 1000, at or above
     /// which a draft is a variant of a kept skill. It is 600 by default.
+    #[schemars(range(max = crate::skill_overlap::FULL))]
     distinct_below: Option<u32>,
     /// The overlap, from 0 to 1000, at or above which two skills link
     /// into one cluster. It is 450 by default.
+    #[schemars(range(max = crate::skill_overlap::FULL))]
     cluster_at: Option<u32>,
     /// The members, from 2 to 10, that a cluster needs before a merge is
     /// proposed. It is 3 by default.
+    #[schemars(range(min = 2, max = 10))]
     cluster_min: Option<u32>,
     /// The kept skills of one category, from 1 to 32, before the tab warns
     /// and the next merge of that category goes first. It is 5 by default.
+    #[schemars(range(min = 1, max = 32))]
     per_category: Option<u32>,
 }
 
@@ -2758,6 +2858,10 @@ fn skills_section(raw: RawSkills) -> Result<SkillsConfig, ConfigError> {
                 .filter(|model| !model.is_empty()),
         },
         dir: raw.dir.map(std::path::PathBuf::from),
+        mode: match raw.mode {
+            None | Some(RawSkillMode::Shelf) => SkillMode::Shelf,
+            Some(RawSkillMode::Metaskill) => SkillMode::Metaskill,
+        },
     })
 }
 
@@ -2796,17 +2900,22 @@ struct RawSkillEvals {
     /// unmeasured, as before. It is on by default.
     on: Option<bool>,
     /// Trials per arm per case, from 5 to 20. It is 5 by default.
+    #[schemars(range(min = crate::skill_gate::MIN_TRIALS, max = crate::skill_gate::MAX_TRIALS))]
     trials: Option<u32>,
     /// How far one trial with the skill may fall below the mean without it,
     /// in percent of a full score, from 0 to 100. It is 20 by default.
+    #[schemars(range(max = 100))]
     margin_percent: Option<u32>,
     /// The cap of one trial in seconds, from 10 to 3600. It is 300 by
     /// default.
+    #[schemars(range(min = 10, max = 3_600))]
     timeout_secs: Option<u64>,
     /// The tool rounds of one trial, from 1 to 200. It is 20 by default.
+    #[schemars(range(min = 1, max = 200))]
     max_steps: Option<u32>,
     /// The trials that may start in one day, from 10 to 2000. The trials
     /// cost the model calls of this agent. It is 100 by default.
+    #[schemars(range(min = 10, max = 2_000))]
     daily_trials: Option<u32>,
 }
 
@@ -2951,6 +3060,7 @@ struct RawApi {
     /// The San Mateo integrations that the tools call.
     integrations: Option<Vec<String>>,
     /// The most characters of one answer, or no bound. An owner sets it.
+    #[schemars(range(min = 1))]
     max_chars: Option<usize>,
 }
 
@@ -3467,7 +3577,8 @@ fn sandbox_files(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptsConfig {
     /// The folder of the accepted scripts. `None` is `scripts/` next to the
-    /// config file.
+    /// config file. [`Config::expand_folders`] expands `~` and joins a relative
+    /// path to the config folder.
     pub dir: Option<PathBuf>,
     /// Whether a script may use the network of the backend.
     pub network: bool,
@@ -3491,7 +3602,8 @@ impl ScriptsConfig {
 #[serde(deny_unknown_fields)]
 struct RawScripts {
     /// The folder of the accepted scripts. When unset, it is `scripts/` next to the
-    /// config file.
+    /// config file. `~` is the home folder. A relative path starts at the
+    /// folder of the config.
     dir: Option<String>,
     /// Whether a script may use the network of the backend.
     network: Option<bool>,
@@ -3512,22 +3624,18 @@ fn sandbox_and_scripts(
     jobs_raw: Option<&jobs::RawJobs>,
 ) -> Result<SandboxSections, ConfigError> {
     let sandbox_section = sandbox_raw.map(sandbox).transpose()?;
-    // A script runs on a tick, and a job outlives its turn. On the host
-    // backend, either would run code as the owner that no call asked for.
-    if sandbox_section
-        .as_ref()
-        .is_some_and(|sandbox| matches!(sandbox.backend, SandboxBackend::Host { .. }))
+    // A script runs on a tick, so on the host backend it would run code as
+    // the owner that no call asked for. A job is different: a call starts
+    // it, under the same approval as `run_code` (ADR
+    // `jobs-run-on-the-host`).
+    if scripts_raw.is_some()
+        && sandbox_section
+            .as_ref()
+            .is_some_and(|sandbox| matches!(sandbox.backend, SandboxBackend::Host { .. }))
     {
-        if scripts_raw.is_some() {
-            return Err(ConfigError::Scripts(String::from(
-                "the host backend runs no scripts: a tick would run code as the owner",
-            )));
-        }
-        if jobs_raw.is_some() {
-            return Err(ConfigError::Jobs(String::from(
-                "the host backend runs no jobs: a job would outlive its turn as the owner",
-            )));
-        }
+        return Err(ConfigError::Scripts(String::from(
+            "the host backend runs no scripts: a tick would run code as the owner",
+        )));
     }
     let scripts_section = scripts_raw
         .map(|raw| scripts(raw, sandbox_section.as_ref()))
@@ -3583,6 +3691,7 @@ struct RawApprovals {
     approver: Option<String>,
     /// How long a call waits for a decision. A call with no decision is
     /// denied.
+    #[schemars(range(min = 1))]
     timeout_secs: Option<u64>,
 }
 
@@ -3733,12 +3842,23 @@ struct RawMcpServer {
     #[serde(default)]
     labels: Vec<String>,
     /// What each tool of the server can change.
+    #[serde(default = "external_effect")]
     #[schemars(schema_with = "schema::tool_effect")]
-    effect: Option<ToolEffect>,
+    effect: ToolEffect,
     /// The tools to keep, by their MCP names. When unset, it keeps every tool.
     tools: Option<Vec<String>>,
     /// How long one call may take, in seconds.
+    #[schemars(range(min = 1))]
     timeout_secs: Option<u64>,
+}
+
+/// The effect of an MCP server with no `effect` key.
+///
+/// Do not make the field an `Option`. `schema_with` hides an `Option`
+/// from schemars, so the schema then requires the key (issue 170). The
+/// serde default keeps the key optional in the schema.
+const fn external_effect() -> ToolEffect {
+    ToolEffect::External
 }
 
 /// Whether `url` may carry a bearer token: https, or http to this machine.
@@ -3836,7 +3956,7 @@ fn mcp_server(raw: RawMcpServer) -> Result<McpServer, ConfigError> {
         id: raw.id,
         transport,
         labels: raw.labels,
-        effect: raw.effect.unwrap_or(ToolEffect::External),
+        effect: raw.effect,
         tools: raw.tools,
         timeout_secs,
     })
@@ -3863,8 +3983,9 @@ fn mcp_servers(raw: Vec<RawMcpServer>) -> Result<Vec<McpServer>, ConfigError> {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Raw {
-    /// The owner. The assistant is `assistant/<owner>`.
-    owner: String,
+    /// The owner. The assistant is `assistant/<owner>`. The default is
+    /// `$USER`. A config with `[durability]` must name the owner.
+    owner: Option<String>,
     /// The system prompt of the assistant.
     system: Option<String>,
     /// What the owner wrote about themselves, when the config has the
@@ -3874,14 +3995,17 @@ struct Raw {
     #[serde(default)]
     model: ModelConfig,
     /// The transcript bound of the assistant, in messages.
+    #[schemars(range(min = 1))]
     window: Option<u32>,
     /// The most tool rounds of one op, a message or a tick. An op that
     /// needs more stops and says so. When unset, it sets no bound: the op runs
     /// until the model answers (ADR 0034).
+    #[schemars(range(min = 1))]
     max_steps: Option<u32>,
     /// The cap of one model request, in bytes. When unset, it keeps the engine cap
     /// of 2 MiB. A request
     /// over the cap is not sent, and the op stops.
+    #[schemars(range(min = 1))]
     max_request_bytes: Option<u64>,
     /// Put the current time at the head of each message and wake, and offer
     /// the `now` tool (ADR 0065). When unset, it is on. Turn it off for an
@@ -3944,6 +4068,9 @@ struct Raw {
     /// The tools of the assistant.
     #[serde(default)]
     tools: RawTools,
+    /// What the owner grants to the runs that no person watches (ADR
+    /// `one-permission-model`).
+    permissions: Option<permissions::RawPermissions>,
     /// The `run_code` tool, when the config has the section.
     sandbox: Option<RawSandbox>,
     /// The saved scripts, when the config has the section.
@@ -4226,6 +4353,7 @@ struct RawCamelTool {
     /// What the route does, for the model.
     description: String,
     /// How long a call waits for the steps, in seconds.
+    #[schemars(range(min = 1, max = MAX_CAMEL_TOOL_SECS))]
     timeout_secs: Option<u64>,
 }
 
@@ -4235,6 +4363,7 @@ struct RawCamelTool {
 #[serde(deny_unknown_fields)]
 struct RawCamelReply {
     /// How long the route waits for the answer, in seconds.
+    #[schemars(range(min = 1, max = MAX_CAMEL_REPLY_SECS))]
     timeout_secs: Option<u64>,
     /// Whether the run of the message may write or act outside. The run is
     /// unattended, so it is read-only by default.
@@ -4670,6 +4799,12 @@ pub struct Config {
     pub plan: Option<PlanConfig>,
     /// The tools of the assistant.
     pub tools: ToolsConfig,
+    /// What the owner grants to the runs that no person watches (ADR
+    /// `one-permission-model`).
+    pub permissions: crate::permissions::PermissionsConfig,
+    /// A note for each retired key that the file still sets. The daemon
+    /// logs each one at start.
+    pub retired: Vec<String>,
     /// The `run_code` tool, when the config has the section.
     pub sandbox: Option<SandboxConfig>,
     /// The saved scripts, when the config has the section.
@@ -4706,6 +4841,39 @@ pub struct Config {
     /// Traces, metrics and logs over OTLP, when the config has the section
     /// (ADR `opentelemetry`).
     pub telemetry: Option<TelemetryConfig>,
+}
+
+/// Refuses the old `[fleet]` section, which is `[durability]` now.
+fn no_fleet<T>(fleet: Option<&T>) -> Result<(), ConfigError> {
+    if fleet.is_some() {
+        return Err(ConfigError::Durability(String::from(
+            "[fleet] is now [durability], with the same keys less tenants. Rename the section",
+        )));
+    }
+    Ok(())
+}
+
+/// The tools, the projects and the permissions, with a note for each
+/// retired key (ADR `one-permission-model`).
+fn grants(
+    raw_tools: &RawTools,
+    raw_projects: Option<projects::RawProjects>,
+    raw_permissions: Option<permissions::RawPermissions>,
+    san_mateo: Option<&SanMateoConfig>,
+) -> Result<
+    (
+        ToolsConfig,
+        Option<ProjectsConfig>,
+        crate::permissions::PermissionsConfig,
+        Vec<String>,
+    ),
+    ConfigError,
+> {
+    let mut retired = Vec::new();
+    let (tools, projects) = projects::with_tools(raw_tools, raw_projects, san_mateo, &mut retired)?;
+    let permissions =
+        permissions::permissions(raw_permissions, raw_tools, tools.files, &mut retired)?;
+    Ok((tools, projects, permissions, retired))
 }
 
 /// The transcript bound and the step bound of `raw`.
@@ -4780,6 +4948,26 @@ impl Config {
         self.steady_window != Some(false)
     }
 
+    /// Whether a project lets the runs that no person watches code in it
+    /// (ADR `one-permission-model`).
+    #[must_use]
+    pub fn projects_on(&self) -> bool {
+        self.projects
+            .as_ref()
+            .is_some_and(|section| section.projects.iter().any(|p| p.unattended))
+    }
+
+    /// Whether the tick rule decides the runs that no person watches. Then
+    /// the engine runs a tick with actions, and the rule narrows them to
+    /// the grants (ADR `one-permission-model`). It decides when a grant
+    /// lets a tick do more than read and keep notes. It also decides for
+    /// an agent with projects, so a heartbeat there reads why it may not
+    /// code, not a refusal of the engine.
+    #[must_use]
+    pub fn unattended_acts(&self) -> bool {
+        self.permissions.acts(self.projects_on()) || self.projects.is_some()
+    }
+
     /// A config for `owner` with every default.
     #[must_use]
     pub fn for_owner(owner: OwnerName) -> Self {
@@ -4812,6 +5000,8 @@ impl Config {
             gate: None,
             plan: None,
             tools: ToolsConfig::default(),
+            permissions: crate::permissions::PermissionsConfig::default(),
+            retired: Vec::new(),
             sandbox: None,
             scripts: None,
             jobs: None,
@@ -4830,15 +5020,35 @@ impl Config {
         }
     }
 
-    /// Parses and checks a config text.
+    /// Parses and checks a config text that must name its owner. `lg`
+    /// reads its config with [`Self::parse_with_owner`].
     ///
     /// # Errors
     ///
-    /// Returns an error when the text is not valid TOML, names an unknown
-    /// key, holds a bad owner name or Discord user id, sets a zero window,
-    /// holds a compaction setting that cannot save before a reset, or holds
-    /// a bad camel route, memory or San Mateo setting.
+    /// Returns an error when the text:
+    ///
+    /// - is not valid TOML or names an unknown key;
+    /// - names no owner, or a bad owner name;
+    /// - holds a bad Discord user id or sets a zero window;
+    /// - holds a compaction setting that cannot save before a reset;
+    /// - holds a bad camel route, memory or San Mateo setting.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
+        Self::parse_with_owner(text, None)
+    }
+
+    /// Parses and checks a config text. `default_owner` is the owner when
+    /// the text names none. A config with `[durability]` must name its
+    /// owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::parse`], except that a text with no
+    /// owner uses `default_owner`. That text gets an error when:
+    ///
+    /// - `default_owner` is `None` ([`ConfigError::NoOwner`]);
+    /// - `default_owner` is not a valid owner name ([`ConfigError::BadUser`]);
+    /// - the text has `[durability]` ([`ConfigError::Durability`]).
+    pub fn parse_with_owner(text: &str, default_owner: Option<&str>) -> Result<Self, ConfigError> {
         let raw: Raw = toml::from_str(text)?;
         let (window, max_steps) = loop_bounds(&raw)?;
         let max_request_bytes = raw.max_request_bytes;
@@ -4867,17 +5077,18 @@ impl Config {
                 )
             })
             .transpose()?;
-        let (tools_section, projects_section) =
-            projects::with_tools(&raw.tools, raw.projects, san_mateo_section.as_ref())?;
+        let (tools_section, projects_section, permissions_section, retired) = grants(
+            &raw.tools,
+            raw.projects,
+            raw.permissions,
+            san_mateo_section.as_ref(),
+        )?;
         let (brief, heartbeat) = timed(raw.brief, raw.heartbeat, &memory.timezone)?;
         let (sandbox_section, scripts_section, jobs_section) =
             sandbox_and_scripts(raw.sandbox, raw.scripts, raw.jobs.as_ref())?;
-        if raw.fleet.is_some() {
-            return Err(ConfigError::Durability(String::from(
-                "[fleet] is now [durability], with the same keys less tenants. Rename the section",
-            )));
-        }
-        let owner = durable_owner(OwnerName::new(raw.owner)?, raw.durability.is_some())?;
+        no_fleet(raw.fleet.as_ref())?;
+        let owner = owner::owner(raw.owner, default_owner, raw.durability.is_some())?;
+        let owner = durable_owner(owner, raw.durability.is_some())?;
         let (hooks_section, chat_relay_section) =
             chat_relay::with_hooks(raw.hooks, raw.chat_relay)?;
         Ok(Self {
@@ -4915,6 +5126,8 @@ impl Config {
             gate: raw.gate.map(gate::gate).transpose()?,
             plan: raw.plan.map(plan::plan),
             tools: tools_section,
+            permissions: permissions_section,
+            retired,
             sandbox: sandbox_section,
             scripts: scripts_section,
             jobs: jobs_section,
@@ -4938,23 +5151,64 @@ impl Config {
         })
     }
 
-    /// Reads and checks the config file at `path`.
+    /// Reads and checks the config file at `path`, which must name its
+    /// owner. `lg` reads its config with [`Self::load_with_owner`].
     ///
     /// # Errors
     ///
-    /// Returns an error when the file does not read or does not parse.
+    /// Returns an error when the file does not read, or has an error of
+    /// [`Self::parse`].
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        Self::load_with_owner(path, None)
+    }
+
+    /// Reads and checks the config file at `path`. `default_owner` is the
+    /// owner when the file names none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file does not read, or has an error of
+    /// [`Self::parse_with_owner`].
+    pub fn load_with_owner(path: &Path, default_owner: Option<&str>) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|error| ConfigError::Read {
             path: path.display().to_string(),
-            source,
+            error,
         })?;
-        Self::parse(&text)
+        Self::parse_with_owner(&text, default_owner)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The messages of `error` and each source below it, as `{:#}` of an
+    /// `anyhow::Error` joins them.
+    fn chain(error: &dyn std::error::Error) -> String {
+        let mut text = error.to_string();
+        let mut next = error.source();
+        while let Some(cause) = next {
+            text = format!("{text}: {cause}");
+            next = cause.source();
+        }
+        text
+    }
+
+    /// Issue 130: a config error prints its cause once.
+    #[test]
+    fn a_config_error_prints_its_cause_once() {
+        let missing = Config::load(Path::new("/no/such/dir/lg.toml")).unwrap_err();
+        let text = chain(&missing);
+        assert!(
+            text.starts_with("cannot read /no/such/dir/lg.toml: "),
+            "{text}"
+        );
+        assert_eq!(text.matches("No such file").count(), 1, "{text}");
+        let bad = Config::parse("owner = [").unwrap_err();
+        assert!(bad.to_string().starts_with("the config is not valid: "));
+        assert_eq!(chain(&bad), bad.to_string());
+        let id = ConfigError::from(IdError::Empty { kind: "owner" });
+        assert_eq!(chain(&id), id.to_string());
+    }
 
     #[test]
     fn a_minimal_config_takes_the_defaults() {
@@ -5005,18 +5259,15 @@ mod tests {
                 runs: false,
                 plans: false,
                 fetch_max_chars: 500,
-                tick_writes: TickWrites::None,
-                tick_calls: BTreeMap::new(),
                 catalog: None,
                 catalog_keep: Vec::new(),
             }
         );
         let ticks =
             Config::parse("owner = \"mark\"\n[tools]\ntick_writes = \"workspace\"").unwrap();
-        assert_eq!(ticks.tools.tick_writes, TickWrites::Workspace);
-        assert!(ticks.tools.tick_writes.workspace());
+        assert!(ticks.permissions.workspace);
         let read = Config::parse("owner = \"mark\"\n[tools]\ntick_writes = \"none\"").unwrap();
-        assert!(!read.tools.tick_writes.workspace());
+        assert!(!read.permissions.workspace);
     }
 
     #[test]
@@ -5036,14 +5287,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            config.tools.tick_calls,
+            config.permissions.caps,
             BTreeMap::from([
                 (String::from("board__board_post"), 1000),
                 (String::from("fleet__fleet_chat"), 6),
             ])
         );
         let none = Config::parse("owner = \"mark\"").unwrap();
-        assert!(none.tools.tick_calls.is_empty());
+        assert!(none.permissions.tools.is_empty());
     }
 
     #[test]
@@ -5103,6 +5354,16 @@ mod tests {
                 daily_trials: 40,
             }
         );
+    }
+
+    #[test]
+    fn the_skill_mode_is_the_shelf_until_the_owner_switches() {
+        let none = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(none.skills.mode, SkillMode::Shelf);
+        let set = Config::parse("owner = \"mark\"\n[skills]\nmode = \"metaskill\"").unwrap();
+        assert_eq!(set.skills.mode, SkillMode::Metaskill);
+        assert_eq!(set.skills.mode.name(), "metaskill");
+        assert!(Config::parse("owner = \"mark\"\n[skills]\nmode = \"both\"").is_err());
     }
 
     #[test]
@@ -5213,13 +5474,16 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_call_needs_a_tick_that_writes() {
+    fn a_named_tool_needs_no_other_grant() {
+        // Before ADR `one-permission-model`, a named tool needed a tick
+        // that writes. Now a name is a grant of its own.
         let read =
-            Config::parse("owner = \"mark\"\n[tools]\n[tools.tick_calls]\nfleet__fleet_chat = 6");
-        assert!(matches!(read, Err(ConfigError::TickCallsNoWrites)));
-        // An empty table names no tool, so it needs nothing.
+            Config::parse("owner = \"mark\"\n[tools]\n[tools.tick_calls]\nfleet__fleet_chat = 6")
+                .unwrap();
+        assert!(read.permissions.tools.contains("fleet__fleet_chat"));
+        assert!(!read.permissions.workspace);
         let empty = Config::parse("owner = \"mark\"\n[tools.tick_calls]\n").unwrap();
-        assert!(empty.tools.tick_calls.is_empty());
+        assert!(empty.permissions.tools.is_empty());
     }
 
     #[test]
@@ -5318,6 +5582,25 @@ mod tests {
             let text = format!("owner = \"mark\"\n{bad}");
             assert!(Config::parse(&text).is_err(), "{bad} parsed");
         }
+    }
+
+    /// The refusal of a replica names the real fault: no target, two
+    /// targets or an empty path (issue 171).
+    #[test]
+    fn the_replica_refusal_names_the_fault() {
+        let error = |replica: &str| {
+            Config::parse(&format!("owner = \"mark\"\n{replica}"))
+                .unwrap_err()
+                .to_string()
+        };
+        let neither = error("[durability.replica]\nprefix = \"a\"");
+        assert!(neither.contains("needs a path or an s3 table"), "{neither}");
+        assert!(!neither.contains("not both"), "{neither}");
+        let both =
+            error("[durability.replica]\npath = \"/r\"\n[durability.replica.s3]\nbucket = \"b\"");
+        assert!(both.contains("not both"), "{both}");
+        let empty = error("[durability.replica]\npath = \" \"");
+        assert!(empty.contains("path is empty"), "{empty}");
     }
 
     #[test]
@@ -5800,16 +6083,25 @@ mod tests {
     }
 
     #[test]
-    fn the_host_backend_runs_no_scripts_and_no_jobs() {
+    fn the_host_backend_runs_no_scripts() {
         let host = "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n";
         assert!(matches!(
             Config::parse(&format!("{host}[scripts]\n")),
             Err(ConfigError::Scripts(why)) if why.contains("host")
         ));
-        assert!(matches!(
-            Config::parse(&format!("{host}[jobs]\n")),
-            Err(ConfigError::Jobs(why)) if why.contains("host")
-        ));
+    }
+
+    #[test]
+    fn the_host_backend_runs_jobs() {
+        // A cargo test in a checkout runs longer than one `run_code` call
+        // (ADR `jobs-run-on-the-host`).
+        let host = "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n\
+                    work_dir = \"/home/sprite/projects\"\napprove = \"always\"\n\
+                    [jobs]\nrunning = 1\nlimits = { timeout_secs = 3600 }\n";
+        let config = Config::parse(host).unwrap();
+        let jobs = config.jobs.unwrap();
+        assert_eq!(jobs.running, 1);
+        assert_eq!(jobs.limits.timeout_secs, Some(3600));
     }
 
     #[test]
@@ -6097,6 +6389,11 @@ mod tests {
                 .unwrap()
                 .memory;
         assert_eq!((sized.memory_chars, sized.user_chars), (50_000, 8_000));
+        assert_eq!(
+            sized.block_sizes(),
+            [("memory", 50_000), ("user", 8_000)],
+            "the size of each block by its label"
+        );
         for zero in ["memory_chars = 0", "user_chars = 0"] {
             assert!(matches!(
                 Config::parse(&format!("owner = \"mark\"\n[memory]\n{zero}")),
@@ -6362,6 +6659,9 @@ mod tests {
             all.durability
                 .is_some_and(|durability| durability.ownership.is_some())
         );
+        // The example shows how to pick the model in `[model]` (issue 171).
+        assert!(all.model.provider.is_some() && all.model.name.is_some());
+        assert_eq!(all.model.window, None, "no retired key");
         assert_eq!(all.max_request_bytes, Some(600_000));
         assert!(all.compaction.is_some_and(|c| c.max_resets == Some(20)));
         assert!(
@@ -6376,6 +6676,7 @@ mod tests {
     fn each_readme_config_block_parses() {
         let readme = include_str!("../../../README.md");
         let mut blocks = 0;
+        let mut model_blocks = 0;
         for block in readme.split("```toml\n").skip(1) {
             let body = block.split("```").next().unwrap_or_default();
             let text = if body.contains("owner =") {
@@ -6383,12 +6684,20 @@ mod tests {
             } else {
                 format!("owner = \"m\"\n{body}")
             };
-            if let Err(error) = Config::parse(&text) {
-                panic!("a README block does not parse: {error}\n{body}");
+            match Config::parse(&text) {
+                Ok(config) if config.model.provider.is_some() => model_blocks += 1,
+                Ok(_) => {}
+                Err(error) => panic!("a README block does not parse: {error}\n{body}"),
             }
             blocks += 1;
         }
         assert!(blocks >= 5, "the README lost its config blocks");
+        // The README shows how to pick the model in `[model]`, and not the
+        // retired `window` key (issue 171).
+        assert!(model_blocks >= 1, "no README block sets [model] provider");
+        for retired in ["[model] window", "# [model]\n# window"] {
+            assert!(!readme.contains(retired), "the README names {retired}");
+        }
     }
 
     #[test]
@@ -6475,7 +6784,7 @@ mod tests {
                 integration: String::from("github"),
                 repo: String::from("acme/app"),
                 base: String::from("main"),
-                ticks: false,
+                unattended: false,
             })
         );
         let bad = |rest: &str| match parse(rest) {
@@ -6488,12 +6797,18 @@ mod tests {
                  repo = \"a/b\"\n{extra}"
             )
         };
-        assert!(bad(&format!("{}ticks = true\n", one(""))).contains("tick_writes"));
-        let ticking = format!(
-            "[tools]\ntick_writes = \"workspace\"\n{}ticks = true\n",
-            one("")
+        // A project on needs no other key (ADR `one-permission-model`).
+        let on = parse(&format!("{}unattended = true\n", one(""))).unwrap();
+        assert!(on.projects.unwrap().projects[0].unattended);
+        assert_eq!(on.retired, Vec::<String>::new());
+        // The retired key still turns it on, with a note.
+        let ticking = parse(&format!("{}ticks = true\n", one(""))).unwrap();
+        assert!(ticking.projects.unwrap().projects[0].unattended);
+        assert!(
+            ticking.retired[0].contains("unattended"),
+            "{:?}",
+            ticking.retired
         );
-        assert!(parse(&ticking).unwrap().projects.unwrap().projects[0].ticks);
         assert!(bad(&format!("{}{}", one(""), one(""))).contains("two projects"));
         assert!(bad(&one("base = \"a..b/../c\"\n")).contains("branch"));
         assert!(bad("[projects]\ngit_url = \"http://zerg.example/git\"\n").contains("https"));
@@ -6510,6 +6825,68 @@ mod tests {
         // The shell mode waits for run_code in a project (#2952).
         assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());
         assert!(bad(&format!("[projects]\ntools = \"shell\"\n{}", one(""))).contains("#2952"));
+    }
+
+    #[test]
+    fn the_mutant_gate_is_on_by_default_and_bounds_each_key() {
+        let remote = "[san_mateo]\nremote = { url = \"https://zerg.fly.dev/sm\", \
+                      bearer_env = \"ZERG_MCP_TOKEN\" }\n\
+                      [[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n";
+        let parse =
+            |rest: &str| Config::parse(&format!("owner = \"m\"\n{remote}[projects]\n{rest}"));
+        let plain = parse("").unwrap().projects.unwrap().mutants;
+        assert_eq!(plain, MutantsConfig::default());
+        // An empty section is set, with each default.
+        let empty = parse("[projects.mutants]\n")
+            .unwrap()
+            .projects
+            .unwrap()
+            .mutants;
+        assert!(empty.set);
+        assert_eq!(
+            MutantsConfig {
+                set: false,
+                ..empty
+            },
+            MutantsConfig::default()
+        );
+        assert!(plain.on);
+        assert_eq!(
+            (plain.max_mutants, plain.timeout_secs, plain.daily_runs),
+            (100, 3_600, 10)
+        );
+        let set = parse(
+            "[projects.mutants]\non = false\nmax_mutants = 2000\ntimeout_secs = 60\ndaily_runs = 200\n",
+        )
+        .unwrap()
+        .projects
+        .unwrap()
+        .mutants;
+        assert_eq!(
+            set,
+            MutantsConfig {
+                set: true,
+                on: false,
+                max_mutants: 2_000,
+                timeout_secs: 60,
+                daily_runs: 200,
+            }
+        );
+        for (key, value) in [
+            ("max_mutants", 9),
+            ("max_mutants", 2_001),
+            ("timeout_secs", 59),
+            ("timeout_secs", 21_601),
+            ("daily_runs", 0),
+            ("daily_runs", 201),
+        ] {
+            let parsed = parse(&format!("[projects.mutants]\n{key} = {value}\n"));
+            assert!(
+                matches!(&parsed, Err(ConfigError::Projects(why)) if why.contains(key)),
+                "{key} = {value}: {parsed:?}"
+            );
+        }
+        assert!(parse("[projects.mutants]\nsample = 3\n").is_err());
     }
 
     #[test]
@@ -6949,7 +7326,7 @@ mod tests {
             Config::parse("owner = \"m\"\nchannels = 1"),
             Err(ConfigError::Parse(_))
         ));
-        assert!(matches!(Config::parse(""), Err(ConfigError::Parse(_))));
+        assert!(matches!(Config::parse(""), Err(ConfigError::NoOwner)));
     }
 
     #[test]

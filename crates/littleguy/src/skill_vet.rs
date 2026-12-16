@@ -1,4 +1,4 @@
-//! The vet of skill drafts (ADR `a-skill-is-vetted-for-its-use`).
+//! The vet of skills and scripts (ADR `a-skill-is-vetted-for-its-use`).
 //!
 //! A draft declares its use. `littleguy_core::sensitive_ops` lists each
 //! sensitive operation of its text by rule. One model call then answers
@@ -47,7 +47,7 @@ pub const SYSTEM: &str = "You vet a skill or a script of a personal agent agains
      \"justification\": \"...\", \"specific\": false}]}.";
 
 /// The tools of the catalog that are sinks, by the kind of their call.
-const TOOL_SINKS: [(&str, OpKind); 8] = [
+const TOOL_SINKS: [(&str, OpKind); 9] = [
     ("send_mail", OpKind::SendsOut),
     ("reply_to", OpKind::SendsOut),
     ("send_route", OpKind::SendsOut),
@@ -56,6 +56,7 @@ const TOOL_SINKS: [(&str, OpKind); 8] = [
     ("start_job", OpKind::RunsCode),
     ("propose_skill", OpKind::ChangesAgent),
     ("propose_script", OpKind::ChangesAgent),
+    ("propose_metaskill_edit", OpKind::ChangesAgent),
 ];
 
 /// The tool sinks that the rules list.
@@ -172,6 +173,46 @@ impl Subject {
         }
     }
 
+    /// The subject of a skill that the owner or zerg added. Its use is
+    /// its name and its description. Its text is as for a draft.
+    #[must_use]
+    pub fn of_skill(name: &str, description: &str, body: &str) -> Self {
+        Self {
+            declared_use: format!("Skill {name}: {}", description.trim()),
+            text: format!("description: {}\n\n{body}", description.trim()),
+        }
+    }
+
+    /// The subject of a script. Its use is its purpose, when it declares
+    /// one, and its description. Its text is its code, so a line number
+    /// names a line of the code.
+    #[cfg(feature = "scripts")]
+    #[must_use]
+    pub fn of_script(name: &str, purpose: &str, description: &str, code: &str) -> Self {
+        let mut declared_use = format!("Script {name}");
+        if purpose.trim().is_empty() {
+            let _ = write!(declared_use, ": {}", description.trim());
+        } else {
+            let _ = write!(
+                declared_use,
+                ": {}\nWhat it does: {}",
+                purpose.trim(),
+                description.trim()
+            );
+        }
+        Self {
+            declared_use,
+            text: code.to_owned(),
+        }
+    }
+
+    /// The subject of the script draft `draft`.
+    #[cfg(feature = "scripts")]
+    #[must_use]
+    pub fn of_script_draft(draft: &littleguy_stores::scripts::ScriptDraft) -> Self {
+        Self::of_script(&draft.name, &draft.purpose, &draft.description, &draft.code)
+    }
+
     /// The digest of the use and the text. A vet holds for this digest
     /// only.
     #[must_use]
@@ -181,6 +222,81 @@ impl Subject {
             self.declared_use.as_bytes(),
             self.text.as_bytes(),
         ])
+    }
+}
+
+/// The label of a flag that the owner accepted anyway (ADR
+/// `a-skill-is-vetted-for-its-use`).
+pub const OWNER_CLEARED: &str = "cleared";
+
+/// The label of a draft that the owner declined after a clear.
+pub const OWNER_DECLINED: &str = "declined";
+
+/// The labels of the flags of `vet`. A flag with no flagging operation
+/// still needs a tap, under the label `flag`.
+#[must_use]
+pub fn flag_labels(vet: &littleguy_stores::skill_vets::Vet) -> Vec<String> {
+    let labels = crate::skill_vet::flag_labels_of(&vet.ops);
+    if labels.is_empty() {
+        vec![String::from("flag")]
+    } else {
+        labels
+    }
+}
+
+/// Why an accept of the flagged draft `what`, such as `draft 3`, is
+/// refused: a flag in `flags` that `cleared` does not name. `None` when
+/// each is named.
+#[must_use]
+pub fn flag_refusal(what: &str, flags: &[String], cleared: &[String]) -> Option<String> {
+    let missing: Vec<&str> = flags
+        .iter()
+        .filter(|flag| !cleared.contains(flag))
+        .map(String::as_str)
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "{what} is not accepted: the vet flagged {}. Name each flag to accept it all the same",
+            missing.join(", ")
+        )
+    })
+}
+
+/// The entry of a kept vet, for the listing.
+#[must_use]
+pub fn vet_entry(vet: littleguy_stores::skill_vets::Vet) -> crate::protocol::VetEntry {
+    let ops = crate::skill_vet::ops_of(&vet.ops);
+    let flags = if vet.verdict == littleguy_stores::skill_vets::FLAG {
+        flag_labels(&vet)
+    } else {
+        Vec::new()
+    };
+    crate::protocol::VetEntry {
+        ops: ops
+            .into_iter()
+            .map(|op| crate::protocol::VetOpEntry {
+                flags: op.flags(),
+                kind: op.kind.label().to_owned(),
+                line: op.line,
+                matched: op.matched,
+                added: op.added,
+                severity: op
+                    .answer
+                    .as_ref()
+                    .map(|answer| answer.severity.label().to_owned()),
+                justification: op
+                    .answer
+                    .as_ref()
+                    .map(|answer| answer.justification.clone())
+                    .unwrap_or_default(),
+                specific: op.answer.as_ref().is_some_and(|answer| answer.specific),
+            })
+            .collect(),
+        flags,
+        verdict: vet.verdict,
+        note: vet.note,
+        model: vet.model,
+        at_ms: vet.at_ms,
     }
 }
 

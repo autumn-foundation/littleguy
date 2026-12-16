@@ -44,8 +44,9 @@ const ROWS: [&str; 5] = ["table", "tr", "ul", "td", "th"];
 
 /// The readable text of `html`.
 ///
-/// The pass reads `html` once and allocates two buffers: the raw text and
-/// the folded text. Callgrind found three costs in the older pass (ADR
+/// The pass reads each byte at most three times
+/// ([`littleguy_core::tag_end`]). It allocates two buffers: the raw text
+/// and the folded text. Callgrind found three costs in the older pass (ADR
 /// `profile-under-valgrind`): a `String` for each tag name, a `String`
 /// for each run of text, and a lower-case copy of the whole rest of the
 /// page for each skipped element. The last one made a page of many
@@ -53,7 +54,8 @@ const ROWS: [&str; 5] = ["table", "tr", "ul", "td", "th"];
 #[must_use]
 pub fn to_text(html: &str) -> String {
     let mut raw = String::with_capacity(html.len() / 2);
-    let mut rest = html;
+    // A byte order mark marks the encoding. It is not text.
+    let mut rest = html.strip_prefix('\u{feff}').unwrap_or(html);
     while let Some(open) = rest.find('<') {
         decode_into(&mut raw, &rest[..open]);
         rest = &rest[open..];
@@ -61,9 +63,18 @@ pub fn to_text(html: &str) -> String {
             rest = body.find("-->").map_or("", |end| &body[end + 3..]);
             continue;
         }
-        let Some(close) = rest.find('>') else {
-            // A lone `<` is text.
-            decode_into(&mut raw, rest);
+        // The scan starts after the `/` of a closing tag, at its name.
+        let from = if rest.as_bytes().get(1) == Some(&b'/') {
+            2
+        } else {
+            1
+        };
+        let Some(close) = tag_end(&rest.as_bytes()[from..]).map(|end| from + end) else {
+            // A lone `<` is text. When a `>` follows, it is in a quoted
+            // value, so the rest is one tag that does not end. Drop it.
+            if !rest.contains('>') {
+                decode_into(&mut raw, rest);
+            }
             rest = "";
             break;
         };
@@ -113,9 +124,17 @@ fn skip_to_end<'a>(rest: &'a str, name: &str) -> &'a str {
                 .is_some_and(|found| found.eq_ignore_ascii_case(name.as_bytes()))
         })
         .map_or("", |start| {
-            let after = &rest[start..];
-            after.find('>').map_or("", |end| &after[end + 1..])
+            let after = &rest[start + 2..];
+            tag_end(after.as_bytes()).map_or("", |end| &after[end + 1..])
         })
+}
+
+/// The index in `tag` of the `>` that ends it, outside a quoted value.
+/// `tag` starts as [`littleguy_core::tag_end::tag_end`] says.
+/// `None` when no `>` ends the tag. The scan reads `tag` once
+/// ([`littleguy_core::tag_end`]).
+pub(crate) const fn tag_end(tag: &[u8]) -> Option<usize> {
+    littleguy_core::tag_end::tag_end(tag)
 }
 
 /// Folds each line to single spaces, and drops the empty lines. It writes
@@ -208,6 +227,14 @@ mod tests {
 
     use super::*;
 
+    /// A byte order mark marks the encoding. It is not text.
+    #[test]
+    fn a_leading_byte_order_mark_is_not_text() {
+        assert_eq!(to_text("\u{feff}<p>Tea</p>"), "Tea");
+        assert_eq!(to_text("\u{feff}Tea"), "Tea");
+        assert_eq!(to_text("<p>Tea\u{feff}cake</p>"), "Tea\u{feff}cake");
+    }
+
     #[test]
     fn a_page_becomes_lines_of_text() {
         let page = "<html><head><title>Tea &amp; cake</title>\
@@ -228,6 +255,72 @@ mod tests {
         assert_eq!(to_text("x<script>never closed"), "x");
         assert_eq!(to_text("x<!-- never closed"), "x");
         assert_eq!(to_text("<br/>a<br />b"), "a\nb");
+    }
+
+    #[test]
+    fn a_quoted_gt_stays_in_its_tag() {
+        // Issue 177: a `>` in a quoted value does not end the tag.
+        assert_eq!(to_text("<a title=\"x > y\">link</a> end"), "link end");
+        assert_eq!(to_text("<img alt='a>b' src=x>text"), "text");
+        assert_eq!(to_text("<p data-x=\"<b>\">one</p>"), "one");
+        assert_eq!(
+            to_text("<script data-x=\"a>b\">bad()</script>ok"),
+            "ok",
+            "the skip starts after the whole tag"
+        );
+        assert_eq!(to_text("<script>x()</script data-x=\">\">ok"), "ok");
+    }
+
+    #[test]
+    fn a_quote_opens_a_value_only_after_equals() {
+        // The text is the same as before issue 177.
+        assert_eq!(to_text("it's a < b don't <p>x</p>"), "it's a x");
+        assert_eq!(to_text("<a x=y\"z>w\"</a>"), "w\"");
+        assert_eq!(to_text("<a=\"b>c\">"), "c\">");
+    }
+
+    #[test]
+    fn an_open_quote_ends_at_its_first_gt() {
+        // The text is the same as before issue 177.
+        assert_eq!(to_text("<a title=\"open>text"), "text");
+        assert_eq!(to_text("<a x=\"a>b\" y='c>text"), "text");
+        assert_eq!(
+            to_text("<a title=\"never closed"),
+            "<a title=\"never closed"
+        );
+    }
+
+    #[test]
+    fn a_closing_tag_reads_its_name_as_a_name() {
+        // `=` in a tag name opens no value, in a closing tag too.
+        assert_eq!(to_text("</a=\"b>c\">x"), "c\">x");
+        assert_eq!(to_text("<script>x()</script=\"a>b\">ok"), "b\">ok");
+    }
+
+    #[test]
+    fn a_tag_that_never_ends_is_dropped() {
+        // Each `>` after the `<` is in a quoted value, so the rest is the tag.
+        assert_eq!(
+            to_text("<p>ok</p><a onclick=\"if(a>b)x()\" title=\"open"),
+            "ok"
+        );
+        assert_eq!(to_text("ok<a x=\">\""), "ok");
+    }
+
+    #[test]
+    fn open_quotes_keep_the_pass_linear() {
+        let started = std::time::Instant::now();
+        for unit in ["<a x=\"", "<a x='>", "<a x=\">\"", "<a x=\"' y='>"] {
+            let page = unit.repeat(1024 * 1024 / unit.len());
+            let _ = to_text(&page);
+        }
+        let page = format!("<a x=\"><b y='>{}", "<p>".repeat(300_000));
+        assert_eq!(to_text(&page), "");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -271,7 +364,8 @@ mod tests {
     }
 
     /// The pass before the profile (ADR `profile-under-valgrind`). The
-    /// property below holds the new pass to its output.
+    /// property below holds the new pass to its output. `PIECES` holds no
+    /// `>` in a quoted value, where the two passes differ (issue 177).
     mod before {
         use super::super::{BLOCKS, ROWS, SKIPPED, decode};
 
@@ -366,6 +460,15 @@ mod tests {
         #[test]
         fn any_input_converts_without_a_panic(page in ".{0,200}") {
             let _ = to_text(&page);
+        }
+
+        #[test]
+        fn a_quoted_value_never_reaches_the_text(
+            value in "[a-z <>/=']{0,20}",
+            single in "[a-z <>/=\"]{0,20}",
+        ) {
+            let page = format!("<a title=\"{value}\" alt='{single}'>word</a>");
+            prop_assert_eq!(to_text(&page), "word");
         }
 
         #[test]

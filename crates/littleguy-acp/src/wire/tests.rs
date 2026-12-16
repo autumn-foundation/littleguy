@@ -133,3 +133,104 @@ fn each_request_writes_its_kind_and_fields() {
         r#"{"kind":"deny","id":2,"reason":"no"}"#
     );
 }
+
+/// The messages of `error` and each source below it, as `{:#}` of an
+/// `anyhow::Error` joins them.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        text = format!("{text}: {cause}");
+        next = cause.source();
+    }
+    text
+}
+
+/// Issue 130: a line that does not read prints its cause once.
+#[test]
+fn a_bad_line_prints_its_cause_once() {
+    let error = Line::parse("{").unwrap_err();
+    let text = chain(&error);
+    assert!(
+        text.starts_with("the line of the assistant is not valid: "),
+        "{text}"
+    );
+    assert_eq!(text, error.to_string());
+}
+
+/// An `editor_answer` with a text whose line has `bytes` bytes.
+fn text_answer(bytes: usize) -> Request {
+    let request = |text: String| Request::EditorAnswer {
+        call: String::from("e-0"),
+        answer: EditorAnswer::Text { text },
+    };
+    let empty = serde_json::to_vec(&request(String::new())).unwrap().len() + 1;
+    request("x".repeat(bytes - empty))
+}
+
+/// The answer that `editor_answer` sends for `request`.
+fn sent(request: Request) -> EditorAnswer {
+    let Request::EditorAnswer { call, answer } = request else {
+        panic!("not an answer");
+    };
+    match Request::editor_answer(call, answer) {
+        Request::EditorAnswer { answer, .. } => answer,
+        other => panic!("not an answer: {other:?}"),
+    }
+}
+
+#[test]
+fn an_answer_at_the_limit_goes_whole_and_one_byte_more_fails() {
+    let at = text_answer(MAX_ANSWER_BYTES);
+    let Request::EditorAnswer { answer, .. } = at.clone() else {
+        panic!("not an answer");
+    };
+    assert_eq!(sent(at), answer);
+    match sent(text_answer(MAX_ANSWER_BYTES + 1)) {
+        EditorAnswer::Failed { message } => {
+            assert!(message.starts_with("the file is too large for the editor link"));
+            assert!(
+                message.contains(&(MAX_ANSWER_BYTES + 1).to_string()),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_long_output_that_does_not_fit_goes_as_a_failure() {
+    let ran = Request::EditorAnswer {
+        call: String::from("e-0"),
+        answer: EditorAnswer::Ran {
+            output: "x".repeat(MAX_ANSWER_BYTES),
+            truncated: false,
+            exit_code: Some(0),
+            signal: None,
+            timed_out: false,
+        },
+    };
+    assert!(matches!(
+        sent(ran),
+        EditorAnswer::Failed { message } if message.starts_with("the answer of the editor is too large")
+    ));
+}
+
+/// The terminal output of the editor is at most `OUTPUT_LIMIT` bytes. Its
+/// line always fits, even when each byte escapes to six (issue #305).
+#[test]
+fn the_longest_output_of_a_terminal_fits() {
+    let limit = usize::try_from(crate::files::OUTPUT_LIMIT).unwrap();
+    let answer = EditorAnswer::Ran {
+        output: "\u{1}".repeat(limit),
+        truncated: true,
+        exit_code: Some(1),
+        signal: None,
+        timed_out: false,
+    };
+    let request = Request::EditorAnswer {
+        call: String::from("e-0"),
+        answer: answer.clone(),
+    };
+    assert_eq!(sent(request), answer);
+}

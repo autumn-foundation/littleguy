@@ -379,8 +379,9 @@ async fn a_tick_without_the_flag_stops_at_the_cap_and_a_person_still_resets() {
 #[cfg(feature = "op-plan")]
 #[test]
 fn the_plan_takes_its_room_from_the_cap_of_the_engine() {
+    // The room holds the block share and the save hint (issue 326).
     let budget = littleguy_core::op_plan::budget(200_000);
-    assert_eq!(budget, 10_000);
+    assert_eq!(budget, 10_000 + littleguy_core::op_plan::SAVE_HINT_ROOM);
     let config = capped("");
     assert_eq!(
         plan_room(&config, Some(200_000)),

@@ -18,6 +18,11 @@
 //! skill: `with` is the folder as it is, and `without` is the folder with
 //! the skill retired.
 //!
+//! A comparison of the skill modes (ADR `a-metaskill-writes-the-skill`):
+//! `with` is the folder without its procedure skills, where each op gets a
+//! task skill from the metaskill, and `without` is the folder as it is, in
+//! shelf mode.
+//!
 //! A run that stops, at the daily cap or with the daemon, keeps its trials.
 //! The next pass runs only the trials that it lacks.
 
@@ -29,9 +34,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use autumn_harvest_agent::BoxFuture;
 use littleguy_core::config::SkillEvalsConfig;
+use littleguy_core::metaskill_gate;
 use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
 use littleguy_stores::SqliteStores;
-use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, Trial, TrialUsage};
+use littleguy_stores::metaskill_edits::{self, METASKILL, edit_of_run};
+use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, MODES, Trial, TrialUsage};
+use littleguy_stores::skill_vets::NewVet;
 use tokio::sync::watch;
 
 /// How often the task looks for a run that waits.
@@ -238,7 +246,17 @@ fn basis(settings: &Settings, dirs: &[&Path]) -> Result<String> {
         .iter()
         .map(|skills| (skills.len() as u64).to_le_bytes())
         .collect();
+    // In `metaskill` mode a trial writes its task skills from the
+    // metaskill of its arm, so the metaskill counts too. A folder with no
+    // metaskill file adds nothing, so the basis of such a run stays as it
+    // was before the metaskill.
+    let metaskills: Vec<String> = dirs
+        .iter()
+        .filter(|dir| crate::metaskill::path(dir).exists())
+        .map(|dir| crate::metaskill::load(dir).map(|metaskill| metaskill.digest))
+        .collect::<Result<_>>()?;
     let mut parts: Vec<&[u8]> = vec![settings.config.as_bytes()];
+    parts.extend(metaskills.iter().map(String::as_bytes));
     for (skills, count) in folders.iter().zip(&counts) {
         // The count of each folder marks where it ends.
         parts.push(count);
@@ -297,6 +315,13 @@ pub struct TrialSpec<'a> {
     pub overlay: Option<&'a str>,
     /// Whether the trial keeps its trajectory, in ATIF.
     pub trajectory: bool,
+    /// Whether each op of the trial gets a task skill from the metaskill
+    /// of its skills folder (ADR `a-metaskill-writes-the-skill`).
+    pub task_skill: bool,
+    /// Whether the trial keeps the shelf of skills and writes no task
+    /// skill, whatever the mode of the agent. The shelf arm of a
+    /// comparison of the skill modes uses it.
+    pub shelf: bool,
 }
 
 /// What one trial left.
@@ -566,8 +591,7 @@ pub async fn pass(
     trials: &dyn Trials,
     now: fn() -> i64,
 ) -> Result<Pass> {
-    note_model(stores, &settings.model, now())?;
-    let Some(run) = stores.next_eval_run()? else {
+    let Some(run) = next_run(stores, settings, now).await? else {
         return Ok(Pass::Idle);
     };
     if let Some(stop) = vet_draft(stores, &run, settings, now).await? {
@@ -598,7 +622,7 @@ pub async fn pass(
     let Some(dir) = settings.skills_dir.as_deref() else {
         return unmeasured("the agent has no skills folder");
     };
-    let (arms, basis) = match prepare(stores, &run, settings, dir) {
+    let (arms, basis) = match prepare(stores, &run, settings, dir, now) {
         Ok(prepared) => prepared,
         Err(note) => return unmeasured(note),
     };
@@ -636,8 +660,7 @@ pub async fn pass(
                     arm,
                     round,
                 };
-                let Some((trial, result)) =
-                    one_trial(trials, &slot, arms.dir(arm), settings, now).await
+                let Some((trial, result)) = one_trial(trials, &slot, &arms, settings, now).await
                 else {
                     // A reload came after the check before this trial. The
                     // next pass pins the run again.
@@ -657,11 +680,7 @@ pub async fn pass(
     let (judged, verdict, fell) = verdict_of(stores, &run, &done, cases.len(), config)?;
     // A run restarts on a model change, so its trials ran on this model.
     // The `with` arm holds the text that they measured.
-    stores.set_eval_run_model(
-        run.id,
-        &settings.model,
-        &measured_text(arms.dir(Arm::With), &run.name),
-    )?;
+    stores.set_eval_run_model(run.id, &settings.model, &arms.measured(&run.name))?;
     let ending = Ending {
         state: verdict.label(),
         with_mean: judged.with_mean,
@@ -685,6 +704,18 @@ fn verdict_of(
     config: SkillEvalsConfig,
 ) -> Result<(skill_gate::Judgement, skill_gate::Verdict, Option<String>)> {
     let by_case = scores(done, cases);
+    // An edit of the metaskill gains by the ratio of fixed to broken cases
+    // (ADR `a-metaskill-writes-the-skill`). So does the metaskill over the
+    // shelf in a comparison of the modes.
+    if run.subject == METASKILL || run.subject == MODES {
+        let judged = metaskill_gate::judge(&by_case, config.trials, config.margin());
+        let means = skill_gate::Judgement {
+            verdict: judged.verdict,
+            with_mean: judged.with_mean,
+            without_mean: judged.without_mean,
+        };
+        return Ok((means, judged.verdict, Some(judged.note())));
+    }
     let judged = skill_gate::judge(&by_case, config.trials, config.margin());
     let fell = merge_regression(stores, run, &by_case, config.margin())?;
     let verdict = if fell.is_some() && judged.verdict == skill_gate::Verdict::Gain {
@@ -710,7 +741,7 @@ async fn vet_draft(
     settings: &Settings,
     now: fn() -> i64,
 ) -> Result<Option<Pass>> {
-    use littleguy_stores::skill_vets::{FLAG, NewVet, SKILL};
+    use littleguy_stores::skill_vets::{FLAG, SKILL};
     let Some(draft) = run.draft.filter(|_| settings.vet.on) else {
         return Ok(None);
     };
@@ -718,37 +749,8 @@ async fn vet_draft(
         return Ok(None);
     };
     let subject = crate::skill_vet::Subject::of_draft(&found);
-    let digest = subject.digest();
-    let kept = stores
-        .draft_vet(SKILL, draft)?
-        .filter(|vet| vet.digest == digest);
-    let (verdict, flags) = if let Some(vet) = kept {
-        let flags = crate::skill_vet::flag_labels_of(&vet.ops);
-        (vet.verdict, flags)
-    } else {
-        let vetted = crate::skill_vet::vet(
-            settings.vet.model.as_deref(),
-            &subject.declared_use,
-            &subject.text,
-        )
-        .await;
-        let ops = serde_json::to_string(&vetted.ops)?;
-        stores.add_vet(&NewVet {
-            subject: SKILL,
-            name: &found.name,
-            draft: Some(draft),
-            digest: &digest,
-            verdict: vetted.verdict.label(),
-            ops: &ops,
-            note: vetted.note.as_deref(),
-            prompt: crate::skill_vet::PROMPT,
-            model: &vetted.model,
-            usage: vetted.usage,
-            at_ms: now(),
-        })?;
-        tracing::info!(skill = %found.name, verdict = vetted.verdict.label(), "the vet judged a draft");
-        (vetted.verdict.label().to_owned(), vetted.flag_labels())
-    };
+    let (verdict, flags) =
+        vet_kept_or_new(stores, settings, SKILL, &found.name, draft, &subject, now).await?;
     if verdict != FLAG {
         return Ok(None);
     }
@@ -764,6 +766,143 @@ async fn vet_draft(
     };
     stores.finish_eval_run(run.id, ending, now())?;
     Ok(Some(Pass::Ended))
+}
+
+/// The work of a pass before its run: a re-run of the kept skills on a new
+/// model, and the vet of what waits for it. Returns the oldest run that
+/// waits.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn next_run(
+    stores: &SqliteStores,
+    settings: &Settings,
+    now: fn() -> i64,
+) -> Result<Option<EvalRun>> {
+    note_model(stores, &settings.model, now())?;
+    vet_waiting(stores, settings, now).await?;
+    Ok(stores.next_eval_run()?)
+}
+
+/// The verdict and the flag labels of the draft `draft` of `subject_kind`
+/// for `subject`: from a kept vet of the same digest, or from a new vet
+/// that this call keeps.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn vet_kept_or_new(
+    stores: &SqliteStores,
+    settings: &Settings,
+    subject_kind: &str,
+    name: &str,
+    draft: i64,
+    subject: &crate::skill_vet::Subject,
+    now: fn() -> i64,
+) -> Result<(String, Vec<String>)> {
+    let digest = subject.digest();
+    if let Some(vet) = stores
+        .draft_vet(subject_kind, draft)?
+        .filter(|vet| vet.digest == digest)
+    {
+        let flags = crate::skill_vet::flag_labels_of(&vet.ops);
+        return Ok((vet.verdict, flags));
+    }
+    let vetted = vet_subject(settings, subject).await;
+    let ops = serde_json::to_string(&vetted.ops)?;
+    stores.add_vet(&NewVet {
+        subject: subject_kind,
+        name,
+        draft: Some(draft),
+        digest: &digest,
+        verdict: vetted.verdict.label(),
+        ops: &ops,
+        note: vetted.note.as_deref(),
+        prompt: crate::skill_vet::PROMPT,
+        model: &vetted.model,
+        usage: vetted.usage,
+        at_ms: now(),
+    })?;
+    tracing::info!(
+        subject = subject_kind,
+        name,
+        verdict = vetted.verdict.label(),
+        "the vet judged a draft"
+    );
+    Ok((vetted.verdict.label().to_owned(), vetted.flag_labels()))
+}
+
+/// The vet of `subject` on the vet model of `settings`.
+async fn vet_subject(
+    settings: &Settings,
+    subject: &crate::skill_vet::Subject,
+) -> crate::skill_vet::Vetted {
+    crate::skill_vet::vet(
+        settings.vet.model.as_deref(),
+        &subject.declared_use,
+        &subject.text,
+    )
+    .await
+}
+
+/// Vets each script draft that waits with no vet of its text, and each
+/// text that the owner or zerg added (ADR `a-skill-is-vetted-for-its-use`).
+/// A script draft that flags waits for the owner. An added text is never
+/// refused: its vet is only kept to show. With the vet off, nothing is
+/// vetted, and the queue waits.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn vet_waiting(stores: &SqliteStores, settings: &Settings, now: fn() -> i64) -> Result<()> {
+    if !settings.vet.on {
+        return Ok(());
+    }
+    #[cfg(feature = "scripts")]
+    for draft in stores.script_drafts()? {
+        let subject = crate::skill_vet::Subject::of_script_draft(&draft);
+        let (verdict, _) = vet_kept_or_new(
+            stores,
+            settings,
+            littleguy_stores::skill_vets::SCRIPT,
+            &draft.name,
+            draft.id,
+            &subject,
+            now,
+        )
+        .await?;
+        // The council reads this verdict. A revision during the call
+        // cleared it, and the text no longer matches, so nothing is
+        // recorded and the next pass vets the new text.
+        stores.set_script_vet(&draft, &verdict)?;
+    }
+    while let Some(queued) = stores.next_queued_vet()? {
+        let subject = crate::skill_vet::Subject {
+            declared_use: queued.declared_use,
+            text: queued.text,
+        };
+        let vetted = vet_subject(settings, &subject).await;
+        let ops = serde_json::to_string(&vetted.ops)?;
+        stores.finish_queued_vet(
+            queued.id,
+            &NewVet {
+                subject: &queued.subject,
+                name: &queued.name,
+                draft: None,
+                digest: &subject.digest(),
+                verdict: vetted.verdict.label(),
+                ops: &ops,
+                note: vetted.note.as_deref(),
+                prompt: crate::skill_vet::PROMPT,
+                model: &vetted.model,
+                usage: vetted.usage,
+                at_ms: now(),
+            },
+        )?;
+        tracing::info!(subject = %queued.subject, name = %queued.name, verdict = vetted.verdict.label(), "the vet judged an added text");
+    }
+    Ok(())
 }
 
 /// For the run of a merge draft, why the merge fell below one of its
@@ -798,10 +937,11 @@ struct Slot<'a> {
 async fn one_trial(
     trials: &dyn Trials,
     slot: &Slot<'_>,
-    skills: &Path,
+    arms: &Arms,
     settings: &Settings,
     now: fn() -> i64,
 ) -> Option<(Trial, TrialResult)> {
+    let skills = arms.dir(slot.arm);
     let config = settings.evals;
     let started_ms = now();
     let clock = Instant::now();
@@ -820,6 +960,8 @@ async fn one_trial(
         config: &settings.config,
         overlay: None,
         trajectory: false,
+        task_skill: arms.task_skill || (arms.compare && slot.arm == Arm::With),
+        shelf: arms.compare && slot.arm == Arm::Without,
     };
     let result = trials.run(spec).await;
     if result.stale {
@@ -845,8 +987,15 @@ fn prepare(
     run: &EvalRun,
     settings: &Settings,
     dir: &Path,
+    now: fn() -> i64,
 ) -> Result<(Arms, String), &'static str> {
-    let arms = build_arms(stores, run, dir)?;
+    let arms = if run.subject == METASKILL {
+        metaskill_arms(stores, run, dir, now)?
+    } else if run.subject == MODES {
+        modes_arms(stores, run, dir)?
+    } else {
+        build_arms(stores, run, dir)?
+    };
     match basis(settings, &[&arms.with, &arms.without]) {
         Ok(basis) => Ok((arms, basis)),
         Err(error) => {
@@ -868,6 +1017,78 @@ fn build_arms(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Arms, 
             Err("its skills folders could not be made")
         }
     }
+}
+
+/// The two arms of the run `run` of an edit of the metaskill, or the note
+/// of an unmeasured run (ADR `a-metaskill-writes-the-skill`). The `with`
+/// arm holds the edited metaskill, and the `without` arm the one in use.
+/// An edit of another metaskill than the one in use is stale: the section
+/// that it edits may have changed.
+fn metaskill_arms(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    dir: &Path,
+    now: fn() -> i64,
+) -> Result<Arms, &'static str> {
+    let edit = edit_of_run(&run.name)
+        .map(|id| stores.metaskill_edit(id))
+        .transpose()
+        .map_err(|error| {
+            tracing::warn!(%error, run = run.id, "the edit of an eval run does not read");
+            "its edit could not be read"
+        })?
+        .flatten();
+    let Some(edit) = edit.filter(|edit| edit.status == metaskill_edits::WAITING) else {
+        return Err("the edit no longer waits");
+    };
+    let in_use = crate::metaskill::load(dir).map_err(|error| {
+        tracing::warn!(error = %format!("{error:#}"), run = run.id, "the metaskill does not read");
+        "the metaskill could not be read"
+    })?;
+    if in_use.digest != edit.base {
+        if let Err(error) = stores.stale_metaskill_edits(&in_use.digest, now()) {
+            tracing::warn!(%error, "the stale edits of the metaskill were not marked");
+        }
+        return Err("the metaskill changed since the edit");
+    }
+    let made = Arms::copies(dir).and_then(|mut arms| {
+        let folder = arms.with.join(crate::metaskill::DIR);
+        std::fs::create_dir_all(&folder)
+            .with_context(|| format!("creating {}", folder.display()))?;
+        let file = crate::metaskill::path(&arms.with);
+        std::fs::write(&file, &edit.text).with_context(|| format!("writing {}", file.display()))?;
+        arms.task_skill = true;
+        arms.text = Some(crate::metaskill::load(&arms.with)?.digest);
+        Ok(arms)
+    });
+    made.map_err(|error| {
+        tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of an edit do not build");
+        "its skills folders could not be made"
+    })
+}
+
+/// The two arms of the comparison `run` of the skill modes, or the note of
+/// an unmeasured run (ADR `a-metaskill-writes-the-skill`). The `with` arm
+/// drops each skill whose newest accepted draft named the scope
+/// `procedure`, and writes a task skill for each op. The `without` arm is
+/// the shelf as it is. A skill with no scope, such as one that the owner
+/// added, stays in both.
+fn modes_arms(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Arms, &'static str> {
+    use littleguy_stores::skill_drafts::PROCEDURE;
+    let made = Arms::copies(dir).and_then(|mut arms| {
+        for (name, scope) in stores.skill_scopes()? {
+            if scope == PROCEDURE {
+                crate::skills::retire(&arms.with, &name)?;
+            }
+        }
+        arms.compare = true;
+        arms.text = Some(crate::metaskill::load(&arms.with)?.digest);
+        Ok(arms)
+    });
+    made.map_err(|error| {
+        tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of a comparison of the modes do not build");
+        "its skills folders could not be made"
+    })
 }
 
 /// Why the run `run` stops before its next trial, if it does: the owner
@@ -992,25 +1213,54 @@ fn scores(trials: &[Trial], cases: usize) -> Vec<CaseScores> {
     by_case
 }
 
+/// The flag of `lg run` that sets the skills mode of the trial `spec`, if
+/// it sets one.
+const fn mode_flag(spec: &TrialSpec<'_>) -> Option<&'static str> {
+    if spec.task_skill {
+        Some("--task-skill")
+    } else if spec.shelf {
+        Some("--shelf")
+    } else {
+        None
+    }
+}
+
 /// The two skills folders of a run, in a temp folder that goes with it.
 struct Arms {
     root: PathBuf,
     with: PathBuf,
     without: PathBuf,
+    /// Each trial writes a task skill from the metaskill of its arm.
+    task_skill: bool,
+    /// The arms compare the skill modes: `with` writes task skills, and
+    /// `without` keeps the shelf.
+    compare: bool,
+    /// The digest of what the `with` arm measures, when it is not a skill:
+    /// the edited metaskill.
+    text: Option<String>,
 }
 
 impl Arms {
-    /// The arms of `run` from the skills folder `dir`, or `None` when the
-    /// draft or the skill of the run is gone.
-    fn of(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Option<Self>> {
+    /// Two copies of the skills folder `dir`.
+    fn copies(dir: &Path) -> Result<Self> {
         let root = fresh_dir("lg-evals")?;
         let arms = Self {
             with: root.join("with"),
             without: root.join("without"),
             root,
+            task_skill: false,
+            compare: false,
+            text: None,
         };
         copy_dir(dir, &arms.with)?;
         copy_dir(dir, &arms.without)?;
+        Ok(arms)
+    }
+
+    /// The arms of `run` from the skills folder `dir`, or `None` when the
+    /// draft or the skill of the run is gone.
+    fn of(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Option<Self>> {
+        let arms = Self::copies(dir)?;
         match run.draft {
             Some(draft) => {
                 let Some((found, _)) = stores.skill_draft_any(draft)? else {
@@ -1041,6 +1291,14 @@ impl Arms {
         Ok(Some(arms))
     }
 
+    /// The digest of the text that the `with` arm measures: the skill
+    /// `name`, or the edited metaskill.
+    fn measured(&self, name: &str) -> String {
+        self.text
+            .clone()
+            .unwrap_or_else(|| measured_text(&self.with, name))
+    }
+
     fn dir(&self, arm: Arm) -> &Path {
         match arm {
             Arm::With => &self.with,
@@ -1055,12 +1313,17 @@ impl Drop for Arms {
     }
 }
 
-/// A new private folder `<prefix>-<pid>-<nanos>` under the temp folder.
+/// A new private folder `<prefix>-<pid>-<nanos>-<count>` under the temp
+/// folder.
 fn fresh_dir(prefix: &str) -> Result<PathBuf> {
+    // Two passes in one process can read the same clock tick, as parallel
+    // tests on a coarse clock do. The count keeps their folders apart.
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
-    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
+    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{made}", std::process::id()));
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -1156,6 +1419,7 @@ impl Process {
         if spec.overlay.is_some() {
             anyhow::bail!("this build has no prompt optimizer, so it cannot run an overlay trial");
         }
+        command.args(mode_flag(&spec));
         command
             .arg("--trial")
             .arg("--skills-dir")
@@ -1197,12 +1461,18 @@ impl Process {
         };
         let stderr = String::from_utf8_lossy(&output.stderr);
         let (rounds, tokens) = spent(&stderr);
+        // The calls that wrote task skills are not in the cost ledger, so
+        // the trial counts them apart (ADR `a-metaskill-writes-the-skill`).
+        let mut calls = usage(db.clone()).await;
+        if spec.task_skill {
+            calls.extend(task_skill_usage(&db));
+        }
         Ok(TrialResult {
             answer: String::from_utf8_lossy(&output.stdout).into_owned(),
             status: output.status.code().unwrap_or(-1),
             rounds,
             tokens,
-            usage: usage(db).await,
+            usage: calls,
             stale: false,
             trajectory: if spec.trajectory {
                 std::fs::read_to_string(&trajectory).ok()
@@ -1252,6 +1522,25 @@ fn spent(stderr: &str) -> (Option<u64>, Option<u64>) {
             .and_then(|n| n.trim().parse().ok())
     };
     (number_before(" rounds"), number_before(" tokens"))
+}
+
+/// The calls that wrote the task skills of the trial database `db`.
+fn task_skill_usage(db: &Path) -> Vec<TrialUsage> {
+    let memory = crate::memory::path_for(db);
+    if !memory.exists() {
+        return Vec::new();
+    }
+    SqliteStores::open(&memory)
+        .map_err(|error| anyhow::anyhow!("{error}"))
+        .and_then(|stores| {
+            stores
+                .task_skill_spend(0)
+                .map_err(|error| anyhow::anyhow!("{error}"))
+        })
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "the task skills of a trial do not read");
+            Vec::new()
+        })
 }
 
 /// The model calls in the cost ledger of the trial database `db`.

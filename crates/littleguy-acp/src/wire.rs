@@ -8,6 +8,13 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The largest `editor_answer` line, in bytes, with its newline.
+///
+/// The daemon has the same limit (`littleguy_core::request_size`). The
+/// test `the_bridge_and_the_daemon_have_one_answer_limit` of the
+/// `littleguy` crate checks that the two are equal.
+pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
+
 /// One request of the bridge to the assistant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -69,6 +76,55 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+}
+
+impl Request {
+    /// Makes the `editor_answer` of `call`. If its line is longer than
+    /// [`MAX_ANSWER_BYTES`], the answer changes to a failure that gives
+    /// the size. Thus the tool fails at once and does not wait 60 seconds
+    /// (issue #305).
+    #[must_use]
+    pub fn editor_answer(call: String, answer: EditorAnswer) -> Self {
+        let request = Self::EditorAnswer { call, answer };
+        let bytes = line_bytes(&request);
+        if bytes <= MAX_ANSWER_BYTES {
+            return request;
+        }
+        let Self::EditorAnswer { call, answer } = request else {
+            return request;
+        };
+        let what = match answer {
+            EditorAnswer::Text { .. } => "the file",
+            _ => "the answer of the editor",
+        };
+        Self::EditorAnswer {
+            call,
+            answer: EditorAnswer::Failed {
+                message: format!(
+                    "{what} is too large for the editor link: {bytes} bytes, over \
+                     {MAX_ANSWER_BYTES}"
+                ),
+            },
+        }
+    }
+}
+
+/// The number of bytes in the line of `request`, with its newline.
+fn line_bytes(request: &Request) -> usize {
+    /// A writer that only counts the bytes.
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // A request that does not serialize cannot go, so it counts as too large.
+    serde_json::to_writer(&mut count, request).map_or(usize::MAX, |()| count.0 + 1)
 }
 
 /// The folder that an editor lends to an op.
@@ -317,7 +373,9 @@ pub enum ToolPhase {
 /// A tool call of an op.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPiece {
-    /// The id of the call. The start and the end of a call share it.
+    /// The key of the call: its run, its round and its provider id. The
+    /// start and the end of a call share it. A provider id used twice in
+    /// one round gives two calls one key.
     pub call: String,
     /// The tool.
     pub tool: String,
@@ -365,7 +423,15 @@ pub enum Line {
 /// Why a line does not read.
 #[derive(Debug, thiserror::Error)]
 #[error("the line of the assistant is not valid: {0}")]
-pub struct WireError(#[from] serde_json::Error);
+pub struct WireError(serde_json::Error);
+
+// The message prints the cause. So the cause is not the `source` of the
+// error, and a `{:#}` chain prints it once (issue 130).
+impl From<serde_json::Error> for WireError {
+    fn from(error: serde_json::Error) -> Self {
+        Self(error)
+    }
+}
 
 impl Line {
     /// Reads one line of a stream.

@@ -93,6 +93,17 @@ schema version. Four reads change:
   connections now use `synchronous = NORMAL`, as `memory.db` does. The
   replication still checkpoints, and a crash of the process loses no
   commit. A test checks the mode.
+- **One lock for every shared call.** The shared stores still took one
+  lock for each call, so the calls ran one at a time. On a Sprite at a
+  start, a read of `skill_evals_meta` took 1.7 s and a `BEGIN IMMEDIATE`
+  of the council marks took 1.1 s, and the calls behind them waited 2.2 s
+  for the lock. A call on the shared file now opens its connection
+  without that lock. WAL lets a read run beside a write, and a write
+  waits for the lock of the file. A read runs in one deferred
+  transaction, so it still reads one snapshot. The wait of a shared call
+  counts the open of its connection. Tests check that a read does not
+  wait for a write, that a read sees one snapshot, and that writes from
+  many threads each land.
 - **Sprite pauses.** A Sprite stops the whole machine between wakes. A
   call in flight at the stop counts the stopped minutes, so the slow log
   showed holds of 600 s and 1,800 s that stalled nothing. A thread notes

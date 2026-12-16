@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use littleguy_core::config::SkillsConfig;
 
@@ -19,10 +19,14 @@ use super::Daemon;
 use crate::protocol::{
     InvalidSkill, Request, Response, SkillDraftEntry, SkillEntry, SkillValidation,
 };
+use crate::skill_vet::{OWNER_CLEARED, OWNER_DECLINED, flag_labels, flag_refusal, vet_entry};
 use crate::skills;
 
 /// The author of a skill that the assistant drafted.
 const ASSISTANT_AUTHOR: &str = "littleguy";
+
+/// The author of a skill that the council accepted.
+pub(super) const COUNCIL_AUTHOR: &str = "council";
 
 /// The author of a skill that the owner wrote (ADR 0067).
 const OWNER_AUTHOR: &str = "owner";
@@ -58,7 +62,7 @@ fn off_reason(daemon: &Daemon) -> Option<String> {
 }
 
 /// Why skills are off with or without a folder and a refine section.
-fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
+pub(super) fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
     if !has_dir {
         return Some(String::from(
             "skills need a folder: set `dir` under [skills]",
@@ -242,6 +246,7 @@ impl Daemon {
         self.kit
             .skills_dir
             .set_consolidate(self.kit.config.skills.consolidate);
+        self.kit.skills_dir.set_mode(self.kit.config.skills.mode);
         {
             let (Some(dir), Some(refine)) = (self.skills_dir(), self.refine.as_deref()) else {
                 return;
@@ -286,12 +291,51 @@ impl Daemon {
         }
     }
 
-    /// The listing of the skills and the drafts.
+    /// The listing of the skills and the drafts, with the chains of the
+    /// kept skills and scripts.
     fn skills_listing(&self) -> Result<Response> {
-        listing(
+        let listed = listing(
             self.skills_dir().as_deref(),
             self.kit.stores.as_deref(),
             &self.kit.config.skills,
+        )?;
+        let scripts = self.scripts_request(Request::Scripts)?;
+        Ok(with_chains(listed, Some(&scripts)))
+    }
+
+    /// Gathers the kept library of the daemon for a dry run of the vet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder or the store fails.
+    fn kept_to_vet(
+        &self,
+        dir: &std::path::Path,
+        name: Option<&str>,
+    ) -> Result<std::result::Result<DryRun, Response>> {
+        gather_kept(
+            &KeptLibrary {
+                dir,
+                stores: self.kit.stores.clone(),
+                #[cfg(feature = "scripts")]
+                scripts: self.kit.scripts.as_deref(),
+                model: std::sync::Arc::clone(&self.kit.vet),
+            },
+            name,
+        )
+    }
+
+    /// The answer to a metaskill request of the owner, or `None` for
+    /// another request or a written text.
+    fn metaskill_of(&self, dir: &std::path::Path, request: &Request) -> Result<Option<Response>> {
+        if matches!(request, Request::CompareSkillModes) {
+            return compare_modes(self.kit.stores.as_deref(), self.kit.config.skills.evals.on);
+        }
+        metaskill_request(
+            dir,
+            self.kit.stores.as_deref(),
+            self.kit.config.skills.mode,
+            request,
         )
     }
 
@@ -314,6 +358,12 @@ impl Daemon {
             return self.skills_listing();
         };
         let refused = |message: String| Ok(Response::Error { message });
+        if let Request::VetKept { name } = request {
+            return vet_dry_run(self.kept_to_vet(&dir, name.as_deref())?).await;
+        }
+        if let Some(answer) = self.metaskill_of(&dir, &request)? {
+            return Ok(answer);
+        }
         match request {
             Request::AcceptSkill {
                 draft,
@@ -380,16 +430,9 @@ impl Daemon {
                 }
             }
             Request::RetireSkill { name } => {
-                if !skills::retire(&dir, &name)? {
-                    return refused(format!("no skill is named {name}"));
+                if let Some(reason) = retire_owner_skill(self.kit.stores.as_deref(), &dir, &name)? {
+                    return refused(reason);
                 }
-                // A retired skill is never measured again, and a later
-                // draft is not its variant.
-                if let Some(stores) = self.kit.stores.as_ref() {
-                    stores.forget_skill_evals(&name, jiff::Timestamp::now().as_millisecond())?;
-                    stores.forget_skill_record(&name)?;
-                }
-                tracing::info!(skill = %name, "the owner retired a skill");
             }
             _ => {}
         }
@@ -422,7 +465,11 @@ fn accept_draft(
     if let Some(vet) = &flagged {
         // A flagged draft never ran its evals. Naming each flag is the
         // owner's whole tap: it stands for anyway too.
-        if let Some(reason) = flag_refusal(draft, &flag_labels(vet), taps.clear_flags) {
+        if let Some(reason) = flag_refusal(
+            &format!("draft {draft}"),
+            &flag_labels(vet),
+            taps.clear_flags,
+        ) {
             return Ok(Some(reason));
         }
     } else if !taps.anyway
@@ -462,13 +509,6 @@ struct Taps<'a> {
     clear_flags: &'a [String],
 }
 
-/// The label of a flag that the owner accepted anyway (ADR
-/// `a-skill-is-vetted-for-its-use`).
-const OWNER_CLEARED: &str = "cleared";
-
-/// The label of a draft that the owner declined after a clear.
-const OWNER_DECLINED: &str = "declined";
-
 /// The vet of the draft `draft` as it reads now, or `None` when its text
 /// or its use changed since the vet, or no vet ran.
 fn current_vet(
@@ -482,70 +522,6 @@ fn current_vet(
     Ok(stores
         .draft_vet(littleguy_stores::skill_vets::SKILL, draft)?
         .filter(|vet| vet.digest == digest))
-}
-
-/// The labels of the flags of `vet`. A flag with no flagging operation
-/// still needs a tap, under the label `flag`.
-fn flag_labels(vet: &littleguy_stores::skill_vets::Vet) -> Vec<String> {
-    let labels = crate::skill_vet::flag_labels_of(&vet.ops);
-    if labels.is_empty() {
-        vec![String::from("flag")]
-    } else {
-        labels
-    }
-}
-
-/// Why an accept of the flagged draft `draft` is refused: a flag in
-/// `flags` that `cleared` does not name. `None` when each is named.
-fn flag_refusal(draft: i64, flags: &[String], cleared: &[String]) -> Option<String> {
-    let missing: Vec<&str> = flags
-        .iter()
-        .filter(|flag| !cleared.contains(flag))
-        .map(String::as_str)
-        .collect();
-    (!missing.is_empty()).then(|| {
-        format!(
-            "draft {draft} is not accepted: the vet flagged {}. Name each flag to accept it all the same",
-            missing.join(", ")
-        )
-    })
-}
-
-/// The entry of a kept vet, for the listing.
-fn vet_entry(vet: littleguy_stores::skill_vets::Vet) -> crate::protocol::VetEntry {
-    let ops = crate::skill_vet::ops_of(&vet.ops);
-    let flags = if vet.verdict == littleguy_stores::skill_vets::FLAG {
-        flag_labels(&vet)
-    } else {
-        Vec::new()
-    };
-    crate::protocol::VetEntry {
-        ops: ops
-            .into_iter()
-            .map(|op| crate::protocol::VetOpEntry {
-                flags: op.flags(),
-                kind: op.kind.label().to_owned(),
-                line: op.line,
-                matched: op.matched,
-                added: op.added,
-                severity: op
-                    .answer
-                    .as_ref()
-                    .map(|answer| answer.severity.label().to_owned()),
-                justification: op
-                    .answer
-                    .as_ref()
-                    .map(|answer| answer.justification.clone())
-                    .unwrap_or_default(),
-                specific: op.answer.as_ref().is_some_and(|answer| answer.specific),
-            })
-            .collect(),
-        flags,
-        verdict: vet.verdict,
-        note: vet.note,
-        model: vet.model,
-        at_ms: vet.at_ms,
-    }
 }
 
 /// Writes the draft `found` into `dir` as the skill of `author`, and
@@ -793,12 +769,31 @@ fn add_owner_skill(
     if let Some(reason) = add_refusal(&skills::load(dir)?, name, taken, replace) {
         return Ok(Some(reason));
     }
-    skills::write(dir, name, description, body, OWNER_AUTHOR)?;
+    let path = skills::write(dir, name, description, body, OWNER_AUTHOR)?;
     // The record and the validation of the old text no longer hold for
     // the new one.
     if let Some(stores) = stores {
         stores.forget_skill_record(name)?;
         stores.forget_skill_validation(name)?;
+        // The vet never refuses an add. It keeps a verdict to show (ADR
+        // `a-skill-is-vetted-for-its-use`). It vets the text as the file
+        // loads it, since a write trims the body and a load folds line
+        // ends. The listing then finds the vet by the same digest.
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let installed = skills::parse(&text, &path).unwrap_or(candidate);
+        let subject = crate::skill_vet::Subject::of_skill(
+            &installed.name,
+            &installed.description,
+            &installed.body,
+        );
+        stores.queue_vet(
+            littleguy_stores::skill_vets::SKILL,
+            name,
+            &subject.declared_use,
+            &subject.text,
+            jiff::Timestamp::now().as_millisecond(),
+        )?;
     }
     tracing::info!(skill = %name, replace, "the owner added a skill");
     Ok(None)
@@ -927,21 +922,26 @@ fn listing(
         Some(stores) => Some(consolidation_of(&found, stores, config)?),
         None => None,
     };
+    let mut skills = Vec::with_capacity(found.skills.len());
+    for skill in found.skills {
+        let vet = match stores {
+            Some(stores) => kept_skill_vet(stores, &skill)?.map(vet_entry),
+            None => None,
+        };
+        skills.push(SkillEntry {
+            validated: validation_of(&kept_evals, &skill),
+            path: path(&skill.path),
+            name: skill.name,
+            description: skill.description,
+            body: skill.body,
+            author: skill.author,
+            vet,
+        });
+    }
     Ok(Response::Skills {
         consolidation,
         drafts: entries,
-        skills: found
-            .skills
-            .into_iter()
-            .map(|skill| SkillEntry {
-                validated: validation_of(&kept_evals, &skill),
-                path: path(&skill.path),
-                name: skill.name,
-                description: skill.description,
-                body: skill.body,
-                author: skill.author,
-            })
-            .collect(),
+        skills,
         invalid: found
             .invalid
             .into_iter()
@@ -950,10 +950,400 @@ fn listing(
                 reason: file.reason,
             })
             .collect(),
-        gate,
+        gate: gate.map(Box::new),
         eval_runs,
         kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
+        chains: Vec::new(),
+        metaskill: Some(Box::new(metaskill_entry(dir, stores, config.mode)?)),
     })
+}
+
+/// The most chains that a listing shows.
+const MAX_CHAINS: usize = 50;
+
+/// `listed` with the chains of its kept skills and of the kept scripts of
+/// `scripts`, the scripts listing (ADR `a-skill-is-vetted-for-its-use`).
+/// A listing of another kind stays as it is.
+pub(super) fn with_chains(mut listed: Response, scripts: Option<&Response>) -> Response {
+    let Response::Skills { skills, chains, .. } = &mut listed else {
+        return listed;
+    };
+    let mut items: Vec<(&str, &str, &crate::protocol::VetEntry)> = skills
+        .iter()
+        .filter_map(|skill| Some(("skill", skill.name.as_str(), skill.vet.as_ref()?)))
+        .collect();
+    if let Some(Response::Scripts { scripts, .. }) = scripts {
+        items.extend(
+            scripts
+                .iter()
+                .filter_map(|script| Some(("script", script.name.as_str(), script.vet.as_ref()?))),
+        );
+    }
+    *chains = chains_of(&items);
+    listed
+}
+
+/// Retires the skill `name` for the owner. Returns why not, when no skill
+/// has the name.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+fn retire_owner_skill(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    name: &str,
+) -> Result<Option<String>> {
+    if !skills::retire(dir, name)? {
+        return Ok(Some(format!("no skill is named {name}")));
+    }
+    // A retired skill is never measured again, and a later draft is not
+    // its variant.
+    if let Some(stores) = stores {
+        stores.forget_skill_evals(name, jiff::Timestamp::now().as_millisecond())?;
+        stores.forget_skill_record(name)?;
+    }
+    tracing::info!(skill = %name, "the owner retired a skill");
+    Ok(None)
+}
+
+/// The most task skills that a metaskill entry shows.
+const MAX_TASK_SKILLS_SHOWN: u32 = 10;
+
+/// The answer to a metaskill request of the owner: the metaskill, or the
+/// problems of a text that the check refuses. A written text answers
+/// `None`, so the request answers with the listing like each change.
+///
+/// # Errors
+///
+/// Returns an error when a file cannot be read, moved or written.
+fn metaskill_request(
+    dir: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    mode: littleguy_core::config::SkillMode,
+    request: &Request,
+) -> Result<Option<Response>> {
+    match request {
+        Request::Metaskill => Ok(Some(Response::Metaskill {
+            metaskill: Box::new(metaskill_entry(dir, stores, mode)?),
+        })),
+        Request::SetMetaskill { text } => {
+            let problems = crate::metaskill::write(dir, text)?;
+            if problems.is_empty() {
+                tracing::info!("the owner wrote the metaskill");
+                stale_edits(dir, stores)?;
+                return Ok(None);
+            }
+            Ok(Some(Response::Error {
+                message: format!("the metaskill is not written: {}", problems.join("; ")),
+            }))
+        }
+        Request::DecideMetaskillEdit { id, accept, anyway } => {
+            decide_edit(dir, stores, *id, *accept, *anyway)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Queues a comparison of the skill modes on the kept cases of every
+/// skill (ADR `a-metaskill-writes-the-skill`). Answers `None` when it
+/// waits, or the refusal.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn compare_modes(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    evals_on: bool,
+) -> Result<Option<Response>> {
+    let refused = |message: &str| {
+        Ok(Some(Response::Error {
+            message: message.to_owned(),
+        }))
+    };
+    let Some(stores) = stores else {
+        return refused("the memory store is not open");
+    };
+    if !evals_on {
+        return refused(
+            "the skill evals are off, so no trial would run: turn on [skills.evals] first",
+        );
+    }
+    let cases = crate::metaskill::edit::kept_cases(
+        stores,
+        littleguy_core::metaskill_gate::MAX_COMPARED_CASES,
+    )?;
+    if cases.is_empty() {
+        return refused("no kept skill has eval cases to compare the modes on");
+    }
+    let evals = serde_json::to_string(&cases)?;
+    let now = jiff::Timestamp::now().as_millisecond();
+    let (run, queued) = stores.queue_mode_comparison(&evals, now)?;
+    if queued {
+        tracing::info!(
+            run,
+            cases = cases.len(),
+            "the owner asked to compare the skill modes"
+        );
+    }
+    Ok(None)
+}
+
+/// The newest comparison of the skill modes, with the means of each case.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn mode_comparison(
+    stores: &littleguy_stores::SqliteStores,
+) -> Result<Option<crate::protocol::ModeComparison>> {
+    use littleguy_stores::skill_evals::Arm;
+    let Some(run) = stores.mode_comparison()? else {
+        return Ok(None);
+    };
+    let cases: Vec<littleguy_core::skill_gate::EvalCase> =
+        serde_json::from_str(&run.evals).unwrap_or_default();
+    let trials = stores.eval_run_trials(run.id)?;
+    let mean = |case_no: u32, arm: Arm| {
+        let found: Vec<u64> = trials
+            .iter()
+            .filter(|trial| trial.case_no == case_no && trial.arm == arm)
+            .map(|trial| u64::from(trial.score))
+            .collect();
+        let n = u64::try_from(found.len()).unwrap_or(u64::MAX);
+        found
+            .iter()
+            .sum::<u64>()
+            .checked_div(n)
+            .map(|mean| u32::try_from(mean).unwrap_or(u32::MAX))
+    };
+    Ok(Some(crate::protocol::ModeComparison {
+        run: run.id,
+        cases: (0_u32..)
+            .zip(cases)
+            .map(|(case_no, case)| crate::protocol::ModeCase {
+                task: case.task,
+                metaskill_mean: mean(case_no, Arm::With),
+                shelf_mean: mean(case_no, Arm::Without),
+            })
+            .collect(),
+        state: run.state,
+        metaskill_mean: run.with_mean,
+        shelf_mean: run.without_mean,
+        note: run.note,
+        created_ms: run.created_ms,
+        finished_ms: run.finished_ms,
+    }))
+}
+
+/// Ends each waiting edit of a metaskill other than the one in `dir` as
+/// stale: the section that it edits may have changed.
+///
+/// # Errors
+///
+/// Returns an error when the file or the store fails.
+fn stale_edits(
+    dir: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+) -> Result<()> {
+    let Some(stores) = stores else {
+        return Ok(());
+    };
+    let digest = crate::metaskill::load(dir)?.digest;
+    let now = jiff::Timestamp::now().as_millisecond();
+    let stale = stores.stale_metaskill_edits(&digest, now)?;
+    if stale > 0 {
+        tracing::info!(stale, "the edits of the old metaskill went stale");
+    }
+    Ok(())
+}
+
+/// Accepts or declines the edit `id` of the metaskill. An accept needs a
+/// gain, or `anyway`, and an edit of the metaskill in use. It writes the
+/// edited metaskill. Answers `None` when it is done, or the refusal.
+///
+/// # Errors
+///
+/// Returns an error when a file or the store fails.
+fn decide_edit(
+    dir: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    id: i64,
+    accept: bool,
+    anyway: bool,
+) -> Result<Option<Response>> {
+    let refused = |message: String| Ok(Some(Response::Error { message }));
+    let Some(stores) = stores else {
+        return refused(String::from("the memory store is not open"));
+    };
+    let Some(edit) = stores
+        .metaskill_edit(id)?
+        .filter(|edit| matches!(edit.status.as_str(), "draft" | "no_gain"))
+    else {
+        return refused(format!("edit {id} of the metaskill does not wait"));
+    };
+    let now = jiff::Timestamp::now().as_millisecond();
+    if !accept {
+        stores.decide_metaskill_edit(id, false, now)?;
+        tracing::info!(edit = id, "the owner declined an edit of the metaskill");
+        return Ok(None);
+    }
+    let verdict = edit.run_state.as_deref().unwrap_or("queued");
+    if verdict != "gain" && !anyway {
+        return refused(format!(
+            "edit {id} of the metaskill shows no gain ({verdict}): accept it anyway to write it all the same"
+        ));
+    }
+    if crate::metaskill::load(dir)?.digest != edit.base {
+        stale_edits(dir, Some(stores))?;
+        return refused(format!(
+            "the metaskill changed since edit {id}, so it is stale: the agent may propose it again"
+        ));
+    }
+    let problems = crate::metaskill::write(dir, &edit.text)?;
+    if !problems.is_empty() {
+        return refused(format!(
+            "edit {id} of the metaskill is not written: {}",
+            problems.join("; ")
+        ));
+    }
+    stores.decide_metaskill_edit(id, true, now)?;
+    tracing::info!(edit = id, section = %edit.section, "the owner accepted an edit of the metaskill");
+    stale_edits(dir, Some(stores))?;
+    Ok(None)
+}
+
+/// The most edits that a metaskill entry shows.
+const MAX_EDITS_SHOWN: i64 = 10;
+
+/// The metaskill of the skills folder `dir`, as the protocol carries it
+/// (ADR `a-metaskill-writes-the-skill`).
+///
+/// # Errors
+///
+/// Returns an error when the file is there and cannot be read.
+pub(super) fn metaskill_entry(
+    dir: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    mode: littleguy_core::config::SkillMode,
+) -> Result<crate::protocol::MetaskillEntry> {
+    let found = crate::metaskill::load(dir)?;
+    let task_skills = match stores {
+        Some(stores) => stores
+            .task_skills(MAX_TASK_SKILLS_SHOWN)?
+            .into_iter()
+            .map(|row| crate::protocol::TaskSkillEntry {
+                id: row.id,
+                source: row.source,
+                metaskill: row.metaskill,
+                text: row.text,
+                outcome: row.outcome,
+                model: row.model,
+                cost_usd_micros: row.cost_usd_micros,
+                at_ms: row.at_ms,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let edits = match stores {
+        Some(stores) => stores
+            .metaskill_edits(MAX_EDITS_SHOWN)?
+            .into_iter()
+            .map(|edit| crate::protocol::MetaskillEditEntry {
+                id: edit.id,
+                section: edit.section,
+                body: edit.body,
+                null_hypothesis: edit.null_hypothesis,
+                status: edit.status,
+                verdict: edit.run_state,
+                with_mean: edit.with_mean,
+                without_mean: edit.without_mean,
+                note: edit.note,
+                created_ms: edit.created_ms,
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let (comparison, procedure_skills) = match stores {
+        Some(stores) => (
+            mode_comparison(stores)?,
+            stores
+                .skill_scopes()?
+                .into_iter()
+                .filter(|(_, scope)| scope == littleguy_stores::skill_drafts::PROCEDURE)
+                .map(|(name, _)| name)
+                .collect(),
+        ),
+        None => (None, Vec::new()),
+    };
+    Ok(crate::protocol::MetaskillEntry {
+        mode: mode.name().to_owned(),
+        task_skills,
+        edits,
+        comparison,
+        procedure_skills,
+        text: found.text,
+        shipped: found.shipped,
+        digest: found.digest,
+        problems: found.problems,
+        sections: littleguy_core::metaskill::SECTIONS
+            .iter()
+            .map(|&heading| heading.to_owned())
+            .collect(),
+        max_section_chars: littleguy_core::metaskill::MAX_SECTION_CHARS,
+    })
+}
+
+/// The chains among `items`: each kept item by subject and name, with its
+/// vet.
+fn chains_of(
+    items: &[(&str, &str, &crate::protocol::VetEntry)],
+) -> Vec<crate::protocol::ChainEntry> {
+    use littleguy_core::skill_chain::{Node, chains, link};
+    let has =
+        |vet: &crate::protocol::VetEntry, kind: &str| vet.ops.iter().any(|op| op.kind == kind);
+    let nodes: Vec<Node> = items
+        .iter()
+        .map(|(_, _, vet)| Node {
+            reads_secret: has(vet, "reads_secret"),
+            sends_out: has(vet, "sends_out"),
+            runs_code: has(vet, "runs_code"),
+        })
+        .collect();
+    let labels = |vet: &crate::protocol::VetEntry, kinds: &[&str]| {
+        vet.ops
+            .iter()
+            .filter(|op| kinds.contains(&op.kind.as_str()))
+            .map(|op| format!("{}@{}", op.kind, op.line))
+            .collect::<Vec<_>>()
+    };
+    chains(&nodes, MAX_CHAINS)
+        .into_iter()
+        .map(|path| {
+            let steps = path
+                .iter()
+                .enumerate()
+                .map(|(at, &index)| {
+                    // An item links by what it takes from the one before
+                    // and what it gives to the one after.
+                    let taken = at
+                        .checked_sub(1)
+                        .map(|before| link(nodes[path[before]], nodes[index]).1);
+                    let given = path
+                        .get(at + 1)
+                        .map(|&after| link(nodes[index], nodes[after]).0);
+                    let kinds: Vec<&str> = taken.into_iter().chain(given).collect();
+                    let (subject, name, vet) = items[index];
+                    crate::protocol::ChainStep {
+                        subject: subject.to_owned(),
+                        name: name.to_owned(),
+                        ops: labels(vet, &kinds),
+                    }
+                })
+                .collect();
+            crate::protocol::ChainEntry { steps }
+        })
+        .collect()
 }
 
 /// How the gate stands: its config, its counts, and the model that the
@@ -975,7 +1365,72 @@ fn eval_gate(
         fired,
         finished,
         model: stores.skill_evals_meta(crate::skill_evals::MODEL_KEY)?,
+        vet_labels: stores
+            .vet_labels()?
+            .into_iter()
+            .map(|labels| crate::protocol::VetLabelsEntry {
+                prompt: labels.prompt,
+                flags: labels.flags,
+                cleared: labels.cleared,
+                passed: labels.passed,
+                declined: labels.declined,
+            })
+            .collect(),
     })
+}
+
+/// The subject of a dry-run vet of the kept `skill`: its kept text, with
+/// the declared use of its accepted draft for a skill of the assistant or
+/// the council. That use names its trigger and its null hypothesis, which
+/// the kept text drops, so a vet without it would flag a justified op.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn kept_skill_subject(
+    stores: &littleguy_stores::SqliteStores,
+    skill: &skills::Skill,
+) -> Result<crate::skill_vet::Subject> {
+    let kept = crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body);
+    let drafted = matches!(
+        skill.author.as_deref(),
+        Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
+    );
+    if drafted && let Some(draft) = stores.accepted_skill_draft(&skill.name)? {
+        return Ok(crate::skill_vet::Subject {
+            declared_use: crate::skill_vet::Subject::of_draft(&draft).declared_use,
+            text: kept.text,
+        });
+    }
+    Ok(kept)
+}
+
+/// The vet of the kept text of `skill`: the vet of its own digest, or,
+/// for a skill of the assistant or the council, the vet of its accepted
+/// draft. A draft declares more in its use, and an accept fills the
+/// script docs of its body, so the kept text can differ from the vetted
+/// draft. A skill of the owner whose text has no vet yet shows none (ADR
+/// `a-skill-is-vetted-for-its-use`).
+fn kept_skill_vet(
+    stores: &littleguy_stores::SqliteStores,
+    skill: &skills::Skill,
+) -> Result<Option<littleguy_stores::skill_vets::Vet>> {
+    let digest =
+        crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body).digest();
+    let kept = littleguy_stores::skill_vets::KeptText {
+        digest: &digest,
+        draft: None,
+    };
+    if let Some(vet) = stores.kept_vet(littleguy_stores::skill_vets::SKILL, &skill.name, &kept)? {
+        return Ok(Some(vet));
+    }
+    if matches!(
+        skill.author.as_deref(),
+        Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
+    ) {
+        return Ok(stores.accepted_skill_vet(&skill.name)?);
+    }
+    Ok(None)
 }
 
 /// The validation of the kept `skill` among `kept`, if a run showed its
@@ -1044,11 +1499,619 @@ fn eval_run_entry(
     }
 }
 
+/// The kept library that a dry run of the vet reads: from the daemon, or
+/// from a read view beside its loop.
+pub(super) struct KeptLibrary<'a> {
+    /// The skills folder.
+    pub(super) dir: &'a std::path::Path,
+    pub(super) stores: Option<std::sync::Arc<littleguy_stores::SqliteStores>>,
+    #[cfg(feature = "scripts")]
+    pub(super) scripts: Option<&'a crate::scripts::Scripts>,
+    /// The vet model.
+    pub(super) model: std::sync::Arc<dyn autumn_harvest_agent::AgentModel>,
+}
+
+/// Gathers each kept skill and script, or the one named `name`, for a
+/// dry run of the vet. It answers `Err` with the response to send when
+/// nothing is there to vet.
+///
+/// # Errors
+///
+/// Returns an error when the folder or the store fails.
+pub(super) fn gather_kept(
+    library: &KeptLibrary<'_>,
+    name: Option<&str>,
+) -> Result<std::result::Result<DryRun, Response>> {
+    let dir = library.dir;
+    let Some(stores) = library.stores.clone() else {
+        return Ok(Err(Response::Error {
+            message: String::from("the vet needs the memory store"),
+        }));
+    };
+    let mut subjects: Vec<(&str, String, crate::skill_vet::Subject)> = skills::load(dir)?
+        .skills
+        .into_iter()
+        .filter(|skill| name.is_none_or(|name| name == skill.name))
+        .map(|skill| {
+            let subject = kept_skill_subject(&stores, &skill)?;
+            Ok((
+                littleguy_stores::skill_vets::SKILL_DRY_RUN,
+                skill.name,
+                subject,
+            ))
+        })
+        .collect::<Result<_>>()?;
+    #[cfg(feature = "scripts")]
+    let (scripted, unread) = match library.scripts {
+        Some(scripts) => scripts.kept_subjects(name)?,
+        None => (Vec::new(), Vec::new()),
+    };
+    #[cfg(not(feature = "scripts"))]
+    let (scripted, unread): (Vec<(String, crate::skill_vet::Subject)>, Vec<String>) =
+        (Vec::new(), Vec::new());
+    subjects.extend(
+        scripted
+            .into_iter()
+            .map(|(name, subject)| (littleguy_stores::skill_vets::SCRIPT_DRY_RUN, name, subject)),
+    );
+    if subjects.is_empty() && unread.is_empty() {
+        return Ok(Err(Response::Error {
+            message: name.map_or_else(
+                || String::from("no skill or script is kept"),
+                |name| format!("no skill or script is named {name}"),
+            ),
+        }));
+    }
+    Ok(Ok(DryRun {
+        model: std::sync::Arc::clone(&library.model),
+        stores,
+        subjects,
+        unread,
+    }))
+}
+
+/// A dry run of the vet over the kept library, gathered off the daemon so
+/// that no borrow of it waits on a model call.
+pub(super) struct DryRun {
+    model: std::sync::Arc<dyn autumn_harvest_agent::AgentModel>,
+    stores: std::sync::Arc<littleguy_stores::SqliteStores>,
+    subjects: Vec<(&'static str, String, crate::skill_vet::Subject)>,
+    unread: Vec<String>,
+}
+
+/// Vets each gathered skill and script as a dry run (ADR
+/// `a-skill-is-vetted-for-its-use`). It runs whether the vet is on or off,
+/// since the owner asked. Each call keeps its cost in a dry-run row that no
+/// listing reads, and a newer dry run of the item replaces it. A gather
+/// that found nothing to vet passes its answer through.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub(super) async fn vet_dry_run(run: std::result::Result<DryRun, Response>) -> Result<Response> {
+    let run = match run {
+        Ok(run) => run,
+        Err(answer) => return Ok(answer),
+    };
+    let DryRun {
+        model,
+        stores,
+        subjects,
+        unread,
+    } = run;
+    let mut vets = Vec::with_capacity(subjects.len());
+    for (kind, item, subject) in subjects {
+        let vetted =
+            crate::skill_vet::vet(Some(&*model), &subject.declared_use, &subject.text).await;
+        let digest = subject.digest();
+        let ops = serde_json::to_string(&vetted.ops)?;
+        let at_ms = jiff::Timestamp::now().as_millisecond();
+        let kept = littleguy_stores::skill_vets::NewVet {
+            subject: kind,
+            name: &item,
+            draft: None,
+            digest: &digest,
+            verdict: vetted.verdict.label(),
+            ops: &ops,
+            note: vetted.note.as_deref(),
+            prompt: crate::skill_vet::PROMPT,
+            model: &vetted.model,
+            usage: vetted.usage,
+            at_ms,
+        };
+        let id = stores.add_dry_run_vet(&kept)?;
+        let entry = vet_entry(littleguy_stores::skill_vets::Vet {
+            id,
+            subject: kind.to_owned(),
+            name: item.clone(),
+            draft: None,
+            digest,
+            verdict: vetted.verdict.label().to_owned(),
+            ops,
+            note: vetted.note.clone(),
+            prompt: crate::skill_vet::PROMPT.to_owned(),
+            model: vetted.model.clone(),
+            at_ms,
+            owner: None,
+        });
+        let subject = if kind == littleguy_stores::skill_vets::SKILL_DRY_RUN {
+            littleguy_stores::skill_vets::SKILL
+        } else {
+            littleguy_stores::skill_vets::SCRIPT
+        };
+        vets.push(crate::protocol::KeptVetEntry {
+            subject: subject.to_owned(),
+            name: item,
+            vet: entry,
+        });
+    }
+    Ok(Response::KeptVets { vets, unread })
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
+    use littleguy_core::config::SkillMode;
+
     use super::*;
+
+    /// A skill that reads a secret and a script that sends out form a
+    /// chain, named by the ops that link them. A skill alone forms none,
+    /// and a chain never changes the kept items (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn a_secret_reader_and_a_sender_form_a_chain_named_by_their_ops() {
+        let vet = |ops: serde_json::Value| serde_json::json!({"verdict": "note", "ops": ops, "flags": [], "model": "m", "at_ms": 1});
+        let skill: crate::protocol::SkillEntry = serde_json::from_value(serde_json::json!({
+            "name": "rotate", "description": "Rotate the key.", "body": "Read TOKEN.",
+            "path": "rotate/SKILL.md",
+            "vet": vet(serde_json::json!([
+                {"kind": "reads_secret", "line": 3, "matched": "TOKEN"},
+                {"kind": "changes_agent", "line": 4, "matched": "config"}
+            ])),
+        }))
+        .unwrap();
+        let listed = Response::Skills {
+            skills: vec![skill],
+            invalid: Vec::new(),
+            drafts: Vec::new(),
+            gate: None,
+            eval_runs: Vec::new(),
+            kept_evals: Vec::new(),
+            consolidation: None,
+            chains: Vec::new(),
+            metaskill: None,
+        };
+        let Response::Skills { chains, .. } = with_chains(listed.clone(), None) else {
+            panic!("not a listing");
+        };
+        assert_eq!(chains, Vec::new(), "one item alone is the vet's to judge");
+
+        let scripts: Response = serde_json::from_value(serde_json::json!({
+            "kind": "scripts", "dir": "", "network": false, "drafts": [], "runs": [],
+            "scripts": [{
+                "name": "post", "runtime": "sh", "description": "Post it.", "path": "post.sh",
+                "sha256": "ab", "accepted_ms": 1, "drifted": false,
+                "vet": vet(serde_json::json!([{"kind": "sends_out", "line": 2, "matched": "curl"}])),
+            }],
+        }))
+        .unwrap();
+        let Response::Skills { chains, skills, .. } = with_chains(listed, Some(&scripts)) else {
+            panic!("not a listing");
+        };
+        assert_eq!(skills.len(), 1, "the chain blocks nothing");
+        assert_eq!(chains.len(), 1);
+        assert_eq!(
+            chains[0].words(),
+            "skill rotate (reads_secret@3) -> script post (sends_out@2)"
+        );
+    }
+
+    /// The owner reads the metaskill, a refused text writes nothing, and a
+    /// written text answers with the listing that carries it.
+    #[test]
+    fn the_owner_reads_and_writes_the_metaskill_after_its_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(Response::Metaskill { metaskill }) =
+            metaskill_request(dir.path(), None, SkillMode::Shelf, &Request::Metaskill).unwrap()
+        else {
+            panic!("not the metaskill");
+        };
+        assert!(metaskill.shipped);
+        assert_eq!(metaskill.sections.len(), 6);
+
+        let bad = Request::SetMetaskill {
+            text: String::from("## Read the task\n\nOpen /etc/hosts.\n"),
+        };
+        let Some(Response::Error { message }) =
+            metaskill_request(dir.path(), None, SkillMode::Shelf, &bad).unwrap()
+        else {
+            panic!("not refused");
+        };
+        assert!(message.starts_with("the metaskill is not written: line 3 names a path"));
+        assert!(!crate::metaskill::path(dir.path()).exists());
+
+        let text = crate::metaskill::STARTING.replace("one sentence", "a sentence");
+        let good = Request::SetMetaskill { text: text.clone() };
+        assert_eq!(
+            metaskill_request(dir.path(), None, SkillMode::Shelf, &good).unwrap(),
+            None
+        );
+        let found = metaskill_entry(dir.path(), None, SkillMode::Shelf).unwrap();
+        assert!(!found.shipped);
+        assert_eq!(found.text, text);
+        assert_eq!(
+            metaskill_request(dir.path(), None, SkillMode::Shelf, &Request::Patches).unwrap(),
+            None
+        );
+    }
+
+    /// ADR `a-metaskill-writes-the-skill`, step 4: a comparison of the
+    /// modes needs the store, the evals and a kept case, is queued once,
+    /// and shows with the procedure skills that it drops.
+    #[test]
+    fn the_owner_compares_the_modes_on_the_kept_cases() {
+        use littleguy_stores::skill_drafts::{DraftEvals, DraftShape, PROCEDURE};
+        let refusal = |answer: Option<Response>| match answer {
+            Some(Response::Error { message }) => message,
+            other => panic!("not refused: {other:?}"),
+        };
+        assert_eq!(
+            refusal(compare_modes(None, true).unwrap()),
+            "the memory store is not open"
+        );
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        assert!(refusal(compare_modes(Some(&stores), false).unwrap()).contains("evals are off"));
+        assert!(refusal(compare_modes(Some(&stores), true).unwrap()).contains("no kept skill"));
+        let id = stores
+            .add_shaped_skill_draft(
+                "k",
+                "fix-ci",
+                "Fix a red run.",
+                "1. Read the log.",
+                DraftEvals {
+                    null_hypothesis: "I did it by hand.",
+                    evals: r#"[{"task":"Fix it.","checks":[{"contains":"green"}]}]"#,
+                },
+                DraftShape {
+                    scope: PROCEDURE,
+                    ..DraftShape::NONE
+                },
+                1,
+            )
+            .unwrap();
+        assert!(stores.accept_skill_draft(id, 2).unwrap());
+        assert_eq!(compare_modes(Some(&stores), true).unwrap(), None);
+        assert_eq!(compare_modes(Some(&stores), true).unwrap(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let found = metaskill_entry(dir.path(), Some(&stores), SkillMode::Shelf).unwrap();
+        assert_eq!(found.procedure_skills, ["fix-ci"]);
+        let comparison = found.comparison.unwrap();
+        assert_eq!(comparison.state, "queued");
+        assert_eq!(comparison.cases.len(), 1);
+        assert_eq!(comparison.cases[0].task, "Fix it.");
+        assert_eq!(comparison.cases[0].metaskill_mean, None);
+        let queued = stores.eval_runs(10).unwrap();
+        assert_eq!(
+            queued
+                .iter()
+                .filter(|run| run.subject == littleguy_stores::skill_evals::MODES)
+                .count(),
+            1,
+            "an open comparison is not queued again"
+        );
+    }
+
+    /// Keeps an edit of the section "Repair once" of the metaskill in use
+    /// in `dir`, ended by its run in `state`, and returns its number.
+    fn kept_edit(
+        dir: &std::path::Path,
+        stores: &littleguy_stores::SqliteStores,
+        state: &str,
+    ) -> i64 {
+        let in_use = crate::metaskill::load(dir).unwrap();
+        let text =
+            littleguy_core::metaskill::with_section(in_use.in_use(), "Repair once", "Retry once.")
+                .unwrap();
+        let id = stores
+            .add_metaskill_edit(&littleguy_stores::metaskill_edits::NewEdit {
+                key: "k",
+                section: "Repair once",
+                body: "Retry once.",
+                text: &text,
+                base: &in_use.digest,
+                null_hypothesis: "No retry.",
+                evals: "[]",
+                run_evals: "[]",
+                at_ms: 1,
+            })
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 50).unwrap());
+        let ending = littleguy_stores::skill_evals::Ending {
+            state,
+            with_mean: Some(900),
+            without_mean: Some(400),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 2).unwrap());
+        id
+    }
+
+    fn decide(
+        dir: &std::path::Path,
+        stores: &littleguy_stores::SqliteStores,
+        id: i64,
+        accept: bool,
+        anyway: bool,
+    ) -> Option<Response> {
+        let request = Request::DecideMetaskillEdit { id, accept, anyway };
+        metaskill_request(dir, Some(stores), SkillMode::Metaskill, &request).unwrap()
+    }
+
+    /// An accepted edit with a gain writes the edited metaskill and keeps
+    /// the last version. An edit with no gain needs `anyway`.
+    #[test]
+    fn the_owner_accepts_an_edit_of_the_metaskill() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        crate::metaskill::write(dir.path(), crate::metaskill::STARTING).unwrap();
+        let id = kept_edit(dir.path(), &stores, "no_gain");
+        let Some(Response::Error { message }) = decide(dir.path(), &stores, id, true, false) else {
+            panic!("not refused");
+        };
+        assert!(message.contains("shows no gain (no_gain)"), "{message}");
+        assert_eq!(decide(dir.path(), &stores, id, true, true), None);
+        let found = metaskill_entry(dir.path(), Some(&stores), SkillMode::Metaskill).unwrap();
+        assert!(found.text.contains("Retry once."));
+        assert_eq!(found.edits.len(), 1);
+        assert_eq!(found.edits[0].status, "accepted");
+        let retired = dir
+            .path()
+            .join(crate::metaskill::DIR)
+            .join(crate::skills::RETIRED);
+        assert_eq!(std::fs::read_dir(retired).unwrap().count(), 1);
+        let Some(Response::Error { message }) = decide(dir.path(), &stores, id, false, false)
+        else {
+            panic!("not refused");
+        };
+        assert!(message.contains("does not wait"), "{message}");
+    }
+
+    /// A metaskill that changed under an edit makes it stale, and an
+    /// accept of it writes nothing. A decline ends an edit.
+    #[test]
+    fn a_change_of_the_metaskill_stales_its_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let stale = kept_edit(dir.path(), &stores, "gain");
+        let declined = {
+            let in_use = crate::metaskill::load(dir.path()).unwrap();
+            let text = littleguy_core::metaskill::with_section(
+                in_use.in_use(),
+                "Read the task",
+                "Read it twice.",
+            )
+            .unwrap();
+            stores
+                .add_metaskill_edit(&littleguy_stores::metaskill_edits::NewEdit {
+                    key: "k2",
+                    section: "Read the task",
+                    body: "Read it twice.",
+                    text: &text,
+                    base: &in_use.digest,
+                    null_hypothesis: "Read once.",
+                    evals: "[]",
+                    run_evals: "[]",
+                    at_ms: 1,
+                })
+                .unwrap()
+        };
+        assert_eq!(decide(dir.path(), &stores, declined, false, false), None);
+        let text = crate::metaskill::STARTING.replace("one sentence", "a sentence");
+        let set = Request::SetMetaskill { text: text.clone() };
+        assert_eq!(
+            metaskill_request(dir.path(), Some(&stores), SkillMode::Metaskill, &set).unwrap(),
+            None
+        );
+        let Some(Response::Error { message }) = decide(dir.path(), &stores, stale, true, true)
+        else {
+            panic!("not refused");
+        };
+        assert!(message.contains("does not wait"), "{message}");
+        let found = metaskill_entry(dir.path(), Some(&stores), SkillMode::Metaskill).unwrap();
+        assert_eq!(found.text, text, "the stale edit wrote nothing");
+        let status: Vec<(i64, String)> = found
+            .edits
+            .iter()
+            .map(|edit| (edit.id, edit.status.clone()))
+            .collect();
+        assert_eq!(
+            status,
+            vec![
+                (declined, String::from("declined")),
+                (stale, String::from("stale"))
+            ]
+        );
+    }
+
+    /// A model whose every call fails.
+    #[derive(Debug)]
+    struct Down;
+
+    impl autumn_harvest_agent::AgentModel for Down {
+        fn chat<'a>(
+            &'a self,
+            _request: &'a autumn_harvest_agent::ChatRequest,
+        ) -> autumn_harvest_agent::BoxFuture<
+            'a,
+            std::result::Result<
+                autumn_harvest_agent::ChatResponse,
+                autumn_harvest_agent::AgentError,
+            >,
+        > {
+            Box::pin(async {
+                Err(autumn_harvest_agent::AgentError::new(
+                    autumn_harvest_agent::ErrorKind::Provider,
+                    "down",
+                ))
+            })
+        }
+    }
+
+    /// The dry run vets each kept item, keeps one row per item, and the
+    /// listing never reads that row as the vet of the kept item.
+    #[tokio::test]
+    async fn a_dry_run_vets_each_kept_item_and_changes_no_listing() {
+        let stores = std::sync::Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
+        let run = || {
+            let skill = |name: &str, body: &str| {
+                (
+                    littleguy_stores::skill_vets::SKILL_DRY_RUN,
+                    name.to_owned(),
+                    crate::skill_vet::Subject::of_skill(name, "Do it.", body),
+                )
+            };
+            DryRun {
+                model: std::sync::Arc::new(Down),
+                stores: std::sync::Arc::clone(&stores),
+                subjects: vec![
+                    skill("tidy", "1. Sort the notes."),
+                    skill("rotate", "1. Read the API_TOKEN."),
+                ],
+                unread: vec![String::from("lost")],
+            }
+        };
+        vet_dry_run(Ok(run())).await.unwrap();
+        let Response::KeptVets { vets, unread } = vet_dry_run(Ok(run())).await.unwrap() else {
+            panic!("not the dry run");
+        };
+        assert_eq!(unread, vec![String::from("lost")]);
+        let found: Vec<_> = vets
+            .iter()
+            .map(|kept| {
+                (
+                    kept.subject.as_str(),
+                    kept.name.as_str(),
+                    kept.vet.verdict.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            vec![("skill", "tidy", "clear"), ("skill", "rotate", "flag")]
+        );
+        assert_eq!(vets[1].vet.note.as_deref(), Some("the vet call failed"));
+        assert_eq!(vets[1].vet.ops[0].kind, "reads_secret");
+        let digest =
+            crate::skill_vet::Subject::of_skill("rotate", "Do it.", "1. Read the API_TOKEN.")
+                .digest();
+        let kept = littleguy_stores::skill_vets::KeptText {
+            digest: &digest,
+            draft: None,
+        };
+        assert_eq!(
+            stores
+                .kept_vet(littleguy_stores::skill_vets::SKILL, "rotate", &kept)
+                .unwrap(),
+            None,
+            "a dry run is never the vet of the kept skill"
+        );
+        let nothing = Response::Error {
+            message: String::from("no skill or script is kept"),
+        };
+        assert_eq!(vet_dry_run(Err(nothing.clone())).await.unwrap(), nothing);
+    }
+
+    /// A kept skill of the assistant or the council takes the vet of its
+    /// accepted draft, whose use declares more than the kept text. A
+    /// skill of the owner takes only the vet of its own digest.
+    #[test]
+    fn an_accepted_draft_lends_its_vet_to_the_skill_of_its_author() {
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let draft = stores
+            .add_skill_draft(
+                "k",
+                "deploy",
+                "Ship.",
+                "1. Build.",
+                littleguy_stores::skill_drafts::DraftEvals::NONE,
+                1,
+            )
+            .unwrap();
+        stores
+            .add_vet(&littleguy_stores::skill_vets::NewVet {
+                subject: littleguy_stores::skill_vets::SKILL,
+                name: "deploy",
+                draft: Some(draft),
+                digest: "draft digest",
+                verdict: "note",
+                ops: "[]",
+                note: None,
+                prompt: crate::skill_vet::PROMPT,
+                model: "m",
+                usage: None,
+                at_ms: 1,
+            })
+            .unwrap();
+        assert!(stores.accept_skill_draft(draft, 2).unwrap());
+        let kept = |author: &str| {
+            let skill = skills::Skill {
+                name: String::from("deploy"),
+                description: String::from("Ship."),
+                body: String::from("1. Build."),
+                author: Some(author.to_owned()),
+                category: None,
+                path: PathBuf::from("deploy/SKILL.md"),
+            };
+            kept_skill_vet(&stores, &skill)
+                .unwrap()
+                .map(|vet| vet.verdict)
+        };
+        assert_eq!(kept(ASSISTANT_AUTHOR).as_deref(), Some("note"));
+        assert_eq!(kept(COUNCIL_AUTHOR).as_deref(), Some("note"));
+        assert_eq!(kept(OWNER_AUTHOR), None);
+    }
+
+    /// The dry run of a kept skill of the assistant reads the declared use
+    /// of its accepted draft, and the kept text as it is now.
+    #[test]
+    fn a_dry_run_keeps_the_declared_use_of_the_accepted_draft() {
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let evals = littleguy_stores::skill_drafts::DraftEvals {
+            null_hypothesis: "I shipped by hand.",
+            evals: r#"[{"task":"t","checks":[{"contains":"x"}]}]"#,
+        };
+        let draft = stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals, 1)
+            .unwrap();
+        assert!(stores.accept_skill_draft(draft, 2).unwrap());
+        let subject = |author: &str| {
+            let skill = skills::Skill {
+                name: String::from("deploy"),
+                description: String::from("Ship."),
+                body: String::from("1. Build.\n2. Push."),
+                author: Some(author.to_owned()),
+                category: None,
+                path: PathBuf::from("deploy/SKILL.md"),
+            };
+            kept_skill_subject(&stores, &skill).unwrap()
+        };
+        let drafted = subject(ASSISTANT_AUTHOR);
+        assert!(
+            drafted
+                .declared_use
+                .ends_with("Before it: I shipped by hand.")
+        );
+        assert!(
+            drafted.text.ends_with("2. Push."),
+            "the kept text is the one vetted"
+        );
+        let owned = subject(OWNER_AUTHOR);
+        assert_eq!(owned.declared_use, "Skill deploy: Ship.");
+        assert_eq!(owned.text, drafted.text);
+    }
 
     /// A shelf of `count` skills named `s0`, `s1`, and so on.
     fn shelf(count: usize) -> skills::Shelf {
@@ -1135,7 +2198,6 @@ mod tests {
     /// validation of the text that it replaces.
     #[test]
     fn an_owner_replace_drops_the_validation() -> Result<()> {
-        use anyhow::Context as _;
         let stores = littleguy_stores::SqliteStores::open_in_memory()?;
         let evals = littleguy_stores::skill_drafts::DraftEvals {
             null_hypothesis: "I shipped by hand.",
@@ -1262,9 +2324,9 @@ mod tests {
     #[test]
     fn a_flag_refusal_names_each_flag_left() {
         let flags = [String::from("reads_secret@3"), String::from("sends_out@4")];
-        let refused = flag_refusal(7, &flags, &flags[..1]).unwrap();
+        let refused = flag_refusal("draft 7", &flags, &flags[..1]).unwrap();
         assert!(refused.contains("sends_out@4") && !refused.contains("reads_secret@3"));
-        assert_eq!(flag_refusal(7, &flags, &flags), None);
+        assert_eq!(flag_refusal("draft 7", &flags, &flags), None);
     }
 
     #[test]

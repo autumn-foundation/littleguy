@@ -59,8 +59,32 @@ pub(super) struct Kit {
     /// `a-skill-is-vetted-for-its-use`).
     #[cfg(feature = "skills")]
     pub(super) vet: Arc<dyn AgentModel>,
+    /// The model that writes task skills (ADR
+    /// `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    pub(super) writer_model: Arc<dyn AgentModel>,
+    /// The writer of task skills, with `[skills] mode = "metaskill"`. Each
+    /// assembly sets it.
+    #[cfg(feature = "skills")]
+    pub(super) task_writer: Option<crate::task_skill::Writer>,
+    /// The block of the task skill of the message that the daemon sends
+    /// next, under the gate line. The send takes it.
+    #[cfg(feature = "skills")]
+    pub(super) task_block: Option<String>,
+    /// Whether each message op gets a task skill, with no gate to ask. The
+    /// trials of an edit of the metaskill set it, so each trial writes its
+    /// own task skill (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    pub(super) task_always: bool,
+    /// The task skills of the message op that runs now. The op settles
+    /// them when it ends.
+    #[cfg(feature = "skills")]
+    pub(super) task_op: Option<super::task_skills::TaskOp>,
     /// The runtime of the `run_code` tool, started at start.
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
+    /// The host toolchains of `[sandbox]` at start. A reload compares
+    /// them with the host now (issue #268).
+    pub(super) toolchains: crate::sandbox::ToolchainWatch,
     /// The tools of the MCP servers, started at start.
     pub(super) mcp: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
     /// The Google API of the owner.
@@ -76,6 +100,9 @@ pub(super) struct Kit {
     /// The patches of `[patches]`, rebuilt at each assembly (ADR 0042).
     #[cfg(feature = "patches")]
     pub(super) patches: Option<Arc<crate::patches::Patches>>,
+    /// `$HOME`. A reload expands `~` in a folder of the config to it (ADR
+    /// `folders-the-config-names`).
+    pub(super) home: Option<PathBuf>,
     /// The folder of the config file, where a relative `[projects] dir`
     /// starts (ADR `coding-in-a-project`).
     #[cfg(feature = "projects")]
@@ -84,6 +111,13 @@ pub(super) struct Kit {
     /// each assembly and when the daemon learns its config folder.
     #[cfg(feature = "projects")]
     pub(super) projects_dir: crate::projects::Dir,
+    /// The project tools of the last assembly. The owner requests of the
+    /// mutant gate read them.
+    #[cfg(feature = "mutants")]
+    pub(super) projects: Option<Arc<crate::projects::Projects>>,
+    /// The link to the mutant runner (ADR `a-test-proves-its-kills`).
+    #[cfg(feature = "mutants")]
+    pub(super) mutants: crate::mutants::Link,
     /// The sandbox of the saved scripts, started at start (ADR 0046).
     #[cfg(feature = "scripts")]
     pub(super) scripts_runtime: Option<std::sync::Arc<autumn_harvest::sandbox::SandboxRuntime>>,
@@ -129,6 +163,12 @@ pub(super) struct Kit {
     pub(super) window: Option<crate::window::Window>,
     /// The config file that a reload reads. `None` refuses a reload.
     pub(super) file: Option<PathBuf>,
+    /// The owner when the config file names none: `$USER` at start.
+    pub(super) default_owner: Option<String>,
+    /// The config folder, when it is not the folder of `file`. For the text
+    /// of `LG_CONFIG_TOML`, it is the data folder (issue #163). A reload
+    /// and the build sweep read it.
+    pub(super) folder: Option<PathBuf>,
     /// How often the daemon looks at the config file.
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
@@ -231,6 +271,17 @@ impl Kit {
         crate::recall::Filter::new(config.memory.recall_floor, gate).logged(self.stores.clone())
     }
 
+    /// `merge`, with [`crate::sandbox::NEW_TOOLCHAIN`] when the host now
+    /// gives a different toolchain from the one at start. The sandbox
+    /// keeps the toolchains of the start (ADR 0018), so the owner must
+    /// restart (issue #268).
+    fn with_new_toolchain(&self, mut merge: Merge) -> Merge {
+        if self.toolchains.changed() {
+            merge.restart_in("sandbox", crate::sandbox::NEW_TOOLCHAIN);
+        }
+        merge
+    }
+
     /// The memory store. It opens at the first call.
     pub(super) fn stores(&mut self) -> Result<Arc<SqliteStores>> {
         if let Some(stores) = &self.stores {
@@ -287,6 +338,16 @@ impl Kit {
         ));
         #[cfg(feature = "skill-catalog")]
         let tools = tools.with(self.skill_catalog_tool(config));
+        // The writer of task skills lists every other tool (ADR
+        // `a-metaskill-writes-the-skill`).
+        #[cfg(feature = "skills")]
+        let tools = {
+            let tools = tools.with(self.task_skill_tool(config)?);
+            if let Some(writer) = &self.task_writer {
+                writer.set_tools(crate::task_skill::listed(tools.all()));
+            }
+            tools
+        };
         tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
@@ -305,12 +366,49 @@ impl Kit {
             .then(|| crate::skill_catalog::tool(&self.skills_dir))
     }
 
+    /// The writer of task skills with `[skills] mode = "metaskill"`,
+    /// `write_task_skill` when no gate can ask whether a message is a task
+    /// with steps, and `propose_metaskill_edit` (ADR
+    /// `a-metaskill-writes-the-skill`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(feature = "skills")]
+    fn task_skill_tool(
+        &mut self,
+        config: &Config,
+    ) -> Result<Vec<Arc<dyn autumn_harvest_agent::Tool>>> {
+        self.task_writer = None;
+        if config.skills.mode != littleguy_core::config::SkillMode::Metaskill {
+            return Ok(Vec::new());
+        }
+        let stores = self.stores()?;
+        let writer = crate::task_skill::Writer::new(
+            Arc::clone(&self.writer_model),
+            Arc::clone(&stores),
+            self.skills_dir.clone(),
+        );
+        self.task_writer = Some(writer.clone());
+        // A trial writes the task skill before its op, and it measures the
+        // metaskill, so it neither writes nor edits one by a tool.
+        if self.task_always {
+            return Ok(Vec::new());
+        }
+        let mut tools = vec![crate::metaskill::edit::tool(&stores, &self.skills_dir)];
+        if !gate_asks_procedure(config, &self.keys) {
+            tools.push(crate::task_skill::tool(&writer));
+        }
+        Ok(tools)
+    }
+
     /// Shares with the skill tools the consolidation of `config` and the
     /// tool calls of the run that drafts (ADR
     /// `skills-consolidate-before-accept`).
     #[cfg(feature = "skills")]
     fn share_skill_context(&self, config: &Config) {
         self.skills_dir.set_consolidate(config.skills.consolidate);
+        self.skills_dir.set_mode(config.skills.mode);
         #[cfg(feature = "self-debug")]
         {
             let traces = std::sync::Arc::clone(self.live.traces());
@@ -495,7 +593,19 @@ impl Kit {
     /// The projects of `config`, when it has a `[projects]` section, San
     /// Mateo calls its remote, and the token of the remote names an agent.
     #[cfg(feature = "projects")]
-    fn projects_of(&self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
+    #[cfg_attr(
+        not(feature = "mutants"),
+        expect(
+            clippy::needless_pass_by_ref_mut,
+            reason = "a build with the mutant gate writes the kit"
+        )
+    )]
+    fn projects_of(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
+        #[cfg(feature = "mutants")]
+        {
+            self.projects = None;
+            self.mutants.update(None);
+        }
         let section = config.projects.as_ref()?;
         let Some((api, _)) = &self.api else {
             tracing::warn!("the project tools are off: San Mateo did not start");
@@ -518,11 +628,59 @@ impl Kit {
         if projects.is_none() {
             tracing::warn!("the project tools are off: the token of the remote names no agent");
         }
+        #[cfg(feature = "mutants")]
+        return self.with_mutant_gate(config, projects);
+        #[cfg(not(feature = "mutants"))]
         projects.map(Arc::new)
+    }
+
+    /// Gives `projects` the mutant gate when `[projects.mutants]` is on and
+    /// `[sandbox]` runs on the `host` backend. Only that backend binds the
+    /// arm folder read-write today. Sends the runner the new settings.
+    #[cfg(feature = "mutants")]
+    fn with_mutant_gate(
+        &mut self,
+        config: &Config,
+        projects: Option<crate::projects::Projects>,
+    ) -> Option<Arc<crate::projects::Projects>> {
+        let on = config
+            .projects
+            .as_ref()
+            .is_some_and(|section| section.mutants.on);
+        let mut settings = None;
+        let projects = match (projects, mutant_sandbox(config)) {
+            (Some(projects), Some(sandbox)) if on => match self.stores() {
+                Ok(stores) => {
+                    let projects = Arc::new(projects.with_gate(self.mutants.gate(stores)));
+                    settings = Some(crate::mutants::Settings {
+                        projects: Arc::clone(&projects),
+                        tool: Arc::new(crate::mutants::CargoMutants {
+                            sandbox: sandbox.clone(),
+                            secrets: config.secret_vars(),
+                        }),
+                    });
+                    Some(projects)
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "the mutant gate is off");
+                    Some(Arc::new(projects))
+                }
+            },
+            (Some(projects), None) if on => {
+                tracing::info!("the mutant gate is off: it runs only on the host backend");
+                Some(Arc::new(projects))
+            }
+            (projects, _) => projects.map(Arc::new),
+        };
+        self.mutants.update(settings);
+        self.projects.clone_from(&projects);
+        projects
     }
 
     /// Points the folder of the checkouts at `[projects] dir`, from the
     /// folder of the config file when it is relative.
+    /// `Config::expand_folders` already joins a relative `dir` when a
+    /// config folder exists.
     #[cfg(feature = "projects")]
     pub(super) fn set_projects_dir(&self, config: &Config) {
         let Some(section) = &config.projects else {
@@ -707,6 +865,7 @@ impl Kit {
             host: crate::sandbox::host_dir(config.sandbox.as_ref()),
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
+            preapproved: Arc::clone(self.untrusted.preapproved()),
         }
     }
 
@@ -716,10 +875,7 @@ impl Kit {
         expect(clippy::unused_self, reason = "AletheiaDB keeps its limits in self")
     )]
     fn set_limits(&self, config: &Config, stores: Option<&Arc<SqliteStores>>) -> Result<()> {
-        let limits = [
-            ("memory", config.memory.memory_chars),
-            ("user", config.memory.user_chars),
-        ];
+        let limits = config.memory.block_sizes();
         if let Some(stores) = stores {
             stores.set_limits(&limits)?;
         }
@@ -797,7 +953,7 @@ impl Kit {
         let approvals = stores.clone().filter(|_| asks);
         let calls = stores
             .clone()
-            .and_then(|log| crate::ticks::TickCalls::new(&config.tools.tick_calls, log));
+            .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
         let guard = approvals
             .clone()
             .map(|stores| self.guard(config, stores, flow, runtime, always));
@@ -847,7 +1003,9 @@ impl Kit {
                 runs: self.presence.clone(),
                 mark: Arc::clone(&self.untrusted),
                 colleague: Arc::clone(self.untrusted.colleague()),
+                preapproved: Arc::clone(self.untrusted.preapproved()),
                 tick_calls: calls,
+                grants: config.permissions.clone(),
                 project_ticks: crate::ticks::ProjectTicks::of_config(config),
             },
         );
@@ -872,6 +1030,34 @@ impl Kit {
             refine,
         })
     }
+}
+
+/// The `[sandbox]` that the mutant runner runs on: only one on the `host`
+/// backend. The other backends cannot bind the arm folder read-write yet.
+#[cfg(feature = "mutants")]
+pub(super) fn mutant_sandbox(config: &Config) -> Option<&littleguy_core::SandboxConfig> {
+    config
+        .sandbox
+        .as_ref()
+        .filter(|sandbox| matches!(sandbox.backend, littleguy_core::SandboxBackend::Host { .. }))
+}
+
+/// Whether the gate of `config` asks whether a message is a task with
+/// steps. Only a gate that asks coarse questions does (ADR
+/// `a-metaskill-writes-the-skill`).
+#[cfg(all(feature = "skills", feature = "gate"))]
+fn gate_asks_procedure(config: &Config, keys: &crate::house_keys::HouseKeys) -> bool {
+    config
+        .gate
+        .as_ref()
+        .and_then(|gate| crate::gate::build(gate, |name| keys.get(name)))
+        .is_some_and(|gate| gate.coarse())
+}
+
+/// A build with no gate asks nothing.
+#[cfg(all(feature = "skills", not(feature = "gate")))]
+const fn gate_asks_procedure(_config: &Config, _keys: &crate::house_keys::HouseKeys) -> bool {
+    false
 }
 
 /// A context gate and the name and summary of each catalog tool.
@@ -926,7 +1112,7 @@ fn needs_stores(config: &Config, asks: bool) -> bool {
         || config.brief.is_some()
         || asks
         || config.tools.plans
-        || !config.tools.tick_calls.is_empty()
+        || !config.permissions.caps.is_empty()
         || config.model.batches()
 }
 
@@ -1043,10 +1229,45 @@ impl Daemon {
         &self.kit.config
     }
 
-    /// Sets the config file that a reload reads.
+    /// Sets the config file that a reload reads, and the owner when the
+    /// file names none.
     #[must_use]
-    pub fn with_config_file(mut self, file: PathBuf) -> Self {
+    pub fn with_config_file(mut self, file: PathBuf, default_owner: Option<String>) -> Self {
         self.kit.file = Some(file);
+        self.kit.default_owner = default_owner;
+        self
+    }
+
+    /// Sets the host toolchains of the start, for a test.
+    #[cfg(all(test, feature = "sandbox", target_os = "linux"))]
+    #[must_use]
+    pub fn with_toolchains(mut self, toolchains: crate::sandbox::ToolchainWatch) -> Self {
+        self.kit.toolchains = toolchains;
+        self
+    }
+
+    /// Sets the config folder. A relative path of the config starts there.
+    #[must_use]
+    pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
+        self.kit.folder = Some(dir);
+        self
+    }
+
+    /// The config folder: the folder that the start set, else the folder
+    /// of the config file.
+    #[must_use]
+    pub fn config_dir(&self) -> Option<&Path> {
+        self.kit
+            .folder
+            .as_deref()
+            .or_else(|| self.config_file().and_then(Path::parent))
+    }
+
+    /// Sets `$HOME`. A reload expands `~` in a folder of the config to it
+    /// (ADR `folders-the-config-names`).
+    #[must_use]
+    pub fn with_home(mut self, home: Option<PathBuf>) -> Self {
+        self.kit.home = home;
         self
     }
 
@@ -1079,7 +1300,13 @@ impl Daemon {
             .context("this daemon runs without a config file, so it cannot reload one")?;
         let text = std::fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
-        let next = Config::parse(&text).with_context(|| format!("reading {}", file.display()))?;
+        let mut next = Config::parse_with_owner(&text, self.kit.default_owner.as_deref())
+            .with_context(|| format!("reading {}", file.display()))?;
+        // The config folder, not the folder of the file: for the text of
+        // `LG_CONFIG_TOML`, the file is beside the database (issue #163).
+        let folder = self.config_dir().map(crate::paths::absolute_folder);
+        next.expand_folders(folder.as_deref(), self.kit.home.as_deref())
+            .with_context(|| format!("reading {}", file.display()))?;
         // The eval trials read the text that this reload accepts, never the
         // file as it is later (ADR `a-skill-proves-its-gain`).
         #[cfg(feature = "skills")]
@@ -1101,9 +1328,10 @@ impl Daemon {
     /// brief schedule. Nothing changes then.
     pub fn reload(&mut self, next: Config) -> Result<Merge> {
         let merge = merge(&self.kit.config, next);
+        let merge = self.kit.with_new_toolchain(merge);
         if merge.is_empty() {
             if !merge.restart.is_empty() {
-                tracing::warn!(restart = ?merge.restart, "these sections apply at the next start");
+                tracing::warn!(restart = ?merge.restart, "these parts apply at the next start");
             }
             return Ok(merge);
         }
@@ -1113,12 +1341,16 @@ impl Daemon {
         crate::memory::schedule(&mut self.rt, &config.memory)?;
         sqlite::register(&mut self.rt, Arc::new(built.harness));
         // New code can block a run in a new place, so the next tick drives.
+        // A new assistant makes the kept list name the wrong run.
         self.quiet = None;
+        self.listed = None;
         self.routing = table;
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out
         // does not go out again. A plan that went away turns the timer off.
-        if config.brief != self.kit.config.brief || config.heartbeat != self.kit.config.heartbeat {
+        let plan_changed =
+            config.brief != self.kit.config.brief || config.heartbeat != self.kit.config.heartbeat;
+        if plan_changed {
             // A reflection that did not run yet survives the new plan, also
             // when it is armed.
             #[cfg(feature = "reflection")]
@@ -1129,8 +1361,12 @@ impl Daemon {
                 self.plan(planned);
             }
             self.disarm = self.wake.is_none();
-            // The new plan reads the booked wakes again.
-            #[cfg(feature = "followups")]
+        }
+        // A new plan reads the booked wakes again. A change to `[tools]
+        // plans` also reads them, because the plan holds a booked wake
+        // only with plans on.
+        #[cfg(feature = "followups")]
+        if plan_changed || config.tools.plans != self.kit.config.tools.plans {
             self.kit
                 .wake_links
                 .changed
@@ -1236,7 +1472,7 @@ pub(super) async fn reload_job(
             .kit
             .file
             .as_deref()
-            .map(Config::load)
+            .map(|file| Config::load_with_owner(file, daemon.kit.default_owner.as_deref()))
             .transpose()
             .ok()
             .flatten();

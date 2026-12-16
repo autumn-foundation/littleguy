@@ -264,7 +264,7 @@ async fn a_reload_changes_a_reply_route_in_place() {
     let config = Config::load(&file).unwrap();
     let daemon = Daemon::open(&db, &config, Arc::new(OfflineModel::new()), UID, false)
         .unwrap()
-        .with_config_file(file.clone());
+        .with_config_file(file.clone(), None);
     let serving = Serving::start_daemon(&db, &config, daemon).await;
     let one = call(&serving.producer, "q-1", "hi").await.unwrap();
     assert!(one.contains("One.\n\nhi"), "{one}");
@@ -310,7 +310,7 @@ async fn a_reload_fails_a_waiting_exchange_at_once() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     let serving = Serving::start_daemon(&db, &config, daemon).await;
     // An owner op keeps the job loop busy. The reload and then the ask
     // wait behind it.
@@ -388,28 +388,23 @@ async fn a_sender_that_no_route_names_is_dropped_and_not_kept() {
 #[cfg(feature = "followups")]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_route_is_no_person() {
-    use std::sync::atomic::Ordering;
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("lg.db");
     let config = ask_config(None, read_only(30));
     let mut daemon = Daemon::open(&db, &config, Arc::new(OfflineModel::new()), UID, false).unwrap();
-    let before = daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst);
+    let stores = daemon.kit.stores().unwrap();
     let said = daemon
         .camel_reply(&inbound("camel:ask", "camel:ask:1", "hi"), false)
         .await
         .unwrap();
     assert!(said.is_ok(), "{said:?}");
     assert_eq!(
-        daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst),
-        before,
+        stores.person_mark().unwrap(),
+        None,
         "a route does not start a new chain of wakes"
     );
     daemon.handle_request(UID, request("m-1", "hello")).await;
-    assert_ne!(
-        daemon.kit.wake_links.last_person_ms.load(Ordering::SeqCst),
-        before,
-        "the owner does"
-    );
+    assert!(stores.person_mark().unwrap().is_some(), "the owner does");
 }
 
 /// A failure after the op loses the reply. A redelivery finds the answer

@@ -299,6 +299,21 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
             "approver_set": config.approvals.approver.is_some(),
             "timeout_secs": config.approvals.timeout_secs,
         },
+        // What a run with no one present may do (ADR
+        // `one-permission-model`). Tool names and project names are the
+        // owner's own words, never a secret.
+        "unattended": {
+            "workspace": config.permissions.workspace,
+            "code": config.permissions.code,
+            "tools": config.permissions.tools,
+            "caps": config.permissions.caps,
+            "projects_on": config.projects.as_ref().map(|section| section
+                .projects
+                .iter()
+                .filter(|project| project.unattended)
+                .map(|project| project.name.as_str())
+                .collect::<Vec<_>>()),
+        },
         "sandbox": config.sandbox.as_ref().map(|sandbox| json!({
             "backend": match sandbox.backend {
                 SandboxBackend::Process => "process",
@@ -547,6 +562,35 @@ mod tests {
             summary(&still, &boot(), None)["agent"]["steady_window"],
             false
         );
+    }
+
+    #[test]
+    fn the_summary_shows_durability_and_not_fleet() {
+        let durable = Config::parse(
+            "owner = \"mark\"\n[durability]\nrpo_secs = 45\n\
+             [durability.replica.s3]\nbucket = \"private-bucket\"\n\
+             [durability.ownership]\nurl = \"https://zerg.example/fleet/ownership\"\n\
+             host = \"lg-mark\"\n",
+        )
+        .unwrap();
+        let value = summary(&durable, &boot(), None);
+        assert_eq!(value["durability"]["replica"], "s3");
+        assert_eq!(value["durability"]["rpo_secs"], 45);
+        assert_eq!(value["durability"]["fenced_by_zerg"], true);
+        assert_eq!(value.get("fleet"), None, "the old name is in the summary");
+        let text = value.to_string();
+        for private in ["private-bucket", "zerg.example", "lg-mark"] {
+            assert!(!text.contains(private), "the summary holds {private}");
+        }
+        let folder =
+            Config::parse("owner = \"mark\"\n[durability.replica]\npath = \"/private/r\"\n")
+                .unwrap();
+        let value = summary(&folder, &boot(), None);
+        assert_eq!(value["durability"]["replica"], "folder");
+        assert_eq!(value["durability"]["fenced_by_zerg"], false);
+        assert!(!value.to_string().contains("/private/r"), "no path");
+        let plain = Config::parse("owner = \"mark\"").unwrap();
+        assert_eq!(summary(&plain, &boot(), None)["durability"], Value::Null);
     }
 
     #[test]

@@ -85,7 +85,7 @@ async fn a_reload_stores_the_system_prompt_and_names_the_restart_sections() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     daemon.handle_request(UID, chat("m1")).await;
     assert!(model.last_system().contains("the old prompt"));
 
@@ -121,6 +121,72 @@ async fn a_reload_stores_the_system_prompt_and_names_the_restart_sections() {
     );
 }
 
+/// Issue 268: a reload keeps the sandbox of the start. A new toolchain on
+/// the host waits for a restart, and the reload names it.
+#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_host_toolchain_waits_for_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(
+        &file,
+        "[sandbox]\nbackend = \"process\"\napprove = \"always\"\ntoolchains = [\"rust\"]",
+    );
+    let config = Config::load(&file).unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let rustup = crate::sandbox::FakeRustup::new(home.path());
+    rustup.set_default("stable");
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None)
+    .with_toolchains(rustup.watch(config.sandbox.as_ref()));
+    let unchanged = Response::Reloaded {
+        applied: Vec::new(),
+        restart: Vec::new(),
+        profile: Vec::new(),
+    };
+    assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
+
+    rustup.set_default("1.99.1");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert_eq!(
+        answer,
+        Response::Reloaded {
+            applied: Vec::new(),
+            restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            profile: Vec::new(),
+        }
+    );
+    assert_eq!(daemon.config(), &config);
+
+    // A live section applies at once, and the new toolchain still waits.
+    write(
+        &file,
+        "[sandbox]\nbackend = \"process\"\napprove = \"always\"\ntoolchains = [\"rust\"]\n\
+         [approvals]\ntimeout_secs = 120",
+    );
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert_eq!(
+        answer,
+        Response::Reloaded {
+            applied: vec![String::from("approvals")],
+            restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            profile: Vec::new(),
+        }
+    );
+    assert_eq!(daemon.config().approvals.timeout_secs, 120);
+
+    // With the toolchain of the start again, nothing waits.
+    rustup.set_default("stable");
+    assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bad_file_keeps_the_running_config() {
     let dir = tempfile::tempdir().unwrap();
@@ -135,7 +201,7 @@ async fn a_bad_file_keeps_the_running_config() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     write(&file, "window = 0");
     let answer = daemon.handle_request(UID, Request::Reload).await;
     assert!(
@@ -159,6 +225,89 @@ async fn a_bad_file_keeps_the_running_config() {
         matches!(answer, Response::Error { .. }),
         "a stranger reloaded"
     );
+}
+
+/// Issue 123: a file that names no owner reloads with the default owner of
+/// the start. So the reload reports no owner change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_without_owner_reloads_with_the_default_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, "system = \"You are the old prompt.\"").unwrap();
+    let config = Config::load_with_owner(&file, Some("snag")).unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), Some(String::from("snag")));
+    std::fs::write(&file, "system = \"You are the new prompt.\"").unwrap();
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert_eq!(
+        answer,
+        Response::Reloaded {
+            applied: Vec::new(),
+            restart: Vec::new(),
+            profile: vec![String::from("system")],
+        }
+    );
+    assert_eq!(daemon.config().owner.as_str(), "snag");
+    assert!(daemon.config().system.contains("the new prompt"));
+}
+
+/// A reload keeps the owner of the start. A change of the `owner` key, in
+/// either direction, waits for a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_the_owner_key_waits_for_a_restart() {
+    for (start, next, owner) in [
+        ("system = \"hi\"", "owner = \"mark\"", "snag"),
+        ("owner = \"mark\"", "system = \"hi\"", "mark"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lg.toml");
+        std::fs::write(&file, start).unwrap();
+        let config = Config::load_with_owner(&file, Some("snag")).unwrap();
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &config,
+            Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_config_file(file.clone(), Some(String::from("snag")));
+        std::fs::write(&file, next).unwrap();
+        let merge = daemon.reload_file().unwrap();
+        assert_eq!(merge.restart, ["owner"], "{start} -> {next}");
+        assert_eq!(daemon.config().owner.as_str(), owner);
+    }
+}
+
+/// A daemon that started with no USER cannot reload a file that names no
+/// owner. The error gives the fix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_without_owner_or_user_keeps_the_running_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "");
+    let config = Config::load(&file).unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    std::fs::write(&file, "system = \"hi\"").unwrap();
+    let error = format!("{:#}", daemon.reload_file().unwrap_err());
+    assert!(error.contains("there is no owner"), "{error}");
+    assert!(error.contains("start lg with USER set"), "{error}");
+    assert_eq!(daemon.config(), &config);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -237,7 +386,7 @@ async fn a_new_chat_sender_is_allowed_after_a_reload() {
         true,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     let sender = SenderId::new("discord:123456789012345678").unwrap();
     let channel = littleguy_core::ChannelId::new("discord").unwrap();
     assert!(!daemon.routing.allowed(&channel).any(|s| s == &sender));
@@ -266,7 +415,7 @@ async fn a_reload_turns_the_catalog_off_and_on() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     let last = |model: &Recorder| model.tools.lock().unwrap().last().cloned().unwrap();
     daemon.handle_request(UID, chat("m1")).await;
     let on = last(&model);
@@ -345,7 +494,7 @@ mod camel {
             false,
         )
         .unwrap()
-        .with_config_file(file.clone())
+        .with_config_file(file.clone(), None)
         .with_watch_every(Duration::from_millis(100));
         let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
         let (handle, jobs) = jobs(UID);
@@ -382,6 +531,99 @@ mod camel {
         stop_tx.send(()).unwrap();
         served.await.unwrap().unwrap();
     }
+
+    /// Issue 123: a reload reads a file that names no owner with the
+    /// default owner. A bad route in that file changes nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bad_route_in_a_file_without_owner_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("lg.toml");
+        std::fs::write(&file, "system = \"hi\"").unwrap();
+        let config = Config::load_with_owner(&file, Some("snag")).unwrap();
+        let daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &config,
+            Arc::new(OfflineModel::new()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_config_file(file.clone(), Some(String::from("snag")));
+        let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
+        let (handle, jobs) = jobs(UID);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let served = tokio::spawn(run(daemon, listener, Links::default(), None, jobs, async {
+            let _ = stop_rx.await;
+        }));
+        std::fs::write(&file, "[[camel.route]]\nid = \"bad\"\nfrom = \"nope:x\"").unwrap();
+        let answer = handle.ask(Request::Reload).await.unwrap();
+        // The config must not apply before the routes fail.
+        let Response::Error { message } = answer else {
+            panic!("a bad route applied: {answer:?}");
+        };
+        assert!(!message.contains("the config applied"), "{message}");
+        std::fs::write(&file, "system = \"new\"").unwrap();
+        let answer = handle.ask(Request::Reload).await.unwrap();
+        assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+        stop_tx.send(()).unwrap();
+        served.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_places_the_folders_of_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, "owner = \"mark\"").unwrap();
+    let config = Config::load(&file).unwrap();
+    let open = |home: Option<PathBuf>| {
+        Daemon::open(
+            &dir.path().join(format!("lg-{}.db", home.is_some())),
+            &config,
+            Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_home(home)
+        .with_config_file(file.clone(), None)
+    };
+    let mut daemon = open(Some(PathBuf::from("/home/mark")));
+    std::fs::write(
+        &file,
+        "owner = \"mark\"\n[skills]\ndir = \"~/notes/skills\"",
+    )
+    .unwrap();
+    daemon.reload_file().unwrap();
+    assert_eq!(
+        daemon.config().skills.dir,
+        Some(PathBuf::from("/home/mark/notes/skills"))
+    );
+    std::fs::write(&file, "owner = \"mark\"\n[skills]\ndir = \"skills\"").unwrap();
+    daemon.reload_file().unwrap();
+    assert_eq!(daemon.config().skills.dir, Some(dir.path().join("skills")));
+    // With no HOME, a reload to `~` fails, and the old config runs on.
+    let mut homeless = open(None);
+    std::fs::write(
+        &file,
+        "owner = \"mark\"\n[skills]\ndir = \"~/notes/skills\"",
+    )
+    .unwrap();
+    let error = homeless.reload_file().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("[skills] dir starts with `~`"),
+        "{error:#}"
+    );
+    assert_eq!(homeless.config().skills.dir, None);
+    // A daemon with its own config folder places a relative folder there,
+    // not beside the file (issue #163).
+    let data = dir.path().join("data");
+    // The first daemon holds its database. It goes first.
+    drop(daemon);
+    let mut placed = open(Some(PathBuf::from("/home/mark"))).with_config_dir(data.clone());
+    std::fs::write(&file, "owner = \"mark\"\n[skills]\ndir = \"skills\"").unwrap();
+    placed.reload_file().unwrap();
+    assert_eq!(placed.config().skills.dir, Some(data.join("skills")));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -400,7 +642,7 @@ async fn a_reload_keeps_the_durability_that_runs_until_a_restart() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     std::fs::write(
         &file,
         "owner = \"mark\"\nsystem = \"New.\"\n[durability.replica]\npath = \"/elsewhere\"",
@@ -438,7 +680,7 @@ async fn the_owner_profile_reaches_the_model_and_a_reload_changes_it() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     daemon.handle_request(UID, chat("m1")).await;
     let first = model.last_system();
     // The profile comes first, ahead of the system prompt (ADR 0066).
@@ -637,4 +879,127 @@ async fn a_server_tool_leaves_the_tool_list_as_it_is() {
     let before = sent_names(&example(), Vec::new()).await;
     let after = sent_names(&example(), vec![Arc::new(tool)]).await;
     assert_eq!(before, after);
+}
+
+/// Issue 237: the daemon arms a booked wake only with `[tools] plans`. A
+/// reload that turns plans off takes the wake off the timer, and a
+/// heartbeat does not mark it done. The wake stays pending, and a reload
+/// that turns plans on arms it again.
+#[cfg(all(
+    feature = "followups",
+    feature = "heartbeat",
+    any(feature = "discord", feature = "sandbox", feature = "clock")
+))]
+#[tokio::test(flavor = "multi_thread")]
+async fn plans_off_after_a_reload_leaves_the_booked_wakes_alone() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    use crate::wake::Kind;
+
+    const MINUTE: i64 = 60_000;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let beat = "[memory]\nenabled = false\n[heartbeat]\nevery_minutes = 60\n";
+    write(&file, beat);
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default());
+    let start = Timestamp::now().as_millisecond();
+    let clock = Arc::new(AtomicI64::new(start));
+    let hand = Arc::clone(&clock);
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_clock(move || Timestamp::from_millisecond(hand.load(Ordering::SeqCst)).unwrap())
+    .with_config_file(file.clone(), None);
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let at_ms = start + 10 * MINUTE;
+    stores
+        .add_wake("w-1", at_ms, "check the deploy", start)
+        .unwrap();
+    daemon.tick().await.unwrap();
+    let armed = |daemon: &Daemon| daemon.wake.as_ref().and_then(Wake::armed_at);
+    assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Followup));
+
+    // Plans off: the heartbeat takes the timer.
+    write(&file, &format!("{beat}[tools]\nplans = false\n"));
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
+    daemon.tick().await.unwrap();
+    assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Heartbeat));
+
+    // The heartbeat runs after the time of the wake. The wake stays.
+    let (beat_at, _) = armed(&daemon).unwrap();
+    clock.store(beat_at.as_millisecond() + 1_000, Ordering::SeqCst);
+    let before = model.systems.lock().unwrap().len();
+    for _ in 0..100 {
+        daemon.tick().await.unwrap();
+        if model.systems.lock().unwrap().len() > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        model.systems.lock().unwrap().len() > before,
+        "no heartbeat ran"
+    );
+    // The daemon sees that the beat ran, and arms the next beat.
+    let next_beat = |daemon: &Daemon| armed(daemon).is_some_and(|(at, _)| at > beat_at);
+    for _ in 0..100 {
+        daemon.tick().await.unwrap();
+        if next_beat(&daemon) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(next_beat(&daemon), "the daemon did not see the beat run");
+    let pending = stores.pending_wakes().unwrap();
+    assert_eq!(pending.len(), 1, "a heartbeat with plans off ends no wake");
+
+    // Plans on again: the wake that waits arms the timer.
+    write(&file, beat);
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
+    daemon.tick().await.unwrap();
+    assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Followup));
+}
+
+/// Issue 237: with no brief and no heartbeat, a booked wake alone sets the
+/// engine timer. A reload that turns plans off stops the timer.
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn plans_off_with_nothing_else_planned_stops_the_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let quiet = "[memory]\nenabled = false\n";
+    write(&file, quiet);
+    let config = Config::load(&file).unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Recorder::default()) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    let now = Timestamp::now().as_millisecond();
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    stores
+        .add_wake("w-1", now + 600_000, "check the deploy", now)
+        .unwrap();
+    daemon.tick().await.unwrap();
+    assert!(daemon.next_wake_ms().is_some(), "the wake sets the timer");
+
+    write(&file, &format!("{quiet}[tools]\nplans = false\n"));
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
+    daemon.tick().await.unwrap();
+    assert_eq!(daemon.wake.as_ref().and_then(Wake::armed_at), None);
+    assert_eq!(daemon.next_wake_ms(), None, "the timer stops");
+    assert_eq!(stores.pending_wakes().unwrap().len(), 1, "the wake stays");
 }

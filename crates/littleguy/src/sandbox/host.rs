@@ -110,7 +110,8 @@ static LIVE: Live = Live::new();
 /// Stops each call of the host backend that runs now in this process, and
 /// refuses each call after it. Each process group of a call dies, and each
 /// scratch folder goes. `lg run` calls it when it cuts a task and ends
-/// the process at once, where no drop runs.
+/// the process at once, where no drop runs. `lg serve` calls it when its
+/// daemon stops, so no job outlives the daemon.
 pub fn close() {
     LIVE.close();
 }
@@ -738,16 +739,22 @@ fn collect_outputs(work_dir: &Path, plan: &ExecPlan) -> (Vec<OutputFile>, Vec<Sk
                     content,
                 });
             }
-            Err(mut reason) => {
-                reason.truncate(MAX_SKIP_REASON_BYTES);
+            Err(reason) => {
                 skipped.push(SkippedOutput {
                     path: path.clone(),
-                    reason,
+                    reason: cut_reason(reason),
                 });
             }
         }
     }
     (outputs, skipped)
+}
+
+/// `reason`, cut to the byte limit of the engine. The cut never splits a
+/// character (issue #391).
+fn cut_reason(mut reason: String) -> String {
+    littleguy_core::byte_cut::cut(&mut reason, MAX_SKIP_REASON_BYTES);
+    reason
 }
 
 /// Reads one output file of at most `max` bytes, or says why not. A

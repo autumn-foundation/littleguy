@@ -11,15 +11,23 @@ use std::process::ExitCode;
 use smop::prelude::*;
 
 mod ablation;
+mod chains;
+mod clones;
 mod container;
+mod deps;
+mod drift;
 mod features;
+mod labels;
 mod mirror;
 mod onramp;
 mod profile;
+mod proof_table;
 mod release;
+mod reruns;
 mod roadmap;
 mod runner;
 mod sql;
+mod store_seam;
 mod verus;
 
 /// Repository automation for littleguy.
@@ -48,11 +56,12 @@ enum Command {
     Verus,
     /// Check that each Verus mirror body matches the Rust kernel that it
     /// mirrors. `cargo xtask verus` proves the mirror; this checks that the
-    /// mirror is the kernel.
+    /// mirror is the kernel. Then check that `formal/verus/README.md` lists
+    /// each proof.
     Mirror,
     /// Run clippy on each crate with no features, each feature alone and
     /// all features, then its tests with no features.
-    Features,
+    Features(FeaturesArgs),
     /// Check that `docs/features.md` matches the manifests.
     FeatureDocs(FeatureDocsArgs),
     /// Check that `docs/config/lg-config.schema.json` matches the config
@@ -61,12 +70,17 @@ enum Command {
     /// Build the image of `compose.yaml` and check that its container can
     /// run code. Needs docker. CI does not run it.
     Container,
-    /// Run fmt, the feature docs check, the roadmap check, clippy and
-    /// test, in that order. The pre-push gate.
+    /// Run fmt and every repository check, then clippy and test. The
+    /// pre-push gate.
     Ci,
     /// Check the roadmap entries and the ADR names, then print the roadmap
     /// table from `docs/roadmap/`.
     Roadmap,
+    /// Check that each `LG_` environment variable that the docs name is in
+    /// the code. A page that names a dropped variable fails.
+    Drift,
+    /// Check that no list of `README.md` repeats a bullet label.
+    Labels,
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
@@ -89,6 +103,18 @@ enum Command {
     /// owner pays for it, so it stops at the cost estimate until `--yes`.
     /// CI does not run it.
     HarnessAblation(ablation::AblationArgs),
+    /// Print the dependency ledger of `Cargo.lock`: the packages, their
+    /// sources, and each crate locked at more than one version. A change
+    /// to the graph states it before and after.
+    Deps,
+    /// Build the test binaries once and run each of them N times, in order
+    /// or shuffled, and report each test that failed with its rate and the
+    /// place of each panic. It never retries. CI does not run it.
+    Reruns(reruns::RerunsArgs),
+    /// Report the runs of tokens that repeat across the Rust sources,
+    /// ranked by duplicated mass. A refactor that merges copies cites it.
+    /// CI does not run it.
+    Clones(clones::ClonesArgs),
 }
 
 /// The runs of `cargo xtask profile`.
@@ -109,6 +135,15 @@ enum Runner {
     /// Let an unprivileged process make a user namespace, for the private
     /// files of the sandbox (ADR 0064).
     AllowUserns,
+}
+
+/// Arguments of `cargo xtask features`.
+#[derive(Debug, Args)]
+struct FeaturesArgs {
+    /// Run only part K of N of the jobs, such as `2/3`. CI runs each part
+    /// in a job of its own. With no shard, every job runs.
+    #[arg(long, default_value = "1/1")]
+    shard: features::Shard,
 }
 
 /// Arguments of `cargo xtask feature-docs` and `cargo xtask config-schema`.
@@ -229,7 +264,18 @@ const fn dist_args() -> [&'static str; 11] {
 /// it runs it (zerg ADR 0009).
 fn dist() -> Result<()> {
     let root = repo_root();
-    cargo(&dist_args())?;
+    // The binary names its commit on each span, so the index of an owner
+    // finds the code that ran (zerg ADR `runtime-in-the-index`).
+    let revision = sh::cmd("git")
+        .args(["rev-parse", "HEAD"])
+        .dir(&root)
+        .output()?;
+    sh::cargo()
+        .args(dist_args())
+        .dir(&root)
+        .env("LG_GIT_REVISION", revision.trim())
+        .echo()
+        .run()?;
     let out = root.join("dist");
     fs::create_dir_all(&out)?;
     let name = dist_name();
@@ -356,8 +402,13 @@ fn run(command: &Command) -> Result<()> {
         Command::Test => test(),
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
-        Command::Mirror => mirror::check(&repo_root()),
-        Command::Features => features::check(&repo_root()),
+        Command::Mirror => {
+            // Run both checks, so that one failure does not hide the other.
+            let bodies = mirror::check(&repo_root());
+            let table = proof_table::check(&repo_root());
+            bodies.and(table)
+        }
+        Command::Features(args) => features::check(&repo_root(), args.shard),
         Command::FeatureDocs(args) => features::docs(&repo_root(), args.write),
         Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),
@@ -368,13 +419,23 @@ fn run(command: &Command) -> Result<()> {
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
+        Command::Deps => deps::print(&repo_root()),
+        Command::Drift => drift::check(&repo_root()),
+        Command::Labels => labels::check(&repo_root()),
         Command::HarnessAblation(args) => ablation::run(args),
+        Command::Reruns(args) => reruns::run(&repo_root(), args),
+        Command::Clones(args) => clones::run(&repo_root(), args),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {
             fmt()?;
             features::docs(&repo_root(), false)?;
             roadmap::check(&repo_root())?;
+            drift::check(&repo_root())?;
+            labels::check(&repo_root())?;
             mirror::check(&repo_root())?;
+            proof_table::check(&repo_root())?;
+            store_seam::check(&repo_root())?;
+            chains::check(&repo_root())?;
             clippy()?;
             test()
         }
@@ -451,6 +512,8 @@ mod tests {
             "config-schema",
             "container",
             "roadmap",
+            "drift",
+            "labels",
             "onramp",
             "dist-acp",
         ] {

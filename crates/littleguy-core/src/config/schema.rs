@@ -10,6 +10,11 @@
 //! reads. A test parses a config with every default written out, and one
 //! with none, and checks that the two configs are equal. A wrong default
 //! fails that test.
+//!
+//! When the parse bounds a number key, its raw field sets the same bound
+//! with `schemars(range)`. A test writes each bound into a config. The
+//! parse must take the bound and refuse one step past it. So a form never
+//! offers a number that `lg` refuses (issue 171).
 
 use autumn_harvest_agent::ToolEffect;
 use schemars::{Schema, SchemaGenerator, json_schema};
@@ -36,7 +41,7 @@ pub(super) fn tool_effect(_: &mut SchemaGenerator) -> Schema {
         .iter()
         .map(|effect| effect.as_str())
         .collect();
-    json_schema!({ "type": ["string", "null"], "enum": names })
+    json_schema!({ "type": "string", "enum": names })
 }
 
 /// A default value: the key path from the root, and its value.
@@ -97,8 +102,6 @@ fn defaults() -> Vec<KeyValue> {
         (&["tools", "runs"], json!(tools.runs)),
         (&["tools", "plans"], json!(tools.plans)),
         (&["tools", "fetch_max_chars"], json!(tools.fetch_max_chars)),
-        (&["tools", "tick_writes"], json!(tools.tick_writes)),
-        (&["tools", "tick_calls"], json!(tools.tick_calls)),
         (&["tools", "catalog_keep"], json!(tools.catalog_keep)),
         (&["sandbox", "network"], json!(false)),
         (&["sandbox", "approve"], json!(SandboxApprove::default())),
@@ -111,7 +114,7 @@ fn defaults() -> Vec<KeyValue> {
         (&["flow", "recheck"], json!(FlowRecheck::default())),
         (
             &["mcp", "server", "effect"],
-            json!(ToolEffect::External.as_str()),
+            json!(super::external_effect().as_str()),
         ),
         (
             &["mcp", "server", "timeout_secs"],
@@ -219,6 +222,15 @@ fn choices() -> Vec<KeyValue> {
     ]
 }
 
+/// The bounds of each value of a map, from the parse. A derive cannot
+/// bound the value of a map.
+fn map_bounds() -> Vec<KeyValue> {
+    vec![(
+        &["permissions", "caps"],
+        json!({ "minimum": 1, "maximum": crate::tick_calls::MAX_TICK_CALLS }),
+    )]
+}
+
 /// The JSON Schema of `lg.toml`, with the defaults of the parse.
 ///
 /// Each key of a section is under `properties`. A section that the
@@ -232,6 +244,14 @@ pub fn config_schema() -> Value {
     }
     for (path, value) in choices() {
         set(&mut schema, path, "enum", value);
+    }
+    for (path, bounds) in map_bounds() {
+        let values = key_mut(&mut schema, path)
+            .and_then(|key| key.get_mut("additionalProperties"))
+            .and_then(Value::as_object_mut);
+        if let (Some(values), Value::Object(bounds)) = (values, bounds) {
+            values.extend(bounds);
+        }
     }
     schema
 }

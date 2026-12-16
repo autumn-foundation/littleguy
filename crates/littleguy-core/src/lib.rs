@@ -5,10 +5,16 @@
 
 pub mod addr;
 pub mod ahead;
+pub mod answer_retry;
 pub mod argv;
 pub mod as_of;
 pub mod batch_wait;
+pub mod branch_topic;
+pub mod brief_wait;
 pub mod build_sweep;
+pub mod busy_drive;
+pub mod byte_cut;
+pub mod call_answer;
 pub mod catalog;
 pub mod clock;
 pub mod code_text;
@@ -18,8 +24,10 @@ pub mod config;
 pub mod conflict;
 pub mod diary;
 pub mod embed;
+pub mod entity;
 pub mod fact_key;
 pub mod find;
+pub mod folder_path;
 pub mod gate;
 pub mod held;
 pub mod house_keys;
@@ -27,30 +35,47 @@ pub mod ics;
 pub mod ids;
 pub mod lately;
 pub mod latency;
+pub mod memory_copies;
 pub mod memory_room;
+pub mod metaskill;
+pub mod metaskill_gate;
+pub mod mutant_gate;
+pub mod mutant_plan;
+pub mod note_name;
 pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
+pub mod permissions;
 pub mod prompt_gate;
 pub mod quiet;
 pub mod quote;
 pub mod recall_window;
+pub mod recount;
 pub mod reembed;
+pub mod ref_clash;
 pub mod reload;
+pub mod request_size;
 pub mod resend;
+pub mod rhythm;
 pub mod route;
 pub mod run_key;
+pub mod scope_rebuild;
 pub mod script_name;
 pub mod script_usage;
 pub mod sensitive_ops;
+pub mod shelf;
+pub mod skill_chain;
 pub mod skill_gate;
 pub mod skill_overlap;
 pub mod slot_watch;
 pub mod sprite_hold;
+pub mod tag_end;
+pub mod task_skill;
 pub mod tenant_name;
 pub mod tick_calls;
 #[cfg(feature = "pq-tls")]
 pub mod tls;
+pub mod tool_args;
 pub mod trace_context;
 pub mod unread;
 pub mod vet_verdict;
@@ -62,13 +87,13 @@ pub use config::{
     EmbeddingsConfig, FirecrackerConfig, FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig,
     HeartbeatDelivery, HooksConfig, Integration, JobsConfig, McpServer, McpTransport,
     MemoryBackend, MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider,
-    ModelReasoning, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig, PlanOps, Project,
-    ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
-    Replica, ResearchConfig, RunEnv, RunLimits, RunsConfig, S3Replica, SanMateoConfig,
-    SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits,
-    ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig,
-    UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal, san_mateo_integration,
-    slack_sender,
+    ModelReasoning, MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig,
+    PlanOps, Project, ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension,
+    RemoteSanMateo, Replica, ResearchConfig, RunEnv, RunLimits, RunsConfig, S3Replica,
+    SanMateoConfig, SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles,
+    SandboxLimits, ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites,
+    Toolchain, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal,
+    san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};

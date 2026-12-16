@@ -14,7 +14,7 @@
 ## No key or token ever goes in this file. Each one comes from an
 ## environment variable, and the file names only the variable.
 ##
-## The model is not in this file either. Pick it when you start the daemon:
+## Pick the model in [model] below, or with flags when you start the daemon:
 ##
 ##   lg serve                                    # offline echo, no key
 ##   ANTHROPIC_API_KEY=... lg serve --model claude
@@ -27,7 +27,8 @@
 ## A change to this file applies while the daemon runs (`lg reload`, or
 ## wait a moment). A few sections need a restart, and the log says which.
 
-## Who the assistant works for. The default is $USER.
+## Who the assistant works for. The default is $USER. A config with
+## [durability] must name the owner.
 owner = "mark"
 
 ## The system prompt: the voice and habits of the assistant. lg adds the
@@ -71,6 +72,17 @@ window = 80
 ## window and the whole window. false sends the whole window each time.
 # steady_window = false
 
+## ----------------------------------------------------------------- model
+
+## The model of this agent (ADR 0060). Each setting is optional and wins
+## over its flag. A change applies at the next start of `lg serve`.
+# [model]
+# provider = "openrouter"             # offline, claude, openai or openrouter; --model
+# name = "vendor/model"               # --model-name
+# reasoning = "low"                   # none, minimal, low, medium or high; openai and openrouter only
+# council_name = "vendor/small-model" # the model of [council]; --council-model-name
+# reviewer_name = "vendor/judge"      # the model of approve = "auto"; --reviewer-model-name
+
 ## ------------------------------------------------------------------ user
 
 ## What you want the assistant to know about you: who you are, how you
@@ -103,7 +115,8 @@ reflect = true
 ## A full block makes room: a clean-up tick merges and shortens entries.
 ## The Memory tab of the Workspace page shows each entry that left.
 cleanup = true
-## The sizes of the memory blocks, in characters.
+## The sizes of the memory blocks, in characters. A smaller size keeps
+## each entry. With `cleanup` on, a clean-up brings the block under it.
 memory_chars = 16000
 user_chars = 4000
 ## How many episodes one pass reads.
@@ -150,10 +163,6 @@ runs = true
 ## Goals, ideas, wakes and skill proposals.
 plans = true
 fetch_max_chars = 20000
-## What a tick (a heartbeat, a brief, a reflection or a booked wake) may
-## change: "none", or "workspace" for the files of its own workspace. A
-## tick never sends, drafts or acts outside.
-tick_writes = "none"
 ## Each model call sends the core tools and three meta tools:
 ## discover_tools, describe_tool and execute_tool. The other tools wait in a
 ## catalog, so a long list of MCP tools uses no space in the model call
@@ -163,6 +172,21 @@ tick_writes = "none"
 ## More tools that stay in each call, in addition to the core tools. The
 ## start warns of a name that matches no tool.
 # catalog_keep = ["run_log"]
+
+## What a run that no person watches (a heartbeat, a brief, a reflection, a
+## booked wake or a hook) may do beyond read and keep notes (ADR
+## one-permission-model). Each grant is off by default. A project with
+## `unattended = true` lets those runs code in it, builds included.
+# [permissions]
+## "workspace" changes the files of its workspace. "code" runs code even
+## outside a project.
+# unattended = ["workspace"]
+## More tools that those runs may call, as the model names them. A call
+## that always asks, such as a mail, still waits for you.
+# tools = ["board__board_post"]
+## Optional daily caps. There is none unless you set one.
+# [permissions.caps]
+# board__board_post = 10
 
 ## ------------------------------------------------------------ flow rules
 
@@ -252,9 +276,10 @@ bind = "127.0.0.1:3004"
 # judge = "openai/gpt-5-mini"
 
 ## Where SKILL.md files live. The default is a skills folder next to this
-## file.
+## file. `~` is your home folder. A relative path starts at the folder of
+## this file.
 # [skills]
-# dir = "/home/mark/.config/littleguy/skills"
+# dir = "~/notes/skills"
 ## The system prompt lists only the core skills, and discover_skills finds
 ## the others. A new skill then keeps the prompt cache (ADR
 ## skills-behind-a-catalog). It is on by default. Set it to false to list
@@ -327,11 +352,14 @@ bind = "127.0.0.1:3004"
 ## the Scripts tab, and a heartbeat may then run it with run_script. They
 ## run on the [sandbox] backend. What a script changes stays changed.
 # [scripts]
-# dir = "/home/mark/.config/littleguy/scripts"   ## the default is scripts/ next to this file
+# dir = "~/notes/scripts"           ## the default is scripts/ next to this file; ~ as for [skills]
 # network = true                    ## the default is the [sandbox] network
 
 ## The limits of each run_code and run_script call. A missing key keeps the
 ## engine value: 30 s, 30 s of CPU, 512 MiB, 64 MiB a file (ADR background-jobs).
+## A key outside its engine bounds fails lg serve at start, such as a
+## timeout_secs above 31536000 (365 days). A max also lowers a default that
+## you leave out.
 # [sandbox.limits]
 # default = { timeout_secs = 60, cpu_secs = 120, file_mib = 512 }
 # max = { timeout_secs = 600, cpu_secs = 2400 }

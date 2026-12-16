@@ -32,7 +32,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use anyhow::Result;
 use autumn_harvest::sandbox::{
-    IDEMPOTENCY_KEY_ENV, NetworkPolicy, RunOptions, RunStatus, SandboxRequest, SandboxRuntime,
+    ATTEMPT_ENV, IDEMPOTENCY_KEY_ENV, NetworkPolicy, RunOptions, RunStatus, SandboxRequest,
+    SandboxRuntime,
 };
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::sandbox::{model_view, tool_error};
@@ -42,7 +43,7 @@ use littleguy_core::script_name::{MAX_SCRIPT_NAME, is_script_name};
 use littleguy_core::script_usage::{self, Usage};
 use littleguy_core::{Config, call_key};
 use littleguy_stores::SqliteStores;
-use littleguy_stores::scripts::{NewScriptRun, Script, ScriptDraft};
+use littleguy_stores::scripts::{NewScriptRun, STARTED, Script, ScriptDraft};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -53,6 +54,11 @@ pub const RETIRED: &str = ".retired";
 
 /// The most runs that the Scripts tab shows.
 pub const LISTED_RUNS: u32 = 50;
+
+/// The vet subjects of the kept scripts, by name, and the names of the
+/// scripts whose file does not read.
+#[cfg(feature = "skills")]
+pub type KeptSubjects = (Vec<(String, crate::skill_vet::Subject)>, Vec<String>);
 
 /// The scripts folder of the config that runs. The daemon sets it at each
 /// assembly, so a clone in the tools reads the current folder.
@@ -76,16 +82,21 @@ impl Dir {
 }
 
 /// The runtime of the scripts: the backend of `[sandbox]` with the network
-/// of `[scripts]`. `None` without a `[scripts]` section.
+/// of `[scripts]` and the toolchains of `toolchains`. `None` without a
+/// `[scripts]` section.
 ///
 /// # Errors
 ///
 /// Returns an error when the backend does not start.
-pub fn runtime(config: &Config) -> Result<Option<Arc<SandboxRuntime>>> {
+pub fn runtime(
+    config: &Config,
+    toolchains: &crate::sandbox::ToolchainWatch,
+) -> Result<Option<Arc<SandboxRuntime>>> {
     match (&config.scripts, &config.sandbox) {
         (Some(scripts), Some(sandbox)) => Ok(Some(crate::sandbox::runtime(
             &scripts.sandbox(sandbox),
             &config.secret_vars(),
+            toolchains,
         )?)),
         _ => Ok(None),
     }
@@ -106,21 +117,49 @@ fn hex(bytes: &[u8]) -> String {
         })
 }
 
+/// Whether `read`, a hash that a caller sends, is the lower-case hex
+/// `pinned`. A caller can write the hex in upper case (issue 202).
+const fn same_hash(read: &str, pinned: &str) -> bool {
+    read.eq_ignore_ascii_case(pinned)
+}
+
+/// The tag before a purpose with no usage. No part has this length.
+const PURPOSE_TAG: u64 = u64::MAX - 1;
+
+/// The tag before the hash of the revised script. No part has this
+/// length.
+const REVISED_TAG: u64 = u64::MAX;
+
 /// The digest of a draft: the SHA-256 of its name, runtime, description
-/// and code, and of its usage when it declares one, each with its length
-/// first. The owner accepts a draft only
-/// with the digest of what the owner read. Code in the sandbox can write
+/// and code, and of its usage and purpose when it has them, each with its
+/// length first. `revised` is the hash of the accepted script that the
+/// draft revises (issue 202). The owner accepts a draft only with the
+/// digest of what the owner read. Code in the sandbox can write
 /// `memory.db`, so a draft can change between a read and a press.
 #[must_use]
-pub fn digest(draft: &ScriptDraft) -> String {
+pub fn digest(draft: &ScriptDraft, revised: Option<&str>) -> String {
     let mut hash = Sha256::new();
-    let usage = (!draft.usage.is_empty()).then_some(&draft.usage);
-    for part in [&draft.name, &draft.runtime, &draft.description, &draft.code]
-        .into_iter()
-        .chain(usage)
-    {
+    for part in [&draft.name, &draft.runtime, &draft.description, &draft.code] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
+    }
+    // An empty usage or purpose adds nothing, so the digest of an older
+    // draft stays the same. A purpose with no usage gets a tag first.
+    // Else a usage moved into the purpose keeps the digest.
+    if !draft.usage.is_empty() {
+        hash.update((draft.usage.len() as u64).to_be_bytes());
+        hash.update(draft.usage.as_bytes());
+    } else if !draft.purpose.is_empty() {
+        hash.update(PURPOSE_TAG.to_be_bytes());
+    }
+    if !draft.purpose.is_empty() {
+        hash.update((draft.purpose.len() as u64).to_be_bytes());
+        hash.update(draft.purpose.as_bytes());
+    }
+    // The revised hash comes last, after its tag.
+    if let Some(revised) = revised {
+        hash.update(REVISED_TAG.to_be_bytes());
+        hash.update(revised.as_bytes());
     }
     hex(&hash.finalize())
 }
@@ -304,9 +343,10 @@ impl Scripts {
             .script_draft(id)
             .map_err(|error| error.message().to_owned())?
             .ok_or_else(|| format!("{id} is not a script draft that waits"))?;
-        if self::digest(&draft) != digest {
+        if !same_hash(digest, &self.draft_digest(&draft)?) {
             return Err(format!(
-                "draft {id} changed since you read it. Read it again before you accept it"
+                "draft {id}, or the script that it replaces, changed since you read it. Read \
+                 it again before you accept it"
             ));
         }
         // The store checked neither, and the row may have changed since.
@@ -372,14 +412,16 @@ impl Scripts {
     pub fn retire(&self, name: &str, sha256: Option<&str>) -> Result<(), String> {
         let _held = owner_writes();
         let dir = self.folder()?;
-        if let Some(expected) = sha256 {
-            let current = self.current(name)?;
-            if current.as_ref().map(|script| script.sha256.as_str()) != Some(expected) {
-                return Err(format!(
-                    "the script {name} changed since you read it. Read it again before you \
-                     retire it"
-                ));
-            }
+        // Check for a missing name first. A retry after a lost answer then
+        // reads "no accepted script is named", not "changed".
+        let Some(current) = self.current(name)? else {
+            return Err(format!("no accepted script is named {name}"));
+        };
+        if sha256.is_some_and(|expected| !same_hash(expected, &current.sha256)) {
+            return Err(format!(
+                "the script {name} changed since you read it. Read it again before you \
+                 retire it"
+            ));
         }
         if !self
             .stores
@@ -394,6 +436,19 @@ impl Scripts {
         tracing::info!(script = %name, "the owner retired a script");
         self.refresh_docs(name);
         Ok(())
+    }
+
+    /// The digest of `draft` as the listing shows it now.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the store fails.
+    pub fn draft_digest(&self, draft: &ScriptDraft) -> Result<String, String> {
+        let revised = self.current(&draft.name)?;
+        Ok(digest(
+            draft,
+            revised.as_ref().map(|script| script.sha256.as_str()),
+        ))
     }
 
     /// The accepted script `name`, if any.
@@ -451,7 +506,7 @@ impl Scripts {
                     "a script is named {name}. Retire it first, or replace it"
                 ));
             }
-            (Some(held), Some(expected)) if held.sha256 != expected => {
+            (Some(held), Some(expected)) if !same_hash(expected, &held.sha256) => {
                 return Err(format!(
                     "the script {name} changed since you read it. Read it again before you \
                      replace it"
@@ -487,6 +542,130 @@ impl Scripts {
         Ok(row.name)
     }
 
+    /// The vet of the draft `draft` as it reads now, or `None` when its
+    /// text or its use changed since the vet, or no vet ran (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    #[cfg(feature = "skills")]
+    pub fn current_vet(
+        &self,
+        draft: &ScriptDraft,
+    ) -> Result<Option<littleguy_stores::skill_vets::Vet>, AgentError> {
+        let digest = crate::skill_vet::Subject::of_script_draft(draft).digest();
+        Ok(self
+            .stores
+            .draft_vet(littleguy_stores::skill_vets::SCRIPT, draft.id)?
+            .filter(|vet| vet.digest == digest))
+    }
+
+    /// The listing entry of the vet of `draft` as it reads now.
+    #[cfg(feature = "skills")]
+    fn draft_vet_entry(
+        &self,
+        draft: &ScriptDraft,
+    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+        Ok(self.current_vet(draft)?.map(crate::skill_vet::vet_entry))
+    }
+
+    /// A build without skills has no vet.
+    #[cfg(not(feature = "skills"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the skills build reads the store, and both builds share one call"
+    )]
+    const fn draft_vet_entry(
+        &self,
+        _draft: &ScriptDraft,
+    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+        Ok(None)
+    }
+
+    /// The vet subject of each kept script, or of the kept script `name`
+    /// alone, with its name: its purpose, when it came from a draft, its
+    /// description and the code in its file. A script whose file does not
+    /// read has no subject, and comes back by name in the second list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    #[cfg(feature = "skills")]
+    pub fn kept_subjects(&self, name: Option<&str>) -> Result<KeptSubjects, AgentError> {
+        let dir = self.dir.get();
+        let mut subjects = Vec::new();
+        let mut unread = Vec::new();
+        for script in self.stores.scripts()? {
+            if name.is_some_and(|name| name != script.name) {
+                continue;
+            }
+            let code = dir
+                .as_ref()
+                .and_then(|dir| std::fs::read_to_string(dir.join(&script.file)).ok());
+            let Some(code) = code else {
+                unread.push(script.name);
+                continue;
+            };
+            let purpose = self
+                .stores
+                .kept_script_purpose(&script.name)?
+                .unwrap_or_default();
+            let subject = crate::skill_vet::Subject::of_script(
+                &script.name,
+                &purpose,
+                &script.description,
+                &code,
+            );
+            subjects.push((script.name, subject));
+        }
+        Ok((subjects, unread))
+    }
+
+    /// The listing entry of the vet of the kept text of `script`. A script
+    /// from a draft takes the vet of that draft. An add takes the vet of
+    /// its own text, read from `code`, so an unread file shows no vet.
+    #[cfg(feature = "skills")]
+    fn kept_vet_entry(
+        &self,
+        script: &Script,
+        code: Option<&str>,
+    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+        let draft = self.stores.kept_script_draft(&script.name)?;
+        let digest = match (draft, code) {
+            (Some(_), _) => String::new(),
+            (None, Some(code)) => {
+                crate::skill_vet::Subject::of_script(&script.name, "", &script.description, code)
+                    .digest()
+            }
+            (None, None) => return Ok(None),
+        };
+        let kept = littleguy_stores::skill_vets::KeptText {
+            digest: &digest,
+            draft,
+        };
+        Ok(self
+            .stores
+            .kept_vet(littleguy_stores::skill_vets::SCRIPT, &script.name, &kept)?
+            .map(crate::skill_vet::vet_entry))
+    }
+
+    /// A build without skills has no vet.
+    #[cfg(not(feature = "skills"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the skills build reads the store, and both builds share one call"
+    )]
+    const fn kept_vet_entry(
+        &self,
+        _script: &Script,
+        _code: Option<&str>,
+    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
+        Ok(None)
+    }
+
     /// The owner's listing: the drafts, the accepted scripts with their
     /// faults, and the newest runs.
     ///
@@ -500,18 +679,23 @@ impl Scripts {
             .stores
             .script_drafts()?
             .into_iter()
-            .map(|draft| ScriptDraftEntry {
-                digest: digest(&draft),
-                revises: scripts.iter().any(|script| script.name == draft.name),
-                usage: usage_of(&draft.usage).ok().flatten(),
-                id: draft.id,
-                name: draft.name,
-                runtime: draft.runtime,
-                description: draft.description,
-                code: draft.code,
-                created_ms: draft.created_ms,
+            .map(|draft| {
+                let revised = scripts.iter().find(|script| script.name == draft.name);
+                Ok(ScriptDraftEntry {
+                    digest: digest(&draft, revised.map(|script| script.sha256.as_str())),
+                    revises: revised.is_some(),
+                    usage: usage_of(&draft.usage).ok().flatten(),
+                    vet: self.draft_vet_entry(&draft)?,
+                    id: draft.id,
+                    name: draft.name,
+                    runtime: draft.runtime,
+                    description: draft.description,
+                    code: draft.code,
+                    created_ms: draft.created_ms,
+                    purpose: draft.purpose,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, AgentError>>()?;
         let scripts = scripts
             .into_iter()
             .map(|script| {
@@ -529,9 +713,11 @@ impl Scripts {
                     }
                     None => (None, Some(ScriptFault::NoFolder)),
                 };
+                let vet = self.kept_vet_entry(&script, code.as_deref())?;
                 let usage = usage_of(&script.usage).ok().flatten();
                 let unnamed_exits = self.unnamed_exits(&script, usage.as_ref());
-                ScriptEntry {
+                Ok(ScriptEntry {
+                    vet,
                     usage,
                     unnamed_exits,
                     drifted: fault.is_some(),
@@ -543,9 +729,9 @@ impl Scripts {
                     description: script.description,
                     sha256: script.sha256,
                     accepted_ms: script.accepted_ms,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, AgentError>>()?;
         let runs = self
             .stores
             .script_runs(LISTED_RUNS)?
@@ -557,6 +743,7 @@ impl Scripts {
                 outcome: run.outcome,
                 duration_ms: run.duration_ms,
                 at_ms: run.at_ms,
+                runs: run.runs,
             })
             .collect();
         Ok(Response::Scripts {
@@ -570,6 +757,8 @@ impl Scripts {
 
     /// Runs the accepted script `name` with `args` as argv and `stdin`.
     /// Each run, and each refusal of an accepted name, goes in the log.
+    /// The start goes in the log before the code runs. So a retry that
+    /// runs again counts, and a run with no end shows (issue 120).
     ///
     /// # Errors
     ///
@@ -584,33 +773,24 @@ impl Scripts {
         timeout_ms: Option<u64>,
     ) -> Result<Value, AgentError> {
         let Some(script) = self.stores.script(name)? else {
-            let accepted: Vec<String> = self
-                .stores
-                .scripts()?
-                .into_iter()
-                .map(|script| script.name)
-                .collect();
-            return Err(refuse(format!(
-                "`{name}` is not a script that the owner accepted. Accepted: {}. Propose one \
-                 with propose_script",
-                if accepted.is_empty() {
-                    String::from("none")
-                } else {
-                    accepted.join(", ")
-                }
-            )));
+            return Err(self.not_accepted(name)?);
         };
         let key = call_key(ctx);
+        let start = NewScriptRun {
+            key: &key,
+            name,
+            args: &args,
+            stdin: stdin.as_deref(),
+            run_id: ctx.run_id.as_str(),
+            outcome: STARTED,
+            duration_ms: 0,
+            at_ms: now_ms(),
+        };
         let log = |outcome: &str, duration_ms: i64| {
             self.stores.record_script_run(&NewScriptRun {
-                key: &key,
-                name,
-                args: &args,
-                stdin: stdin.as_deref(),
-                run_id: ctx.run_id.as_str(),
                 outcome,
                 duration_ms,
-                at_ms: now_ms(),
+                ..start
             })
         };
         // A call that does not fit the declared usage never reaches the
@@ -651,8 +831,11 @@ impl Scripts {
         request.args.clone_from(&args);
         request.stdin.clone_from(&stdin);
         request.limits.timeout_ms = timeout_ms;
+        let runs = self.stores.start_script_run(&start)?;
         let mut engine_env = BTreeMap::new();
         engine_env.insert(IDEMPOTENCY_KEY_ENV.to_owned(), key.clone());
+        // The start count of the call: 2 for a retry that runs again.
+        engine_env.insert(ATTEMPT_ENV.to_owned(), runs.to_string());
         let options = RunOptions {
             engine_env,
             time_left: None,
@@ -685,6 +868,26 @@ impl Scripts {
                 Err(tool_error(&error))
             }
         }
+    }
+
+    /// The refusal of `name`, which the owner did not accept. It names
+    /// the accepted scripts.
+    fn not_accepted(&self, name: &str) -> Result<AgentError, AgentError> {
+        let accepted: Vec<String> = self
+            .stores
+            .scripts()?
+            .into_iter()
+            .map(|script| script.name)
+            .collect();
+        Ok(refuse(format!(
+            "`{name}` is not a script that the owner accepted. Accepted: {}. Propose one with \
+             propose_script",
+            if accepted.is_empty() {
+                String::from("none")
+            } else {
+                accepted.join(", ")
+            }
+        )))
     }
 
     /// The exit codes that runs of `script` returned since its accept and
@@ -782,9 +985,7 @@ fn retire_files(dir: &Path, name: &str) -> std::io::Result<()> {
 
 /// The text field `field` of `input`.
 fn text<'a>(input: &'a Value, field: &str) -> Result<&'a str, AgentError> {
-    input[field]
-        .as_str()
-        .ok_or_else(|| refuse(format!("`{field}` must be text")))
+    littleguy_core::tool_args::text(input, field).map_err(refuse)
 }
 
 /// The arguments of a `run_script` call: a list of strings.
@@ -820,25 +1021,31 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
     let runtimes = scripts.runtimes();
     FnTool::with_context(
         "propose_script",
-        "Propose a script: a program that you will run again with run_script, on a \
-         heartbeat too, where run_code is refused. Propose one when you do the same work on \
-         many ticks, such as a walk of a remote repository. It does nothing until the owner \
-         accepts it on the Scripts tab; tell them that it waits. A draft with the name of a \
-         waiting draft or of an accepted script revises it. The script gets its arguments as \
-         argv and its input as stdin. Never build a shell command from an argument. Declare \
-         its `usage`: each argument in argv order with a pattern that the whole argument \
-         matches, the required ones first, and each exit code with its meaning. run_script \
-         refuses a call that does not fit, and the docs of the script come from it.",
+        format!(
+            "Propose a script: a program that you will run again with run_script, on a \
+             heartbeat too, where run_code is refused. Propose one when you do the same work on \
+             many ticks, such as a walk of a remote repository. It does nothing until the owner \
+             accepts it on the Scripts tab; tell them that it waits. A draft with the name of a \
+             waiting draft or of an accepted script revises it. The script gets its arguments \
+             as argv and its input as stdin. Never build a shell command from an argument. A \
+             retry of a call can run the script again. Each run of one call gets the same \
+             `{IDEMPOTENCY_KEY_ENV}` and its run number in `{ATTEMPT_ENV}`. A script with a side \
+             effect uses the key to do it once. Declare its `usage`: each argument in argv \
+             order with a pattern that the whole argument matches, the required ones first, \
+             and each exit code with its meaning. run_script refuses a call that does not fit, \
+             and the docs of the script come from it."
+        ),
         json!({
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Lower-case letters, digits and -, such as walk-repo."},
+                "purpose": {"type": "string", "description": "The task that it serves, in one sentence, such as: list the biggest files of the owner's repositories for the weekly brief. The owner reads each secret, network call or write of the code against it."},
                 "runtime": {"type": "string", "enum": runtimes, "description": "The sandbox runtime."},
                 "description": {"type": "string", "description": "What it does, its arguments and its stdin, and what it prints."},
                 "code": {"type": "string", "description": "The whole program."},
                 "usage": usage_schema(),
             },
-            "required": ["name", "runtime", "description", "code", "usage"],
+            "required": ["name", "purpose", "runtime", "description", "code", "usage"],
         }),
         move |input, ctx| {
             let scripts = Arc::clone(&propose);
@@ -851,6 +1058,7 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                     code: text(&input, "code")?.to_owned(),
                     created_ms: 0,
                     usage: usage_json(&input["usage"])?,
+                    purpose: text(&input, "purpose")?.to_owned(),
                 };
                 let id = scripts.propose(&call_key(&ctx), &draft)?;
                 Ok(json!({

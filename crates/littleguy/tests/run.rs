@@ -150,6 +150,48 @@ fn a_bad_message_id_fails_the_start() -> TestResult {
     Ok(())
 }
 
+/// The key of a named task is `cli-id-` and the id (issue #286). So the
+/// id takes at most 121 bytes, and a longer id fails the start.
+#[test]
+fn a_long_message_id_fails_the_start() -> TestResult {
+    let place = Place::new()?;
+    let id = "a".repeat(122);
+    let output = place.lg().args(["--message-id", &id, "hello"]).output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        stderr(&output).contains("--message-id is longer than 121 bytes"),
+        "{output:?}"
+    );
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
+/// A second task with the same named id on one database runs nothing.
+/// Both tasks send the same key `cli-id-task-7` (issue #286).
+#[test]
+fn a_named_task_runs_once_on_one_database() -> TestResult {
+    let place = Place::new()?;
+    let db = place.path("kept.db");
+    let task = || {
+        let mut command = place.lg();
+        command
+            .arg("--db")
+            .arg(&db)
+            .args(["--message-id", "task-7", "hello"]);
+        command
+    };
+    let first = task().output()?;
+    assert!(first.status.success(), "{first:?}");
+    assert_eq!(stdout(&first)?, "littleguy (offline): you said 'hello'");
+    let second = task().output()?;
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    assert!(
+        stderr(&second).contains("this --message-id ran before on this database"),
+        "{second:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn an_explicit_database_stays() -> TestResult {
     let place = Place::new()?;
@@ -657,6 +699,49 @@ mod on_a_provider {
             beside,
             ["config", "data", "home", "lg.toml", "skills", "tmp", "work"]
         );
+        Ok(())
+    }
+
+    /// `[skills] dir = "~/notes/skills"` from the README reaches the first
+    /// request, and the task makes no folder `~` (issue #121).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_skills_folder_in_the_home_folder_reaches_the_first_request() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Text("Done.")])?;
+        let keep = if cfg!(feature = "skill-catalog") {
+            "catalog_keep = [\"triage-inbox\"]\n"
+        } else {
+            ""
+        };
+        let config = place.config(&format!(
+            "owner = \"tester\"\n[memory]\nenabled = false\n[refine]\n\
+             [skills]\ndir = \"~/notes/skills\"\n{keep}"
+        ))?;
+        let skill = place.path("home/notes/skills/triage-inbox/SKILL.md");
+        std::fs::create_dir_all(skill.parent().ok_or("no folder")?)?;
+        std::fs::write(
+            &skill,
+            "---\nname: triage-inbox\ndescription: \"How the owner sorts mail.\"\n---\n\n1. Subjects first.\n",
+        )?;
+        let work = place.path("work");
+        let output = on_provider(&place, &provider.base, &config)
+            .current_dir(&work)
+            .arg("sort the mail")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let requests = provider.requests()?;
+        let system = requests
+            .first()
+            .and_then(|request| request["messages"].as_array())
+            .and_then(|messages| messages.first())
+            .ok_or("no first message")?;
+        assert!(
+            system["content"].to_string().contains("triage-inbox"),
+            "the first request lists no skill"
+        );
+        assert!(!work.join("~").exists(), "the task made a folder `~`");
+        assert!(!place.path("~").exists(), "the task made a folder `~`");
         Ok(())
     }
 

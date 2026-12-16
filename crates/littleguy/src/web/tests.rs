@@ -314,6 +314,43 @@ async fn a_browser_without_a_session_sees_how_to_sign_in() {
     rig.client.get("/refine/1").send().await.assert_status(401);
 }
 
+/// A send that fails shows why next to the box (Wayfinder, 2026-12-14).
+/// htmx 2 swaps no 4xx or 5xx answer, so the refusal of `/chat` reaches
+/// no one unless the chat script puts it somewhere. The page holds an
+/// empty alert by the box for it, and the refusal says how to recover.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_that_fails_has_a_place_by_the_box_that_says_why() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    let home = rig.client.get("/").send().await;
+    home.assert_selector_count(".composer-wrap p#send-error.error[role=alert]", 1);
+    assert_eq!(home.selector_text("#send-error"), [String::new()]);
+    rig.client.log_out();
+    let refused = rig
+        .client
+        .post("/chat")
+        .header("HX-Request", "true")
+        .form("text=hi")
+        .send()
+        .await;
+    // The CSRF check comes first and answers 403. With a token, the
+    // missing session answers 401 with the way back in.
+    refused.assert_status(403);
+    let token = sign_in(&rig).await;
+    rig.client.log_out();
+    let refused = rig
+        .client
+        .post("/chat")
+        .header("HX-Request", "true")
+        .header("X-CSRF-Token", &token)
+        .form("text=hi")
+        .send()
+        .await;
+    refused.assert_status(401);
+    refused.assert_selector("p.error");
+    refused.assert_body_contains("lg ui");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_link_works_once() {
     let rig = rig(&config(false)).await;
@@ -625,6 +662,70 @@ fn the_plan_serves_pages_only_on_loopback() {
     assert!(local.pages && local.hooks);
 }
 
+/// Issue 130: a port that another process holds fails the start with
+/// the config key to change.
+#[test]
+fn a_held_port_fails_with_the_key_to_change() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = held.local_addr().unwrap();
+    let pages = Plan {
+        bind,
+        pages: true,
+        hooks: false,
+    };
+    let error = format!("{:#}", check_port(&pages).unwrap_err());
+    assert!(error.contains(&bind.to_string()), "{error}");
+    assert!(error.contains("[ui] bind"), "{error}");
+    let hooks = Plan {
+        hooks: true,
+        ..pages
+    };
+    let error = format!("{:#}", check_port(&hooks).unwrap_err());
+    assert!(error.contains("[hooks] bind"), "{error}");
+    drop(held);
+    check_port(&pages).unwrap();
+}
+
+/// Issue 130: an address that does not bind for another reason does not
+/// blame another process.
+#[test]
+fn an_address_of_another_host_names_the_key_and_no_process() {
+    // 192.0.2.1 is a documentation address, so no host has it.
+    let plan = Plan {
+        bind: "192.0.2.1:3004".parse().unwrap(),
+        pages: true,
+        hooks: false,
+    };
+    let error = format!("{:#}", check_port(&plan).unwrap_err());
+    assert!(!error.contains("another process"), "{error}");
+    assert!(error.contains("192.0.2.1:3004"), "{error}");
+    assert!(error.contains("[ui] bind"), "{error}");
+}
+
+/// Review of issue 130: a connection that the server closes stays in
+/// `TIME_WAIT`. On Unix, `std` sets `SO_REUSEADDR` before a bind, as
+/// Tokio does. So the check does not fail a restart on such a connection.
+#[test]
+fn a_closed_connection_does_not_hold_the_address() {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap();
+    let mut client = std::net::TcpStream::connect(bind).unwrap();
+    let (served, _) = listener.accept().unwrap();
+    // The server closes first, so its side goes to TIME_WAIT.
+    drop(served);
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).unwrap();
+    drop(client);
+    drop(listener);
+    let plan = Plan {
+        bind,
+        pages: true,
+        hooks: false,
+    };
+    check_port(&plan).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_public_hook_ticks_with_its_token_and_serves_no_pages() {
     let rig = rig(&hooked("0.0.0.0:8080")).await;
@@ -883,6 +984,25 @@ async fn handoff_call(
         .body(body.to_owned())
         .send()
         .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_hook_checks_the_token_before_it_reads_the_body() {
+    // A body that is not UTF-8 answers 401 without the token. With the
+    // token, it answers 400.
+    let rig = rig(&owner_hooked()).await;
+    for path in ["/hooks/owner", "/hooks/wake", "/hooks/handoff"] {
+        for (token, status) in [("wrong", 401), (OWNER_TOKEN, 400)] {
+            rig.client
+                .post(path)
+                .header("Content-Type", "application/json")
+                .header("X-Lg-Hook-Token", token)
+                .body(b"\xff\xfe".to_vec())
+                .send()
+                .await
+                .assert_status(status);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1158,11 +1278,29 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
     page.assert_status(200);
     page.assert_selector_count("main#ahead", 1);
     page.assert_selector_count("tr[data-reason=\"brief\"]", 7);
+    // The nightly memory pass is on the list too (issue 237).
+    page.assert_selector_count("tr[data-reason=\"memory\"]", 7);
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=168\"]", 1);
     let page = rig.client.get("/ahead?hours=6").send().await;
     page.assert_status(200);
     // Six hours may hold the brief of 08:00 or not, but never two.
     assert!(page.text().matches("data-reason=\"brief\"").count() <= 1);
+    // Issue 237: an empty window is the default window.
+    let page = rig.client.get("/ahead?hours=").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=48\"]", 1);
+    let page = rig.client.get("/ahead?hours=0").send().await;
+    page.assert_status(200);
+    assert!(
+        page.text().contains("in the next 1 hour,"),
+        "{}",
+        page.text()
+    );
+    rig.client
+        .get("/ahead?hours=abc")
+        .send()
+        .await
+        .assert_status(400);
 }
 
 #[cfg(feature = "ahead-ics")]
@@ -1189,6 +1327,12 @@ async fn the_ahead_list_leaves_as_a_calendar_file() {
     assert!(text.starts_with("BEGIN:VCALENDAR\r\n"), "{text}");
     assert!(text.ends_with("END:VCALENDAR\r\n"), "{text}");
     assert_eq!(text.matches("CATEGORIES:brief\r\n").count(), 7, "{text}");
+    // An empty window is the default window here too.
+    rig.client
+        .get("/ahead.ics?hours=")
+        .send()
+        .await
+        .assert_status(200);
 }
 
 #[cfg(feature = "lately")]
@@ -1224,8 +1368,63 @@ async fn the_diary_page_shows_each_day() {
     page.assert_selector_count("main#diary tbody tr", 7);
 }
 
+#[cfg(feature = "rhythm")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rhythm_page_shows_a_week_of_hours() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/rhythm").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/rhythm\"]", 1);
+    let page = rig.client.get("/rhythm?days=14").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#rhythm", 1);
+    page.assert_selector_count("main#rhythm tbody tr", 7);
+    page.assert_selector_count("main#rhythm td.heat", 7 * 24);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=14\"]", 1);
+    page.assert_selector_count("p#advice", 1);
+    let page = rig.client.get("/rhythm").send().await;
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=28\"]", 1);
+}
+
+#[cfg(feature = "shelf")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shelf_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/shelf").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/shelf\"]", 1);
+    let page = rig.client.get("/shelf?days=7").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#shelf", 1);
+}
+
+#[cfg(feature = "brief-wait")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_brief_wait_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client
+        .get("/brief-wait")
+        .send()
+        .await
+        .assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/brief-wait\"]", 1);
+    let page = rig.client.get("/brief-wait?days=14").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#brief-wait", 1);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/brief-wait?days=14\"]", 1);
+    page.assert_selector_count("p#advice", 1);
+    let page = rig.client.get("/brief-wait").send().await;
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/brief-wait?days=28\"]", 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sql_page_shows_the_profile_of_the_daemon() {
+    // The reset clears the profile that the busy test of the daemon reads.
+    let _profile = crate::SQL_PROFILE_TESTS.lock().await;
     let rig = rig(&config(false)).await;
     rig.client.get("/sql").send().await.assert_status(401);
     let token = sign_in(&rig).await;
@@ -1676,7 +1875,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .ask(Request::Chat {
             message_id: String::from("k-1"),
             text: String::from(
-                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
+                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
             ),
         })
         .await
@@ -1924,7 +2123,7 @@ async fn draft_walk(rig: &Rig) -> String {
     let drafted = say(
         rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#,
+        r#"use propose_script {"name": "walk-repo", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -2096,7 +2295,7 @@ async fn the_scripts_tab_marks_each_code_point_that_does_not_show() {
     let drafted = say(
         &rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   ", "usage": {"args": [], "exits": []}}"#,
+        r#"use propose_script {"name": "walk-repo", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   ", "usage": {"args": [], "exits": []}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -2599,6 +2798,20 @@ async fn the_history_finds_the_turns_that_hold_some_words() {
     // Blank words list the conversations.
     let blank = rig.client.get("/history?find=+").send().await;
     assert_eq!(blank.selector_count("ul.conversations li"), 2);
+    // Issue #287: a repeated `find` gave a raw 400. The first value
+    // that is not blank counts.
+    let twice = rig
+        .client
+        .get("/history?find=+&find=TEA&find=x")
+        .send()
+        .await;
+    twice.assert_status(200);
+    assert_eq!(twice.selector_count("ul.found li"), 2);
+    assert_eq!(
+        twice.selector_attr("form.find input[name=find]", "value"),
+        [Some(String::from("TEA"))],
+        "the box shows the value that counts"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2959,4 +3172,54 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
     let empty = crate::protocol::SkillConsolidation::default();
     let page = super::pages::consolidation_doc(&empty).into_string();
     assert!(page.contains("No two skills overlap enough"));
+}
+
+/// The eval log shows the two owner-label rates of the vet apart, for
+/// each prompt version (ADR `a-skill-is-vetted-for-its-use`).
+#[cfg(feature = "skills")]
+#[test]
+fn the_eval_log_shows_the_two_vet_rates_apart() {
+    let gate = serde_json::from_value::<crate::protocol::EvalGate>(serde_json::json!({
+        "on": true, "trials": 5, "margin": 200, "trials_today": 0, "daily_trials": 60,
+        "fired": 0, "finished": 0,
+        "vet_labels": [{"prompt": "vet-1", "flags": 4, "cleared": 1, "passed": 9, "declined": 2}]
+    }))
+    .unwrap();
+    let page = super::pages::eval_log_doc(&gate, &[]).into_string();
+    assert!(page.contains("<code>vet-1</code>"), "{page}");
+    assert!(page.contains("1 of 4") && page.contains("2 of 9"));
+    let none = crate::protocol::EvalGate {
+        vet_labels: Vec::new(),
+        ..gate
+    };
+    assert!(
+        !super::pages::eval_log_doc(&none, &[])
+            .into_string()
+            .contains("vet-labels")
+    );
+}
+
+/// The chains item names each step of each path, with the ops that link it
+/// (ADR `a-skill-is-vetted-for-its-use`).
+#[test]
+fn the_chains_doc_names_each_step_and_its_ops() {
+    let chain = crate::protocol::ChainEntry {
+        steps: vec![
+            crate::protocol::ChainStep {
+                subject: String::from("skill"),
+                name: String::from("rotate"),
+                ops: vec![String::from("reads_secret@3")],
+            },
+            crate::protocol::ChainStep {
+                subject: String::from("script"),
+                name: String::from("post"),
+                ops: vec![String::from("sends_out@2")],
+            },
+        ],
+    };
+    let page = super::pages::chains_doc(&[chain]).into_string();
+    assert!(page.contains("<strong>rotate</strong>"));
+    assert!(page.contains("<code>reads_secret@3</code>"));
+    assert!(page.contains(" → "));
+    assert!(page.contains("<strong>post</strong>"));
 }

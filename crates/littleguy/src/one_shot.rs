@@ -16,9 +16,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{AgentState, AgentStop};
-use littleguy_core::{Config, MessageId, OwnerName};
+use littleguy_core::Config;
 
-use crate::paths::{CONFIG_TEXT_VAR, Env};
+use crate::paths::Env;
 use crate::protocol::{Request, Response};
 use crate::{ServeArgs, client, daemon, house_keys};
 
@@ -42,6 +42,7 @@ pub struct RunArgs {
     pub task: String,
     /// The message id of the task. It names the session of the trajectory.
     /// On the same `--db`, a second run with the same id runs nothing.
+    /// The id takes at most 121 bytes.
     #[arg(long)]
     pub message_id: Option<String>,
     /// Write the trajectory of the task to this file, in ATIF, also when
@@ -71,6 +72,18 @@ pub struct RunArgs {
     /// its daemon, and the paths keep the folder of the original.
     #[arg(long)]
     pub config_folder: Option<PathBuf>,
+    /// Give each op a task skill, written from the metaskill of the skills
+    /// folder, with no gate to ask. An eval trial of an edit of the
+    /// metaskill uses it (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    #[arg(long)]
+    pub task_skill: bool,
+    /// Keep the shelf of skills and write no task skill, whatever the mode
+    /// of the agent. The shelf arm of a comparison of the skill modes uses
+    /// it (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    #[arg(long, conflicts_with = "task_skill")]
+    pub shelf: bool,
     /// Run the task under this overlay JSON file, with the skills of the
     /// skills folder. A trial of the prompt optimizer uses it (ADR
     /// `a-prompt-edit-proves-itself`). It needs a `[refine]` section.
@@ -98,23 +111,20 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let inherited = stop::Inherited::take();
     let task = task_text(&args.task, std::io::stdin().lock())?;
     // A bad id fails the start, not the op.
-    if let Some(id) = &args.message_id {
-        MessageId::new(id.clone()).context("--message-id")?;
-    }
-    let user = std::env::var("USER").ok();
-    let RunConfig { mut config, folder } = run_config(args.serve.config.as_deref(), env, user)?;
-    let folder = args.config_folder.clone().or(folder);
+    let key = client::message_key(args.message_id.clone())?;
+    // `apply_flags` runs after `run_config`. So a relative `--skills-dir`
+    // starts at the working folder.
+    let RunConfig { mut config, folder } = run_config(
+        args.serve.config.as_deref(),
+        args.config_folder.as_deref(),
+        env,
+    )?;
     crate::features::check(&config)?;
     if args.trial {
         drop_unstarted(&mut config);
     }
     refuse_unstarted(&config)?;
-    if let Some(dir) = args.skills_dir.clone() {
-        config.skills.dir = Some(dir);
-    }
-    if let Some(steps) = args.max_steps {
-        config.max_steps = Some(steps);
-    }
+    apply_flags(&mut config, &args);
     let overlay = overlay_text(&args)?;
     let place = Place::new(args.serve.db.clone())?;
     // The exporters send what waits at each way out of the task from here,
@@ -126,7 +136,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, args.trial, overlay.as_deref()) => opened,
+        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args), overlay.as_deref()) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -145,7 +155,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         }
     };
     let agent = daemon.assistant().as_str().to_owned();
-    let message_id = args.message_id.unwrap_or_else(client::fresh_message_id);
+    let message_id = key;
     let request = Request::Chat {
         message_id: message_id.clone(),
         text: task,
@@ -175,7 +185,8 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
                     clap::ValueEnum::to_possible_value(&effort)
                         .map(|value| value.get_name().to_owned())
                 }),
-                session_id: Some(message_id.clone()),
+                // The session takes the id that the owner names, not the key.
+                session_id: Some(args.message_id.unwrap_or_else(|| message_id.clone())),
                 extra: Some(serde_json::json!({"command": "lg run"})),
                 ..crate::atif::Info::littleguy()
             };
@@ -229,6 +240,45 @@ const fn overlay_text(_args: &RunArgs) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Sets the parts of `config` that the flags of `args` win over.
+fn apply_flags(config: &mut Config, args: &RunArgs) {
+    if let Some(dir) = args.skills_dir.clone() {
+        config.skills.dir = Some(dir);
+    }
+    // A trial of the metaskill writes its task skills, whatever the mode
+    // of the agent (ADR `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    if args.task_skill {
+        config.skills.mode = littleguy_core::config::SkillMode::Metaskill;
+    } else if args.shelf {
+        config.skills.mode = littleguy_core::config::SkillMode::Shelf;
+    }
+    if let Some(steps) = args.max_steps {
+        config.max_steps = Some(steps);
+    }
+}
+
+/// The trial mode of `args`.
+const fn trial_of(args: &RunArgs) -> Trial {
+    Trial {
+        held: args.trial,
+        #[cfg(feature = "skills")]
+        task_skill: args.task_skill,
+        #[cfg(not(feature = "skills"))]
+        task_skill: false,
+    }
+}
+
+/// How a task runs as an eval trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Trial {
+    /// Every run may only read (ADR `a-skill-proves-its-gain`).
+    pub held: bool,
+    /// Each op gets a task skill from the metaskill of the skills folder,
+    /// with no gate to ask (ADR `a-metaskill-writes-the-skill`).
+    pub task_skill: bool,
+}
+
 /// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
 /// finished before its answer. The folders in the config `folder` work as
 /// under `lg serve`, but nothing watches or reloads a config file. Then the
@@ -244,13 +294,21 @@ pub async fn open(
     serve: &ServeArgs,
     db: &Path,
     uid: u32,
-    trial: bool,
+    trial: Trial,
     overlay: Option<&str>,
 ) -> Result<daemon::Daemon> {
     crate::check_free(db)?;
     let keys = Arc::new(house_keys::HouseKeys::load(db, house_keys::process_env())?);
     let model = crate::build_model(serve, db, |var| keys.get(var))?;
-    let extras = crate::shared_extras(config, serve, db, &keys, None).await?;
+    #[cfg_attr(
+        not(feature = "skills"),
+        expect(unused_mut, reason = "only skills sets a field")
+    )]
+    let mut extras = crate::shared_extras(config, serve, db, &keys, None).await?;
+    #[cfg(feature = "skills")]
+    {
+        extras.task_always = trial.task_skill;
+    }
     let daemon = daemon::Daemon::open_with(db, config, model, uid, false, extras)?.finishing_ops();
     let mut daemon = match folder {
         Some(folder) => crate::with_config_folder(daemon, folder),
@@ -258,7 +316,7 @@ pub async fn open(
     };
     // A trial changes nothing outside its temp folder: each call that does
     // more than read is denied, and the model reads the denial.
-    if trial {
+    if trial.held {
         daemon.hold_every_run();
     }
     daemon.ready_one_shot().await?;
@@ -421,12 +479,36 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
     Ok(text.to_owned())
 }
 
+/// The config of a task, read as [`read_config`] reads it, with its
+/// folders expanded (ADR `folders-the-config-names`). `folder_flag` is
+/// `--config-folder`. It replaces the folder of the file, because an eval
+/// trial runs on a copy of the config. The folder becomes absolute.
+///
+/// # Errors
+///
+/// Returns an error when the config is not valid or a folder path is not
+/// valid.
+pub fn run_config(
+    explicit: Option<&Path>,
+    folder_flag: Option<&Path>,
+    env: &Env,
+) -> Result<RunConfig> {
+    let RunConfig { mut config, folder } = read_config(explicit, env)?;
+    let folder = folder_flag
+        .map(Path::to_path_buf)
+        .or(folder)
+        .map(|folder| crate::paths::absolute_folder(&folder));
+    config.expand_folders(folder.as_deref(), env.home.as_deref())?;
+    Ok(RunConfig { config, folder })
+}
+
 /// The config of a task. It reads as `lg serve` does: `--config`, the text
 /// of `LG_CONFIG_TOML`, or the default file. The text of `LG_CONFIG_TOML`
-/// is parsed in memory: `lg serve` writes it to its data folder, where a
-/// running daemon reloads it, and a task must not change that file. With no
-/// config, the owner is `user`, else [`DEFAULT_OWNER`], and each other key
-/// takes its default. With no `HOME`, there is no default file to read.
+/// is parsed in memory: `lg serve` writes it beside its database, where a
+/// running daemon reloads it, and a task must not change that file. When
+/// the config names no owner, the owner is `$USER`, else [`DEFAULT_OWNER`].
+/// With no config, each other key takes its default too. With no `HOME`,
+/// there is no default file to read.
 ///
 /// The folder of the config is the one that `lg serve` uses: the folder of
 /// the file, of the default file even before it exists, or the data folder
@@ -437,13 +519,14 @@ fn task_text(task: &str, mut stdin: impl Read) -> Result<String> {
 ///
 /// Returns an error when the config does not read, or both `--config` and
 /// the text of `LG_CONFIG_TOML` are set.
-pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
-    if let Some(text) = &env.config_text {
-        if explicit.is_some() {
-            bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
-        }
-        let config =
-            Config::parse(text).with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
+fn read_config(explicit: Option<&Path>, env: &Env) -> Result<RunConfig> {
+    let owner = Some(
+        env.user
+            .as_deref()
+            .filter(|user| !user.trim().is_empty())
+            .unwrap_or(DEFAULT_OWNER),
+    );
+    if let Some(config) = env.text_config(explicit, owner)? {
         return Ok(RunConfig {
             config,
             folder: env.data().ok(),
@@ -451,7 +534,7 @@ pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> R
     }
     if let Some(path) = explicit {
         return Ok(RunConfig {
-            config: Config::load(path)?,
+            config: Config::load_with_owner(path, owner)?,
             folder: path.parent().map(Path::to_path_buf),
         });
     }
@@ -464,15 +547,12 @@ pub fn run_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> R
         && path.exists()
     {
         return Ok(RunConfig {
-            config: Config::load(&path)?,
+            config: Config::load_with_owner(&path, owner)?,
             folder,
         });
     }
-    let owner = user
-        .filter(|user| !user.trim().is_empty())
-        .unwrap_or_else(|| String::from(DEFAULT_OWNER));
     Ok(RunConfig {
-        config: Config::for_owner(OwnerName::new(owner)?),
+        config: Config::parse_with_owner("", owner)?,
         folder,
     })
 }
@@ -741,17 +821,20 @@ impl Drop for Place {
 }
 
 /// Makes a new folder in `base` that only this user can open, named for
-/// this process and the clock. It never takes a folder that exists.
+/// this process, the clock and a count. It never takes a folder that
+/// exists. The count keeps two folders of one clock tick apart.
 ///
 /// # Errors
 ///
 /// Returns an error when the folder cannot be made.
 pub fn fresh_dir(base: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt as _;
+    static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    let dir = base.join(format!("lg-run-{}-{nanos}", std::process::id()));
+    let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = base.join(format!("lg-run-{}-{nanos}-{made}", std::process::id()));
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(&dir)

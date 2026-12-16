@@ -13,8 +13,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{
-    ConfigError, RawTools, SanMateoConfig, TickWrites, ToolsConfig, chat_relay::service_url,
-    is_name, is_repo,
+    ConfigError, RawTools, SanMateoConfig, ToolsConfig, chat_relay::service_url, is_name, is_repo,
 };
 
 /// The longest project name.
@@ -44,8 +43,9 @@ pub enum ProjectTools {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawProjects {
-    /// The folder of the checkouts. A relative path starts at the folder
-    /// of the config. The default is `projects` beside the config.
+    /// The folder of the checkouts. `~` is the home folder. A relative path
+    /// starts at the folder of the config. The default is `projects` beside
+    /// the config.
     dir: Option<String>,
     /// The base URL of the git proxy, such as `https://zerg.example/git`.
     /// The default takes the URL of `[san_mateo] remote` and puts `/git`
@@ -59,6 +59,104 @@ pub(super) struct RawProjects {
     /// The projects.
     #[serde(default)]
     project: Vec<RawProject>,
+    /// The mutant gate of a branch that changes tests (ADR
+    /// `a-test-proves-its-kills`).
+    mutants: Option<RawMutants>,
+}
+
+/// The `[projects.mutants]` section as the file holds it.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawMutants {
+    /// Whether a pushed branch that changes a test path runs the mutant
+    /// gate. Off: no run, and `open_pr` works as before. It is on by
+    /// default.
+    on: Option<bool>,
+    /// The mutants of one run, from 10 to 2000. Over the bound, a fixed
+    /// sample of the head runs. It is 100 by default.
+    #[schemars(range(min = 10, max = 2_000))]
+    max_mutants: Option<u32>,
+    /// The wall clock of one arm in seconds, from 60 to 21600. It is 3600
+    /// by default.
+    #[schemars(range(min = 60, max = 21_600))]
+    timeout_secs: Option<u64>,
+    /// The runs that may start in one day, from 1 to 200. It is 10 by
+    /// default.
+    #[schemars(range(min = 1, max = 200))]
+    daily_runs: Option<u32>,
+}
+
+/// The mutant gate of a branch that changes tests (ADR
+/// `a-test-proves-its-kills`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MutantsConfig {
+    /// Whether the file has the section. A build without the feature
+    /// `mutants` refuses it.
+    pub set: bool,
+    /// Whether the gate runs.
+    pub on: bool,
+    /// The mutants of one run.
+    pub max_mutants: u32,
+    /// The wall clock of one arm, in seconds.
+    pub timeout_secs: u64,
+    /// The runs that may start in one day.
+    pub daily_runs: u32,
+}
+
+impl Default for MutantsConfig {
+    fn default() -> Self {
+        Self {
+            set: false,
+            on: true,
+            max_mutants: 100,
+            timeout_secs: 3_600,
+            daily_runs: 10,
+        }
+    }
+}
+
+/// Checks `[projects.mutants]`: each key in its bounds.
+fn mutants(raw: Option<&RawMutants>) -> Result<MutantsConfig, ConfigError> {
+    let base = MutantsConfig::default();
+    let Some(raw) = raw else {
+        return Ok(base);
+    };
+    let bounded = |key: &str, value: Option<u64>, low: u64, high: u64, default: u64| {
+        let value = value.unwrap_or(default);
+        if (low..=high).contains(&value) {
+            Ok(value)
+        } else {
+            Err(ConfigError::Projects(format!(
+                "[projects.mutants] {key} is from {low} to {high}"
+            )))
+        }
+    };
+    let small = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
+    Ok(MutantsConfig {
+        set: true,
+        on: raw.on.unwrap_or(base.on),
+        max_mutants: small(bounded(
+            "max_mutants",
+            raw.max_mutants.map(u64::from),
+            10,
+            2_000,
+            u64::from(base.max_mutants),
+        )?),
+        timeout_secs: bounded(
+            "timeout_secs",
+            raw.timeout_secs,
+            60,
+            21_600,
+            base.timeout_secs,
+        )?,
+        daily_runs: small(bounded(
+            "daily_runs",
+            raw.daily_runs.map(u64::from),
+            1,
+            200,
+            u64::from(base.daily_runs),
+        )?),
+    })
 }
 
 /// One project as the file holds it.
@@ -74,17 +172,22 @@ struct RawProject {
     /// The branch that work starts from and each PR targets. The default
     /// is `main`.
     base: Option<String>,
-    /// Whether a tick may code in the project: sync, edit, push a branch
-    /// and open a draft PR. The default is false. The owner turns it on
-    /// (ADR `coding-in-a-project`).
-    #[serde(default)]
-    ticks: bool,
+    /// Whether a heartbeat, a wake or another run that no person watches
+    /// may code in the project: sync, edit, run code, push a branch and
+    /// open a draft PR. The default is false. The owner turns it on (ADR
+    /// `one-permission-model`).
+    unattended: Option<bool>,
+    /// A retired key: `unattended` now. lg still reads it, with a note.
+    /// The schema leaves it out.
+    #[schemars(skip)]
+    ticks: Option<bool>,
 }
 
 /// The checkouts that the assistant codes in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectsConfig {
-    /// The folder of the checkouts, as the config names it.
+    /// The folder of the checkouts. [`super::Config::expand_folders`]
+    /// expands `~` and joins a relative path to the config folder.
     pub dir: Option<PathBuf>,
     /// The base URL of the git proxy, with no trailing `/`.
     pub git_url: String,
@@ -92,6 +195,8 @@ pub struct ProjectsConfig {
     pub tools: ProjectTools,
     /// The projects, in the order of the file.
     pub projects: Vec<Project>,
+    /// `[projects.mutants]`.
+    pub mutants: MutantsConfig,
 }
 
 impl ProjectsConfig {
@@ -113,8 +218,8 @@ pub struct Project {
     pub repo: String,
     /// The branch that work starts from and each PR targets.
     pub base: String,
-    /// Whether a tick may code in the project.
-    pub ticks: bool,
+    /// Whether a run that no person watches may code in the project.
+    pub unattended: bool,
 }
 
 /// Whether `name` is a project name.
@@ -150,16 +255,17 @@ pub(super) fn with_tools(
     raw_tools: &RawTools,
     raw: Option<RawProjects>,
     san_mateo: Option<&SanMateoConfig>,
+    retired: &mut Vec<String>,
 ) -> Result<(ToolsConfig, Option<ProjectsConfig>), ConfigError> {
     let tools = super::tools(raw_tools)?;
     let section = raw
-        .map(|raw| projects(raw, san_mateo, tools.tick_writes))
+        .map(|raw| projects(raw, san_mateo, retired))
         .transpose()?;
     Ok((tools, section))
 }
 
-/// Checks the `[projects]` section against the San Mateo remote and the
-/// tick rule.
+/// Checks the `[projects]` section against the San Mateo remote. A
+/// retired key adds a note to `retired`.
 ///
 /// # Errors
 ///
@@ -167,9 +273,10 @@ pub(super) fn with_tools(
 fn projects(
     raw: RawProjects,
     san_mateo: Option<&SanMateoConfig>,
-    tick_writes: TickWrites,
+    retired: &mut Vec<String>,
 ) -> Result<ProjectsConfig, ConfigError> {
     let bad = |why: String| ConfigError::Projects(why);
+    let mutants = mutants(raw.mutants.as_ref())?;
     let tools = raw.tools.unwrap_or_default();
     if tools == ProjectTools::Shell {
         return Err(bad(String::from(
@@ -241,19 +348,21 @@ fn projects(
                 project.name
             )));
         }
-        // A tick runs read-only in the engine unless ticks write.
-        if project.ticks && !tick_writes.workspace() {
-            return Err(bad(format!(
-                "project `{}` sets ticks = true, which needs [tools] tick_writes = \"workspace\"",
+        if project.ticks.is_some() {
+            retired.push(format!(
+                "project `{}` sets ticks, which is retired: write unattended \
+                 (ADR one-permission-model)",
                 project.name
-            )));
+            ));
         }
+        // The new key wins over the old one.
+        let unattended = project.unattended.or(project.ticks).unwrap_or(false);
         projects.push(Project {
             name: project.name,
             integration: project.integration,
             repo: project.repo.to_ascii_lowercase(),
             base,
-            ticks: project.ticks,
+            unattended,
         });
     }
     Ok(ProjectsConfig {
@@ -261,6 +370,7 @@ fn projects(
         git_url,
         tools,
         projects,
+        mutants,
     })
 }
 

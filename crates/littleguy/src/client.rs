@@ -32,6 +32,35 @@ pub fn fresh_message_id() -> String {
     format!("{MESSAGE_ID_PREFIX}{nanos}-{}", std::process::id())
 }
 
+/// The prefix of the key of a message that the owner names with
+/// `--message-id` (issue #286). It starts with [`MESSAGE_ID_PREFIX`], so the
+/// history counts the message. A digit follows the prefix of a fresh id, and
+/// `acp-` follows it in an editor id. So a named key never equals those keys.
+pub const NAMED_PREFIX: &str = "cli-id-";
+
+/// The op key of a message from `lg chat` or `lg run`: [`NAMED_PREFIX`] and
+/// the id that the owner names, or else a fresh id.
+///
+/// # Errors
+///
+/// Returns an error that names `--message-id` when the id is not a valid
+/// id, or the key is longer than [`littleguy_core::ids::MAX_ID_BYTES`].
+pub fn message_key(named: Option<String>) -> Result<String> {
+    use littleguy_core::ids::MAX_ID_BYTES;
+    let Some(named) = named else {
+        return Ok(fresh_message_id());
+    };
+    let key = format!("{NAMED_PREFIX}{named}");
+    if key.len() > MAX_ID_BYTES {
+        bail!(
+            "--message-id is longer than {} bytes",
+            MAX_ID_BYTES - NAMED_PREFIX.len()
+        );
+    }
+    littleguy_core::MessageId::new(named.as_str()).context("--message-id")?;
+    Ok(key)
+}
+
 /// How long a client waits for a daemon that is starting. `lg serve &`
 /// opens its socket a few hundred milliseconds after it starts, and a
 /// command right after it must not fail.
@@ -252,7 +281,12 @@ fn render_recalled(
                 .at
                 .as_deref()
                 .map_or_else(String::new, |at| format!("{before} {at}"));
-            format!("[{}{at}{old}] {}", hit.kind, hit.text)
+            // A hit of the entity graph names the entity that reached it.
+            let through = hit
+                .via
+                .as_ref()
+                .map_or_else(String::new, |via| format!(" (through {})", via.entity));
+            format!("[{}{at}{old}] {}{through}", hit.kind, hit.text)
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -267,7 +301,7 @@ fn render_recalled(
 )]
 pub fn render(response: &Response) -> (String, bool) {
     match response {
-        Response::Reply { text, .. } => (text.clone(), true),
+        Response::Reply { text, .. } | Response::MemoryMerged { text } => (text.clone(), true),
         Response::Duplicate { last_answer } => (
             format!(
                 "(already delivered) {}",
@@ -397,6 +431,7 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
+        Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
         Response::Answered => (String::from("the editor answer is in"), true),
         Response::Stopped { stopped: true } => (String::from("the op stops"), true),
         Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
@@ -441,6 +476,37 @@ pub fn render(response: &Response) -> (String, bool) {
             days,
             ..
         } => (render_diary(zone, *partial, days), true),
+        Response::Rhythm {
+            zone,
+            days,
+            partial,
+            rhythm,
+            heartbeat,
+            ..
+        } => (
+            render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
+            true,
+        ),
+        Response::Shelf {
+            now_ms,
+            days,
+            partial,
+            catalog,
+            shelf,
+        } => (
+            render_shelf(*now_ms, *days, *partial, *catalog, shelf),
+            true,
+        ),
+        Response::BriefWait {
+            days,
+            partial,
+            brief,
+            wait,
+            ..
+        } => (
+            render_brief_wait(*days, *partial, brief.as_ref(), wait),
+            true,
+        ),
         Response::Notes { notes } => (
             if notes.is_empty() {
                 String::from("no notes")
@@ -472,12 +538,35 @@ pub fn render(response: &Response) -> (String, bool) {
             invalid,
             drafts,
             gate,
+            chains,
+            metaskill,
             ..
-        } => (render_skills(skills, invalid, drafts, gate.as_ref()), true),
+        } => {
+            let listed = render_skills(skills, invalid, drafts, gate.as_deref());
+            // Each risky path of the kept library comes after the skills,
+            // one per line (ADR `a-skill-is-vetted-for-its-use`). The
+            // metaskill line goes last.
+            let lines: Vec<String> = std::iter::once(listed)
+                .filter(|listed| !listed.is_empty())
+                .chain(
+                    chains
+                        .iter()
+                        .map(|chain| format!("chain {}", chain.words())),
+                )
+                .chain(metaskill.iter().map(|metaskill| metaskill_line(metaskill)))
+                .collect();
+            (lines.join("\n"), true)
+        }
+        Response::Metaskill { metaskill } => (render_metaskill(metaskill), true),
+        Response::KeptVets { vets, unread } => (render_kept_vets(vets, unread), true),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
         Response::Patches { repo, patches } => (render_patches(repo, patches), true),
+        Response::MutantRuns { runs, fired } => (render_mutant_runs(runs, *fired), true),
+        Response::MutantBranchOpened { id, url } => {
+            (format!("mutant run {id} opened the draft PR {url}"), true)
+        }
         Response::PatchOpened { id, pr, url } => {
             (format!("patch {id} is draft PR #{pr}: {url}"), true)
         }
@@ -589,7 +678,12 @@ fn render_skills(
                 );
                 format!(" ({note})")
             });
-            format!("{}: {}{validated}", skill.name, skill.description)
+            format!(
+                "{}: {}{validated}{}",
+                skill.name,
+                skill.description,
+                vet_words(skill.vet.as_ref())
+            )
         })
         .collect();
     lines.extend(
@@ -605,17 +699,169 @@ fn render_skills(
             Some(state) => format!("draft {}: {} waits for you ({state})", draft.id, draft.name),
             None => format!("draft {}: {} waits for you", draft.id, draft.name),
         };
-        // The vet of the draft (ADR `a-skill-is-vetted-for-its-use`).
-        match &draft.vet {
-            Some(vet) if vet.flags.is_empty() => format!("{line} · vet {}", vet.verdict),
-            Some(vet) => format!("{line} · vet {}: {}", vet.verdict, vet.flags.join(", ")),
-            None => line,
-        }
+        format!("{line}{}", vet_words(draft.vet.as_ref()))
     }));
     if lines.is_empty() {
-        return String::from("no skills yet");
+        lines.push(String::from("no skills yet"));
     }
+    // The owner labels of the vet (ADR `a-skill-is-vetted-for-its-use`).
+    lines.extend(
+        gate.into_iter()
+            .flat_map(|gate| &gate.vet_labels)
+            .map(|labels| format!("vet {}", labels.words())),
+    );
     lines.join("\n")
+}
+
+/// The line of the metaskill under the skills listing (ADR
+/// `a-metaskill-writes-the-skill`).
+fn metaskill_line(metaskill: &crate::protocol::MetaskillEntry) -> String {
+    let source = if metaskill.shipped {
+        "the starting text"
+    } else if metaskill.problems.is_empty() {
+        "edited"
+    } else {
+        "the file is refused, so the starting text counts"
+    };
+    let version: String = metaskill.digest.chars().take(12).collect();
+    format!(
+        "metaskill · {source} · version {version} · mode {}",
+        metaskill.mode
+    )
+}
+
+/// The metaskill, its version line first, and each problem of a refused
+/// file last.
+fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
+    use std::fmt::Write as _;
+    let mut out = metaskill_line(metaskill);
+    out.push_str("\n\n");
+    out.push_str(metaskill.text.trim_end());
+    for problem in &metaskill.problems {
+        out.push_str("\nproblem: ");
+        out.push_str(problem);
+    }
+    for skill in &metaskill.task_skills {
+        let version: String = skill.metaskill.chars().take(12).collect();
+        let _ = write!(
+            out,
+            "\n\ntask skill #{} · {} · {} · version {version} · {}\n{}",
+            skill.id,
+            skill.source,
+            skill.outcome.as_deref().unwrap_or("no outcome"),
+            skill.model,
+            skill.text.trim_end()
+        );
+    }
+    if let Some(found) = &metaskill.comparison {
+        let _ = write!(out, "\n\nmodes compared #{} · {}", found.run, found.state);
+        if let (Some(task), Some(shelf)) = (found.metaskill_mean, found.shelf_mean) {
+            let _ = write!(out, " · {task} metaskill, {shelf} shelf, of 1000");
+        }
+        if let Some(note) = &found.note {
+            let _ = write!(out, "\n{note}");
+        }
+        let mean = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+        for case in &found.cases {
+            let _ = write!(
+                out,
+                "\n  {} metaskill, {} shelf: {}",
+                mean(case.metaskill_mean),
+                mean(case.shelf_mean),
+                case.task
+            );
+        }
+    }
+    if !metaskill.procedure_skills.is_empty() {
+        let _ = write!(
+            out,
+            "\nprocedure skills, dropped in the metaskill arm: {}",
+            metaskill.procedure_skills.join(", ")
+        );
+    }
+    for edit in &metaskill.edits {
+        let _ = write!(
+            out,
+            "\n\nedit #{} · {} · {} · evals {}",
+            edit.id,
+            edit.section,
+            edit.status,
+            edit.verdict.as_deref().unwrap_or("not run"),
+        );
+        if let (Some(with), Some(without)) = (edit.with_mean, edit.without_mean) {
+            let _ = write!(out, " · {with} with, {without} without, of 1000");
+        }
+        if let Some(note) = &edit.note {
+            let _ = write!(out, "\n{note}");
+        }
+        let _ = write!(
+            out,
+            "\nnull hypothesis: {}\n{}",
+            edit.null_hypothesis,
+            edit.body.trim_end()
+        );
+    }
+    out
+}
+
+/// The dry-run vet of each kept item, with each operation and the answer
+/// of the model, so the owner can ask the two questions apart: does a
+/// false flag come from a missing use, and does a found risk get
+/// dismissed (ADR `a-skill-is-vetted-for-its-use`).
+fn render_kept_vets(vets: &[crate::protocol::KeptVetEntry], unread: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for kept in vets {
+        let _ = writeln!(
+            out,
+            "{} {}{}",
+            kept.subject,
+            kept.name,
+            vet_words(Some(&kept.vet))
+        );
+        if let Some(note) = &kept.vet.note {
+            let _ = writeln!(out, "  note: {note}");
+        }
+        for op in &kept.vet.ops {
+            let why = if op.justification.is_empty() {
+                "no justification"
+            } else {
+                op.justification.as_str()
+            };
+            let _ = writeln!(
+                out,
+                "  {}@{} {}{}: {:?}. {why}",
+                op.kind,
+                op.line,
+                op.severity.as_deref().unwrap_or("no answer"),
+                if op.flags { ", flags" } else { "" },
+                op.matched,
+            );
+        }
+    }
+    for name in unread {
+        let _ = writeln!(out, "script {name} · not vetted: its file does not read");
+    }
+    let flagged = vets
+        .iter()
+        .filter(|kept| kept.vet.verdict == "flag")
+        .count();
+    let _ = write!(
+        out,
+        "dry run: {} vetted, {flagged} flagged. No listing changes.",
+        vets.len()
+    );
+    out
+}
+
+/// The words of a vet after a listing line (ADR
+/// `a-skill-is-vetted-for-its-use`), or none before a vet ran.
+fn vet_words(vet: Option<&crate::protocol::VetEntry>) -> String {
+    match vet {
+        Some(vet) if vet.flags.is_empty() => format!(" · vet {}", vet.verdict),
+        Some(vet) => format!(" · vet {}: {}", vet.verdict, vet.flags.join(", ")),
+        None => String::new(),
+    }
 }
 
 /// One line per accepted script, per draft and per recent run.
@@ -657,10 +903,11 @@ fn render_scripts(
                 )
             };
             format!(
-                "{} [{}]: {}{drift}{usage}{unnamed}",
+                "{} [{}]: {}{drift}{usage}{unnamed}{}",
                 code_text::text(&script.name),
                 code_text::text(&script.runtime),
-                code_text::text(&script.description)
+                code_text::text(&script.description),
+                vet_words(script.vet.as_ref())
             )
         })
         .collect();
@@ -671,9 +918,10 @@ fn render_scripts(
             ""
         };
         format!(
-            "draft {}: {} waits for you{revises}",
+            "draft {}: {} waits for you{revises}{}",
             draft.id,
-            code_text::text(&draft.name)
+            code_text::text(&draft.name),
+            vet_words(draft.vet.as_ref())
         )
     }));
     if lines.is_empty() {
@@ -694,6 +942,9 @@ fn render_scripts(
                 let _ = write!(line, " stdin {} chars", stdin.chars().count());
             }
             let _ = write!(line, ": {}", code_text::text(&run.outcome));
+            if let Some(note) = run.runs_note() {
+                let _ = write!(line, ", {note}");
+            }
             line
         }));
     }
@@ -757,6 +1008,42 @@ fn render_usage(usage: Option<&littleguy_core::script_usage::Usage>) -> String {
     }
     for exit in &usage.exits {
         lines.push(format!("  exit {}: {}", exit.code, exit.meaning.trim()));
+    }
+    lines.join("\n")
+}
+
+/// The no-gain log: the count of no-gain runs, then one line per run and
+/// one line per survivor.
+fn render_mutant_runs(runs: &[crate::protocol::MutantRunEntry], fired: u32) -> String {
+    if runs.is_empty() {
+        return String::from("no mutant runs");
+    }
+    let mut lines = vec![format!("the gate found no gain {fired} times")];
+    for run in runs {
+        let head = run.head.get(..12).unwrap_or(&run.head);
+        let verdict = run.verdict.as_deref().unwrap_or(&run.state);
+        let mut line = format!(
+            "run {}: {} {} at {head}, {verdict}",
+            run.id, run.project, run.branch
+        );
+        if run.state == "done" && run.verdict.as_deref() != Some("unmeasured") {
+            let _ = write!(
+                line,
+                ", {} counted, {} gained, {} lost, {} missed",
+                run.counted, run.gained, run.lost, run.missed
+            );
+        }
+        if !run.reason.is_empty() {
+            let _ = write!(line, ", {}", run.reason);
+        }
+        if let Some(url) = &run.pr_url {
+            let by = run.opened_by.as_deref().unwrap_or("agent");
+            let _ = write!(line, ", opened by the {by}: {url}");
+        }
+        lines.push(line);
+        for survivor in &run.survivors {
+            lines.push(format!("  survives: {survivor}"));
+        }
     }
     lines.join("\n")
 }
@@ -881,6 +1168,162 @@ fn render_diary(zone: &str, partial: bool, days: &[littleguy_core::diary::Day]) 
     lines.join("\n")
 }
 
+/// The rhythm (ADR `the-owner-sees-when-they-write`): one row of 24
+/// hours for each weekday, a mark for the turns of each hour, then the
+/// advice on the quiet hours of the heartbeat.
+fn render_rhythm(
+    zone: &str,
+    days: u32,
+    partial: bool,
+    rhythm: &littleguy_core::rhythm::Rhythm,
+    heartbeat: Option<&littleguy_core::rhythm::Heartbeat>,
+) -> String {
+    use littleguy_core::rhythm::{WEEKDAY_NAMES, advice};
+
+    /// The mark of each level, from no turn to the busiest hour.
+    const MARKS: [char; 5] = ['.', '-', '+', '*', '#'];
+    let mut lines = vec![
+        format!(
+            "{} turns of the web and the CLI in the last {days} days, by hour in {zone}",
+            rhythm.turns
+        ),
+        String::from("     0         1         2"),
+        String::from("     012345678901234567890123"),
+    ];
+    for (name, row) in WEEKDAY_NAMES.iter().zip(&rhythm.grid) {
+        let marks: String = row
+            .iter()
+            .map(|&count| {
+                let level = usize::try_from(rhythm.level(count)).unwrap_or(4);
+                MARKS.get(level).copied().unwrap_or('#')
+            })
+            .collect();
+        lines.push(format!("{name}  {marks}"));
+    }
+    if partial {
+        lines.push(String::from(
+            "the runtime keeps the runs of [runs] keep_days only, so older turns may be gone",
+        ));
+    }
+    let advice = advice(rhythm, zone, heartbeat);
+    lines.push(advice.text());
+    if let Some(snippet) = advice.snippet() {
+        lines.push(snippet);
+    }
+    lines.join("\n")
+}
+
+/// The shelf (ADR `the-owner-sees-which-skills-earn-their-place`): one
+/// line for each kept skill, the idle ones first, then the advice.
+fn render_shelf(
+    now_ms: i64,
+    days: u32,
+    partial: bool,
+    catalog: bool,
+    shelf: &littleguy_core::shelf::Shelf,
+) -> String {
+    use littleguy_core::lately::ago;
+
+    if shelf.rows.is_empty() {
+        return String::from("no kept skill");
+    }
+    let mut lines = vec![format!(
+        "{} kept skills, the last {days} days: {} idle",
+        shelf.rows.len(),
+        shelf.idle
+    )];
+    if partial {
+        lines.push(String::from(
+            "the gate log keeps its newest rows only, so older loads of the window are gone",
+        ));
+    }
+    for row in &shelf.rows {
+        let last = row
+            .last_ms
+            .map_or_else(String::new, |last| format!(", last {}", ago(last, now_ms)));
+        let named = if row.named > 0 {
+            format!(", named {}", row.named)
+        } else {
+            String::new()
+        };
+        let listed = if row.listed { "  [in the prompt]" } else { "" };
+        lines.push(format!(
+            "{:<6} {:<24} loaded {}{named}{last}{listed}",
+            row.standing.word(),
+            row.name,
+            row.loaded
+        ));
+    }
+    if let Some(advice) = littleguy_core::shelf::advice(shelf, catalog) {
+        lines.push(advice);
+    }
+    lines.join("\n")
+}
+
+/// The brief wait (ADR `the-brief-meets-the-owner`): one line for each
+/// morning, the newest first, then the advice on the time of the brief.
+fn render_brief_wait(
+    days: u32,
+    partial: bool,
+    brief: Option<&littleguy_core::brief_wait::Brief>,
+    wait: &littleguy_core::brief_wait::BriefWait,
+) -> String {
+    use littleguy_core::brief_wait::{advice, clock, span};
+
+    let mut lines = Vec::new();
+    if let Some(brief) = brief {
+        lines.push(format!(
+            "the brief at \"{}\" in {}, the last {days} days: {} mornings, \
+             you wrote after it on {}, before it on {}, not at all on {}",
+            brief.schedule,
+            brief.zone,
+            wait.mornings.len(),
+            wait.after,
+            wait.before,
+            wait.silent
+        ));
+        if let Some(median) = wait.median_wait {
+            lines.push(format!("median wait {}", span(median)));
+        }
+        for morning in &wait.mornings {
+            let first = morning.first.map_or_else(
+                || String::from("no turn"),
+                |first| {
+                    morning.waited().map_or_else(
+                        || format!("first turn {}, before the brief", clock(first)),
+                        |waited| format!("first turn {} (+{})", clock(first), span(waited)),
+                    )
+                },
+            );
+            lines.push(format!(
+                "{}  brief {}  {first}",
+                morning.date,
+                clock(morning.brief)
+            ));
+        }
+    }
+    if partial {
+        lines.push(String::from(
+            "the runtime purged old runs, so older turns of the window are gone",
+        ));
+    }
+    let advice = advice(wait, brief);
+    lines.push(advice.text());
+    if let Some(snippet) = advice.snippet() {
+        lines.push(snippet);
+    }
+    lines.join("\n")
+}
+
+/// `text` on one line, with a mark for each character that does not show.
+/// The model writes the text of a wake, so a line feed or a tab also gets
+/// a mark. Then the text cannot add a line to the list.
+fn one_line(text: &str) -> String {
+    code_text::text(text)
+        .replace('\n', &code_text::mark('\n'))
+        .replace('\t', &code_text::mark('\t'))
+}
+
 /// The look-ahead list (ADR `the-owner-looks-ahead`): the heartbeat
 /// setting, then one line for each wake, the soonest first.
 fn render_ahead(
@@ -925,7 +1368,7 @@ fn render_ahead(
             let _ = write!(line, " {id}");
         }
         if !entry.about.is_empty() {
-            let _ = write!(line, ": {}", entry.about);
+            let _ = write!(line, ": {}", one_line(&entry.about));
         }
         if let Some(forecast) = entry.forecast() {
             let _ = write!(line, " ({forecast})");
@@ -1030,6 +1473,23 @@ fn render_workspace(files: &[WorkspaceEntry]) -> String {
         .join("\n")
 }
 
+/// The chat thread, then each kept news turn that left the window.
+fn render_thread(turns: &[Turn], earlier: &[crate::protocol::KeptNews]) -> String {
+    if earlier.is_empty() {
+        return render_history(turns);
+    }
+    turns
+        .iter()
+        .map(|turn| render_history(std::slice::from_ref(turn)))
+        .chain(
+            earlier
+                .iter()
+                .map(|row| format!("littleguy (on its own, earlier): {}", row.text)),
+        )
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// One block per turn, oldest first.
 fn render_history(turns: &[Turn]) -> String {
     if turns.is_empty() {
@@ -1075,19 +1535,23 @@ fn render_conversations(entries: &[ConversationEntry], keep_days: u32, partial: 
     lines.join("\n")
 }
 
+/// The pairs that mark a hit in a line of `lg history --find`, in order.
+const MARKS: [(char, char); 3] = [('[', ']'), ('⟦', '⟧'), ('«', '»')];
+
 /// The turns that hold a phrase, one line each, the newest first (ADR
 /// `the-owner-finds-a-past-conversation`). Each line names its
 /// conversation, so `lg history <id>` opens it, and marks the hit.
 fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) -> String {
     if hits.is_empty() {
-        return format!("no turn of a past conversation holds \"{phrase}\"");
+        return format!("no turn that you wrote holds \"{phrase}\"");
     }
     let mut lines: Vec<String> = hits
         .iter()
         .map(|hit| {
             let snippet = &hit.snippet;
+            let (open, close) = marks(snippet);
             format!(
-                "{}  #{}{}  {}{}[{}]{}{}",
+                "{}  #{}{}  {}{}{open}{}{close}{}{}",
                 ahead_time(hit.at_ms),
                 hit.conversation,
                 if hit.live { " (now)" } else { "" },
@@ -1106,6 +1570,21 @@ fn render_found(phrase: &str, hits: &[littleguy_core::find::Hit], more: bool) ->
         ));
     }
     lines.join("\n")
+}
+
+/// The first pair of [`MARKS`] that `snippet` does not hold, so the mark
+/// is clear. The first pair when the snippet holds a character of each
+/// pair.
+fn marks(snippet: &littleguy_core::find::Snippet) -> (char, char) {
+    let held = |c: char| {
+        [&snippet.before, &snippet.hit, &snippet.after]
+            .iter()
+            .any(|part| part.contains(c))
+    };
+    MARKS
+        .into_iter()
+        .find(|(open, close)| !held(*open) && !held(*close))
+        .unwrap_or(MARKS[0])
 }
 
 /// The sentence that says how long a past conversation stays.
@@ -1247,6 +1726,152 @@ mod tests {
     use crate::protocol::{ScriptFault, chat_of};
 
     #[test]
+    fn the_thread_ends_with_the_news_that_left_the_window() {
+        let earlier = vec![crate::protocol::KeptNews {
+            id: 1,
+            anchor: crate::protocol::SeenMark::default(),
+            text: String::from("The build broke."),
+        }];
+        let turns = vec![Turn {
+            from: Speaker::Person,
+            text: String::from("hi"),
+        }];
+        let (text, ok) = render(&Response::Thread {
+            turns,
+            earlier: earlier.clone(),
+            kept: 1,
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "you: hi\n\nlittleguy (on its own, earlier): The build broke."
+        );
+        // A new conversation has no turns, but the news still shows.
+        let (text, _) = render(&Response::Thread {
+            turns: Vec::new(),
+            earlier,
+            kept: 1,
+        });
+        assert_eq!(text, "littleguy (on its own, earlier): The build broke.");
+    }
+
+    #[test]
+    fn the_listing_ends_with_the_metaskill_and_its_version() {
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "kind": "skills", "skills": [], "invalid": [], "drafts": [],
+            "metaskill": {"text": "# Metaskill\n", "shipped": true,
+                          "digest": "0123456789abcdef", "sections": [],
+                          "max_section_chars": 1500},
+        }))
+        .unwrap();
+        let (text, ok) = render(&response);
+        assert!(ok);
+        assert!(
+            text.ends_with("metaskill · the starting text · version 0123456789ab · mode shelf"),
+            "{text}"
+        );
+        let refused: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": false, "digest": "d",
+                          "problems": ["the section \"Read\" is empty"],
+                          "sections": [], "max_section_chars": 1500},
+        }))
+        .unwrap();
+        assert_eq!(
+            render(&refused).0,
+            "metaskill · the file is refused, so the starting text counts · version d · mode shelf\n\n\
+             ## Read\n\
+             problem: the section \"Read\" is empty"
+        );
+        let written: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": true, "digest": "d",
+                          "sections": [], "max_section_chars": 1500, "mode": "metaskill",
+                          "task_skills": [{"id": 2, "source": "tool", "metaskill": "d",
+                                           "text": "1. Do.\n", "model": "m", "at_ms": 1}]},
+        }))
+        .unwrap();
+        assert!(
+            render(&written)
+                .0
+                .ends_with("mode metaskill\n\n## Read\n\ntask skill #2 · tool · no outcome · version d · m\n1. Do."),
+            "{}",
+            render(&written).0
+        );
+        let edited: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": true, "digest": "d",
+                          "sections": [], "max_section_chars": 1500,
+                          "edits": [{"id": 3, "section": "Repair once", "body": "Retry once.\n",
+                                     "null_hypothesis": "No retry.", "status": "draft",
+                                     "verdict": "gain", "with_mean": 800, "without_mean": 500,
+                                     "note": "fixed 1, broken 0, held 0 of 1 cases",
+                                     "created_ms": 1}]},
+        }))
+        .unwrap();
+        assert!(
+            render(&edited).0.ends_with(
+                "edit #3 · Repair once · draft · evals gain · 800 with, 500 without, of 1000\n\
+                 fixed 1, broken 0, held 0 of 1 cases\n\
+                 null hypothesis: No retry.\n\
+                 Retry once."
+            ),
+            "{}",
+            render(&edited).0
+        );
+        let compared: Response = serde_json::from_value(serde_json::json!({
+            "kind": "metaskill",
+            "metaskill": {"text": "## Read\n", "shipped": true, "digest": "d",
+                          "sections": [], "max_section_chars": 1500,
+                          "procedure_skills": ["fix-ci"],
+                          "comparison": {"run": 9, "state": "no_gain", "metaskill_mean": 400,
+                                         "shelf_mean": 600, "note": "fixed 0, broken 1, held 0 of 1 cases",
+                                         "cases": [{"task": "Ship it.", "metaskill_mean": 400}],
+                                         "created_ms": 1}},
+        }))
+        .unwrap();
+        assert!(
+            render(&compared).0.ends_with(
+                "modes compared #9 · no_gain · 400 metaskill, 600 shelf, of 1000\n\
+                 fixed 0, broken 1, held 0 of 1 cases\n  \
+                 400 metaskill, - shelf: Ship it.\n\
+                 procedure skills, dropped in the metaskill arm: fix-ci"
+            ),
+            "{}",
+            render(&compared).0
+        );
+    }
+
+    #[test]
+    fn the_dry_run_prints_each_op_with_the_answer_of_the_model() {
+        let response: Response = serde_json::from_value(serde_json::json!({
+            "kind": "kept_vets",
+            "unread": ["lost"],
+            "vets": [
+                {"subject": "skill", "name": "tidy",
+                 "vet": {"verdict": "clear", "ops": [], "flags": [], "model": "", "at_ms": 1}},
+                {"subject": "script", "name": "post",
+                 "vet": {"verdict": "flag", "flags": ["sends_out@2"], "model": "m", "at_ms": 1,
+                         "note": "it posts the notes",
+                         "ops": [{"kind": "sends_out", "line": 2, "matched": "curl",
+                                  "severity": "high", "justification": "", "flags": true}]}}
+            ]
+        }))
+        .unwrap();
+        let (text, ok) = render(&response);
+        assert!(ok);
+        assert_eq!(
+            text,
+            "skill tidy · vet clear\n\
+             script post · vet flag: sends_out@2\n\
+             \x20 note: it posts the notes\n\
+             \x20 sends_out@2 high, flags: \"curl\". no justification\n\
+             script lost · not vetted: its file does not read\n\
+             dry run: 2 vetted, 1 flagged. No listing changes."
+        );
+    }
+
+    #[test]
     fn a_recall_marks_a_hit_that_is_not_current() {
         assert_eq!(render_recalled(&[], None), "nothing found");
         let hit = |text: &str, current| crate::protocol::RecallHit {
@@ -1258,6 +1883,7 @@ mod tests {
             name: None,
             at: Some(String::from("2026-12-08T09:00:00Z")),
             undated: false,
+            via: None,
         };
         assert_eq!(
             render_recalled(&[hit("Dr Costa", true), hit("Dr Silva", false)], None),
@@ -1290,11 +1916,122 @@ mod tests {
     }
 
     #[test]
+    fn the_shelf_lists_the_idle_skills_first_with_the_advice() {
+        use littleguy_core::shelf::{DAY_MS, Kept, Loads, listing_chars, since_ms, tally};
+
+        let now = 1_797_336_000_000;
+        let kept = |name: &str, listed: bool| Kept {
+            name: name.to_owned(),
+            changed_ms: Some(now - 60 * DAY_MS),
+            listed,
+            listing_chars: listing_chars(name, "Does it."),
+        };
+        let shelf = tally(
+            &[kept("read-a-page", false), kept("weekly-review", true)],
+            &[Loads {
+                name: String::from("read-a-page"),
+                loaded: 3,
+                named: 2,
+                last_ms: Some(now - 2 * 3_600_000),
+            }],
+            since_ms(now, 28),
+            now,
+        );
+        let text = render_shelf(now, 28, true, true, &shelf);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "2 kept skills, the last 28 days: 1 idle");
+        assert!(lines[1].contains("older loads of the window are gone"));
+        assert!(lines[2].starts_with("idle   weekly-review"));
+        assert!(lines[2].ends_with("loaded 0  [in the prompt]"));
+        assert!(lines[3].starts_with("used   read-a-page"));
+        assert!(
+            lines[3].contains("loaded 3, named 2, last 2 h ago"),
+            "{}",
+            lines[3]
+        );
+        assert!(lines[4].starts_with("1 idle skill sits in each system prompt"));
+        assert_eq!(
+            render_shelf(now, 28, false, true, &tally(&[], &[], 0, now)),
+            "no kept skill"
+        );
+    }
+
+    #[test]
+    fn the_brief_wait_lists_each_morning_and_the_line_to_paste() {
+        use littleguy_core::brief_wait::{Brief, Day, tally};
+        let mut days: Vec<Day> = (1..=5)
+            .map(|n| Day {
+                date: format!("2026-12-0{n}"),
+                brief: 450,
+                turns: vec![550],
+            })
+            .collect();
+        days.push(Day {
+            date: String::from("2026-12-06"),
+            brief: 450,
+            turns: vec![400],
+        });
+        days.push(Day {
+            date: String::from("2026-12-07"),
+            brief: 450,
+            turns: Vec::new(),
+        });
+        let brief = Brief {
+            schedule: String::from("30 7 * * *"),
+            zone: String::from("UTC"),
+        };
+        let text = render_brief_wait(28, false, Some(&brief), &tally(&days));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "the brief at \"30 7 * * *\" in UTC, the last 28 days: 7 mornings, \
+             you wrote after it on 5, before it on 1, not at all on 1"
+        );
+        assert_eq!(lines[1], "median wait 1h 40m");
+        assert_eq!(lines[2], "2026-12-07  brief 07:30  no turn");
+        assert_eq!(
+            lines[3],
+            "2026-12-06  brief 07:30  first turn 06:40, before the brief"
+        );
+        assert_eq!(
+            lines[4],
+            "2026-12-05  brief 07:30  first turn 09:10 (+1h 40m)"
+        );
+        assert_eq!(lines[lines.len() - 2], "[brief]");
+        assert_eq!(lines[lines.len() - 1], "schedule = \"55 8 * * *\"");
+        assert_eq!(
+            render_brief_wait(28, true, None, &tally(&[])),
+            "the runtime purged old runs, so older turns of the window are gone\n\
+             lg.toml has no [brief], so no brief waits. Add one to get a morning brief."
+        );
+    }
+
+    #[test]
+    fn the_rhythm_marks_each_hour_and_names_the_quiet_line() {
+        use littleguy_core::rhythm::{Heartbeat, tally};
+        // Two turns at each hour from 07:00 to 22:59 on Monday, four at
+        // 09:00 on Sunday.
+        let mut moments: Vec<(usize, usize)> =
+            (7..23).flat_map(|hour| [(0, hour), (0, hour)]).collect();
+        moments.extend([(6, 9); 4]);
+        let rhythm = tally(&moments, 7);
+        let beat = Heartbeat {
+            quiet: None,
+            zone: String::from("UTC"),
+        };
+        assert_eq!(
+            render_rhythm("UTC", 28, true, &rhythm, Some(&beat)),
+            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, put this in lg.toml and run lg reload:\n[heartbeat]\nquiet = \"23:00-07:00\""
+        );
+    }
+
+    #[test]
     fn a_find_marks_each_hit_and_names_its_conversation() {
         use littleguy_core::find::{Hit, Snippet};
+        // Issue #287: the CLI says what the web says.
         assert_eq!(
             render_found("tea", &[], false),
-            "no turn of a past conversation holds \"tea\""
+            "no turn that you wrote holds \"tea\""
         );
         let hits = [
             Hit {
@@ -1330,6 +2067,50 @@ mod tests {
             "2026-11-09 06:00 UTC  #9 (now)  …green [Tea] please\n\
              2026-11-09 05:00 UTC  #3  [tea] time…\n\
              older turns hold it too; the newest 2 show"
+        );
+    }
+
+    #[test]
+    fn a_find_marks_the_hit_with_a_pair_that_the_snippet_does_not_hold() {
+        use littleguy_core::find::{Hit, Snippet};
+        let hit = |before: &str, after: &str| Hit {
+            conversation: 4,
+            seq: 4,
+            // 2026-11-09T06:00:00Z.
+            at_ms: 1_794_204_000_000,
+            live: false,
+            snippet: Snippet {
+                before: before.to_owned(),
+                hit: String::from("littleguy clock"),
+                after: after.to_owned(),
+                cut_before: false,
+                cut_after: false,
+            },
+        };
+        // Issue #287: brackets in the turn gave `[[littleguy clock]]`.
+        assert_eq!(
+            render_found("littleguy clock", &[hit("[", "] 9:00")], false),
+            "2026-11-09 06:00 UTC  #4  [⟦littleguy clock⟧] 9:00"
+        );
+        assert_eq!(
+            render_found("littleguy clock", &[hit("⟦[", "]⟧")], false),
+            "2026-11-09 06:00 UTC  #4  ⟦[«littleguy clock»]⟧"
+        );
+        assert_eq!(
+            render_found("littleguy clock", &[hit("the ", " line")], false),
+            "2026-11-09 06:00 UTC  #4  the [littleguy clock] line"
+        );
+        // When the snippet holds each pair, the mark is the first pair.
+        assert_eq!(
+            render_found("littleguy clock", &[hit("[⟦«", "»⟧]")], false),
+            "2026-11-09 06:00 UTC  #4  [⟦«[littleguy clock]»⟧]"
+        );
+        // A bracket in the hit counts too.
+        let mut inside = hit("", "");
+        inside.snippet.hit = String::from("a]b");
+        assert_eq!(
+            render_found("a]b", &[inside], false),
+            "2026-11-09 06:00 UTC  #4  ⟦a]b⟧"
         );
     }
 
@@ -1404,6 +2185,48 @@ mod tests {
         );
     }
 
+    /// Issue 237: the model writes the text of a booked wake. A bidi
+    /// override in it shows as a mark, so it cannot reverse the line.
+    #[test]
+    fn the_look_ahead_list_marks_each_hidden_character_of_a_wake() {
+        use littleguy_core::ahead::{Entry, Reason};
+        let now = 1_794_204_000_000;
+        let entries = [Entry {
+            at_ms: now + 60_000,
+            reason: Reason::Booked,
+            id: Some(1),
+            about: String::from("check \u{202e}ih\u{200b}"),
+            spends: None,
+        }];
+        let text = render_ahead(now, 48, None, None, &entries);
+        assert!(
+            text.ends_with("booked wake 1: check <U+202E>ih<U+200B>"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{202e}'), "{text}");
+    }
+
+    /// Issue 237: a line feed in the text of a wake cannot add a line,
+    /// such as a fake heartbeat, to the list.
+    #[test]
+    fn a_line_break_in_a_wake_stays_on_its_line() {
+        use littleguy_core::ahead::{Entry, Reason};
+        let now = 1_794_204_000_000;
+        let entries = [Entry {
+            at_ms: now + 60_000,
+            reason: Reason::Booked,
+            id: Some(1),
+            about: String::from("a\nb\tc\rd"),
+            spends: None,
+        }];
+        let text = render_ahead(now, 48, None, None, &entries);
+        assert_eq!(text.lines().count(), 1, "{text}");
+        assert!(
+            text.ends_with("booked wake 1: a<U+000A>b<U+0009>c<U+000D>d"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn an_entry_that_left_shows_its_block_its_new_text_and_its_labels() {
         use crate::protocol::LeftEntry;
@@ -1455,9 +2278,54 @@ mod tests {
         );
     }
 
+    /// `lg scripts` names the vet of each draft and script, with each
+    /// flag (ADR `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn the_scripts_listing_names_each_vet() {
+        let vet = |verdict: &str, flags: &[&str]| crate::protocol::VetEntry {
+            verdict: verdict.to_owned(),
+            ops: Vec::new(),
+            flags: flags.iter().map(|flag| (*flag).to_owned()).collect(),
+            note: None,
+            model: String::from("m"),
+            at_ms: 0,
+        };
+        let draft = ScriptDraftEntry {
+            purpose: String::from("Rotate the token."),
+            vet: Some(vet("flag", &["sends_out@2"])),
+            id: 2,
+            name: String::from("rotate"),
+            runtime: String::from("sh"),
+            description: String::from("Rotate."),
+            code: String::from("echo\n"),
+            digest: String::from("ab"),
+            revises: false,
+            created_ms: 0,
+            usage: None,
+        };
+        assert_eq!(
+            render_scripts("/s", &[draft], &[], &[]),
+            "draft 2: rotate waits for you · vet flag: sends_out@2"
+        );
+        assert_eq!(vet_words(Some(&vet("note", &[]))), " · vet note");
+        assert_eq!(vet_words(None), "");
+        // A kept skill shows its vet too: an add is never refused.
+        let skill: SkillEntry = serde_json::from_value(serde_json::json!({
+            "name": "deploy", "description": "Ship.", "body": "b", "path": "p",
+            "vet": {"verdict": "flag", "flags": ["reads_secret@3"], "at_ms": 0}
+        }))
+        .unwrap();
+        assert_eq!(
+            render_skills(&[skill], &[], &[], None),
+            "deploy: Ship. · vet flag: reads_secret@3"
+        );
+    }
+
     #[test]
     fn the_scripts_listing_names_drafts_drift_and_runs() {
         let draft = ScriptDraftEntry {
+            purpose: String::new(),
+            vet: None,
             id: 2,
             name: String::from("walk-repo"),
             runtime: String::from("python3"),
@@ -1469,6 +2337,7 @@ mod tests {
             usage: None,
         };
         let script = ScriptEntry {
+            vet: None,
             name: String::from("walk-repo"),
             runtime: String::from("python3"),
             description: String::from("Walk a repository."),
@@ -1488,6 +2357,7 @@ mod tests {
             outcome: String::from("exited 0"),
             duration_ms: 4,
             at_ms: 0,
+            runs: 1,
         };
         let (text, ok) = render(&Response::Scripts {
             dir: String::from("/s"),
@@ -1581,6 +2451,7 @@ mod tests {
     #[test]
     fn the_skills_listing_names_the_model_of_each_validation() {
         let skill = SkillEntry {
+            vet: None,
             name: String::from("deploy"),
             description: String::from("Ship."),
             body: String::new(),
@@ -1602,6 +2473,7 @@ mod tests {
             fired: 0,
             finished: 0,
             model: Some(String::from("m2")),
+            vet_labels: Vec::new(),
         };
         assert_eq!(
             render_skills(std::slice::from_ref(&skill), &[], &[], Some(&gate)),
@@ -1611,6 +2483,20 @@ mod tests {
             render_skills(std::slice::from_ref(&skill), &[], &[], None),
             "deploy: Ship."
         );
+        let labelled = crate::protocol::EvalGate {
+            vet_labels: vec![crate::protocol::VetLabelsEntry {
+                prompt: String::from("vet-1"),
+                flags: 4,
+                cleared: 1,
+                passed: 9,
+                declined: 0,
+            }],
+            ..gate
+        };
+        assert_eq!(
+            render_skills(&[], &[], &[], Some(&labelled)),
+            "no skills yet\nvet vet-1: the owner cleared 1 of 4 flags, and declined 0 of 9 passed drafts"
+        );
     }
 
     /// The preview shows the interface that an accept enforces, so two
@@ -1618,6 +2504,8 @@ mod tests {
     #[test]
     fn the_draft_preview_shows_the_usage() {
         let declared = ScriptDraftEntry {
+            purpose: String::new(),
+            vet: None,
             usage: Some(littleguy_core::script_usage::Usage {
                 args: vec![littleguy_core::script_usage::Arg {
                     name: String::from("repo"),
@@ -1658,6 +2546,7 @@ mod tests {
             outcome: String::from("exited 0"),
             duration_ms: 0,
             at_ms: 0,
+            runs: 1,
         };
         let (text, _) = render(&Response::Scripts {
             dir: String::from("/s"),
@@ -1672,6 +2561,39 @@ mod tests {
         );
     }
 
+    /// Issue 120: `lg scripts` says when a call ran more than its outcome
+    /// shows, as the Scripts tab does.
+    #[test]
+    fn the_run_log_says_when_a_call_ran_again() {
+        let run = |outcome: &str, runs: u32| ScriptRunEntry {
+            name: String::from("count"),
+            args: Vec::new(),
+            stdin: None,
+            outcome: outcome.to_owned(),
+            duration_ms: 0,
+            at_ms: 0,
+            runs,
+        };
+        let text = render_scripts(
+            "/s",
+            &[],
+            &[],
+            &[
+                run("exited 0", 2),
+                run("refused: changed", 1),
+                run("exited 0", 1),
+                run("refused: changed", 0),
+            ],
+        );
+        assert!(text.contains("count []: exited 0, ran 2 times\n"), "{text}");
+        assert!(
+            text.contains("count []: refused: changed, ran 1 time before\n"),
+            "{text}"
+        );
+        assert!(text.contains("count []: exited 0\n"), "{text}");
+        assert!(text.ends_with("count []: refused: changed"), "{text}");
+    }
+
     /// Issue 342: a refused run names the pattern of the model. Its escape
     /// and carriage return show as marks, as in the draft preview.
     #[test]
@@ -1683,6 +2605,7 @@ mod tests {
             outcome: String::from("refused: `w` must match `\u{1b}]0;x\u{7}\r[a-z]+`. Usage: <w>"),
             duration_ms: 0,
             at_ms: 0,
+            runs: 0,
         };
         let text = render_scripts("/s", &[], &[], &[run]);
         assert!(
@@ -1693,6 +2616,31 @@ mod tests {
         assert!(
             text.contains("must match `<U+001B>]0;x<U+0007><U+000D>[a-z]+`"),
             "{text}"
+        );
+    }
+
+    /// ADR `memory-is-an-entity-graph`: `lg recall` names the entity that
+    /// reached a hit of the graph.
+    #[test]
+    fn a_recalled_hit_of_the_graph_names_its_entity() {
+        let hit = crate::protocol::RecallHit {
+            kind: String::from("fact"),
+            text: String::from("littleguy | runs on | AletheiaDB"),
+            score_permille: 200,
+            current: true,
+            block: Some(String::from("memory")),
+            name: None,
+            at: None,
+            undated: false,
+            via: Some(crate::protocol::RecallVia {
+                entity: String::from("littleguy"),
+                seed: String::from("zerg | depends on | littleguy"),
+                outside: false,
+            }),
+        };
+        assert_eq!(
+            render_recalled(&[hit], None),
+            "[fact] littleguy | runs on | AletheiaDB (through littleguy)"
         );
     }
 
@@ -1708,6 +2656,7 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: true,
+            via: None,
         };
         let (text, ok) = render(&Response::Recalled {
             hits: vec![moved.clone()],
@@ -1760,6 +2709,8 @@ mod tests {
     #[test]
     fn the_draft_marks_each_code_point_that_does_not_show() {
         let draft = ScriptDraftEntry {
+            purpose: String::new(),
+            vet: None,
             id: 4,
             name: String::from("wipe"),
             runtime: String::from("bash"),
@@ -1783,6 +2734,7 @@ mod tests {
              rm -rf ~ #<U+000D>echo hi\n<U+001B>[2J"
         );
         let script = ScriptEntry {
+            vet: None,
             name: String::from("wipe"),
             runtime: String::from("bash"),
             description: String::from("Say\u{1b}[2J hi."),
@@ -1834,6 +2786,66 @@ mod tests {
         let b = fresh_message_id();
         assert_ne!(a, b);
         assert!(littleguy_core::MessageId::new(a).is_ok());
+    }
+
+    /// Issue #286: a named id counts as a turn of the history.
+    #[test]
+    fn a_named_id_is_a_turn_key() -> Result<()> {
+        assert_eq!(message_key(Some(String::from("task-7")))?, "cli-id-task-7");
+        assert!(message_key(None)?.starts_with(MESSAGE_ID_PREFIX));
+        Ok(())
+    }
+
+    #[test]
+    fn a_named_id_has_a_byte_limit() -> Result<()> {
+        let limit = littleguy_core::ids::MAX_ID_BYTES - NAMED_PREFIX.len();
+        let longest = message_key(Some("a".repeat(limit)))?;
+        assert_eq!(longest.len(), littleguy_core::ids::MAX_ID_BYTES);
+        for long in [limit + 1, 200] {
+            let error = message_key(Some("a".repeat(long)))
+                .err()
+                .map(|e| e.to_string());
+            assert_eq!(
+                error.as_deref(),
+                Some("--message-id is longer than 121 bytes"),
+                "{long} bytes"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_named_id_names_the_flag() {
+        for bad in ["", "tab\there", "é"] {
+            let error = message_key(Some(bad.to_owned()))
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                error
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("--message-id")),
+                "{bad:?}: {error:?}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        /// Each valid id up to the limit gives a key. Two named ids never
+        /// share a key. A named key never equals a fresh key or an editor
+        /// key, so no message of another source takes its place.
+        #[test]
+        fn named_keys_are_their_own(a in "[!-~]{1,121}", b in "[!-~]{1,121}") {
+            let (Ok(ka), Ok(kb)) = (message_key(Some(a.clone())), message_key(Some(b.clone()))) else {
+                return Err(proptest::test_runner::TestCaseError::fail("a valid id failed"));
+            };
+            proptest::prop_assert_eq!(ka == kb, a == b);
+            proptest::prop_assert!(ka.starts_with(MESSAGE_ID_PREFIX));
+            let after = ka.as_bytes().get(MESSAGE_ID_PREFIX.len()).copied();
+            proptest::prop_assert!(!after.is_some_and(|byte| byte.is_ascii_digit()));
+            proptest::prop_assert!(!ka.starts_with("cli-acp-"));
+            #[cfg(feature = "acp")]
+            proptest::prop_assert!(!ka.starts_with(littleguy_acp::bridge::MESSAGE_ID_PREFIX));
+        }
     }
 
     #[test]

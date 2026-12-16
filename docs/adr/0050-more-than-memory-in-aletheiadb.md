@@ -4,6 +4,8 @@
 
 Accepted, 2026-12-01. The owner picked the recommendation: A for the
 knowledge tables, then C for research.
+Amended 2026-12-15: the section `[fleet]` is `[durability]`
+([ADR durability](durability.md)). The text below keeps the old name.
 
 ## Context
 
@@ -187,9 +189,11 @@ The order of the build:
   `agent:assistant/<owner>:research`. The sweep runs in the engine, so no
   tool of littleguy sees its rows. The daemon reads the transcript after
   each op, each tick, each approval and before each clear. The key of an
-  item is its tool call id and its label, so a transcript read twice
-  writes nothing new. Only the rows that the sweep accepted are kept. A
-  page keeps its URL after redirects and its first 8 000 characters. A
+  item is its tool call id, its label and a digest of what it keeps, so a
+  transcript read twice writes nothing new. A call id that a provider
+  uses again keeps its new research (ADR `the-content-keys-the-research`).
+  Only the rows that the sweep accepted are kept. A page keeps its URL
+  after redirects and its first 8 000 characters. A
   finding whose source is the URL of a kept page gets a `FROM` edge to
   that page. `recall` takes the kinds `findings` and `pages`, and `connect`
   seeds from both. Two parts wait. `Finding -ASKED_IN-> Episode` needs the

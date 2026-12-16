@@ -245,6 +245,39 @@ pub fn base_url(bind: SocketAddr) -> String {
     format!("http://{bind}")
 }
 
+/// Checks that the address of `plan` binds, before the daemon opens its
+/// files and its socket. autumn-web stops the process on a failed bind and
+/// gives no hint. This error names the config key to change (issue 130).
+///
+/// # Errors
+///
+/// Returns an error when the address does not bind, as when another
+/// process holds it.
+pub fn check_port(plan: &Plan) -> anyhow::Result<()> {
+    let key = if plan.hooks {
+        "[hooks] bind"
+    } else {
+        "[ui] bind"
+    };
+    let bind = plan.bind;
+    // The listener closes at once. autumn-web binds the address again.
+    std::net::TcpListener::bind(bind)
+        .map(drop)
+        .map_err(|error| {
+            let why = if error.kind() == std::io::ErrorKind::AddrInUse {
+                format!(
+                    "another process holds the web address {bind}. Another lg serve on another \
+                 database can hold it. Stop that process, or set {key} to a free address"
+                )
+            } else {
+                format!(
+                    "the web address {bind} does not bind. Set {key} to an address of this host"
+                )
+            };
+            anyhow::Error::new(error).context(why)
+        })
+}
+
 /// The autumn-web settings of the app at `plan`.
 ///
 /// Every mutating request needs the CSRF token, except a hook. A hook

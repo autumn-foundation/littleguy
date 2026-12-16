@@ -15,18 +15,26 @@
 //! [`Piece`] line for each piece of text while the model writes, then the
 //! response line (issue #67).
 
-pub use littleguy_stores::seen::SeenMark;
+use littleguy_core::MessageId;
+pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
 /// The largest request line, in bytes, with its newline. The daemon
-/// refuses a longer line and does not read the rest.
-pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// refuses a longer line. An `editor_answer` of the owner may be longer,
+/// up to `littleguy_core::request_size::MAX_ANSWER_BYTES`.
+pub use littleguy_core::request_size::MAX_REQUEST_BYTES;
 
 /// The error text for a request line above [`MAX_REQUEST_BYTES`]. The
 /// daemon and the client give the same text.
 #[must_use]
 pub fn too_long() -> String {
-    format!("the request is longer than {MAX_REQUEST_BYTES} bytes")
+    too_long_for(MAX_REQUEST_BYTES)
+}
+
+/// The error text for a request line above `limit` bytes.
+#[must_use]
+pub fn too_long_for(limit: usize) -> String {
+    format!("the request is longer than {limit} bytes")
 }
 
 /// A chat with the id `message_id` whose request line, with its newline,
@@ -79,6 +87,8 @@ pub enum Request {
     /// A message for the assistant, from `lg chat`.
     Chat {
         /// The id of the message. A retry with the same id delivers it once.
+        /// The history shows the message only when the id starts with
+        /// `cli-` (ADR `a-named-message-is-a-turn`).
         message_id: String,
         /// The text.
         text: String,
@@ -88,6 +98,8 @@ pub enum Request {
     /// each piece, then the response line.
     ChatStream {
         /// The id of the message. A retry with the same id delivers it once.
+        /// The history shows the message only when the id starts with
+        /// `cli-` (ADR `a-named-message-is-a-turn`).
         message_id: String,
         /// The text.
         text: String,
@@ -270,7 +282,12 @@ pub enum Request {
         why: Option<String>,
     },
     /// Start a run of the prompt optimizer. Only the owner may.
-    PromptOptimize,
+    PromptOptimize {
+        /// The key of the request. A second request with the same key gets
+        /// the first run, also after that run ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<MessageId>,
+    },
     /// One prompt run, with its report and its trials. Only the owner may.
     PromptRun {
         /// The run.
@@ -287,12 +304,20 @@ pub enum Request {
     /// How many turns that the assistant sent on its own came after the
     /// seen mark. Only the owner may.
     Unread,
-    /// Keep `mark` as the point that the owner saw last. Only the owner
-    /// may.
+    /// Keep `mark` as the point that the owner saw last, and drop the
+    /// kept news that the page showed. Only the owner may.
     MarkSeen {
         /// The mark of the turns that the page showed.
         mark: SeenMark,
+        /// The id of the newest kept news row that the page read. The mark
+        /// drops each row up to this id. With 0, it drops only the rows
+        /// that the mark covers.
+        #[serde(default)]
+        shown: u64,
     },
+    /// The chat thread: its text turns, and the kept news that left the
+    /// window. Only the owner may.
+    Thread,
     /// The past conversations, newest first: their web and CLI turns
     /// only. Only the owner may.
     Conversations,
@@ -307,8 +332,27 @@ pub enum Request {
     /// owner may.
     FindPast {
         /// The phrase to find. Each run of white space counts as one
-        /// space, and ASCII letters match in either case.
+        /// space, and letters match in either case. It also matches
+        /// inside a word.
         words: String,
+    },
+    /// When in the week the owner wrote in the last `days` days, by local
+    /// weekday and hour, and the hours when they never did (ADR
+    /// `the-owner-sees-when-they-write`). It changes nothing. Only the
+    /// owner may.
+    Rhythm {
+        /// The days. `None` takes four weeks. Ninety days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
+    /// How long the morning brief waited for the owner on each morning
+    /// of the last `days` days, and the time that would have it ready
+    /// just before them (ADR `the-brief-meets-the-owner`). It changes
+    /// nothing. Only the owner may.
+    BriefWait {
+        /// The days. `None` takes four weeks. Ninety days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
     },
     /// Start a new conversation: the assistant forgets the transcript.
     /// Memory, notes and the workspace stay. Only the owner may.
@@ -352,6 +396,20 @@ pub enum Request {
     MemoryRestore {
         /// The end, from `memory_ended`.
         id: i64,
+    },
+    /// Record that the names `a` and `b` of the memory are one thing: a
+    /// merge of two entities (ADR `memory-is-an-entity-graph`). Only the
+    /// owner may.
+    MemoryMerge {
+        /// The first name.
+        a: String,
+        /// The second name.
+        b: String,
+    },
+    /// End each merge of the entity `name`. Only the owner may.
+    MemoryUnmerge {
+        /// The name.
+        name: String,
     },
     /// The SQL profile of this process: the time of each statement and
     /// store call, the slow ones and the query plans (ADR sql-profiling).
@@ -443,6 +501,15 @@ pub enum Request {
     /// The skills of the skills folder and the drafts of the assistant.
     /// Only the owner may.
     Skills,
+    /// Which kept skills the message ops of the last `days` days loaded,
+    /// and which ones only sat on the shelf (ADR
+    /// `the-owner-sees-which-skills-earn-their-place`). It changes
+    /// nothing. Only the owner may.
+    Shelf {
+        /// The days. `None` takes four weeks. Ninety days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
     /// The clusters of the skills that do the same thing, and the
     /// categories over their cap. It reads only. Only the owner may (ADR
     /// `skills-consolidate-before-accept`).
@@ -525,6 +592,46 @@ pub enum Request {
         /// The skill.
         name: String,
     },
+    /// Vet each kept skill and script now, or the one named `name`, and
+    /// answer with each verdict (ADR `a-skill-is-vetted-for-its-use`). A
+    /// dry run: no listing shows these vets, and no item changes. Only
+    /// the cost of the calls is kept. Only the owner may.
+    VetKept {
+        /// One skill or script, or every kept item.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// The metaskill of the agent: the guide that a task skill is written
+    /// from (ADR `a-metaskill-writes-the-skill`). Only the owner may.
+    Metaskill,
+    /// Write `text` as the metaskill, after its check. The last version
+    /// goes to the retired folder. Answers with the skills listing, or
+    /// with each problem of a refused text. Only the owner may.
+    SetMetaskill {
+        /// The whole text: a `# ` title, then the six sections.
+        text: String,
+    },
+    /// Accept or decline the edit `id` of the metaskill that the agent
+    /// proposed (ADR `a-metaskill-writes-the-skill`). An accept writes the
+    /// edited metaskill, and the last version goes to the retired folder.
+    /// It needs a gain, or `anyway`. Answers with the skills listing. Only
+    /// the owner may.
+    DecideMetaskillEdit {
+        /// The edit.
+        id: i64,
+        /// Accept it, or decline it.
+        accept: bool,
+        /// Accept an edit whose evals showed no gain, or did not run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        anyway: bool,
+    },
+    /// Compare the skill modes on the kept eval cases of every skill (ADR
+    /// `a-metaskill-writes-the-skill`): the shelf of procedure skills
+    /// against task skills from the metaskill with no procedure skills.
+    /// The trials run read-only and count against the daily cap. A
+    /// comparison that is open already is not queued again. Answers with
+    /// the skills listing. Only the owner may.
+    CompareSkillModes,
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -544,6 +651,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// The mutant runs of the coding projects, newest first, of `project`
+    /// or of each project: the no-gain log (ADR `a-test-proves-its-kills`).
+    /// Only the owner may.
+    MutantRuns {
+        /// The project, or each project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Open the branch of the mutant run `id` as a draft PR, though the
+    /// gate found no gain. Only the newest run of a branch opens, and only
+    /// when it ended `no_gain`. Only the owner may.
+    OpenMutantBranch {
+        /// The run.
+        id: i64,
+    },
     /// The saved scripts of the assistant, the drafts that wait and the run
     /// log (ADR 0046). Only the owner may.
     Scripts,
@@ -552,8 +674,14 @@ pub enum Request {
     AcceptScript {
         /// The draft.
         id: i64,
-        /// The digest of the draft that the owner read.
+        /// The digest of the draft that the owner read, in hex, upper or
+        /// lower case.
         digest: String,
+        /// The label of each flag of its vet that the owner accepts all
+        /// the same (ADR `a-skill-is-vetted-for-its-use`). A flagged draft
+        /// needs each one.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        clear_flags: Vec<String>,
     },
     /// Decline the waiting draft `id`. Only the owner may.
     DeclineScript {
@@ -565,8 +693,9 @@ pub enum Request {
     RetireScript {
         /// The script.
         name: String,
-        /// The SHA-256 of the script that the owner means to retire. When
-        /// it is set, a script with another hash stays.
+        /// The SHA-256 of the script that the owner means to retire, in
+        /// hex, upper or lower case. When it is set, a script with another hash
+        /// stays.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
     },
@@ -583,10 +712,10 @@ pub enum Request {
         description: String,
         /// The program. The daemon writes these exact bytes.
         code: String,
-        /// The SHA-256 of the accepted script that this one replaces. When
-        /// it is absent, the daemon refuses a name that a script has. When
-        /// it is set, the daemon refuses unless the script of the name has
-        /// this hash.
+        /// The SHA-256 of the accepted script that this one replaces, in
+        /// hex, upper or lower case. When it is absent, the daemon refuses a name
+        /// that a script has. When it is set, the daemon refuses unless the
+        /// script of the name has this hash.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replace: Option<String>,
     },
@@ -618,6 +747,14 @@ pub struct SkillEntry {
     /// An older daemon sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validated: Option<SkillValidation>,
+    /// The vet of its kept text: the newest vet of its own digest, from an
+    /// add of the owner or zerg or an accepted draft, or for a skill of the
+    /// assistant the vet of its accepted draft (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    /// An add is never refused, so a flag here only asks the owner to read
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
 }
 
 /// The run that last showed the gain of a kept skill (ADR
@@ -873,6 +1010,222 @@ pub struct EvalGate {
     /// daemon sends none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The owner labels of each version of the vet prompt, the newest
+    /// first (ADR `a-skill-is-vetted-for-its-use`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vet_labels: Vec<VetLabelsEntry>,
+}
+
+/// The metaskill of the agent (ADR `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaskillEntry {
+    /// The text of the file, or the starting text with no file.
+    pub text: String,
+    /// Whether it is the starting text that lg ships.
+    pub shipped: bool,
+    /// The digest of the text in use, which names its version.
+    pub digest: String,
+    /// The problems of a file that the check refuses. The agent then uses
+    /// the starting text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<String>,
+    /// The headings of the six sections, in their order.
+    pub sections: Vec<String>,
+    /// The most characters in one section.
+    pub max_section_chars: usize,
+    /// The mode of `[skills]`: `shelf`, or `metaskill` when the metaskill
+    /// writes a skill for each task.
+    #[serde(default = "shelf_mode")]
+    pub mode: String,
+    /// The newest task skills that the metaskill wrote, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_skills: Vec<TaskSkillEntry>,
+    /// The newest edits that the agent proposed, newest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edits: Vec<MetaskillEditEntry>,
+    /// The newest comparison of the skill modes, if the owner asked for
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<ModeComparison>,
+    /// The skills that a comparison drops from the metaskill arm: each
+    /// kept skill whose accepted draft named the scope `procedure`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub procedure_skills: Vec<String>,
+}
+
+/// A comparison of the skill modes (ADR `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeComparison {
+    /// Its eval run.
+    pub run: i64,
+    /// `queued`, `running`, `gain` when the metaskill beat the shelf,
+    /// `no_gain`, `unmeasured` or `off`.
+    pub state: String,
+    /// The mean of the trials with task skills, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metaskill_mean: Option<u32>,
+    /// The mean of the trials with the shelf, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf_mean: Option<u32>,
+    /// The counts of the cases, or why it did not measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Each case with its means so far.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<ModeCase>,
+    /// When the owner asked, in Unix milliseconds.
+    pub created_ms: i64,
+    /// When it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+}
+
+/// One case of a comparison of the skill modes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeCase {
+    /// The task.
+    pub task: String,
+    /// The mean of its trials with task skills, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metaskill_mean: Option<u32>,
+    /// The mean of its trials with the shelf, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf_mean: Option<u32>,
+}
+
+/// One edit of the metaskill that the agent proposed (ADR
+/// `a-metaskill-writes-the-skill`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetaskillEditEntry {
+    /// Its number.
+    pub id: i64,
+    /// The heading of its section.
+    pub section: String,
+    /// The new text of the section.
+    pub body: String,
+    /// What the task skills did before, and what concretely changes.
+    pub null_hypothesis: String,
+    /// `draft` while it waits, then `accepted`, `declined`, `no_gain`,
+    /// `stale` or `replaced`.
+    pub status: String,
+    /// The state of its eval run: `queued`, `running`, `gain`, `no_gain`,
+    /// `unmeasured` or `off`. `None` before a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<String>,
+    /// The mean of the trials with the edit, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_mean: Option<u32>,
+    /// The mean of the trials without it, of 1000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub without_mean: Option<u32>,
+    /// The counts of the cases, or why the run did not measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// When it came, in Unix milliseconds.
+    pub created_ms: i64,
+}
+
+/// The mode of a metaskill entry from a daemon that sends none.
+fn shelf_mode() -> String {
+    String::from("shelf")
+}
+
+/// One task skill that the metaskill wrote (ADR
+/// `a-metaskill-writes-the-skill`). It was read in one turn and dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskSkillEntry {
+    /// Its number.
+    pub id: i64,
+    /// `gate` when the gate asked for it, `tool` when the assistant did.
+    pub source: String,
+    /// The digest of the metaskill that wrote it.
+    pub metaskill: String,
+    /// The text of the skill.
+    pub text: String,
+    /// The outcome of its turn: `answered`, `no_answer`, `waiting` or
+    /// `failed`. `None` until the turn ends, and for a tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// The model that wrote it.
+    pub model: String,
+    /// The cost of the call in micro dollars, or `None` with no price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd_micros: Option<u64>,
+    /// When it was written, in Unix milliseconds.
+    pub at_ms: i64,
+}
+
+/// The dry-run vet of one kept skill or script.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptVetEntry {
+    /// `skill` or `script`.
+    pub subject: String,
+    /// Its name.
+    pub name: String,
+    /// The vet of its text now.
+    pub vet: VetEntry,
+}
+
+/// One risky path of two or three kept items (ADR
+/// `a-skill-is-vetted-for-its-use`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainEntry {
+    /// Each item of the path, in order.
+    pub steps: Vec<ChainStep>,
+}
+
+impl ChainEntry {
+    /// The path in one line, such as `skill deploy (reads_secret@3) ->
+    /// script post (sends_out@2)`.
+    #[must_use]
+    pub fn words(&self) -> String {
+        self.steps
+            .iter()
+            .map(|step| format!("{} {} ({})", step.subject, step.name, step.ops.join(", ")))
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    }
+}
+
+/// One item of a chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainStep {
+    /// `skill` or `script`.
+    pub subject: String,
+    /// Its name.
+    pub name: String,
+    /// The operations of its vet that link it, by label, such as
+    /// `reads_secret@3`.
+    pub ops: Vec<String>,
+}
+
+/// The owner labels of one version of the vet prompt. The two rates stay
+/// apart, because they have different causes and costs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VetLabelsEntry {
+    /// The version of the vet prompt, such as `vet-1`.
+    pub prompt: String,
+    /// The drafts whose vet flagged.
+    pub flags: u32,
+    /// The flagged drafts that the owner accepted all the same: false
+    /// positives.
+    pub cleared: u32,
+    /// The drafts whose vet cleared or noted.
+    pub passed: u32,
+    /// The passed drafts that the owner declined: possible misses.
+    pub declined: u32,
+}
+
+impl VetLabelsEntry {
+    /// The two rates in words, such as `vet-1: the owner cleared 1 of 4
+    /// flags, and declined 0 of 9 passed drafts`.
+    #[must_use]
+    pub fn words(&self) -> String {
+        format!(
+            "{}: the owner cleared {} of {} flags, and declined {} of {} passed drafts",
+            self.prompt, self.cleared, self.flags, self.declined, self.passed
+        )
+    }
 }
 
 /// A skill that the assistant drafted, which waits for the owner.
@@ -947,7 +1300,8 @@ pub struct VetEntry {
 pub struct VetOpEntry {
     /// The kind, such as `reads_secret`.
     pub kind: String,
-    /// The line of the vetted text: its description, then its body.
+    /// The line of the vetted text: for a skill its description, then its
+    /// body, and for a script its code.
     pub line: usize,
     /// The words that the rule matched, or that the model named.
     pub matched: String,
@@ -1115,6 +1469,45 @@ pub struct CategoryCount {
     pub kept: u32,
 }
 
+/// One mutant run of a pushed branch (ADR `a-test-proves-its-kills`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutantRunEntry {
+    /// Its number.
+    pub id: i64,
+    /// The project.
+    pub project: String,
+    /// The branch.
+    pub branch: String,
+    /// The commit that the run measures.
+    pub head: String,
+    /// `queued`, `running`, `done` or `superseded`.
+    pub state: String,
+    /// `gain`, `no_gain` or `unmeasured`, once done.
+    pub verdict: Option<String>,
+    /// Why a run is unmeasured.
+    pub reason: String,
+    /// The mutants that both arms measured.
+    pub counted: u32,
+    /// The kills that the new tests lost.
+    pub lost: u32,
+    /// The kills that the new tests gained.
+    pub gained: u32,
+    /// The counted mutants that the new tests miss.
+    pub missed: u32,
+    /// The mutants that the new tests miss, by name.
+    pub survivors: Vec<String>,
+    /// The test paths that the branch changes.
+    pub tests: Vec<String>,
+    /// When the push queued it, in epoch milliseconds.
+    pub queued_ms: i64,
+    /// When it ended, in epoch milliseconds.
+    pub ended_ms: Option<i64>,
+    /// The PR of the branch, once open.
+    pub pr_url: Option<String>,
+    /// `agent` or `owner`: who opened the PR.
+    pub opened_by: Option<String>,
+}
+
 /// One patch of the assistant (ADR 0042).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchEntry {
@@ -1162,8 +1555,9 @@ pub struct ScriptDraftEntry {
     pub description: String,
     /// The program.
     pub code: String,
-    /// The digest of the name, the runtime, the description and the code.
-    /// Accepting sends it back.
+    /// The digest of the name, the runtime, the description, the code, the
+    /// usage and the purpose, and of the hash of the script that it
+    /// revises. Accepting sends it back.
     pub digest: String,
     /// Whether an accepted script has the name, so accepting replaces it.
     pub revises: bool,
@@ -1172,6 +1566,13 @@ pub struct ScriptDraftEntry {
     /// Its declared interface, or `None` for a draft that declares none.
     #[serde(default)]
     pub usage: Option<littleguy_core::script_usage::Usage>,
+    /// The task that it serves, or empty for an older draft (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub purpose: String,
+    /// The vet of the draft as it reads now. `None` before it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
 }
 
 /// A script that the owner accepted (ADR 0046).
@@ -1204,6 +1605,11 @@ pub struct ScriptEntry {
     /// its usage does not name.
     #[serde(default)]
     pub unnamed_exits: Vec<i32>,
+    /// The vet of its kept text: the vet of the draft that it came from,
+    /// or for an add the newest vet of its own digest (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vet: Option<VetEntry>,
 }
 
 /// Why the file of an accepted script does not run (ADR 0046).
@@ -1261,6 +1667,27 @@ pub struct ScriptRunEntry {
     pub duration_ms: i64,
     /// When it ran, in epoch milliseconds.
     pub at_ms: i64,
+    /// How many times the call started the sandbox (issue 120). A daemon
+    /// from before the count sends none, which reads as 0.
+    #[serde(default)]
+    pub runs: u32,
+}
+
+impl ScriptRunEntry {
+    /// A note when the call started the sandbox more times than its
+    /// outcome shows, such as `ran 2 times`. A refusal outcome shows 0
+    /// runs. Each other outcome shows 1 run.
+    #[must_use]
+    pub fn runs_note(&self) -> Option<String> {
+        let refused = self.outcome.starts_with("refused");
+        let shown = u32::from(!refused);
+        if self.runs <= shown {
+            return None;
+        }
+        let times = if self.runs == 1 { "time" } else { "times" };
+        let before = if refused { " before" } else { "" };
+        Some(format!("ran {} {times}{before}", self.runs))
+    }
 }
 
 /// What the owner decides about a goal or an idea.
@@ -1406,6 +1833,22 @@ pub struct RecallHit {
     /// `memory.db` wrote it, so it was added at or before `at`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undated: bool,
+    /// How the entity graph reached the hit. `None` for a hit of the
+    /// vectors (ADR `memory-is-an-entity-graph`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<RecallVia>,
+}
+
+/// How the entity graph reached a hit of a `recall`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallVia {
+    /// The name of the entity that links the hit to its seed.
+    pub entity: String,
+    /// The fact of the vectors that named the entity.
+    pub seed: String,
+    /// Whether the hit is outside text.
+    #[serde(default)]
+    pub outside: bool,
 }
 
 /// What the filter of a recall dropped (ADR
@@ -1715,7 +2158,9 @@ pub enum ToolPhase {
 /// A tool call of an op, as an editor shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPiece {
-    /// The id of the call. The start and the end of a call share it.
+    /// The key of the call: its run, its round and its provider id. The
+    /// start and the end of a call share it. A provider id used twice in
+    /// one round gives two calls one key.
     pub call: String,
     /// The tool.
     pub tool: String,
@@ -1914,7 +2359,8 @@ pub enum Response {
         /// The checks.
         checks: Vec<littleguy_core::skill_gate::Check>,
     },
-    /// A prompt run waits.
+    /// A prompt run waits. For a retry with a key, it names the first run.
+    /// That run can be finished.
     PromptRunQueued {
         /// The run.
         id: i64,
@@ -2005,6 +2451,54 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         more: bool,
     },
+    /// When the owner wrote, on a grid of local weekdays by hours.
+    Rhythm {
+        /// The time of the read, in epoch milliseconds.
+        now_ms: i64,
+        /// The IANA zone of the weekdays and the hours.
+        zone: String,
+        /// The days of the window.
+        days: u32,
+        /// Whether turns of the window may be gone: it starts before the
+        /// kept days of `[runs] keep_days`, and no older op is left.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// The turns on the grid.
+        rhythm: littleguy_core::rhythm::Rhythm,
+        /// The heartbeat, when `lg.toml` has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heartbeat: Option<littleguy_core::rhythm::Heartbeat>,
+    },
+    /// Which kept skills the ops of a window loaded.
+    Shelf {
+        /// The time of the read, in epoch milliseconds.
+        now_ms: i64,
+        /// The days of the window.
+        days: u32,
+        /// Whether the gate log lost loads of the window to its trim.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// Whether the skill catalog keeps the skills that are not core
+        /// out of the system prompt.
+        catalog: bool,
+        /// The skills and their standing.
+        shelf: littleguy_core::shelf::Shelf,
+    },
+    /// How long the brief waited for the owner on each morning.
+    BriefWait {
+        /// The time of the read, in epoch milliseconds.
+        now_ms: i64,
+        /// The days of the window.
+        days: u32,
+        /// Whether a purge took turns of the window.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// The brief, when `lg.toml` has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brief: Option<littleguy_core::brief_wait::Brief>,
+        /// The mornings of the window.
+        wait: littleguy_core::brief_wait::BriefWait,
+    },
     /// The text turns of the conversation, oldest first.
     History {
         /// The turns.
@@ -2017,6 +2511,15 @@ pub enum Response {
     },
     /// The seen mark is kept.
     Seen,
+    /// The chat thread.
+    Thread {
+        /// The text turns, oldest first.
+        turns: Vec<Turn>,
+        /// The kept news that left the window, oldest first.
+        earlier: Vec<KeptNews>,
+        /// The id of the newest kept news row, or 0 with none.
+        kept: u64,
+    },
     /// The editor call took the answer.
     Answered,
     /// The answer to an [`Request::EditorStop`].
@@ -2118,6 +2621,11 @@ pub enum Response {
         /// Each day, today first.
         days: Vec<littleguy_core::diary::Day>,
     },
+    /// What a merge or an unmerge of entities did.
+    MemoryMerged {
+        /// What changed, for the owner.
+        text: String,
+    },
     /// What a `recall` found, best first.
     Recalled {
         /// Each hit.
@@ -2171,7 +2679,7 @@ pub enum Response {
         drafts: Vec<SkillDraftEntry>,
         /// How the gate stands, when this build has it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        gate: Option<EvalGate>,
+        gate: Option<Box<EvalGate>>,
         /// The newest eval runs, newest first: the log of the gate.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         eval_runs: Vec<EvalRunEntry>,
@@ -2182,6 +2690,29 @@ pub enum Response {
         /// sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consolidation: Option<Box<SkillConsolidation>>,
+        /// Each risky path through the kept skills and scripts: a secret
+        /// read or a download that reaches a send out or a run (ADR
+        /// `a-skill-is-vetted-for-its-use`). It never blocks a kept item.
+        /// An older daemon sends none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        chains: Vec<ChainEntry>,
+        /// The metaskill of the agent. An older daemon sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metaskill: Option<Box<MetaskillEntry>>,
+    },
+    /// The metaskill of the agent.
+    Metaskill {
+        /// The text, and whether it is the one that lg ships.
+        metaskill: Box<MetaskillEntry>,
+    },
+    /// The verdicts of a dry-run vet of the kept library.
+    KeptVets {
+        /// Each kept item that the dry run vetted.
+        vets: Vec<KeptVetEntry>,
+        /// The kept scripts whose file did not read, so the dry run could
+        /// not vet them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unread: Vec<String>,
     },
     /// The consolidation of the skills alone.
     SkillConsolidation {
@@ -2195,6 +2726,20 @@ pub enum Response {
         repo: String,
         /// Each patch.
         patches: Vec<PatchEntry>,
+    },
+    /// The mutant runs, newest first: the no-gain log.
+    MutantRuns {
+        /// Each run.
+        runs: Vec<MutantRunEntry>,
+        /// How many runs ended `no_gain`.
+        fired: u32,
+    },
+    /// The owner opened the branch of a mutant run as a draft PR.
+    MutantBranchOpened {
+        /// The run.
+        id: i64,
+        /// The URL of the PR.
+        url: String,
     },
     /// The owner opened a patch as a draft PR.
     PatchOpened {
@@ -2249,9 +2794,11 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: false,
+            via: None,
         };
         let dated = serde_json::to_value(&hit).unwrap();
         assert!(dated.get("undated").is_none(), "{dated}");
+        assert!(dated.get("via").is_none(), "{dated}");
         let older: RecallHit = serde_json::from_value(dated).unwrap();
         assert_eq!(older, hit);
         let moved = RecallHit {
@@ -2627,6 +3174,13 @@ mod tests {
             Request::MemoryDrop { id: 6 },
             Request::MemoryEnded,
             Request::MemoryRestore { id: 7 },
+            Request::MemoryMerge {
+                a: String::from("Mark"),
+                b: String::from("the owner"),
+            },
+            Request::MemoryUnmerge {
+                name: String::from("Mark"),
+            },
         ] {
             let line = serde_json::to_string(&request).unwrap();
             assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
@@ -2634,6 +3188,13 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
             serde_json::json!({"kind": "memory_drop", "id": 6})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::MemoryUnmerge {
+                name: String::from("Mark")
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "memory_unmerge", "name": "Mark"})
         );
     }
 
@@ -2716,6 +3277,46 @@ mod tests {
         assert_eq!(serde_json::from_value::<Request>(json).unwrap(), decline);
     }
 
+    /// Issue 313: a keyed optimize request has the shape that zerg sends.
+    /// A request with no key has the old JSON shape. An empty key is not
+    /// valid.
+    #[test]
+    fn an_optimize_request_takes_a_key() {
+        let old: Request = serde_json::from_str(r#"{"kind":"prompt_optimize"}"#).unwrap();
+        assert_eq!(old, Request::PromptOptimize { key: None });
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::json!({"kind": "prompt_optimize"})
+        );
+        let keyed = Request::PromptOptimize {
+            key: Some(MessageId::new("wake-7").unwrap()),
+        };
+        let wire = serde_json::json!({"kind": "prompt_optimize", "key": "wake-7"});
+        assert_eq!(serde_json::to_value(&keyed).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), keyed);
+        let empty = serde_json::json!({"kind": "prompt_optimize", "key": ""});
+        assert!(serde_json::from_value::<Request>(empty).is_err());
+    }
+
+    #[test]
+    fn the_mutant_gate_requests_round_trip() {
+        for request in [
+            Request::MutantRuns {
+                project: Some(String::from("app")),
+            },
+            Request::MutantRuns { project: None },
+            Request::OpenMutantBranch { id: 6 },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            let back: Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(back, request, "{line}");
+        }
+        assert_eq!(
+            serde_json::to_string(&Request::OpenMutantBranch { id: 6 }).unwrap(),
+            r#"{"kind":"open_mutant_branch","id":6}"#
+        );
+    }
+
     #[test]
     fn every_request_round_trips() {
         for request in [
@@ -2761,7 +3362,9 @@ mod tests {
                     turns: 4,
                     tail: vec![7, 8, 9],
                 },
+                shown: 2,
             },
+            Request::Thread,
             Request::NewConversation,
             Request::Skills,
             Request::DeclineSkill { draft: 3 },
@@ -2803,10 +3406,6 @@ mod tests {
                 reason: None,
             },
             Request::Scripts,
-            Request::AcceptScript {
-                id: 5,
-                digest: String::from("cd34"),
-            },
             Request::DeclineScript { id: 5 },
             Request::RetireScript {
                 name: String::from("walk-repo"),
@@ -2818,6 +3417,28 @@ mod tests {
         }
         let chat = serde_json::to_value(Request::Pairs).unwrap();
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
+    }
+
+    /// An accept of a script names each flag that the owner clears, and
+    /// an older client that sends none still parses (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn an_accept_script_round_trips_its_flags() {
+        let flagged = Request::AcceptScript {
+            id: 5,
+            digest: String::from("cd34"),
+            clear_flags: vec![String::from("sends_out@2")],
+        };
+        let line = serde_json::to_string(&flagged).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), flagged);
+        let older = r#"{"kind":"accept_script","id":5,"digest":"cd34"}"#;
+        let plain = Request::AcceptScript {
+            id: 5,
+            digest: String::from("cd34"),
+            clear_flags: Vec::new(),
+        };
+        assert_eq!(serde_json::from_str::<Request>(older).unwrap(), plain);
+        assert_eq!(serde_json::to_string(&plain).unwrap(), older);
     }
 
     #[test]
@@ -2927,6 +3548,87 @@ mod tests {
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("more"), "a whole list leaves the flag out");
         assert!(!line.contains("live"), "a past conversation leaves it out");
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_shelf_request_and_answer_round_trip() {
+        let request = Request::Shelf { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"shelf"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Shelf { days: Some(7) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Shelf {
+            now_ms: 1_000,
+            days: 28,
+            partial: false,
+            catalog: true,
+            shelf: littleguy_core::shelf::tally(
+                &[littleguy_core::shelf::Kept {
+                    name: String::from("triage"),
+                    changed_ms: Some(0),
+                    listed: true,
+                    listing_chars: 30,
+                }],
+                &[],
+                500,
+                1_000,
+            ),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("partial"), "a whole window leaves it out");
+        assert!(line.contains(r#""standing":"idle""#));
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_brief_wait_request_and_answer_round_trip() {
+        let request = Request::BriefWait { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"brief_wait"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::BriefWait { days: Some(14) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::BriefWait {
+            now_ms: 1_000,
+            days: 28,
+            partial: false,
+            brief: None,
+            wait: littleguy_core::brief_wait::tally(&[littleguy_core::brief_wait::Day {
+                date: String::from("2026-12-14"),
+                brief: 450,
+                turns: vec![550],
+            }]),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("partial"), "a whole window leaves it out");
+        assert!(!line.contains("\"brief\":{"), "no brief leaves it out");
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_rhythm_request_and_answer_round_trip() {
+        let request = Request::Rhythm { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"rhythm"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Rhythm { days: Some(60) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Rhythm {
+            now_ms: 1_000,
+            zone: String::from("UTC"),
+            days: 28,
+            partial: false,
+            rhythm: littleguy_core::rhythm::tally(&[(0, 9), (6, 23)], 7),
+            heartbeat: None,
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("partial"), "a whole window leaves it out");
+        assert!(!line.contains("heartbeat"), "no heartbeat leaves it out");
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

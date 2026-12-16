@@ -1,11 +1,21 @@
 use std::os::unix::fs::PermissionsExt as _;
 
+use littleguy_core::OwnerName;
+
 use super::*;
 
 fn state(stop: Option<AgentStop>) -> AgentState {
     let mut state = AgentState::default();
     state.last_stop = stop;
     state
+}
+
+/// `env` with `$USER` set to `user`.
+fn user(env: &Env, user: &str) -> Env {
+    Env {
+        user: Some(String::from(user)),
+        ..env.clone()
+    }
 }
 
 fn reply(text: &str) -> Response {
@@ -27,20 +37,20 @@ fn a_dash_reads_the_task_from_stdin_and_a_task_is_trimmed() {
 fn with_no_config_the_owner_is_the_user_else_lg() {
     let dir = tempfile::tempdir().unwrap();
     let homeless = Env::default();
-    let loaded = run_config(None, &homeless, None).unwrap();
+    let loaded = run_config(None, None, &homeless).unwrap();
     assert_eq!(loaded.config.owner.as_str(), DEFAULT_OWNER);
     // With no home, there is no folder of a default file.
     assert_eq!(loaded.folder, None);
-    let loaded = run_config(None, &homeless, Some(String::from(" "))).unwrap();
+    let loaded = run_config(None, None, &user(&homeless, " ")).unwrap();
     assert_eq!(loaded.config.owner.as_str(), DEFAULT_OWNER);
-    let loaded = run_config(None, &homeless, Some(String::from("ana"))).unwrap();
+    let loaded = run_config(None, None, &user(&homeless, "ana")).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "ana");
     // A home with no config file is the same.
     let home = Env {
         home: Some(dir.path().to_path_buf()),
         ..Env::default()
     };
-    let loaded = run_config(None, &home, Some(String::from("ana"))).unwrap();
+    let loaded = run_config(None, None, &user(&home, "ana")).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "ana");
     // `lg serve` uses the folder of the default file before the file
     // exists, so a task does too.
@@ -59,15 +69,35 @@ fn the_default_file_and_an_explicit_file_are_read_and_reported() {
     let default = dir.path().join("littleguy/lg.toml");
     std::fs::create_dir_all(default.parent().unwrap()).unwrap();
     std::fs::write(&default, "owner = \"dora\"\n").unwrap();
-    let loaded = run_config(None, &env, None).unwrap();
+    let loaded = run_config(None, None, &env).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "dora");
     assert_eq!(loaded.folder, default.parent().map(Path::to_path_buf));
     let explicit = dir.path().join("other.toml");
     std::fs::write(&explicit, "owner = \"eve\"\nmax_steps = 9\n").unwrap();
-    let loaded = run_config(Some(&explicit), &env, None).unwrap();
+    let loaded = run_config(Some(&explicit), None, &env).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "eve");
     assert_eq!(loaded.config.max_steps, Some(9));
     assert_eq!(loaded.folder, Some(dir.path().to_path_buf()));
+}
+
+/// Issue 123: a config that names no owner gets the owner of a missing
+/// config: `$USER`, else `lg`.
+#[test]
+fn a_config_without_owner_takes_the_user_else_lg() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, "max_steps = 9\n").unwrap();
+    let loaded = run_config(Some(&file), None, &user(&Env::default(), "ana")).unwrap();
+    assert_eq!(loaded.config.owner.as_str(), "ana");
+    assert_eq!(loaded.config.max_steps, Some(9));
+    let loaded = run_config(Some(&file), None, &user(&Env::default(), " ")).unwrap();
+    assert_eq!(loaded.config.owner.as_str(), DEFAULT_OWNER);
+    let text = Env {
+        config_text: Some(String::from("max_steps = 9\n")),
+        ..Env::default()
+    };
+    let loaded = run_config(None, None, &text).unwrap();
+    assert_eq!(loaded.config.owner.as_str(), DEFAULT_OWNER);
 }
 
 #[test]
@@ -78,7 +108,7 @@ fn the_config_text_of_the_environment_is_read_in_memory() {
         config_text: Some(String::from("owner = \"fay\"\n")),
         ..Env::default()
     };
-    let loaded = run_config(None, &env, None).unwrap();
+    let loaded = run_config(None, None, &env).unwrap();
     assert_eq!(loaded.config.owner.as_str(), "fay");
     // `lg serve` writes the text to its data folder and uses that folder.
     // A task uses the folder too, but writes nothing.
@@ -89,14 +119,81 @@ fn the_config_text_of_the_environment_is_read_in_memory() {
         config_text: env.config_text.clone(),
         ..Env::default()
     };
-    assert_eq!(run_config(None, &homeless, None).unwrap().folder, None);
-    let error = run_config(Some(Path::new("/c.toml")), &env, None).unwrap_err();
+    assert_eq!(run_config(None, None, &homeless).unwrap().folder, None);
+    let error = run_config(Some(Path::new("/c.toml")), None, &env).unwrap_err();
     assert!(error.to_string().contains("not both"), "{error}");
     let bad = Env {
         config_text: Some(String::from("owner = ")),
         ..Env::default()
     };
-    assert!(run_config(None, &bad, None).is_err());
+    assert!(run_config(None, None, &bad).is_err());
+}
+
+#[test]
+fn lg_run_places_the_folders_at_the_folder_of_the_original_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("copy.toml");
+    std::fs::write(
+        &copy,
+        "owner = \"qa\"\n[skills]\ndir = \"skills\"\n[sandbox]\nbackend = \"process\"\n\
+         [scripts]\ndir = \"~/s\"",
+    )
+    .unwrap();
+    let env = Env {
+        home: Some(PathBuf::from("/home/qa")),
+        ..Env::default()
+    };
+    // An eval trial runs on a copy, and `--config-folder` names the folder
+    // of the original.
+    let original = Path::new("/etc/lg");
+    let loaded = run_config(Some(&copy), Some(original), &env).unwrap();
+    assert_eq!(loaded.folder.as_deref(), Some(original));
+    assert_eq!(loaded.config.skills.dir, Some(original.join("skills")));
+    assert_eq!(
+        loaded.config.scripts.unwrap().dir,
+        Some(PathBuf::from("/home/qa/s"))
+    );
+    // With no flag, the folder of the file is the base.
+    let loaded = run_config(Some(&copy), None, &env).unwrap();
+    assert_eq!(loaded.config.skills.dir, Some(dir.path().join("skills")));
+    // With no HOME, `~` fails the run.
+    let error = run_config(Some(&copy), None, &Env::default()).unwrap_err();
+    assert!(format!("{error:#}").contains("[scripts] dir"), "{error:#}");
+}
+
+#[test]
+fn a_relative_skills_dir_flag_starts_at_the_working_folder() {
+    use clap::Parser as _;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, "owner = \"qa\"\n[skills]\ndir = \"skills\"").unwrap();
+    let crate::Command::Run(args) =
+        crate::Cli::try_parse_from(["lg", "run", "--skills-dir", "mine", "task"])
+            .unwrap()
+            .command
+    else {
+        unreachable!()
+    };
+    let mut config = run_config(Some(&file), None, &Env::default())
+        .unwrap()
+        .config;
+    assert_eq!(config.skills.dir, Some(dir.path().join("skills")));
+    apply_flags(&mut config, &args);
+    assert_eq!(config.skills.dir, Some(PathBuf::from("mine")));
+}
+
+#[test]
+fn a_relative_config_folder_joins_once() {
+    // `--config conf/lg.toml` gives the relative folder `conf`. The daemon
+    // joins a relative `dir` to its config folder again, so `run_config`
+    // makes the folder absolute first.
+    let cwd = std::env::current_dir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, "owner = \"qa\"\n[skills]\ndir = \"skills\"").unwrap();
+    let loaded = run_config(Some(&file), Some(Path::new("conf")), &Env::default()).unwrap();
+    assert_eq!(loaded.folder, Some(cwd.join("conf")));
+    assert_eq!(loaded.config.skills.dir, Some(cwd.join("conf/skills")));
 }
 
 #[test]

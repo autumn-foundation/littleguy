@@ -24,12 +24,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use autumn_harvest_agent::{BoxFuture, ProfileOverlay};
+use littleguy_core::MessageId;
 use littleguy_core::config::OptimizeConfig;
 use littleguy_core::prompt_gate::{self, CaseScores, Side, Verdict};
 use littleguy_core::skill_gate::{Check, EvalCase, FULL};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::prompt_evals::{
-    CHECK, OPTIMIZE, PromptCase, PromptRun, PromptTrial, RunEnd, TrialUsage,
+    CHECK, NewRun, OPTIMIZE, PromptCase, PromptRun, PromptTrial, RunEnd, TrialUsage,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -393,7 +394,8 @@ fn now_ms() -> i64 {
 }
 
 /// Queues a run of `kind` for `reason`. Returns its id, or `None` when a
-/// run is open already.
+/// run is open already. If an earlier run has `key`, it returns the id of
+/// that run.
 ///
 /// # Errors
 ///
@@ -403,16 +405,18 @@ pub fn queue(
     config: &OptimizeConfig,
     kind: &str,
     reason: &str,
+    key: Option<&MessageId>,
     now_ms: i64,
 ) -> Result<Option<i64>> {
-    Ok(stores.queue_prompt_run(
+    let run = NewRun {
         kind,
         reason,
-        config.trials,
-        config.margin(),
-        config.k,
-        now_ms,
-    )?)
+        trials: config.trials,
+        margin: config.margin(),
+        k: config.k,
+        key: key.map(MessageId::as_str),
+    };
+    Ok(stores.queue_prompt_run(&run, now_ms)?)
 }
 
 /// The cases of the agent: its own, then the kept eval cases of its
@@ -616,7 +620,7 @@ fn note_model(stores: &SqliteStores, settings: &Settings, now_ms: i64) -> Result
             stores.finish_prompt_run(open.id, end, now_ms)?;
         }
         if let Some(config) = settings.optimize.filter(|config| config.on) {
-            let queued = queue(stores, &config, CHECK, MODEL_CHANGED, now_ms)?;
+            let queued = queue(stores, &config, CHECK, MODEL_CHANGED, None, now_ms)?;
             tracing::info!(?queued, model = %settings.model, "the model changed: the prompt edit is measured again");
         }
     }
@@ -817,6 +821,8 @@ impl Step<'_> {
             overlay: Some(overlay),
             // Only the base trials on the train side feed the diagnosis.
             trajectory: arm == BASE && side == Side::Train,
+            task_skill: false,
+            shelf: false,
         };
         let result = self.trials.run(spec).await;
         if result.stale {

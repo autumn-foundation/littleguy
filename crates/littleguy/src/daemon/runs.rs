@@ -61,7 +61,7 @@ impl Daemon {
             let key = format!("roll:{}:{}", (self.clock)().as_microsecond(), self.rolls);
             let op = AgentOp::Control(Control::Resume);
             sqlite::send(&mut self.rt, &id, &op, Some(&key))?;
-            sqlite::drive(&mut self.rt, &id).await?;
+            super::busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
         }
         self.roll_due = false;
         Ok(())

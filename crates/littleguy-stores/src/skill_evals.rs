@@ -34,6 +34,18 @@ pub const MAX_LOGGED_RUNS: i64 = 500;
 /// The reason of the run of a new or revised draft.
 pub const DRAFTED: &str = "drafted";
 
+/// The run that compares the shelf of procedure skills with task skills
+/// from the metaskill (ADR `a-metaskill-writes-the-skill`). Its `with`
+/// arm is the metaskill, and its `without` arm the shelf.
+pub const MODES: &str = "modes";
+
+/// The name of each run of [`MODES`]. A skill name has no colon, so no
+/// skill shares it.
+pub const MODES_NAME: &str = "modes:compare";
+
+/// The reason of a run of [`MODES`]: the owner asked for it.
+pub const OWNER_ASKED: &str = "the owner asked";
+
 /// One eval run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvalRun {
@@ -219,6 +231,21 @@ const STANDING_RUNS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
      AND r.draft IN (SELECT id FROM skill_drafts WHERE status = 'draft') \
      GROUP BY r.draft";
 
+/// The id of the newest comparison of the skill modes. The owner reads it
+/// before a switch. With no comparison it has no row, since a `NULL` in a
+/// `NOT IN` list would keep every run.
+const STANDING_MODES: &str = "SELECT r.id FROM skill_eval_runs r \
+     WHERE r.name = 'modes:compare' AND r.subject = 'modes' AND r.state <> 'superseded' \
+     ORDER BY r.id DESC LIMIT 1";
+
+/// The ids of the newest run of each edit of the metaskill that the log
+/// keeps (ADR `a-metaskill-writes-the-skill`). The owner reads its verdict
+/// beside the edit.
+const STANDING_EDITS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
+     WHERE r.state <> 'superseded' AND r.subject = 'metaskill' \
+     AND r.name IN (SELECT 'metaskill:' || id FROM metaskill_edits) \
+     GROUP BY r.name";
+
 fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
     Ok(EvalRun {
         id: row.get(0)?,
@@ -393,6 +420,60 @@ impl SqliteStores {
                 params![now_ms],
             )?;
             Ok(u32::try_from(restarted).unwrap_or(u32::MAX))
+        })
+    }
+
+    /// Queues a comparison of the skill modes over the eval cases `evals`
+    /// (ADR `a-metaskill-writes-the-skill`). A comparison that is open
+    /// already gets no second one. Returns its run and whether this call
+    /// queued it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn queue_mode_comparison(
+        &self,
+        evals: &str,
+        now_ms: i64,
+    ) -> Result<(i64, bool), AgentError> {
+        self.write(|tx| {
+            let open: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM skill_eval_runs WHERE name = ?1 AND subject = ?2 \
+                     AND state IN ('queued', 'running') ORDER BY id DESC LIMIT 1",
+                    params![MODES_NAME, MODES],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(id) = open {
+                return Ok((id, false));
+            }
+            tx.execute(
+                "INSERT INTO skill_eval_runs (subject, name, reason, evals, created_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![MODES, MODES_NAME, OWNER_ASKED, evals, now_ms],
+            )?;
+            Ok((tx.last_insert_rowid(), true))
+        })
+    }
+
+    /// The newest comparison of the skill modes that was not superseded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn mode_comparison(&self) -> Result<Option<EvalRun>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT {RUN_COLUMNS} FROM skill_eval_runs WHERE name = ?1 \
+                         AND subject = ?2 AND state <> 'superseded' ORDER BY id DESC LIMIT 1"
+                    ),
+                    params![MODES_NAME, MODES],
+                    run_of,
+                )
+                .optional()?)
         })
     }
 
@@ -667,6 +748,14 @@ impl SqliteStores {
                      AND id = (SELECT draft FROM skill_eval_runs WHERE id = ?1 AND subject = ?2)",
                     params![id, DRAFT],
                 )?;
+                // An edit of the metaskill is marked, and the owner may
+                // still accept it (ADR `a-metaskill-writes-the-skill`).
+                tx.execute(
+                    "UPDATE metaskill_edits SET status = 'no_gain' WHERE status = 'draft' \
+                     AND 'metaskill:' || id = (SELECT name FROM skill_eval_runs \
+                                              WHERE id = ?1 AND subject = ?2)",
+                    params![id, crate::metaskill_edits::METASKILL],
+                )?;
             }
             let cutoff: Option<i64> = tx
                 .query_row(
@@ -682,7 +771,8 @@ impl SqliteStores {
                 // still decides on it.
                 let old = format!(
                     "SELECT id FROM skill_eval_runs WHERE id <= ?1 AND finished_ms IS NOT NULL \
-                     AND id NOT IN ({STANDING_RUNS}) AND id NOT IN ({KEPT_RUNS})"
+                     AND id NOT IN ({STANDING_RUNS}) AND id NOT IN ({KEPT_RUNS}) \
+                     AND id NOT IN ({STANDING_EDITS}) AND id NOT IN ({STANDING_MODES})"
                 );
                 tx.execute(
                     &format!(
@@ -1001,6 +1091,32 @@ mod tests {
         }
     }
 
+    /// ADR `a-metaskill-writes-the-skill`, step 4: one comparison is open
+    /// at a time, and the newest one stays past the log bound.
+    #[test]
+    fn a_comparison_of_the_modes_is_queued_once_and_kept() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let (id, queued) = stores.queue_mode_comparison(CASES, 1).unwrap();
+        assert!(queued);
+        assert_eq!(stores.queue_mode_comparison(CASES, 2).unwrap(), (id, false));
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert_eq!((run.id, run.subject.as_str()), (id, MODES));
+        assert_eq!(run.name, MODES_NAME);
+        assert!(stores.start_eval_run(id, 5, 50).unwrap());
+        assert!(stores.finish_eval_run(id, gain(), 3).unwrap());
+        // Past the bound of the log, the newest comparison stays.
+        for at in 0..=MAX_LOGGED_RUNS {
+            let (next, _) = stores.queue_mode_comparison(CASES, 10 + at).unwrap();
+            assert!(stores.skip_eval_run(next, 10 + at).unwrap());
+        }
+        let (last, queued) = stores.queue_mode_comparison(CASES, 9_000).unwrap();
+        assert!(queued);
+        assert!(stores.start_eval_run(last, 5, 50).unwrap());
+        assert!(stores.finish_eval_run(last, gain(), 9_001).unwrap());
+        assert_eq!(stores.mode_comparison().unwrap().unwrap().id, last);
+        assert!(stores.eval_run(id).unwrap().is_none());
+    }
+
     #[test]
     fn a_draft_queues_a_run_with_its_evals() {
         let stores = SqliteStores::open_in_memory().unwrap();
@@ -1070,6 +1186,7 @@ mod tests {
                     variant_of: "deploy",
                     proposed_name: "ship-site",
                     merge_of: "",
+                    scope: "",
                 },
                 10,
             )

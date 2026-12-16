@@ -70,6 +70,7 @@ fn item(answer: &str, page: Option<&str>) -> Unchecked {
         instruction: String::from("When is high tide?"),
         answer: answer.to_owned(),
         quote: quote::split(answer).quote,
+        sweep: String::new(),
         page: page.map(str::to_owned),
     }
 }
@@ -229,6 +230,11 @@ fn scope() -> MemoryScope {
 }
 
 fn finding(label: &str, answer: &str) -> Learned {
+    in_sweep(label, answer, "")
+}
+
+/// A finding of the call `s1` from the sweep whose answer text is `sweep`.
+fn in_sweep(label: &str, answer: &str, sweep: &str) -> Learned {
     Learned::Finding {
         call: String::from("s1"),
         label: label.to_owned(),
@@ -236,6 +242,7 @@ fn finding(label: &str, answer: &str) -> Learned {
         instruction: String::from("When is high tide?"),
         answer: answer.to_owned(),
         quote: quote::split(answer).quote,
+        sweep: sweep.to_owned(),
     }
 }
 
@@ -277,6 +284,7 @@ async fn the_pass_grades_each_finding_and_marks_the_contradiction() {
             limit: 5,
             kinds: vec![RecallKind::Finding],
             window: Window::Ever,
+            expand: true,
         })
         .await
         .unwrap();
@@ -349,4 +357,104 @@ async fn two_passes_at_once_ask_the_judge_once() {
     tokio::join!(pass(&stores, &scope, &judge), pass(&stores, &scope, &judge));
     assert_eq!(judge.calls(), 1);
     assert_eq!(stores.unchecked_findings(&scope).await.unwrap(), []);
+}
+
+/// Issue #149: a provider can use one call id again for a new sweep. The
+/// judge compares only the rows of one sweep, so two sweeps with one call
+/// id and other instructions take no conflict request.
+#[tokio::test]
+async fn two_sweeps_with_one_call_id_are_not_compared() {
+    let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+        .await
+        .unwrap();
+    let dentist = Learned::Finding {
+        call: String::from("s1"),
+        label: String::from("dentist"),
+        source: String::from("Rua Augusta"),
+        instruction: String::from("Who is the dentist?"),
+        answer: String::from("Silva.\n> Dr Silva works on Rua Augusta."),
+        quote: Some(String::from("Dr Silva works on Rua Augusta.")),
+        sweep: String::from("dentist: Silva."),
+    };
+    stores
+        .keep_research(
+            &scope(),
+            vec![
+                finding("cove", "Noon.\n> High tide at the cove is at noon."),
+                dentist,
+            ],
+        )
+        .await
+        .unwrap();
+    let judge = Judge::new(&["{\"support\": \"full\"}", "{\"support\": \"full\"}"]);
+    pass(&stores, &scope(), &judge).await;
+    assert_eq!(judge.calls(), 2, "two grades and no conflict request");
+    assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
+}
+
+/// Two sweeps with one call id and one instruction give each label once
+/// per sweep. A label that comes again starts the next sweep. So the judge
+/// gets one conflict request for each sweep, and no label twice.
+#[tokio::test]
+async fn a_label_that_comes_again_starts_the_next_sweep() {
+    let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+        .await
+        .unwrap();
+    let rows = |at: &str| {
+        vec![
+            finding(
+                "cove",
+                &format!("Noon {at}.\n> High tide at the cove is at noon."),
+            ),
+            finding(
+                "bay",
+                &format!("Two {at}.\n> High tide at the bay is at two."),
+            ),
+        ]
+    };
+    stores.keep_research(&scope(), rows("first")).await.unwrap();
+    stores.keep_research(&scope(), rows("later")).await.unwrap();
+    let full = "{\"support\": \"full\"}";
+    let judge = Judge::new(&["{\"pairs\": []}", "{\"pairs\": []}", full, full, full, full]);
+    pass(&stores, &scope(), &judge).await;
+    assert_eq!(judge.calls(), 6, "two conflict requests and four grades");
+    let seen = judge.seen.lock().unwrap().clone();
+    assert!(
+        seen[..2]
+            .iter()
+            .all(|request| !(request.contains("first") && request.contains("later"))),
+        "each request holds one sweep: {seen:?}"
+    );
+    assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
+}
+
+/// Codex review of #403: two sweeps with one call id and one instruction
+/// can give one row the same answer. The judge reads that row with the
+/// rows of each sweep, so it can compare it with the new answer.
+#[tokio::test]
+async fn a_row_of_two_sweeps_is_compared_in_each_sweep() {
+    let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+        .await
+        .unwrap();
+    let cove = "Noon.\n> High tide at the cove is at noon.";
+    let first = "cove: Noon.\n\nbay: Two.";
+    let later = "cove: Noon.\n\nbay: Six.";
+    for (sweep, bay) in [
+        (first, "Two.\n> High tide at the bay is at two."),
+        (later, "Six.\n> High tide at the bay is at six."),
+    ] {
+        let rows = vec![in_sweep("cove", cove, sweep), in_sweep("bay", bay, sweep)];
+        stores.keep_research(&scope(), rows).await.unwrap();
+    }
+    let full = "{\"support\": \"full\"}";
+    let none = "{\"pairs\": []}";
+    let judge = Judge::new(&[none, none, full, full, full, full]);
+    pass(&stores, &scope(), &judge).await;
+    let seen = judge.seen.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|request| request.contains("Noon.") && request.contains("Six.")),
+        "the row of the cove meets the later bay: {seen:?}"
+    );
+    assert_eq!(judge.calls(), 6, "two conflict requests and four grades");
 }

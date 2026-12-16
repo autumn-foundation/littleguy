@@ -22,6 +22,10 @@ pub const MAX_DRAFTS: i64 = 20;
 /// The most rows that the run log keeps. Older rows go, as in the tick log.
 pub const MAX_RUNS: i64 = 500;
 
+/// The outcome of a run that goes on. A run that stops with no end, as in
+/// a crash, keeps this outcome (issue 120).
+pub const STARTED: &str = "started, no end recorded";
+
 /// One script that waits for the owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptDraft {
@@ -40,6 +44,10 @@ pub struct ScriptDraft {
     /// Its declared interface as JSON, or empty for a draft from before
     /// ADR `skills-consolidate-before-accept`.
     pub usage: String,
+    /// The task that it serves, in one sentence, or empty for a draft from
+    /// before ADR `a-skill-is-vetted-for-its-use`. The vet reads it as the
+    /// declared use.
+    pub purpose: String,
 }
 
 /// One script that the owner accepted.
@@ -81,12 +89,15 @@ pub struct ScriptRun {
     pub duration_ms: i64,
     /// When it ran, in epoch milliseconds.
     pub at_ms: i64,
+    /// How many times the call started the sandbox. A retry can start it
+    /// again (issue 120).
+    pub runs: u32,
 }
 
 /// A run for the log, before the store numbers it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewScriptRun<'a> {
-    /// The key of the tool call. A retried call logs once.
+    /// The key of the tool call. A retried call keeps one row.
     pub key: &'a str,
     /// The script.
     pub name: &'a str,
@@ -108,6 +119,12 @@ fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
 }
 
+/// A start count as stored. Code in the sandbox can write `memory.db`, so
+/// a value out of range reads as 0 and breaks no read.
+fn count(runs: i64) -> u32 {
+    u32::try_from(runs).unwrap_or(0)
+}
+
 fn draft_of(row: &Row<'_>) -> rusqlite::Result<ScriptDraft> {
     Ok(ScriptDraft {
         id: row.get(0)?,
@@ -117,6 +134,7 @@ fn draft_of(row: &Row<'_>) -> rusqlite::Result<ScriptDraft> {
         code: row.get(4)?,
         created_ms: row.get(5)?,
         usage: row.get(6)?,
+        purpose: row.get(7)?,
     })
 }
 
@@ -132,7 +150,7 @@ fn script_of(row: &Row<'_>) -> rusqlite::Result<Script> {
     })
 }
 
-const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms, usage";
+const DRAFT_COLUMNS: &str = "id, name, runtime, description, code, created_ms, usage, purpose";
 const SCRIPT_COLUMNS: &str = "name, runtime, description, file, sha256, accepted_ms, usage";
 
 impl SqliteStores {
@@ -158,7 +176,11 @@ impl SqliteStores {
         if draft.code.trim().is_empty() {
             return Err(refuse("the script has no code"));
         }
-        let (code, usage) = (draft.code.as_str(), draft.usage.as_str());
+        let (code, usage, purpose) = (
+            draft.code.as_str(),
+            draft.usage.as_str(),
+            draft.purpose.trim(),
+        );
         self.write(|tx| {
             if let Some(id) = tx
                 .query_row(
@@ -180,8 +202,9 @@ impl SqliteStores {
             {
                 tx.execute(
                     "UPDATE script_drafts SET runtime = ?1, description = ?2, code = ?3, \
-                     created_ms = ?4, key = ?5, usage = ?7 WHERE id = ?6",
-                    params![runtime, description, code, now_ms, key, id, usage],
+                     created_ms = ?4, key = ?5, usage = ?7, purpose = ?8, vet_verdict = NULL \
+                     WHERE id = ?6",
+                    params![runtime, description, code, now_ms, key, id, usage, purpose],
                 )?;
                 // New code needs a new mark, as for a skill draft: the op
                 // that wrote it may have read a page (ADR 0057).
@@ -203,12 +226,48 @@ impl SqliteStores {
             }
             tx.execute(
                 "INSERT INTO script_drafts \
-                 (name, runtime, description, code, created_ms, key, usage) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![name, runtime, description, code, now_ms, key, usage],
+                 (name, runtime, description, code, created_ms, key, usage, purpose) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    name,
+                    runtime,
+                    description,
+                    code,
+                    now_ms,
+                    key,
+                    usage,
+                    purpose
+                ],
             )?;
             Ok(Ok(tx.last_insert_rowid()))
         })?
+    }
+
+    /// Records `verdict` as the vet of the waiting draft `draft`, only
+    /// while the draft still holds the text that was vetted (ADR
+    /// `a-skill-is-vetted-for-its-use`). A revision clears the verdict, so
+    /// a vet that ends after a revision records nothing. The council reads
+    /// this verdict. Returns whether it changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn set_script_vet(&self, draft: &ScriptDraft, verdict: &str) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE script_drafts SET vet_verdict = ?1 WHERE id = ?2 AND status = 'draft' \
+                 AND name = ?3 AND description = ?4 AND code = ?5 AND purpose = ?6 \
+                 AND vet_verdict IS NOT ?1",
+                params![
+                    verdict,
+                    draft.id,
+                    draft.name,
+                    draft.description,
+                    draft.code,
+                    draft.purpose
+                ],
+            )? == 1)
+        })
     }
 
     /// The drafts that wait, oldest first.
@@ -344,6 +403,44 @@ impl SqliteStores {
         })
     }
 
+    /// The accepted draft that the kept script `name` came from, or `None`
+    /// for an add of the owner or zerg or no script.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn kept_script_draft(&self, name: &str) -> Result<Option<i64>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT NULLIF(draft, 0) FROM scripts WHERE name = ?1",
+                    params![name],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    /// The purpose of the accepted draft that the kept script `name` came
+    /// from, or `None` for an add or no script.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn kept_script_purpose(&self, name: &str) -> Result<Option<String>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT d.purpose FROM scripts s JOIN script_drafts d ON d.id = s.draft \
+                     WHERE s.name = ?1",
+                    params![name],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// The accepted script `name`, if any.
     ///
     /// # Errors
@@ -396,13 +493,34 @@ impl SqliteStores {
         self.write(|tx| Ok(tx.execute("DELETE FROM scripts WHERE name = ?1", params![name])? == 1))
     }
 
-    /// Logs one run once for its key, and keeps the newest [`MAX_RUNS`].
+    /// Logs the start of a run before the code runs, and returns the start
+    /// count of the call. Each start adds 1 to the count on the row of its
+    /// key (issue 120). Keeps the newest [`MAX_RUNS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails or the arguments do not
+    /// encode.
+    pub fn start_script_run(&self, run: &NewScriptRun<'_>) -> Result<u32, AgentError> {
+        self.log_script_run(run, 1)
+    }
+
+    /// Logs how an attempt of a call ended: a refusal, or the end of a run
+    /// that [`Self::start_script_run`] started. A retried call keeps one
+    /// row, and the row shows the newest attempt. Keeps the newest
+    /// [`MAX_RUNS`].
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails or the arguments do not
     /// encode.
     pub fn record_script_run(&self, run: &NewScriptRun<'_>) -> Result<(), AgentError> {
+        self.log_script_run(run, 0).map(drop)
+    }
+
+    /// Writes `run` on the row of its key, adds `started` to its start
+    /// count, and returns the count.
+    fn log_script_run(&self, run: &NewScriptRun<'_>, started: u32) -> Result<u32, AgentError> {
         let args = serde_json::to_string(run.args).map_err(|error| {
             AgentError::new(
                 ErrorKind::Decode,
@@ -410,9 +528,13 @@ impl SqliteStores {
             )
         })?;
         self.write(|tx| {
-            tx.execute(
+            let runs = tx.query_row(
                 "INSERT INTO script_runs (name, args, stdin, run_id, outcome, duration_ms, at_ms, \
-                 key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (key) DO NOTHING",
+                 key, runs) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 ON CONFLICT (key) DO UPDATE SET outcome = excluded.outcome, \
+                 duration_ms = excluded.duration_ms, at_ms = excluded.at_ms, \
+                 runs = runs + excluded.runs \
+                 RETURNING runs",
                 params![
                     run.name,
                     args,
@@ -421,14 +543,19 @@ impl SqliteStores {
                     run.outcome,
                     run.duration_ms,
                     run.at_ms,
-                    run.key
+                    run.key,
+                    started
                 ],
+                |row| row.get::<_, i64>(0),
             )?;
+            // An update takes an id too, so the trim counts rows, not ids.
             tx.execute(
-                "DELETE FROM script_runs WHERE id <= (SELECT MAX(id) FROM script_runs) - ?1",
+                "DELETE FROM script_runs WHERE id <= (SELECT id FROM script_runs \
+                 ORDER BY id DESC LIMIT 1 OFFSET ?1) \
+                 /* scan: the newest keep + 1 rows, in id order */",
                 params![MAX_RUNS],
             )?;
-            Ok(())
+            Ok(count(runs))
         })
     }
 
@@ -440,7 +567,7 @@ impl SqliteStores {
     pub fn script_runs(&self, limit: u32) -> Result<Vec<ScriptRun>, AgentError> {
         self.read(|conn| {
             let mut statement = conn.prepare(
-                "SELECT id, name, args, stdin, run_id, outcome, duration_ms, at_ms \
+                "SELECT id, name, args, stdin, run_id, outcome, duration_ms, at_ms, runs \
                  FROM script_runs ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = statement.query_map(params![limit], |row| {
@@ -453,11 +580,12 @@ impl SqliteStores {
                     row.get::<_, String>(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })?;
             let mut runs = Vec::new();
             for row in rows {
-                let (id, name, args, stdin, run_id, outcome, duration_ms, at_ms) = row?;
+                let (id, name, args, stdin, run_id, outcome, duration_ms, at_ms, count) = row?;
                 runs.push(ScriptRun {
                     id,
                     name,
@@ -467,6 +595,7 @@ impl SqliteStores {
                     outcome,
                     duration_ms,
                     at_ms,
+                    runs: self::count(count),
                 });
             }
             Ok(runs)
@@ -487,6 +616,7 @@ mod tests {
             code: code.to_owned(),
             created_ms: 0,
             usage: String::new(),
+            purpose: String::new(),
         }
     }
 
@@ -617,7 +747,7 @@ mod tests {
         stores.record_script_run(&run("k1", 1)).unwrap();
         stores.record_script_run(&run("k2", 2)).unwrap();
         let runs = stores.script_runs(10).unwrap();
-        assert_eq!(runs.len(), 2, "a retried call logs once");
+        assert_eq!(runs.len(), 2, "a retried call keeps one row");
         assert_eq!(runs[0].at_ms, 2);
         assert_eq!(runs[1].args, args);
         assert_eq!(runs[1].stdin.as_deref(), Some("in"));
@@ -643,5 +773,244 @@ mod tests {
         let runs = stores.script_runs(u32::MAX).unwrap();
         assert_eq!(i64::try_from(runs.len()).unwrap(), MAX_RUNS);
         assert_eq!(runs[0].at_ms, MAX_RUNS);
+    }
+
+    fn attempt<'a>(key: &'a str, outcome: &'a str, at_ms: i64) -> NewScriptRun<'a> {
+        NewScriptRun {
+            key,
+            name: "count",
+            args: &[],
+            stdin: None,
+            run_id: "run-1",
+            outcome,
+            duration_ms: 0,
+            at_ms,
+        }
+    }
+
+    /// Issue 120: a run writes its row twice, and each write takes an id.
+    /// The log still keeps [`MAX_RUNS`] rows.
+    #[test]
+    fn the_run_log_keeps_its_size_when_each_run_starts_and_ends() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        for n in 0..=MAX_RUNS {
+            let key = format!("k{n}");
+            stores.start_script_run(&attempt(&key, STARTED, n)).unwrap();
+            stores
+                .record_script_run(&attempt(&key, "exited 0", n))
+                .unwrap();
+        }
+        let runs = stores.script_runs(u32::MAX).unwrap();
+        assert_eq!(i64::try_from(runs.len()).unwrap(), MAX_RUNS);
+        assert_eq!(runs[0].at_ms, MAX_RUNS);
+    }
+
+    /// Issue 120: a retry that runs the code again counts on the row of
+    /// its call. The row shows the newest attempt.
+    #[test]
+    fn a_retry_that_runs_again_counts_each_run() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        assert_eq!(
+            stores.start_script_run(&attempt("k1", STARTED, 1)).unwrap(),
+            1
+        );
+        stores
+            .record_script_run(&attempt("k1", "exited 0", 1))
+            .unwrap();
+        assert_eq!(
+            stores.start_script_run(&attempt("k1", STARTED, 2)).unwrap(),
+            2
+        );
+        stores
+            .record_script_run(&attempt("k1", "exited 1", 2))
+            .unwrap();
+        let runs = stores.script_runs(10).unwrap();
+        assert_eq!(runs.len(), 1, "a call keeps one row");
+        assert_eq!(runs[0].runs, 2);
+        assert_eq!(runs[0].outcome, "exited 1");
+        assert_eq!(runs[0].at_ms, 2);
+    }
+
+    /// Issue 120: a run with no end keeps its start in the log. A crash
+    /// before the end does not hide that the code ran.
+    #[test]
+    fn a_run_with_no_end_shows_that_it_started() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores.start_script_run(&attempt("k1", STARTED, 1)).unwrap();
+        let runs = stores.script_runs(10).unwrap();
+        assert_eq!(runs[0].outcome, STARTED);
+        assert_eq!(runs[0].runs, 1);
+    }
+
+    /// Issue 120: a refusal runs no code. It counts no run, and it keeps
+    /// the count of the runs before it.
+    #[test]
+    fn a_refusal_counts_no_run() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores
+            .record_script_run(&attempt("k1", "refused: changed", 1))
+            .unwrap();
+        stores.start_script_run(&attempt("k2", STARTED, 2)).unwrap();
+        stores
+            .record_script_run(&attempt("k2", "refused: changed", 3))
+            .unwrap();
+        let runs = stores.script_runs(10).unwrap();
+        assert_eq!(
+            (runs[1].runs, runs[1].outcome.as_str()),
+            (0, "refused: changed")
+        );
+        assert_eq!(
+            (runs[0].runs, runs[0].outcome.as_str()),
+            (1, "refused: changed")
+        );
+    }
+
+    /// Issue 120: an upgrade from schema 28 adds the count. An old row
+    /// that ran has 1, and an old refusal has 0. So a retry of an old call
+    /// counts 2.
+    #[test]
+    fn an_old_row_that_ran_counts_one_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE script_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, \
+             args TEXT NOT NULL, stdin TEXT, run_id TEXT NOT NULL, outcome TEXT NOT NULL, \
+             duration_ms INTEGER NOT NULL, at_ms INTEGER NOT NULL, key TEXT UNIQUE); \
+             INSERT INTO script_runs (name, args, run_id, outcome, duration_ms, at_ms, key) \
+             VALUES ('old', '[]', 'r', 'exited 0', 0, 0, 'k'), \
+             ('old', '[]', 'r', 'refused: changed', 0, 1, 'n'); \
+             PRAGMA user_version = 28;",
+        )
+        .unwrap();
+        drop(conn);
+        let stores = SqliteStores::open(&path).unwrap();
+        let runs = stores.script_runs(10).unwrap();
+        assert_eq!((runs[0].runs, runs[1].runs), (0, 1));
+        assert_eq!(
+            stores.start_script_run(&attempt("k", STARTED, 1)).unwrap(),
+            2
+        );
+    }
+
+    /// The vet verdict holds only for the text that was vetted. A
+    /// revision clears it, and a vet of the old text records nothing (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    #[test]
+    fn a_revision_clears_the_vet_and_a_late_vet_records_nothing() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_script_draft("k1", &draft("walk", "echo 1"), 1)
+            .unwrap();
+        let vetted = ScriptDraft {
+            id,
+            ..draft("walk", "echo 1")
+        };
+        let kinds = crate::waiting::CouncilKinds {
+            scripts: true,
+            vetted_scripts: true,
+            ..crate::waiting::CouncilKinds::default()
+        };
+        assert!(stores.set_script_vet(&vetted, "flag").unwrap());
+        assert!(
+            !stores.set_script_vet(&vetted, "flag").unwrap(),
+            "no change"
+        );
+        assert_eq!(
+            stores.waiting(kinds).unwrap().scripts,
+            1,
+            "a flag waits for the owner"
+        );
+        stores
+            .add_script_draft("k2", &draft("walk", "echo 2"), 2)
+            .unwrap();
+        assert_eq!(
+            stores.waiting(kinds).unwrap().scripts,
+            0,
+            "the revision waits for its vet"
+        );
+        assert!(
+            !stores.set_script_vet(&vetted, "clear").unwrap(),
+            "a vet of the old text records nothing"
+        );
+    }
+
+    /// The vet of a kept script is the vet of its installed text. A
+    /// revision that waits or that the owner declined never hides it, and
+    /// a newer vet of an add never hides a draft accepted over the add.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_kept_script_keeps_the_vet_of_its_installed_text() {
+        use crate::skill_vets::{KeptText, NewVet, SCRIPT};
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let vet = |draft: Option<i64>, digest: &'static str, verdict: &'static str| NewVet {
+            subject: SCRIPT,
+            name: "walk",
+            draft,
+            digest,
+            verdict,
+            ops: "[]",
+            note: None,
+            prompt: "vet-1",
+            model: "m",
+            usage: None,
+            at_ms: 1,
+        };
+        let kept = |stores: &SqliteStores, digest: &str| {
+            let draft = stores.kept_script_draft("walk").unwrap();
+            stores
+                .kept_vet(SCRIPT, "walk", &KeptText { digest, draft })
+                .unwrap()
+                .map(|vet| vet.verdict)
+        };
+        let script = |accepted_ms: i64| Script {
+            name: String::from("walk"),
+            runtime: String::from("sh"),
+            description: String::from("d"),
+            file: String::from("walk.sh"),
+            sha256: String::from("ab"),
+            accepted_ms,
+            usage: String::new(),
+        };
+        let first = stores
+            .add_script_draft("k1", &draft("walk", "echo 1"), 1)
+            .unwrap();
+        stores.add_vet(&vet(Some(first), "d1", "flag")).unwrap();
+        assert_eq!(kept(&stores, "d1"), None, "a waiting draft is not kept");
+        assert!(stores.accept_script_draft(first, &script(2)).unwrap());
+        assert_eq!(kept(&stores, "d1").as_deref(), Some("flag"));
+        let revision = stores
+            .add_script_draft("k2", &draft("walk", "echo 2"), 3)
+            .unwrap();
+        stores.add_vet(&vet(Some(revision), "d2", "clear")).unwrap();
+        assert_eq!(
+            kept(&stores, "d1").as_deref(),
+            Some("flag"),
+            "a waiting revision hides nothing"
+        );
+        assert!(stores.decline_script_draft(revision).unwrap());
+        assert_eq!(
+            kept(&stores, "d1").as_deref(),
+            Some("flag"),
+            "a declined revision hides nothing"
+        );
+
+        // A flagged draft waits while the owner adds a clear text.
+        let flagged = stores
+            .add_script_draft("k3", &draft("walk", "echo 3"), 4)
+            .unwrap();
+        stores.add_vet(&vet(Some(flagged), "d3", "flag")).unwrap();
+        stores.put_owner_script(&script(5)).unwrap();
+        assert_eq!(kept(&stores, "add"), None, "the add waits for its vet");
+        stores.add_vet(&vet(None, "add", "clear")).unwrap();
+        assert_eq!(kept(&stores, "add").as_deref(), Some("clear"));
+
+        // The owner then accepts the flagged draft over the add.
+        assert!(stores.accept_script_draft(flagged, &script(6)).unwrap());
+        assert_eq!(
+            kept(&stores, "d3").as_deref(),
+            Some("flag"),
+            "the installed draft shows its own vet, not the newer add"
+        );
     }
 }

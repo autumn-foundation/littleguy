@@ -332,6 +332,14 @@ fn the_recount_proof_covers_the_shipped_kernels() -> TestResult {
 }
 
 #[test]
+fn the_explore_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/explore.rs",
+        "formal/verus/src/explore.rs",
+    )
+}
+
+#[test]
 fn the_find_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/find.rs",

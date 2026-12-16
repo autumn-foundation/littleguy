@@ -339,9 +339,8 @@ fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
 
 #[cfg(all(feature = "mutants", target_os = "linux"))]
 /// The runtime of one arm of a mutant run (ADR `a-test-proves-its-kills`):
-/// the `host` backend in `dir`, with the environment of `config`, and
-/// `timeout` as its wall clock. `config` holds the host toolchains already
-/// ([`ToolchainWatch::apply`]). The code never gets the
+/// the `host` backend in `dir`, with the toolchains and the environment of
+/// `config`, and `timeout` as its wall clock. The code never gets the
 /// variables of `secrets`.
 ///
 /// # Errors
@@ -353,6 +352,9 @@ pub fn arm_runtime(
     dir: PathBuf,
     timeout: std::time::Duration,
 ) -> Result<Arc<SandboxRuntime>> {
+    // Each arm probes the host toolchains of `config` once, as a runtime
+    // of the daemon does at start (issue #268).
+    let config = &ToolchainWatch::start(Some(config)).apply(config);
     let backend: Arc<dyn Backend> = Arc::new(host::HostBackend::new(dir, secrets));
     let limits = littleguy_core::RunLimits {
         timeout_secs: Some(timeout.as_secs().max(1)),

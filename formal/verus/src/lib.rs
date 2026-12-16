@@ -26,6 +26,7 @@ pub mod conflict_gate;
 pub mod diary;
 pub mod edit_attempt;
 pub mod entity;
+pub mod explore;
 pub mod fact_key;
 pub mod find;
 pub mod folder_path;

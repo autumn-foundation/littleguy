@@ -2321,10 +2321,13 @@ async fn shared_extras(
     // The code of the host backend never gets a variable that the config
     // names for a secret.
     let secrets = config.secret_vars();
+    // One probe of the host toolchains serves each sandbox runtime and the
+    // reload check (issue #268).
+    let toolchains = sandbox::ToolchainWatch::start(config.sandbox.as_ref());
     let sandbox = config
         .sandbox
         .as_ref()
-        .map(|section| sandbox::runtime(section, &secrets))
+        .map(|section| sandbox::runtime(section, &secrets, &toolchains))
         .transpose()?;
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
     #[cfg(feature = "aletheia")]
@@ -2343,9 +2346,10 @@ async fn shared_extras(
         window,
         sandbox,
         #[cfg(feature = "scripts")]
-        scripts: scripts::runtime(config)?,
+        scripts: scripts::runtime(config, &toolchains)?,
         #[cfg(feature = "jobs")]
-        jobs: jobs::runtime(config)?,
+        jobs: jobs::runtime(config, &toolchains)?,
+        toolchains,
         mcp,
         #[cfg(feature = "auto-approve")]
         reviewer: build_reviewer(args, db, secret)?,

@@ -1109,6 +1109,9 @@ pub struct Cursor {
 pub struct Extras {
     /// The runtime of the `run_code` tool.
     pub sandbox: Option<crate::sandbox::Runtime>,
+    /// The host toolchains that the sandbox runtimes got at start. A
+    /// reload compares them with the host (issue #268).
+    pub toolchains: crate::sandbox::ToolchainWatch,
     /// The sandbox of the saved scripts (ADR 0046).
     #[cfg(feature = "scripts")]
     pub scripts: Option<Arc<autumn_harvest::sandbox::SandboxRuntime>>,
@@ -1365,17 +1368,19 @@ impl Daemon {
         owner_uid: u32,
         discord: bool,
     ) -> Result<Self> {
+        let toolchains = crate::sandbox::ToolchainWatch::start(config.sandbox.as_ref());
         let sandbox = config
             .sandbox
             .as_ref()
-            .map(|section| crate::sandbox::runtime(section, &config.secret_vars()))
+            .map(|section| crate::sandbox::runtime(section, &config.secret_vars(), &toolchains))
             .transpose()?;
         let extras = Extras {
             sandbox,
             #[cfg(feature = "scripts")]
-            scripts: crate::scripts::runtime(config)?,
+            scripts: crate::scripts::runtime(config, &toolchains)?,
             #[cfg(feature = "jobs")]
-            jobs: crate::jobs::runtime(config)?,
+            jobs: crate::jobs::runtime(config, &toolchains)?,
+            toolchains,
             ..Extras::default()
         };
         Self::open_with(db, config, model, owner_uid, discord, extras)
@@ -1429,6 +1434,7 @@ impl Daemon {
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
+            toolchains: extras.toolchains,
             mcp: extras.mcp,
             #[cfg(feature = "google")]
             google: extras.google,

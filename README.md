@@ -1056,6 +1056,9 @@ folder of the sysroot, the variables below, and the sysroot and the
 `registry` and `git` folders of the cargo home read-only. A folder of
 `path` comes first, and a variable of `[sandbox.env]` wins. A host with
 no Rust logs a warning, and the rest of the sandbox still runs.
+A new toolchain on the host, such as after `rustup default`, reaches the
+sandbox at the next start. A reload keeps the toolchain of the start,
+and names `sandbox.toolchains` as a part that waits.
 [ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
 
 The long form names each path itself. With `files = "private"`,
@@ -2219,7 +2222,8 @@ A new camel route starts, and a removed one stops. The chat allow lists,
 the memory and brief schedules, the approvals, the flow rules, the
 `[permissions]` grants and the
 refine policy and the run retention apply at once. `owner`, `san_mateo`, `google`, `sandbox`,
-`mcp`, `ui`, `hooks` and `durability` wait for the next start. A file that does
+`mcp`, `ui`, `hooks` and `durability` wait for the next start. A new
+toolchain on the host waits too, as `sandbox.toolchains`. A file that does
 not parse, or a route that does not build, changes nothing.
 
 `system`, `window`, `max_steps`, `max_request_bytes`, `compaction` and

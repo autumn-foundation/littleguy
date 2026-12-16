@@ -919,7 +919,11 @@ fn a_usage_moved_into_the_purpose_changes_the_digest() {
 #[test]
 fn the_runtime_follows_the_config() {
     let plain = Config::parse("owner = \"mark\"").unwrap();
-    assert!(runtime(&plain).unwrap().is_none());
+    assert!(
+        runtime(&plain, &crate::sandbox::ToolchainWatch::default())
+            .unwrap()
+            .is_none()
+    );
 }
 
 impl Bench {

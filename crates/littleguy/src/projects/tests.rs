@@ -207,6 +207,15 @@ impl Rig {
             .then(|| String::from_utf8(output.stdout).unwrap().trim().to_owned())
     }
 
+    /// Makes a push to `branch` fail after every check: git cannot write
+    /// a ref while its lock file exists, and `ls-remote` does not list
+    /// the lock file.
+    fn lock_remote_branch(&self, branch: &str) {
+        let lock = self.remote.join(format!("refs/heads/{branch}.lock"));
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(lock, "").unwrap();
+    }
+
     fn remote_file(&self, branch: &str, path: &str) -> String {
         sh_git(&self.remote, &["show", &format!("{branch}:{path}")])
     }
@@ -424,8 +433,8 @@ async fn a_bad_topic_is_refused_before_a_commit_and_the_retry_keeps_its_message(
 
 #[tokio::test]
 async fn a_failed_push_commits_nothing_and_the_retry_keeps_its_message() {
-    // Issue 214: a push can fail after the topic check. Here `a/b`
-    // clashes with the branch `a`.
+    // Issue 214: a push can fail after the topic check. Here a lock file
+    // on the remote stops the push of `b`.
     let rig = rig(false);
     rig.ok("project_sync", json!({"project": "app"})).await;
     std::fs::write(rig.checkout().join("one.txt"), "1\n").unwrap();
@@ -436,14 +445,15 @@ async fn a_failed_push_commits_nothing_and_the_retry_keeps_its_message() {
         )
         .await;
     std::fs::write(rig.checkout().join("two.txt"), "2\n").unwrap();
+    rig.lock_remote_branch("lg/mark/b");
     let refused = rig
         .refused(
             "propose_branch",
-            json!({"project": "app", "topic": "a/b", "message": "two"}),
+            json!({"project": "app", "topic": "b", "message": "two"}),
         )
         .await;
     assert!(refused.contains("HEAD did not move"), "{refused}");
-    assert!(rig.remote_branch("lg/mark/a/b").is_none());
+    assert!(rig.remote_branch("lg/mark/b").is_none());
     let status = rig.ok("project_status", json!({"project": "app"})).await;
     assert_eq!(status["head"], first["commit"]);
     assert_eq!(status["changed"], json!(["?? two.txt"]), "{status}");
@@ -488,10 +498,11 @@ async fn a_push_with_no_new_change_says_that_it_did_not_use_the_message() {
         rig.remote_branch("lg/mark/a")
     );
     // A failed push with no new change leaves HEAD where it was.
+    rig.lock_remote_branch("lg/mark/c");
     let refused = rig
         .refused(
             "propose_branch",
-            json!({"project": "app", "topic": "a/c", "message": "x"}),
+            json!({"project": "app", "topic": "c", "message": "x"}),
         )
         .await;
     assert!(refused.contains("HEAD did not move"), "{refused}");
@@ -1306,4 +1317,154 @@ async fn the_checks_of_a_big_matrix_are_read_page_by_page() {
         .ok("project_checks", json!({"project": "app", "topic": "big"}))
         .await;
     assert_eq!(read["state"], "incomplete");
+}
+
+#[tokio::test]
+async fn a_topic_that_clashes_with_a_pushed_branch_is_refused_by_name() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let create = |path: &str| json!({"project": "app", "edits": [{"path": path, "create": "x\n"}]});
+    let push = |topic: &str| json!({"project": "app", "topic": topic, "message": topic});
+    rig.ok("project_edit", create("one.txt")).await;
+    let first = rig.ok("propose_branch", push("a")).await;
+    rig.ok("project_edit", create("two.txt")).await;
+    let deeper = rig.refused("propose_branch", push("a/b")).await;
+    assert!(deeper.contains("`a/b`"), "{deeper}");
+    assert!(deeper.contains("`lg/mark/a`"), "{deeper}");
+    assert!(!deeper.contains("cannot lock ref"), "{deeper}");
+    assert!(rig.remote_branch("lg/mark/a/b").is_none());
+    // The refusal comes before the commit, so the change stays in the
+    // checkout for a push with another topic.
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["head"], first["commit"]);
+    rig.ok("propose_branch", push("c/d")).await;
+    rig.ok("project_edit", create("three.txt")).await;
+    let shallower = rig.refused("propose_branch", push("c")).await;
+    assert!(shallower.contains("`c`"), "{shallower}");
+    assert!(shallower.contains("`lg/mark/c/d`"), "{shallower}");
+    assert!(rig.remote_branch("lg/mark/c").is_none());
+    // A clash more than one level away is found in both orders.
+    let far = rig.refused("propose_branch", push("a/x/y")).await;
+    assert!(far.contains("`lg/mark/a`"), "{far}");
+    rig.ok("propose_branch", push("e/f/g")).await;
+    rig.ok("project_edit", create("four.txt")).await;
+    let near = rig.refused("propose_branch", push("e")).await;
+    assert!(near.contains("`lg/mark/e/f/g`"), "{near}");
+    // The same topic again only adds a commit.
+    rig.ok("propose_branch", push("c/d")).await;
+}
+
+#[tokio::test]
+async fn a_push_after_a_branch_was_deleted_drops_its_stale_tracking_ref() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let create = |path: &str| json!({"project": "app", "edits": [{"path": path, "create": "x\n"}]});
+    rig.ok("project_edit", create("one.txt")).await;
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "a", "message": "one"}),
+    )
+    .await;
+    // GitHub deletes the branch of a merged PR. The local tracking ref of
+    // `a` stays until the next push.
+    sh_git(&rig.remote, &["update-ref", "-d", "refs/heads/lg/mark/a"]);
+    rig.ok("project_edit", create("two.txt")).await;
+    let pushed = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "a/b", "message": "two"}),
+        )
+        .await;
+    assert_eq!(pushed["branch"], "lg/mark/a/b");
+    assert!(rig.remote_branch("lg/mark/a/b").is_some());
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["branches"], json!(["lg/mark/a/b"]));
+    rig.ok(
+        "open_pr",
+        json!({"project": "app", "topic": "a/b", "title": "t", "body": "b"}),
+    )
+    .await;
+    // The reverse: a stale `a/b` does not stop a push of `a`.
+    sh_git(&rig.remote, &["update-ref", "-d", "refs/heads/lg/mark/a/b"]);
+    rig.ok("project_edit", create("three.txt")).await;
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "a", "message": "three"}),
+    )
+    .await;
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["branches"], json!(["lg/mark/a"]));
+    // The tracking ref of the base stays.
+    assert_eq!(status["commits_past_base"], 3);
+}
+
+#[tokio::test]
+async fn a_clash_check_that_cannot_reach_the_remote_leaves_the_checkout() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    let moved = rig.remote.with_extension("moved");
+    std::fs::rename(&rig.remote, &moved).unwrap();
+    let refusal = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "x", "message": "x"}),
+        )
+        .await;
+    assert!(refusal.contains("ls-remote"), "{refusal}");
+    std::fs::rename(&moved, &rig.remote).unwrap();
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["commits_past_base"], 0);
+    assert_eq!(status["changed"], json!(["?? note.txt"]));
+}
+
+#[tokio::test]
+async fn a_branch_of_a_person_that_clashes_is_named_for_the_owner() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    sh_git(&rig.remote, &["branch", "lg/mark", "main"]);
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    let refusal = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "x", "message": "x"}),
+        )
+        .await;
+    assert!(refusal.contains("`lg/mark`"), "{refusal}");
+    assert!(refusal.contains("ask the owner"), "{refusal}");
+    assert!(rig.remote_branch("lg/mark/x").is_none());
+}
+
+#[test]
+fn a_read_path_may_name_github_in_upper_or_lower_case() {
+    use super::files::readable;
+    assert!(readable(".GitHub/workflows/ci.yml"));
+    assert!(readable(".GITHUB"));
+    assert!(readable(""));
+    for path in [".GitHub/../x", ".GitHub/.git/config", ".GIT/config", "a//b"] {
+        assert!(!readable(path), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_read_may_open_github_in_upper_or_lower_case() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::create_dir_all(rig.checkout().join(".GitHub")).unwrap();
+    std::fs::write(rig.checkout().join(".GitHub/notes.md"), "hi\n").unwrap();
+    let read = rig
+        .ok(
+            "project_read",
+            json!({"project": "app", "path": ".GitHub/notes.md"}),
+        )
+        .await;
+    assert_eq!(read["text"], "hi\n");
+    // An edit still never writes there.
+    let edit = rig
+        .refused(
+            "project_edit",
+            json!({"project": "app", "edits": [{"path": ".GitHub/notes.md", "old": "hi", "new": "ho"}]}),
+        )
+        .await;
+    assert!(edit.contains(".github/"), "{edit}");
 }

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::{Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 
-use littleguy_core::patch_path::is_patch_path;
+use littleguy_core::patch_path::is_tree_path;
 
 use crate::patches::edit::{BaseFile, Change};
 
@@ -22,17 +22,11 @@ pub const MAX_READ_BYTES: usize = 256 * 1024;
 pub const MAX_LIST: usize = 500;
 
 /// Whether a read may name `path`. A read may also name a file under
-/// `.github/`, which no edit may write. The empty path is the checkout.
+/// `.github/`, in upper or lower case. No edit may write such a file. The
+/// empty path is the checkout.
 #[must_use]
-pub fn readable(path: &str) -> bool {
-    if path.is_empty() {
-        return true;
-    }
-    if is_patch_path(path) {
-        return true;
-    }
-    path.strip_prefix(".github")
-        .is_some_and(|rest| rest.is_empty() || is_patch_path(&format!("github{rest}")))
+pub const fn readable(path: &str) -> bool {
+    path.is_empty() || is_tree_path(path)
 }
 
 /// The full path of `path` in `root`, when no part of it is a link.

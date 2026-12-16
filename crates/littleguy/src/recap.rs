@@ -25,7 +25,6 @@
 //! history, its transcript and its replay. The tool sentence is the same in
 //! each request, so the provider cache holds.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use autumn_harvest_agent::context_reset::{RESET_NOTICE, SAVE_PROGRESS_TOOL};
@@ -88,33 +87,25 @@ fn op_start(messages: &[ChatMessage]) -> usize {
 #[must_use]
 pub fn failures(messages: &[ChatMessage]) -> Vec<Failed> {
     let op = &messages[op_start(messages)..];
-    let names: HashMap<&str, &str> = op
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolCall { id, name, .. } => Some((id.as_str(), name.as_str())),
-            _ => None,
-        })
-        .collect();
+    let pairs = crate::tool_pairs::Pairs::of(op);
     let mut out: Vec<Failed> = Vec::new();
-    for part in op.iter().flat_map(|message| &message.content) {
-        let ContentPart::ToolResult {
-            tool_call_id,
-            content,
-        } = part
-        else {
-            continue;
-        };
-        if !failed(content) {
-            continue;
-        }
-        let tool = names
-            .get(tool_call_id.as_str())
-            .filter(|name| crate::tool_name::is_plain(name))
-            .map(|name| (*name).to_owned());
-        match out.iter_mut().find(|entry| entry.tool == tool) {
-            Some(entry) => entry.calls = entry.calls.saturating_add(1),
-            None => out.push(Failed { tool, calls: 1 }),
+    for (index, message) in op.iter().enumerate() {
+        for (slot, part) in message.content.iter().enumerate() {
+            let ContentPart::ToolResult { content, .. } = part else {
+                continue;
+            };
+            if !failed(content) {
+                continue;
+            }
+            let tool = pairs
+                .answered((index, slot))
+                .map(|call| call.name)
+                .filter(|name| crate::tool_name::is_plain(name))
+                .map(str::to_owned);
+            match out.iter_mut().find(|entry| entry.tool == tool) {
+                Some(entry) => entry.calls = entry.calls.saturating_add(1),
+                None => out.push(Failed { tool, calls: 1 }),
+            }
         }
     }
     out
@@ -361,6 +352,25 @@ mod tests {
                 },
             ],
             "the failure of the ended message and the call that worked do not count"
+        );
+    }
+
+    #[test]
+    fn a_reused_call_id_counts_each_failure_by_its_own_tool() {
+        let window = vec![
+            ChatMessage::text(ChatRole::User, "Dig."),
+            call("call_0", "web_fetch"),
+            result("call_0", &error("the host refused the fetch")),
+            call("call_0", "read_file"),
+            result("call_0", "{\"text\":\"hello\"}"),
+        ];
+        assert_eq!(
+            failures(&window),
+            vec![Failed {
+                tool: Some("web_fetch".into()),
+                calls: 1
+            }],
+            "a later call with the same id does not name the failure"
         );
     }
 

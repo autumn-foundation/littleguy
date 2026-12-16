@@ -300,9 +300,10 @@ impl TickRuns {
         if !preapproved {
             return self.inner.decide(call, tool, info).await;
         }
-        self.preapproved.grant(&call.id);
+        let run = info.run_id.as_str();
+        self.preapproved.grant(run, &call.id);
         let decision = self.inner.decide(call, tool, info).await;
-        self.preapproved.clear(&call.id);
+        self.preapproved.clear(run, &call.id);
         decision
     }
 
@@ -706,7 +707,7 @@ mod tests {
             );
         }
         // The approval ahead of time ends with the call.
-        assert!(!preapproved.holds("c-run_code"));
+        assert!(!preapproved.holds("r:s1", "c-run_code"));
         // An attended code call still asks, as `approve = "always"` says.
         let attended = Arc::new(Attended::default());
         attended.name("r:op");
@@ -719,6 +720,27 @@ mod tests {
             decide_in(&policy, &code, "r:op", "on").await,
             ToolDecision::RequireApproval { .. }
         ));
+    }
+
+    #[tokio::test]
+    async fn a_grant_holds_only_for_the_call_of_its_own_run() {
+        // A provider can use one call id in two runs at the same time.
+        let (gate, preapproved, _) = gate_with(crate::guard::Code::Always);
+        preapproved.grant("r:s1", "c-run_code");
+        let code = tool("run_code", ToolEffect::External, false);
+        let call = ToolCall {
+            id: String::from("c-run_code"),
+            name: String::from("run_code"),
+            arguments: json!({"project": "on"}),
+        };
+        assert!(matches!(
+            gate.decide(&call, Some(code.as_ref()), &info("r:op")).await,
+            ToolDecision::RequireApproval { .. }
+        ));
+        assert_eq!(
+            gate.decide(&call, Some(code.as_ref()), &info("r:s1")).await,
+            ToolDecision::Allow
+        );
     }
 
     /// A gate that asks for code as `code` says, with its cells.

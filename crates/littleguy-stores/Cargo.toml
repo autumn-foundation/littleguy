@@ -120,5 +120,9 @@ required-features = ["plans"]
 name = "heartbeat_precheck_reads_little"
 required-features = ["plans"]
 
+[[test]]
+name = "current_plans_skip_the_answered"
+required-features = ["plans"]
+
 [lints]
 workspace = true

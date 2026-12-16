@@ -158,6 +158,15 @@ mod ticks;
 mod tool_input;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
 mod tool_name;
+#[cfg(any(
+    feature = "aletheia",
+    feature = "compaction",
+    feature = "history",
+    feature = "masking",
+    feature = "skills",
+    feature = "trajectory"
+))]
+mod tool_pairs;
 mod tools;
 #[cfg(feature = "self-debug")]
 mod trace;

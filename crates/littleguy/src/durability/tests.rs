@@ -1061,8 +1061,14 @@ fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
     });
     drop(runtime);
     // A host that served on releases its slots at close. The log says why
-    // a close let the lease lapse instead.
-    assert!(live.is_empty(), "{live:?}\n{}", captured.text());
+    // a close let the lease lapse instead. The engine skips the release
+    // when it cannot take the volume lock alone at that moment. A child
+    // that another test forks holds the lock file until it execs, so a
+    // busy test run hits this. That skip is no lapse of this host.
+    let log = captured.text();
+    let busy_volume = log.contains("another process on this volume serves; not released");
+    assert!(live.is_empty() || busy_volume, "{live:?}\n{log}");
+    assert!(!log.contains("the ranges lapse instead"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

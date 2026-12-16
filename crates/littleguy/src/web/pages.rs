@@ -40,6 +40,8 @@ mod rhythm;
 mod scripts;
 #[cfg(feature = "shelf")]
 mod shelf;
+#[cfg(feature = "sources")]
+mod sources;
 mod sql;
 mod unread;
 use crate::client::render;
@@ -137,6 +139,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(rhythm_routes())
     .chain(brief_wait_routes())
     .chain(shelf_routes())
+    .chain(sources_routes())
     .collect()
 }
 
@@ -216,6 +219,19 @@ fn shelf_routes() -> Vec<autumn_web::Route> {
 /// No Shelf page in a build without the shelf.
 #[cfg(not(feature = "shelf"))]
 const fn shelf_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Sources page (ADR
+/// `the-owner-sees-what-the-assistant-reads`).
+#[cfg(feature = "sources")]
+fn sources_routes() -> Vec<autumn_web::Route> {
+    routes![sources::sources_page]
+}
+
+/// No Sources page in a build without the sources.
+#[cfg(not(feature = "sources"))]
+const fn sources_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -596,6 +612,16 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                         a href="/shelf" { "Which skills earn their place" }
                         ": each kept skill beside the conversations that read it, and \
                          what the idle ones cost each prompt."
+                    }
+                }
+            }
+            @if cfg!(feature = "sources") {
+                section {
+                    h2 { "Sources" }
+                    p {
+                        a href="/sources" { "What the assistant reads on the web" }
+                        ": each host that web_fetch read, the pages that came back thin, \
+                         and whether a browser would help."
                     }
                 }
             }

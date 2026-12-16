@@ -305,6 +305,14 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::brief_wait::DEFAULT_DAYS)]
         days: u32,
     },
+    /// Show the hosts that `web_fetch` read, the most pages first, how
+    /// many came back thin, and whether a browser would help (ADR
+    /// `the-owner-sees-what-the-assistant-reads`). It writes nothing.
+    Sources {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::sources::DEFAULT_DAYS)]
+        days: u32,
+    },
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
@@ -2872,6 +2880,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
         Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
         Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
+        Command::Sources { days } => ask(&socket, &Request::Sources { days: Some(days) }).await,
         Command::Spend { days } => {
             let request = Request::Spend {
                 since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
@@ -3020,6 +3029,16 @@ mod tests {
         };
         assert_eq!(shelf(&["lg", "skills", "shelf", "--days", "7"]), 7);
         assert_eq!(shelf(&["lg", "skills", "shelf"]), 28);
+    }
+
+    #[test]
+    fn sources_take_a_count_of_days() {
+        let sources = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Sources { days } => days,
+            _ => panic!("not the sources"),
+        };
+        assert_eq!(sources(&["lg", "sources", "--days", "7"]), 7);
+        assert_eq!(sources(&["lg", "sources"]), 14);
     }
 
     #[test]

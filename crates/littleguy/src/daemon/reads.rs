@@ -368,13 +368,39 @@ impl View {
         })
     }
 
-    /// The look-ahead list, the look-back list or the shelf, for a request
-    /// of one of them. `None` for any other request.
+    /// The pages that `web_fetch` read in the last `days` days (ADR
+    /// `the-owner-sees-what-the-assistant-reads`).
+    #[cfg(feature = "sources")]
+    fn sources(&self, days: Option<u32>) -> Result<Response> {
+        super::sources::answer(
+            &self.config,
+            self.stores.as_deref(),
+            days,
+            jiff::Timestamp::now().as_millisecond(),
+        )
+    }
+
+    /// The sources are off in a build without them.
+    #[cfg(not(feature = "sources"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the sources reads the fetch log of the view, which can fail"
+    )]
+    fn sources(&self, _days: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the sources", "sources"),
+        })
+    }
+
+    /// The look-ahead list, the look-back list, the shelf or the sources,
+    /// for a request of one of them. `None` for any other request.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             Request::Ahead { hours } => Some(self.ahead(*hours)),
             Request::Lately { hours } => Some(self.lately(*hours)),
             Request::Shelf { days } => Some(self.shelf(*days)),
+            Request::Sources { days } => Some(self.sources(*days)),
             _ => None,
         }
     }
@@ -451,7 +477,10 @@ impl View {
             Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),
             Request::MemoryEnded => super::conflicts::listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
-            Request::Ahead { .. } | Request::Lately { .. } | Request::Shelf { .. } => {
+            Request::Ahead { .. }
+            | Request::Lately { .. }
+            | Request::Shelf { .. }
+            | Request::Sources { .. } => {
                 return self.looks(request);
             }
             Request::Spend { .. } | Request::Diary { .. } => self.ledger(request).await,

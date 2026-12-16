@@ -1376,6 +1376,19 @@ async fn the_shelf_page_answers_the_owner() {
     page.assert_selector_count("main#shelf", 1);
 }
 
+#[cfg(feature = "sources")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sources_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/sources").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/sources\"]", 1);
+    let page = rig.client.get("/sources?days=7").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#sources", 1);
+}
+
 #[cfg(feature = "brief-wait")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_brief_wait_page_answers_the_owner() {

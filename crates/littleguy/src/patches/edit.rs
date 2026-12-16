@@ -129,25 +129,6 @@ pub enum EditError {
     NoChange,
 }
 
-impl EditError {
-    /// The error with `root` cut from the start of its path. A caller
-    /// that keys each file under `root` uses this to name the file as the
-    /// model gave it.
-    #[must_use]
-    pub fn without_root(mut self, root: &str) -> Self {
-        if let Self::Path { path, .. }
-        | Self::Missing { path, .. }
-        | Self::Exists { path, .. }
-        | Self::Binary { path, .. }
-        | Self::Matches { path, .. } = &mut self
-            && let Some(rest) = path.strip_prefix(root)
-        {
-            *path = rest.to_owned();
-        }
-        self
-    }
-}
-
 /// A file at the base: its text, or `None` when it does not exist. A file
 /// that is not UTF-8 text is `Some(Err(()))`.
 pub type BaseFile = Option<Result<String, ()>>;
@@ -352,58 +333,6 @@ mod tests {
             old: old.to_owned(),
             new: new.to_owned(),
         }
-    }
-
-    #[test]
-    fn without_root_cuts_the_root_of_each_path() {
-        let path = || String::from("f/a.rs");
-        for (error, cut) in [
-            (
-                EditError::Path {
-                    index: 1,
-                    path: path(),
-                },
-                "`a.rs` is not a path",
-            ),
-            (
-                EditError::Missing {
-                    index: 1,
-                    path: path(),
-                },
-                "`a.rs` does not exist",
-            ),
-            (
-                EditError::Exists {
-                    index: 1,
-                    path: path(),
-                },
-                "`a.rs` exists",
-            ),
-            (
-                EditError::Binary {
-                    index: 1,
-                    path: path(),
-                },
-                "`a.rs` is not UTF-8",
-            ),
-            (
-                EditError::Matches {
-                    index: 1,
-                    path: path(),
-                    found: 2,
-                },
-                "in `a.rs`",
-            ),
-        ] {
-            let text = error.without_root("f/").to_string();
-            assert!(text.contains(cut), "{text}");
-        }
-        let other = EditError::Missing {
-            index: 1,
-            path: String::from("g/a.rs"),
-        };
-        assert_eq!(other.clone().without_root("f/"), other);
-        assert_eq!(EditError::Empty.without_root("f/"), EditError::Empty);
     }
 
     #[test]

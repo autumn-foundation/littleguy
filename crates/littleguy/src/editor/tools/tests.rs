@@ -940,3 +940,56 @@ fn the_descriptions_name_the_file_uri_of_a_link() {
         assert!(description.contains("`file:` URI"), "{name}: {description}");
     }
 }
+
+/// Each edit error names the path without the kernel root.
+#[test]
+fn unrooted_cuts_the_kernel_root_of_each_path() {
+    let path = || String::from("f/a.rs");
+    for (error, cut) in [
+        (
+            EditError::Path {
+                index: 1,
+                path: path(),
+            },
+            "`a.rs` is not a path",
+        ),
+        (
+            EditError::Missing {
+                index: 1,
+                path: path(),
+            },
+            "`a.rs` does not exist",
+        ),
+        (
+            EditError::Exists {
+                index: 1,
+                path: path(),
+            },
+            "`a.rs` exists",
+        ),
+        (
+            EditError::Binary {
+                index: 1,
+                path: path(),
+            },
+            "`a.rs` is not UTF-8",
+        ),
+        (
+            EditError::Matches {
+                index: 1,
+                path: path(),
+                found: 2,
+            },
+            "in `a.rs`",
+        ),
+    ] {
+        let text = unrooted(error).to_string();
+        assert!(text.contains(cut), "{text}");
+    }
+    let other = EditError::Missing {
+        index: 1,
+        path: String::from("g/a.rs"),
+    };
+    assert_eq!(unrooted(other.clone()), other);
+    assert_eq!(unrooted(EditError::Empty), EditError::Empty);
+}

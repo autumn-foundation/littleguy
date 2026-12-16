@@ -26,7 +26,7 @@ use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, 
 use serde_json::{Value, json};
 
 use crate::daemon::live::{Live, Piece};
-use crate::patches::edit::{self, BaseFile, Edit};
+use crate::patches::edit::{self, BaseFile, Edit, EditError};
 use crate::protocol::{EditorAnswer, EditorCall, EditorFolder, EditorOp, FileWrite};
 
 /// How long a tool waits for the editor.
@@ -228,6 +228,21 @@ fn hex(digit: u8) -> Option<u8> {
     char::from(digit)
         .to_digit(16)
         .and_then(|value| u8::try_from(value).ok())
+}
+
+/// `error` with [`KERNEL_ROOT`] cut from the start of its path, so it
+/// names the file as the model gave it.
+fn unrooted(mut error: EditError) -> EditError {
+    if let EditError::Path { path, .. }
+    | EditError::Missing { path, .. }
+    | EditError::Exists { path, .. }
+    | EditError::Binary { path, .. }
+    | EditError::Matches { path, .. } = &mut error
+        && let Some(rest) = path.strip_prefix(KERNEL_ROOT)
+    {
+        *path = rest.to_owned();
+    }
+    error
 }
 
 /// The text after the `file:` scheme of `path`, in any case. `None` when
@@ -432,7 +447,7 @@ impl EditorTool {
                 }
             });
         }
-        edit::check(&keyed).map_err(|e| refuse(e.without_root(KERNEL_ROOT).to_string()))?;
+        edit::check(&keyed).map_err(|e| refuse(unrooted(e).to_string()))?;
         let mut base: BTreeMap<String, BaseFile> = BTreeMap::new();
         for edit in &keyed {
             let key = edit.path();
@@ -458,9 +473,9 @@ impl EditorTool {
             base.insert(key.to_owned(), file);
         }
         let changes = edit::apply(&base, &keyed).map_err(|e| {
-            let e = e.without_root(KERNEL_ROOT);
+            let e = unrooted(e);
             refuse(match &e {
-                edit::EditError::Missing { index, path } => {
+                EditError::Missing { index, path } => {
                     // The index of an edit counts from 1.
                     let asked = asked.get(index.wrapping_sub(1)).map_or("", String::as_str);
                     with_hint(&folder.cwd, asked, path, e.to_string())

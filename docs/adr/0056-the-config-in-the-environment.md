@@ -5,6 +5,8 @@
 Accepted, 2026-12-04. It builds M5.12. Amended 2026-12-15: only `lg serve`
 writes the file, beside its database (issue #163). Amended again
 2026-12-15: an empty variable of a flag counts as unset (issue #164).
+Amended 2026-12-15: the section `[fleet]` is `[durability]`
+([ADR durability](durability.md)). The text below keeps the old name.
 
 ## Context
 

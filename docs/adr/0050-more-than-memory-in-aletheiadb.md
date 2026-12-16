@@ -4,6 +4,8 @@
 
 Accepted, 2026-12-01. The owner picked the recommendation: A for the
 knowledge tables, then C for research.
+Amended 2026-12-15: the section `[fleet]` is `[durability]`
+([ADR durability](durability.md)). The text below keeps the old name.
 
 ## Context
 

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{AgentState, AgentStop};
-use littleguy_core::{Config, MessageId, OwnerName};
+use littleguy_core::Config;
 
 use crate::paths::Env;
 use crate::protocol::{Request, Response};
@@ -42,6 +42,7 @@ pub struct RunArgs {
     pub task: String,
     /// The message id of the task. It names the session of the trajectory.
     /// On the same `--db`, a second run with the same id runs nothing.
+    /// The id takes at most 121 bytes.
     #[arg(long)]
     pub message_id: Option<String>,
     /// Write the trajectory of the task to this file, in ATIF, also when
@@ -110,17 +111,13 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let inherited = stop::Inherited::take();
     let task = task_text(&args.task, std::io::stdin().lock())?;
     // A bad id fails the start, not the op.
-    if let Some(id) = &args.message_id {
-        MessageId::new(id.clone()).context("--message-id")?;
-    }
-    let user = std::env::var("USER").ok();
+    let key = client::message_key(args.message_id.clone())?;
     // `apply_flags` runs after `run_config`. So a relative `--skills-dir`
     // starts at the working folder.
     let RunConfig { mut config, folder } = run_config(
         args.serve.config.as_deref(),
         args.config_folder.as_deref(),
         env,
-        user,
     )?;
     crate::features::check(&config)?;
     if args.trial {
@@ -158,7 +155,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         }
     };
     let agent = daemon.assistant().as_str().to_owned();
-    let message_id = args.message_id.unwrap_or_else(client::fresh_message_id);
+    let message_id = key;
     let request = Request::Chat {
         message_id: message_id.clone(),
         text: task,
@@ -188,7 +185,8 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
                     clap::ValueEnum::to_possible_value(&effort)
                         .map(|value| value.get_name().to_owned())
                 }),
-                session_id: Some(message_id.clone()),
+                // The session takes the id that the owner names, not the key.
+                session_id: Some(args.message_id.unwrap_or_else(|| message_id.clone())),
                 extra: Some(serde_json::json!({"command": "lg run"})),
                 ..crate::atif::Info::littleguy()
             };
@@ -494,9 +492,8 @@ pub fn run_config(
     explicit: Option<&Path>,
     folder_flag: Option<&Path>,
     env: &Env,
-    user: Option<String>,
 ) -> Result<RunConfig> {
-    let RunConfig { mut config, folder } = read_config(explicit, env, user)?;
+    let RunConfig { mut config, folder } = read_config(explicit, env)?;
     let folder = folder_flag
         .map(Path::to_path_buf)
         .or(folder)
@@ -508,9 +505,10 @@ pub fn run_config(
 /// The config of a task. It reads as `lg serve` does: `--config`, the text
 /// of `LG_CONFIG_TOML`, or the default file. The text of `LG_CONFIG_TOML`
 /// is parsed in memory: `lg serve` writes it beside its database, where a
-/// running daemon reloads it, and a task must not change that file. With no
-/// config, the owner is `user`, else [`DEFAULT_OWNER`], and each other key
-/// takes its default. With no `HOME`, there is no default file to read.
+/// running daemon reloads it, and a task must not change that file. When
+/// the config names no owner, the owner is `$USER`, else [`DEFAULT_OWNER`].
+/// With no config, each other key takes its default too. With no `HOME`,
+/// there is no default file to read.
 ///
 /// The folder of the config is the one that `lg serve` uses: the folder of
 /// the file, of the default file even before it exists, or the data folder
@@ -521,8 +519,14 @@ pub fn run_config(
 ///
 /// Returns an error when the config does not read, or both `--config` and
 /// the text of `LG_CONFIG_TOML` are set.
-fn read_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Result<RunConfig> {
-    if let Some(config) = env.text_config(explicit)? {
+fn read_config(explicit: Option<&Path>, env: &Env) -> Result<RunConfig> {
+    let owner = Some(
+        env.user
+            .as_deref()
+            .filter(|user| !user.trim().is_empty())
+            .unwrap_or(DEFAULT_OWNER),
+    );
+    if let Some(config) = env.text_config(explicit, owner)? {
         return Ok(RunConfig {
             config,
             folder: env.data().ok(),
@@ -530,7 +534,7 @@ fn read_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Resu
     }
     if let Some(path) = explicit {
         return Ok(RunConfig {
-            config: Config::load(path)?,
+            config: Config::load_with_owner(path, owner)?,
             folder: path.parent().map(Path::to_path_buf),
         });
     }
@@ -543,15 +547,12 @@ fn read_config(explicit: Option<&Path>, env: &Env, user: Option<String>) -> Resu
         && path.exists()
     {
         return Ok(RunConfig {
-            config: Config::load(&path)?,
+            config: Config::load_with_owner(&path, owner)?,
             folder,
         });
     }
-    let owner = user
-        .filter(|user| !user.trim().is_empty())
-        .unwrap_or_else(|| String::from(DEFAULT_OWNER));
     Ok(RunConfig {
-        config: Config::for_owner(OwnerName::new(owner)?),
+        config: Config::parse_with_owner("", owner)?,
         folder,
     })
 }

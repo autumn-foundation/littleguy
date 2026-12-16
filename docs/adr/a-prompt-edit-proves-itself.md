@@ -99,7 +99,9 @@ names the count that it needs.
 
 **A run diagnoses, then edits, then measures.** `lg refine optimize`, the
 Prompt tab or an owner wake schedule starts a run. A run is a background
-job under a Sprite task hold, like the skill evals.
+job under a Sprite task hold, like the skill evals. A wake sends a `key`.
+A retry with the same key gets the first run and starts no new run
+(issue #313). When the log prunes a run, it deletes the key of that run.
 
 1. **Base.** Each train case runs `trials` times (5 by default) under
    the active overlay. Each trial writes its trajectory.

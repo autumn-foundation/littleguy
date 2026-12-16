@@ -546,8 +546,15 @@ fn result(
     })
 }
 
-/// The last tool result for `call_id` in `messages`.
+/// The result for `call_id` in `messages`: the result of the last call with
+/// that id. A provider can use one call id again, so an older result never
+/// answers a later call. With no call in `messages`, the last result with
+/// that id.
 fn result_in(messages: &[ChatMessage], call_id: &str) -> Option<String> {
+    let pairs = crate::tool_pairs::Pairs::of(messages);
+    if let Some(call) = pairs.calls().iter().rev().find(|call| call.id == call_id) {
+        return call.result.map(str::to_owned);
+    }
     messages.iter().rev().find_map(|message| {
         message.content.iter().find_map(|part| match part {
             ContentPart::ToolResult {
@@ -890,6 +897,34 @@ mod tests {
         assert_eq!(denied.from, Origin::Decision);
         assert_eq!(denied.content, r#"{"error":"no"}"#);
         assert_eq!(result(&this, &call, None, None, &[]), None);
+    }
+
+    #[test]
+    fn a_reused_call_id_never_takes_the_result_of_an_earlier_round() {
+        let call = autumn_harvest_agent::ToolCall {
+            id: String::from("call_0"),
+            name: String::from("t"),
+            arguments: json!({}),
+        };
+        let asked = |id: &str| ChatMessage {
+            role: ChatRole::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: id.to_owned(),
+                name: String::from("t"),
+                arguments: json!({}),
+            }],
+        };
+        let answered = ChatMessage {
+            role: ChatRole::Tool,
+            content: vec![ContentPart::ToolResult {
+                tool_call_id: String::from("call_0"),
+                content: String::from("old"),
+            }],
+        };
+        // The op stopped before the last call got its result.
+        let transcript = [asked("call_0"), answered, asked("call_0")];
+        let this = done(&[], false, &[]);
+        assert_eq!(result(&this, &call, None, None, &transcript), None);
     }
 
     #[test]

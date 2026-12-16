@@ -27,8 +27,8 @@ start.
 only name today. Each name needs the process backend, since the toolchain
 is the toolchain of the host. A Firecracker guest is another machine.
 
-When `lg serve` builds a sandbox runtime (`run_code`, `run_script` and
-jobs), it finds each named toolchain on its host:
+At start, `lg serve` finds each named toolchain on its host once. Each
+sandbox runtime (`run_code`, `run_script` and jobs) gets what it found:
 
 1. It looks for `rustc` on its own `PATH`, then in the `bin` folder of
    its cargo home (`CARGO_HOME`, or `.cargo` in `HOME`).
@@ -68,7 +68,12 @@ agent, and a Sprite with no Rust still serves.
 - `cargo clippy`, `cargo fmt`, `rustdoc` and doc tests still need `/proc`
   (autumn-harvest #3082). Clippy runs as
   `RUSTC_WORKSPACE_WRAPPER="$(dirname "$RUSTC")/clippy-driver" cargo check`.
-- A new toolchain on the host reaches the sandbox at the next start or
-  reload, not at once.
+- A new toolchain on the host reaches the sandbox at the next start.
+  A reload keeps the toolchains of the start, as it keeps all of
+  `[sandbox]` (ADR 0018). When the host gives a different toolchain, the
+  reload names `sandbox.toolchains` as a part that waits for the next
+  start (issue #268). The reload compares only the sysroot. It runs
+  `rustc --print sysroot` once for each named toolchain, with a 5 s
+  limit. A `rustc` that does not answer in time counts as gone.
 - A new toolchain name is a new arm of `Toolchain` and of the finder in
   `crates/littleguy/src/sandbox/toolchain.rs`.

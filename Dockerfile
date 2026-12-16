@@ -34,8 +34,7 @@ RUN useradd --create-home --uid 1000 lg \
 COPY --from=build /usr/local/bin/lg /usr/local/bin/lg
 USER lg
 # The config, the databases, the socket and the workspace all live in /data.
-# USER names the owner while the volume holds no lg.toml, so an empty
-# volume starts. An lg.toml must name its own owner.
+# USER names the owner when lg.toml names none, so an empty volume starts.
 ENV XDG_CONFIG_HOME=/data/config \
     XDG_DATA_HOME=/data/share \
     USER=lg

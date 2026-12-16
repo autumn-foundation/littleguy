@@ -134,7 +134,10 @@ fn brief(charter: &str, open: &str, proposal: &Proposal) -> String {
 
 /// The open goals and the skills of the agent, one per line.
 fn open_work(stores: &SqliteStores, skills: &[(String, String)]) -> String {
-    let goals = stores.plans().map(|plans| plans.goals).unwrap_or_default();
+    let goals = stores
+        .current_plans()
+        .map(|plans| plans.goals)
+        .unwrap_or_default();
     let mut lines: Vec<String> = goals
         .iter()
         .filter(|goal| goal.status.as_str() == "active")
@@ -421,7 +424,9 @@ impl Daemon {
     /// Accepts the script draft `id` as the owner's accept does, with the
     /// digest of the text that the council read. A draft revised since
     /// lost its mark, so the council never accepts text it did not read.
-    /// A refusal leaves the draft to the owner.
+    /// The digest covers the script that the draft revises as it is now.
+    /// The tick holds the loop. So no owner write lands between the vote
+    /// and the accept. A refusal leaves the draft to the owner.
     #[cfg(feature = "scripts")]
     fn accept_script(&self, stores: &SqliteStores, id: i64) -> Outcome {
         let Some(scripts) = self.kit.scripts.as_deref() else {
@@ -435,7 +440,14 @@ impl Daemon {
                 return Outcome::Escalated;
             }
         };
-        match scripts.accept(id, &crate::scripts::digest(&draft)) {
+        let digest = match scripts.draft_digest(&draft) {
+            Ok(digest) => digest,
+            Err(error) => {
+                tracing::warn!(id, %error, "the council could not read the script that a draft revises");
+                return Outcome::Escalated;
+            }
+        };
+        match scripts.accept(id, &digest) {
             Ok(name) => {
                 tracing::info!(script = %name, "the council accepted a script");
                 Outcome::Accepted

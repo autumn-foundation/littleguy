@@ -16,7 +16,9 @@
 //! (`littleguy-stores/examples/plans_fixture.rs`). Their count grows with
 //! the turns. Then it reads the plans once, as the plans page, the plans
 //! tool, a recall and each heartbeat precheck do. After the daemon stops,
-//! it runs the heartbeat precheck once on the same file.
+//! it runs the heartbeat precheck once on the same file. A recall runs
+//! twice, and the run reports the second, which finds the mirror of the
+//! plans level.
 //!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
@@ -258,7 +260,8 @@ fn lg(lg: &Path, home: &Path, args: &[&str]) -> Result<()> {
         .arg("--socket")
         .arg(home.join("lg.sock"))
         .args(args)
-        // A clean environment: `LG_TENANT` would send it to another socket.
+        // A clean environment: no variable of the caller, such as an old
+        // `LG_TENANT`, changes the call.
         .env_clear()
         .envs(path_env())
         .env("HOME", home)
@@ -288,15 +291,22 @@ fn seed(lg_bin: &Path, home: &Path, turns: u32) -> Result<u32> {
             message += 1;
             if message % OTHER_SOURCE_EVERY == 0 {
                 // An op from another source: it is no turn of the history.
-                let id = format!("relay-{message}");
-                lg(
-                    lg_bin,
-                    home,
-                    &["chat", "A note from a chat service.", "--message-id", &id],
+                // `lg chat --message-id` gives a turn key (issue #286), so
+                // the request goes to the socket with the raw key.
+                let answer = ask(
+                    &home.join("lg.sock"),
+                    &serde_json::json!({
+                        "kind": "chat",
+                        "message_id": format!("relay-{message}"),
+                        "text": "A note from a chat service.",
+                    }),
                 )?;
+                if answer.get("kind").and_then(Value::as_str) == Some("error") {
+                    bail!("the relay message failed: {answer}");
+                }
                 continue;
             }
-            let id = format!("cli-seed-{message}");
+            let id = format!("seed-{message}");
             let text = format!(
                 "Turn {sent}: remember that the Lisbon trip is in May, and book the hotel near Alfama."
             );
@@ -504,6 +514,33 @@ fn plans(socket: &Path, turns: u32, report: &mut String) -> Result<()> {
     phase(report, &title, &before, &after)
 }
 
+/// The query of the recall phase.
+const RECALL: &str = "Lisbon trip";
+
+/// Recalls twice, and reports the second recall. Each recall first
+/// brings the mirror of the ideas, goals and scripts level with
+/// `memory.db` (ADR 0050). The first recall fills the mirror. The second
+/// finds it level, as each later recall of the owner or the assistant
+/// does.
+fn recall(socket: &Path, report: &mut String) -> Result<()> {
+    let request = serde_json::json!({"kind": "recall", "query": RECALL});
+    let first = ask(socket, &request)?;
+    if first["kind"] == "error" {
+        bail!("the first recall failed: {first}");
+    }
+    let before = snapshot(socket)?;
+    let answer = ask(socket, &request)?;
+    let Some(hits) = answer["hits"].as_array() else {
+        bail!("the recall failed: {answer}");
+    };
+    let after = snapshot(socket)?;
+    let title = format!(
+        "Recall {RECALL:?} with the mirror level ({} hits)",
+        hits.len()
+    );
+    phase(report, &title, &before, &after)
+}
+
 /// Runs the heartbeat precheck once on the `memory.db` of `home`, and
 /// reports it. The daemon runs the precheck only when the engine fires a
 /// heartbeat, so an example of the store runs it on the same file after
@@ -598,6 +635,7 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let ids = reads(&socket, &mut report)?;
     finds(&socket, &mut report)?;
     plans(&socket, args.turns, &mut report)?;
+    recall(&socket, &mut report)?;
     pages(&socket, &mut report)?;
     phase(
         &mut report,

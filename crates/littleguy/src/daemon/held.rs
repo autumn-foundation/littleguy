@@ -119,7 +119,8 @@ impl Daemon {
     }
 
     /// The memory stores of the assistant, when the memory is on and open.
-    #[cfg(feature = "held-memory")]
+    /// A merge of entities uses them too.
+    #[cfg(any(feature = "held-memory", feature = "entity-graph"))]
     pub(super) fn memory_stores(&mut self) -> Result<Option<crate::memory::Stores>> {
         if !self.kit.config.memory.enabled {
             return Ok(None);

@@ -121,7 +121,10 @@ workspace, that `run_code` can work in. Nothing in it names a language.
 - **The owner still opens the PR.** `propose_branch` extends ADR 0042:
   the daemon commits the project folder and pushes it to
   `lg/<agent>/<topic>` through zerg, and the proposal waits in the
-  inbox as a patch does, with its diff and digest. Open draft PR runs
+  inbox as a patch does, with its diff and digest. The branch of a
+  topic obeys `git check-ref-format` (kernel `branch_topic`). HEAD
+  moves to the new commit only after the push succeeds, so a failed
+  push adds no commit to HEAD (issue 214). Open draft PR runs
   the same `POST /pulls`. No tool merges, marks ready or pushes to
   another branch, and zerg refuses such a push as well. The amendment
   below lets the agent open the draft PR itself.
@@ -235,7 +238,20 @@ PR is not a destructive action."
   `ci-wakes-its-agent`). A CI wake from zerg names it. `project_sync`, `project_edit` and `project_drop` write.
   `propose_branch` and `open_pr` are external. `propose_branch` pushes
   with force, since the branch belongs to the agent, and refuses a range
-  that changes `.github/` or holds a house key.
+  that changes `.github/`, adds a submodule or holds a house key. It
+  writes the index as a tree and checks each file that the tree changes
+  from the fork point, with no cut. It reads each blob by its id. Then
+  it commits that tree and pushes that commit, so a later change to the
+  checkout is not pushed. The result lists at most 200 files. Before it
+  commits, it refuses a topic that clashes with a branch of the remote,
+  such as the topic `a/b` when the branch of `a` exists. After a push, it removes
+  each local tracking ref that clashes with the branch. The remote
+  accepted the push, so the remote has no such branch now. The local ref
+  is old, and git cannot write the new ref while the old ref exists
+  (issue #215).
+- **A read may name `.github/` in upper or lower case**, for example
+  `.GitHub/`. The edit kernel refuses each case of `.github`, so the read
+  accepts each case. No edit writes there.
 - **The tick rule** (`ticks::ProjectTicks`) refuses each project tool on
   a tick, unless the project has `ticks = true`. Then a tick may sync,
   edit, push and drop. `open_pr` still needs its cap in

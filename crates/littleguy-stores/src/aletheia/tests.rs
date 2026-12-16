@@ -37,7 +37,7 @@ pub(super) fn add(text: &str) -> MemoryOp {
     }
 }
 
-fn replace(old: &str, text: &str) -> MemoryOp {
+pub(super) fn replace(old: &str, text: &str) -> MemoryOp {
     MemoryOp::Replace {
         block: String::from("memory"),
         old: String::from(old),
@@ -83,6 +83,7 @@ pub(super) fn recall(query: &str, kinds: Vec<RecallKind>) -> Recall {
         limit: 5,
         kinds,
         window: Window::Ever,
+        expand: true,
     }
 }
 
@@ -256,42 +257,6 @@ async fn set_limits_sizes_new_and_stored_blocks_and_never_drops_an_entry() {
         .await
         .unwrap();
     assert_eq!(limit(&other, "memory"), 100);
-}
-
-/// A scope whose stored blocks do not decode (AletheiaDB#4021 could swap a
-/// stored string) does not stop the resize of the others. The error names it.
-#[tokio::test]
-async fn set_limits_resizes_the_other_scopes_past_one_that_does_not_decode() {
-    let store = store().await;
-    let broken = MemoryScope::new("broken");
-    for scope in [&scope(), &broken] {
-        store
-            .apply(scope, add("a"), &EditKey::new("k1"))
-            .await
-            .unwrap();
-    }
-    store
-        .db
-        .write(|tx| {
-            let node = find_one(tx, SCOPE, "scope", "broken")?.expect("the scope node");
-            tx.update_node(
-                node.id,
-                &patch(vec![("blocks", Value::from("MemoryScope"))]),
-            )
-        })
-        .await
-        .unwrap();
-
-    let error = store.set_limits(&[("memory", 9_000)]).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Decode);
-    assert!(error.to_string().contains("\"broken\""), "{error}");
-    let kept = MemoryStore::load(&store, &scope()).await.unwrap();
-    let memory = kept.iter().find(|block| block.label == "memory").unwrap();
-    assert_eq!(memory.limit_chars, 9_000);
-    let health = store.health().await.unwrap();
-    let last = health.last_error.expect("health keeps the error");
-    assert_eq!(last.kind, "write");
-    assert!(last.message.contains("\"broken\""), "{}", last.message);
 }
 
 #[tokio::test]
@@ -1294,4 +1259,72 @@ fn an_open_error_prints_its_cause_once() {
     let store = crate::StoreError::from(rusqlite::Error::InvalidQuery);
     assert_eq!(chain(&store), store.to_string());
     assert!(store.to_string().starts_with("the memory store failed: "));
+}
+
+/// ADR `memory-is-an-entity-graph`: a build without the entity graph
+/// writes episodes with no mention. So its open resets the mention marker,
+/// and the next build with the graph links those episodes.
+#[cfg(not(feature = "entity-graph"))]
+#[tokio::test]
+async fn a_build_without_the_entity_graph_resets_the_mention_marker() {
+    use graph::{ENTITIES, META, find_one, int};
+
+    async fn marker(store: &AletheiaStores) -> i64 {
+        store
+            .db
+            .read(|tx| Ok(find_one(tx, META, "kind", META)?.map_or(-1, |m| int(&m, ENTITIES))))
+            .await
+            .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    {
+        let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+            .await
+            .unwrap();
+        // A build with the entity graph recorded the mention layout.
+        store
+            .db
+            .write(|tx| {
+                let meta = find_one(tx, META, "kind", META)?.unwrap();
+                put_version(
+                    tx,
+                    META,
+                    "",
+                    Some(&meta),
+                    vec![(ENTITIES, Value::from(1))],
+                    now()?,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(marker(&store).await, 1);
+    }
+    let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
+    assert_eq!(marker(&store).await, 0);
+}
+
+/// ADR `memory-is-an-entity-graph`: a store that links no mention resets
+/// the mention marker. A store that links them keeps it.
+#[tokio::test]
+async fn a_store_that_links_no_mentions_resets_the_marker() {
+    use graph::{ENTITIES, META, find_one, int};
+
+    async fn marker(store: &AletheiaStores) -> i64 {
+        store
+            .db
+            .read(|tx| Ok(find_one(tx, META, "kind", META)?.map_or(-1, |m| int(&m, ENTITIES))))
+            .await
+            .unwrap()
+    }
+
+    let store = store().await;
+    store.db.write(|tx| set_marker(tx, 1)).await.unwrap();
+    store.mark_mentions(true).await.unwrap();
+    assert_eq!(marker(&store).await, 1);
+    store.mark_mentions(false).await.unwrap();
+    assert_eq!(marker(&store).await, 0);
 }

@@ -173,12 +173,12 @@ pub const FAILURES: [Failure; 8] = [
         daemon: false,
         args: &["serve"],
         cause: "USER",
-        fix: "set USER",
+        fix: "owner = ",
     },
     Failure {
-        name: "a config without owner",
+        name: "no USER and a config without owner",
         config: Some("system = \"You are terse.\"\n"),
-        no_user: false,
+        no_user: true,
         env: &[],
         daemon: false,
         args: &["serve"],
@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn a_score_holds_each_boolean_on_its_own() {
         let failure = &FAILURES[2];
-        assert_eq!(failure.name, "a config without owner");
+        assert_eq!(failure.name, "no USER and a config without owner");
         let bare = Score::of(failure, "error: missing field `owner`");
         assert_eq!(
             bare,

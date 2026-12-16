@@ -42,12 +42,18 @@
 mod connect;
 mod edges;
 mod ends;
+#[cfg(feature = "entity-graph")]
+mod entities;
 mod fill;
 mod graph;
 pub mod health;
 mod log;
 mod mirror;
+#[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
+mod paths;
+mod rebuild;
 mod recall;
+mod recount;
 pub mod reembed;
 mod research;
 
@@ -73,16 +79,20 @@ use littleguy_core::embed::Embedder;
 use serde_json::Value;
 
 #[cfg(feature = "semantic-reasoning")]
-pub use self::connect::{Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS};
+pub use self::connect::{
+    Connect, Connection, Found, Link, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS, Step,
+};
 use self::graph::{
-    CLEAR, DERIVED, EDGES, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META,
-    Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
+    CLEAR, DERIVED, EDGES, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY,
+    META, Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
     vector,
 };
 pub use self::graph::{CONTRADICTS, ENDS, FROM, NEXT, REPLACES};
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
-pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled};
+use self::rebuild::Read;
+pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled, Via};
+pub use self::recount::{counters_agree, open_counted};
 pub use self::research::{Grade, Learned, Unchecked};
 pub use littleguy_core::recall_window::Window;
 
@@ -382,9 +392,20 @@ impl AletheiaStores {
             Err(error) if on_disk && error.kind() == DbErrorKind::FailedPrecondition => {
                 tracing::info!(%error, "the temporal vector index starts again with new settings");
                 forget_history(&path)?;
-                AletheiaDb::open(config).await?
+                AletheiaDb::open(config.clone()).await?
             }
             opened => opened?,
+        };
+        // A full replay of the log sometimes counts a version two times
+        // (issue #228). A store in memory never replays a log.
+        let db = if on_disk {
+            open_counted(db, |db| {
+                drop(db);
+                AletheiaDb::open(config.clone())
+            })
+            .await?
+        } else {
+            db
         };
         let open_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(open_millis, "the memory store opened");
@@ -492,6 +513,9 @@ impl AletheiaStores {
             _lock: lock,
         };
         let embedded_ms = store.check_meta().await?;
+        #[cfg(feature = "entity-graph")]
+        entities::index(&store.db).await?;
+        store.mark_mentions(cfg!(feature = "entity-graph")).await?;
         if history > 0 {
             store.history_from_ms.store(embedded_ms, Ordering::Relaxed);
         }
@@ -503,6 +527,17 @@ impl AletheiaStores {
             );
         }
         Ok(store)
+    }
+
+    /// Records whether this build links the mentions of new episodes. A
+    /// build without the entity graph writes episodes with no mention. So it
+    /// sets the mention marker to 0, and the next build with the graph links
+    /// those episodes.
+    async fn mark_mentions(&self, links: bool) -> Result<(), AletheiaDbError> {
+        if !links {
+            self.db.write(|tx| set_marker(tx, 0)).await?;
+        }
+        Ok(())
     }
 
     /// The earliest time that a recall reads the temporal vector index for,
@@ -539,22 +574,22 @@ impl AletheiaStores {
         let Some(meta) = meta else {
             self.db
                 .write(move |tx| {
-                    tx.create_node(
-                        META,
-                        &props(
-                            META,
-                            "",
-                            vec![
-                                ("embedder", Value::from(name)),
-                                ("dimensions", Value::from(dims)),
-                                ("imported", Value::Bool(false)),
-                                ("embedded_ms", Value::from(0)),
-                                // A new directory holds no node to link.
-                                (EDGES, Value::from(edges::EDGES_VERSION)),
-                            ],
-                        ),
-                    )
-                    .map(drop)
+                    #[cfg_attr(
+                        not(feature = "entity-graph"),
+                        expect(unused_mut, reason = "only the entity graph adds a property")
+                    )]
+                    let mut fields = vec![
+                        ("embedder", Value::from(name)),
+                        ("dimensions", Value::from(dims)),
+                        ("imported", Value::Bool(false)),
+                        ("embedded_ms", Value::from(0)),
+                        // A new directory holds no node to link.
+                        (EDGES, Value::from(edges::EDGES_VERSION)),
+                    ];
+                    // Nor an episode to link to an entity.
+                    #[cfg(feature = "entity-graph")]
+                    fields.push((graph::ENTITIES, Value::from(entities::ENTITIES_VERSION)));
+                    tx.create_node(META, &props(META, "", fields)).map(drop)
                 })
                 .await?;
             return Ok(0);
@@ -626,6 +661,7 @@ impl AletheiaStores {
             &mut self.template.lock().unwrap_or_else(PoisonError::into_inner),
             false,
         );
+        let template = self.template();
         let _writer = self.writer.lock().await;
         let unread = self
             .db
@@ -633,23 +669,22 @@ impl AletheiaStores {
                 let at = now()?;
                 let mut unread = Vec::new();
                 for node in find_all(tx, SCOPE, "kind", SCOPE)? {
-                    let Some(stored) = text(&node, "blocks") else {
-                        continue;
-                    };
-                    // One scope that does not decode does not stop the
-                    // resize of the others (AletheiaDB#4021 could swap a
-                    // stored string for another one).
-                    let mut blocks: Vec<MemoryBlock> = match serde_json::from_str(&stored) {
-                        Ok(blocks) => blocks,
-                        Err(error) => {
+                    // The resize writes a rebuilt scope, so the repair
+                    // lasts. A scope that the rebuild cannot make does not
+                    // stop the resize of the others.
+                    let (mut blocks, rebuilt) = match rebuild::decode(tx, &node, &template)? {
+                        None => continue,
+                        Some(Read::Stored(blocks)) => (blocks, false),
+                        Some(Read::Rebuilt(blocks)) => (blocks, true),
+                        Some(Read::Broken(error)) => {
                             let scope = text(&node, "scope").unwrap_or_default();
-                            unread.push((scope, node.id, error.to_string()));
+                            unread.push((scope, node.id, error));
                             continue;
                         }
                     };
                     let before = blocks.clone();
                     resize(&mut blocks, true);
-                    if blocks == before {
+                    if blocks == before && !rebuilt {
                         continue;
                     }
                     let encoded = serde_json::to_string(&blocks).map_err(decode_in_tx)?;
@@ -670,14 +705,6 @@ impl AletheiaStores {
         let Some((scope, node, error)) = unread.first() else {
             return Ok(());
         };
-        for (scope, node, error) in &unread {
-            tracing::warn!(
-                scope,
-                node,
-                error,
-                "the stored blocks of a scope do not decode"
-            );
-        }
         let error = undecodable(format!(
             "the blocks of scope {scope:?} (node {node}): {error}; {} scope(s) in all, the rest resized",
             unread.len()
@@ -752,20 +779,18 @@ impl AletheiaStores {
         let _writer = self.writer.lock().await;
         let scope = scope.as_str().to_owned();
         let key_id = join(&[&scope, key.as_str()]);
+        let template = self.template();
         let (stored, before) = {
             let scope = scope.clone();
             let key_id = key_id.clone();
             self.db
                 .read(move |tx| {
                     let stored = find_one(tx, EDIT_KEY, "id", &key_id)?.map(|n| text(&n, "error"));
-                    Ok((stored, stored_blocks(tx, &scope)?))
+                    let before = scope_blocks(tx, &scope, &template)?;
+                    Ok((stored, before.unwrap_or(template)))
                 })
                 .await
                 .map_err(|e| agent(&e))?
-        };
-        let before = match before {
-            Some(text) => serde_json::from_str(&text).map_err(undecodable)?,
-            None => self.template(),
         };
         if let Some(stored) = stored {
             // An edit fails only by the rules of `apply_op`, and each such
@@ -903,9 +928,40 @@ impl AletheiaStores {
     }
 }
 
-/// The blocks that `scope` stores, as JSON, or `None` for a new scope.
-fn stored_blocks(tx: &impl Reads, scope: &str) -> Result<Option<String>, AletheiaDbError> {
-    Ok(find_one(tx, SCOPE, "scope", scope)?.and_then(|node| text(&node, "blocks")))
+/// The blocks of `scope`, or `None` for a new scope. When they do not
+/// decode, the rebuild makes them from the live facts (ADR
+/// `a-scope-that-does-not-decode`).
+fn scope_blocks(
+    tx: &impl Reads,
+    scope: &str,
+    template: &[MemoryBlock],
+) -> Result<Option<Vec<MemoryBlock>>, AletheiaDbError> {
+    match rebuild::read_blocks(tx, scope, template)? {
+        None => Ok(None),
+        Some(Read::Stored(blocks) | Read::Rebuilt(blocks)) => Ok(Some(blocks)),
+        Some(Read::Broken(error)) => Err(decode_in_tx(format!(
+            "the blocks of scope {scope:?}: {error}"
+        ))),
+    }
+}
+
+/// Records the mention layout `version` in the `Meta` node (ADR
+/// `memory-is-an-entity-graph`). It writes nothing when the node records
+/// `version` already, or when there is no node.
+fn set_marker(tx: &mut WriteTx<'_>, version: i64) -> Result<(), AletheiaDbError> {
+    if let Some(meta) = find_one(tx, META, "kind", META)?
+        && int(&meta, graph::ENTITIES) != version
+    {
+        put_version(
+            tx,
+            META,
+            "",
+            Some(&meta),
+            vec![(graph::ENTITIES, Value::from(version))],
+            now()?,
+        )?;
+    }
+    Ok(())
 }
 
 /// Writes a new version of a node that changes often: the fields of `old`
@@ -1002,7 +1058,9 @@ fn changes(before: &[MemoryBlock], after: &[MemoryBlock]) -> Changes {
 /// `live` key goes, so no later edit finds it as an entry of the block.
 ///
 /// When `undated` is true, each new fact gets `undated: true`. Its
-/// `added_ms` is then the latest possible add time (issue 129).
+/// `added_ms` is then the latest possible add time (issue 129). Such a fact
+/// comes from an import, which links no entity: the background pass links
+/// it later, so the import stays below the operation cap.
 fn write_facts(
     tx: &mut WriteTx<'_>,
     scope: &str,
@@ -1028,6 +1086,9 @@ fn write_facts(
         }
     }
     let replaces = (replace && gone.len() == 1 && changes.added.len() == 1).then(|| gone[0]);
+    // The mentions of this write: it reads no edge that it made itself.
+    #[cfg(feature = "entity-graph")]
+    let mut made = entities::Made::default();
     let run = key.and_then(littleguy_core::run_key::run_of);
     // The engine appends the episode at the end of the op, so it is most
     // often not there yet. Then the episode write links the fact.
@@ -1066,6 +1127,10 @@ fn write_facts(
         }
         for episode in &episodes {
             edges::link(tx, fact, *episode, FROM)?;
+        }
+        #[cfg(feature = "entity-graph")]
+        if !undated {
+            entities::link_fact(tx, scope, fact, &entry.text, &mut made)?;
         }
     }
     Ok(())
@@ -1161,6 +1226,25 @@ fn read_log(tx: &impl Reads, scope: &str) -> Result<StoredLog, AletheiaDbError> 
     Ok(stored)
 }
 
+/// The episode that the next new episode follows in the log of `scope`.
+fn chain_end(
+    tx: &WriteTx<'_>,
+    scope: &str,
+    old: &StoredLog,
+    cleared: bool,
+) -> Result<Option<u64>, AletheiaDbError> {
+    // A clear retracts the episodes, so the next one starts a new chain.
+    if cleared {
+        return Ok(None);
+    }
+    if let Some(last) = old.last.filter(|id| tx.get_node(*id).is_ok()) {
+        return Ok(Some(last));
+    }
+    // A log from before keeps no `last`, and an older build can keep a
+    // retracted one. A new edge to a retracted node fails the write.
+    edges::last_episode(tx, scope)
+}
+
 /// Writes the change from `old` to `new` in one transaction. Returns the
 /// stored log after the write, as [`read_log`] reads it. It is `None` when
 /// an entry points at an episode node that was there before: its body may
@@ -1201,17 +1285,10 @@ fn write_log(
         });
     }
     let mut exact = true;
-    // A clear retracts the episodes, so the next one starts a new chain.
-    // A log from before keeps no `last`, so it reads the ids once.
-    let mut last = if cleared {
-        None
-    } else if let Some(last) = old.last.filter(|id| tx.get_node(*id).is_ok()) {
-        Some(last)
-    } else {
-        // A log from before keeps no `last`, and an older build can keep a
-        // retracted one. A new edge to a retracted node fails the write.
-        edges::last_episode(tx, scope)?
-    };
+    let mut last = chain_end(tx, scope, old, cleared)?;
+    // The entities that a new episode can mention, read once per write.
+    #[cfg(feature = "entity-graph")]
+    let mut needles = entities::LogMentions::default();
     for (n, entry) in new.entries[kept..].iter().enumerate() {
         let (episode, created) = episode_node(tx, scope, &entry.episode, vectors.get(n))?;
         if created {
@@ -1219,6 +1296,8 @@ fn write_log(
                 edges::link(tx, last, episode, NEXT)?;
             }
             edges::link_run(tx, episode, &entry.episode.id)?;
+            #[cfg(feature = "entity-graph")]
+            entities::mention_new(tx, scope, &mut needles, episode, &entry.episode.text)?;
             last = Some(episode);
         } else {
             exact = false;
@@ -1353,15 +1432,11 @@ impl MemoryStore for AletheiaStores {
     ) -> BoxFuture<'a, Result<Vec<MemoryBlock>, AgentError>> {
         Box::pin(async move {
             let scope = scope.as_str().to_owned();
-            let stored = self
-                .db
-                .read(move |tx| stored_blocks(tx, &scope))
+            let template = self.template();
+            self.db
+                .read(move |tx| Ok(scope_blocks(tx, &scope, &template)?.unwrap_or(template)))
                 .await
-                .map_err(|e| agent(&e))?;
-            stored.map_or_else(
-                || Ok(self.template()),
-                |text| serde_json::from_str(&text).map_err(undecodable),
-            )
+                .map_err(|e| agent(&e))
         })
     }
 
@@ -1389,6 +1464,24 @@ impl MemoryStore for AletheiaStores {
             let _writer = self.writer.lock().await;
             let scope = scope.as_str().to_owned();
             let layout = self.end_edges(FACT, &scope).await?;
+            // The names of a cleared memory go with it: the entities, their
+            // mentions and their merges.
+            self.end_edges(ENTITY, &scope).await?;
+            // The entities go in writes of their own, so the entity graph
+            // does not make the last write of a clear larger.
+            let names = scope.clone();
+            let entities = self
+                .db
+                .read(move |tx| tx.find(ENTITY, "scope", &Value::from(names)))
+                .await
+                .map_err(|e| agent(&e))?;
+            for chunk in entities.chunks(edges::EDGES_PER_WRITE) {
+                let chunk = chunk.to_vec();
+                self.db
+                    .write(move |tx| edges::retract(tx, &chunk, now()?))
+                    .await
+                    .map_err(|e| agent(&e))?;
+            }
             self.db
                 .write(move |tx| {
                     let at = now()?;
@@ -1604,6 +1697,10 @@ impl AletheiaStores {
                 for (scope, parts) in &logs {
                     write_log(tx, scope, &StoredLog::default(), parts, &[], false)?;
                 }
+                // The import writes no entity, so its episodes mention none.
+                // The next background pass links them.
+                #[cfg(feature = "entity-graph")]
+                set_marker(tx, 0)?;
                 for (scope, key, encoded) in &clears {
                     tx.create_node(
                         CLEAR,
@@ -1688,6 +1785,9 @@ mod edges_tests;
 #[cfg(test)]
 mod ends_tests;
 #[cfg(test)]
+#[cfg(feature = "entity-graph")]
+mod entities_tests;
+#[cfg(test)]
 mod health_tests;
 #[cfg(test)]
 mod history_tests;
@@ -1696,6 +1796,8 @@ mod import_tests;
 /// The snapshots that the tests keep.
 #[cfg(test)]
 const TEST_HISTORY: usize = 64;
+#[cfg(test)]
+mod rebuild_tests;
 #[cfg(test)]
 mod reembed_tests;
 #[cfg(test)]

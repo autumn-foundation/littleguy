@@ -15,18 +15,26 @@
 //! [`Piece`] line for each piece of text while the model writes, then the
 //! response line (issue #67).
 
+use littleguy_core::MessageId;
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
 /// The largest request line, in bytes, with its newline. The daemon
-/// refuses a longer line and does not read the rest.
-pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// refuses a longer line. An `editor_answer` of the owner may be longer,
+/// up to `littleguy_core::request_size::MAX_ANSWER_BYTES`.
+pub use littleguy_core::request_size::MAX_REQUEST_BYTES;
 
 /// The error text for a request line above [`MAX_REQUEST_BYTES`]. The
 /// daemon and the client give the same text.
 #[must_use]
 pub fn too_long() -> String {
-    format!("the request is longer than {MAX_REQUEST_BYTES} bytes")
+    too_long_for(MAX_REQUEST_BYTES)
+}
+
+/// The error text for a request line above `limit` bytes.
+#[must_use]
+pub fn too_long_for(limit: usize) -> String {
+    format!("the request is longer than {limit} bytes")
 }
 
 /// A chat with the id `message_id` whose request line, with its newline,
@@ -79,6 +87,8 @@ pub enum Request {
     /// A message for the assistant, from `lg chat`.
     Chat {
         /// The id of the message. A retry with the same id delivers it once.
+        /// The history shows the message only when the id starts with
+        /// `cli-` (ADR `a-named-message-is-a-turn`).
         message_id: String,
         /// The text.
         text: String,
@@ -88,6 +98,8 @@ pub enum Request {
     /// each piece, then the response line.
     ChatStream {
         /// The id of the message. A retry with the same id delivers it once.
+        /// The history shows the message only when the id starts with
+        /// `cli-` (ADR `a-named-message-is-a-turn`).
         message_id: String,
         /// The text.
         text: String,
@@ -270,7 +282,12 @@ pub enum Request {
         why: Option<String>,
     },
     /// Start a run of the prompt optimizer. Only the owner may.
-    PromptOptimize,
+    PromptOptimize {
+        /// The key of the request. A second request with the same key gets
+        /// the first run, also after that run ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<MessageId>,
+    },
     /// One prompt run, with its report and its trials. Only the owner may.
     PromptRun {
         /// The run.
@@ -315,7 +332,8 @@ pub enum Request {
     /// owner may.
     FindPast {
         /// The phrase to find. Each run of white space counts as one
-        /// space, and ASCII letters match in either case.
+        /// space, and letters match in either case. It also matches
+        /// inside a word.
         words: String,
     },
     /// When in the week the owner wrote in the last `days` days, by local
@@ -378,6 +396,20 @@ pub enum Request {
     MemoryRestore {
         /// The end, from `memory_ended`.
         id: i64,
+    },
+    /// Record that the names `a` and `b` of the memory are one thing: a
+    /// merge of two entities (ADR `memory-is-an-entity-graph`). Only the
+    /// owner may.
+    MemoryMerge {
+        /// The first name.
+        a: String,
+        /// The second name.
+        b: String,
+    },
+    /// End each merge of the entity `name`. Only the owner may.
+    MemoryUnmerge {
+        /// The name.
+        name: String,
     },
     /// The SQL profile of this process: the time of each statement and
     /// store call, the slow ones and the query plans (ADR sql-profiling).
@@ -619,6 +651,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// The mutant runs of the coding projects, newest first, of `project`
+    /// or of each project: the no-gain log (ADR `a-test-proves-its-kills`).
+    /// Only the owner may.
+    MutantRuns {
+        /// The project, or each project.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+    },
+    /// Open the branch of the mutant run `id` as a draft PR, though the
+    /// gate found no gain. Only the newest run of a branch opens, and only
+    /// when it ended `no_gain`. Only the owner may.
+    OpenMutantBranch {
+        /// The run.
+        id: i64,
+    },
     /// The saved scripts of the assistant, the drafts that wait and the run
     /// log (ADR 0046). Only the owner may.
     Scripts,
@@ -627,7 +674,8 @@ pub enum Request {
     AcceptScript {
         /// The draft.
         id: i64,
-        /// The digest of the draft that the owner read.
+        /// The digest of the draft that the owner read, in hex, upper or
+        /// lower case.
         digest: String,
         /// The label of each flag of its vet that the owner accepts all
         /// the same (ADR `a-skill-is-vetted-for-its-use`). A flagged draft
@@ -645,8 +693,9 @@ pub enum Request {
     RetireScript {
         /// The script.
         name: String,
-        /// The SHA-256 of the script that the owner means to retire. When
-        /// it is set, a script with another hash stays.
+        /// The SHA-256 of the script that the owner means to retire, in
+        /// hex, upper or lower case. When it is set, a script with another hash
+        /// stays.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sha256: Option<String>,
     },
@@ -663,10 +712,10 @@ pub enum Request {
         description: String,
         /// The program. The daemon writes these exact bytes.
         code: String,
-        /// The SHA-256 of the accepted script that this one replaces. When
-        /// it is absent, the daemon refuses a name that a script has. When
-        /// it is set, the daemon refuses unless the script of the name has
-        /// this hash.
+        /// The SHA-256 of the accepted script that this one replaces, in
+        /// hex, upper or lower case. When it is absent, the daemon refuses a name
+        /// that a script has. When it is set, the daemon refuses unless the
+        /// script of the name has this hash.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replace: Option<String>,
     },
@@ -1420,6 +1469,45 @@ pub struct CategoryCount {
     pub kept: u32,
 }
 
+/// One mutant run of a pushed branch (ADR `a-test-proves-its-kills`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutantRunEntry {
+    /// Its number.
+    pub id: i64,
+    /// The project.
+    pub project: String,
+    /// The branch.
+    pub branch: String,
+    /// The commit that the run measures.
+    pub head: String,
+    /// `queued`, `running`, `done` or `superseded`.
+    pub state: String,
+    /// `gain`, `no_gain` or `unmeasured`, once done.
+    pub verdict: Option<String>,
+    /// Why a run is unmeasured.
+    pub reason: String,
+    /// The mutants that both arms measured.
+    pub counted: u32,
+    /// The kills that the new tests lost.
+    pub lost: u32,
+    /// The kills that the new tests gained.
+    pub gained: u32,
+    /// The counted mutants that the new tests miss.
+    pub missed: u32,
+    /// The mutants that the new tests miss, by name.
+    pub survivors: Vec<String>,
+    /// The test paths that the branch changes.
+    pub tests: Vec<String>,
+    /// When the push queued it, in epoch milliseconds.
+    pub queued_ms: i64,
+    /// When it ended, in epoch milliseconds.
+    pub ended_ms: Option<i64>,
+    /// The PR of the branch, once open.
+    pub pr_url: Option<String>,
+    /// `agent` or `owner`: who opened the PR.
+    pub opened_by: Option<String>,
+}
+
 /// One patch of the assistant (ADR 0042).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchEntry {
@@ -1467,8 +1555,9 @@ pub struct ScriptDraftEntry {
     pub description: String,
     /// The program.
     pub code: String,
-    /// The digest of the name, the runtime, the description and the code.
-    /// Accepting sends it back.
+    /// The digest of the name, the runtime, the description, the code, the
+    /// usage and the purpose, and of the hash of the script that it
+    /// revises. Accepting sends it back.
     pub digest: String,
     /// Whether an accepted script has the name, so accepting replaces it.
     pub revises: bool,
@@ -1744,6 +1833,22 @@ pub struct RecallHit {
     /// `memory.db` wrote it, so it was added at or before `at`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undated: bool,
+    /// How the entity graph reached the hit. `None` for a hit of the
+    /// vectors (ADR `memory-is-an-entity-graph`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<RecallVia>,
+}
+
+/// How the entity graph reached a hit of a `recall`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallVia {
+    /// The name of the entity that links the hit to its seed.
+    pub entity: String,
+    /// The fact of the vectors that named the entity.
+    pub seed: String,
+    /// Whether the hit is outside text.
+    #[serde(default)]
+    pub outside: bool,
 }
 
 /// What the filter of a recall dropped (ADR
@@ -2053,7 +2158,9 @@ pub enum ToolPhase {
 /// A tool call of an op, as an editor shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPiece {
-    /// The id of the call. The start and the end of a call share it.
+    /// The key of the call: its run, its round and its provider id. The
+    /// start and the end of a call share it. A provider id used twice in
+    /// one round gives two calls one key.
     pub call: String,
     /// The tool.
     pub tool: String,
@@ -2252,7 +2359,8 @@ pub enum Response {
         /// The checks.
         checks: Vec<littleguy_core::skill_gate::Check>,
     },
-    /// A prompt run waits.
+    /// A prompt run waits. For a retry with a key, it names the first run.
+    /// That run can be finished.
     PromptRunQueued {
         /// The run.
         id: i64,
@@ -2513,6 +2621,11 @@ pub enum Response {
         /// Each day, today first.
         days: Vec<littleguy_core::diary::Day>,
     },
+    /// What a merge or an unmerge of entities did.
+    MemoryMerged {
+        /// What changed, for the owner.
+        text: String,
+    },
     /// What a `recall` found, best first.
     Recalled {
         /// Each hit.
@@ -2614,6 +2727,20 @@ pub enum Response {
         /// Each patch.
         patches: Vec<PatchEntry>,
     },
+    /// The mutant runs, newest first: the no-gain log.
+    MutantRuns {
+        /// Each run.
+        runs: Vec<MutantRunEntry>,
+        /// How many runs ended `no_gain`.
+        fired: u32,
+    },
+    /// The owner opened the branch of a mutant run as a draft PR.
+    MutantBranchOpened {
+        /// The run.
+        id: i64,
+        /// The URL of the PR.
+        url: String,
+    },
     /// The owner opened a patch as a draft PR.
     PatchOpened {
         /// The patch.
@@ -2667,9 +2794,11 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: false,
+            via: None,
         };
         let dated = serde_json::to_value(&hit).unwrap();
         assert!(dated.get("undated").is_none(), "{dated}");
+        assert!(dated.get("via").is_none(), "{dated}");
         let older: RecallHit = serde_json::from_value(dated).unwrap();
         assert_eq!(older, hit);
         let moved = RecallHit {
@@ -3045,6 +3174,13 @@ mod tests {
             Request::MemoryDrop { id: 6 },
             Request::MemoryEnded,
             Request::MemoryRestore { id: 7 },
+            Request::MemoryMerge {
+                a: String::from("Mark"),
+                b: String::from("the owner"),
+            },
+            Request::MemoryUnmerge {
+                name: String::from("Mark"),
+            },
         ] {
             let line = serde_json::to_string(&request).unwrap();
             assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
@@ -3052,6 +3188,13 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
             serde_json::json!({"kind": "memory_drop", "id": 6})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::MemoryUnmerge {
+                name: String::from("Mark")
+            })
+            .unwrap(),
+            serde_json::json!({"kind": "memory_unmerge", "name": "Mark"})
         );
     }
 
@@ -3132,6 +3275,46 @@ mod tests {
             serde_json::json!({"kind": "decline_skill_merge", "digest": "ab12"})
         );
         assert_eq!(serde_json::from_value::<Request>(json).unwrap(), decline);
+    }
+
+    /// Issue 313: a keyed optimize request has the shape that zerg sends.
+    /// A request with no key has the old JSON shape. An empty key is not
+    /// valid.
+    #[test]
+    fn an_optimize_request_takes_a_key() {
+        let old: Request = serde_json::from_str(r#"{"kind":"prompt_optimize"}"#).unwrap();
+        assert_eq!(old, Request::PromptOptimize { key: None });
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::json!({"kind": "prompt_optimize"})
+        );
+        let keyed = Request::PromptOptimize {
+            key: Some(MessageId::new("wake-7").unwrap()),
+        };
+        let wire = serde_json::json!({"kind": "prompt_optimize", "key": "wake-7"});
+        assert_eq!(serde_json::to_value(&keyed).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), keyed);
+        let empty = serde_json::json!({"kind": "prompt_optimize", "key": ""});
+        assert!(serde_json::from_value::<Request>(empty).is_err());
+    }
+
+    #[test]
+    fn the_mutant_gate_requests_round_trip() {
+        for request in [
+            Request::MutantRuns {
+                project: Some(String::from("app")),
+            },
+            Request::MutantRuns { project: None },
+            Request::OpenMutantBranch { id: 6 },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            let back: Request = serde_json::from_str(&line).unwrap();
+            assert_eq!(back, request, "{line}");
+        }
+        assert_eq!(
+            serde_json::to_string(&Request::OpenMutantBranch { id: 6 }).unwrap(),
+            r#"{"kind":"open_mutant_branch","id":6}"#
+        );
     }
 
     #[test]

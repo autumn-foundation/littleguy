@@ -40,15 +40,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::graph::{
-    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, FINDING, Fnv, GOAL, IDEA, LOG, LOG_ENTRY,
-    LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, find_all, find_one, patch, text,
+    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, Fnv, GOAL, IDEA, LOG,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, find_all, find_one, patch, text,
 };
 use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, mirror, now_ms};
 
 /// Every label of the store. The check counts each one.
-const LABELS: [&str; 17] = [
+const LABELS: [&str; 18] = [
     SCOPE, FACT, EDIT_KEY, LOG, EPISODE, LOG_ENTRY, LOG_KEY, DERIVED, CLEAR, NOTE, IDEA, GOAL,
-    SKILL, SCRIPT, FINDING, PAGE, META,
+    SKILL, SCRIPT, FINDING, PAGE, META, ENTITY,
 ];
 
 /// The labels whose nodes carry an embedding.

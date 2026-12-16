@@ -42,9 +42,8 @@ impl Setup {
         if args.db.is_some() {
             bail!("lg acp --run takes no --db: each session gets a fresh database");
         }
-        let user = std::env::var("USER").ok();
         let one_shot::RunConfig { config, folder } =
-            one_shot::run_config(args.config.as_deref(), None, env, user)?;
+            one_shot::run_config(args.config.as_deref(), None, env)?;
         crate::features::check(&config)?;
         one_shot::refuse_unstarted(&config).context("lg acp --run starts what lg run starts")?;
         let serve = crate::with_model(args, &config.model);
@@ -91,10 +90,29 @@ impl Drop for Held {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        if let Err(error) = std::fs::remove_dir_all(&self.dir) {
+        if let Err(error) = remove_folder(&self.dir) {
             tracing::warn!(dir = %self.dir.display(), %error, "the temp folder of a session stays");
         }
     }
+}
+
+/// How many times a drop tries to remove the folder of a session. The loop
+/// stops while the drop runs, so it can still close or remove a file in
+/// the folder. Then one removal fails, and the next one finds the change.
+const REMOVE_TRIES: usize = 3;
+
+/// Removes `dir` and each file in it. A folder that is gone is not an
+/// error.
+fn remove_folder(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut last = Ok(());
+    for _ in 0..REMOVE_TRIES {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => last = Err(error),
+        }
+    }
+    last
 }
 
 impl Fresh {
@@ -141,6 +159,11 @@ impl Fresh {
         tokio::spawn(async move {
             if let Err(error) = looped.await {
                 tracing::warn!(error = %format!("{error:#}"), "the assistant of a session stopped");
+            }
+            // The loop closes its files only when it ends. A file that it
+            // wrote after the drop then goes too.
+            if let Err(error) = remove_folder(&dir) {
+                tracing::warn!(dir = %dir.display(), %error, "the temp folder of a session stays");
             }
         });
         Ok(Self {

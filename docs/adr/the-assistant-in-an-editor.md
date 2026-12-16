@@ -168,7 +168,7 @@ a new agent.
 | resource link | The path, in the text. |
 | embedded resource | Not offered, so the editor sends a link. The assistant reads the file with `editor_read`, which brings outside text (`untrusted_input`), so the Rule of Two holds. A text in the prompt could not carry that label. |
 | `agent_message_chunk` | Each `Piece::Delta`. Each model call is its own paragraph. A piece that the stream lost comes from the response line at the end. A model that does not stream shows only its answer. |
-| `tool_call`, `tool_call_update` | A new `Piece::Tool` line: the call id, the tool name, a title, the phase and the outcome. A tool wrapper sends it, as `trace.rs` records calls. The title is the shown text of the approval card, masked and capped. The kind comes from the effect: read only is `read`, a write is `edit`, `run_code` is `execute`, a fetch is `fetch`, the rest `other`. |
+| `tool_call`, `tool_call_update` | A new `Piece::Tool` line: the call key (run, round and call id), the tool name, a title, the phase and the outcome. A tool wrapper sends it, as `trace.rs` records calls. The title is the shown text of the approval card, masked and capped. The kind comes from the effect: read only is `read`, a write is `edit`, `run_code` is `execute`, a fetch is `fetch`, the rest `other`. |
 | `session/request_permission` | A `busy` answer: another call holds the assistant. The bridge asks about that call, then sends the message again with the same id, up to three times. The answer after an approval comes whole, not as a stream. |
 | `session/request_permission` | A `waiting` answer. The bridge reads the call from `approvals`, and offers `allow_once` and `reject_once`. A choice sends `approve` or `deny`. `cancelled` leaves the wait open for the other channels. |
 | `session/cancel` | The bridge ends the prompt with `cancelled` at once. A cancel counts when it comes after its prompt in the order of the lines, also before the task of the prompt starts. The bridge then sends `editor_stop` for the stream that ran, so the op stops (see "Stop"). |
@@ -219,6 +219,17 @@ stream. The bridge does it and sends the result back with a new
 seconds, then fails with "the editor did not answer". Each tool result is
 a durable step of the engine, so a replay never calls the editor again.
 
+An `editor_answer` can hold a whole file or a long output, so it has a
+higher limit than other request lines (issue #305). The daemon accepts
+an `editor_answer` of the owner up to 8 MiB. Each other line, and each
+line of another user, keeps the 64 KiB limit. The kernel
+`littleguy-core::request_size` holds this rule, and Verus proves it. The
+bridge measures an answer before it sends it. An answer over 8 MiB goes
+as a failure that gives its size, for example "the file is too large for
+the editor link". When the daemon refuses an answer, the bridge sends one
+failure with the reason. Thus the tool fails at once and does not wait 60
+seconds.
+
 The editor tools sit behind the tool catalog (ADR `tools-behind-a-
 catalog`), so the frozen prefix of the cache stays the same. Outside the
 op of an editor message, each one fails with "no editor is attached". So
@@ -233,7 +244,15 @@ and symbolic links resolve. The kernel `is_tree_path` of
 `littleguy-core::patch_path` checks the path that the model gives: it is
 relative, and no segment is empty, `.`, `..` or `.git`. It is the patch
 path rule without the `.github` rule. Verus proves it, with a
-`verus_mirror` block.
+`verus_mirror` block. A path can also be a `file:` URI (RFC 8089). Each
+`%` escape of a URI decodes, so in the folder `/w`,
+`file:///w/my%20notes.md` reads as `my notes.md`. A plain path does not decode, because a name can have a
+`%`. When no file has a plain path with `%` escapes, the error gives
+the decoded path. On a
+Windows folder, `file:///C:/p/a.rs` reads as `C:/p/a.rs`. There the
+daemon also refuses a name that Windows reads as another file: a
+drive, a stream (`a.rs:x`), a short name (`GIT~1`), a device (`CON`) or
+a last `.` or space. The kernel does not check these names.
 
 The files on a Sprite (`[projects]`) and the files of the editor are not
 the same. In an editor op, the project tools still act on the clone on

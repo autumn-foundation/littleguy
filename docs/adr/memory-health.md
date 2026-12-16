@@ -5,7 +5,9 @@
 Accepted, 2026-12-06. Mark wanted to see how AletheiaDB holds up as the
 memory of each agent in his zerg fleet, its largest real load so far. He
 wanted a page for it, not only a shell. zerg takes the page in its ADR
-`memory-health`.
+`memory-health`. Amended by
+[ADR: memory is an entity graph](memory-is-an-entity-graph.md): the health
+also counts entities and relations.
 
 ## Context
 

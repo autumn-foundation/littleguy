@@ -34,7 +34,7 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use std::convert::Infallible;
 
 use autumn_plugin_markstream::sse::stream;
-use autumn_web::reexports::axum::body::Body;
+use autumn_web::reexports::axum::body::{Body, Bytes};
 use serde::{Deserialize, Serialize};
 
 use super::Web;
@@ -47,8 +47,9 @@ use crate::protocol::{Request, Response as Answer};
 /// that the host proxy takes for itself.
 pub const TOKEN_HEADER: &str = "x-lg-hook-token";
 
-/// The header of a hook answer that holds the next wake of the runtime, in
-/// epoch milliseconds. It is absent when nothing waits.
+/// The header of a hook answer that holds the next wake of the runtime, or
+/// the next try of a kept answer, in epoch milliseconds. It is absent when
+/// nothing waits.
 pub const NEXT_WAKE_HEADER: &str = "x-lg-next-wake";
 
 /// The header of a hook answer that holds the kind of the next wake:
@@ -143,7 +144,7 @@ pub struct OwnerCall {
 /// the response as JSON. The request holds the hook open until the daemon
 /// answers, so the host stays awake while it works.
 #[post("/hooks/owner")]
-async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
+async fn owner(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(web) = state.extension::<Web>() else {
         return super::starting(&state);
     };
@@ -153,7 +154,7 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: String) 
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
-    let call: OwnerCall = match serde_json::from_str(&body) {
+    let call: OwnerCall = match serde_json::from_slice(&body) {
         Ok(call) => call,
         Err(error) => {
             return (
@@ -331,7 +332,7 @@ fn is_wake_id(id: &str) -> bool {
 /// Books a wake of the control plane as due now, ticks, and answers with
 /// the next wake (M5.7).
 #[post("/hooks/wake")]
-async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
+async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(web) = state.extension::<Web>() else {
         return super::starting(&state);
     };
@@ -341,7 +342,7 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Str
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
-    let call = match serde_json::from_str::<FleetWakeCall>(&body) {
+    let call = match serde_json::from_slice::<FleetWakeCall>(&body) {
         Ok(call) if is_wake_id(&call.wake) => call,
         Ok(_) => {
             return (StatusCode::BAD_REQUEST, "not a wake id\n").into_response();
@@ -377,7 +378,7 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Str
 /// Stops this host for a move: it marks the home, then stops `lg serve`,
 /// which ships and releases (M5.9).
 #[post("/hooks/handoff")]
-async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
+async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let Some(web) = state.extension::<Web>() else {
         return super::starting(&state);
     };
@@ -387,7 +388,7 @@ async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: String
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
-    let call = match serde_json::from_str::<HandoffCall>(&body) {
+    let call = match serde_json::from_slice::<HandoffCall>(&body) {
         Ok(call) => call,
         Err(error) => {
             return (StatusCode::BAD_REQUEST, format!("not a handoff: {error}\n")).into_response();
@@ -417,7 +418,7 @@ fn stopping() -> Response {
 
 /// `response` with the next wake in [`NEXT_WAKE_HEADER`] and the waiting
 /// counts in [`WAITING_HEADER`].
-fn with_status(mut response: Response, status: HookStatus) -> Response {
+pub(super) fn with_status(mut response: Response, status: HookStatus) -> Response {
     if let Some(next) = status.next_wake_ms {
         response
             .headers_mut()

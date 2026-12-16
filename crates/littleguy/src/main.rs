@@ -69,6 +69,7 @@ mod disk;
 mod durability;
 #[cfg(feature = "acp")]
 mod editor;
+mod empty_vars;
 #[cfg(feature = "fact-overwrite")]
 mod facts;
 mod features;
@@ -91,6 +92,8 @@ mod memory_health;
 mod metaskill;
 #[cfg(feature = "aletheia")]
 mod mirror;
+#[cfg(feature = "mutants")]
+mod mutants;
 #[cfg(feature = "notes")]
 mod notes;
 #[cfg(feature = "oauth")]
@@ -155,6 +158,15 @@ mod ticks;
 mod tool_input;
 #[cfg(any(feature = "masking", feature = "compaction", feature = "catalog"))]
 mod tool_name;
+#[cfg(any(
+    feature = "aletheia",
+    feature = "compaction",
+    feature = "history",
+    feature = "masking",
+    feature = "skills",
+    feature = "trajectory"
+))]
+mod tool_pairs;
 mod tools;
 #[cfg(feature = "self-debug")]
 mod trace;
@@ -178,7 +190,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use littleguy_channels::{DiscordRest, discord};
 #[cfg(feature = "slack")]
 use littleguy_channels::{SlackApi, slack};
-use littleguy_core::{Config, OwnerName};
+use littleguy_core::Config;
 #[cfg(feature = "claude")]
 use littleguy_models::ClaudeModel;
 use littleguy_models::OfflineModel;
@@ -308,10 +320,11 @@ enum Command {
     History {
         /// The id of the conversation to show.
         id: Option<i64>,
-        /// Find the turns that you wrote that hold these words, newest
+        /// Find the turns that you wrote that hold this phrase, newest
         /// first, each with the id of its conversation (ADR
-        /// `the-owner-finds-a-past-conversation`). ASCII letters match in
-        /// either case.
+        /// `the-owner-finds-a-past-conversation`). Letters match in either
+        /// case. The phrase also matches inside a word, so `number 1`
+        /// finds `number 19`.
         #[arg(long, conflicts_with = "id", value_name = "WORDS")]
         find: Option<String>,
     },
@@ -387,6 +400,16 @@ enum Command {
     /// Show, open or decline one patch of the assistant.
     #[command(subcommand)]
     Patch(PatchCommand),
+    /// List the mutant runs of the pushed branches: the no-gain log. With
+    /// `--open`, open the branch of a no-gain run as a draft PR anyway.
+    Mutants {
+        /// Only the runs of this project.
+        #[arg(long, conflicts_with = "open")]
+        project: Option<String>,
+        /// The run whose branch to open anyway.
+        #[arg(long)]
+        open: Option<i64>,
+    },
     /// Read the skills of the assistant.
     #[command(subcommand)]
     Skills(SkillsCommand),
@@ -435,7 +458,7 @@ fn embeddings(args: &EmbeddingsArgs, env: &Env) -> Result<bool> {
     // A home with no config keeps its memory beside the database. Two
     // sources of one config are still an error.
     let config = env
-        .text_config(args.config.as_deref())?
+        .text_config(args.config.as_deref(), env.user.as_deref())?
         .or_else(|| load_config(args.config.as_deref(), env).ok());
     let dir = memory::directory(config.as_ref(), &db);
     println!("{}", memory::move_status(&dir, args.json)?);
@@ -592,7 +615,7 @@ impl RefineCommand {
                 CaseCommand::List => Request::PromptCases,
                 CaseCommand::Rm { id } => Request::PromptCaseDelete { id },
             },
-            Self::Optimize => Request::PromptOptimize,
+            Self::Optimize => Request::PromptOptimize { key: None },
             Self::Runs => Request::PromptCases,
             Self::Run { id } => Request::PromptRun { id },
         })
@@ -620,6 +643,13 @@ enum PatchCommand {
         #[arg(long)]
         reason: Option<String>,
     },
+}
+
+/// The request of `lg mutants`: an open of the run `open`, or the log.
+fn mutants_request(project: Option<String>, open: Option<i64>) -> Request {
+    open.map_or(Request::MutantRuns { project }, |id| {
+        Request::OpenMutantBranch { id }
+    })
 }
 
 /// Runs one `lg patch` command. An open prints the diff and opens only on
@@ -668,8 +698,9 @@ async fn patch(socket: &Path, command: PatchCommand) -> Result<bool> {
 }
 
 /// The memory writes from outside text that wait for the owner (ADR
-/// `outside-text-is-held-apart`), and the entries that a newer fact ended
-/// (ADR `a-fact-ends-what-it-makes-false`).
+/// `outside-text-is-held-apart`), the entries that a newer fact ended (ADR
+/// `a-fact-ends-what-it-makes-false`), and the merges of entities (ADR
+/// `memory-is-an-entity-graph`).
 #[derive(Debug, Subcommand)]
 enum HeldCommand {
     /// List the writes that wait, oldest first.
@@ -691,6 +722,19 @@ enum HeldCommand {
         /// The end id, from `lg memory ended`.
         id: i64,
     },
+    /// Record that two names are one thing, such as "Mark" and "the
+    /// owner". A recall then follows both.
+    Merge {
+        /// The first name, as a fact writes it.
+        a: String,
+        /// The second name.
+        b: String,
+    },
+    /// End each merge of one name.
+    Unmerge {
+        /// The name.
+        name: String,
+    },
 }
 
 /// Runs one `lg memory held` command. A keep prints the write and keeps it
@@ -701,6 +745,10 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
         HeldCommand::Drop { id } => return ask(socket, &Request::MemoryDrop { id }).await,
         HeldCommand::Ended => return ask(socket, &Request::MemoryEnded).await,
         HeldCommand::Restore { id } => return ask(socket, &Request::MemoryRestore { id }).await,
+        HeldCommand::Merge { a, b } => return ask(socket, &Request::MemoryMerge { a, b }).await,
+        HeldCommand::Unmerge { name } => {
+            return ask(socket, &Request::MemoryUnmerge { name }).await;
+        }
         HeldCommand::Keep { id } => id,
     };
     let listing = client::send(socket, &Request::MemoryHeld).await?;
@@ -1064,7 +1112,7 @@ struct ServeArgs {
     council_model_name: Option<String>,
     /// The base URL of an OpenAI-compatible server, such as a local one.
     /// Defaults to the provider's own.
-    #[arg(long, env = "LG_BASE_URL")]
+    #[arg(long, env = "LG_BASE_URL", value_parser = empty_vars::key_route)]
     base_url: Option<String>,
     /// How hard a reasoning model thinks before it answers, for
     /// `--model openai` and `openrouter`. Hidden reasoning is output, so
@@ -1077,7 +1125,7 @@ struct ServeArgs {
     #[arg(long, env = "LG_PREFIX_CACHE_TTL", value_enum)]
     prefix_cache_ttl: Option<CacheTtlChoice>,
     /// The Messages API endpoint. For tests.
-    #[arg(long, env = "LG_CLAUDE_ENDPOINT", hide = true)]
+    #[arg(long, env = "LG_CLAUDE_ENDPOINT", hide = true, value_parser = empty_vars::key_route)]
     claude_endpoint: Option<String>,
     /// The Discord REST base URL. For tests.
     #[arg(long, env = "LG_DISCORD_API", hide = true)]
@@ -1098,26 +1146,27 @@ struct ChatArgs {
     /// The message.
     text: String,
     /// The message id. A retry with the same id delivers the message once.
+    /// The id takes at most 121 bytes.
     #[arg(long)]
     message_id: Option<String>,
 }
 
 /// Reads the config: the text of `LG_CONFIG_TOML`, `--config` or the
-/// default file. It writes no file. Without a config, the owner is `$USER`
-/// and every other key takes its default.
+/// default file. It writes no file. When the config names no owner, the
+/// owner is `$USER`. With no config, each other key takes its default too.
 fn load_config(explicit: Option<&Path>, env: &Env) -> Result<Config> {
-    if let Some(config) = env.text_config(explicit)? {
+    let user = env.user.as_deref();
+    if let Some(config) = env.text_config(explicit, user)? {
         return Ok(config);
     }
     if let Some(path) = explicit {
-        return Ok(Config::load(path)?);
+        return Ok(Config::load_with_owner(path, user)?);
     }
     let path = env.config()?;
     if path.exists() {
-        return Ok(Config::load(&path)?);
+        return Ok(Config::load_with_owner(&path, user)?);
     }
-    let user = std::env::var("USER").context("set USER, or write a config with `owner`")?;
-    Ok(Config::for_owner(OwnerName::new(user)?))
+    Ok(Config::parse_with_owner("", user)?)
 }
 
 /// The config folder of `lg serve`, absolute. For the text of
@@ -1184,7 +1233,9 @@ fn build_bare_model(
     let key_of = |var: &str, model: &str| {
         key(var)
             .filter(|key| !key.trim().is_empty())
-            .with_context(|| format!("set {var} to run --model {model}"))
+            .with_context(|| {
+                format!("set {var} to use provider {model} ([model] provider, --model or LG_MODEL)")
+            })
     };
     #[cfg(not(any(feature = "claude", feature = "openai")))]
     let _ = (&key, db);
@@ -1194,7 +1245,10 @@ fn build_bare_model(
     if args.reasoning.is_some()
         && !matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter)
     {
-        anyhow::bail!("--reasoning works with --model openai and --model openrouter only");
+        anyhow::bail!(
+            "reasoning ([model] reasoning, --reasoning or LG_REASONING) works only with provider \
+             openai or openrouter"
+        );
     }
     Ok(match args.model {
         ModelChoice::Offline => Arc::new(
@@ -1203,12 +1257,21 @@ fn build_bare_model(
                 .map_or_else(OfflineModel::new, OfflineModel::with_call_log),
         ),
         #[cfg(not(feature = "claude"))]
-        ModelChoice::Claude => anyhow::bail!(features::missing("--model claude", "claude")),
+        ModelChoice::Claude => anyhow::bail!(features::missing(
+            "provider claude ([model] provider, --model or LG_MODEL)",
+            "claude"
+        )),
         #[cfg(not(feature = "openai"))]
-        ModelChoice::OpenAi => anyhow::bail!(features::missing("--model openai", "openai")),
+        ModelChoice::OpenAi => anyhow::bail!(features::missing(
+            "provider openai ([model] provider, --model or LG_MODEL)",
+            "openai"
+        )),
         #[cfg(not(feature = "openai"))]
         ModelChoice::OpenRouter => {
-            anyhow::bail!(features::missing("--model openrouter", "openai"))
+            anyhow::bail!(features::missing(
+                "provider openrouter ([model] provider, --model or LG_MODEL)",
+                "openai"
+            ))
         }
         #[cfg(feature = "claude")]
         ModelChoice::Claude => {
@@ -1226,16 +1289,18 @@ fn build_bare_model(
         }
         #[cfg(feature = "openai")]
         ModelChoice::OpenAi | ModelChoice::OpenRouter => {
-            let (provider, flag) = if args.model == ModelChoice::OpenAi {
+            let (provider, label) = if args.model == ModelChoice::OpenAi {
                 (Provider::OpenAi, "openai")
             } else {
                 (Provider::OpenRouter, "openrouter")
             };
-            let api_key = key_of(provider.key_var(), flag)?;
-            let name = args
-                .model_name
-                .as_deref()
-                .with_context(|| format!("--model {flag} needs --model-name"))?;
+            let api_key = key_of(provider.key_var(), label)?;
+            let name = args.model_name.as_deref().with_context(|| {
+                format!(
+                    "provider {label} needs a model name: set [model] name, --model-name or \
+                     LG_MODEL_NAME"
+                )
+            })?;
             // The `:batch` name answers 404 on the live endpoint, so the
             // model calls the base name (ADR `unhurried-turns-go-by-batch`).
             if provider == Provider::OpenRouter
@@ -1266,7 +1331,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 }
 
 /// The model `name`, when set: the provider of the assistant with another
-/// model name. `flag` names the setting in an error.
+/// model name. `setting` names the setting in an error.
 #[cfg(any(
     feature = "auto-approve",
     feature = "council",
@@ -1276,7 +1341,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 fn build_side_model(
     args: &ServeArgs,
     name: Option<&String>,
-    flag: &'static str,
+    setting: &'static str,
     db: &Path,
     key: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Arc<dyn AgentModel>>> {
@@ -1290,7 +1355,7 @@ fn build_side_model(
         reasoning: None,
         ..args.clone()
     };
-    build_model(&side, db, key).map(Some).context(flag)
+    build_model(&side, db, key).map(Some).context(setting)
 }
 
 /// The model of the reviewer, when `args` names one (ADR 0037).
@@ -1303,7 +1368,7 @@ fn build_reviewer(
     build_side_model(
         args,
         args.reviewer_model_name.as_ref(),
-        "--reviewer-model-name",
+        "[model] reviewer_name or --reviewer-model-name",
         db,
         key,
     )
@@ -1319,7 +1384,7 @@ fn build_council(
     build_side_model(
         args,
         args.council_model_name.as_ref(),
-        "--council-model-name",
+        "[model] council_name or --council-model-name",
         db,
         key,
     )
@@ -1647,11 +1712,12 @@ struct HookTokens {
 /// The daemon with its config file, which it watches and `lg reload`
 /// reads, and the folders in the config folder (see
 /// [`with_config_folder`]). The config folder is `folder`, else the folder
-/// of the file.
+/// of the file. `default_owner` is the owner when the file names none.
 fn with_config_file(
     daemon: daemon::Daemon,
     file: Option<PathBuf>,
     folder: Option<&Path>,
+    default_owner: Option<String>,
 ) -> daemon::Daemon {
     let Some(file) = file else {
         return daemon;
@@ -1659,7 +1725,7 @@ fn with_config_file(
     let folder = folder
         .map(Path::to_path_buf)
         .or_else(|| file.parent().map(paths::absolute_folder));
-    let daemon = daemon.with_config_file(file);
+    let daemon = daemon.with_config_file(file, default_owner);
     match folder {
         Some(folder) => with_config_folder(daemon, &folder),
         None => daemon,
@@ -1854,6 +1920,8 @@ struct Owner {
     config: Config,
     /// The config file that a reload reads.
     file: Option<PathBuf>,
+    /// `$USER`: the owner when the config file names none.
+    user: Option<String>,
     /// The text of `LG_CONFIG_TOML`. The daemon writes it to `file` after it
     /// opens the database.
     text: Option<String>,
@@ -2255,10 +2323,13 @@ async fn shared_extras(
     // The code of the host backend never gets a variable that the config
     // names for a secret.
     let secrets = config.secret_vars();
+    // One probe of the host toolchains serves each sandbox runtime and the
+    // reload check (issue #268).
+    let toolchains = sandbox::ToolchainWatch::start(config.sandbox.as_ref());
     let sandbox = config
         .sandbox
         .as_ref()
-        .map(|section| sandbox::runtime(section, &secrets))
+        .map(|section| sandbox::runtime(section, &secrets, &toolchains))
         .transpose()?;
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
     #[cfg(feature = "aletheia")]
@@ -2277,9 +2348,10 @@ async fn shared_extras(
         window,
         sandbox,
         #[cfg(feature = "scripts")]
-        scripts: scripts::runtime(config)?,
+        scripts: scripts::runtime(config, &toolchains)?,
         #[cfg(feature = "jobs")]
-        jobs: jobs::runtime(config)?,
+        jobs: jobs::runtime(config, &toolchains)?,
+        toolchains,
         mcp,
         #[cfg(feature = "auto-approve")]
         reviewer: build_reviewer(args, db, secret)?,
@@ -2389,6 +2461,7 @@ async fn start_owner(
     let Owner {
         config,
         file,
+        user,
         text,
         folder,
         home,
@@ -2476,7 +2549,7 @@ async fn start_owner(
             })),
         );
         // The daemon watches its config file, and `lg reload` reads it too.
-        let daemon = with_config_file(daemon.with_home(home), file, folder.as_deref());
+        let daemon = with_config_file(daemon.with_home(home), file, folder.as_deref(), user);
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
@@ -2554,6 +2627,27 @@ async fn run_owner(started: Started, stop: Arc<tokio::sync::Notify>) -> Result<(
     .await
 }
 
+/// Logs the owner, the database, the socket and the model of `lg serve`.
+/// The owner can come from USER (issue 123), and an empty variable gives
+/// a default (issue #164). So the log names each value, and a change that
+/// nobody wanted is easy to see.
+fn log_start(args: &ServeArgs, config: &Config, db: &Path, socket: &Path) {
+    tracing::info!(owner = %config.owner, "lg serve starts for this owner");
+    let model = with_model(args, &config.model);
+    let provider = model
+        .model
+        .to_possible_value()
+        .map(|value| value.get_name().to_owned())
+        .unwrap_or_default();
+    tracing::info!(
+        db = %db.display(),
+        socket = %socket.display(),
+        model = provider,
+        model_name = model.model_name.as_deref().unwrap_or("default"),
+        "lg serve uses this database, socket and model"
+    );
+}
+
 async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let folder = config_folder(args.config.as_deref(), env);
     let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
@@ -2572,6 +2666,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         None => env.db()?,
     };
     let file = config_file(args.config.as_deref(), env, &db);
+    log_start(&args, &config, &db, &socket);
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move
@@ -2597,6 +2692,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     let owner = Owner {
         config,
         file,
+        user: env.user.clone(),
         text: env.config_text.clone(),
         folder,
         home: env.home.clone(),
@@ -2773,7 +2869,7 @@ async fn run(cli: Cli) -> Result<bool> {
             .map_err(Into::into),
         Command::Chat(args) => {
             let request = Request::Chat {
-                message_id: args.message_id.unwrap_or_else(client::fresh_message_id),
+                message_id: client::message_key(args.message_id)?,
                 text: args.text,
             };
             ask(&socket, &request).await
@@ -2837,6 +2933,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,
         Command::Patch(command) => patch(&socket, command).await,
+        Command::Mutants { project, open } => ask(&socket, &mutants_request(project, open)).await,
         Command::Ui => ask(&socket, &Request::UiLink).await,
         Command::Reload => ask(&socket, &Request::Reload).await,
         Command::New => ask(&socket, &Request::NewConversation).await,
@@ -2915,7 +3012,7 @@ async fn main() -> ExitCode {
     if let Some(late) = late {
         let _ = LATE.set(late);
     }
-    match Box::pin(run(Cli::parse())).await {
+    match Box::pin(run(empty_vars::parse::<Cli>())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
@@ -2938,6 +3035,12 @@ fn history_request(id: Option<i64>, find: Option<String>) -> Request {
 fn spend_since(now_ms: i64, days: u32) -> i64 {
     now_ms.saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
 }
+
+/// The lock of the tests that read or reset the global SQL profile. Each
+/// test of this binary shares the profile, so a reset in one test clears
+/// what another test reads.
+#[cfg(test)]
+static SQL_PROFILE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -3296,7 +3399,10 @@ mod tests {
                     id: String::from("case-1"),
                 },
             ),
-            (vec!["lg", "refine", "optimize"], Request::PromptOptimize),
+            (
+                vec!["lg", "refine", "optimize"],
+                Request::PromptOptimize { key: None },
+            ),
             (vec!["lg", "refine", "runs"], Request::PromptCases),
             (
                 vec!["lg", "refine", "run", "4"],
@@ -3358,7 +3464,9 @@ mod tests {
         let reviewer = build_reviewer(&args, db, key).unwrap().unwrap();
         assert_eq!(reviewer.model_id(), Some("openrouter:typesafe/jev-router"));
         let error = build_reviewer(&args, db, |_| None).err().unwrap();
-        assert!(format!("{error:#}").contains("--reviewer-model-name"));
+        let error = format!("{error:#}");
+        assert!(error.contains("--reviewer-model-name"), "{error}");
+        assert!(error.contains("[model] reviewer_name"), "{error}");
     }
 
     #[cfg(all(feature = "council", feature = "openai"))]
@@ -3391,7 +3499,9 @@ mod tests {
         let council = build_council(&args, db, key).unwrap().unwrap();
         assert_eq!(council.model_id(), Some("openrouter:small/voter"));
         let error = build_council(&args, db, |_| None).err().unwrap();
-        assert!(format!("{error:#}").contains("--council-model-name"));
+        let error = format!("{error:#}");
+        assert!(error.contains("--council-model-name"), "{error}");
+        assert!(error.contains("[model] council_name"), "{error}");
     }
 
     #[cfg(feature = "openai")]
@@ -3553,6 +3663,34 @@ mod tests {
         assert!(error.to_string().contains("--model-name"));
     }
 
+    /// A model error names the `[model]` key beside the flag. An owner
+    /// who sets only the config then knows what to change (issue 171).
+    #[cfg(feature = "openai")]
+    #[test]
+    fn a_model_error_names_the_config_key_and_the_flag() {
+        let args = serve_args(&["lg", "serve", "--model", "offline"]);
+        let db = Path::new("/d/lg.db");
+        let pick = |text: &str| {
+            let config =
+                littleguy_core::Config::parse(&format!("owner = \"mark\"\n[model]\n{text}"))
+                    .unwrap();
+            with_model(&args, &config.model)
+        };
+        let fail = |args: &ServeArgs, key: Option<&str>| {
+            let key = key.map(str::to_owned);
+            format!(
+                "{:#}",
+                build_model(args, db, |_| key.clone()).err().unwrap()
+            )
+        };
+        let nameless = fail(&pick("provider = \"openai\""), Some("k"));
+        assert!(nameless.contains("[model] name"), "{nameless}");
+        assert!(nameless.contains("--model-name"), "{nameless}");
+        let keyless = fail(&pick("provider = \"openai\"\nname = \"gpt-x\""), None);
+        assert!(keyless.contains("OPENAI_API_KEY"), "{keyless}");
+        assert!(keyless.contains("[model] provider"), "{keyless}");
+    }
+
     #[test]
     fn the_prefix_cache_ttl_flag_takes_an_hour_or_five_minutes() {
         let args = serve_args(&["lg", "serve", "--prefix-cache-ttl", "5m"]);
@@ -3578,7 +3716,8 @@ mod tests {
         let error = build_model(&args, Path::new("/d/lg.db"), |_| None)
             .err()
             .unwrap();
-        assert!(error.to_string().contains("--model openai"), "{error}");
+        assert!(error.to_string().contains("provider openai"), "{error}");
+        assert!(error.to_string().contains("[model] reasoning"), "{error}");
         assert!(Cli::try_parse_from(["lg", "serve", "--reasoning", "lots"]).is_err());
         #[cfg(feature = "openai")]
         {
@@ -3792,6 +3931,59 @@ mod tests {
         let config = load_config(None, &env).unwrap();
         assert_eq!(config.owner.as_str(), "default");
         assert_eq!(config.window, 3);
+    }
+
+    /// Issue 123: a file that names no owner takes `$USER`. A missing file
+    /// does the same.
+    #[test]
+    fn a_config_without_owner_takes_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("littleguy").join("lg.toml");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "system = \"hi\"\n").unwrap();
+        let env = Env {
+            config_home: Some(dir.path().to_path_buf()),
+            user: Some(String::from("snag")),
+            ..Env::default()
+        };
+        let config = load_config(None, &env).unwrap();
+        assert_eq!(config.owner.as_str(), "snag");
+        assert_eq!(config.system, "hi");
+        let config = load_config(Some(&file), &env).unwrap();
+        assert_eq!(config.owner.as_str(), "snag");
+        // A named owner wins over `$USER`.
+        std::fs::write(&file, "owner = \"mark\"\n").unwrap();
+        assert_eq!(load_config(None, &env).unwrap().owner.as_str(), "mark");
+    }
+
+    #[test]
+    fn a_config_without_owner_and_no_user_gives_the_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lg.toml");
+        std::fs::write(&path, "system = \"hi\"\n").unwrap();
+        let error = load_config(Some(&path), &Env::default()).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("there is no owner"), "{text}");
+    }
+
+    #[test]
+    fn with_no_config_file_the_owner_is_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            config_home: Some(dir.path().to_path_buf()),
+            ..Env::default()
+        };
+        let error = format!("{:#}", load_config(None, &env).unwrap_err());
+        assert!(error.contains("there is no owner"), "{error}");
+        let env = Env {
+            user: Some(String::from("snag")),
+            ..env
+        };
+        let config = load_config(None, &env).unwrap();
+        assert_eq!(
+            config,
+            Config::for_owner(littleguy_core::OwnerName::new("snag").unwrap())
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 ---
-status: next
+status: done
 ---
 
 A test proves its kills: a branch that changes tests runs a mutant gate.

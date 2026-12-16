@@ -10,6 +10,11 @@
 //! reads. A test parses a config with every default written out, and one
 //! with none, and checks that the two configs are equal. A wrong default
 //! fails that test.
+//!
+//! When the parse bounds a number key, its raw field sets the same bound
+//! with `schemars(range)`. A test writes each bound into a config. The
+//! parse must take the bound and refuse one step past it. So a form never
+//! offers a number that `lg` refuses (issue 171).
 
 use autumn_harvest_agent::ToolEffect;
 use schemars::{Schema, SchemaGenerator, json_schema};
@@ -217,6 +222,15 @@ fn choices() -> Vec<KeyValue> {
     ]
 }
 
+/// The bounds of each value of a map, from the parse. A derive cannot
+/// bound the value of a map.
+fn map_bounds() -> Vec<KeyValue> {
+    vec![(
+        &["permissions", "caps"],
+        json!({ "minimum": 1, "maximum": crate::tick_calls::MAX_TICK_CALLS }),
+    )]
+}
+
 /// The JSON Schema of `lg.toml`, with the defaults of the parse.
 ///
 /// Each key of a section is under `properties`. A section that the
@@ -230,6 +244,14 @@ pub fn config_schema() -> Value {
     }
     for (path, value) in choices() {
         set(&mut schema, path, "enum", value);
+    }
+    for (path, bounds) in map_bounds() {
+        let values = key_mut(&mut schema, path)
+            .and_then(|key| key.get_mut("additionalProperties"))
+            .and_then(Value::as_object_mut);
+        if let (Some(values), Value::Object(bounds)) = (values, bounds) {
+            values.extend(bounds);
+        }
     }
     schema
 }

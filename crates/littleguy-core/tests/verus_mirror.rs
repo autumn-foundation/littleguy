@@ -65,6 +65,14 @@ fn the_pairing_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_call_answer_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/call_answer.rs",
+        "formal/verus/src/call_answer.rs",
+    )
+}
+
+#[test]
 fn the_address_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/addr.rs",
@@ -93,6 +101,14 @@ fn the_compaction_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/compaction.rs",
         "formal/verus/src/compaction.rs",
+    )
+}
+
+#[test]
+fn the_scope_rebuild_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/scope_rebuild.rs",
+        "formal/verus/src/scope_rebuild.rs",
     )
 }
 
@@ -161,6 +177,33 @@ fn the_reembed_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_ref_clash_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/ref_clash.rs",
+        "formal/verus/src/ref_clash.rs",
+    )
+}
+
+#[test]
+fn the_plan_spend_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/op_plan.rs",
+        "formal/verus/src/op_plan.rs",
+    )
+}
+
+#[test]
+fn the_plan_spend_proof_has_the_shipped_hint_room() -> TestResult {
+    let proof = std::fs::read_to_string(root().join("formal/verus/src/op_plan.rs"))?;
+    let line = format!(
+        "pub const SAVE_HINT_ROOM: u64 = {};",
+        littleguy_core::op_plan::SAVE_HINT_ROOM
+    );
+    assert!(proof.contains(&line), "update SAVE_HINT_ROOM in the proof");
+    Ok(())
+}
+
+#[test]
 fn the_quiet_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/quiet.rs",
@@ -225,6 +268,14 @@ fn the_memory_room_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_entity_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/entity.rs",
+        "formal/verus/src/entity.rs",
+    )
+}
+
+#[test]
 fn the_fact_key_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/fact_key.rs",
@@ -269,6 +320,14 @@ fn the_resend_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/resend.rs",
         "formal/verus/src/resend.rs",
+    )
+}
+
+#[test]
+fn the_recount_proof_covers_the_shipped_kernels() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/recount.rs",
+        "formal/verus/src/recount.rs",
     )
 }
 
@@ -421,5 +480,29 @@ fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/shelf.rs",
         "formal/verus/src/shelf.rs",
+    )
+}
+
+#[test]
+fn the_tag_end_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/tag_end.rs",
+        "formal/verus/src/tag_end.rs",
+    )
+}
+
+#[test]
+fn the_byte_cut_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/byte_cut.rs",
+        "formal/verus/src/byte_cut.rs",
+    )
+}
+
+#[test]
+fn the_mutant_gate_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/mutant_gate.rs",
+        "formal/verus/src/mutant_gate.rs",
     )
 }

@@ -528,6 +528,15 @@ pub fn streaming_body(mut body: Value) -> Value {
     body
 }
 
+/// Whether the API stop reason `stop` says that a limit cut the turn: the
+/// output cap, or the context window of the model. A cut turn can end
+/// inside a tool input. The engine runs no call of a turn that stops at
+/// `MaxTokens`, so each cut maps to it. A cut call never runs with an
+/// empty input.
+fn capped(stop: &str) -> bool {
+    matches!(stop, "max_tokens" | "model_context_window_exceeded")
+}
+
 /// Builds the message of a streamed response from its events.
 ///
 /// The result has the shape of a plain response body, so
@@ -538,6 +547,9 @@ pub struct StreamAssembler {
     blocks: Vec<Value>,
     /// The input text of each tool-use block, by index.
     inputs: HashMap<usize, String>,
+    /// The tool-use blocks whose input is not JSON. Only a cut turn keeps
+    /// them, and it drops them.
+    broken: Vec<usize>,
     stopped: bool,
 }
 
@@ -578,7 +590,7 @@ impl StreamAssembler {
                 self.blocks[index] = event["content_block"].clone();
             }
             Some("content_block_delta") => self.delta(event, on_delta)?,
-            Some("content_block_stop") => self.close_block(block_index(event)?)?,
+            Some("content_block_stop") => self.close_block(block_index(event)?),
             Some("message_delta") => {
                 let message = self.message.get_or_insert_with(|| json!({}));
                 if let Some(delta) = event["delta"].as_object() {
@@ -657,25 +669,26 @@ impl StreamAssembler {
     }
 
     /// Parse the whole input of a tool-use block. Eager input streaming
-    /// leaves the check to the client, so input that is not JSON fails.
-    fn close_block(&mut self, index: usize) -> Result<(), AgentError> {
+    /// leaves the check to the client.
+    ///
+    /// The stop reason comes after the last block stops. So input that is
+    /// not JSON is only noted here, and [`Self::finish`] decides: a cut
+    /// turn drops the block, and any other turn fails.
+    fn close_block(&mut self, index: usize) {
         let Some(text) = self.inputs.remove(&index) else {
-            return Ok(());
+            return;
         };
         let input: Value = if text.trim().is_empty() {
             json!({})
+        } else if let Ok(input) = serde_json::from_str(&text) {
+            input
         } else {
-            serde_json::from_str(&text).map_err(|e| {
-                AgentError::new(
-                    ErrorKind::Decode,
-                    format!("a streamed tool input is not JSON: {e}"),
-                )
-            })?
+            self.broken.push(index);
+            return;
         };
         if let Some(block) = self.blocks.get_mut(index) {
             block["input"] = input;
         }
-        Ok(())
     }
 
     /// The whole message body.
@@ -684,13 +697,34 @@ impl StreamAssembler {
     ///
     /// A stream with no `message_start` or no `message_stop` is a
     /// `Transport` error: it ended early, so a retry asks again.
-    pub fn finish(self) -> Result<Value, AgentError> {
+    ///
+    /// A tool input that is not JSON is a `Decode` error, unless a limit
+    /// cut the turn. A cut turn drops that block, so no cut call runs.
+    pub fn finish(mut self) -> Result<Value, AgentError> {
+        // A block that never stopped still has its input text.
+        let open: Vec<usize> = self.inputs.keys().copied().collect();
+        for index in open {
+            self.close_block(index);
+        }
         let (Some(mut message), true) = (self.message, self.stopped) else {
             return Err(AgentError::new(
                 ErrorKind::Transport,
                 "the stream ended before the message",
             ));
         };
+        if !self.broken.is_empty() {
+            if !message["stop_reason"].as_str().is_some_and(capped) {
+                return Err(AgentError::new(
+                    ErrorKind::Decode,
+                    "a streamed tool input is not JSON",
+                ));
+            }
+            for index in &self.broken {
+                if let Some(block) = self.blocks.get_mut(*index) {
+                    *block = Value::Null;
+                }
+            }
+        }
         message["content"] =
             Value::Array(self.blocks.into_iter().filter(|b| !b.is_null()).collect());
         Ok(message)
@@ -1268,7 +1302,7 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
     let stop_reason = match body["stop_reason"].as_str() {
         Some("end_turn" | "stop_sequence") => StopReason::EndTurn,
         Some("tool_use") => StopReason::ToolUse,
-        Some("max_tokens") => StopReason::MaxTokens,
+        Some(stop) if capped(stop) => StopReason::MaxTokens,
         Some("refusal") => {
             let category = body["stop_details"]["category"]
                 .as_str()
@@ -1651,6 +1685,80 @@ mod tests {
         assert_eq!(junk.kind(), ErrorKind::Decode);
     }
 
+    // Regression: a turn that the context window cut was `Unknown`, so the
+    // engine ran its cut tool call with an empty input.
+    #[test]
+    fn a_turn_that_the_window_cut_is_capped() {
+        let body = json!({"type": "message", "stop_reason": "model_context_window_exceeded",
+               "content": [{"type": "tool_use", "id": "t", "name": "run_code", "input": {}}],
+               "usage": {"input_tokens": 1, "output_tokens": 1}});
+        assert_eq!(
+            parse_response(&body).unwrap().stop_reason,
+            StopReason::MaxTokens
+        );
+    }
+
+    /// The events of a stream whose last tool input stops at `stop`, cut
+    /// inside its JSON.
+    fn cut_stream(stop: &str) -> Vec<Value> {
+        vec![
+            start(),
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "Running it."}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1,
+                   "content_block": {"type": "tool_use", "id": "t", "name": "run_code", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 1,
+                   "delta": {"type": "input_json_delta",
+                             "partial_json": "{\"runtime\": \"python3\", \"code\": \"print("}}),
+            json!({"type": "content_block_stop", "index": 1}),
+            json!({"type": "message_delta", "delta": {"stop_reason": stop},
+                   "usage": {"output_tokens": 9}}),
+            json!({"type": "message_stop"}),
+        ]
+    }
+
+    // Regression: a stream cut inside a tool input failed the whole turn as
+    // a `Decode` error. A capped turn now drops the cut call and keeps the
+    // rest, so the engine ends it as capped and runs nothing.
+    #[test]
+    fn a_capped_stream_drops_the_cut_tool_call() {
+        for stop in ["max_tokens", "model_context_window_exceeded"] {
+            let (body, _) = streamed(&cut_stream(stop)).unwrap();
+            let response = parse_response(&body).unwrap();
+            assert_eq!(response.stop_reason, StopReason::MaxTokens, "{stop}");
+            assert_eq!(
+                response.content,
+                vec![ContentPart::Text("Running it.".into())],
+                "{stop}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_tool_input_in_a_turn_that_ended_is_an_error() {
+        let error = streamed(&cut_stream("tool_use")).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Decode);
+    }
+
+    // A block that the stream never closed keeps no empty input either.
+    #[test]
+    fn an_unclosed_tool_input_is_parsed_at_the_end() {
+        let mut events = cut_stream("max_tokens");
+        events.remove(6);
+        let (body, _) = streamed(&events).unwrap();
+        assert_eq!(body["content"].as_array().unwrap().len(), 1);
+        let mut whole = cut_stream("tool_use");
+        whole[5] = json!({"type": "content_block_delta", "index": 1,
+            "delta": {"type": "input_json_delta",
+                      "partial_json": "{\"runtime\": \"python3\", \"code\": \"1\"}"}});
+        whole.remove(6);
+        let (body, _) = streamed(&whole).unwrap();
+        assert_eq!(body["content"][1]["input"]["code"], "1");
+    }
+
     /// One SSE event with `data`.
     fn sse(data: &Value) -> String {
         format!("event: x\ndata: {data}\n\n")
@@ -1747,6 +1855,8 @@ mod tests {
             json!({"type": "content_block_delta", "index": 0,
                    "delta": {"type": "input_json_delta", "partial_json": "{\"q\": "}}),
             json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+            json!({"type": "message_stop"}),
         ])
         .unwrap_err();
         assert_eq!(bad_input.kind(), ErrorKind::Decode);

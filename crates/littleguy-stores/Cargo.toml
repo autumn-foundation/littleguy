@@ -36,6 +36,9 @@ memory-cleanup = []
 # The patches that the assistant proposes and the owner opens as draft PRs
 # (`patches`, ADR 0042).
 patches = []
+# The runs of the mutant gate of a branch that changes tests
+# (`mutant_runs`, ADR `a-test-proves-its-kills`).
+mutants = []
 # The saved scripts that the assistant proposes and the owner accepts, and
 # their run log (`scripts`, ADR 0046).
 scripts = []
@@ -51,6 +54,10 @@ aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", 
 # `connect`: the Muse engine of AletheiaDB finds the facts and episodes
 # between topics (`semantic-reasoning`, ADR 0049).
 semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]
+# The entity graph of the memory: a keyed fact links its subject and its
+# objects, `recall` follows the links, and `connect` finds paths
+# (`entity-graph`, ADR `memory-is-an-entity-graph`).
+entity-graph = ["aletheia"]
 # The San Mateo store of the OAuth connections, with a connection per call
 # in a tenant database (`san_mateo`, ADR 0052).
 oauth = ["dep:async-trait", "dep:chrono", "dep:san-mateo", "dep:san-mateo-sqlite", "dep:tokio", "dep:uuid"]
@@ -111,6 +118,10 @@ required-features = ["plans"]
 
 [[test]]
 name = "heartbeat_precheck_reads_little"
+required-features = ["plans"]
+
+[[test]]
+name = "current_plans_skip_the_answered"
 required-features = ["plans"]
 
 [lints]

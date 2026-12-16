@@ -455,6 +455,324 @@ async fn a_cli_request_decided_in_discord_answers_the_approver() {
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
 }
 
+/// A daemon with a sandbox, a hand clock and a fake Discord, for the
+/// kept answers of issue #191.
+#[cfg(feature = "discord")]
+fn kept_rig(
+    dir: &Path,
+    fake: &FakeDiscord,
+    allowed: &[&str],
+) -> (Daemon, Arc<CountingBackend>, HandClock) {
+    let clock = HandClock::at("2026-12-15T12:00:00Z");
+    let backend = Arc::new(CountingBackend::default());
+    let daemon = reopen_kept(dir, fake, allowed, &backend, &clock);
+    (daemon, backend, clock)
+}
+
+/// Opens the daemon of [`kept_rig`] on the database in `dir`.
+#[cfg(feature = "discord")]
+fn reopen_kept(
+    dir: &Path,
+    fake: &FakeDiscord,
+    allowed: &[&str],
+    backend: &Arc<CountingBackend>,
+    clock: &HandClock,
+) -> Daemon {
+    let mut config = sandbox_config(Some("42"), 3600);
+    config.discord.allowed = allowed
+        .iter()
+        .map(|id| discord_sender(id).unwrap())
+        .collect();
+    let hand = clock.clone();
+    let daemon =
+        open_sandboxed(&dir.join("lg.db"), &config, backend).with_clock(move || hand.now());
+    daemon
+        .chats
+        .set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+    daemon
+}
+
+/// Moves `clock` on by `millis`.
+#[cfg(feature = "discord")]
+fn advance(clock: &HandClock, millis: i64) {
+    clock.0.fetch_add(millis, Ordering::SeqCst);
+}
+
+/// The answers that wait for a send.
+#[cfg(any(feature = "discord", feature = "chat-relay"))]
+fn kept_answers(daemon: &Daemon) -> Vec<littleguy_stores::kept_answers::KeptAnswer> {
+    daemon
+        .approvals
+        .as_ref()
+        .unwrap()
+        .due_answers(i64::MAX)
+        .unwrap()
+}
+
+/// The sends of `fake` with `text`.
+#[cfg(feature = "discord")]
+fn sends_of(fake: &FakeDiscord, text: &str) -> Vec<String> {
+    fake.sent()
+        .into_iter()
+        .filter(|sent| sent.content == text)
+        .map(|sent| sent.channel_id)
+        .collect()
+}
+
+/// Decides request 1 of a CLI requester with a press of the approver 42,
+/// while each send fails.
+#[cfg(feature = "discord")]
+async fn press_while_down(daemon: &mut Daemon, fake: &FakeDiscord, service: Service) {
+    let waiting = daemon
+        .handle_request(UID, request("c-1", "run echo hi"))
+        .await;
+    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    fake.fail_sends(100_000);
+    daemon
+        .resume_after_press(&record.unwrap(), service, "dm42")
+        .await;
+}
+
+/// Issue #191: the answer of a CLI request that a press decided does not
+/// go out. It stays in the store, the hook status asks for a wake at its
+/// try, each try waits longer, and a later tick sends it.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_to_the_approver_goes_out_at_a_later_tick() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, backend, clock) = kept_rig(dir.path(), &fake, &[]);
+    press_while_down(&mut daemon, &fake, Service::Discord).await;
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 1);
+    assert_eq!(sends_of(&fake, "ran: hi"), Vec::<String>::new());
+    let kept = kept_answers(&daemon);
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].approval, kept[0].tries), (1, 1));
+    assert_eq!(kept[0].channel, "dm42");
+    // zerg wakes a paused Sprite at the try.
+    let now = clock.now().as_millisecond();
+    assert_eq!(daemon.next_answer_ms(), Some(now + 5_000));
+    let wake = daemon.hook_status().next_wake_ms;
+    assert!(wake.is_some_and(|wake| wake <= now + 5_000), "{wake:?}");
+
+    // The second try fails too, and the third try waits 10 seconds.
+    advance(&clock, 5_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(kept_answers(&daemon)[0].tries, 2);
+    assert_eq!(daemon.next_answer_ms(), Some(now + 15_000));
+    fake.fail_sends(0);
+    advance(&clock, 9_999);
+    daemon.tick().await.unwrap();
+    assert_eq!(sends_of(&fake, "ran: hi"), Vec::<String>::new());
+    advance(&clock, 1);
+    daemon.tick().await.unwrap();
+    assert_eq!(sends_of(&fake, "ran: hi"), ["dm42"]);
+    assert_eq!(kept_answers(&daemon), []);
+    assert_eq!(daemon.next_answer_ms(), None);
+    // A sent answer does not go again.
+    advance(&clock, 600_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(sends_of(&fake, "ran: hi"), ["dm42"]);
+}
+
+/// Issue #191: the answer to a chat requester does not go out when its
+/// approval closes. A later tick sends it to the requester, one time.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_to_a_chat_requester_goes_out_at_a_later_tick() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, _backend, clock) = kept_rig(dir.path(), &fake, &["42", "43"]);
+    let message = littleguy_channels::DmMessage {
+        id: String::from("7001"),
+        channel_id: String::from("dm43"),
+        author_id: String::from("43"),
+        content: String::from("run echo hi"),
+    };
+    daemon.chat(Service::Discord, &message).await.unwrap();
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    fake.fail_sends(1_000);
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    assert_eq!(sends_of(&fake, "ran: hi"), Vec::<String>::new());
+    let kept = kept_answers(&daemon);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].channel, "dm43");
+    let now = clock.now().as_millisecond();
+    assert_eq!(daemon.next_answer_ms(), Some(now + 5_000));
+
+    fake.fail_sends(0);
+    advance(&clock, 5_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(sends_of(&fake, "ran: hi"), ["dm43"]);
+    assert_eq!(kept_answers(&daemon), []);
+}
+
+/// Issue #191: the tries of an answer stop after the last send.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tries_of_a_lost_answer_stop() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, _backend, clock) = kept_rig(dir.path(), &fake, &[]);
+    press_while_down(&mut daemon, &fake, Service::Discord).await;
+    let mut ticks = 0;
+    while !kept_answers(&daemon).is_empty() {
+        advance(&clock, 600_000);
+        daemon.tick().await.unwrap();
+        ticks += 1;
+        assert!(ticks < 30, "the tries did not stop");
+    }
+    assert_eq!(ticks, littleguy_core::answer_retry::MAX_FAILED - 1);
+    fake.fail_sends(0);
+    advance(&clock, 600_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(sends_of(&fake, "ran: hi"), Vec::<String>::new());
+}
+
+/// Issue #191: a kept answer stays in the store over a restart, and the
+/// new daemon sends it.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_answer_goes_out_after_a_restart() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, backend, clock) = kept_rig(dir.path(), &fake, &[]);
+    press_while_down(&mut daemon, &fake, Service::Discord).await;
+    drop(daemon);
+    fake.fail_sends(0);
+    let mut daemon = reopen_kept(dir.path(), &fake, &[], &backend, &clock);
+    assert_eq!(kept_answers(&daemon).len(), 1);
+    advance(&clock, 5_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(sends_of(&fake, "ran: hi"), ["dm42"]);
+    assert_eq!(kept_answers(&daemon), []);
+}
+
+/// Issue #191: an answer for a chat client that is off waits for its next
+/// try, as after a start.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_waits_while_its_chat_client_is_off() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, _backend, clock) = kept_rig(dir.path(), &fake, &[]);
+    // This rig has no Slack client.
+    press_while_down(&mut daemon, &fake, Service::Slack).await;
+    let kept = kept_answers(&daemon);
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].service.as_str(), kept[0].tries), ("slack", 1));
+    let now = clock.now().as_millisecond();
+    assert_eq!(daemon.next_answer_ms(), Some(now + 5_000));
+}
+
+/// Issue #191: a kept answer that names no chat service goes, and nothing
+/// is sent.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_answer_of_an_unknown_service_goes() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, _backend, clock) = kept_rig(dir.path(), &fake, &[]);
+    let answer = littleguy_stores::kept_answers::KeptAnswer {
+        approval: 9,
+        service: String::from("irc"),
+        channel: String::from("c1"),
+        text: String::from("lost"),
+        tries: 1,
+    };
+    let now = clock.now().as_millisecond();
+    daemon
+        .approvals
+        .as_ref()
+        .unwrap()
+        .keep_answer(&answer, now)
+        .unwrap();
+    daemon.tick().await.unwrap();
+    assert_eq!(kept_answers(&daemon), []);
+    assert_eq!(sends_of(&fake, "lost"), Vec::<String>::new());
+}
+
+/// Issue #191: through the zerg relay, a press whose answer does not go
+/// out tells zerg when to wake the Sprite. Once the relay works, a tick
+/// sends the answer.
+#[cfg(feature = "chat-relay")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_through_the_relay_wakes_the_sprite_for_its_try() {
+    use littleguy_channels::RelayApi;
+    use littleguy_channels::testing::relay::{FakeRelay, RELAY_TOKEN};
+
+    let relay = FakeRelay::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = sandbox_config(None, 3600);
+    config.approvals.approver = Some(littleguy_core::slack_sender("U1").unwrap());
+    let backend = Arc::new(CountingBackend::default());
+    let mut daemon = open_sandboxed(&dir.path().join("lg.db"), &config, &backend);
+    daemon
+        .chats
+        .set_relay(RelayApi::new(relay.url.clone(), RELAY_TOKEN));
+    let waiting = daemon
+        .handle_request(UID, request("c-1", "run echo hi"))
+        .await;
+    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
+    let (handle, jobs) = jobs(UID);
+    let inbox = daemon.relay_inbox(&handle);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let script = async {
+        relay.set_down(true);
+        let started = Timestamp::now().as_millisecond();
+        let (answer, status) = inbox
+            .press(
+                Service::Slack,
+                String::from("U1"),
+                String::from("lg:approve:1"),
+                String::from("D1"),
+            )
+            .await
+            .unwrap();
+        let ended = Timestamp::now().as_millisecond();
+        assert!(
+            matches!(&answer, crate::daemon::RelayAnswer::Update(text) if text.contains("Approved request #1")),
+            "{answer:?}"
+        );
+        let next = status.next_wake_ms.unwrap();
+        assert!(
+            (started + 5_000..=ended + 5_000).contains(&next),
+            "{next} is not 5 s after the press"
+        );
+        relay.set_down(false);
+        let sent = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let sent = relay.wait_for_sent(relay.sent().len() + 1).await;
+                if sent.iter().any(|sent| sent.text == "ran: hi") {
+                    return sent;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let answer = sent.iter().find(|sent| sent.text == "ran: hi").unwrap();
+        assert_eq!(
+            (answer.service.as_str(), answer.channel.as_str()),
+            ("slack", "D1")
+        );
+        stop_tx.send(()).unwrap();
+    };
+    let (served, ()) = tokio::join!(
+        run(daemon, listener, Links::default(), None, jobs, stop),
+        script
+    );
+    served.unwrap();
+}
+
 #[cfg(not(target_os = "linux"))]
 #[test]
 fn the_process_backend_does_not_open_off_linux() {
@@ -467,7 +785,9 @@ fn the_process_backend_does_not_open_off_linux() {
 #[test]
 fn the_process_backend_opens_with_the_development_policy() {
     let settings = sandbox_config(None, 60).sandbox.unwrap();
-    let runtime = crate::sandbox::runtime(&settings, &[]).unwrap();
+    let runtime =
+        crate::sandbox::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+            .unwrap();
     assert_eq!(runtime.isolation(), IsolationLevel::Process);
     assert_eq!(
         runtime.policy().network,
@@ -1509,7 +1829,12 @@ async fn the_host_backend_runs_code_in_its_work_dir_after_outside_text() {
         limits: littleguy_core::SandboxLimits::default(),
         env: littleguy_core::RunEnv::default(),
     });
-    let runtime = crate::sandbox::runtime(config.sandbox.as_ref().unwrap(), &[]).unwrap();
+    let runtime = crate::sandbox::runtime(
+        config.sandbox.as_ref().unwrap(),
+        &[],
+        &crate::sandbox::ToolchainWatch::default(),
+    )
+    .unwrap();
     let page = Page::outside("page");
     let extras = Extras {
         sandbox: Some(runtime),
@@ -1719,6 +2044,7 @@ fn coding_config(on: bool) -> Config {
         env: littleguy_core::RunEnv::default(),
     });
     config.projects = Some(littleguy_core::ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example/git"),
         tools: littleguy_core::ProjectTools::Typed,

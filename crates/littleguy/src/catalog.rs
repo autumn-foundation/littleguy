@@ -185,15 +185,6 @@ fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
 }
 
-/// The text field `key` of `input`, when it is there.
-fn text_field<'a>(input: &'a Value, key: &str) -> Result<Option<&'a str>, AgentError> {
-    match input.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text)),
-        Some(_) => Err(refuse(format!("`{key}` must be text"))),
-    }
-}
-
 /// The three meta tools on `catalog`.
 #[must_use]
 pub fn tools(catalog: &Arc<Catalog>) -> Vec<Arc<dyn Tool>> {
@@ -301,7 +292,7 @@ struct Describe {
 
 impl Describe {
     fn run(&self, input: &Value) -> Result<Value, AgentError> {
-        let name = text_field(input, "name")?.ok_or_else(|| refuse("`name` must be text"))?;
+        let name = littleguy_core::tool_args::text(input, "name").map_err(refuse)?;
         let Some(entry) = self.catalog.get(name) else {
             if self.catalog.kept.contains(name) {
                 return Err(refuse(format!(

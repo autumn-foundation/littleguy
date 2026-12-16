@@ -987,6 +987,25 @@ async fn handoff_call(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_owner_hook_checks_the_token_before_it_reads_the_body() {
+    // A body that is not UTF-8 answers 401 without the token. With the
+    // token, it answers 400.
+    let rig = rig(&owner_hooked()).await;
+    for path in ["/hooks/owner", "/hooks/wake", "/hooks/handoff"] {
+        for (token, status) in [("wrong", 401), (OWNER_TOKEN, 400)] {
+            rig.client
+                .post(path)
+                .header("Content-Type", "application/json")
+                .header("X-Lg-Hook-Token", token)
+                .body(b"\xff\xfe".to_vec())
+                .send()
+                .await
+                .assert_status(status);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_handoff_marks_the_home_then_stops_the_host() {
     let rig = rig(&owner_hooked()).await;
     let body = r#"{"owner":"mark"}"#;
@@ -1259,11 +1278,29 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
     page.assert_status(200);
     page.assert_selector_count("main#ahead", 1);
     page.assert_selector_count("tr[data-reason=\"brief\"]", 7);
+    // The nightly memory pass is on the list too (issue 237).
+    page.assert_selector_count("tr[data-reason=\"memory\"]", 7);
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=168\"]", 1);
     let page = rig.client.get("/ahead?hours=6").send().await;
     page.assert_status(200);
     // Six hours may hold the brief of 08:00 or not, but never two.
     assert!(page.text().matches("data-reason=\"brief\"").count() <= 1);
+    // Issue 237: an empty window is the default window.
+    let page = rig.client.get("/ahead?hours=").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=48\"]", 1);
+    let page = rig.client.get("/ahead?hours=0").send().await;
+    page.assert_status(200);
+    assert!(
+        page.text().contains("in the next 1 hour,"),
+        "{}",
+        page.text()
+    );
+    rig.client
+        .get("/ahead?hours=abc")
+        .send()
+        .await
+        .assert_status(400);
 }
 
 #[cfg(feature = "ahead-ics")]
@@ -1290,6 +1327,12 @@ async fn the_ahead_list_leaves_as_a_calendar_file() {
     assert!(text.starts_with("BEGIN:VCALENDAR\r\n"), "{text}");
     assert!(text.ends_with("END:VCALENDAR\r\n"), "{text}");
     assert_eq!(text.matches("CATEGORIES:brief\r\n").count(), 7, "{text}");
+    // An empty window is the default window here too.
+    rig.client
+        .get("/ahead.ics?hours=")
+        .send()
+        .await
+        .assert_status(200);
 }
 
 #[cfg(feature = "lately")]
@@ -1380,6 +1423,8 @@ async fn the_brief_wait_page_answers_the_owner() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sql_page_shows_the_profile_of_the_daemon() {
+    // The reset clears the profile that the busy test of the daemon reads.
+    let _profile = crate::SQL_PROFILE_TESTS.lock().await;
     let rig = rig(&config(false)).await;
     rig.client.get("/sql").send().await.assert_status(401);
     let token = sign_in(&rig).await;
@@ -2753,6 +2798,20 @@ async fn the_history_finds_the_turns_that_hold_some_words() {
     // Blank words list the conversations.
     let blank = rig.client.get("/history?find=+").send().await;
     assert_eq!(blank.selector_count("ul.conversations li"), 2);
+    // Issue #287: a repeated `find` gave a raw 400. The first value
+    // that is not blank counts.
+    let twice = rig
+        .client
+        .get("/history?find=+&find=TEA&find=x")
+        .send()
+        .await;
+    twice.assert_status(200);
+    assert_eq!(twice.selector_count("ul.found li"), 2);
+    assert_eq!(
+        twice.selector_attr("form.find input[name=find]", "value"),
+        [Some(String::from("TEA"))],
+        "the box shows the value that counts"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

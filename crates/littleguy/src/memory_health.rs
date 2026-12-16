@@ -74,6 +74,12 @@ pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
     for label in &health.labels {
         let _ = writeln!(out, "  {}: {}", label.label, label.nodes);
     }
+    // Whether the graph grows (ADR `memory-is-an-entity-graph`).
+    let _ = writeln!(
+        out,
+        "entity graph: {} entities, {} relations",
+        health.entities, health.relations
+    );
     let versions = &health.versions;
     let _ = writeln!(
         out,

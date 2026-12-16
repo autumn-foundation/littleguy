@@ -108,6 +108,18 @@ impl std::ops::DerefMut for Running {
     }
 }
 
+/// Waits until the daemon answers on `socket`.
+fn wait_for(socket: &Path) -> TestResult {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        if Instant::now() > deadline {
+            return Err("lg serve did not start".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
 /// Starts `lg serve` and waits until its socket answers.
 fn serve(paths: &Paths) -> TestResult<Running> {
     let child = Running(
@@ -117,13 +129,7 @@ fn serve(paths: &Paths) -> TestResult<Running> {
             .stderr(Stdio::inherit())
             .spawn()?,
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(&paths.socket).is_err() {
-        if Instant::now() > deadline {
-            return Err("lg serve did not start".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for(&paths.socket)?;
     Ok(child)
 }
 
@@ -177,6 +183,77 @@ fn chat_answers_and_a_killed_daemon_resumes_without_paying_twice() -> TestResult
     assert_eq!(answer(&next)?, "littleguy (offline): you said 'and again'");
     assert_eq!(calls(&paths), 2);
     kill(second)
+}
+
+/// The trimmed stdout of `lg history` with `args`.
+#[cfg(feature = "history")]
+fn history(socket: &Path, args: &[&str]) -> TestResult<String> {
+    let output = Command::new(LG)
+        .arg("--socket")
+        .arg(socket)
+        .arg("history")
+        .args(args)
+        .env("LG_LOG", "warn")
+        .output()?;
+    if !output.status.success() {
+        return Err(format!("lg history failed: {output:?}").into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// Issue #286: a message with `--message-id` is a turn of the history.
+/// The list counts it, the find finds it and the view shows it.
+#[cfg(feature = "history")]
+#[test]
+fn a_named_message_is_a_turn_of_the_history() -> TestResult {
+    let paths = paths()?;
+    let daemon = serve(&paths)?;
+    let fresh = |text: &str| -> TestResult<Output> {
+        Ok(Command::new(LG)
+            .arg("--socket")
+            .arg(&paths.socket)
+            .args(["chat", text])
+            .env("LG_LOG", "warn")
+            .output()?)
+    };
+    answer(&fresh("alpha turn")?)?;
+    answer(&chat(&paths.socket, "task-7", "quokka turn")?)?;
+    answer(&fresh("omega turn")?)?;
+    // A retry with the same id still delivers the message once.
+    let again = answer(&chat(&paths.socket, "task-7", "quokka turn")?)?;
+    assert!(again.starts_with("(already delivered)"), "{again}");
+
+    let listed = history(&paths.socket, &[])?;
+    assert!(listed.contains(" 3 turns: alpha turn"), "{listed}");
+    let id = listed
+        .lines()
+        .find_map(|line| line.strip_prefix('#'))
+        .and_then(|rest| rest.split_whitespace().next())
+        .ok_or("no conversation id")?;
+    let shown = history(&paths.socket, &[id])?;
+    assert_eq!(shown.matches("quokka").count(), 2, "{shown}");
+    #[cfg(feature = "history-find")]
+    {
+        let found = history(&paths.socket, &["--find", "quokka"])?;
+        assert!(found.contains("[quokka]"), "{found}");
+        assert!(found.contains(&format!("#{id}")), "{found}");
+    }
+    kill(daemon)
+}
+
+/// The client checks a named id before it connects (issue #286).
+#[test]
+fn chat_refuses_a_long_message_id_before_the_socket() -> TestResult {
+    let paths = paths()?;
+    let output = chat(&paths.socket, &"a".repeat(122), "hello")?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let text = String::from_utf8(output.stderr)?;
+    assert!(
+        text.contains("--message-id is longer than 121 bytes"),
+        "{text}"
+    );
+    assert!(!text.contains("lg.sock"), "{text}");
+    Ok(())
 }
 
 #[test]
@@ -609,13 +686,7 @@ fn lg_serve_runs_on_the_config_in_its_environment() -> TestResult {
             .stderr(Stdio::inherit())
             .spawn()?,
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(&paths.socket).is_err() {
-        if Instant::now() > deadline {
-            return Err("lg serve did not start".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for(&paths.socket)?;
     let written = std::fs::read_to_string(paths.db.with_extension("env.toml"))?;
     assert_eq!(written, text, "the file beside the database holds the text");
     let (head, _) = get(paths.port, "/", None)?;
@@ -623,6 +694,74 @@ fn lg_serve_runs_on_the_config_in_its_environment() -> TestResult {
         !head.is_empty(),
         "the pages serve on the bind of the config text"
     );
+    kill(child)
+}
+
+/// Issue 123: an `lg.toml` that names no owner starts with `$USER` as the
+/// owner, and reloads. With no `$USER`, the start fails and gives the fix.
+/// The start log names the owner.
+#[test]
+fn a_config_without_owner_serves_as_the_user() -> TestResult {
+    let paths = paths()?;
+    std::fs::write(
+        &paths.config,
+        format!(
+            "system = \"hi\"\n[ui]\nbind = \"127.0.0.1:{}\"\n",
+            paths.port
+        ),
+    )?;
+    let mut failed = Running(
+        serve_command(&paths, &paths.socket)
+            .env_remove("USER")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let code = loop {
+        if let Some(code) = failed.try_wait()? {
+            break code;
+        }
+        if Instant::now() > deadline {
+            return Err("lg serve started with no owner and no USER".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(code.code(), Some(2));
+    let mut stderr = String::new();
+    if let Some(pipe) = failed.0.stderr.as_mut() {
+        pipe.read_to_string(&mut stderr)?;
+    }
+    assert!(stderr.contains("there is no owner"), "{stderr}");
+    assert!(!paths.db.exists(), "the database is not opened");
+
+    let log = paths.db.with_file_name("serve.log");
+    let child = Running(
+        serve_command(&paths, &paths.socket)
+            .env("USER", "snag")
+            .env("LG_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&log)?))
+            .spawn()?,
+    );
+    wait_for(&paths.socket)?;
+    let started = std::fs::read_to_string(&log)?;
+    let line = started
+        .lines()
+        .find(|line| line.contains("lg serve starts for this owner"));
+    assert!(line.is_some_and(|line| line.contains("snag")), "{started}");
+    let hello = chat(&paths.socket, "m-1", "hello")?;
+    assert_eq!(answer(&hello)?, "littleguy (offline): you said 'hello'");
+    let reload = Command::new(LG)
+        .arg("--socket")
+        .arg(&paths.socket)
+        .arg("reload")
+        .env("LG_LOG", "warn")
+        .output()?;
+    assert!(reload.status.success(), "{reload:?}");
     kill(child)
 }
 
@@ -659,13 +798,7 @@ fn start_text_serve(paths: &Paths, text: &str, db: &Path, socket: &Path) -> Test
             .stderr(Stdio::inherit())
             .spawn()?,
     );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(socket).is_err() {
-        if Instant::now() > deadline {
-            return Err("lg serve did not start".into());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_for(socket)?;
     Ok(child)
 }
 
@@ -776,5 +909,134 @@ fn each_database_has_its_own_config_text_file() -> TestResult {
         !shared.join("lg.env.toml").exists(),
         "no agent with --db writes the file of the data folder"
     );
+    Ok(())
+}
+
+/// The variables that a template can leave empty. An empty one counts as
+/// unset (ADR 0056, issue #164). The offline model reads no model name,
+/// so `LG_MODEL_NAME` only shows that an empty one does no harm.
+const EMPTY: [&str; 7] = [
+    "LG_CONFIG",
+    "LG_DB",
+    "LG_SOCKET",
+    "LG_MODEL",
+    "LG_MODEL_NAME",
+    "LG_REASONING",
+    "LG_PREFIX_CACHE_TTL",
+];
+
+/// An `lg` command with each variable of [`EMPTY`] set to "". Its data
+/// home is the `data` folder beside `paths.db`.
+fn empty_lg(paths: &Paths) -> Command {
+    let mut command = Command::new(LG);
+    for name in EMPTY {
+        command.env(name, "");
+    }
+    command
+        .env_remove("LG_BASE_URL")
+        .env_remove("LG_CLAUDE_ENDPOINT")
+        .env("XDG_DATA_HOME", paths.db.with_file_name("data"))
+        .env("LG_OFFLINE_CALL_LOG", &paths.calls)
+        .env("LG_LOG", "warn")
+        .stdin(Stdio::null());
+    command
+}
+
+/// Waits until `child` answers on `socket`. A child that stops fails the
+/// wait at once, with its exit status.
+fn wait_for_child(child: &mut Running, socket: &Path) -> TestResult {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("lg serve stopped: {status}").into());
+        }
+        if Instant::now() > deadline {
+            return Err("lg serve did not start".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// An empty variable counts as unset (ADR 0056, issue #164). So `lg
+/// serve` and `lg chat` use the defaults: the offline model, and the
+/// database and the socket of the data home. Without the rule, clap
+/// refuses each empty path with "a value is required". The start log
+/// names the database, the socket and the model, so a default is easy
+/// to see.
+#[test]
+fn an_empty_variable_counts_as_unset() -> TestResult {
+    let paths = paths()?;
+    let text = std::fs::read_to_string(&paths.config)?;
+    let log = paths.db.with_file_name("serve.log");
+    let mut child = Running(
+        empty_lg(&paths)
+            .arg("serve")
+            .env("LG_CONFIG_TOML", &text)
+            .env("LG_LOG", "info")
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&log)?))
+            .spawn()?,
+    );
+    let home = paths.db.with_file_name("data").join("littleguy");
+    wait_for_child(&mut child, &home.join("lg.sock"))?;
+    assert!(home.join("lg.db").exists(), "the default database opens");
+    let started = std::fs::read_to_string(&log)?;
+    let line = started
+        .lines()
+        .find(|line| line.contains("lg serve uses this database"))
+        .ok_or_else(|| format!("no start line: {started}"))?;
+    assert!(
+        line.contains(&*home.join("lg.db").to_string_lossy()),
+        "{line}"
+    );
+    assert!(
+        line.contains(&*home.join("lg.sock").to_string_lossy()),
+        "{line}"
+    );
+    assert!(line.contains("offline"), "{line}");
+    let hello = empty_lg(&paths)
+        .args(["chat", "--message-id", "m-1", "hello"])
+        .output()?;
+    assert_eq!(answer(&hello)?, "littleguy (offline): you said 'hello'");
+    kill(child)
+}
+
+/// An empty key route stops the start (issue #164). A default host
+/// would get the key variable, and zerg puts its relay token there.
+#[test]
+fn an_empty_key_route_stops_the_start() -> TestResult {
+    let paths = paths()?;
+    let text = std::fs::read_to_string(&paths.config)?;
+    for route in ["LG_BASE_URL", "LG_CLAUDE_ENDPOINT"] {
+        let mut child = Running(
+            empty_lg(&paths)
+                .arg("serve")
+                .env("LG_CONFIG_TOML", &text)
+                .env(route, "")
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let code = loop {
+            if let Some(code) = child.try_wait()? {
+                break code;
+            }
+            if Instant::now() > deadline {
+                return Err(format!("lg serve started with an empty {route}").into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(code.code(), Some(2), "{route}");
+        let mut stderr = String::new();
+        if let Some(pipe) = child.0.stderr.as_mut() {
+            pipe.read_to_string(&mut stderr)?;
+        }
+        assert!(stderr.contains("an empty URL"), "{route}: {stderr}");
+        let home = paths.db.with_file_name("data").join("littleguy");
+        assert!(!home.join("lg.db").exists(), "{route}: no database opens");
+    }
     Ok(())
 }

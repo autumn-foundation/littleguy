@@ -14,7 +14,7 @@
 ## No key or token ever goes in this file. Each one comes from an
 ## environment variable, and the file names only the variable.
 ##
-## The model is not in this file either. Pick it when you start the daemon:
+## Pick the model in [model] below, or with flags when you start the daemon:
 ##
 ##   lg serve                                    # offline echo, no key
 ##   ANTHROPIC_API_KEY=... lg serve --model claude
@@ -27,8 +27,8 @@
 ## A change to this file applies while the daemon runs (`lg reload`, or
 ## wait a moment). A few sections need a restart, and the log says which.
 
-## Who the assistant works for: put your own name here. This file must
-## name the owner. $USER names it only when there is no file at all.
+## Who the assistant works for. The default is $USER. A config with
+## [durability] must name the owner.
 owner = "mark"
 
 ## The system prompt: the voice and habits of the assistant. lg adds the
@@ -71,6 +71,17 @@ window = 80
 ## holds across messages. Each model call then sees between half the
 ## window and the whole window. false sends the whole window each time.
 # steady_window = false
+
+## ----------------------------------------------------------------- model
+
+## The model of this agent (ADR 0060). Each setting is optional and wins
+## over its flag. A change applies at the next start of `lg serve`.
+# [model]
+# provider = "openrouter"             # offline, claude, openai or openrouter; --model
+# name = "vendor/model"               # --model-name
+# reasoning = "low"                   # none, minimal, low, medium or high; openai and openrouter only
+# council_name = "vendor/small-model" # the model of [council]; --council-model-name
+# reviewer_name = "vendor/judge"      # the model of approve = "auto"; --reviewer-model-name
 
 ## ------------------------------------------------------------------ user
 
@@ -346,6 +357,9 @@ bind = "127.0.0.1:3004"
 
 ## The limits of each run_code and run_script call. A missing key keeps the
 ## engine value: 30 s, 30 s of CPU, 512 MiB, 64 MiB a file (ADR background-jobs).
+## A key outside its engine bounds fails lg serve at start, such as a
+## timeout_secs above 31536000 (365 days). A max also lowers a default that
+## you leave out.
 # [sandbox.limits]
 # default = { timeout_secs = 60, cpu_secs = 120, file_mib = 512 }
 # max = { timeout_secs = 600, cpu_secs = 2400 }

@@ -9,6 +9,9 @@ for `recall` (see "The temporal vector index" below). Amended
 with no time" below). Amended 2026-12-08: a fact that the move from
 `memory.db` writes is undated
 ([ADR: a moved fact has no add time](a-moved-fact-has-no-add-time.md)).
+Amended 2026-12-15: the section `[fleet]` is `[durability]`
+([ADR durability](durability.md)). The text of 2026-11-27 keeps the
+old name.
 
 ## Context
 

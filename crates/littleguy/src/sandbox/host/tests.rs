@@ -227,7 +227,12 @@ async fn the_runtime_withholds_each_variable_that_it_is_given() {
     let settings = config(work.path(), RunLimits::default());
     let shown = format!("echo \"${{{name}-unset}}\"");
     let run = |secrets: Vec<String>| {
-        let runtime = crate::sandbox::runtime(&settings, &secrets).unwrap();
+        let runtime = crate::sandbox::runtime(
+            &settings,
+            &secrets,
+            &crate::sandbox::ToolchainWatch::default(),
+        )
+        .unwrap();
         let shown = shown.clone();
         async move {
             runtime
@@ -408,8 +413,10 @@ async fn the_outputs_come_from_the_work_dir_once_each() {
         String::from("missing.txt"),
         String::from("sub"),
     ];
+    let plan = host.runtime.policy().plan(&request).unwrap();
     let out = host.run(&request).await;
     assert!(out.success(), "{out:?}");
+    out.check_bounds(&plan).unwrap();
     let got: Vec<(&str, &[u8])> = out
         .outputs
         .iter()
@@ -515,7 +522,9 @@ async fn a_plan_with_no_network_is_refused() {
 async fn the_runtime_of_a_host_config_runs_in_its_work_dir() {
     let work = tempfile::tempdir().unwrap();
     let settings = config(work.path(), RunLimits::default());
-    let runtime = crate::sandbox::runtime(&settings, &[]).unwrap();
+    let runtime =
+        crate::sandbox::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+            .unwrap();
     assert_eq!(runtime.isolation(), IsolationLevel::Process);
     assert_eq!(runtime.policy().network, NetworkPolicy::Allow);
     let out = runtime
@@ -530,7 +539,7 @@ async fn the_runtime_of_a_host_config_runs_in_its_work_dir() {
         work.path().canonicalize().unwrap().to_str().unwrap()
     );
     let missing = config(&work.path().join("nope"), RunLimits::default());
-    let error = crate::sandbox::runtime(&missing, &[])
+    let error = crate::sandbox::runtime(&missing, &[], &crate::sandbox::ToolchainWatch::default())
         .unwrap_err()
         .to_string();
     assert!(error.contains("not a folder"), "{error}");
@@ -568,11 +577,17 @@ async fn a_job_runs_on_the_host_in_the_work_folder_with_the_job_clock() {
     // `jobs-run-on-the-host`).
     let work = tempfile::tempdir().unwrap();
     let settings = config(work.path(), RunLimits::default());
-    let calls = crate::sandbox::runtime(&settings, &[]).unwrap();
+    let calls = crate::sandbox::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+        .unwrap();
     // `HOME` stands in for a secret that the config names.
-    let jobs =
-        crate::sandbox::job_runtime(&settings, &[String::from("HOME")], &RunLimits::default(), 1)
-            .unwrap();
+    let jobs = crate::sandbox::job_runtime(
+        &settings,
+        &[String::from("HOME")],
+        &RunLimits::default(),
+        1,
+        &crate::sandbox::ToolchainWatch::default(),
+    )
+    .unwrap();
     let clock = jobs.policy().max_limits.wall_clock_ms;
     assert_eq!(clock, crate::sandbox::JOB_LIMITS.wall_clock_ms);
     assert!(clock > calls.policy().max_limits.wall_clock_ms);
@@ -657,4 +672,34 @@ async fn close_kills_each_call_that_runs_removes_its_scratch_and_refuses_the_nex
         .await;
     assert!(matches!(next, Err(SandboxError::Cancelled)), "{next:?}");
     assert!(!work.path().join("late.txt").exists());
+}
+
+/// Issue #391: a cut inside a character goes back to the start of that
+/// character. It does not panic.
+#[test]
+fn a_long_reason_is_cut_on_a_character_boundary() {
+    // "é" is 2 bytes. The limit falls inside the last "é".
+    let reason = format!("{}é", "a".repeat(MAX_SKIP_REASON_BYTES - 1));
+    let cut = cut_reason(reason);
+    assert_eq!(cut, "a".repeat(MAX_SKIP_REASON_BYTES - 1));
+}
+
+#[test]
+fn a_long_reason_keeps_each_whole_character_that_fits() {
+    // "€" is 3 bytes. 85 of them fill 255 bytes. The 86th ends past the
+    // limit.
+    let cut = cut_reason("€".repeat(100));
+    assert_eq!(cut, "€".repeat(85));
+    assert!(cut.len() <= MAX_SKIP_REASON_BYTES);
+}
+
+#[test]
+fn a_reason_in_the_limit_stays_whole_and_a_longer_one_fits() {
+    assert_eq!(
+        cut_reason(String::from("the path is gone")),
+        "the path is gone"
+    );
+    let full = "a".repeat(MAX_SKIP_REASON_BYTES);
+    assert_eq!(cut_reason(full.clone()), full);
+    assert_eq!(cut_reason("a".repeat(MAX_SKIP_REASON_BYTES + 1)), full);
 }

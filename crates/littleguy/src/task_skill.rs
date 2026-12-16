@@ -266,11 +266,15 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
         move |input, ctx| {
             let writer = writer.clone();
             async move {
-                let task = input["task"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|task| !task.is_empty())
-                    .ok_or_else(|| AgentError::new(ErrorKind::Tool, "`task` must be text"))?;
+                let task = littleguy_core::tool_args::text(&input, "task")
+                    .map_err(|problem| AgentError::new(ErrorKind::Tool, problem))?
+                    .trim();
+                if task.is_empty() {
+                    return Err(AgentError::new(
+                        ErrorKind::Tool,
+                        "`task` is empty: name the task",
+                    ));
+                }
                 let key = littleguy_core::call_key(&ctx);
                 let at_ms = jiff::Timestamp::now().as_millisecond();
                 let text = writer
@@ -304,10 +308,19 @@ fn boundary(messages: &[ChatMessage]) -> Option<usize> {
     })
 }
 
-/// `message` with its task skill dropped: the block at the head of a user
-/// message, or each result of a call in `writes`. `None` when nothing
-/// changes.
-fn without_skill(message: &ChatMessage, writes: &[&str]) -> Option<ChatMessage> {
+/// Whether `call` writes a task skill, by its name or through the catalog.
+fn writes_skill(call: &crate::tool_pairs::Call<'_>) -> bool {
+    call.name == TOOL || (call.name == CATALOG_CALL && call.arguments["name"] == TOOL)
+}
+
+/// The message at `index` with its task skill dropped: the block at the
+/// head of a user message, or each result of a call that writes a task
+/// skill. `None` when nothing changes.
+fn without_skill(
+    index: usize,
+    message: &ChatMessage,
+    pairs: &crate::tool_pairs::Pairs<'_>,
+) -> Option<ChatMessage> {
     let mut out: Option<ChatMessage> = None;
     for (slot, part) in message.content.iter().enumerate() {
         let changed = match part {
@@ -317,7 +330,9 @@ fn without_skill(message: &ChatMessage, writes: &[&str]) -> Option<ChatMessage> 
             ContentPart::ToolResult {
                 tool_call_id,
                 content,
-            } if writes.contains(&tool_call_id.as_str()) && content != DROPPED_RESULT => {
+            } if pairs.answered((index, slot)).is_some_and(writes_skill)
+                && content != DROPPED_RESULT =>
+            {
                 Some(ContentPart::ToolResult {
                     tool_call_id: tool_call_id.clone(),
                     content: String::from(DROPPED_RESULT),
@@ -342,23 +357,10 @@ fn without_skill(message: &ChatMessage, writes: &[&str]) -> Option<ChatMessage> 
 #[must_use]
 pub fn dropped(messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
     let end = boundary(messages)?;
-    let writes: Vec<&str> = messages[..end]
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolCall { id, name, .. } if name == TOOL => Some(id.as_str()),
-            // A call through the catalog names the tool in its arguments.
-            ContentPart::ToolCall {
-                id,
-                name,
-                arguments,
-            } if name == CATALOG_CALL && arguments["name"] == TOOL => Some(id.as_str()),
-            _ => None,
-        })
-        .collect();
+    let pairs = crate::tool_pairs::Pairs::of(&messages[..end]);
     let mut out: Option<Vec<ChatMessage>> = None;
     for (index, message) in messages[..end].iter().enumerate() {
-        if let Some(message) = without_skill(message, &writes) {
+        if let Some(message) = without_skill(index, message, &pairs) {
             out.get_or_insert_with(|| messages.to_vec())[index] = message;
         }
     }

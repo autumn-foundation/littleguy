@@ -59,7 +59,10 @@ fn editor(
                 return seen;
             };
             if let Piece::EditorCall(call) = piece {
-                assert_eq!(call.tool_call, "t-1");
+                assert_eq!(
+                    call.tool_call, "r:0:t-1",
+                    "the editor call names the shown call"
+                );
                 seen.push(call.op);
                 if let Some(answer) = answers.next() {
                     assert!(live.answer(&call.call, answer));
@@ -102,6 +105,136 @@ fn a_path_reads_relative_to_the_folder() {
         relative("/w", "a\\b").is_err(),
         "a `\\` is no separator on Unix"
     );
+}
+
+/// Issue 390: a Windows editor sends `file:///C:/...` URIs (RFC 8089).
+#[test]
+fn a_windows_file_uri_reads_relative_to_the_folder() {
+    let cwd = "C:\\Users\\m\\p";
+    for uri in [
+        "file:///C:/Users/m/p/src/a.rs",
+        "file://localhost/C:/Users/m/p/src/a.rs",
+        "file://LOCALHOST/C:/Users/m/p/src/a.rs",
+        "file:///c:/Users/m/p/src/a.rs",
+        "file:///c%3A/Users/m/p/src/a.rs",
+        "file:///C:/Users/m/p/src/a.rs#L12",
+        "file:///C:/Users/m/p/src/a.rs?x=1",
+        "FILE:///C:/Users/m/p/src/a.rs",
+        "file:/C:/Users/m/p/src/a.rs",
+        "file://C:/Users/m/p/src/a.rs",
+        "file:C:/Users/m/p/src/a.rs",
+        "file:///C|/Users/m/p/src/a.rs",
+        "c:\\Users\\m\\p\\src\\a.rs",
+    ] {
+        assert_eq!(relative(cwd, uri).as_deref(), Ok("src/a.rs"), "{uri}");
+    }
+    for (cwd, uri) in [
+        ("C:/Users/m/p", "file:///C:/Users/m/p/src/a.rs"),
+        ("c:\\Users\\m\\p", "file:///C:/Users/m/p/src/a.rs"),
+        ("C:\\Users\\m\\p\\", "file:///C:/Users/m/p/src/a.rs"),
+        ("C:\\", "file:///C:/src/a.rs"),
+        ("\\\\?\\C:\\Users\\m\\p", "file:///C:/Users/m/p/src/a.rs"),
+        ("\\\\srv\\share\\p", "file://srv/share/p/src/a.rs"),
+        ("\\\\srv\\share\\p", "file:////srv/share/p/src/a.rs"),
+        ("\\\\?\\UNC\\srv\\share\\p", "file://srv/share/p/src/a.rs"),
+    ] {
+        assert_eq!(relative(cwd, uri).as_deref(), Ok("src/a.rs"), "{cwd} {uri}");
+    }
+    assert_eq!(
+        relative(cwd, "file:///C:/Users/m/p/50%off.md").as_deref(),
+        Ok("50%off.md"),
+        "a `%` with no two hex digits stays a `%`"
+    );
+    for bad in [
+        "file:///D:/Users/m/p/src/a.rs",
+        "file:///C:/Users/m/px/a.rs",
+        "file:///C:/Windows/win.ini",
+        "file:///C:/Users/m/p/src/%2E%2E/%2E%2E/a.rs",
+        "file:///C:/Users/m/p/src/%FF.rs",
+        "file://srv/share/p/src/a.rs",
+        "file:///",
+        "file://localhost",
+        "D:\\Users\\m\\p\\src\\a.rs",
+        "D:/a.rs",
+        "src/a.rs:stream",
+        ".git./hooks/pre-commit",
+        ".git /config",
+        "GIT~1/config",
+        "src/a.",
+        "src/CON",
+        "nul.txt",
+        "src/com1.rs",
+        "LPT9",
+    ] {
+        let error = relative(cwd, bad).unwrap_err();
+        assert!(error.contains("not a file inside"), "{bad:?}: {error}");
+        assert!(error.contains(bad), "the error quotes the input: {error}");
+    }
+}
+
+/// A file URI on a Unix folder keeps the meaning that RFC 8089 gives it.
+#[test]
+fn a_file_uri_on_unix_keeps_its_meaning() {
+    for (uri, rest) in [
+        ("file://localhost/w/src/a.rs", "src/a.rs"),
+        ("file:///w/my%20file.rs", "my file.rs"),
+        ("file:///w/a.rs#L3", "a.rs"),
+        ("file:///w/50%off.md", "50%off.md"),
+        ("a:b.rs", "a:b.rs"),
+        ("GIT~1/con.", "GIT~1/con."),
+    ] {
+        assert_eq!(relative("/w", uri).as_deref(), Ok(rest), "{uri}");
+    }
+    for bad in [
+        "file:///C:/w/a.rs",
+        "file://host/w/a.rs",
+        "file://host/a.rs",
+        "file:///w/%2E%2E/a.rs",
+        "file:///w/.git%2Fconfig",
+    ] {
+        assert!(relative("/w", bad).is_err(), "{bad:?}");
+    }
+}
+
+/// True when Windows reads `name` as the file of that name.
+fn plain_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    let stem = stem.to_ascii_uppercase();
+    let device = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.ends_with(|last: char| last.is_ascii_digit()));
+    let short = (0..10).any(|digit| name.contains(&format!("~{digit}")));
+    !device && !short && !name.contains(':') && !name.ends_with(['.', ' '])
+}
+
+proptest::proptest! {
+    /// On a Windows folder, each answer is a plain Windows name: no drive,
+    /// no stream, no short name, no device and no last `.` or space.
+    #[test]
+    fn a_windows_answer_has_only_plain_names(
+        path in "([a-zA-Z0-9 .:~]{1,5}/){0,2}[a-zA-Z0-9 .:~]{1,5}",
+    ) {
+        let uri = format!("file:///C:/Users/m/p/{path}");
+        if let Ok(rest) = relative("C:\\Users\\m\\p", &uri) {
+            proptest::prop_assert!(rest.split('/').all(plain_windows_name), "{rest}");
+        }
+    }
+
+    /// A file URI with each byte escaped gives its path back.
+    #[test]
+    fn an_escaped_windows_file_uri_round_trips(
+        rest in "x[a-z0-9 #?%é_-]{0,5}[a-z0-9](/x[a-z0-9 #?%é_-]{0,5}[a-z0-9]){0,2}",
+        drive in "[a-zA-Z]",
+    ) {
+        let cwd = format!("{}:\\Users\\m\\p", drive.to_ascii_uppercase());
+        let escaped: String = rest
+            .bytes()
+            .map(|byte| if byte == b'/' { String::from("/") } else { format!("%{byte:02X}") })
+            .collect();
+        let uri = format!("file:///{drive}:/Users/m/p/{escaped}");
+        proptest::prop_assert_eq!(relative(&cwd, &uri), Ok(rest));
+    }
 }
 
 #[test]
@@ -513,4 +646,353 @@ async fn a_call_after_a_stop_waits_for_no_editor() {
         "{error}"
     );
     live.forget("m-1");
+}
+
+/// Issue 316: an editor sends the link of a mention with `%` escapes.
+#[test]
+fn a_percent_encoded_file_uri_names_its_file() {
+    assert_eq!(
+        relative("/w", "file:///w/my%20notes.md"),
+        Ok(String::from("my notes.md"))
+    );
+    assert_eq!(
+        relative("/w", "file:///w/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt"),
+        Ok(String::from("日本語.txt"))
+    );
+    assert_eq!(
+        relative("/w x/日", "file:///w%20x/%E6%97%A5/a%20b.md"),
+        Ok(String::from("a b.md"))
+    );
+    assert_eq!(
+        relative(
+            "C:\\Users\\m\\My Docs",
+            "file:///C:/Users/m/My%20Docs/%E6%97%A5.md"
+        ),
+        Ok(String::from("日.md"))
+    );
+}
+
+proptest::proptest! {
+    /// On a Unix folder, a file URI with each byte escaped gives its path
+    /// back.
+    #[test]
+    fn an_escaped_unix_file_uri_round_trips(
+        rest in "x[a-z0-9 #?%()é日本_-]{0,5}[a-z0-9](/x[a-z0-9 #?%()é日本_-]{0,5}[a-z0-9]){0,2}",
+        mask in proptest::num::u64::ANY,
+    ) {
+        // Each bit of `mask` picks how one byte goes: a letter or a digit
+        // may stay as it is, and an escape has upper or lower case hex.
+        let escaped: String = rest
+            .bytes()
+            .enumerate()
+            .map(|(at, byte)| {
+                let bit = |shift: usize| mask >> ((at + shift) % 64) & 1 == 1;
+                if byte == b'/' || (byte.is_ascii_alphanumeric() && bit(0)) {
+                    char::from(byte).to_string()
+                } else if bit(32) {
+                    format!("%{byte:02x}")
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect();
+        let uri = format!("file:///w/{escaped}");
+        proptest::prop_assert_eq!(relative("/w", &uri), Ok(rest));
+    }
+}
+
+/// Issue 316: `editor_read` and `editor_edit` take the link of a mention
+/// whole, and ask the editor for the decoded path.
+#[tokio::test]
+async fn the_tools_take_an_escaped_file_uri_whole() {
+    let (live, rx) = attached(Some(folder(true)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![
+            EditorAnswer::Text {
+                text: String::from("notes"),
+            },
+            EditorAnswer::Text {
+                text: String::from("a\n"),
+            },
+            EditorAnswer::Done,
+        ],
+    );
+    let out = tool(&live, "editor_read")
+        .execute(json!({"path": "file:///w/my%20notes.md"}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(out, json!({"path": "my notes.md", "text": "notes"}));
+    let out = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{
+                "path": "file:///w/%E6%97%A5%E6%9C%AC%E8%AA%9E.txt",
+                "old": "a",
+                "new": "b",
+            }]}),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["files"], json!(["日本語.txt"]));
+    let ops = seen.await.unwrap();
+    assert_eq!(
+        ops[..2],
+        [
+            EditorOp::Read {
+                path: String::from("my notes.md"),
+                line: None,
+                limit: None,
+            },
+            EditorOp::Read {
+                path: String::from("日本語.txt"),
+                line: None,
+                limit: None,
+            },
+        ]
+    );
+    assert_eq!(
+        ops[2],
+        EditorOp::Write {
+            files: vec![FileWrite {
+                path: String::from("日本語.txt"),
+                old: Some(String::from("a\n")),
+                new: String::from("b\n"),
+            }],
+        }
+    );
+}
+
+/// Issue 316: an edit error names the path in the folder of the editor,
+/// not the key of the edit kernel.
+#[tokio::test]
+async fn an_edit_error_names_the_path_of_the_editor() {
+    let (live, rx) = attached(Some(folder(true)));
+    let _seen = editor(&live, rx, vec![EditorAnswer::Missing]);
+    let error = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{"path": "gone.rs", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("`gone.rs` does not exist"), "{error}");
+    assert!(!error.contains(KERNEL_ROOT), "{error}");
+}
+
+/// Issue 316: a model may cut the URI of a link to `my%20notes.md`. When no file
+/// has that name, the error gives the decoded name.
+#[tokio::test]
+async fn a_missing_escaped_path_names_its_decoded_form() {
+    let (live, rx) = attached(Some(folder(true)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![EditorAnswer::Missing, EditorAnswer::Missing],
+    );
+    let read = tool(&live, "editor_read")
+        .execute(json!({"path": "my%20notes.md"}), &ctx())
+        .await
+        .unwrap_err()
+        .to_string();
+    let edit = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{"path": "my%20notes.md", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    for error in [read, edit] {
+        assert!(error.contains("`my%20notes.md`"), "{error}");
+        assert!(error.contains("decode to `my notes.md`"), "{error}");
+    }
+    // A plain path does not decode: a file name can have a `%`.
+    let plain = EditorOp::Read {
+        path: String::from("my%20notes.md"),
+        line: None,
+        limit: None,
+    };
+    assert_eq!(seen.await.unwrap(), vec![plain.clone(), plain]);
+}
+
+/// A `file:` URI decodes once in `relative`. So a missing file of a URI
+/// gets no hint, which would decode it a second time.
+#[tokio::test]
+async fn a_missing_file_uri_gets_no_second_decode() {
+    let (live, rx) = attached(Some(folder(true)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![EditorAnswer::Missing, EditorAnswer::Missing],
+    );
+    let read = tool(&live, "editor_read")
+        .execute(json!({"path": "file:///w/a%2520b.md"}), &ctx())
+        .await
+        .unwrap_err()
+        .to_string();
+    let edit = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{"path": "file:///w/a%2520b.md", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    for error in [read, edit] {
+        assert!(error.contains("`a%20b.md`"), "{error}");
+        assert!(!error.contains("decode to"), "{error}");
+    }
+    assert_eq!(seen.await.unwrap().len(), 2);
+}
+
+/// Issue 316: `create` on the URI of a mention makes the decoded file.
+/// When that file exists, the error names it with no kernel key and no
+/// hint.
+#[tokio::test]
+async fn a_create_on_an_escaped_uri_names_the_decoded_file() {
+    let (live, rx) = attached(Some(folder(true)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![
+            EditorAnswer::Missing,
+            EditorAnswer::Done,
+            EditorAnswer::Text {
+                text: String::from("x"),
+            },
+        ],
+    );
+    let edit = tool(&live, "editor_edit");
+    let create = json!({"edits": [{"path": "file:///w/my%20notes.md", "create": "x"}]});
+    let out = edit.execute(create.clone(), &ctx()).await.unwrap();
+    assert_eq!(out["files"], json!(["my notes.md"]));
+    let error = edit.execute(create, &ctx()).await.unwrap_err().to_string();
+    assert!(error.contains("`my notes.md` exists"), "{error}");
+    assert!(!error.contains(KERNEL_ROOT), "{error}");
+    assert!(!error.contains("decode to"), "{error}");
+    let ops = seen.await.unwrap();
+    assert_eq!(
+        ops[1],
+        EditorOp::Write {
+            files: vec![FileWrite {
+                path: String::from("my notes.md"),
+                old: None,
+                new: String::from("x"),
+            }],
+        }
+    );
+}
+
+/// Only a missing file gets a hint. Another edit error gets none.
+#[tokio::test]
+async fn an_edit_error_that_is_not_missing_gets_no_hint() {
+    let (live, rx) = attached(Some(folder(true)));
+    let _seen = editor(
+        &live,
+        rx,
+        vec![EditorAnswer::Text {
+            text: String::from("x x"),
+        }],
+    );
+    let error = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{"path": "my%20notes.md", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("occurs 2 times in `my%20notes.md`"),
+        "{error}"
+    );
+    assert!(!error.contains("decode to"), "{error}");
+}
+
+/// A missing path with no escape, or with an escape that decodes to no
+/// path in the folder, gets no hint.
+#[test]
+fn only_an_escape_that_names_a_path_gets_a_hint() {
+    assert_eq!(decoded_hint("/w", "a.rs"), None);
+    assert_eq!(decoded_hint("/w", "50%off.md"), None);
+    assert_eq!(decoded_hint("/w", "%2E%2E/a.rs"), None);
+    assert_eq!(decoded_hint("/w", "%FF.rs"), None);
+    assert_eq!(
+        decoded_hint("/w", "my%20notes.md").as_deref(),
+        Some("my notes.md")
+    );
+    // On a Windows folder, the hint must be a plain Windows name.
+    assert_eq!(
+        decoded_hint("C:\\p", "my%20notes.md").as_deref(),
+        Some("my notes.md")
+    );
+    assert_eq!(decoded_hint("C:\\p", "a%3Ab.rs"), None);
+    assert_eq!(decoded_hint("C:\\p", "con%2Etxt"), None);
+}
+
+/// Issue 316: the descriptions tell the model that the link of a mention
+/// works as a path.
+#[test]
+fn the_descriptions_name_the_file_uri_of_a_link() {
+    let live = Arc::new(Live::default());
+    for name in ["editor_read", "editor_edit"] {
+        let description = tool(&live, name).description().to_owned();
+        assert!(description.contains("`file:` URI"), "{name}: {description}");
+    }
+}
+
+/// Each edit error names the path without the kernel root.
+#[test]
+fn unrooted_cuts_the_kernel_root_of_each_path() {
+    let path = || String::from("f/a.rs");
+    for (error, cut) in [
+        (
+            EditError::Path {
+                index: 1,
+                path: path(),
+            },
+            "`a.rs` is not a path",
+        ),
+        (
+            EditError::Missing {
+                index: 1,
+                path: path(),
+            },
+            "`a.rs` does not exist",
+        ),
+        (
+            EditError::Exists {
+                index: 1,
+                path: path(),
+            },
+            "`a.rs` exists",
+        ),
+        (
+            EditError::Binary {
+                index: 1,
+                path: path(),
+            },
+            "`a.rs` is not UTF-8",
+        ),
+        (
+            EditError::Matches {
+                index: 1,
+                path: path(),
+                found: 2,
+            },
+            "in `a.rs`",
+        ),
+    ] {
+        let text = unrooted(error).to_string();
+        assert!(text.contains(cut), "{text}");
+    }
+    let other = EditError::Missing {
+        index: 1,
+        path: String::from("g/a.rs"),
+    };
+    assert_eq!(unrooted(other.clone()), other);
+    assert_eq!(unrooted(EditError::Empty), EditError::Empty);
 }

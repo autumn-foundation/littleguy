@@ -12,6 +12,11 @@ the owner can also write an accepted script with no draft, through the
 Amended 2026-12-15 (issue 120): a retry that runs a script again shows
 in the run log. See [A retry that runs again](#a-retry-that-runs-again).
 
+Amended 2026-12-15 (issue 202): the digest of a draft that revises a
+script also covers the SHA-256 of that script. A purpose with no usage
+gets a tag, so a usage cannot move into the purpose. See
+[The owner accepts](#the-owner-accepts).
+
 ## Context
 
 A tick cannot call `run_code`, and that is correct. `run_code` is `Write`
@@ -76,11 +81,18 @@ The owner settled three questions on 2026-11-23:
   Retire. `lg scripts` and `lg script show|accept|decline|retire` do the
   same. `lg script accept` prints the code and asks first.
 - **The owner accepts exactly what the owner read.** The digest is the
-  SHA-256 of the name, the runtime, the description and the code, each
-  with its length first. The Accept press carries the digest on the page.
+  SHA-256 of the name, the runtime, the description, the code, the usage
+  and the purpose, each with its length first. An empty usage or purpose
+  adds nothing. A purpose with no usage gets a tag first. The Accept press carries the digest on the page.
   The daemon recomputes it and refuses a draft that changed. Code in a run
   can write `memory.db`, so a draft can change between the read and the
   press.
+- **The digest covers the script that a draft revises** (issue 202).
+  When a script has the name of the draft, the digest also covers the
+  SHA-256 of that script. An add, a replace or a retire of the name
+  changes the digest. So an Accept never replaces a script that the owner
+  did not read. The digest of a draft that revises no script is the same
+  as before issue 202.
 - **The owner sees each code point** (issue 119). The digest covers the
   bytes. The view must show them too. A browser turns CR LF into LF, and a
   terminal moves back on a CR. So each view of a script shows a
@@ -280,7 +292,7 @@ sequenceDiagram
   T->>D: propose_script(name, runtime, code)
   D->>S: draft
   O->>D: Accept (digest)
-  D->>S: draft again, compare digest
+  D->>S: draft and script row again, compare digest
   D->>F: write <name>.<ext>, retire the old file
   D->>S: script row with SHA-256
   T->>D: run_script(name, args, stdin)

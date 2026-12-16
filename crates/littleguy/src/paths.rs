@@ -24,6 +24,8 @@ pub struct Env {
     pub data_home: Option<PathBuf>,
     /// `$LG_CONFIG_TOML`: the whole config as text (ADR 0056).
     pub config_text: Option<String>,
+    /// `$USER`: the owner when the config names none.
+    pub user: Option<String>,
 }
 
 impl Env {
@@ -42,6 +44,9 @@ impl Env {
             config_text: std::env::var(CONFIG_TEXT_VAR)
                 .ok()
                 .filter(|text| !text.trim().is_empty()),
+            user: std::env::var("USER")
+                .ok()
+                .filter(|user| !user.trim().is_empty()),
         }
     }
 
@@ -56,15 +61,20 @@ impl Env {
     /// # Errors
     ///
     /// Returns an error when `explicit` and the text both name a config,
-    /// or the text does not parse.
-    pub fn text_config(&self, explicit: Option<&Path>) -> Result<Option<littleguy_core::Config>> {
+    /// or the text does not parse. `default_owner` is the owner when the
+    /// text names none.
+    pub fn text_config(
+        &self,
+        explicit: Option<&Path>,
+        default_owner: Option<&str>,
+    ) -> Result<Option<littleguy_core::Config>> {
         let Some(text) = &self.config_text else {
             return Ok(None);
         };
         if explicit.is_some() {
             bail!("set `--config` (or `LG_CONFIG`) or `{CONFIG_TEXT_VAR}`, not both");
         }
-        let config = littleguy_core::Config::parse(text)
+        let config = littleguy_core::Config::parse_with_owner(text, default_owner)
             .with_context(|| format!("the config in `{CONFIG_TEXT_VAR}`"))?;
         Ok(Some(config))
     }
@@ -269,6 +279,7 @@ mod tests {
             config_home: Some(PathBuf::from("/c")),
             data_home: Some(PathBuf::from("/d")),
             config_text: None,
+            user: None,
         };
         assert_eq!(env.config().unwrap(), PathBuf::from("/c/littleguy/lg.toml"));
         assert_eq!(env.db().unwrap(), PathBuf::from("/d/littleguy/lg.db"));
@@ -299,7 +310,7 @@ mod tests {
             config_text: Some(String::from("owner = \"mark\"\n")),
             ..Env::default()
         };
-        let config = env.text_config(None).unwrap().unwrap();
+        let config = env.text_config(None, None).unwrap().unwrap();
         assert_eq!(config.owner.as_str(), "mark");
         // A read writes no file (issue #163).
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -374,6 +385,22 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
+    /// Issue 123: the text of `LG_CONFIG_TOML` can also name no owner.
+    #[test]
+    fn a_config_text_without_owner_takes_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = Env {
+            data_home: Some(dir.path().to_path_buf()),
+            config_text: Some(String::from("system = \"hi\"\n")),
+            user: Some(String::from("lg")),
+            ..Env::default()
+        };
+        let config = env.text_config(None, Some("lg")).unwrap().unwrap();
+        assert_eq!(config.owner.as_str(), "lg");
+        let error = format!("{:#}", env.text_config(None, None).unwrap_err());
+        assert!(error.contains("there is no owner"), "{error}");
+    }
+
     #[test]
     fn a_bad_or_doubled_config_text_fails_the_start() {
         let dir = tempfile::tempdir().unwrap();
@@ -382,23 +409,23 @@ mod tests {
             config_text: Some(String::from("owner = \"mark\"\n")),
             ..Env::default()
         };
-        let both = env.text_config(Some(Path::new("/etc/lg.toml")));
+        let both = env.text_config(Some(Path::new("/etc/lg.toml")), None);
         assert!(both.unwrap_err().to_string().contains("not both"));
         let bad = Env {
             config_text: Some(String::from("owner = [")),
             ..env
         };
-        let error = bad.text_config(None).unwrap_err();
+        let error = bad.text_config(None, None).unwrap_err();
         assert!(format!("{error:#}").contains(CONFIG_TEXT_VAR), "{error:#}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         // Without the text, there is no config of the environment.
         assert!(
             Env::default()
-                .text_config(Some(Path::new("/etc/lg.toml")))
+                .text_config(Some(Path::new("/etc/lg.toml")), None)
                 .unwrap()
                 .is_none()
         );
-        assert!(Env::default().text_config(None).unwrap().is_none());
+        assert!(Env::default().text_config(None, None).unwrap().is_none());
     }
 
     #[test]

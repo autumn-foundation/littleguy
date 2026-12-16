@@ -7,11 +7,15 @@ use super::*;
 use crate::daemon::live::Piece;
 
 fn ctx(call: &str) -> ToolContext {
+    ctx_at(call, 0)
+}
+
+fn ctx_at(call: &str, step: u32) -> ToolContext {
     ToolContext {
         run_id: RunId::new("r"),
         call_id: call.to_owned(),
         session_id: None,
-        step: 0,
+        step,
         workspace: None,
     }
 }
@@ -67,7 +71,7 @@ async fn a_call_sends_its_start_with_the_input_and_its_end_with_the_result() {
         .unwrap();
     assert_eq!(out, serde_json::json!("hi"));
     let start = tool_of(rx.try_recv().unwrap());
-    assert_eq!(start.call, "c-1");
+    assert_eq!(start.call, "r:0:c-1");
     assert_eq!(start.tool, "echo");
     assert_eq!(start.effect, "write");
     assert_eq!(start.phase, ToolPhase::Start);
@@ -139,4 +143,23 @@ fn the_wrapper_keeps_the_name_effect_and_labels_of_its_tool() {
     assert_eq!(tool.labels(), inner.labels());
     assert_eq!(tool.description(), inner.description());
     assert_eq!(tool.input_schema(), inner.input_schema());
+}
+
+#[tokio::test]
+async fn a_reused_call_id_in_a_later_round_is_a_new_call() {
+    let live = Arc::new(Live::default());
+    let mut rx = watched_by(&live, true);
+    let tool = Watched::wrap(echo(), &live);
+    for step in [0, 1] {
+        tool.execute(serde_json::json!({"text": "hi"}), &ctx_at("call_0", step))
+            .await
+            .unwrap();
+    }
+    let calls: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+        .map(|piece| tool_of(piece).call)
+        .collect();
+    assert_eq!(
+        calls,
+        ["r:0:call_0", "r:0:call_0", "r:1:call_0", "r:1:call_0"]
+    );
 }

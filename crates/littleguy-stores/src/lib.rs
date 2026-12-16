@@ -23,7 +23,8 @@
 //! `camel` feature.
 //!
 //! The file also keeps each tool call that waits for an approval
-//! ([`approvals`]), and the goals and ideas of the assistant (`plans`,
+//! ([`approvals`]), the answers of approvals that did not go out yet
+//! ([`kept_answers`]), and the goals and ideas of the assistant (`plans`,
 //! with the `plans` feature).
 //!
 //! `RunLog`, with the `self-debug` feature, is the one reader of `lg.db` itself. It opens the file read
@@ -60,11 +61,14 @@ mod digest;
 pub mod fetch_log;
 pub mod gate_log;
 pub mod held;
+pub mod kept_answers;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
 #[cfg(feature = "skills")]
 pub mod metaskill_edits;
+#[cfg(feature = "mutants")]
+pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
 #[cfg(feature = "patches")]
@@ -102,7 +106,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 32;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -150,6 +154,14 @@ CREATE TABLE IF NOT EXISTS approvals (
     requester TEXT,
     verdict   TEXT,
     closed    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS kept_answers (
+    approval INTEGER PRIMARY KEY,
+    service  TEXT NOT NULL,
+    channel  TEXT NOT NULL,
+    text     TEXT NOT NULL,
+    tries    INTEGER NOT NULL DEFAULT 0,
+    next_ms  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS ideas (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -339,7 +351,8 @@ CREATE TABLE IF NOT EXISTS prompt_runs (
     report      TEXT NOT NULL DEFAULT '{}',
     version     INTEGER,
     created_ms  INTEGER NOT NULL,
-    finished_ms INTEGER
+    finished_ms INTEGER,
+    key         TEXT
 );
 CREATE TABLE IF NOT EXISTS prompt_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -443,6 +456,37 @@ CREATE TABLE IF NOT EXISTS patches (
     updated_ms INTEGER NOT NULL,
     key        TEXT UNIQUE
 );
+CREATE TABLE IF NOT EXISTS mutant_runs (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    project    TEXT NOT NULL,
+    branch     TEXT NOT NULL,
+    head       TEXT NOT NULL,
+    fork       TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    verdict    TEXT,
+    reason     TEXT NOT NULL DEFAULT '',
+    counted    INTEGER NOT NULL DEFAULT 0,
+    lost       INTEGER NOT NULL DEFAULT 0,
+    gained     INTEGER NOT NULL DEFAULT 0,
+    missed     INTEGER NOT NULL DEFAULT 0,
+    survivors  TEXT NOT NULL DEFAULT '[]',
+    files      TEXT NOT NULL DEFAULT '[]',
+    tests      TEXT NOT NULL DEFAULT '[]',
+    note       TEXT NOT NULL DEFAULT '',
+    queued_ms  INTEGER NOT NULL,
+    started_ms INTEGER,
+    ended_ms   INTEGER,
+    pr_url     TEXT,
+    opened_by  TEXT,
+    tries      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mutant_gate_fired (
+    project    TEXT PRIMARY KEY,
+    fired      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS mutant_run_starts (
+    started_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS script_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     name        TEXT NOT NULL,
@@ -515,7 +559,9 @@ CREATE TABLE IF NOT EXISTS memory_samples (
     edges    INTEGER NOT NULL,
     vectors  INTEGER NOT NULL,
     versions INTEGER NOT NULL,
-    bytes    INTEGER NOT NULL
+    bytes    INTEGER NOT NULL,
+    entities  INTEGER NOT NULL DEFAULT 0,
+    relations INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS model_batches (
     key      TEXT PRIMARY KEY,
@@ -600,6 +646,7 @@ CREATE INDEX IF NOT EXISTS task_skills_at ON task_skills (at_ms);
 CREATE INDEX IF NOT EXISTS task_skills_key ON task_skills (key);
 CREATE INDEX IF NOT EXISTS metaskill_edits_key ON metaskill_edits (key);
 CREATE INDEX IF NOT EXISTS prompt_runs_state ON prompt_runs (state, id);
+CREATE UNIQUE INDEX IF NOT EXISTS prompt_runs_key ON prompt_runs (key);
 CREATE INDEX IF NOT EXISTS prompt_trials_run ON prompt_trials (run, id);
 CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
@@ -610,6 +657,9 @@ CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
 CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
+CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
+CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
+CREATE INDEX IF NOT EXISTS mutant_run_starts_at ON mutant_run_starts (started_ms);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
 -- Version 29 counts a wake chain by id, so this index serves no read.
 DROP INDEX IF EXISTS wakes_created;
@@ -657,6 +707,8 @@ impl From<rusqlite::Error> for StoreError {
 /// minutes that a call waits.
 /// `tick_calls` is not copied for the same reason. A cap then starts again
 /// at the move, once.
+/// `kept_answers` is not copied. Each send changes or deletes a row after
+/// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
 const TABLES: [&str; 39] = [
     "memory_scopes",
     "memory_edits",
@@ -1338,6 +1390,18 @@ fn decode<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, Failure> {
 /// How long a call waits for the lock of another writer.
 const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Whether `error` is a busy file: a lock of the file did not come within
+/// the busy timeout of the connection. A later try can succeed (ADR
+/// `a-busy-runtime-drives-again`).
+#[must_use]
+pub fn is_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if failure.code == rusqlite::ErrorCode::DatabaseBusy
+    )
+}
+
 /// Opens one connection to the file at `path`. Another connection of the
 /// app keeps the file open in WAL mode and checkpoints it. The tenant
 /// database of a fleet is such a file (ADR 0017).
@@ -1438,6 +1502,13 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("script_drafts", "vet_verdict", "TEXT"),
     // Version 29 (issue 120): how many times a call started the sandbox.
     ("script_runs", "runs", "INTEGER NOT NULL DEFAULT 0"),
+    // Version 31 (ADR `memory-is-an-entity-graph`): the entities and the
+    // relations of the memory.
+    ("memory_samples", "entities", "INTEGER NOT NULL DEFAULT 0"),
+    ("memory_samples", "relations", "INTEGER NOT NULL DEFAULT 0"),
+    // Version 32 (issue 313): the key of the request that queued a prompt
+    // run.
+    ("prompt_runs", "key", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

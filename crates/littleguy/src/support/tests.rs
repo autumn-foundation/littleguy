@@ -284,6 +284,7 @@ async fn the_pass_grades_each_finding_and_marks_the_contradiction() {
             limit: 5,
             kinds: vec![RecallKind::Finding],
             window: Window::Ever,
+            expand: true,
         })
         .await
         .unwrap();

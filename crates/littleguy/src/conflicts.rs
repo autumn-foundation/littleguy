@@ -366,6 +366,26 @@ pub fn records(fact: &str, candidates: &[Candidate]) -> String {
     )
 }
 
+/// The recall of the candidates of `fact`: the current facts closest by
+/// meaning. It does not follow the entity graph (ADR
+/// `memory-is-an-entity-graph`): a fact that only shares an entity is no
+/// candidate to end.
+#[cfg(feature = "aletheia")]
+fn query(
+    fact: &str,
+    scope: &MemoryScope,
+) -> Result<littleguy_stores::aletheia::Recall, AgentError> {
+    let query = serde_json::json!({
+        "query": conflict::without_date(fact),
+        "kind": "facts",
+        "as_of": "now",
+        "limit": MAX_CANDIDATES * 2,
+    });
+    let mut recall = crate::recall::parse(&query, scope)?;
+    recall.expand = false;
+    Ok(recall)
+}
+
 /// The entries closest to `fact` by meaning: each current fact of the
 /// vector index that a block holds now. A failed recall finds none, and
 /// the check makes no call.
@@ -376,13 +396,7 @@ async fn meaning(
     fact: &str,
     entries: &[(String, String)],
 ) -> Vec<Candidate> {
-    let query = serde_json::json!({
-        "query": conflict::without_date(fact),
-        "kind": "facts",
-        "as_of": "now",
-        "limit": MAX_CANDIDATES * 2,
-    });
-    let hits = match crate::recall::parse(&query, scope) {
+    let hits = match query(fact, scope) {
         Ok(recall) => stores.recall(&recall).await,
         Err(error) => Err(error),
     };

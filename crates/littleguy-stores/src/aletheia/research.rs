@@ -501,6 +501,7 @@ mod tests {
             limit: 5,
             kinds,
             window: Window::Ever,
+            expand: true,
         }
     }
 

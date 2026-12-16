@@ -104,7 +104,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 30;
+pub const SCHEMA_VERSION: i64 = 31;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -525,7 +525,9 @@ CREATE TABLE IF NOT EXISTS memory_samples (
     edges    INTEGER NOT NULL,
     vectors  INTEGER NOT NULL,
     versions INTEGER NOT NULL,
-    bytes    INTEGER NOT NULL
+    bytes    INTEGER NOT NULL,
+    entities  INTEGER NOT NULL DEFAULT 0,
+    relations INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS model_batches (
     key      TEXT PRIMARY KEY,
@@ -1462,6 +1464,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("script_drafts", "vet_verdict", "TEXT"),
     // Version 29 (issue 120): how many times a call started the sandbox.
     ("script_runs", "runs", "INTEGER NOT NULL DEFAULT 0"),
+    // Version 31 (ADR `memory-is-an-entity-graph`): the entities and the
+    // relations of the memory.
+    ("memory_samples", "entities", "INTEGER NOT NULL DEFAULT 0"),
+    ("memory_samples", "relations", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

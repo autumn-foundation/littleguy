@@ -329,6 +329,7 @@ mod tests {
             limit: 5,
             kinds: vec![RecallKind::Note],
             window: Window::of(as_of_ms),
+            expand: true,
         }
     }
 

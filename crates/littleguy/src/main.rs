@@ -669,8 +669,9 @@ async fn patch(socket: &Path, command: PatchCommand) -> Result<bool> {
 }
 
 /// The memory writes from outside text that wait for the owner (ADR
-/// `outside-text-is-held-apart`), and the entries that a newer fact ended
-/// (ADR `a-fact-ends-what-it-makes-false`).
+/// `outside-text-is-held-apart`), the entries that a newer fact ended (ADR
+/// `a-fact-ends-what-it-makes-false`), and the merges of entities (ADR
+/// `memory-is-an-entity-graph`).
 #[derive(Debug, Subcommand)]
 enum HeldCommand {
     /// List the writes that wait, oldest first.
@@ -692,6 +693,19 @@ enum HeldCommand {
         /// The end id, from `lg memory ended`.
         id: i64,
     },
+    /// Record that two names are one thing, such as "Mark" and "the
+    /// owner". A recall then follows both.
+    Merge {
+        /// The first name, as a fact writes it.
+        a: String,
+        /// The second name.
+        b: String,
+    },
+    /// End each merge of one name.
+    Unmerge {
+        /// The name.
+        name: String,
+    },
 }
 
 /// Runs one `lg memory held` command. A keep prints the write and keeps it
@@ -702,6 +716,10 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
         HeldCommand::Drop { id } => return ask(socket, &Request::MemoryDrop { id }).await,
         HeldCommand::Ended => return ask(socket, &Request::MemoryEnded).await,
         HeldCommand::Restore { id } => return ask(socket, &Request::MemoryRestore { id }).await,
+        HeldCommand::Merge { a, b } => return ask(socket, &Request::MemoryMerge { a, b }).await,
+        HeldCommand::Unmerge { name } => {
+            return ask(socket, &Request::MemoryUnmerge { name }).await;
+        }
         HeldCommand::Keep { id } => id,
     };
     let listing = client::send(socket, &Request::MemoryHeld).await?;

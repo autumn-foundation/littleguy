@@ -83,6 +83,7 @@ pub(super) fn recall(query: &str, kinds: Vec<RecallKind>) -> Recall {
         limit: 5,
         kinds,
         window: Window::Ever,
+        expand: true,
     }
 }
 
@@ -1294,4 +1295,72 @@ fn an_open_error_prints_its_cause_once() {
     let store = crate::StoreError::from(rusqlite::Error::InvalidQuery);
     assert_eq!(chain(&store), store.to_string());
     assert!(store.to_string().starts_with("the memory store failed: "));
+}
+
+/// ADR `memory-is-an-entity-graph`: a build without the entity graph
+/// writes episodes with no mention. So its open resets the mention marker,
+/// and the next build with the graph links those episodes.
+#[cfg(not(feature = "entity-graph"))]
+#[tokio::test]
+async fn a_build_without_the_entity_graph_resets_the_mention_marker() {
+    use graph::{ENTITIES, META, find_one, int};
+
+    async fn marker(store: &AletheiaStores) -> i64 {
+        store
+            .db
+            .read(|tx| Ok(find_one(tx, META, "kind", META)?.map_or(-1, |m| int(&m, ENTITIES))))
+            .await
+            .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    {
+        let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+            .await
+            .unwrap();
+        // A build with the entity graph recorded the mention layout.
+        store
+            .db
+            .write(|tx| {
+                let meta = find_one(tx, META, "kind", META)?.unwrap();
+                put_version(
+                    tx,
+                    META,
+                    "",
+                    Some(&meta),
+                    vec![(ENTITIES, Value::from(1))],
+                    now()?,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(marker(&store).await, 1);
+    }
+    let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
+    assert_eq!(marker(&store).await, 0);
+}
+
+/// ADR `memory-is-an-entity-graph`: a store that links no mention resets
+/// the mention marker. A store that links them keeps it.
+#[tokio::test]
+async fn a_store_that_links_no_mentions_resets_the_marker() {
+    use graph::{ENTITIES, META, find_one, int};
+
+    async fn marker(store: &AletheiaStores) -> i64 {
+        store
+            .db
+            .read(|tx| Ok(find_one(tx, META, "kind", META)?.map_or(-1, |m| int(&m, ENTITIES))))
+            .await
+            .unwrap()
+    }
+
+    let store = store().await;
+    store.db.write(|tx| set_marker(tx, 1)).await.unwrap();
+    store.mark_mentions(true).await.unwrap();
+    assert_eq!(marker(&store).await, 1);
+    store.mark_mentions(false).await.unwrap();
+    assert_eq!(marker(&store).await, 0);
 }

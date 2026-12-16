@@ -690,6 +690,18 @@ pub async fn fill_forever(stores: Arc<littleguy_stores::aletheia::AletheiaStores
     }
 }
 
+/// Links the facts and episodes that wait for their entities, once (ADR
+/// `memory-is-an-entity-graph`). A failed pass only logs: the next start
+/// tries again, and a recall answers meanwhile with fewer graph hits.
+#[cfg(feature = "entity-graph")]
+pub async fn link_entities(stores: Arc<littleguy_stores::aletheia::AletheiaStores>) {
+    match stores.link_entities().await {
+        Ok(0) => {}
+        Ok(linked) => tracing::info!(linked, "the memory linked the entities of older facts"),
+        Err(error) => tracing::warn!(%error, "the entities of older facts link at the next start"),
+    }
+}
+
 /// The state of the move of the memory directory `dir` to new embeddings,
 /// as text or as the JSON of its journal (ADR
 /// memory-moves-to-new-embeddings).

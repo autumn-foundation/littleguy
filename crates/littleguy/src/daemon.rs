@@ -1963,6 +1963,9 @@ impl Daemon {
                 let response = conflicts::refused(id);
                 response
             }
+            request @ (Request::MemoryMerge { .. } | Request::MemoryUnmerge { .. }) => {
+                Ok(self.merge_request(request).await)
+            }
             Request::NewConversation => self.new_conversation_and_mark().await,
             Request::Workspace => self.workspace_files().await,
             Request::WorkspaceFile { path } => self.workspace_file(path).await,
@@ -4486,6 +4489,12 @@ fn start_memory_upkeep(daemon: &mut Daemon, tasks: &mut Vec<tokio::task::JoinHan
     tasks.push(tokio::spawn(crate::memory::fill_forever(Arc::clone(
         &memory,
     ))));
+    // The facts that an import or an older build wrote get their entities
+    // beside the loop, once per start (ADR `memory-is-an-entity-graph`).
+    #[cfg(feature = "entity-graph")]
+    tasks.push(crate::sprite_task::spawn(crate::memory::link_entities(
+        Arc::clone(&memory),
+    )));
     match daemon.kit.stores() {
         Ok(stores) => tasks.push(tokio::spawn(crate::memory_health::sample_forever(
             memory, stores,
@@ -5110,6 +5119,7 @@ mod history;
 #[cfg(feature = "lately")]
 mod lately;
 pub mod live;
+mod merge;
 mod one_shot;
 #[cfg(feature = "skills")]
 mod task_skills;
@@ -5808,6 +5818,123 @@ mod tests {
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the memory"
         );
+    }
+
+    /// ADR `memory-is-an-entity-graph`: only the owner merges two names of
+    /// one thing, and an unmerge undoes it.
+    #[cfg(feature = "entity-graph")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_merges_and_unmerges_two_names() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let stores = Arc::new(
+            littleguy_stores::aletheia::AletheiaStores::open_in_memory(
+                Arc::new(littleguy_core::embed::HashingEmbedder::default()),
+                littleguy_core::config::DEFAULT_HISTORY,
+            )
+            .await
+            .unwrap(),
+        );
+        for (n, text) in ["Mark | owns | zerg", "the owner | drinks | green tea"]
+            .into_iter()
+            .enumerate()
+        {
+            stores
+                .apply(
+                    &crate::recall::scope_of("mark"),
+                    MemoryOp::Add {
+                        block: "memory".into(),
+                        text: text.into(),
+                    },
+                    &EditKey::new(format!("k{n}")),
+                )
+                .await
+                .unwrap();
+        }
+        let mut cfg = config();
+        cfg.memory.enabled = true;
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &cfg,
+            Arc::new(OfflineModel::new()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras {
+                aletheia: Some(stores),
+                ..Extras::default()
+            },
+        )
+        .unwrap();
+        let merge = Request::MemoryMerge {
+            a: "Mark".into(),
+            b: "the owner".into(),
+        };
+        let stranger = daemon.handle_request(UID + 1, merge.clone()).await;
+        assert!(
+            matches!(stranger, Response::Error { .. }),
+            "a stranger cannot merge"
+        );
+        let Response::MemoryMerged { text } = daemon.handle_request(UID, merge.clone()).await
+        else {
+            panic!("a merge");
+        };
+        assert_eq!(text, "\"Mark\" and \"the owner\" are one entity now");
+        let again = daemon.handle_request(UID, merge).await;
+        let Response::Error { message } = again else {
+            panic!("a second merge is refused");
+        };
+        assert!(message.contains("one entity already"));
+        let unmerge = Request::MemoryUnmerge {
+            name: "the owner".into(),
+        };
+        let Response::MemoryMerged { text } = daemon.handle_request(UID, unmerge).await else {
+            panic!("an unmerge");
+        };
+        assert_eq!(text, "\"the owner\": 1 merge ended");
+        let unknown = daemon
+            .handle_request(
+                UID,
+                Request::MemoryUnmerge {
+                    name: "nobody".into(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(unknown, Response::Error { .. }),
+            "an unknown name is refused"
+        );
+    }
+
+    /// ADR `memory-is-an-entity-graph`: a build without the entity graph
+    /// refuses a merge and an unmerge, and names the missing feature.
+    #[cfg(not(feature = "entity-graph"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_build_without_the_entity_graph_refuses_a_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = Daemon::open_with(
+            &dir.path().join("lg.db"),
+            &config(),
+            Arc::new(OfflineModel::new()) as Arc<dyn AgentModel>,
+            UID,
+            false,
+            Extras::default(),
+        )
+        .unwrap();
+        let missing = crate::features::missing("a merge of entities", "entity-graph");
+        for request in [
+            Request::MemoryMerge {
+                a: "Mark".into(),
+                b: "the owner".into(),
+            },
+            Request::MemoryUnmerge {
+                name: "Mark".into(),
+            },
+        ] {
+            let Response::Error { message } = daemon.handle_request(UID, request).await else {
+                panic!("a refusal");
+            };
+            assert_eq!(message, missing);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

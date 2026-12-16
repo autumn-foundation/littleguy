@@ -23,6 +23,7 @@ pub mod compaction;
 pub mod config;
 pub mod conflict;
 pub mod diary;
+pub mod edit_attempt;
 pub mod embed;
 pub mod entity;
 pub mod explore;

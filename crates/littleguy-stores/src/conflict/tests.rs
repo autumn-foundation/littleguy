@@ -56,3 +56,46 @@ fn an_end_restores_once() {
     assert_eq!(stores.fact_end(id).unwrap().unwrap().restored_ms, Some(20));
     assert_eq!(stores.fact_end(99).unwrap(), None);
 }
+
+#[test]
+fn an_end_keeps_the_state_of_its_restore_attempt() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = stores.record_end(SCOPE, "memory", "old", "new", 1).unwrap();
+    assert_eq!(stores.fact_end(id).unwrap().unwrap().attempt, None);
+    assert!(stores.save_end_attempt(id, Some(u64::MAX)).unwrap());
+    assert_eq!(
+        stores.fact_end(id).unwrap().unwrap().attempt,
+        Some(u64::MAX)
+    );
+    assert!(stores.save_end_attempt(id, None).unwrap());
+    assert_eq!(stores.fact_end(id).unwrap().unwrap().attempt, None);
+    stores.restore_end(id, 2).unwrap();
+    assert!(
+        !stores.save_end_attempt(id, Some(1)).unwrap(),
+        "a restored end takes no attempt"
+    );
+    assert!(!stores.save_end_attempt(99, Some(1)).unwrap());
+}
+
+#[test]
+fn an_old_file_gains_the_attempt_of_its_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE fact_ends (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+                block TEXT NOT NULL, entry TEXT NOT NULL, ended_by TEXT NOT NULL,
+                at_ms INTEGER NOT NULL, restored_ms INTEGER);
+             INSERT INTO fact_ends (scope, block, entry, ended_by, at_ms)
+             VALUES ('s', 'memory', 'old', 'new', 1);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 31).unwrap();
+    }
+    let stores = SqliteStores::open(&path).unwrap();
+    assert_eq!(stores.fact_end(1).unwrap().unwrap().attempt, None);
+    assert!(stores.save_end_attempt(1, Some(7)).unwrap());
+    assert_eq!(stores.fact_end(1).unwrap().unwrap().attempt, Some(7));
+}

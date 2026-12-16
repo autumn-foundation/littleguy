@@ -106,7 +106,7 @@ pub use approvals::{ApprovalRecord, Claim, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 33;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -606,6 +606,7 @@ CREATE TABLE IF NOT EXISTS held_entries (
     at_ms      INTEGER NOT NULL,
     state      TEXT NOT NULL,
     decided_ms INTEGER,
+    attempt    INTEGER,
     UNIQUE (scope, edit_key)
 );
 CREATE TABLE IF NOT EXISTS fact_checks (
@@ -624,7 +625,8 @@ CREATE TABLE IF NOT EXISTS fact_ends (
     entry       TEXT NOT NULL,
     ended_by    TEXT NOT NULL,
     at_ms       INTEGER NOT NULL,
-    restored_ms INTEGER
+    restored_ms INTEGER,
+    attempt     INTEGER
 );
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
@@ -1509,6 +1511,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 32 (issue 313): the key of the request that queued a prompt
     // run.
     ("prompt_runs", "key", "TEXT"),
+    // Version 33 (issue 315): the block state of the last attempt of a
+    // keep or a restore, so a retry replays its edit key.
+    ("held_entries", "attempt", "INTEGER"),
+    ("fact_ends", "attempt", "INTEGER"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

@@ -27,6 +27,7 @@ use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, 
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ChatRequest, ContentPart, ErrorKind};
 use littleguy_core::OutsidePolicy;
+use littleguy_core::edit_attempt::{self, Outcome};
 use littleguy_core::fact_key;
 use littleguy_core::held::{self, Choice, Edit};
 use littleguy_core::list_marker;
@@ -567,22 +568,72 @@ pub async fn keep(
         },
     };
     let scope = MemoryScope::new(entry.scope.clone());
-    // The store keeps the answer of each edit key, an error too. The key
-    // names the state of the block, so a keep that failed on a full block
-    // runs again once the block changed or its limit grew.
-    let state = block_state(store, &scope, &entry.block)
-        .await
-        .map_err(|error| format!("held entry {id} did not apply: {error}"))?;
-    let key = EditKey::new(format!("held:{id}:{state:016x}"));
-    store
-        .apply(&scope, op, &key)
-        .await
-        .map_err(|error| format!("held entry {id} did not apply: {error}"))?;
+    apply_once(
+        store,
+        &scope,
+        op,
+        &format!("held:{id}"),
+        entry.attempt,
+        |state| record.save_held_attempt(id, state),
+    )
+    .await
+    .map_err(|error| format!("held entry {id} did not apply: {error}"))?;
     let now = jiff::Timestamp::now().as_millisecond();
     record
         .decide_held(id, HeldState::Kept, now)
         .map_err(|error| error.to_string())?;
     Ok(entry)
+}
+
+/// Applies `op`, the edit of an owner decision, once for its row (issue
+/// 315). `row` names the row, such as `held:7`. `saved` is the block state
+/// of its last attempt. `save` writes a state, or `None`, on the row.
+///
+/// The edit key names the block state, so a refused edit runs again when
+/// the block changes. This function saves the state before the apply. A
+/// retry after a crash then uses the same key, and the store replays the
+/// apply (`littleguy_core::edit_attempt`).
+///
+/// # Errors
+///
+/// Returns an error when the row is decided, or the save, the load or the
+/// apply fails.
+pub async fn apply_once(
+    store: &dyn MemoryStore,
+    scope: &MemoryScope,
+    op: MemoryOp,
+    row: &str,
+    saved: Option<u64>,
+    save: impl Fn(Option<u64>) -> Result<bool, AgentError>,
+) -> Result<MemoryBlock, AgentError> {
+    // A retry needs no load: the saved state names the key.
+    let now = match saved {
+        Some(_) => 0,
+        None => block_state(store, scope, op.block()).await?,
+    };
+    let state = edit_attempt::key_state(saved, now);
+    if saved.is_none() && !save(Some(state))? {
+        return Err(AgentError::new(
+            ErrorKind::Tool,
+            format!("{row} was decided already"),
+        ));
+    }
+    let key = EditKey::new(format!("{row}:{state:016x}"));
+    let applied = store.apply(scope, op, &key).await;
+    let outcome = match &applied {
+        Ok(_) => Outcome::Applied,
+        // The store keeps a refusal under its key and changes nothing.
+        Err(error) if error.kind() == ErrorKind::Tool => Outcome::Refused,
+        Err(_) => Outcome::Broke,
+    };
+    let kept = edit_attempt::kept_state(state, outcome);
+    if kept.is_none()
+        && let Err(error) = save(kept)
+    {
+        // A retry then replays the refusal and clears the state.
+        tracing::warn!(%error, row, "the state of a refused attempt stays");
+    }
+    applied
 }
 
 /// A hash of the entries and the limit of `block`, for an edit key that
@@ -591,7 +642,7 @@ pub async fn keep(
 /// # Errors
 ///
 /// Returns an error when the store does not load.
-pub async fn block_state(
+async fn block_state(
     store: &dyn MemoryStore,
     scope: &MemoryScope,
     block: &str,
@@ -634,5 +685,7 @@ fn waiting(record: &SqliteStores, id: i64) -> Result<HeldEntry, String> {
     }
 }
 
+#[cfg(test)]
+pub mod crash;
 #[cfg(test)]
 mod tests;

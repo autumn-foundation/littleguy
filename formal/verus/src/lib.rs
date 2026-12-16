@@ -24,6 +24,7 @@ pub mod colleague;
 pub mod compaction;
 pub mod conflict_gate;
 pub mod diary;
+pub mod edit_attempt;
 pub mod entity;
 pub mod explore;
 pub mod fact_key;

@@ -82,6 +82,9 @@ pub(super) struct Kit {
     pub(super) task_op: Option<super::task_skills::TaskOp>,
     /// The runtime of the `run_code` tool, started at start.
     pub(super) sandbox: Option<crate::sandbox::Runtime>,
+    /// The host toolchains of `[sandbox]` at start. A reload compares
+    /// them with the host now (issue #268).
+    pub(super) toolchains: crate::sandbox::ToolchainWatch,
     /// The tools of the MCP servers, started at start.
     pub(super) mcp: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
     /// The Google API of the owner.
@@ -266,6 +269,17 @@ impl Kit {
         #[cfg(not(feature = "gate"))]
         let gate = None;
         crate::recall::Filter::new(config.memory.recall_floor, gate).logged(self.stores.clone())
+    }
+
+    /// `merge`, with [`crate::sandbox::NEW_TOOLCHAIN`] when the host now
+    /// gives a different toolchain from the one at start. The sandbox
+    /// keeps the toolchains of the start (ADR 0018), so the owner must
+    /// restart (issue #268).
+    fn with_new_toolchain(&self, mut merge: Merge) -> Merge {
+        if self.toolchains.changed() {
+            merge.restart_in("sandbox", crate::sandbox::NEW_TOOLCHAIN);
+        }
+        merge
     }
 
     /// The memory store. It opens at the first call.
@@ -641,7 +655,8 @@ impl Kit {
                     settings = Some(crate::mutants::Settings {
                         projects: Arc::clone(&projects),
                         tool: Arc::new(crate::mutants::CargoMutants {
-                            sandbox: sandbox.clone(),
+                            // The arms get the host toolchains of the start.
+                            sandbox: self.toolchains.apply(sandbox),
                             secrets: config.secret_vars(),
                         }),
                     });
@@ -1224,6 +1239,14 @@ impl Daemon {
         self
     }
 
+    /// Sets the host toolchains of the start, for a test.
+    #[cfg(all(test, feature = "sandbox", target_os = "linux"))]
+    #[must_use]
+    pub fn with_toolchains(mut self, toolchains: crate::sandbox::ToolchainWatch) -> Self {
+        self.kit.toolchains = toolchains;
+        self
+    }
+
     /// Sets the config folder. A relative path of the config starts there.
     #[must_use]
     pub fn with_config_dir(mut self, dir: PathBuf) -> Self {
@@ -1306,9 +1329,10 @@ impl Daemon {
     /// brief schedule. Nothing changes then.
     pub fn reload(&mut self, next: Config) -> Result<Merge> {
         let merge = merge(&self.kit.config, next);
+        let merge = self.kit.with_new_toolchain(merge);
         if merge.is_empty() {
             if !merge.restart.is_empty() {
-                tracing::warn!(restart = ?merge.restart, "these sections apply at the next start");
+                tracing::warn!(restart = ?merge.restart, "these parts apply at the next start");
             }
             return Ok(merge);
         }

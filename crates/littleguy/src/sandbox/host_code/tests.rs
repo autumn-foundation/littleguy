@@ -26,7 +26,7 @@ fn runtime(dir: &Path) -> Arc<SandboxRuntime> {
         },
         env: RunEnv::default(),
     };
-    crate::sandbox::runtime(&config, &[]).unwrap()
+    crate::sandbox::runtime(&config, &[], &crate::sandbox::ToolchainWatch::default()).unwrap()
 }
 
 fn ctx() -> ToolContext {

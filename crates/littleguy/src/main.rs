@@ -320,10 +320,11 @@ enum Command {
     History {
         /// The id of the conversation to show.
         id: Option<i64>,
-        /// Find the turns that you wrote that hold these words, newest
+        /// Find the turns that you wrote that hold this phrase, newest
         /// first, each with the id of its conversation (ADR
-        /// `the-owner-finds-a-past-conversation`). ASCII letters match in
-        /// either case.
+        /// `the-owner-finds-a-past-conversation`). Letters match in either
+        /// case. The phrase also matches inside a word, so `number 1`
+        /// finds `number 19`.
         #[arg(long, conflicts_with = "id", value_name = "WORDS")]
         find: Option<String>,
     },
@@ -614,7 +615,7 @@ impl RefineCommand {
                 CaseCommand::List => Request::PromptCases,
                 CaseCommand::Rm { id } => Request::PromptCaseDelete { id },
             },
-            Self::Optimize => Request::PromptOptimize,
+            Self::Optimize => Request::PromptOptimize { key: None },
             Self::Runs => Request::PromptCases,
             Self::Run { id } => Request::PromptRun { id },
         })
@@ -1145,6 +1146,7 @@ struct ChatArgs {
     /// The message.
     text: String,
     /// The message id. A retry with the same id delivers the message once.
+    /// The id takes at most 121 bytes.
     #[arg(long)]
     message_id: Option<String>,
 }
@@ -2321,10 +2323,13 @@ async fn shared_extras(
     // The code of the host backend never gets a variable that the config
     // names for a secret.
     let secrets = config.secret_vars();
+    // One probe of the host toolchains serves each sandbox runtime and the
+    // reload check (issue #268).
+    let toolchains = sandbox::ToolchainWatch::start(config.sandbox.as_ref());
     let sandbox = config
         .sandbox
         .as_ref()
-        .map(|section| sandbox::runtime(section, &secrets))
+        .map(|section| sandbox::runtime(section, &secrets, &toolchains))
         .transpose()?;
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
     #[cfg(feature = "aletheia")]
@@ -2343,9 +2348,10 @@ async fn shared_extras(
         window,
         sandbox,
         #[cfg(feature = "scripts")]
-        scripts: scripts::runtime(config)?,
+        scripts: scripts::runtime(config, &toolchains)?,
         #[cfg(feature = "jobs")]
-        jobs: jobs::runtime(config)?,
+        jobs: jobs::runtime(config, &toolchains)?,
+        toolchains,
         mcp,
         #[cfg(feature = "auto-approve")]
         reviewer: build_reviewer(args, db, secret)?,
@@ -2863,7 +2869,7 @@ async fn run(cli: Cli) -> Result<bool> {
             .map_err(Into::into),
         Command::Chat(args) => {
             let request = Request::Chat {
-                message_id: args.message_id.unwrap_or_else(client::fresh_message_id),
+                message_id: client::message_key(args.message_id)?,
                 text: args.text,
             };
             ask(&socket, &request).await
@@ -3029,6 +3035,12 @@ fn history_request(id: Option<i64>, find: Option<String>) -> Request {
 fn spend_since(now_ms: i64, days: u32) -> i64 {
     now_ms.saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
 }
+
+/// The lock of the tests that read or reset the global SQL profile. Each
+/// test of this binary shares the profile, so a reset in one test clears
+/// what another test reads.
+#[cfg(test)]
+static SQL_PROFILE_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -3387,7 +3399,10 @@ mod tests {
                     id: String::from("case-1"),
                 },
             ),
-            (vec!["lg", "refine", "optimize"], Request::PromptOptimize),
+            (
+                vec!["lg", "refine", "optimize"],
+                Request::PromptOptimize { key: None },
+            ),
             (vec!["lg", "refine", "runs"], Request::PromptCases),
             (
                 vec!["lg", "refine", "run", "4"],

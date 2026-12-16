@@ -366,8 +366,19 @@ mod tests {
     #[cfg(feature = "prompts")]
     #[test]
     fn a_failed_check_waits_until_the_owner_answers() {
-        use crate::prompt_evals::{CHECK, OPTIMIZE, RunEnd};
+        use crate::prompt_evals::{CHECK, NewRun, OPTIMIZE, RunEnd};
         let stores = SqliteStores::open_in_memory().unwrap();
+        let queue = |kind, reason| {
+            let run = NewRun {
+                kind,
+                reason,
+                trials: 5,
+                margin: 100,
+                k: 3,
+                key: None,
+            };
+            stores.queue_prompt_run(&run, 1).unwrap().unwrap()
+        };
         let none = CouncilKinds::default();
         let end = |id, state| {
             let end = RunEnd {
@@ -377,20 +388,14 @@ mod tests {
             };
             assert!(stores.finish_prompt_run(id, end, 2).unwrap());
         };
-        let run = stores
-            .queue_prompt_run(OPTIMIZE, "owner", 5, 100, 3, 1)
-            .unwrap()
-            .unwrap();
+        let run = queue(OPTIMIZE, "owner");
         end(run, "no_gain");
         assert_eq!(
             stores.waiting(none).unwrap().prompts,
             0,
             "an optimize run never alerts"
         );
-        let check = stores
-            .queue_prompt_run(CHECK, "model changed", 5, 100, 3, 1)
-            .unwrap()
-            .unwrap();
+        let check = queue(CHECK, "model changed");
         assert_eq!(
             stores.waiting(none).unwrap().prompts,
             0,
@@ -401,20 +406,14 @@ mod tests {
         assert_eq!(stores.waiting(none).unwrap().total(), 1);
         stores.clear_prompt_alert().unwrap();
         assert_eq!(stores.waiting(none).unwrap().prompts, 0);
-        let again = stores
-            .queue_prompt_run(CHECK, "model changed", 5, 100, 3, 1)
-            .unwrap()
-            .unwrap();
+        let again = queue(CHECK, "model changed");
         end(again, "no_gain");
         assert_eq!(
             stores.waiting(none).unwrap().prompts,
             1,
             "a later check alerts again"
         );
-        let kept = stores
-            .queue_prompt_run(CHECK, "model changed", 5, 100, 3, 1)
-            .unwrap()
-            .unwrap();
+        let kept = queue(CHECK, "model changed");
         end(kept, "gain");
         assert_eq!(
             stores.waiting(none).unwrap().prompts,

@@ -9,7 +9,7 @@ use vstd::prelude::*;
 verus! {
 
 /// The room of the save hint. The Rust source counts it from the hint
-/// text. No proof here uses its value.
+/// text: 4220 bytes today. Each proof here holds for any value.
 pub const SAVE_HINT_ROOM: u64 = 4220;
 
 /// The bytes of `budget` that only a save hint may take.

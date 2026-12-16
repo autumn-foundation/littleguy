@@ -163,8 +163,9 @@ impl Op {
 ///
 /// The engine does not count them against its cap. So they stop at
 /// `budget`, and the daemon gives the engine a cap smaller by that budget.
-/// The blocks leave [`op_plan::SAVE_HINT_ROOM`] free, so the hint always
-/// fits after the blocks of a long op (issue 326). Each block takes from
+/// The blocks leave [`op_plan::SAVE_HINT_ROOM`] free. So the hint fits
+/// after the blocks of a long op when the budget holds that room (issue
+/// 326). Each block takes from
 /// the same room in each request, so the earlier blocks stay the same. A
 /// plan that a block showed in full shows again in one short line until it
 /// changes.
@@ -179,7 +180,7 @@ struct Spend {
 }
 
 impl Spend {
-    /// A request with `budget` bytes for its blocks.
+    /// A request with `budget` bytes for its blocks and its save hint.
     const fn new(budget: u64) -> Self {
         Self {
             budget,

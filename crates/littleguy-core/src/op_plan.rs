@@ -33,7 +33,7 @@ pub const MAX_PLAN_BYTES: usize = 4096;
 /// The blocks never enter the history, so the engine does not count them
 /// against its cap. The daemon gives the engine a cap smaller by
 /// [`budget`], and the blocks of one request stop at this share. So a
-/// request with its blocks stays under the cap of the model.
+/// request with its blocks and its hint stays under the cap of the model.
 pub const BUDGET_PERCENT: u64 = 5;
 
 /// The text of the save hint before the plan section.

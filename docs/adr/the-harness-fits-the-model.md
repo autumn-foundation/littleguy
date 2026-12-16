@@ -134,12 +134,13 @@ Built 2026-12-12, after the design merged.
   block stays in the window of the op.
 - The engine does not count the blocks, because they are not in its
   history. So with the plan on, the engine gets a smaller cap. The
-  difference is 5% of the cap of the model for the blocks, and the room
-  of the largest save hint. The blocks of one request stop at that 5%,
-  so the hint always fits after them (issue 326). A plan that a block
-  showed in full shows again in one short line, until it changes. A
-  long op then spends a few dozen bytes a round, and a request with its
-  blocks stays under the cap of the model.
+  difference has two parts: 5% of the model cap for the blocks, and the
+  room for the largest save hint. The blocks of one request stop at that
+  5%. So the hint fits after them on each cap above about 4.5 KiB
+  (issue 326). A plan that a block showed in full shows again in one
+  short line, until it changes. A long op then spends a few dozen bytes
+  a round, and a request with its blocks and its hint stays under the
+  cap of the model.
 - The wrapper keeps no state. It reads the newest valid `update_plan`
   call (also one sent through `execute_tool` of the catalog), or the plan
   section of the restored notes.

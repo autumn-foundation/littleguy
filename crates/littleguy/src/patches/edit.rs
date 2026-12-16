@@ -131,7 +131,8 @@ pub enum EditError {
 
 impl EditError {
     /// The error with `root` cut from the start of its path. A caller
-    /// that keys each file under a root names the file without it.
+    /// that keys each file under `root` uses this to name the file as the
+    /// model gave it.
     #[must_use]
     pub fn without_root(mut self, root: &str) -> Self {
         if let Self::Path { path, .. }
@@ -336,6 +337,23 @@ pub fn digest(title: &str, body: &str, base: &str, diff: &str) -> String {
 mod tests {
     use super::*;
 
+    use proptest::prelude::*;
+
+    fn base(files: &[(&str, &str)]) -> BTreeMap<String, BaseFile> {
+        files
+            .iter()
+            .map(|(path, text)| ((*path).to_owned(), Some(Ok((*text).to_owned()))))
+            .collect()
+    }
+
+    fn replace(path: &str, old: &str, new: &str) -> Edit {
+        Edit::Replace {
+            path: path.to_owned(),
+            old: old.to_owned(),
+            new: new.to_owned(),
+        }
+    }
+
     #[test]
     fn without_root_cuts_the_root_of_each_path() {
         let path = || String::from("f/a.rs");
@@ -386,22 +404,6 @@ mod tests {
         };
         assert_eq!(other.clone().without_root("f/"), other);
         assert_eq!(EditError::Empty.without_root("f/"), EditError::Empty);
-    }
-    use proptest::prelude::*;
-
-    fn base(files: &[(&str, &str)]) -> BTreeMap<String, BaseFile> {
-        files
-            .iter()
-            .map(|(path, text)| ((*path).to_owned(), Some(Ok((*text).to_owned()))))
-            .collect()
-    }
-
-    fn replace(path: &str, old: &str, new: &str) -> Edit {
-        Edit::Replace {
-            path: path.to_owned(),
-            old: old.to_owned(),
-            new: new.to_owned(),
-        }
     }
 
     #[test]

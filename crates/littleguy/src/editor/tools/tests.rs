@@ -647,7 +647,7 @@ async fn a_call_after_a_stop_waits_for_no_editor() {
 
 /// Issue 316: an editor sends the link of a mention with `%` escapes.
 #[test]
-fn a_percent_encoded_file_url_names_its_file() {
+fn a_percent_encoded_file_uri_names_its_file() {
     assert_eq!(
         relative("/w", "file:///w/my%20notes.md"),
         Ok(String::from("my notes.md"))
@@ -660,6 +660,13 @@ fn a_percent_encoded_file_url_names_its_file() {
         relative("/w x/日", "file:///w%20x/%E6%97%A5/a%20b.md"),
         Ok(String::from("a b.md"))
     );
+    assert_eq!(
+        relative(
+            "C:\\Users\\m\\My Docs",
+            "file:///C:/Users/m/My%20Docs/%E6%97%A5.md"
+        ),
+        Ok(String::from("日.md"))
+    );
 }
 
 proptest::proptest! {
@@ -668,10 +675,23 @@ proptest::proptest! {
     #[test]
     fn an_escaped_unix_file_uri_round_trips(
         rest in "x[a-z0-9 #?%()é日本_-]{0,5}[a-z0-9](/x[a-z0-9 #?%()é日本_-]{0,5}[a-z0-9]){0,2}",
+        mask in proptest::num::u64::ANY,
     ) {
+        // Each bit of `mask` picks how one byte goes: a letter or a digit
+        // may stay as it is, and an escape has upper or lower case hex.
         let escaped: String = rest
             .bytes()
-            .map(|byte| if byte == b'/' { String::from("/") } else { format!("%{byte:02X}") })
+            .enumerate()
+            .map(|(at, byte)| {
+                let bit = |shift: usize| mask >> ((at + shift) % 64) & 1 == 1;
+                if byte == b'/' || (byte.is_ascii_alphanumeric() && bit(0)) {
+                    char::from(byte).to_string()
+                } else if bit(32) {
+                    format!("%{byte:02x}")
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
             .collect();
         let uri = format!("file:///w/{escaped}");
         proptest::prop_assert_eq!(relative("/w", &uri), Ok(rest));
@@ -681,7 +701,7 @@ proptest::proptest! {
 /// Issue 316: `editor_read` and `editor_edit` take the link of a mention
 /// whole, and ask the editor for the decoded path.
 #[tokio::test]
-async fn the_tools_take_an_escaped_file_url_whole() {
+async fn the_tools_take_an_escaped_file_uri_whole() {
     let (live, rx) = attached(Some(folder(true)));
     let seen = editor(
         &live,
@@ -759,12 +779,12 @@ async fn an_edit_error_names_the_path_of_the_editor() {
     assert!(!error.contains(KERNEL_ROOT), "{error}");
 }
 
-/// Issue 316: a model may cut the link to `my%20notes.md`. When no file
+/// Issue 316: a model may cut the URI of a link to `my%20notes.md`. When no file
 /// has that name, the error gives the decoded name.
 #[tokio::test]
 async fn a_missing_escaped_path_names_its_decoded_form() {
     let (live, rx) = attached(Some(folder(true)));
-    let _seen = editor(
+    let seen = editor(
         &live,
         rx,
         vec![EditorAnswer::Missing, EditorAnswer::Missing],
@@ -784,8 +804,109 @@ async fn a_missing_escaped_path_names_its_decoded_form() {
         .to_string();
     for error in [read, edit] {
         assert!(error.contains("`my%20notes.md`"), "{error}");
-        assert!(error.contains("`my notes.md`"), "{error}");
+        assert!(error.contains("decode to `my notes.md`"), "{error}");
     }
+    // A plain path does not decode: a file name can have a `%`.
+    let plain = EditorOp::Read {
+        path: String::from("my%20notes.md"),
+        line: None,
+        limit: None,
+    };
+    assert_eq!(seen.await.unwrap(), vec![plain.clone(), plain]);
+}
+
+/// A `file:` URI decodes once in `relative`. So a missing file of a URI
+/// gets no hint, which would decode it a second time.
+#[tokio::test]
+async fn a_missing_file_uri_gets_no_second_decode() {
+    let (live, rx) = attached(Some(folder(true)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![EditorAnswer::Missing, EditorAnswer::Missing],
+    );
+    let read = tool(&live, "editor_read")
+        .execute(json!({"path": "file:///w/a%2520b.md"}), &ctx())
+        .await
+        .unwrap_err()
+        .to_string();
+    let edit = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{"path": "file:///w/a%2520b.md", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    for error in [read, edit] {
+        assert!(error.contains("`a%20b.md`"), "{error}");
+        assert!(!error.contains("decode to"), "{error}");
+    }
+    assert_eq!(seen.await.unwrap().len(), 2);
+}
+
+/// Issue 316: `create` on the URI of a mention makes the decoded file.
+/// When that file exists, the error names it with no kernel key and no
+/// hint.
+#[tokio::test]
+async fn a_create_on_an_escaped_uri_names_the_decoded_file() {
+    let (live, rx) = attached(Some(folder(true)));
+    let seen = editor(
+        &live,
+        rx,
+        vec![
+            EditorAnswer::Missing,
+            EditorAnswer::Done,
+            EditorAnswer::Text {
+                text: String::from("x"),
+            },
+        ],
+    );
+    let edit = tool(&live, "editor_edit");
+    let create = json!({"edits": [{"path": "file:///w/my%20notes.md", "create": "x"}]});
+    let out = edit.execute(create.clone(), &ctx()).await.unwrap();
+    assert_eq!(out["files"], json!(["my notes.md"]));
+    let error = edit.execute(create, &ctx()).await.unwrap_err().to_string();
+    assert!(error.contains("`my notes.md` exists"), "{error}");
+    assert!(!error.contains(KERNEL_ROOT), "{error}");
+    assert!(!error.contains("decode to"), "{error}");
+    let ops = seen.await.unwrap();
+    assert_eq!(
+        ops[1],
+        EditorOp::Write {
+            files: vec![FileWrite {
+                path: String::from("my notes.md"),
+                old: None,
+                new: String::from("x"),
+            }],
+        }
+    );
+}
+
+/// Only a missing file gets a hint. Another edit error gets none.
+#[tokio::test]
+async fn an_edit_error_that_is_not_missing_gets_no_hint() {
+    let (live, rx) = attached(Some(folder(true)));
+    let _seen = editor(
+        &live,
+        rx,
+        vec![EditorAnswer::Text {
+            text: String::from("x x"),
+        }],
+    );
+    let error = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{"path": "my%20notes.md", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("occurs 2 times in `my%20notes.md`"),
+        "{error}"
+    );
+    assert!(!error.contains("decode to"), "{error}");
 }
 
 /// A missing path with no escape, or with an escape that decodes to no
@@ -800,15 +921,22 @@ fn only_an_escape_that_names_a_path_gets_a_hint() {
         decoded_hint("/w", "my%20notes.md").as_deref(),
         Some("my notes.md")
     );
+    // On a Windows folder, the hint must be a plain Windows name.
+    assert_eq!(
+        decoded_hint("C:\\p", "my%20notes.md").as_deref(),
+        Some("my notes.md")
+    );
+    assert_eq!(decoded_hint("C:\\p", "a%3Ab.rs"), None);
+    assert_eq!(decoded_hint("C:\\p", "con%2Etxt"), None);
 }
 
 /// Issue 316: the descriptions tell the model that the link of a mention
 /// works as a path.
 #[test]
-fn the_descriptions_name_the_file_url_of_a_link() {
+fn the_descriptions_name_the_file_uri_of_a_link() {
     let live = Arc::new(Live::default());
     for name in ["editor_read", "editor_edit"] {
         let description = tool(&live, name).description().to_owned();
-        assert!(description.contains("`file:` URL"), "{name}: {description}");
+        assert!(description.contains("`file:` URI"), "{name}: {description}");
     }
 }

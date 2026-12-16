@@ -92,10 +92,7 @@ pub fn relative(cwd: &str, path: &str) -> Result<String, String> {
              relative to that folder, with no `..` and no `.git`"
         )
     };
-    let uri = path
-        .get(..5)
-        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
-        .and_then(|_| path.get(5..))
+    let uri = file_scheme(path)
         .filter(|uri| uri.starts_with('/') || (windows && drive_path(uri).is_some()));
     let full = match uri {
         Some(uri) => uri_path(uri, windows).ok_or_else(refusal)?,
@@ -233,25 +230,35 @@ fn hex(digit: u8) -> Option<u8> {
         .and_then(|value| u8::try_from(value).ok())
 }
 
-/// `error`, about no file at `path`, with a hint when the `%` escapes of
-/// `path` name another path in the folder `cwd`.
+/// The text after the `file:` scheme of `path`, in any case. `None` when
+/// `path` has no such scheme.
+fn file_scheme(path: &str) -> Option<&str> {
+    path.get(..5)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("file:"))
+        .and_then(|_| path.get(5..))
+}
+
+/// `error`, about no file at `path`, with a hint when the model `asked`
+/// for a plain path and its `%` escapes name another path in the folder
+/// `cwd`.
 ///
-/// A model may cut a `file:` URL to its tail, such as `my%20notes.md`.
+/// A model may cut a `file:` URI to its tail, such as `my%20notes.md`.
 /// The tools do not decode a plain path, because a file name can have a
-/// `%`. So the hint gives the decoded path to the model.
-fn with_hint(cwd: &str, path: &str, error: String) -> String {
-    match decoded_hint(cwd, path) {
+/// `%`. So the hint gives the decoded path to the model. A `file:` URI
+/// gets no hint, because [`relative`] decoded it already.
+fn with_hint(cwd: &str, asked: &str, path: &str, error: String) -> String {
+    match decoded_hint(cwd, path).filter(|_| file_scheme(asked).is_none()) {
         Some(hint) => format!(
-            "{error}. Its `%` escapes decode to `{hint}`. For that file, give that path or \
-             the full `file:` URL"
+            "{error}. The `%` escapes of `{path}` decode to `{hint}`. To use that file, give \
+             `{hint}` or the full `file:` URI"
         ),
         None => error,
     }
 }
 
 /// The path that the `%` escapes of `path` name in the folder `cwd`.
-/// Returns `None` when the decoded path is the same, is not UTF-8 or is
-/// not inside the folder.
+/// Returns `None` when the decoded path is the same as `path`, is not
+/// UTF-8 or is not inside the folder.
 fn decoded_hint(cwd: &str, path: &str) -> Option<String> {
     let decoded = decode(path).filter(|decoded| decoded != path)?;
     relative(cwd, &decoded).ok()
@@ -392,6 +399,7 @@ impl EditorTool {
             })),
             EditorAnswer::Missing => Err(refuse(with_hint(
                 &folder.cwd,
+                asked,
                 &path,
                 format!("there is no file `{path}`"),
             ))),
@@ -412,6 +420,7 @@ impl EditorTool {
         })?;
         // The kernel keys each file by a path under one root.
         let mut keyed = Vec::with_capacity(edits.len());
+        let asked: Vec<String> = edits.iter().map(|edit| edit.path().to_owned()).collect();
         for edit in edits {
             let path = relative(&folder.cwd, edit.path()).map_err(refuse)?;
             let path = format!("{KERNEL_ROOT}{path}");
@@ -451,8 +460,10 @@ impl EditorTool {
         let changes = edit::apply(&base, &keyed).map_err(|e| {
             let e = e.without_root(KERNEL_ROOT);
             refuse(match &e {
-                edit::EditError::Missing { path, .. } => {
-                    with_hint(&folder.cwd, path, e.to_string())
+                edit::EditError::Missing { index, path } => {
+                    // The index of an edit counts from 1.
+                    let asked = asked.get(index.wrapping_sub(1)).map_or("", String::as_str);
+                    with_hint(&folder.cwd, asked, path, e.to_string())
                 }
                 _ => e.to_string(),
             })
@@ -548,7 +559,7 @@ impl Tool for EditorTool {
         match self.which {
             Which::Read => {
                 "Read a file of the editor that sent this message, with the text that it has \
-                 not saved. `path` is relative to the folder of the editor, or the `file:` URL \
+                 not saved. `path` is relative to the folder of the editor, or the `file:` URI \
                  of a link in the message. `line` (from 1) and `limit` read a part. Works \
                  only while you answer a message from an editor."
             }
@@ -557,7 +568,7 @@ impl Tool for EditorTool {
                  replacement {path, old, new}, where `old` occurs exactly once in the file, or \
                  a new file {path, create}. The edits apply in order, all or none, and the \
                  editor shows each diff. Each path is relative to the folder of the editor, or \
-                 the `file:` URL of a link in the message. It never deletes a file. Works \
+                 the `file:` URI of a link in the message. It never deletes a file. Works \
                  only while you answer a message from an editor."
             }
             Which::Run => {

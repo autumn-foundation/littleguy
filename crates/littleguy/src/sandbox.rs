@@ -732,7 +732,8 @@ mod tests {
             "cpu_secs" => limits.cpu_secs = Some(value),
             "memory_mib" => limits.memory_mib = Some(value),
             "file_mib" => limits.file_mib = Some(value),
-            "open_files" => limits.open_files = Some(u32::try_from(value).unwrap()),
+            // A value past `u32` stays past the bound.
+            "open_files" => limits.open_files = Some(u32::try_from(value).unwrap_or(u32::MAX)),
             "output_kib" => limits.output_kib = Some(value),
             _ => panic!("no key {key}"),
         }

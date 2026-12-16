@@ -2027,7 +2027,7 @@ impl Daemon {
             | Request::PromptCasePut { .. }
             | Request::PromptCaseDelete { .. }
             | Request::PromptCaseDraft { .. }
-            | Request::PromptOptimize
+            | Request::PromptOptimize { .. }
             | Request::PromptRun { .. }) => Box::pin(self.prompt_request(request)).await,
             #[cfg(not(feature = "prompt-optimizer"))]
             Request::PromptCases => Ok(Response::Off {
@@ -2037,7 +2037,7 @@ impl Daemon {
             Request::PromptCasePut { .. }
             | Request::PromptCaseDelete { .. }
             | Request::PromptCaseDraft { .. }
-            | Request::PromptOptimize
+            | Request::PromptOptimize { .. }
             | Request::PromptRun { .. } => Ok(Response::Error {
                 message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
             }),

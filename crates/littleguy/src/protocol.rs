@@ -15,6 +15,7 @@
 //! [`Piece`] line for each piece of text while the model writes, then the
 //! response line (issue #67).
 
+use littleguy_core::MessageId;
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
@@ -270,7 +271,12 @@ pub enum Request {
         why: Option<String>,
     },
     /// Start a run of the prompt optimizer. Only the owner may.
-    PromptOptimize,
+    PromptOptimize {
+        /// The key of the request. A second request with the same key gets
+        /// the first run, also after that run ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<MessageId>,
+    },
     /// One prompt run, with its report and its trials. Only the owner may.
     PromptRun {
         /// The run.
@@ -2285,7 +2291,8 @@ pub enum Response {
         /// The checks.
         checks: Vec<littleguy_core::skill_gate::Check>,
     },
-    /// A prompt run waits.
+    /// A prompt run waits. For a retry with a key, it names the first run.
+    /// That run can be finished.
     PromptRunQueued {
         /// The run.
         id: i64,
@@ -3186,6 +3193,27 @@ mod tests {
             serde_json::json!({"kind": "decline_skill_merge", "digest": "ab12"})
         );
         assert_eq!(serde_json::from_value::<Request>(json).unwrap(), decline);
+    }
+
+    /// Issue 313: a keyed optimize request has the shape that zerg sends.
+    /// A request with no key has the old JSON shape. An empty key is not
+    /// valid.
+    #[test]
+    fn an_optimize_request_takes_a_key() {
+        let old: Request = serde_json::from_str(r#"{"kind":"prompt_optimize"}"#).unwrap();
+        assert_eq!(old, Request::PromptOptimize { key: None });
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::json!({"kind": "prompt_optimize"})
+        );
+        let keyed = Request::PromptOptimize {
+            key: Some(MessageId::new("wake-7").unwrap()),
+        };
+        let wire = serde_json::json!({"kind": "prompt_optimize", "key": "wake-7"});
+        assert_eq!(serde_json::to_value(&keyed).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), keyed);
+        let empty = serde_json::json!({"kind": "prompt_optimize", "key": ""});
+        assert!(serde_json::from_value::<Request>(empty).is_err());
     }
 
     #[test]

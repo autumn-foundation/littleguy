@@ -92,6 +92,8 @@ mod memory_health;
 mod metaskill;
 #[cfg(feature = "aletheia")]
 mod mirror;
+#[cfg(feature = "mutants")]
+mod mutants;
 #[cfg(feature = "notes")]
 mod notes;
 #[cfg(feature = "oauth")]
@@ -397,6 +399,16 @@ enum Command {
     /// Show, open or decline one patch of the assistant.
     #[command(subcommand)]
     Patch(PatchCommand),
+    /// List the mutant runs of the pushed branches: the no-gain log. With
+    /// `--open`, open the branch of a no-gain run as a draft PR anyway.
+    Mutants {
+        /// Only the runs of this project.
+        #[arg(long, conflicts_with = "open")]
+        project: Option<String>,
+        /// The run whose branch to open anyway.
+        #[arg(long)]
+        open: Option<i64>,
+    },
     /// Read the skills of the assistant.
     #[command(subcommand)]
     Skills(SkillsCommand),
@@ -630,6 +642,13 @@ enum PatchCommand {
         #[arg(long)]
         reason: Option<String>,
     },
+}
+
+/// The request of `lg mutants`: an open of the run `open`, or the log.
+fn mutants_request(project: Option<String>, open: Option<i64>) -> Request {
+    open.map_or(Request::MutantRuns { project }, |id| {
+        Request::OpenMutantBranch { id }
+    })
 }
 
 /// Runs one `lg patch` command. An open prints the diff and opens only on
@@ -2908,6 +2927,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Scripts => ask(&socket, &Request::Scripts).await,
         Command::Script(command) => script(&socket, command).await,
         Command::Patch(command) => patch(&socket, command).await,
+        Command::Mutants { project, open } => ask(&socket, &mutants_request(project, open)).await,
         Command::Ui => ask(&socket, &Request::UiLink).await,
         Command::Reload => ask(&socket, &Request::Reload).await,
         Command::New => ask(&socket, &Request::NewConversation).await,

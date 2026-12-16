@@ -70,6 +70,7 @@ struct Rig {
 
 fn rig() -> Rig {
     let config = ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.test/git"),
         tools: littleguy_core::ProjectTools::Typed,

@@ -311,6 +311,11 @@ name = "littleguy"
 integration = "github"
 repo = "autumn-foundation/littleguy"
 
+[projects.mutants]
+max_mutants = 100
+timeout_secs = 3600
+daily_runs = 10
+
 [telemetry]
 endpoint = "https://zerg.example.com/otlp"
 "#;

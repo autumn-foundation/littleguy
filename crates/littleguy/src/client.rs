@@ -534,6 +534,10 @@ pub fn render(response: &Response) -> (String, bool) {
             (render_consolidation(consolidation), true)
         }
         Response::Patches { repo, patches } => (render_patches(repo, patches), true),
+        Response::MutantRuns { runs, fired } => (render_mutant_runs(runs, *fired), true),
+        Response::MutantBranchOpened { id, url } => {
+            (format!("mutant run {id} opened the draft PR {url}"), true)
+        }
         Response::PatchOpened { id, pr, url } => {
             (format!("patch {id} is draft PR #{pr}: {url}"), true)
         }
@@ -975,6 +979,42 @@ fn render_usage(usage: Option<&littleguy_core::script_usage::Usage>) -> String {
     }
     for exit in &usage.exits {
         lines.push(format!("  exit {}: {}", exit.code, exit.meaning.trim()));
+    }
+    lines.join("\n")
+}
+
+/// The no-gain log: the count of no-gain runs, then one line per run and
+/// one line per survivor.
+fn render_mutant_runs(runs: &[crate::protocol::MutantRunEntry], fired: u32) -> String {
+    if runs.is_empty() {
+        return String::from("no mutant runs");
+    }
+    let mut lines = vec![format!("the gate found no gain {fired} times")];
+    for run in runs {
+        let head = run.head.get(..12).unwrap_or(&run.head);
+        let verdict = run.verdict.as_deref().unwrap_or(&run.state);
+        let mut line = format!(
+            "run {}: {} {} at {head}, {verdict}",
+            run.id, run.project, run.branch
+        );
+        if run.state == "done" && run.verdict.as_deref() != Some("unmeasured") {
+            let _ = write!(
+                line,
+                ", {} counted, {} gained, {} lost, {} missed",
+                run.counted, run.gained, run.lost, run.missed
+            );
+        }
+        if !run.reason.is_empty() {
+            let _ = write!(line, ", {}", run.reason);
+        }
+        if let Some(url) = &run.pr_url {
+            let by = run.opened_by.as_deref().unwrap_or("agent");
+            let _ = write!(line, ", opened by the {by}: {url}");
+        }
+        lines.push(line);
+        for survivor in &run.survivors {
+            lines.push(format!("  survives: {survivor}"));
+        }
     }
     lines.join("\n")
 }

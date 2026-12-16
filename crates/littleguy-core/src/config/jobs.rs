@@ -26,20 +26,27 @@ pub const MAX_LIMIT_MIB: u64 = 1 << 30;
 #[serde(deny_unknown_fields)]
 pub struct RunLimits {
     /// The wall clock of the run, in seconds.
+    #[schemars(range(min = 1))]
     pub timeout_secs: Option<u64>,
     /// The CPU time of the run, in seconds. With a cgroup, every process of
     /// the run shares it. Without one, each process gets it.
+    #[schemars(range(min = 1))]
     pub cpu_secs: Option<u64>,
     /// The memory of the run, in MiB.
+    #[schemars(range(min = 1, max = MAX_LIMIT_MIB))]
     pub memory_mib: Option<u64>,
     /// The size of one file that the code writes, in MiB.
+    #[schemars(range(min = 1, max = MAX_LIMIT_MIB))]
     pub file_mib: Option<u64>,
     /// The processes and threads that the code can have at one time.
+    #[schemars(range(min = 1))]
     pub processes: Option<u32>,
     /// The open files of one process.
+    #[schemars(range(min = 1))]
     pub open_files: Option<u32>,
     /// The bytes of stdout, and separately of stderr, that the outcome
     /// keeps, in KiB.
+    #[schemars(range(min = 1))]
     pub output_kib: Option<u64>,
 }
 
@@ -128,6 +135,7 @@ pub struct JobsConfig {
 #[serde(deny_unknown_fields)]
 pub(super) struct RawJobs {
     /// The most jobs that run at once, from 1 to 16.
+    #[schemars(range(min = 1, max = MAX_JOBS_RUNNING))]
     running: Option<u32>,
     /// The limits of each job. A job may ask for a shorter timeout, never a
     /// longer one. A missing key keeps the job default: one hour, four

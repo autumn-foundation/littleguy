@@ -71,12 +71,15 @@ pub(super) struct RawDisk {
     sweep: Option<bool>,
     /// The days after which a build folder that nobody used goes, from 1
     /// to 366.
+    #[schemars(range(min = 1, max = MAX_STALE_DAYS))]
     stale_days: Option<u32>,
     /// The free percent of the disk under which a sweep also removes the
     /// least recently used builds, from 1 to 90.
+    #[schemars(range(min = 1, max = 90))]
     low_free_percent: Option<u8>,
     /// The free percent at which that sweep stops, from `low_free_percent`
     /// to 95.
+    #[schemars(range(min = 1, max = 95))]
     goal_free_percent: Option<u8>,
     /// More folders to search for Rust builds, beside the project
     /// checkouts. A relative folder is relative to the config file.

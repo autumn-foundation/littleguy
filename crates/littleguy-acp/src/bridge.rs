@@ -436,6 +436,10 @@ impl<D: Daemon> Bridge<D> {
         session: &Session<D>,
         text: String,
     ) -> Result<StopReason, RpcError> {
+        // An empty prompt starts no op, so the model gets no empty turn.
+        if text.trim().is_empty() {
+            return Ok(StopReason::EndTurn);
+        }
         if commands::split(&text).is_some() {
             let response = self
                 .call(session, Request::EditorCommand { line: text })

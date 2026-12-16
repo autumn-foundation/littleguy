@@ -163,7 +163,7 @@ a new agent.
 | `initialize` | No `embeddedContext`, no images, no `loadSession`, no MCP capability and no auth method. |
 | `session/new` | The session attaches to the one conversation. It does not start it over. The session id is random. `cwd` becomes the root of the editor tools. |
 | forwarded MCP servers | Ignored, with one line on stderr. Tools come from the config of the assistant and the zerg gateway (ADR 0012 of zerg). A server on this machine is out of reach of a Sprite. |
-| `session/prompt` | A new `editor_chat` request, which streams as `chat_stream` does. The message id is the session id and the prompt number, so a retry delivers once. |
+| `session/prompt` | A new `editor_chat` request, which streams as `chat_stream` does. The message id is the session id and the prompt number, so a retry delivers once. A prompt of only white space ends its turn at once and starts no op. |
 | text block | The text of the owner. |
 | resource link | The path, in the text. |
 | embedded resource | Not offered, so the editor sends a link. The assistant reads the file with `editor_read`, which brings outside text (`untrusted_input`), so the Rule of Two holds. A text in the prompt could not carry that label. |
@@ -194,17 +194,18 @@ An op that an editor message starts gets the files of the editor:
   `allow_always`, and `[editor] run` is off by default: without it the
   tool does not exist. The bridge uses the ACP `terminal/*` methods only
   when the editor offers `terminal`, shows the terminal on the tool call,
-  kills the command after 10 minutes, and releases the terminal. The tool
-  gives the model the exit code and the end of the output, as untrusted
-  input. No shell reads `command` and `args`.
+  kills the command 8 minutes after its call, and releases the terminal.
+  The tool gives the model the exit code and the end of the output, as
+  untrusted input. No shell reads `command` and `args`.
 
 A decision from the editor streams too, as an `editor_decide` request.
 After an approval the op goes on in another drive. Without a stream, it
 would find no editor, and an `editor_edit` that a flow rule held could
 never write. A decision on a busy call is the call of another message,
-so it goes as a plain `approve` or `deny`. An editor message starts with
+so it goes as a plain `approve` or `deny`. An editor message ends with
 one line that names the folder and the tools that reach it, so the model
-knows which files are which.
+knows which files are which. The words of the owner come first, so the
+title of the conversation and a find snippet show them.
 
 The bridge checks each path again on its own machine: the real path of
 the file, or of its nearest folder that exists, lies in the real path of
@@ -229,14 +230,6 @@ as a failure that gives its size, for example "the file is too large for
 the editor link". When the daemon refuses an answer, the bridge sends one
 failure with the reason. Thus the tool fails at once and does not wait 60
 seconds.
-
-When the bridge closes its socket, the daemon closes the reader of the
-op and stops the op, as a cancel does (see "Stop"). Each editor call that
-waits fails at once with "the editor went away", and no later tool runs.
-So the loop is free soon. A bridge closes its write half after its
-request, so only a closed socket is a hang-up. Over zerg, the hook does
-the same when its HTTP client disconnects. An op whose editor went while
-the op waited in the queue starts stopped (issue 317).
 
 The editor tools sit behind the tool catalog (ADR `tools-behind-a-
 catalog`), so the frozen prefix of the cache stays the same. Outside the
@@ -337,6 +330,36 @@ The SQLite engine takes a signal only between drives, so the interrupt
 cannot reach a model turn that runs. The model may still write one more
 turn. An engine handle that stages a signal during a drive would stop the
 op before that turn. That is an engine ask (autumn-harvest#3102). lg adopts it at an upgrade.
+
+## Limits
+
+The engine gives up on a tool call after 9 minutes
+(`DEFAULT_TOOL_TIMEOUT`). The model then reads that the call failed. So
+each editor tool stops before the engine, and the bridge stops before the
+tool (issue 318):
+
+| Limit | Where | Value |
+|---|---|---|
+| `ANSWER_WAIT`: one read | tool | 1 min |
+| `EDIT_READS_WAIT`: all reads of one edit | tool | 1 min 30 s |
+| `WRITE_WAIT`: the write of an edit | tool | 7 min |
+| `RUN_WAIT`: a command | tool | 8 min 30 s |
+| `PERMISSION_LIMIT`: the owner allows an edit or a command | bridge | 4 min |
+| `WRITE_LIMIT`: from the call of a write to its first write | bridge | 5 min |
+| `RUN_LIMIT`: from the call of a command to its kill | bridge | 8 min |
+
+An edit takes at most 1.5 + 7 = 8.5 minutes. The bridge starts no write
+after `WRITE_LIMIT`. This leaves 2 minutes for the writes and the socket.
+A command takes at most 8 minutes in the bridge. This leaves 30 seconds
+to kill it and read its output. A command that the owner allows at once
+gets more time to run. Tests hold each of these sums.
+
+The editor may close while an op runs. The daemon then closes the pieces
+of the op. Each editor call that waits, and each later one, fails at once
+with "the editor went away" (issue 317). The op goes on, and its text
+lands in the conversation. The bridge closes its write side after it
+sends its request. So the daemon counts only a closed stream as a
+hang-up, not a closed write side.
 
 ## A fresh assistant
 

@@ -640,6 +640,58 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
     }
 }
 
+/// Issue 317: the bridge closes its write side after it sends its request,
+/// and it continues to read. That is not a hang-up. When the bridge goes,
+/// its reader goes too. So each editor call of the op ends at once.
+#[tokio::test]
+async fn a_bridge_that_goes_takes_its_reader_with_it() {
+    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let (_read, mut write) = ours.into_split();
+    let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
+    let (reply, answer) = oneshot::channel();
+    let relayed = tokio::spawn(async move { relay(answer, taken, &mut write).await });
+    let (their_read, their_write) = theirs.into_split();
+    drop(their_write);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pieces.is_closed(), "a closed write side is no hang-up");
+    drop(their_read);
+    tokio::time::timeout(Duration::from_secs(5), pieces.closed())
+        .await
+        .expect("the reader goes with the bridge");
+    reply.send(Response::Answered).unwrap();
+    let relayed = tokio::time::timeout(Duration::from_secs(5), relayed)
+        .await
+        .expect("the relay ends with the answer")
+        .unwrap();
+    assert!(
+        matches!(relayed, Ok(Response::Answered)),
+        "a hang-up keeps the answer: {relayed:?}"
+    );
+}
+
+/// A piece that the relay cannot write closes the pieces of the op too.
+#[tokio::test]
+async fn a_failed_write_takes_the_reader_with_it() {
+    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let (_read, mut write) = ours.into_split();
+    drop(theirs);
+    let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
+    pieces
+        .send(live::Piece::Text(String::from("hi")))
+        .await
+        .unwrap();
+    let (reply, answer) = oneshot::channel();
+    let relayed = tokio::spawn(async move { relay(answer, taken, &mut write).await });
+    tokio::time::timeout(Duration::from_secs(5), pieces.closed())
+        .await
+        .expect("the reader goes");
+    reply.send(Response::Answered).unwrap();
+    assert!(
+        relayed.await.unwrap().is_err(),
+        "a failed write is an error"
+    );
+}
+
 /// Calls one editor tool once, then answers.
 #[derive(Debug)]
 struct OneCall {
@@ -1067,10 +1119,9 @@ async fn the_daemon_reads_64_kib_of_a_line_of_another_caller() {
     );
 }
 
-/// Issue 317: the bridge dies while an editor call waits, as when the
-/// owner closes the editor. The op stops as at a cancel: the call fails
-/// at once, and no later tool runs. The next message of any channel does
-/// not wait for the op.
+/// Issue 317, end to end: the bridge dies while an editor call waits, as
+/// when the owner closes the editor. The call and the next one fail at
+/// once. So the next message of any channel does not wait for the op.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -1145,13 +1196,13 @@ async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
     let results = model.results.lock().unwrap().clone();
     assert_eq!(results.len(), 2, "{results:?} {seen:?}");
     for result in &results {
-        assert!(result.contains("Call no more tools"), "{result}");
+        assert!(result.contains("the editor went away"), "{result}");
     }
 }
 
 /// Issue 317, over zerg: the hook streams the pieces of a handle. When the
-/// HTTP client disconnects, the hook drops the receiver. The op then stops
-/// as at a cancel.
+/// HTTP client disconnects, the hook drops the receiver. Each editor call
+/// of the op then fails at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -1215,6 +1266,6 @@ async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
     let results = model.results.lock().unwrap().clone();
     assert_eq!(results.len(), 2, "{results:?}");
     for result in &results {
-        assert!(result.contains("Call no more tools"), "{result}");
+        assert!(result.contains("the editor went away"), "{result}");
     }
 }

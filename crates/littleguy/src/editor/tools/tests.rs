@@ -251,14 +251,33 @@ fn the_tools_read_and_write_with_outside_text() {
     }
 }
 
+/// The taps of the op of a chat message that no editor sent.
+fn chat() -> (Arc<Live>, mpsc::Receiver<Piece>) {
+    let live = Arc::new(Live::default());
+    let (tx, rx) = mpsc::channel(8);
+    live.watch("m-1", tx);
+    live.begin("m-1");
+    live.expect("r");
+    (live, rx)
+}
+
 #[tokio::test]
 async fn outside_an_editor_op_no_tool_reaches_a_file() {
-    for folder in [None, Some(folder(true))] {
-        let (live, _rx) = attached(folder.clone());
-        if folder.is_some() {
-            // A tick is another run than the op of the editor message.
-            live.expect("tick");
-        }
+    for case in ["chat", "no reader", "tick"] {
+        let (live, _rx) = match case {
+            "chat" => chat(),
+            "no reader" => {
+                let (live, rx) = chat();
+                live.forget("m-1");
+                (live, rx)
+            }
+            _ => {
+                let (live, rx) = attached(Some(folder(true)));
+                // A tick is another run than the op of the editor message.
+                live.expect("tick");
+                (live, rx)
+            }
+        };
         let error = tool(&live, "editor_read")
             .execute(json!({"path": "a.rs"}), &ctx())
             .await
@@ -571,7 +590,7 @@ async fn a_command_fails_without_a_terminal_a_command_or_the_owner() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_outside_an_editor_op_fails() {
-    let (live, _rx) = attached(None);
+    let (live, _rx) = chat();
     let error = tool(&live, "editor_run")
         .execute(json!({"command": "ls"}), &ctx())
         .await
@@ -588,17 +607,22 @@ async fn a_command_outside_an_editor_op_fails() {
 /// after the tool gave up on it.
 #[test]
 fn an_edit_waits_longer_than_its_permission_prompt() {
-    assert!(littleguy_acp::files::PERMISSION_LIMIT < WRITE_WAIT);
+    use littleguy_acp::files::{PERMISSION_LIMIT, WRITE_LIMIT};
+    assert!(PERMISSION_LIMIT < WRITE_LIMIT);
+    // The writes and the socket get the rest: 1 minute or more.
+    assert!(WRITE_LIMIT + std::time::Duration::from_mins(1) <= WRITE_WAIT);
     assert!(ANSWER_WAIT < WRITE_WAIT);
 }
 
 /// The bridge bounds the permission prompt and the run of a command by
-/// less than the wait of the tool together, so an allowed command never
-/// runs after the tool gave up on it.
+/// one limit from the call. That limit is less than the wait of the tool,
+/// so an allowed command never runs after the tool gave up on it.
 #[test]
 fn a_command_waits_longer_than_its_prompt_and_its_run() {
-    let bridge = littleguy_acp::files::PERMISSION_LIMIT + littleguy_acp::files::RUN_LIMIT;
-    assert!(bridge < RUN_WAIT);
+    use littleguy_acp::files::{PERMISSION_LIMIT, RUN_LIMIT};
+    assert!(PERMISSION_LIMIT < RUN_LIMIT);
+    // The kill, the output and the release get the rest: 30 s or more.
+    assert!(RUN_LIMIT + std::time::Duration::from_secs(30) <= RUN_WAIT);
 }
 
 /// An editor that lends only its terminals reaches no files.
@@ -648,94 +672,150 @@ async fn a_call_after_a_stop_waits_for_no_editor() {
     live.forget("m-1");
 }
 
-/// An editor that answers each call with the next of `answers`. When its
-/// answers end, it closes at the next call, like an editor that its owner
-/// closes while a call waits.
-fn closing(
-    live: &Arc<Live>,
-    mut rx: mpsc::Receiver<Piece>,
-    answers: Vec<EditorAnswer>,
-) -> tokio::task::JoinHandle<()> {
-    let live = Arc::clone(live);
-    tokio::spawn(async move {
-        let mut answers = answers.into_iter();
+/// Issue 317: the editor goes while a call waits for its answer. The call
+/// ends at once, and it does not wait out `ANSWER_WAIT`.
+#[tokio::test]
+async fn a_call_ends_at_once_when_the_editor_goes() {
+    let (live, mut rx) = attached(Some(folder(true)));
+    let gone = tokio::spawn(async move {
         while let Some(piece) = rx.recv().await {
-            if let Piece::EditorCall(call) = piece {
-                let Some(answer) = answers.next() else {
-                    return;
-                };
-                assert!(live.answer(&call.call, answer));
+            if matches!(piece, Piece::EditorCall(_)) {
+                // The reader goes with the call open.
+                return;
             }
         }
-    })
+    });
+    let read = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tool(&live, "editor_read").execute(json!({"path": "a.rs"}), &ctx()),
+    )
+    .await
+    .expect("the read ends at once");
+    gone.await.unwrap();
+    let error = read.unwrap_err();
+    assert!(error.to_string().contains("went away"), "{error}");
+    live.forget("m-1");
 }
 
-/// Issue 317: the editor closes while a call waits. The call fails at
-/// once, and so does each later call. No call waits for its full wait.
-/// The edit reads its file, then the editor closes while the write waits
-/// for the permission of the owner (scenario C).
-#[tokio::test(start_paused = true)]
-async fn each_call_ends_at_once_when_the_editor_closes() {
-    let unsaved = || EditorAnswer::Text {
-        text: String::from("x"),
-    };
-    let calls = [
-        ("editor_read", json!({"path": "a.rs"}), vec![]),
-        (
-            "editor_edit",
-            json!({"edits": [{"path": "a.rs", "old": "x", "new": "y"}]}),
-            vec![unsaved()],
-        ),
-        ("editor_run", json!({"command": "ls"}), vec![]),
-    ];
-    for (name, input, answers) in calls {
-        let (live, rx) = attached(Some(folder(true)));
-        let editor = closing(&live, rx, answers);
-        let started = tokio::time::Instant::now();
-        let error = tool(&live, name)
-            .execute(input.clone(), &ctx())
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains(GONE), "{name}: {error}");
-        assert!(live.stopped("r"), "{name}: the op stops as at a cancel");
-        let error = tool(&live, name).execute(input, &ctx()).await.unwrap_err();
-        assert!(error.to_string().contains(GONE), "{name}, later: {error}");
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{name} waited {:?}",
-            started.elapsed()
-        );
-        editor.await.unwrap();
-        live.forget("m-1");
-    }
+/// Issue 318: the engine gives up on a tool call after
+/// `DEFAULT_TOOL_TIMEOUT`. Each editor tool gives up first, so the bridge
+/// never acts after the model heard that the call failed.
+#[test]
+fn each_editor_tool_gives_up_before_the_engine() {
+    let engine = autumn_harvest_agent::harness::DEFAULT_TOOL_TIMEOUT;
+    // An edit reads each file within one `EDIT_READS_WAIT`, then writes.
+    assert!(EDIT_READS_WAIT + WRITE_WAIT < engine);
+    assert!(ANSWER_WAIT <= EDIT_READS_WAIT);
+    assert!(RUN_WAIT < engine);
 }
 
-/// An answer that is ready wins over a reader that closes at once after
-/// it. With no bias, the select takes either one. So the test runs many
-/// times, and a lost bias fails it almost each time.
+/// Issue 318: the reads of one edit share one `EDIT_READS_WAIT`, so the edit
+/// keeps its whole `WRITE_WAIT` within the cap of the engine.
 #[tokio::test(start_paused = true)]
-async fn an_answer_that_came_wins_over_a_reader_that_closed() {
-    for _ in 0..32 {
-        let (live, mut rx) = attached(Some(folder(true)));
-        let editor = {
-            let live = Arc::clone(&live);
-            tokio::spawn(async move {
-                while let Some(piece) = rx.recv().await {
-                    if let Piece::EditorCall(call) = piece {
-                        assert!(live.answer(&call.call, EditorAnswer::Missing));
-                        return;
-                    }
+async fn the_reads_of_an_edit_share_one_wait() {
+    let (live, mut rx) = attached(Some(folder(true)));
+    let slow = Arc::clone(&live);
+    let calls = tokio::spawn(async move {
+        let mut calls = 0;
+        while let Some(piece) = rx.recv().await {
+            if let Piece::EditorCall(call) = piece {
+                calls += 1;
+                tokio::time::sleep(EDIT_READS_WAIT * 2 / 3).await;
+                slow.answer(
+                    &call.call,
+                    EditorAnswer::Text {
+                        text: String::from("x\n"),
+                    },
+                );
+            }
+        }
+        calls
+    });
+    let edits = json!({"edits": [
+        {"path": "a.rs", "old": "x", "new": "y"},
+        {"path": "b.rs", "old": "x", "new": "y"},
+    ]});
+    let start = tokio::time::Instant::now();
+    let error = tool(&live, "editor_edit")
+        .execute(edits, &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("did not answer"), "{error}");
+    // The second read ends with the shared wait, not with a wait of its own.
+    let took = start.elapsed();
+    assert!(
+        (EDIT_READS_WAIT..EDIT_READS_WAIT + std::time::Duration::from_secs(1)).contains(&took),
+        "{took:?}"
+    );
+    live.forget("m-1");
+    assert_eq!(calls.await.unwrap(), 2, "both files were read");
+}
+
+/// The answer counts first. An edit that landed does not read as a call
+/// whose editor went, also when the reader goes right after the answer.
+#[tokio::test]
+async fn an_answer_counts_over_a_reader_that_went_after_it() {
+    let (live, mut rx) = attached(Some(folder(true)));
+    let answers = Arc::clone(&live);
+    tokio::spawn(async move {
+        if let Some(Piece::EditorCall(call)) = rx.recv().await {
+            assert!(answers.answer(
+                &call.call,
+                EditorAnswer::Text {
+                    text: String::from("x"),
                 }
-            })
-        };
-        let error = tool(&live, "editor_read")
-            .execute(json!({"path": "a.rs"}), &ctx())
+            ));
+        }
+        // The reader goes here, after the answer.
+    });
+    let out = tool(&live, "editor_read")
+        .execute(json!({"path": "a.rs"}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(out["text"], "x");
+    live.forget("m-1");
+}
+
+/// The kernel keys each path under a root. An error names the path that
+/// the model gave, not the key.
+#[tokio::test]
+async fn an_edit_error_names_the_path_of_the_model() {
+    let (live, rx) = attached(Some(folder(true)));
+    let _seen = editor(
+        &live,
+        rx,
+        vec![EditorAnswer::Text {
+            text: String::from("x\nx\n"),
+        }],
+    );
+    let error = tool(&live, "editor_edit")
+        .execute(
+            json!({"edits": [{"path": "src/a.rs", "old": "x", "new": "y"}]}),
+            &ctx(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("`src/a.rs`"), "{error}");
+    assert!(!error.contains(KERNEL_ROOT), "{error}");
+    live.forget("m-1");
+}
+
+/// An editor that lends no folder still sent the message. So a tool says
+/// what the editor does not lend, not that no editor is attached.
+#[tokio::test]
+async fn an_editor_that_lends_nothing_says_so() {
+    let (live, _rx) = attached(None);
+    for name in ["editor_read", "editor_edit", "editor_run"] {
+        let error = tool(&live, name)
+            .execute(json!({"path": "a.rs", "command": "ls"}), &ctx())
             .await
-            .unwrap_err();
-        assert!(error.to_string().contains("no file `a.rs`"), "{error}");
-        editor.await.unwrap();
-        live.forget("m-1");
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(LENDS_NOTHING), "{name}: {error}");
+        assert!(!error.contains(NO_EDITOR), "{name}: {error}");
     }
+    live.forget("m-1");
 }
 
 /// Issue 316: an editor sends the link of a mention with `%` escapes.

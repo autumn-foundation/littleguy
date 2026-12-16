@@ -862,7 +862,7 @@ async fn plans_off_after_a_reload_leaves_the_booked_wakes_alone() {
     // Plans off: the heartbeat takes the timer.
     write(&file, &format!("{beat}[tools]\nplans = false\n"));
     let answer = daemon.handle_request(UID, Request::Reload).await;
-    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
     daemon.tick().await.unwrap();
     assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Heartbeat));
 
@@ -897,7 +897,7 @@ async fn plans_off_after_a_reload_leaves_the_booked_wakes_alone() {
     // Plans on again: the wake that waits arms the timer.
     write(&file, beat);
     let answer = daemon.handle_request(UID, Request::Reload).await;
-    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
     daemon.tick().await.unwrap();
     assert_eq!(armed(&daemon).map(|(_, kind)| kind), Some(Kind::Followup));
 }
@@ -931,7 +931,7 @@ async fn plans_off_with_nothing_else_planned_stops_the_timer() {
 
     write(&file, &format!("{quiet}[tools]\nplans = false\n"));
     let answer = daemon.handle_request(UID, Request::Reload).await;
-    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
     daemon.tick().await.unwrap();
     assert_eq!(daemon.wake.as_ref().and_then(Wake::armed_at), None);
     assert_eq!(daemon.next_wake_ms(), None, "the timer stops");

@@ -116,6 +116,32 @@ async fn a_bad_input_is_a_tool_error() {
     assert_eq!(denied.kind(), ErrorKind::Tool, "{denied:?}");
 }
 
+// Regression: an empty call got "missing field `runtime`", and coder
+// agents sent the same empty call again tick after tick. The error now
+// says what the call needs, why it came empty and what to do instead.
+#[tokio::test]
+async fn an_empty_call_says_what_it_needs_and_why_it_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = HostCode::new(runtime(dir.path()), dir.path());
+    for (input, missing) in [
+        (json!({}), "`runtime` and `code`"),
+        (json!(null), "`runtime` and `code`"),
+        (json!({"code": "ls"}), "`runtime`"),
+        (json!({"runtime": "sh"}), "`code`"),
+        (json!({"runtime": "sh", "code": "  "}), "`code`"),
+        (json!({"runtime": " ", "code": "ls"}), "`runtime`"),
+    ] {
+        let error = tool.execute(input.clone(), &ctx()).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Tool, "{input}");
+        let text = error.message();
+        for part in [missing, "sh", "cut", "Do not send", "shorter"] {
+            assert!(text.contains(part), "{input}: {part}: {text}");
+        }
+    }
+    // Nothing ran, so the work folder holds no file.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn a_signal_or_a_timeout_has_no_exit_code() {
     let outcome = |status| SandboxOutcome {

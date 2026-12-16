@@ -1278,3 +1278,145 @@ async fn a_stalled_stop_does_not_hold_the_cancel() {
     assert_eq!(done["result"]["stopReason"], "cancelled");
     assert!(matches!(script.seen()[1], Request::EditorStop { .. }));
 }
+
+/// Issue #305: an answer too large for the link goes as a failure with a
+/// clear message. The daemon refuses the failure here, and the bridge does
+/// not send it again.
+#[tokio::test]
+async fn an_answer_too_large_for_the_link_goes_as_a_failure() {
+    use crate::wire::{EditorAnswer, EditorOp, MAX_ANSWER_BYTES};
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Read {
+                path: String::from("big.txt"),
+                line: None,
+                limit: None,
+            }),
+            Line::Response(reply("Too big.")),
+        ])
+        .call(Response::Error {
+            message: String::from("no editor call `e-0` waits for an answer"),
+        });
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read big.txt").await;
+    let read = editor.asked("fs/read_text_file").await;
+    let text = "x".repeat(MAX_ANSWER_BYTES);
+    editor.answer(&read, json!({"content": text})).await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    let answers = answers(&script);
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(
+        matches!(&answers[0], EditorAnswer::Failed { message } if message.contains("too large for the editor link")),
+        "{answers:?}"
+    );
+}
+
+/// Issue #305: when the assistant refuses an answer, the call gets one
+/// failure with the reason. A refused failure gets no second try.
+#[tokio::test]
+async fn a_refused_answer_fails_the_call_once_with_the_reason() {
+    use crate::wire::{EditorAnswer, EditorOp};
+    let dir = tempfile::tempdir().unwrap();
+    let refused = || Response::Error {
+        message: String::from("the request is longer than 65536 bytes"),
+    };
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Read {
+                path: String::from("a.txt"),
+                line: None,
+                limit: None,
+            }),
+            Line::Response(reply("Refused.")),
+        ])
+        .call(refused())
+        .call(refused());
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read a.txt").await;
+    let read = editor.asked("fs/read_text_file").await;
+    editor.answer(&read, json!({"content": "text"})).await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    let answers = answers(&script);
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert_eq!(
+        answers[0],
+        EditorAnswer::Text {
+            text: String::from("text")
+        }
+    );
+    assert!(
+        matches!(&answers[1], EditorAnswer::Failed { message } if message.contains("the request is longer than 65536 bytes")),
+        "{answers:?}"
+    );
+}
+
+/// Issue #305: when the send of an answer fails, the call gets one failure
+/// with the reason, cut to a short length.
+#[tokio::test]
+async fn a_lost_answer_fails_the_call_with_a_short_reason() {
+    use crate::wire::{EditorAnswer, EditorOp};
+    let dir = tempfile::tempdir().unwrap();
+    let page = format!("zerg answered 413: {}", "<p>too big</p>".repeat(1_000));
+    let script = Script::default()
+        .stream(vec![
+            editor_call(EditorOp::Read {
+                path: String::from("a.txt"),
+                line: None,
+                limit: None,
+            }),
+            Line::Response(reply("Lost.")),
+        ])
+        .call(Response::Error { message: page })
+        .call(Response::Answered);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read a.txt").await;
+    let read = editor.asked("fs/read_text_file").await;
+    editor.answer(&read, json!({"content": "text"})).await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    let answers = answers(&script);
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    match &answers[1] {
+        EditorAnswer::Failed { message } => {
+            assert!(message.contains("zerg answered 413"), "{message}");
+            assert!(message.chars().count() < 1_100, "{}", message.len());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Issue #305: a send that fails on the way gets one failure too. When
+/// that send fails as well, the prompt ends with the error.
+#[tokio::test]
+async fn a_failed_send_of_an_answer_tries_one_failure() {
+    use crate::wire::{EditorAnswer, EditorOp};
+    let dir = tempfile::tempdir().unwrap();
+    // No call has a scripted answer, so each send fails on the way.
+    let script = Script::default().stream(vec![
+        editor_call(EditorOp::Read {
+            path: String::from("a.txt"),
+            line: None,
+            limit: None,
+        }),
+        Line::Response(reply("Read.")),
+    ]);
+    let mut editor = start(script.clone());
+    let session = editor.session_in(dir.path()).await;
+    let id = editor.prompt(&session, "read a.txt").await;
+    let read = editor.asked("fs/read_text_file").await;
+    editor.answer(&read, json!({"content": "text"})).await;
+    let (done, _) = editor.until(id).await;
+    assert!(done.get("error").is_some(), "{done}");
+    let answers = answers(&script);
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert!(
+        matches!(&answers[1], EditorAnswer::Failed { message } if message.contains("no scripted answer")),
+        "{answers:?}"
+    );
+}

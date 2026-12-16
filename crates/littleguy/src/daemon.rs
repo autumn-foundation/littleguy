@@ -35,8 +35,8 @@ use jiff::Timestamp;
 use littleguy_channels::{DmMessage, Service};
 use littleguy_core::{
     ASSISTANT_KIND, ChannelId, ChannelRule, Config, Inbound, MessageId, PairingCode, Pending,
-    PendingPairings, Route, Routing, SenderId, discord_sender, pairing::PAIRING_TTL_SECS, route,
-    slack_sender,
+    PendingPairings, Route, Routing, SenderId, discord_sender, pairing::PAIRING_TTL_SECS,
+    request_size, route, slack_sender,
 };
 use littleguy_stores::SqliteStores;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -52,7 +52,7 @@ use crate::chats::Chats;
 use crate::oauth::Connections;
 use crate::pairs::{Entry, PairStore};
 use crate::protocol::{
-    MAX_REQUEST_BYTES, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
+    PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long, too_long_for,
 };
 use crate::wake::Wake;
 
@@ -1441,6 +1441,10 @@ impl Daemon {
             projects_base: None,
             #[cfg(feature = "projects")]
             projects_dir: crate::projects::Dir::default(),
+            #[cfg(feature = "mutants")]
+            projects: None,
+            #[cfg(feature = "mutants")]
+            mutants: crate::mutants::Link::default(),
             #[cfg(feature = "scripts")]
             scripts_runtime: extras.scripts,
             #[cfg(feature = "scripts")]
@@ -1984,6 +1988,13 @@ impl Daemon {
             | Request::SetMetaskill { .. }
             | Request::DecideMetaskillEdit { .. }
             | Request::CompareSkillModes) => Box::pin(self.skills_request(request)).await,
+            request @ (Request::MutantRuns { .. } | Request::OpenMutantBranch { .. }) => {
+                #[cfg(feature = "mutants")]
+                let response = self.mutants_request(request).await;
+                #[cfg(not(feature = "mutants"))]
+                let response = Ok(mutants::off(&request));
+                response
+            }
             request @ (Request::Patches
             | Request::OpenPatch { .. }
             | Request::DeclinePatch { .. }) => self.patches_request(request).await,
@@ -2827,7 +2838,7 @@ impl Daemon {
         // A tick ran: the booked wakes up to its time are done, and the
         // tick log gets a row.
         #[cfg(any(feature = "followups", feature = "self-debug"))]
-        if let Some((due, kind)) = wake.ran(now, ticks)
+        if let Some((due, kind, booked)) = wake.ran(now, ticks)
             && let Some(stores) = self.kit.stores.as_ref()
         {
             // The reflection ran, so its pass waits no more. The precheck
@@ -2836,15 +2847,26 @@ impl Daemon {
             if kind == crate::wake::Kind::Reflection {
                 self.kit.pending_pass.take();
             }
+            // A tick ends the booked wakes only when its arm held one. A
+            // reload can change `[tools] plans` while the tick runs, so the
+            // arm decides, not the config.
             #[cfg(feature = "followups")]
-            let finished = {
-                let finished = stores.finish_wakes(due.as_millisecond())?;
-                wake.set_followup(next_wake(stores)?, now);
-                finished
+            let finished = if booked {
+                stores.finish_wakes(due.as_millisecond())?
+            } else {
+                0
             };
+            // The plan holds a booked wake only with plans on.
+            #[cfg(feature = "followups")]
+            if self.kit.config.tools.plans {
+                wake.set_followup(next_wake(stores)?, now);
+            }
             // With no booked wakes, a tick ends none.
             #[cfg(not(feature = "followups"))]
-            let finished = 0;
+            let finished = {
+                let _ = booked;
+                0
+            };
             #[cfg(feature = "self-debug")]
             {
                 #[cfg(feature = "heartbeat")]
@@ -2943,6 +2965,8 @@ impl Daemon {
 
     /// Reads the next booked wake into the plan, when a wake tool changed
     /// the wakes, a reload made a new plan, or the daemon just started.
+    /// With `[tools] plans` off, the plan holds no booked wake. The wakes
+    /// stay in the store until the owner turns plans on again.
     ///
     /// # Errors
     ///
@@ -2956,15 +2980,15 @@ impl Daemon {
         {
             return Ok(());
         }
-        let Some(stores) = self
+        let next = match self
             .kit
             .stores
             .as_ref()
             .filter(|_| self.kit.config.tools.plans)
-        else {
-            return Ok(());
+        {
+            Some(stores) => next_wake(stores)?,
+            None => None,
         };
-        let next = next_wake(stores)?;
         if next.is_none() && self.wake.is_none() {
             return Ok(());
         }
@@ -4585,6 +4609,8 @@ async fn serve(
     tasks.extend(daemon.start_skill_evals());
     #[cfg(feature = "prompt-optimizer")]
     tasks.extend(daemon.start_prompt_evals());
+    #[cfg(feature = "mutants")]
+    tasks.extend(daemon.start_mutants());
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
@@ -4996,8 +5022,11 @@ async fn serve_connection(
         };
         return write_line(&mut write, &refused).await;
     }
-    let limit = u64::try_from(MAX_REQUEST_BYTES).unwrap_or(u64::MAX);
-    let mut reader = BufReader::new(read.take(limit + 1));
+    // Only the owner sends an editor answer, which can hold a whole file
+    // (issue #305). So only the owner gets the larger read limit.
+    let owner = sends_answers(reads, uid);
+    let limit = request_size::read_limit(owner);
+    let mut reader = BufReader::new(read.take(u64::try_from(limit).unwrap_or(u64::MAX) + 1));
     // The line is bytes, not text. The cap can cut a character in two, and
     // a caller can send bytes that are not UTF-8. Each one gets an answer.
     let mut line = Vec::new();
@@ -5005,12 +5034,11 @@ async fn serve_connection(
         .read_until(b'\n', &mut line)
         .await
         .context("reading the request")?;
-    let response = if line.len() > MAX_REQUEST_BYTES {
-        Response::Error {
-            message: too_long(),
-        }
-    } else {
-        match serde_json::from_slice::<Request>(&line) {
+    // A line above the read limit is cut, so it is not parsed.
+    let parsed = (line.len() <= limit).then(|| serde_json::from_slice::<Request>(&line));
+    let answer = matches!(parsed, Some(Ok(ref request)) if is_editor_answer(request));
+    let response = match parsed {
+        Some(parsed) if request_size::admits(line.len(), owner, answer) => match parsed {
             Ok(Request::ChatStream { message_id, text }) => {
                 let request = Request::Chat {
                     message_id: message_id.clone(),
@@ -5077,9 +5105,43 @@ async fn serve_connection(
             Err(error) => Response::Error {
                 message: format!("the request is not valid: {error}"),
             },
-        }
+        },
+        // The text gives the limit that the line broke.
+        None => Response::Error {
+            message: too_long_for(limit),
+        },
+        Some(_) => Response::Error {
+            message: too_long(),
+        },
     };
     write_line(&mut write, &response).await
+}
+
+/// Whether `uid` may send an `editor_answer`: the owner. Before the first
+/// view, no caller may.
+#[cfg(feature = "acp")]
+fn sends_answers(reads: &Reads, uid: u32) -> bool {
+    reads.owner_uid() == Some(uid)
+}
+
+/// A build without `acp` takes no `editor_answer`.
+#[cfg(not(feature = "acp"))]
+const fn sends_answers(_reads: &Reads, _uid: u32) -> bool {
+    false
+}
+
+/// Whether `request` is an `editor_answer`, which may pass the small
+/// limit of a request line.
+const fn is_editor_answer(request: &Request) -> bool {
+    #[cfg(feature = "acp")]
+    {
+        matches!(request, Request::EditorAnswer { .. })
+    }
+    #[cfg(not(feature = "acp"))]
+    {
+        let _ = request;
+        false
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -5124,6 +5186,7 @@ mod one_shot;
 #[cfg(feature = "skills")]
 mod task_skills;
 pub use reads::Reads;
+mod mutants;
 mod patches;
 #[cfg(feature = "plans")]
 mod plans;
@@ -5286,6 +5349,7 @@ mod tests {
     use littleguy_models::OfflineModel;
 
     use super::*;
+    use crate::protocol::MAX_REQUEST_BYTES;
 
     const UID: u32 = 1000;
 
@@ -6248,7 +6312,9 @@ mod tests {
             let wait = crate::client::DAEMON_START_WAIT;
             // Issue #126: the daemon answers and closes before it reads a
             // large line. The client still gets the reason.
-            let huge = crate::client::exchange(&socket, &vec![b'x'; 1 << 20], wait).await;
+            // The line passes the read limit of the owner too (issue #305).
+            let huge_len = littleguy_core::request_size::MAX_ANSWER_BYTES + (1 << 20);
+            let huge = crate::client::exchange(&socket, &vec![b'x'; huge_len], wait).await;
             // The cap cuts a character in two. The daemon still answers.
             let mut cut = vec![b'x'; MAX_REQUEST_BYTES];
             cut.extend("é".repeat(1 << 18).bytes());
@@ -6282,7 +6348,16 @@ mod tests {
             "{too_long:?}"
         );
         let too_long = Ok(too_long);
-        assert_eq!(huge.map_err(|e| format!("{e:#}")), too_long, "a huge line");
+        // Only a build with `acp` gives the owner the large read limit.
+        let read_limit = littleguy_core::request_size::read_limit(cfg!(feature = "acp"));
+        let above_read = Ok(Response::Error {
+            message: crate::protocol::too_long_for(read_limit),
+        });
+        assert_eq!(
+            huge.map_err(|e| format!("{e:#}")),
+            above_read,
+            "a huge line"
+        );
         assert_eq!(
             cut.map_err(|e| format!("{e:#}")),
             too_long,
@@ -11753,6 +11828,8 @@ mod tests {
     // follow-ups.
     #[cfg(all(feature = "jobs", feature = "scripts", feature = "followups"))]
     mod jobs;
+    #[cfg(feature = "mutants")]
+    mod mutants;
     mod one_shot;
     #[cfg(feature = "patches")]
     mod patches;

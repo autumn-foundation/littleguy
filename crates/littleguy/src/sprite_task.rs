@@ -709,6 +709,11 @@ mod tests {
             2,
             "the skill eval loop and the prompt run loop hold each pass",
         ),
+        (
+            "littleguy/src/mutants.rs",
+            1,
+            "the mutant gate loop holds each pass",
+        ),
         ("littleguy/src/runlog.rs", 1, "the fetch write holds itself"),
         (
             "littleguy/src/oauth.rs",

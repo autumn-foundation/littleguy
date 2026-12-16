@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 65] = [
+pub const ALL: [Feature; 66] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -281,6 +281,10 @@ pub const ALL: [Feature; 65] = [
         on: cfg!(feature = "projects"),
     },
     Feature {
+        name: "mutants",
+        on: cfg!(feature = "mutants"),
+    },
+    Feature {
         name: "durability",
         on: cfg!(feature = "durability"),
     },
@@ -339,6 +343,14 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         (config.api.is_some(), "[api]", "api"),
         (config.patches.is_some(), "[patches]", "patches"),
         (config.projects.is_some(), "[projects]", "projects"),
+        (
+            config
+                .projects
+                .as_ref()
+                .is_some_and(|section| section.mutants.set),
+            "[projects.mutants]",
+            "mutants",
+        ),
         (config.editor.is_some(), "[editor]", "acp"),
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
@@ -653,6 +665,28 @@ mod tests {
                 assert!(error.contains(section), "{error}");
                 assert!(error.contains(&format!("`{feature}`")), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn the_mutant_gate_section_needs_its_feature() {
+        if !has("projects") {
+            return;
+        }
+        let projects = "owner = \"mark\"\n[san_mateo]\nremote = { url = \"https://z.dev/sm\", \
+                        bearer_env = \"T\" }\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                        provider = \"github\"\n[projects]\n";
+        // `[projects]` alone needs no gate.
+        check(&parse(projects)).unwrap();
+        let result = check(&parse(&format!(
+            "{projects}[projects.mutants]\non = false\n"
+        )));
+        if has("mutants") {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("[projects.mutants]"), "{error}");
+            assert!(error.contains("`mutants`"), "{error}");
         }
     }
 

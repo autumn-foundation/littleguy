@@ -1278,11 +1278,29 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
     page.assert_status(200);
     page.assert_selector_count("main#ahead", 1);
     page.assert_selector_count("tr[data-reason=\"brief\"]", 7);
+    // The nightly memory pass is on the list too (issue 237).
+    page.assert_selector_count("tr[data-reason=\"memory\"]", 7);
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=168\"]", 1);
     let page = rig.client.get("/ahead?hours=6").send().await;
     page.assert_status(200);
     // Six hours may hold the brief of 08:00 or not, but never two.
     assert!(page.text().matches("data-reason=\"brief\"").count() <= 1);
+    // Issue 237: an empty window is the default window.
+    let page = rig.client.get("/ahead?hours=").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=48\"]", 1);
+    let page = rig.client.get("/ahead?hours=0").send().await;
+    page.assert_status(200);
+    assert!(
+        page.text().contains("in the next 1 hour,"),
+        "{}",
+        page.text()
+    );
+    rig.client
+        .get("/ahead?hours=abc")
+        .send()
+        .await
+        .assert_status(400);
 }
 
 #[cfg(feature = "ahead-ics")]
@@ -1309,6 +1327,12 @@ async fn the_ahead_list_leaves_as_a_calendar_file() {
     assert!(text.starts_with("BEGIN:VCALENDAR\r\n"), "{text}");
     assert!(text.ends_with("END:VCALENDAR\r\n"), "{text}");
     assert_eq!(text.matches("CATEGORIES:brief\r\n").count(), 7, "{text}");
+    // An empty window is the default window here too.
+    rig.client
+        .get("/ahead.ics?hours=")
+        .send()
+        .await
+        .assert_status(200);
 }
 
 #[cfg(feature = "lately")]

@@ -43,6 +43,9 @@ pub struct Git {
     token: String,
     /// The name and the mail of each commit.
     author: String,
+    /// The index file of the calls, or `None` for the index of the git
+    /// folder.
+    index: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for Git {
@@ -78,6 +81,20 @@ impl Git {
             url,
             token,
             author: author.to_owned(),
+            index: None,
+        }
+    }
+
+    /// The same git with `work_tree` as the checkout and `index` as the
+    /// index file. A mutant arm uses it, so the checkout and its index stay
+    /// as they are.
+    #[cfg(feature = "mutants")]
+    #[must_use]
+    pub fn in_tree(&self, work_tree: PathBuf, index: PathBuf) -> Self {
+        Self {
+            work_tree,
+            index: Some(index),
+            ..self.clone()
         }
     }
 
@@ -198,6 +215,9 @@ impl Git {
                     "GIT_CONFIG_VALUE_0",
                     format!("Authorization: Bearer {}", self.token),
                 );
+        }
+        if let Some(index) = &self.index {
+            command.env("GIT_INDEX_FILE", index);
         }
         command.args(args);
         command

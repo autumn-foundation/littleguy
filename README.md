@@ -998,7 +998,15 @@ max = { timeout_secs = 600, cpu_secs = 2400 }                    # the most it c
 
 The keys are `timeout_secs`, `cpu_secs`, `memory_mib`, `file_mib`,
 `processes`, `open_files` and `output_kib`. A missing key keeps the
-engine value.
+engine value. A `max` below the engine default also lowers a `default`
+that you leave out. A key outside its engine bounds fails `lg serve` at
+start. The error names the key. Each bound is in the unit of its key:
+
+- `timeout_secs`: 1 to 31536000 (365 days).
+- `cpu_secs`: 1 to 4294967295.
+- `memory_mib` and `file_mib`: 1 to 1073741824 (1 PiB).
+- `open_files`: 64 to 1048576.
+- `output_kib`: 1 to 1797.
 
 A build still blocks the turn while it runs. With `[jobs]`, littleguy runs
 it in the background instead:
@@ -1020,10 +1028,11 @@ wake, so littleguy looks at the outcome on its own. `start_job` waits for
 your approval where `run_code` does.
 
 A job gets one hour, four hours of CPU, 4 GiB of memory and 4 GiB for
-one file, unless `limits` says otherwise. On the `process` backend, a
-limit that you leave out stays under the hard limits of the daemon. A
-running job holds the Sprite awake. A job does not outlive the daemon,
-and it writes no workspace file back.
+one file, unless `limits` says otherwise. `limits` has the same bounds as
+`[sandbox.limits]`. On the `process` backend, a limit that you leave out
+stays under the hard limits of the daemon. A running job holds the Sprite
+awake. A job does not outlive the daemon, and it writes no workspace file
+back.
 [ADR: Background jobs](docs/adr/background-jobs.md) explains the design.
 Jobs come with the `jobs` feature, which is on by default and needs
 `sandbox`.
@@ -1047,6 +1056,9 @@ folder of the sysroot, the variables below, and the sysroot and the
 `registry` and `git` folders of the cargo home read-only. A folder of
 `path` comes first, and a variable of `[sandbox.env]` wins. A host with
 no Rust logs a warning, and the rest of the sandbox still runs.
+A new toolchain on the host, such as after `rustup default`, reaches the
+sandbox at the next start. A reload keeps the toolchain of the start,
+and names `sandbox.toolchains` as a part that waits.
 [ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
 
 The long form names each path itself. With `files = "private"`,
@@ -1223,12 +1235,14 @@ the op, as the first tick of
   in a private folder (`0700`) under the temp folder, so it starts a new
   conversation. The folder goes at the end, also when the task fails.
   With `--db`, the database stays; a second run with the same
-  `--message-id` on it runs nothing again. `LG_DB` does not apply: only
-  `--db` names a database, so a task never lands in the conversation of
-  `lg serve` by accident.
+  `--message-id` on it runs nothing again. A run of an earlier version
+  does not count: its key had no `cli-id-` prefix. `LG_DB` does not
+  apply: only `--db` names a database, so a task never lands in the
+  conversation of `lg serve` by accident.
 - **Flags of its own.** `--message-id` names the task, and the session of
-  its trajectory. `--max-steps` caps the tool rounds and wins over
-  `max_steps` of the config. `--timeout <secs>` caps the op, each model
+  its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
+  tool rounds and wins over `max_steps` of the config.
+  `--timeout <secs>` caps the op, each model
   and tool call included, and the code that the op runs dies at the cap. `--trajectory <file>` writes the op as an
   ATIF trajectory, the `trajectory.json` of Harbor
   ([ADR](docs/adr/a-trajectory-for-each-op.md)), also when the task fails
@@ -1765,12 +1779,17 @@ place at the end. Claude, OpenAI and OpenRouter stream. The workspace page
 lists the files that the assistant keeps with its file tools, and opens
 each one: Markdown renders, and other text shows as it is. The history
 page lists the past conversations of the web and the CLI, newest first, and
-opens each one read only, with its tool calls folded away. A Slack or
+opens each one read only, with its tool calls folded away. A message that
+`lg chat` sends with `--message-id` is in it too
+([ADR](docs/adr/a-named-message-is-a-turn.md)). A Slack or
 Discord message is not in it. Past conversations stay as long as the runs
 that hold them, `[runs] keep_days`, and the page says so. `lg history`
 lists them too, and `lg history <id>` prints one
-([ADR 0039](docs/adr/0039-past-conversations.md)). The pages answer while
-the assistant thinks ([ADR 0040](docs/adr/0038-reads-answer-beside-the-loop.md)).
+([ADR 0039](docs/adr/0039-past-conversations.md)). The find box of the
+page and `lg history --find WORDS` find a phrase in the turns that you
+wrote. Letters match in either case, and the phrase also matches inside a
+word ([ADR: the owner finds a past conversation](docs/adr/the-owner-finds-a-past-conversation.md)).
+The pages answer while the assistant thinks ([ADR 0040](docs/adr/0038-reads-answer-beside-the-loop.md)).
 News that littleguy sends on its own puts a badge on **Chat** and a
 `(n)` prefix on the tab title. Opening the chat clears both. While the
 chat is open, it polls each minute and adds each new turn to the thread.
@@ -2085,7 +2104,8 @@ signed Claude turn replays. The save turn of a reset asks the assistant to end i
 with the plan, and the plan comes back from the notes. `[plan] ops =
 "project"` keeps it for ticks and for ops that touch a project, and
 `enabled = false` turns it off. The blocks take at most 5% of the request
-cap, and the engine counts its cap without that share. A plan that has not
+cap. The save hint has its own room of about 4 KiB. The engine counts its
+cap without the two. A plan that has not
 changed since it last showed takes one short line. The `op-plan` feature
 builds it.
 [ADR: the harness fits the model](docs/adr/the-harness-fits-the-model.md)
@@ -2209,7 +2229,8 @@ A new camel route starts, and a removed one stops. The chat allow lists,
 the memory and brief schedules, the approvals, the flow rules, the
 `[permissions]` grants and the
 refine policy and the run retention apply at once. `owner`, `san_mateo`, `google`, `sandbox`,
-`mcp`, `ui`, `hooks` and `durability` wait for the next start. A file that does
+`mcp`, `ui`, `hooks` and `durability` wait for the next start. A new
+toolchain on the host waits too, as `sandbox.toolchains`. A file that does
 not parse, or a route that does not build, changes nothing.
 
 `system`, `window`, `max_steps`, `max_request_bytes`, `compaction` and

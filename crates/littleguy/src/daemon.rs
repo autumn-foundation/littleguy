@@ -240,8 +240,9 @@ const fn ruled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
 /// `model` with the plan of each op at the tail of its requests, when the
 /// build has the `op-plan` feature and the plan is on (ADR
 /// `the-harness-fits-the-model`). It wraps the provider itself, so each
-/// other wrapper sees the history without the block. The blocks of one
-/// request take at most `budget` bytes, the room that [`plan_room`] keeps.
+/// other wrapper sees the history without the block. The blocks and the
+/// save hint of one request take at most `budget` bytes, the room that
+/// [`plan_room`] keeps.
 #[cfg(feature = "op-plan")]
 fn planned(model: Arc<dyn AgentModel>, config: &Config, budget: u64) -> Arc<dyn AgentModel> {
     match config.plan_settings() {
@@ -256,13 +257,14 @@ fn planned(model: Arc<dyn AgentModel>, _config: &Config, _budget: u64) -> Arc<dy
     model
 }
 
-/// The cap for the engine and the room for the plan blocks, from the cap
-/// `cap` of the model.
+/// The cap for the engine and the room for the plan blocks and the save
+/// hint, from the cap `cap` of the model.
 ///
 /// The blocks never enter the history, so the engine does not count them.
-/// With the plan on, the engine gets a cap smaller by the share of
-/// [`littleguy_core::op_plan::budget`], and the blocks take that share. So
-/// a request with its blocks stays under the cap of the model.
+/// With the plan on, the engine gets a cap smaller by
+/// [`littleguy_core::op_plan::budget`]: the block share and the room of the
+/// save hint. So a request with its blocks and hint stays under the cap of
+/// the model.
 #[cfg(feature = "op-plan")]
 fn plan_room(config: &Config, cap: Option<u64>) -> (Option<u64>, u64) {
     if config.plan_settings().is_none() {
@@ -1107,6 +1109,9 @@ pub struct Cursor {
 pub struct Extras {
     /// The runtime of the `run_code` tool.
     pub sandbox: Option<crate::sandbox::Runtime>,
+    /// The host toolchains that the sandbox runtimes got at start. A
+    /// reload compares them with the host (issue #268).
+    pub toolchains: crate::sandbox::ToolchainWatch,
     /// The sandbox of the saved scripts (ADR 0046).
     #[cfg(feature = "scripts")]
     pub scripts: Option<Arc<autumn_harvest::sandbox::SandboxRuntime>>,
@@ -1363,17 +1368,19 @@ impl Daemon {
         owner_uid: u32,
         discord: bool,
     ) -> Result<Self> {
+        let toolchains = crate::sandbox::ToolchainWatch::start(config.sandbox.as_ref());
         let sandbox = config
             .sandbox
             .as_ref()
-            .map(|section| crate::sandbox::runtime(section, &config.secret_vars()))
+            .map(|section| crate::sandbox::runtime(section, &config.secret_vars(), &toolchains))
             .transpose()?;
         let extras = Extras {
             sandbox,
             #[cfg(feature = "scripts")]
-            scripts: crate::scripts::runtime(config)?,
+            scripts: crate::scripts::runtime(config, &toolchains)?,
             #[cfg(feature = "jobs")]
-            jobs: crate::jobs::runtime(config)?,
+            jobs: crate::jobs::runtime(config, &toolchains)?,
+            toolchains,
             ..Extras::default()
         };
         Self::open_with(db, config, model, owner_uid, discord, extras)
@@ -1427,6 +1434,7 @@ impl Daemon {
             model,
             batching: crate::batch::Batching::new(extras.batch),
             sandbox: extras.sandbox,
+            toolchains: extras.toolchains,
             mcp: extras.mcp,
             #[cfg(feature = "google")]
             google: extras.google,
@@ -2038,7 +2046,7 @@ impl Daemon {
             | Request::PromptCasePut { .. }
             | Request::PromptCaseDelete { .. }
             | Request::PromptCaseDraft { .. }
-            | Request::PromptOptimize
+            | Request::PromptOptimize { .. }
             | Request::PromptRun { .. }) => Box::pin(self.prompt_request(request)).await,
             #[cfg(not(feature = "prompt-optimizer"))]
             Request::PromptCases => Ok(Response::Off {
@@ -2048,7 +2056,7 @@ impl Daemon {
             Request::PromptCasePut { .. }
             | Request::PromptCaseDelete { .. }
             | Request::PromptCaseDraft { .. }
-            | Request::PromptOptimize
+            | Request::PromptOptimize { .. }
             | Request::PromptRun { .. } => Ok(Response::Error {
                 message: crate::features::missing("the prompt optimizer", "prompt-optimizer"),
             }),
@@ -5620,6 +5628,46 @@ mod tests {
             matches!(stranger, Response::Error { .. }),
             "a stranger cannot read the history"
         );
+    }
+
+    #[cfg(feature = "history-find")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_find_folds_the_letters_of_each_script_through_the_sift() {
+        // Issue #287. SQLite `lower` folds only ASCII, so the sift must not
+        // drop these rows.
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon
+            .handle_request(UID, request("cli-1-1", "ÉCOLE de musique"))
+            .await;
+        daemon
+            .handle_request(UID, request("cli-2-1", "un cafe\u{301} au \u{212A}iosk"))
+            .await;
+        daemon
+            .handle_request(UID, request("cli-3-1", "日本語"))
+            .await;
+        let cases: [(&str, &[&str]); 5] = [
+            ("école", &["ÉCOLE"]),
+            ("caf\u{e9}", &["caf\u{e9}"]),
+            ("cafe", &[]),
+            ("kiosk", &["Kiosk"]),
+            ("日本", &["日本"]),
+        ];
+        for (words, want) in cases {
+            let Response::FoundPast { hits, .. } = daemon
+                .handle_request(
+                    UID,
+                    Request::FindPast {
+                        words: words.to_owned(),
+                    },
+                )
+                .await
+            else {
+                panic!("a find");
+            };
+            let got: Vec<&str> = hits.iter().map(|hit| hit.snippet.hit.as_str()).collect();
+            assert_eq!(got, want, "{words}");
+        }
     }
 
     #[cfg(feature = "history-find")]

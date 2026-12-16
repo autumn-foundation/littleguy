@@ -4,10 +4,10 @@
 //! `crate::prompt_evals`. Every request here is the owner's.
 
 use anyhow::{Result, bail};
-use littleguy_core::RefineConfig;
 use littleguy_core::config::OptimizeConfig;
 use littleguy_core::prompt_gate::{self, Side};
 use littleguy_core::skill_gate::{self, Check, EvalCase};
+use littleguy_core::{MessageId, RefineConfig};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::prompt_evals::{OPTIMIZE, PromptCase, PromptRun};
 
@@ -103,8 +103,8 @@ impl Daemon {
                     checks: case.checks,
                 }
             }
-            Request::PromptOptimize => {
-                queue_optimize(&stores, optimize, self.refine.is_some(), now)?
+            Request::PromptOptimize { key } => {
+                queue_optimize(&stores, optimize, self.refine.is_some(), key.as_ref(), now)?
             }
             Request::PromptRun { id } => {
                 let Some(run) = stores.prompt_run(id)? else {
@@ -135,7 +135,8 @@ impl Daemon {
 }
 
 /// Queues an optimize run of the owner. A new run answers the alert of a
-/// prompt edit that no longer helps.
+/// prompt edit that no longer helps. A request with the key of an earlier
+/// run gets that run, also after that run ends (issue 313).
 ///
 /// # Errors
 ///
@@ -144,13 +145,20 @@ fn queue_optimize(
     stores: &SqliteStores,
     optimize: Option<OptimizeConfig>,
     refine_on: bool,
+    key: Option<&MessageId>,
     now: i64,
 ) -> Result<Response> {
+    if let Some(key) = key
+        && let Some(id) = stores.keyed_prompt_run(key.as_str())?
+    {
+        // A retry skips the gate. It does not clear the alert.
+        return Ok(Response::PromptRunQueued { id });
+    }
     if let Some(blocked) = blocked(stores, optimize, refine_on)? {
         bail!(blocked);
     }
     let config = optimize.unwrap_or_default();
-    let Some(id) = prompt_evals::queue(stores, &config, OPTIMIZE, OWNER, now)? else {
+    let Some(id) = prompt_evals::queue(stores, &config, OPTIMIZE, OWNER, key, now)? else {
         bail!("a prompt run is open already: wait for it to end");
     };
     stores.clear_prompt_alert()?;

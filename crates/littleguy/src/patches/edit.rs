@@ -317,6 +317,7 @@ pub fn digest(title: &str, body: &str, base: &str, diff: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use proptest::prelude::*;
 
     fn base(files: &[(&str, &str)]) -> BTreeMap<String, BaseFile> {

@@ -633,18 +633,23 @@ fn workspace_files(ctx: &ToolContext) -> Vec<SandboxFile> {
 }
 
 /// The runtime of the jobs: the backend of `[sandbox]` with the limits of
-/// `[jobs]`. `None` without a `[jobs]` section.
+/// `[jobs]` and the toolchains of `toolchains`. `None` without a `[jobs]`
+/// section.
 ///
 /// # Errors
 ///
 /// Returns an error when the backend does not start.
-pub fn runtime(config: &littleguy_core::Config) -> anyhow::Result<Option<Arc<SandboxRuntime>>> {
+pub fn runtime(
+    config: &littleguy_core::Config,
+    toolchains: &crate::sandbox::ToolchainWatch,
+) -> anyhow::Result<Option<Arc<SandboxRuntime>>> {
     match (&config.jobs, &config.sandbox) {
         (Some(jobs), Some(sandbox)) => Ok(Some(crate::sandbox::job_runtime(
             sandbox,
             &config.secret_vars(),
             &jobs.limits,
             jobs.running,
+            toolchains,
         )?)),
         _ => Ok(None),
     }

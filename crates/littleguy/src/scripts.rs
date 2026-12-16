@@ -82,16 +82,21 @@ impl Dir {
 }
 
 /// The runtime of the scripts: the backend of `[sandbox]` with the network
-/// of `[scripts]`. `None` without a `[scripts]` section.
+/// of `[scripts]` and the toolchains of `toolchains`. `None` without a
+/// `[scripts]` section.
 ///
 /// # Errors
 ///
 /// Returns an error when the backend does not start.
-pub fn runtime(config: &Config) -> Result<Option<Arc<SandboxRuntime>>> {
+pub fn runtime(
+    config: &Config,
+    toolchains: &crate::sandbox::ToolchainWatch,
+) -> Result<Option<Arc<SandboxRuntime>>> {
     match (&config.scripts, &config.sandbox) {
         (Some(scripts), Some(sandbox)) => Ok(Some(crate::sandbox::runtime(
             &scripts.sandbox(sandbox),
             &config.secret_vars(),
+            toolchains,
         )?)),
         _ => Ok(None),
     }

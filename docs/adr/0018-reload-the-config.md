@@ -66,5 +66,8 @@ flowchart LR
 - A new route, sender, schedule or flow rule applies within 2 s of a save.
 - A changed system prompt does not reach the assistant until the engine
   reads the profile again. The reload says so.
+- A change on the host that a restart section reads also waits. The
+  reload names a new toolchain as `sandbox.toolchains` (ADR
+  `sandbox-toolchains`).
 - A route that changes stops and starts again, so an exchange in flight
   on it can end early.

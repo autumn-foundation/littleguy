@@ -242,14 +242,17 @@ pub fn harness(
 
 /// The memory store below the hold: a write here is never held. An owner
 /// keep writes here (ADR `outside-text-is-held-apart`).
+///
+/// It does not tidy an edit (issue #241). The hold keeps the tidy edit with
+/// the full text of its entry. When that entry changes, the keep must fail.
 #[cfg(feature = "held-memory")]
 #[must_use]
 pub fn written(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
-    crate::tidy::wrap(match stores {
+    match stores {
         Stores::Sqlite(stores) => superseding(recorded(stores.clone(), stores), stores, zone),
         #[cfg(feature = "aletheia")]
         Stores::Aletheia(stores, log) => superseding(recorded(stores.clone(), log), log, zone),
-    })
+    }
 }
 
 /// The memory and the episode stores of the harness. The hold wraps the
@@ -814,8 +817,55 @@ pub fn schedule(rt: &mut SqliteRuntime, config: &MemoryConfig) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// Issue #241: the stack of the harness and the store below the hold
-    /// keep a list item with no dash, and find the entry of a padded `old`.
+    /// An owner keep sends the full text of the entry that the hold saw.
+    /// When that entry changed, the keep fails. The store below the hold
+    /// does not read `old` again (issue #241).
+    #[cfg(feature = "held-memory")]
+    #[tokio::test]
+    async fn an_owner_keep_does_not_read_old_again() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
+        let scope = MemoryScope::new("agent:assistant/mark");
+        let raw = Arc::new(SqliteStores::open_in_memory().unwrap());
+        // An entry from before the fix keeps its dash. Then a later edit
+        // changes it, while a remove of the old text waits in the hold.
+        for (key, op) in [
+            (
+                "a",
+                MemoryOp::Add {
+                    block: "memory".into(),
+                    text: "- prefers tea".into(),
+                },
+            ),
+            (
+                "b",
+                MemoryOp::Replace {
+                    block: "memory".into(),
+                    old: "- prefers tea".into(),
+                    text: "prefers tea".into(),
+                },
+            ),
+        ] {
+            raw.apply(&scope, op, &EditKey::new(key)).await.unwrap();
+        }
+        let keep = MemoryOp::Remove {
+            block: "memory".into(),
+            old: "- prefers tea".into(),
+        };
+        let store = written(&Stores::Sqlite(Arc::clone(&raw)), "UTC");
+        assert!(store.apply(&scope, keep, &EditKey::new("k")).await.is_err());
+        let entries = raw
+            .load(&scope)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|block| block.label == "memory")
+            .unwrap()
+            .entries;
+        assert_eq!(entries, ["prefers tea"]);
+    }
+
+    /// Issue #241: the stack of the harness keeps a list item with no dash,
+    /// and finds the entry of a padded `old`.
     #[tokio::test]
     async fn the_memory_stack_tidies_each_edit() {
         use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
@@ -831,11 +881,7 @@ mod tests {
         }
         let scope = MemoryScope::new("agent:assistant/mark");
         let sqlite = Stores::Sqlite(Arc::new(SqliteStores::open_in_memory().unwrap()));
-        let mut stores = Vec::new();
-        // The store that an owner keep writes to.
-        #[cfg(feature = "held-memory")]
-        stores.push(written(&sqlite, "UTC"));
-        stores.push(stack(sqlite, None, "UTC").0);
+        let stores = vec![stack(sqlite, None, "UTC").0];
         for (n, store) in (1..).zip(stores) {
             // With `fact-conflicts`, each entry ends with its date.
             let entry = format!("fact {n} a");

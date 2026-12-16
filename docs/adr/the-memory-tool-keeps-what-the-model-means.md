@@ -26,7 +26,9 @@ rule of this repository is to work around a missing engine piece here.
 
 - **A wrapper tidies each edit.** `crate::tidy::Tidy` wraps the memory
   store outside the hold. So the hold, the newer fact and the record see
-  the tidy edit. An owner keep writes through it too.
+  the tidy edit. An owner keep and a conflict check do not go through it.
+  They send the full text of a stored entry. When that entry changed, the
+  edit must fail, and a second read of `old` could find the new entry.
   - A new entry loses the list markers at its start: `-`, `*`, `+` or
     `•`, each with a blank after it. A dash with no blank after it, as
     in `-5 °C`, stays.

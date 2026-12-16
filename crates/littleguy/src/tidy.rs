@@ -1,8 +1,9 @@
 //! The memory tool keeps the text that the model means (issue #241, ADR
 //! `the-memory-tool-keeps-what-the-model-means`).
 //!
-//! [`Tidy`] wraps the memory store, outside every other wrapper. Before an
-//! edit goes in, it:
+//! [`Tidy`] wraps the memory store of the harness, outside every other
+//! wrapper. An owner keep does not go through it. Before an edit goes in,
+//! it:
 //!
 //! - removes a list marker from a new entry, so `- x` does not show as
 //!   `- - x`;

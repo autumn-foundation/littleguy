@@ -6321,8 +6321,10 @@ mod tests {
             "{too_long:?}"
         );
         let too_long = Ok(too_long);
+        // Only a build with `acp` gives the owner the large read limit.
+        let read_limit = littleguy_core::request_size::read_limit(cfg!(feature = "acp"));
         let above_read = Ok(Response::Error {
-            message: crate::protocol::too_long_for(littleguy_core::request_size::MAX_ANSWER_BYTES),
+            message: crate::protocol::too_long_for(read_limit),
         });
         assert_eq!(
             huge.map_err(|e| format!("{e:#}")),

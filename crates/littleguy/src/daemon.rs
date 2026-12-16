@@ -240,8 +240,9 @@ const fn ruled(provider: Arc<dyn AgentModel>) -> Arc<dyn AgentModel> {
 /// `model` with the plan of each op at the tail of its requests, when the
 /// build has the `op-plan` feature and the plan is on (ADR
 /// `the-harness-fits-the-model`). It wraps the provider itself, so each
-/// other wrapper sees the history without the block. The blocks of one
-/// request take at most `budget` bytes, the room that [`plan_room`] keeps.
+/// other wrapper sees the history without the block. The blocks and the
+/// save hint of one request take at most `budget` bytes, the room that
+/// [`plan_room`] keeps.
 #[cfg(feature = "op-plan")]
 fn planned(model: Arc<dyn AgentModel>, config: &Config, budget: u64) -> Arc<dyn AgentModel> {
     match config.plan_settings() {
@@ -256,13 +257,14 @@ fn planned(model: Arc<dyn AgentModel>, _config: &Config, _budget: u64) -> Arc<dy
     model
 }
 
-/// The cap for the engine and the room for the plan blocks, from the cap
-/// `cap` of the model.
+/// The cap for the engine and the room for the plan blocks and the save
+/// hint, from the cap `cap` of the model.
 ///
 /// The blocks never enter the history, so the engine does not count them.
-/// With the plan on, the engine gets a cap smaller by the share of
-/// [`littleguy_core::op_plan::budget`], and the blocks take that share. So
-/// a request with its blocks stays under the cap of the model.
+/// With the plan on, the engine gets a cap smaller by
+/// [`littleguy_core::op_plan::budget`]: the block share and the room of the
+/// save hint. So a request with its blocks and hint stays under the cap of
+/// the model.
 #[cfg(feature = "op-plan")]
 fn plan_room(config: &Config, cap: Option<u64>) -> (Option<u64>, u64) {
     if config.plan_settings().is_none() {

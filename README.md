@@ -2094,7 +2094,8 @@ signed Claude turn replays. The save turn of a reset asks the assistant to end i
 with the plan, and the plan comes back from the notes. `[plan] ops =
 "project"` keeps it for ticks and for ops that touch a project, and
 `enabled = false` turns it off. The blocks take at most 5% of the request
-cap, and the engine counts its cap without that share. A plan that has not
+cap. The save hint has its own room of about 4 KiB. The engine counts its
+cap without the two. A plan that has not
 changed since it last showed takes one short line. The `op-plan` feature
 builds it.
 [ADR: the harness fits the model](docs/adr/the-harness-fits-the-model.md)

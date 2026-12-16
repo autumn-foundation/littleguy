@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, 2026-12-16. It fixes issue #286.
+Accepted, 2026-12-16. It amends ADR 0039. It fixes issue #286.
 
 ## Context
 
@@ -13,8 +13,7 @@ conversation use this rule.
 
 A fresh id of the web and the CLI starts with `cli-`. But `lg chat
 --message-id task-7` and `lg run --message-id task-7` sent `task-7` as
-the key. So the history did not show the message. The owner sent it, and
-the views did not show it.
+the key. So the history did not show the message.
 
 The op payload of the engine has no field for the source of a message.
 So the key is the only mark of the source.
@@ -25,10 +24,12 @@ So the key is the only mark of the source.
   `cli-id-<id>` for `--message-id <id>` (`client::message_key`). The
   daemon and the history do not change.
 - **No collision.** A digit follows `cli-` in a fresh id, and `acp-`
-  follows it in an editor id. So a named key never equals those keys, and
-  two different ids never share a key. A property test checks this.
-- **A limit.** A key takes at most 128 bytes. So `--message-id` takes at
-  most 121 bytes. The client refuses a longer id before it sends.
+  follows it in an editor id. So a named key never equals those keys.
+  Two different ids never share a key. The property test
+  `named_keys_are_their_own` in `client.rs` checks this.
+- **A limit.** An op key takes at most 128 bytes (`ids::MAX_ID_BYTES`),
+  and `cli-id-` takes 7. So `--message-id` takes at most 121 bytes.
+  `lg chat` and `lg run` refuse a longer id before the op starts.
 - **The trajectory keeps the name.** `lg run` names the session of its
   trajectory with the id that the owner gave, not with the key.
 
@@ -37,17 +38,21 @@ So the key is the only mark of the source.
 - **The daemon adds the prefix to each socket chat.** The live stream
   watches the id that the client sent, so the stream breaks. The id is
   also no longer the key of the op.
-- **The history counts each key without a chat prefix.** Each new source
-  then shows in the history until a rule removes it.
-- **The source in the op payload.** This needs a change of the engine.
-- **The prefix `cli-` alone.** The id `acp-x-1` then gives the key of an
-  editor message, and the engine drops one of the two as a duplicate.
+- **The history counts each key except those of Slack and Discord.**
+  Then each new source shows in the history until a rule removes it.
+- **The op payload names the source.** This needs a change in the engine.
+- **The prefix `cli-` alone.** The id `acp-x-1` then gives `cli-acp-x-1`,
+  which can equal the key of an editor message. The engine then drops one
+  of the two as a duplicate.
 
 ## Consequences
 
-- A retry across the upgrade with the same id runs the message again,
-  because the key changed.
+- After the upgrade, a retry with the id of a message that an earlier
+  version sent runs the message again, because the key changed. This also
+  holds for a second `lg run` with the same id on the same `--db`.
 - A message that an earlier version sent with `--message-id` stays out of
   the history.
 - The owner hook sends the key that its caller gives. A caller that wants
   the history to show its messages uses a key that starts with `cli-`.
+  That key must not start with `cli-id-` or `cli-acp-`, or have a digit
+  after `cli-`. Those keys belong to the CLI, the web and the editor.

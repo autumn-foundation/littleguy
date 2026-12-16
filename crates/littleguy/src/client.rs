@@ -50,7 +50,6 @@ pub fn message_key(named: Option<String>) -> Result<String> {
     let Some(named) = named else {
         return Ok(fresh_message_id());
     };
-    littleguy_core::MessageId::new(named.as_str()).context("--message-id")?;
     let key = format!("{NAMED_PREFIX}{named}");
     if key.len() > MAX_ID_BYTES {
         bail!(
@@ -58,6 +57,7 @@ pub fn message_key(named: Option<String>) -> Result<String> {
             MAX_ID_BYTES - NAMED_PREFIX.len()
         );
     }
+    littleguy_core::MessageId::new(named.as_str()).context("--message-id")?;
     Ok(key)
 }
 
@@ -2646,13 +2646,16 @@ mod tests {
         let limit = littleguy_core::ids::MAX_ID_BYTES - NAMED_PREFIX.len();
         let longest = message_key(Some("a".repeat(limit)))?;
         assert_eq!(longest.len(), littleguy_core::ids::MAX_ID_BYTES);
-        let error = message_key(Some("a".repeat(limit + 1)))
-            .err()
-            .map(|e| e.to_string());
-        assert_eq!(
-            error.as_deref(),
-            Some("--message-id is longer than 121 bytes")
-        );
+        for long in [limit + 1, 200] {
+            let error = message_key(Some("a".repeat(long)))
+                .err()
+                .map(|e| e.to_string());
+            assert_eq!(
+                error.as_deref(),
+                Some("--message-id is longer than 121 bytes"),
+                "{long} bytes"
+            );
+        }
         Ok(())
     }
 

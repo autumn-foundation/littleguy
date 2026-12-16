@@ -1227,7 +1227,7 @@ the op, as the first tick of
   `--db` names a database, so a task never lands in the conversation of
   `lg serve` by accident.
 - **Flags of its own.** `--message-id` names the task, and the session of
-  its trajectory. It takes at most 121 bytes. `--max-steps` caps the tool rounds and wins over
+  its trajectory. The id takes at most 121 bytes. `--max-steps` caps the tool rounds and wins over
   `max_steps` of the config. `--timeout <secs>` caps the op, each model
   and tool call included, and the code that the op runs dies at the cap. `--trajectory <file>` writes the op as an
   ATIF trajectory, the `trajectory.json` of Harbor
@@ -1754,7 +1754,7 @@ lists the files that the assistant keeps with its file tools, and opens
 each one: Markdown renders, and other text shows as it is. The history
 page lists the past conversations of the web and the CLI, newest first, and
 opens each one read only, with its tool calls folded away. A message that
-`lg chat --message-id` names is in it too
+`lg chat` sends with `--message-id` is in it too
 ([ADR](docs/adr/a-named-message-is-a-turn.md)). A Slack or
 Discord message is not in it. Past conversations stay as long as the runs
 that hold them, `[runs] keep_days`, and the page says so. `lg history`

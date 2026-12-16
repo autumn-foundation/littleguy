@@ -42,7 +42,7 @@ pub struct RunArgs {
     pub task: String,
     /// The message id of the task. It names the session of the trajectory.
     /// On the same `--db`, a second run with the same id runs nothing.
-    /// At most 121 bytes.
+    /// The id takes at most 121 bytes.
     #[arg(long)]
     pub message_id: Option<String>,
     /// Write the trajectory of the task to this file, in ATIF, also when

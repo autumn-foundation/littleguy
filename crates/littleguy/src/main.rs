@@ -1122,6 +1122,14 @@ struct ServeArgs {
     #[cfg(feature = "council")]
     #[arg(long, env = "LG_COUNCIL_MODEL_NAME")]
     council_model_name: Option<String>,
+    /// The model of each heartbeat tick, reflection and memory pass, on
+    /// the provider of `--model`. Defaults to the model of the assistant.
+    /// A small, cheap model fits: no person waits for a tick. A chat, the
+    /// brief and a booked wake keep `--model-name` (ADR
+    /// `a-tick-runs-on-a-cheaper-model`).
+    #[cfg(feature = "tick-model")]
+    #[arg(long, env = "LG_TICK_MODEL_NAME")]
+    tick_model_name: Option<String>,
     /// The base URL of an OpenAI-compatible server, such as a local one.
     /// Defaults to the provider's own.
     #[arg(long, env = "LG_BASE_URL", value_parser = empty_vars::key_route)]
@@ -1370,6 +1378,7 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 #[cfg(any(
     feature = "auto-approve",
     feature = "council",
+    feature = "tick-model",
     feature = "skills",
     all(feature = "research", feature = "aletheia")
 ))]
@@ -1425,6 +1434,23 @@ fn build_council(
     )
 }
 
+/// The model of each heartbeat tick, reflection and memory pass, when
+/// `args` names one (ADR `a-tick-runs-on-a-cheaper-model`).
+#[cfg(feature = "tick-model")]
+fn build_tick(
+    args: &ServeArgs,
+    db: &Path,
+    key: impl Fn(&str) -> Option<String>,
+) -> Result<Option<Arc<dyn AgentModel>>> {
+    build_side_model(
+        args,
+        args.tick_model_name.as_ref(),
+        "[model] tick_name or --tick-model-name",
+        db,
+        key,
+    )
+}
+
 /// The plan of the batch model, when `[model] batch = "unattended"` (ADR
 /// `unhurried-turns-go-by-batch`). Only OpenRouter has the batch API that
 /// lg speaks, so another provider fails the start.
@@ -1447,9 +1473,14 @@ fn build_batch(
     if api_key.is_empty() {
         anyhow::bail!("set {} to batch with OpenRouter", provider.key_var());
     }
-    let name = args
-        .model_name
-        .as_deref()
+    // With a tick model, the batches name it (ADR
+    // `a-tick-runs-on-a-cheaper-model`).
+    #[cfg(feature = "tick-model")]
+    let tick = args.tick_model_name.as_deref();
+    #[cfg(not(feature = "tick-model"))]
+    let tick = None;
+    let name = tick
+        .or(args.model_name.as_deref())
         .context("[model] batch needs a model name")?;
     let mut live = OpenAiModel::new(provider, api_key, name).prefix_ttl(prefix_ttl(args));
     if let Some(base_url) = &args.base_url {
@@ -2327,6 +2358,10 @@ fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArg
     if let Some(name) = &model.reviewer_name {
         args.reviewer_model_name = Some(name.clone());
     }
+    #[cfg(feature = "tick-model")]
+    if let Some(name) = &model.tick_name {
+        args.tick_model_name = Some(name.clone());
+    }
     args
 }
 
@@ -2352,6 +2387,7 @@ async fn shared_extras(
         feature = "auto-approve",
         feature = "council",
         feature = "batch",
+        feature = "tick-model",
         feature = "skills",
         all(feature = "research", feature = "aletheia")
     ))]
@@ -2376,6 +2412,7 @@ async fn shared_extras(
     #[cfg(not(any(
         feature = "auto-approve",
         feature = "council",
+        feature = "tick-model",
         feature = "skills",
         all(feature = "research", feature = "aletheia")
     )))]
@@ -2414,6 +2451,8 @@ async fn shared_extras(
         )?,
         #[cfg(feature = "batch")]
         batch: build_batch(args, config, secret)?,
+        #[cfg(feature = "tick-model")]
+        tick: build_tick(args, db, secret)?,
         keys: Arc::clone(keys),
         #[cfg(feature = "aletheia")]
         aletheia,
@@ -2476,7 +2515,34 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
             "the window of the model"
         );
     }
+    #[cfg(feature = "tick-model")]
+    if let Some(note) = tick_window_note(found, args.tick_model_name.as_deref(), listed.as_ref()) {
+        tracing::warn!("{note}");
+    }
     found
+}
+
+/// A warning when the tick model `tick` has a smaller window than the
+/// live window `live` (ADR `a-tick-runs-on-a-cheaper-model`). The request
+/// cap follows the live window, so a long tick may be too long for the
+/// tick model.
+#[cfg(feature = "tick-model")]
+fn tick_window_note(
+    live: Option<window::Window>,
+    tick: Option<&str>,
+    listed: Option<&std::collections::HashMap<String, u64>>,
+) -> Option<String> {
+    let (live, tick) = (live?, tick?);
+    // A model that no list knows gets no warning: its window is a guess.
+    let small = window::resolve(Some(tick), listed)?;
+    (!littleguy_core::tick_model::fits(live.tokens, small.tokens)).then(|| {
+        format!(
+            "[model] tick_name `{tick}` has a window of {} tokens, less than the {} of the \
+             main model. A long tick may be too long for it. Pick a tick model with a window \
+             as large, or set [compaction] to keep requests short",
+            small.tokens, live.tokens
+        )
+    })
 }
 
 /// Opens the daemon of `owner`, its socket, its camel routes, its chat
@@ -3642,6 +3708,93 @@ mod tests {
         assert!(error.to_string().contains("openrouter"), "{error}");
         let off = littleguy_core::Config::parse("owner = \"mark\"").unwrap();
         assert!(build_batch(&claude, &off, key).unwrap().is_none());
+    }
+
+    #[cfg(all(feature = "tick-model", feature = "openai"))]
+    #[test]
+    fn the_tick_model_comes_from_the_config_and_needs_a_key() {
+        let args = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "openrouter",
+            "--model-name",
+            "vendor/big",
+        ]);
+        let config = littleguy_core::Config::parse(
+            "owner = \"mark\"\n[model]\ntick_name = \"vendor/cheap\"",
+        )
+        .unwrap();
+        let set = with_model(&args, &config.model);
+        assert_eq!(set.tick_model_name.as_deref(), Some("vendor/cheap"));
+        assert_eq!(
+            set.model_name.as_deref(),
+            Some("vendor/big"),
+            "the chat model stays"
+        );
+        let db = Path::new("/d/lg.db");
+        let key = |var: &str| (var == "OPENROUTER_API_KEY").then(|| String::from("k"));
+        let tick = build_tick(&set, db, key).unwrap().unwrap();
+        assert_eq!(tick.model_id(), Some("openrouter:vendor/cheap"));
+        assert!(
+            build_tick(&args, db, key).unwrap().is_none(),
+            "no tick model"
+        );
+        let error = format!("{:#}", build_tick(&set, db, |_| None).err().unwrap());
+        assert!(error.contains("[model] tick_name"), "{error}");
+        assert!(error.contains("--tick-model-name"), "{error}");
+    }
+
+    #[cfg(all(feature = "tick-model", feature = "batch"))]
+    #[test]
+    fn the_batches_name_the_tick_model() {
+        let config =
+            littleguy_core::Config::parse("owner = \"mark\"\n[model]\nbatch = \"unattended\"")
+                .unwrap();
+        let key = |var: &str| (var == "OPENROUTER_API_KEY").then(|| String::from("k"));
+        let mut args = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "openrouter",
+            "--model-name",
+            "vendor/big",
+        ]);
+        let plan = build_batch(&args, &config, key).unwrap().unwrap();
+        assert_eq!(plan.live.model_id(), Some("openrouter:vendor/big"));
+        args.tick_model_name = Some(String::from("vendor/cheap"));
+        let plan = build_batch(&args, &config, key).unwrap().unwrap();
+        assert_eq!(plan.live.model_id(), Some("openrouter:vendor/cheap"));
+    }
+
+    #[cfg(feature = "tick-model")]
+    #[test]
+    fn a_tick_model_with_a_smaller_window_gets_a_warning() {
+        let live = Some(window::Window {
+            tokens: 200_000,
+            source: window::Source::OpenRouter,
+        });
+        let listed: std::collections::HashMap<String, u64> = [
+            (String::from("vendor/small"), 128_000),
+            (String::from("vendor/wide"), 1_000_000),
+        ]
+        .into();
+        let note = tick_window_note(live, Some("vendor/small"), Some(&listed)).unwrap();
+        assert!(note.contains("128000") && note.contains("200000"), "{note}");
+        assert_eq!(
+            tick_window_note(live, Some("vendor/wide"), Some(&listed)),
+            None
+        );
+        assert_eq!(
+            tick_window_note(live, Some("vendor/unknown-xyz"), Some(&listed)),
+            None,
+            "an unknown window is a guess, so no warning"
+        );
+        assert_eq!(tick_window_note(live, None, Some(&listed)), None);
+        assert_eq!(
+            tick_window_note(None, Some("vendor/small"), Some(&listed)),
+            None
+        );
     }
 
     fn serve_args(words: &[&str]) -> ServeArgs {

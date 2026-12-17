@@ -277,6 +277,7 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
             "reasoning": config.model.reasoning.map(|reasoning| format!("{reasoning:?}").to_lowercase()),
             "council_name": config.model.council_name,
             "reviewer_name": config.model.reviewer_name,
+            "tick_name": config.model.tick_name,
             "batch": config.model.batches(),
             "batch_wait_minutes": config.model.batch_wait_minutes,
             "prefix_cache_ttl": config.model.prefix_cache_ttl.map(|ttl| match ttl {

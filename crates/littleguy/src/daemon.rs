@@ -584,6 +584,16 @@ pub fn harness(
         notes.clone(),
     ))
     .tool_output_limit(usize::MAX);
+    // The unattended calls run on the tick model, when the owner names one
+    // and batches are off (ADR `a-tick-runs-on-a-cheaper-model`). It reads
+    // the profile of the owner too.
+    #[cfg(feature = "tick-model")]
+    if let Some(tick) = &models.tick {
+        harness = harness.model_named(
+            crate::batch::TICK_MODEL,
+            keyed(stack(Arc::clone(tick)), config, stores, notes.clone()),
+        );
+    }
     // The unattended calls run on the batch model, when the owner turned
     // it on (ADR `unhurried-turns-go-by-batch`). It reads the profile of
     // the owner too.
@@ -1167,6 +1177,11 @@ pub struct Extras {
     /// The plan of the batch model of the unattended calls, when `[model]
     /// batch` turns it on (ADR `unhurried-turns-go-by-batch`).
     pub batch: Option<crate::batch::Plan>,
+    /// The cheaper model of the unattended calls, from `[model]
+    /// tick_name`. `None` takes the model of the assistant (ADR
+    /// `a-tick-runs-on-a-cheaper-model`).
+    #[cfg(feature = "tick-model")]
+    pub tick: Option<Arc<dyn AgentModel>>,
     /// The secrets by variable name: the sealed house keys, then the
     /// environment (ADR 0040).
     pub keys: Arc<crate::house_keys::HouseKeys>,
@@ -1419,6 +1434,10 @@ impl Daemon {
         extras: Extras,
     ) -> Result<Self> {
         let (runtime, mut rt) = open_runtime(db, extras.runtime.clone())?;
+        #[cfg(feature = "tick-model")]
+        let batching = crate::batch::Batching::new(extras.batch).with_tick(extras.tick);
+        #[cfg(not(feature = "tick-model"))]
+        let batching = crate::batch::Batching::new(extras.batch);
         let services = chat_services(discord, extras.slack);
         let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
@@ -1445,7 +1464,7 @@ impl Daemon {
             #[cfg(feature = "skills")]
             task_op: None,
             model,
-            batching: crate::batch::Batching::new(extras.batch),
+            batching,
             sandbox: extras.sandbox,
             toolchains: extras.toolchains,
             mcp: extras.mcp,
@@ -12060,6 +12079,12 @@ mod tests {
     mod stack;
     #[cfg(feature = "skills")]
     mod task_skills;
+    #[cfg(all(
+        feature = "tick-model",
+        feature = "heartbeat",
+        any(feature = "discord", feature = "sandbox")
+    ))]
+    mod tick_model;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
 }

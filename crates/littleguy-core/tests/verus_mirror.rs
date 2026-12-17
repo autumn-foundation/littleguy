@@ -530,3 +530,11 @@ fn the_mutant_gate_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/mutant_gate.rs",
     )
 }
+
+#[test]
+fn the_tick_model_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/tick_model.rs",
+        "formal/verus/src/tick_model.rs",
+    )
+}

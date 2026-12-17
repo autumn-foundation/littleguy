@@ -18,6 +18,22 @@ use autumn_harvest_agent::AgentModel;
 /// The harness name of the batch model.
 pub const BATCH_MODEL: &str = "batch";
 
+/// The harness name of the tick model, from `[model] tick_name` (ADR
+/// `a-tick-runs-on-a-cheaper-model`).
+#[cfg(feature = "tick-model")]
+pub const TICK_MODEL: &str = "tick";
+
+/// The harness name of the unattended calls, or `None` for the live model.
+/// Batches win over the tick model, since the batches name it.
+const fn unattended_name(batch: bool, tick: bool) -> Option<&'static str> {
+    match littleguy_core::tick_model::pick(batch, tick) {
+        littleguy_core::tick_model::BATCH => Some(BATCH_MODEL),
+        #[cfg(feature = "tick-model")]
+        littleguy_core::tick_model::TICK => Some(TICK_MODEL),
+        _ => None,
+    }
+}
+
 /// The models of one harness: the live model, and the batch model when
 /// the owner turned it on.
 #[derive(Debug, Clone)]
@@ -26,6 +42,10 @@ pub struct Models {
     pub main: Arc<dyn AgentModel>,
     /// The model of the unattended calls, under [`BATCH_MODEL`].
     pub batch: Option<Arc<dyn AgentModel>>,
+    /// The cheaper model of the unattended calls, under [`TICK_MODEL`],
+    /// when the owner names one and batches are off.
+    #[cfg(feature = "tick-model")]
+    pub tick: Option<Arc<dyn AgentModel>>,
     /// The window of the live model, when it is known (ADR
     /// `the-window-of-the-model-bounds-the-op`). It sets the request cap
     /// when the config sets none.
@@ -36,8 +56,12 @@ impl Models {
     /// The harness model name of the unattended calls, or `None` for the
     /// live model.
     #[must_use]
-    pub fn unattended(&self) -> Option<&'static str> {
-        self.batch.as_ref().map(|_| BATCH_MODEL)
+    pub const fn unattended(&self) -> Option<&'static str> {
+        #[cfg(feature = "tick-model")]
+        let tick = self.tick.is_some();
+        #[cfg(not(feature = "tick-model"))]
+        let tick = false;
+        unattended_name(self.batch.is_some(), tick)
     }
 }
 
@@ -116,6 +140,10 @@ pub struct Batching {
     /// The batch model of the council, built at each assembly.
     #[cfg(feature = "batch")]
     pub council: Option<Arc<dyn AgentModel>>,
+    /// The tick model, when `[model] tick_name` names one (ADR
+    /// `a-tick-runs-on-a-cheaper-model`).
+    #[cfg(feature = "tick-model")]
+    tick: Option<Arc<dyn AgentModel>>,
 }
 
 impl Batching {
@@ -134,23 +162,47 @@ impl Batching {
     #[cfg(not(feature = "batch"))]
     #[must_use]
     pub const fn new(_plan: Option<Plan>) -> Self {
-        Self {}
+        Self {
+            #[cfg(feature = "tick-model")]
+            tick: None,
+        }
+    }
+
+    /// These parts with the tick model `tick`, when the owner names one.
+    #[cfg(feature = "tick-model")]
+    #[must_use]
+    pub fn with_tick(mut self, tick: Option<Arc<dyn AgentModel>>) -> Self {
+        self.tick = tick;
+        self
+    }
+
+    /// Whether the owner names a tick model.
+    #[cfg(feature = "tick-model")]
+    const fn ticks(&self) -> bool {
+        self.tick.is_some()
+    }
+
+    /// No tick model: this build has no `tick-model` feature.
+    #[cfg(not(feature = "tick-model"))]
+    #[expect(clippy::unused_self, reason = "the tick-model build reads its model")]
+    const fn ticks(&self) -> bool {
+        false
     }
 
     /// The harness model name of the unattended calls, or `None` for the
     /// live model.
     #[cfg(feature = "batch")]
     #[must_use]
-    pub fn unattended(&self) -> Option<&'static str> {
-        self.plan.as_ref().map(|_| BATCH_MODEL)
+    pub const fn unattended(&self) -> Option<&'static str> {
+        unattended_name(self.plan.is_some(), self.ticks())
     }
 
-    /// No batch model: this build has no `batch` feature.
+    /// No batch model: this build has no `batch` feature. The tick model
+    /// still takes the unattended calls when the owner names one.
     #[cfg(not(feature = "batch"))]
-    #[expect(clippy::unused_self, reason = "the batch build reads its plan")]
     #[must_use]
     pub const fn unattended(&self) -> Option<&'static str> {
-        None
+        unattended_name(false, self.ticks())
     }
 
     /// The models of one assembly: `main`, and the batch model with its
@@ -169,31 +221,40 @@ impl Batching {
         if let (Some(plan), Some(stores)) = (&self.plan, stores) {
             let book: Arc<dyn littleguy_core::batch_wait::BatchBook> = Arc::clone(stores) as _;
             self.council = Some(plan.council_model(Arc::clone(&book), Arc::clone(&self.pace))?);
+            // The batches name the tick model, so no second tick model
+            // is needed.
             return Ok(Models {
                 main,
                 batch: Some(plan.model(book, Arc::clone(&self.pace))?),
+                #[cfg(feature = "tick-model")]
+                tick: None,
                 window: None,
             });
         }
         Ok(Models {
             main,
             batch: None,
+            #[cfg(feature = "tick-model")]
+            tick: self.tick.clone(),
             window: None,
         })
     }
 
-    /// The models of one assembly: `main` alone, since this build has no
-    /// `batch` feature.
+    /// The models of one assembly: `main` and the tick model, since this
+    /// build has no `batch` feature.
     ///
     /// # Errors
     ///
     /// Never returns an error. The batch build has the same signature.
     #[cfg(not(feature = "batch"))]
     #[expect(
-        clippy::unused_self,
         clippy::unnecessary_wraps,
         clippy::needless_pass_by_ref_mut,
         reason = "the batch build builds a model that can fail into self"
+    )]
+    #[cfg_attr(
+        not(feature = "tick-model"),
+        expect(clippy::unused_self, reason = "the tick-model build reads its model")
     )]
     pub fn models(
         &mut self,
@@ -203,6 +264,8 @@ impl Batching {
         Ok(Models {
             main,
             batch: None,
+            #[cfg(feature = "tick-model")]
+            tick: self.tick.clone(),
             window: None,
         })
     }

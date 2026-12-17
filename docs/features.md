@@ -114,6 +114,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `slack` | yes | Slack direct messages over Socket Mode, or over the Events API as a hook. | `autumn-plugin-slack`, `futures-util`, `littleguy-core`, `reqwest`, `rustls`, `tokio-tungstenite`, `tracing`, `webpki-roots` |
 | `stale-notes` | yes | A rule first in each model call: a note that a tool failed records one past attempt, so the agent calls the tool once before it trusts the note (ADR `a-failed-call-is-a-dated-note`). | none |
 | `steady-window` | yes | The head of the window moves in jumps of about half the window, not one message at a time, so the provider cache of the conversation holds across messages; `steady_window = false` turns it off (ADR `the-window-moves-in-halves`). | `sha2` |
+| `tick-model` | yes | `[model] tick_name`: each heartbeat tick, each reflection and each memory pass runs on a cheaper model of the same provider. A chat, the brief and a booked wake keep the main model (ADR `a-tick-runs-on-a-cheaper-model`). | none |
 | `trajectory` | yes | One op as an ATIF trajectory, the `trajectory.json` of Harbor: the system prompt, the message, each model reply with its tool calls and their results, and the tokens and the cost of each call. It reads the engine history of the op from the runtime database (ADR `a-trajectory-for-each-op`). It adds no crate. | none |
 | `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url`, `webpki-roots` |
 

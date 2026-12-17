@@ -1784,6 +1784,7 @@ integration = "github"
 repo = "acme/app"
 # base = "main"
 # unattended = false   # true lets a heartbeat code here, builds included
+# sprite = false       # zerg writes true when the project has a project Sprite
 ```
 
 The tools: `project_status`, `project_sync` (clone or fetch, then move a
@@ -1812,11 +1813,24 @@ approval and no cap (ADR `one-permission-model`). On the `host` backend
 that code runs as `lg`, with no isolation. `run_code` in an isolated
 checkout waits for the next engine release (ADR `coding-in-a-project`).
 
-`tools = "shell"` will hide `project_read` and `project_edit` and leave
+With `sprite = true` (feature `project-sprite`), the work tree of the
+project lives on a project Sprite of its own, which zerg makes and holds
+([ADR](docs/adr/a-project-runs-on-its-own-sprite.md)). It holds no key,
+no store and no token, and its network reaches the package registries
+only. lg keeps only the git folder of the project and every check:
+`project_sync` sends a git bundle, `project_read` and `project_edit` go
+through zerg, and `project_status` and `propose_branch` build the tree
+from the files that changed there. `run_code` with `project` runs on the
+project Sprite with no approval wait; a colleague's ask still waits for
+you. `project_checkpoint`, `project_checkpoints` and `project_restore`
+checkpoint it. `project_drop` removes only the git folder: the project
+Sprite stays until you remove it on the Projects page of zerg.
+
+`tools = "shell"` hides `project_read` and `project_edit` and leaves
 `run_code` in the checkout. A strong model can do better with fewer,
 larger calls, and a weak one much worse, so `typed` stays the default.
-The config refuses `shell` until `run_code` runs in a project
-(autumn-harvest issue #2952).
+`run_code` reaches a checkout only on a project Sprite, so `shell` needs
+`sprite = true` on each project. The config refuses it otherwise.
 
 `cargo xtask harness-ablation` measures such a choice on your model. It
 runs the base config and one variant per `--set`, such as

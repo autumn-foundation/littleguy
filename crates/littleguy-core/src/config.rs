@@ -6788,8 +6788,19 @@ mod tests {
                 repo: String::from("acme/app"),
                 base: String::from("main"),
                 unattended: false,
+                sprite: false,
             })
         );
+        let boxed = parse(
+            "[projects]\n[[projects.project]]\nname = \"app\"\nintegration = \"github\"\n\
+             repo = \"a/b\"\nsprite = true\n",
+        )
+        .unwrap()
+        .projects
+        .unwrap();
+        assert!(boxed.projects[0].sprite);
+        assert!(boxed.any_sprite());
+        assert!(!section.any_sprite());
         let bad = |rest: &str| match parse(rest) {
             Err(ConfigError::Projects(why)) => why,
             other => panic!("{rest}: {other:?}"),
@@ -6825,9 +6836,30 @@ mod tests {
         );
         let alone = Config::parse("owner = \"m\"\n[projects]\n");
         assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("remote")));
-        // The shell mode waits for run_code in a project (#2952).
+        // The shell mode needs run_code in each checkout, so each project
+        // lives on a project Sprite.
         assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());
-        assert!(bad(&format!("[projects]\ntools = \"shell\"\n{}", one(""))).contains("#2952"));
+        let local = bad(&format!("[projects]\ntools = \"shell\"\n{}", one("")));
+        assert!(
+            local.contains("project Sprite") && local.contains("`app`"),
+            "{local}"
+        );
+        let boxed = parse(&format!(
+            "[projects]\ntools = \"shell\"\n{}",
+            one("sprite = true\n")
+        ))
+        .unwrap();
+        assert_eq!(
+            boxed.projects.unwrap().tools,
+            crate::config::ProjectTools::Shell
+        );
+        let other = "[[projects.project]]\nname = \"web\"\nintegration = \"github\"\n\
+                     repo = \"a/c\"\n";
+        let mixed = bad(&format!(
+            "[projects]\ntools = \"shell\"\n{}{other}",
+            one("sprite = true\n")
+        ));
+        assert!(mixed.contains("`web`"), "{mixed}");
     }
 
     #[test]

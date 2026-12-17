@@ -40,7 +40,6 @@ use autumn_harvest::sandbox::{
     NetworkPolicy, SandboxBackend as Backend, SandboxLimits as EngineLimits, SandboxPolicy,
     SandboxRuntime,
 };
-use autumn_harvest_agent::AgentHarness;
 #[cfg(feature = "sandbox")]
 use autumn_harvest_agent::sandbox::SandboxTool;
 #[cfg(feature = "sandbox")]
@@ -162,36 +161,35 @@ pub fn host_dir(config: Option<&SandboxConfig>) -> Option<PathBuf> {
     }
 }
 
-/// Gives `harness` the `run_code` tool on `runtime`, if any. With `host`,
-/// the work folder of the `host` backend, the tool says what the host does
-/// and returns each stream whole ([`host_code::HostCode`]).
+/// The `run_code` tool on `runtime`, if any. With `host`, the work folder
+/// of the `host` backend, it is [`host_code::HostCode`].
 #[cfg(feature = "sandbox")]
 #[must_use]
-pub fn give(harness: AgentHarness, runtime: Option<Runtime>, host: Option<&Path>) -> AgentHarness {
-    let Some(runtime) = runtime else {
-        return harness;
-    };
+pub fn tool(
+    runtime: Option<Runtime>,
+    host: Option<&Path>,
+) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
+    let runtime = runtime?;
     #[cfg(all(feature = "host-code", target_os = "linux"))]
     if let Some(dir) = host {
-        return harness.tool(host_code::HostCode::new(runtime, dir).shared());
+        return Some(host_code::HostCode::new(runtime, dir).shared());
     }
     #[cfg(not(all(feature = "host-code", target_os = "linux")))]
     let _ = host;
-    harness.tool(SandboxTool::new(runtime).shared())
+    Some(SandboxTool::new(runtime).shared())
 }
 
-/// Gives `harness` the `run_code` tool on `runtime`. This build has no
-/// runtime, so `harness` stays as it is.
+/// The `run_code` tool on `runtime`. This build has no sandbox, so there
+/// is none.
 #[cfg(not(feature = "sandbox"))]
 #[must_use]
-pub const fn give(
-    harness: AgentHarness,
+pub const fn tool(
     runtime: Option<Runtime>,
     _host: Option<&Path>,
-) -> AgentHarness {
+) -> Option<std::sync::Arc<dyn autumn_harvest_agent::Tool>> {
     match runtime {
         Some(runtime) => match runtime {},
-        None => harness,
+        None => None,
     }
 }
 

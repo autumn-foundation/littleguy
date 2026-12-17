@@ -115,6 +115,10 @@ pub(super) struct Kit {
     /// mutant gate read them.
     #[cfg(feature = "mutants")]
     pub(super) projects: Option<Arc<crate::projects::Projects>>,
+    /// The project tools of the last assembly, when a project has a
+    /// project Sprite. The guard gives them `run_code` with `project`.
+    #[cfg(feature = "project-sprite")]
+    pub(super) sprite_projects: Option<Arc<crate::projects::Projects>>,
     /// The link to the mutant runner (ADR `a-test-proves-its-kills`).
     #[cfg(feature = "mutants")]
     pub(super) mutants: crate::mutants::Link,
@@ -607,6 +611,19 @@ impl Kit {
     /// The projects of `config`, when it has a `[projects]` section, San
     /// Mateo calls its remote, and the token of the remote names an agent.
     #[cfg(feature = "projects")]
+    fn projects_of(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
+        let projects = self.projects_built(config);
+        #[cfg(feature = "project-sprite")]
+        {
+            self.sprite_projects = projects
+                .clone()
+                .filter(|projects| projects.config.any_sprite());
+        }
+        projects
+    }
+
+    /// The project tools of `config`, as [`Self::projects_of`] keeps them.
+    #[cfg(feature = "projects")]
     #[cfg_attr(
         not(feature = "mutants"),
         expect(
@@ -614,7 +631,7 @@ impl Kit {
             reason = "a build with the mutant gate writes the kit"
         )
     )]
-    fn projects_of(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
+    fn projects_built(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
         #[cfg(feature = "mutants")]
         {
             self.projects = None;
@@ -642,6 +659,10 @@ impl Kit {
         if projects.is_none() {
             tracing::warn!("the project tools are off: the token of the remote names no agent");
         }
+        // A project write of a run that no person watches needs the switch
+        // of its project (the route kernel of each tool).
+        let projects =
+            projects.map(|projects| projects.with_attended(Arc::clone(&self.presence.attended)));
         #[cfg(feature = "mutants")]
         return self.with_mutant_gate(config, projects);
         #[cfg(not(feature = "mutants"))]
@@ -878,6 +899,8 @@ impl Kit {
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
             preapproved: Arc::clone(self.untrusted.preapproved()),
+            #[cfg(feature = "project-sprite")]
+            projects: self.sprite_projects.clone(),
         }
     }
 
@@ -943,8 +966,16 @@ impl Kit {
         let flow = config.flow.rules();
         // A tool that can ask for a connect needs the request store, even
         // when no flow rule asks (ADR `a-call-waits-for-a-connect`).
-        let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any())
-            || can_ask_for_a_connect(config);
+        // A project Sprite gives `run_code`, which the guard builds.
+        #[cfg(feature = "project-sprite")]
+        let sprite_code = self.sprite_projects.is_some();
+        #[cfg(not(feature = "project-sprite"))]
+        let sprite_code = false;
+        let asks = crate::guard::Guard::asks(
+            &flow,
+            tools.all(),
+            runtime.is_some() || always.any() || sprite_code,
+        ) || can_ask_for_a_connect(config);
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;

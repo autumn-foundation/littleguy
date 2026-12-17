@@ -74,7 +74,7 @@ sequenceDiagram
 | Option | Result |
 |---|---|
 | Raise the `run_code` clock of the host | Rejected alone. The engine cuts a tool call at nine minutes, and the turn blocks. |
-| Wait for read-write project folders in the engine (autumn-harvest #2952) | Rejected. No build runs on a Sprite until then. |
+| Wait for read-write project folders in the engine (autumn-harvest #2952) | Rejected. No build runs on a Sprite until then. Engine 0.12 has them now, and `run_code` in a project runs on its project Sprite (ADR `a-project-runs-on-its-own-sprite`). |
 | Jobs on the host backend, under the approval of `run_code` | Accepted. |
 
 ## Consequences

@@ -159,22 +159,6 @@ pub async fn build(projects: &Projects, project: &Project, git: &Git) -> Result<
         .ok(&["read-tree", &base], false)
         .await
         .map_err(refuse)?;
-    // The modes of the base, so an executable file stays executable.
-    let listed = staged
-        .bytes(&["ls-files", "-s", "-z"])
-        .await
-        .map_err(refuse)?;
-    let mut modes: BTreeMap<Vec<u8>, String> = BTreeMap::new();
-    for entry in listed.split(|b| *b == 0).filter(|entry| !entry.is_empty()) {
-        if let Some(tab) = entry.iter().position(|b| *b == b'\t') {
-            let mode = String::from_utf8_lossy(&entry[..tab])
-                .split(' ')
-                .next()
-                .unwrap_or_default()
-                .to_owned();
-            modes.insert(entry[tab + 1..].to_vec(), mode);
-        }
-    }
     let mut info = Vec::new();
     for change in &changes.files {
         if change.path.is_empty() || !files::readable(&change.path) {
@@ -190,9 +174,12 @@ pub async fn build(projects: &Projects, project: &Project, git: &Git) -> Result<
                     .await
                     .map_err(refuse)?;
                 let blob = String::from_utf8_lossy(&blob).trim().to_owned();
-                let mode = match modes.get(change.path.as_bytes()).map(String::as_str) {
-                    Some("100755") => "100755",
-                    _ => "100644",
+                // The mode of the work tree, so a new script or a change
+                // of the bit alone reaches the branch.
+                let mode = if change.executable {
+                    "100755"
+                } else {
+                    "100644"
                 };
                 format!("{mode} {blob}\t{}\0", change.path)
             }

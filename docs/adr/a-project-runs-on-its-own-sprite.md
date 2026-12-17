@@ -272,8 +272,9 @@ it differs from the text above, this section holds.
   synced commit, or the branch that lg pushed since. `propose_branch` and
   `project_status` build the tree from `refs/lg/box` and the changed
   bytes, in an index of their own (`hash-object`, `update-index
-  --index-info`, `write-tree`). A changed file keeps the executable bit of
-  the base. An answer of `changes` with `cut` is refused, so a branch
+  --index-info`, `write-tree`). zerg says whether each changed file is
+  executable, so a new script or a change of the bit alone keeps the mode
+  of the work tree. An answer without the bit is refused. An answer of `changes` with `cut` is refused, so a branch
   never leaves out a change in silence.
 - **A sync sends the whole branch.** Each sync bundles `refs/lg/sync` with
   its whole history, so a project Sprite that a restore took back never

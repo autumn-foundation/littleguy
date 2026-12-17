@@ -493,8 +493,16 @@ fn changes(tree: &Path, op: &Value) -> (u16, Value) {
         if deleted {
             files.push(json!({"path": path, "deleted": true}));
         } else {
-            let bytes = std::fs::read(tree.join(&path)).unwrap();
-            files.push(json!({"path": path, "base64": STANDARD.encode(bytes)}));
+            let file = tree.join(&path);
+            let bytes = std::fs::read(&file).unwrap();
+            let mode = std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(&file).unwrap().permissions(),
+            );
+            files.push(json!({
+                "path": path,
+                "base64": STANDARD.encode(bytes),
+                "executable": mode & 0o111 != 0,
+            }));
         }
     }
     (200, json!({"files": files, "cut": false}))
@@ -736,6 +744,49 @@ async fn the_list_of_every_project_never_shows_a_sprite_as_clean() {
         "{one}"
     );
     assert!(one.get("changed_note").is_none(), "{one}");
+}
+
+#[tokio::test]
+async fn a_branch_from_a_project_sprite_keeps_the_executable_bit_of_the_sprite() {
+    let (rig, fake) = sprite_rig(false).await;
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let chmod = |path: &str, bits: u32| {
+        let file = fake.tree().join(path);
+        let mut mode = std::fs::metadata(&file).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, bits);
+        std::fs::set_permissions(&file, mode).unwrap();
+    };
+    // A new script, and a script of the base that gains the bit alone.
+    std::fs::write(fake.tree().join("tool.sh"), "#!/bin/sh\n").unwrap();
+    chmod("tool.sh", 0o755);
+    chmod("run.sh", 0o755);
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    let changed = status["changed"].as_array().unwrap();
+    assert!(changed.contains(&json!("M\trun.sh")), "{status}");
+    assert!(changed.contains(&json!("A\ttool.sh")), "{status}");
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "modes", "message": "Modes"}),
+    )
+    .await;
+    let mode_of = |path: &str| {
+        sh_git(&rig.remote, &["ls-tree", "lg/mark/modes", path])
+            .split(' ')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(mode_of("tool.sh"), "100755");
+    assert_eq!(mode_of("run.sh"), "100755");
+    assert_eq!(mode_of("src/lib.rs"), "100644");
+    // A script that loses the bit loses it on the branch too.
+    chmod("run.sh", 0o644);
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "modes", "message": "Back"}),
+    )
+    .await;
+    assert_eq!(mode_of("run.sh"), "100644");
 }
 
 #[tokio::test]

@@ -135,6 +135,8 @@ pub struct Changed {
     pub path: String,
     /// The bytes, or `None` for a deleted file.
     pub bytes: Option<Vec<u8>>,
+    /// Whether the file is executable on the project Sprite.
+    pub executable: bool,
 }
 
 /// The files that the work tree changes from a commit.
@@ -518,26 +520,7 @@ impl Zerg {
         let answer = self
             .op(project, json!({"op": "changes", "base": base}))
             .await?;
-        let files = answer["files"]
-            .as_array()
-            .ok_or_else(|| ZergError::Answer(String::from("the changes have no `files`")))?;
-        let mut changes = Changes {
-            files: Vec::with_capacity(files.len()),
-            cut: answer["cut"].as_bool().unwrap_or(false),
-        };
-        for file in files {
-            let path = file["path"]
-                .as_str()
-                .ok_or_else(|| ZergError::Answer(String::from("a change has no `path`")))?
-                .to_owned();
-            let bytes = if file["deleted"].as_bool().unwrap_or(false) {
-                None
-            } else {
-                Some(decoded(&file["base64"], "a change")?)
-            };
-            changes.files.push(Changed { path, bytes });
-        }
-        Ok(changes)
+        changes_of(&answer)
     }
 
     /// Makes a checkpoint of the project Sprite. Returns its id.
@@ -620,9 +603,75 @@ impl Zerg {
     }
 }
 
+/// The changes in the answer of a `changes` op.
+///
+/// # Errors
+///
+/// Returns why the answer does not parse.
+fn changes_of(answer: &Value) -> Result<Changes, ZergError> {
+    let files = answer["files"]
+        .as_array()
+        .ok_or_else(|| ZergError::Answer(String::from("the changes have no `files`")))?;
+    let mut changes = Changes {
+        files: Vec::with_capacity(files.len()),
+        cut: answer["cut"].as_bool().unwrap_or(false),
+    };
+    for file in files {
+        let path = file["path"]
+            .as_str()
+            .ok_or_else(|| ZergError::Answer(String::from("a change has no `path`")))?
+            .to_owned();
+        let (bytes, executable) = if file["deleted"].as_bool().unwrap_or(false) {
+            (None, false)
+        } else {
+            // A file without the bit would lose the mode of the work
+            // tree in silence, so it is refused.
+            let executable = file["executable"]
+                .as_bool()
+                .ok_or_else(|| ZergError::Answer(String::from("a change has no `executable`")))?;
+            (Some(decoded(&file["base64"], "a change")?), executable)
+        };
+        changes.files.push(Changed {
+            path,
+            bytes,
+            executable,
+        });
+    }
+    Ok(changes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_says_whether_it_is_executable_or_is_refused() {
+        let answer = json!({"files": [
+            {"path": "run.sh", "base64": "IyF4", "executable": true},
+            {"path": "a.txt", "base64": "", "executable": false},
+            {"path": "old.txt", "deleted": true},
+        ], "cut": false});
+        let changes = changes_of(&answer).unwrap();
+        let modes: Vec<(&str, bool, bool)> = changes
+            .files
+            .iter()
+            .map(|c| (c.path.as_str(), c.bytes.is_some(), c.executable))
+            .collect();
+        assert_eq!(
+            modes,
+            [
+                ("run.sh", true, true),
+                ("a.txt", true, false),
+                ("old.txt", false, false)
+            ]
+        );
+        assert_eq!(changes.files[0].bytes.as_deref(), Some(b"#!x".as_slice()));
+        // An older zerg sends no bit: the tree would lose a mode, so the
+        // answer is refused.
+        let old = json!({"files": [{"path": "run.sh", "base64": "IyF4"}]});
+        let error = changes_of(&old).unwrap_err();
+        assert!(error.to_string().contains("executable"), "{error}");
+    }
 
     #[test]
     fn the_base_of_zerg_drops_the_last_git() {

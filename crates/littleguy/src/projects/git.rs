@@ -33,13 +33,16 @@ pub struct GitOutput {
 /// An index file of one build of a tree, removed when it is dropped.
 ///
 /// Each build takes a file of its own, so two builds of one project at
-/// once never share an index or its lock.
+/// once never share an index or its lock. Only a project Sprite builds a
+/// tree this way.
+#[cfg(feature = "project-sprite")]
 #[derive(Debug)]
 #[must_use = "the index file goes when this is dropped"]
 pub struct TempIndex {
     path: PathBuf,
 }
 
+#[cfg(feature = "project-sprite")]
 impl TempIndex {
     /// A new index file in `meta_dir`, with a name no other build of this
     /// process holds.
@@ -58,6 +61,7 @@ impl TempIndex {
     }
 }
 
+#[cfg(feature = "project-sprite")]
 impl Drop for TempIndex {
     fn drop(&mut self) {
         // A file that was never written is not there to remove.

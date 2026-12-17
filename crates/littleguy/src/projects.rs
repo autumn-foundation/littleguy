@@ -1033,6 +1033,15 @@ async fn push_branch(
     Ok(answer)
 }
 
+/// The index file of a project Sprite tree.
+#[cfg(feature = "project-sprite")]
+type SpriteIndex = git::TempIndex;
+
+/// A build without project Sprites never builds a Sprite tree, so it never
+/// holds an index file.
+#[cfg(not(feature = "project-sprite"))]
+type SpriteIndex = std::convert::Infallible;
+
 /// The git of `project` with the tree of its project Sprite in an index
 /// of its own, and that index file, which goes when it is dropped.
 #[cfg(feature = "project-sprite")]
@@ -1040,7 +1049,7 @@ async fn sprite_tree(
     projects: &Projects,
     project: &Project,
     git: Git,
-) -> Result<(Git, Option<git::TempIndex>), AgentError> {
+) -> Result<(Git, Option<SpriteIndex>), AgentError> {
     let built = sprite::build(projects, project, &git).await?;
     Ok((built.git, Some(built.index)))
 }
@@ -1055,7 +1064,7 @@ async fn sprite_tree(
     _projects: &Projects,
     project: &Project,
     _git: Git,
-) -> Result<(Git, Option<git::TempIndex>), AgentError> {
+) -> Result<(Git, Option<SpriteIndex>), AgentError> {
     Err(refuse(format!(
         "{} has no project Sprite in this build",
         project.name

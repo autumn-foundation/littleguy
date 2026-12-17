@@ -179,10 +179,23 @@ impl Catalog {
     /// when it fails, the words rank alone.
     pub async fn search(&self, query: &str) -> Vec<&Entry> {
         let meaning = match self.meaning.get() {
-            Some(meaning) => meaning.order(query, &self.names()).await,
+            Some(meaning) => meaning.order(query, &self.names(), self.digest()).await,
             None => Vec::new(),
         };
         self.ranked(query, &meaning)
+    }
+
+    /// The digest of the name and the description of each tool. The
+    /// cache of the meaning search keys its answers by it.
+    fn digest(&self) -> u64 {
+        crate::fnv::fnv1a(
+            &self
+                .entries
+                .iter()
+                .map(|entry| format!("{}\0{}", entry.name(), entry.definition.description))
+                .collect::<Vec<_>>()
+                .join("\0"),
+        )
     }
 
     /// The entries of [`kernel::fuse`] over `query` and `meaning`.

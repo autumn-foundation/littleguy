@@ -34,6 +34,10 @@ use crate::wake::Wake;
 /// What a reload needs that the config does not hold, and the config that
 /// runs.
 pub(super) struct Kit {
+    /// The mirror of the catalog tools. It keeps the reconciles of the
+    /// loads in order (ADR `catalogs-search-by-meaning`).
+    #[cfg(all(feature = "catalog", feature = "aletheia"))]
+    pub(super) tool_mirror: crate::mirror::ToolMirror,
     /// The database path of the owner. Its folder holds the other files of
     /// the owner, such as `memory.db` and the workspace.
     pub(super) db: PathBuf,
@@ -438,7 +442,7 @@ impl Kit {
             return;
         };
         let owner = config.owner.as_str();
-        crate::mirror::mirror_tools(&aletheia, owner, &catalog);
+        self.tool_mirror.mirror(&aletheia, owner, &catalog);
         let search = crate::mirror::MirrorSearch::new(
             &aletheia,
             littleguy_stores::aletheia::Mirrored::Tool,

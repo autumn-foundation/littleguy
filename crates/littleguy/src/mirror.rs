@@ -16,7 +16,7 @@
 //!
 //! The mirror also holds each catalog tool, in a scope of its own. The
 //! config is the record of a tool, so each load of the config brings the
-//! tools level ([`mirror_tools`]). A [`MirrorSearch`] finds a tool or a
+//! tools level ([`ToolMirror`]). A [`MirrorSearch`] finds a tool or a
 //! skill by its meaning for a discover call (ADR
 //! `catalogs-search-by-meaning`).
 
@@ -250,31 +250,64 @@ pub fn tools_scope(owner: &str) -> autumn_harvest_agent::memory::MemoryScope {
     ))
 }
 
-/// Brings the catalog tools of the mirror of `owner` level with
-/// `catalog`, in a background task that holds the Sprite (ADR 0051). The
-/// embedder embeds only a new or a changed tool. A failure logs, and the
-/// next load of the config tries again. Until the mirror is level,
-/// `discover_tools` ranks a missing tool by its words. A call outside a
-/// Tokio runtime mirrors nothing, and logs it.
+/// The mirror of the catalog tools: one reconcile at a time, in the order
+/// of the loads of the config.
+///
+/// A reconcile reads the mirror and waits for the embedder before it
+/// writes. So two reconciles of two quick loads could write in the wrong
+/// order, and an old description could replace a new one. Each load takes
+/// the next number. A reconcile runs only while it holds the turn, and
+/// skips when a later load took a number since: that later reconcile
+/// writes the newest catalog.
 #[cfg(feature = "catalog")]
-pub fn mirror_tools(
-    stores: &std::sync::Arc<littleguy_stores::aletheia::AletheiaStores>,
-    owner: &str,
-    catalog: &crate::catalog::Catalog,
-) {
-    if tokio::runtime::Handle::try_current().is_err() {
-        tracing::warn!("no runtime: the tool mirror waits for the next load");
-        return;
-    }
-    let stores = std::sync::Arc::clone(stores);
-    let (scope, record) = (tools_scope(owner), catalog.records());
-    crate::sprite_task::spawn(async move {
-        let kind = littleguy_stores::aletheia::Mirrored::Tool;
-        match stores.reconcile_docs(kind, &scope, &record).await {
-            Ok(wrote) => tracing::debug!(wrote, "the tool mirror is level"),
-            Err(error) => tracing::warn!(%error, "the tool mirror waits for the next load"),
+#[derive(Debug, Clone, Default)]
+pub struct ToolMirror {
+    /// The number of the newest load.
+    latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Held by the reconcile that runs.
+    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(feature = "catalog")]
+impl ToolMirror {
+    /// Brings the catalog tools of the mirror of `owner` level with
+    /// `catalog`, in a background task that holds the Sprite (ADR 0051).
+    /// The embedder embeds only a new or a changed tool. A failure logs,
+    /// and the next load of the config tries again. Until the mirror is
+    /// level, `discover_tools` ranks a missing tool by its words. A call
+    /// outside a Tokio runtime mirrors nothing, and logs it.
+    pub fn mirror(
+        &self,
+        stores: &std::sync::Arc<littleguy_stores::aletheia::AletheiaStores>,
+        owner: &str,
+        catalog: &crate::catalog::Catalog,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::warn!("no runtime: the tool mirror waits for the next load");
+            return;
         }
-    });
+        let load = self.latest.fetch_add(1, Ordering::SeqCst) + 1;
+        let (latest, turn) = (
+            std::sync::Arc::clone(&self.latest),
+            std::sync::Arc::clone(&self.turn),
+        );
+        let stores = std::sync::Arc::clone(stores);
+        let (scope, record) = (tools_scope(owner), catalog.records());
+        crate::sprite_task::spawn(async move {
+            let _turn = turn.lock().await;
+            if latest.load(Ordering::SeqCst) != load {
+                tracing::debug!(load, "a later load mirrors the tools");
+                return;
+            }
+            let kind = littleguy_stores::aletheia::Mirrored::Tool;
+            match stores.reconcile_docs(kind, &scope, &record).await {
+                Ok(wrote) => tracing::debug!(wrote, "the tool mirror is level"),
+                Err(error) => tracing::warn!(%error, "the tool mirror waits for the next load"),
+            }
+        });
+    }
 }
 
 /// A meaning search over one kind of the mirror in one scope, for a
@@ -614,7 +647,7 @@ mod search_tests {
             &[],
         );
         let stores = stores().await.unwrap();
-        mirror_tools(&stores, "mark", &catalog);
+        ToolMirror::default().mirror(&stores, "mark", &catalog);
         let scope = tools_scope("mark");
         assert_eq!(
             scope.as_str(),
@@ -654,19 +687,88 @@ mod search_tests {
     fn a_mirror_outside_a_runtime_writes_nothing() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let stores = runtime.block_on(stores()).unwrap();
-        let tool: Arc<dyn autumn_harvest_agent::Tool> =
-            Arc::new(autumn_harvest_agent::FnTool::new(
-                "tide_table",
-                "Gives the high water times.",
-                json!({}),
-                |_| async { Ok(json!("done")) },
-            ));
-        let catalog = crate::catalog::Catalog::new(&[tool], &[]);
-        mirror_tools(&stores, "mark", &catalog);
+        let catalog = one_tool("Gives the high water times.");
+        ToolMirror::default().mirror(&stores, "mark", &catalog);
         let mirrored = runtime
             .block_on(stores.mirrored_docs(Mirrored::Tool, &tools_scope("mark")))
             .unwrap();
         assert_eq!(mirrored, std::collections::BTreeMap::new());
+    }
+
+    #[cfg(feature = "catalog")]
+    fn one_tool(about: &str) -> crate::catalog::Catalog {
+        let tool: Arc<dyn autumn_harvest_agent::Tool> = Arc::new(
+            autumn_harvest_agent::FnTool::new("tide_table", about, json!({}), |_| async {
+                Ok(json!("done"))
+            }),
+        );
+        crate::catalog::Catalog::new(&[tool], &[])
+    }
+
+    /// The tools of the mirror of "mark", once they equal `want` or after
+    /// a second.
+    #[cfg(feature = "catalog")]
+    async fn settled(
+        stores: &AletheiaStores,
+        want: &std::collections::BTreeMap<String, String>,
+    ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+        let mut mirrored = std::collections::BTreeMap::new();
+        for _ in 0..200 {
+            mirrored = stores
+                .mirrored_docs(Mirrored::Tool, &tools_scope("mark"))
+                .await?;
+            if mirrored == *want {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        Ok(mirrored)
+    }
+
+    #[cfg(feature = "catalog")]
+    #[tokio::test]
+    async fn a_superseded_load_writes_nothing() {
+        let stores = stores().await.unwrap();
+        let mirror = ToolMirror::default();
+        let turn = Arc::clone(&mirror.turn);
+        let held = turn.lock().await;
+        mirror.mirror(&stores, "mark", &one_tool("Old high water times."));
+        // A later load takes the next number before the first reconcile runs.
+        mirror
+            .latest
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(held);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _wait = turn.lock().await;
+        let mirrored = stores
+            .mirrored_docs(Mirrored::Tool, &tools_scope("mark"))
+            .await
+            .unwrap();
+        assert_eq!(mirrored, std::collections::BTreeMap::new());
+    }
+
+    #[cfg(feature = "catalog")]
+    #[tokio::test]
+    async fn the_newest_load_wins_whatever_order_the_tasks_run() {
+        let stores = stores().await.unwrap();
+        let mirror = ToolMirror::default();
+        let held = mirror.turn.lock().await;
+        let old = one_tool("Old high water times.");
+        let new = one_tool("New high water times.");
+        mirror.mirror(&stores, "mark", &old);
+        mirror.mirror(&stores, "mark", &new);
+        drop(held);
+        assert_eq!(
+            settled(&stores, &new.records()).await.unwrap(),
+            new.records()
+        );
+        // The old reconcile never writes after the new one.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _wait = mirror.turn.lock().await;
+        assert_eq!(
+            settled(&stores, &new.records()).await.unwrap(),
+            new.records()
+        );
     }
 
     #[cfg(feature = "skill-catalog")]

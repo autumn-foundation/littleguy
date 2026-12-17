@@ -38,9 +38,13 @@ config builds the catalog again.
   scope, `<assistant scope>:tools`. So `recall` never shows a tool: no
   recall kind names the label.
 - **Each load of the config mirrors the catalog in the background.**
-  After the catalog is built, `mirror::mirror_tools` starts
+  After the catalog is built, `mirror::ToolMirror` starts
   `reconcile_docs` over the catalog tools through `sprite_task::spawn`,
-  so a Sprite does not pause in the middle of it (ADR 0051). Only a new or a changed tool
+  so a Sprite does not pause in the middle of it (ADR 0051). The
+  reconciles run one at a time. Each load takes the next number, and a
+  reconcile that a later load superseded writes nothing. A reconcile reads
+  the mirror and waits for the embedder before it writes, so without the
+  order an old catalog could replace a new one. Only a new or a changed tool
   costs an embedder call. A tool that leaves the catalog ends in the
   mirror. The load never waits for the embedder (ADR
   `embeddings-fill-in-the-background`). It runs only with the catalog on,
@@ -72,11 +76,16 @@ config builds the catalog again.
   catalog, as before, and asks no embedder. A failed search, memory off,
   or a build without `aletheia` ranks by words alone.
 - **One query keeps one order.** `discover::ByMeaning` keeps each answer
-  by the words of the query and the names it ranked, up to
-  `CACHED_QUERIES` (64) queries. So the next page of a query lists the
-  same order, and costs no embedder call. A new tool or skill changes the
-  names, so the search runs again. A failed search is not kept. A reload
-  builds a new catalog with an empty cache.
+  for `CACHE_TTL` (60 s), by the words of the query, the names it ranked
+  and a digest of the items, up to `CACHED_QUERIES` (64) queries. So the
+  next page of a query lists the same order, and costs no embedder call.
+  - A new tool or skill changes the names, and a changed description or
+    skill body changes the digest. Either runs the search again.
+  - A failed search and an empty answer are not kept. An empty answer may
+    come from a mirror that is not level yet.
+  - The time limit bounds an answer from a mirror that was part way
+    through a reconcile or a fill.
+  - A reload builds a new catalog with an empty cache.
 - **The model reads one more hint.** The descriptions of the two discover
   tools now say to name what the tool does. This changes the tools block
   once, at the upgrade.
@@ -128,6 +137,8 @@ keeps apart.
 | A search shows a core tool. | Core tools are not in the catalog, and names are checked against it. |
 | Each query matches every tool. | Only the 10 closest names join. |
 | Two pages of a query list two orders. | The answer stays in the cache by query. |
+| A cached answer predates the mirror. | No empty answer is kept, a changed item changes the key, and an answer lasts 60 s. |
+| Two quick loads reconcile in the wrong order. | One reconcile at a time, and a superseded load writes nothing. |
 | A failed embedder breaks discover. | The words rank alone. |
 | A tool shows in `recall`. | No recall kind names the `Tool` label. |
 | The skill mirror lags the folder. | The search refreshes the skills first. |

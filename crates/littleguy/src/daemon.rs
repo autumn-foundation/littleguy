@@ -1423,6 +1423,8 @@ impl Daemon {
         let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
         let mut kit = reload::Kit {
+            #[cfg(all(feature = "catalog", feature = "aletheia"))]
+            tool_mirror: crate::mirror::ToolMirror::default(),
             db: db.to_path_buf(),
             runtime,
             // A side model defaults to the model of the assistant.

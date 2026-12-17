@@ -260,7 +260,7 @@ struct Discover {
 impl Discover {
     async fn run(&self, input: &Value) -> Result<Value, AgentError> {
         let ask = Ask::parse(input)?;
-        let mut known: Vec<(String, String)> = self
+        let mut loaded: Vec<(String, String, String)> = self
             .skills
             .get()
             .and_then(|dir| crate::skills::load(&dir).ok())
@@ -268,12 +268,25 @@ impl Discover {
                 shelf
                     .skills
                     .into_iter()
-                    .map(|skill| (skill.name, skill.description))
+                    .map(|skill| (skill.name, skill.description, skill.body))
                     .collect()
             })
             .unwrap_or_default();
         // The engine lists skills in name order. The tool does too.
-        known.sort();
+        loaded.sort();
+        // The mirror embeds the description and the body, so a change to
+        // either asks the meaning search again.
+        let digest = crate::fnv::fnv1a(
+            &loaded
+                .iter()
+                .map(|(name, about, body)| format!("{name}\0{about}\0{body}"))
+                .collect::<Vec<_>>()
+                .join("\0"),
+        );
+        let known: Vec<(String, String)> = loaded
+            .into_iter()
+            .map(|(name, about, _)| (name, about))
+            .collect();
         let items: Vec<(&str, &str)> = known
             .iter()
             .map(|(name, about)| (name.as_str(), about.as_str()))
@@ -281,7 +294,7 @@ impl Discover {
         let meaning = match &self.meaning {
             Some(meaning) => {
                 let names: Vec<&str> = items.iter().map(|(name, _)| *name).collect();
-                meaning.order(ask.query, &names).await
+                meaning.order(ask.query, &names, digest).await
             }
             None => Vec::new(),
         };

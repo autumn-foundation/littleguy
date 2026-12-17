@@ -175,7 +175,7 @@ async fn a_get_with_no_connection_waits_and_goes_on_after_the_connect() {
 
     let waiting = daemon.handle_request(UID, request("c-1", GET)).await;
     let Response::Waiting { approval: id } = waiting else {
-        panic!("a read with no connection does not wait: {waiting:?}");
+        panic!("a read with no connection does not wait");
     };
     assert_eq!(
         fake.requests_to(&items).len(),
@@ -186,16 +186,8 @@ async fn a_get_with_no_connection_waits_and_goes_on_after_the_connect() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].id, id);
     assert_eq!(entries[0].tool, "api_get");
-    assert!(
-        entries[0].text.contains("Connect `acme`"),
-        "{}",
-        entries[0].text
-    );
-    assert!(
-        entries[0].text.contains("lg connect acme"),
-        "{}",
-        entries[0].text
-    );
+    assert!(entries[0].text.contains("Connect `acme`"));
+    assert!(entries[0].text.contains("lg connect acme"));
     assert!(
         !entries[0].text.contains("connect_session_token"),
         "the record holds no connect link"
@@ -205,7 +197,7 @@ async fn a_get_with_no_connection_waits_and_goes_on_after_the_connect() {
     let busy = daemon.handle_request(UID, request("c-2", "hello")).await;
     assert!(
         matches!(busy, Response::Busy { approval } if approval == id),
-        "{busy:?}"
+        "a message waits for the request"
     );
 
     // A tick before the connect leaves the call waiting.
@@ -229,7 +221,7 @@ async fn a_get_with_no_connection_waits_and_goes_on_after_the_connect() {
     );
     assert_eq!(waiting_entries(&mut daemon).await.len(), 0);
     let after = daemon.handle_request(UID, request("c-3", "hello")).await;
-    assert!(matches!(after, Response::Reply { .. }), "{after:?}");
+    assert!(matches!(after, Response::Reply { .. }));
     stop(&mut daemon).await;
 }
 
@@ -252,7 +244,7 @@ async fn a_denied_connect_ends_the_wait_and_no_call_goes_out() {
             },
         )
         .await;
-    assert!(matches!(denied, Response::Reply { .. }), "{denied:?}");
+    assert!(matches!(denied, Response::Reply { .. }));
     assert_eq!(fake.requests_to(&items).len(), 0);
     assert_eq!(waiting_entries(&mut daemon).await.len(), 0);
     let state = sqlite::state(&daemon.rt, daemon.assistant())
@@ -279,7 +271,7 @@ async fn an_approve_with_no_connection_asks_again() {
         .handle_request(UID, Request::Approve { id: first })
         .await;
     let Response::Waiting { approval: second } = again else {
-        panic!("a false connect does not ask again: {again:?}");
+        panic!("a false connect does not ask again");
     };
     assert_ne!(first, second, "the second wait is a new request");
     assert_eq!(
@@ -315,16 +307,12 @@ async fn the_approver_gets_the_link_and_the_answer_after_the_connect() {
         .set_slack(SlackApi::new(slack.api_base.clone(), BOT_TOKEN, APP_TOKEN));
 
     let waiting = daemon.handle_request(UID, request("s-1", GET)).await;
-    assert!(matches!(waiting, Response::Waiting { .. }), "{waiting:?}");
+    assert!(matches!(waiting, Response::Waiting { .. }));
     let posted = slack.posted();
     assert_eq!(posted.len(), 1, "the approver gets one notice");
     assert_eq!(posted[0].channel, "DU9");
-    assert!(
-        posted[0].text.contains("connect_session_token="),
-        "{}",
-        posted[0].text
-    );
-    assert!(posted[0].text.contains("lg deny"), "{}", posted[0].text);
+    assert!(posted[0].text.contains("connect_session_token="));
+    assert!(posted[0].text.contains("lg deny"));
     let records = waiting_entries(&mut daemon).await;
     assert!(
         !records[0].text.contains("connect_session_token"),
@@ -341,7 +329,7 @@ async fn the_approver_gets_the_link_and_the_answer_after_the_connect() {
     daemon.tick().await.unwrap();
     assert_eq!(fake.requests_to(&items).len(), 1);
     let posted = slack.posted();
-    assert_eq!(posted.len(), 2, "the approver gets the answer: {posted:?}");
+    assert_eq!(posted.len(), 2, "the approver gets the answer");
     assert_eq!(posted[1].channel, "DU9");
     assert!(
         !posted[1].text.contains("connect_session_token"),

@@ -12,7 +12,8 @@
 //! evicts it. Both carry an embedding, so [`AletheiaStores::recall`] finds
 //! them by meaning, at every time, now or as of a past time. With the
 //! `semantic-reasoning` feature, [`AletheiaStores::connect`] finds what
-//! lies between topics.
+//! lies between topics. With the `explore` feature, the views of
+//! [`explore`] read the memory through more engines of AletheiaDB.
 //!
 //! The temporal vector index of AletheiaDB keeps the vectors as they were
 //! at each write (ADR 0047, amended). A recall as of a past time reads it,
@@ -44,6 +45,8 @@ mod edges;
 mod ends;
 #[cfg(feature = "entity-graph")]
 mod entities;
+#[cfg(feature = "explore")]
+pub mod explore;
 mod fill;
 mod graph;
 pub mod health;
@@ -793,11 +796,13 @@ impl AletheiaStores {
                 .map_err(|e| agent(&e))?
         };
         if let Some(stored) = stored {
-            // An edit fails only by the rules of `apply_op`, and each such
-            // error is a `Tool` error.
+            // An edit fails only by the rules of `apply_op`, so each stored
+            // error is a refusal. Engine 0.12 gives a refusal the kind
+            // `Refused` (autumn-harvest #3012). A row of an older build holds
+            // a refusal too, so it replays as `Refused` as well.
             return stored.map_or_else(
                 || current(&before, op),
-                |message| Err(AgentError::new(ErrorKind::Tool, message)),
+                |message| Err(AgentError::refused(message)),
             );
         }
         let mut after = before.clone();
@@ -996,9 +1001,7 @@ fn current(blocks: &[MemoryBlock], op: &MemoryOp) -> Result<MemoryBlock, AgentEr
         .iter()
         .find(|block| block.label == op.block())
         .cloned()
-        .ok_or_else(|| {
-            AgentError::new(ErrorKind::Tool, format!("no memory block {:?}", op.block()))
-        })
+        .ok_or_else(|| AgentError::refused(format!("no memory block {:?}", op.block())))
 }
 
 /// One memory entry, with its block and its flow labels.

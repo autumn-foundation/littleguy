@@ -384,8 +384,7 @@ async fn measure(
 /// config of the repository. `--in-place` mutates the arm itself.
 #[derive(Debug, Clone)]
 pub struct CargoMutants {
-    /// `[sandbox]`, for its environment, with the toolchains that the host
-    /// gave at start (`ToolchainWatch::apply`).
+    /// `[sandbox]`, for its toolchains and its environment.
     pub sandbox: littleguy_core::SandboxConfig,
     /// The names of the variables that hold secrets.
     pub secrets: Vec<String>,

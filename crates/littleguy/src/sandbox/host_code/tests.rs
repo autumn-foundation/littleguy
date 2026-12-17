@@ -31,11 +31,8 @@ fn runtime(dir: &Path) -> Arc<SandboxRuntime> {
 
 fn ctx() -> ToolContext {
     ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: String::from("c-1"),
-        session_id: None,
         step: 2,
-        workspace: None,
+        ..ToolContext::new(RunId::new("run-1"), String::from("c-1"))
     }
 }
 

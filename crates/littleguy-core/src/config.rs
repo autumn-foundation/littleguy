@@ -1425,6 +1425,9 @@ pub enum ModelProvider {
     /// OpenRouter.
     #[serde(rename = "openrouter")]
     OpenRouter,
+    /// A local owner's subscription over the Responses API.
+    #[serde(rename = "chatgpt-plan")]
+    ChatgptPlan,
 }
 
 /// How hard a reasoning model thinks, in `[model]` (ADR 0060).

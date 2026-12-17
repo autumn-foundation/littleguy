@@ -14,14 +14,15 @@ use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use autumn_plugin_aletheiadb::aletheiadb::storage::historical::HistoricalStats;
-use autumn_plugin_aletheiadb::aletheiadb::{AletheiaDB, DatabaseStats};
+use autumn_plugin_aletheiadb::aletheiadb::{AletheiaDB, DatabaseStats, HistoricalDepthStats};
 use autumn_plugin_aletheiadb::{AletheiaDb, AletheiaDbError};
 use littleguy_core::recount::{Step, after_open, counts_agree};
 
-/// The error of a health read when the counters disagree.
+/// The warning when the counters still disagree after the recount. The
+/// health still answers, and marks its version counts.
 pub(super) const DISAGREE: &str = "the version counters of the memory store disagree after a \
                                    replay of its log (issue #228): the recount at open did not \
-                                   repair them";
+                                   repair them, so the health marks its version counts";
 
 /// True when the anchors and the deltas of the nodes, and of the edges, add
 /// up to their versions. Each triple is anchors, deltas and versions.
@@ -49,12 +50,33 @@ fn history_agrees(stats: &HistoricalStats) -> bool {
     )
 }
 
-/// The statistics of `engine`, or `None` when its counters disagree. A
-/// debug build of the engine panics when they disagree, and a release
-/// build gives incorrect counts.
-pub(super) fn checked_stats(engine: &AletheiaDB) -> Option<DatabaseStats> {
-    let stats = catch_unwind(AssertUnwindSafe(|| engine.stats())).ok()?;
-    let history = &stats.historical;
+/// A read of the statistics of the engine.
+pub(super) enum StatsRead {
+    /// The counters agree.
+    Counted(Box<DatabaseStats>),
+    /// The engine answered, but its anchors and deltas do not add up to
+    /// its versions. A release build of the engine gives this.
+    Miscounted(Box<DatabaseStats>),
+    /// The engine panicked on its own check of the counters. A debug
+    /// build of the engine gives this, and reads no statistics at all.
+    Unread,
+}
+
+/// Reads the statistics of `engine`. Counters that disagree never fail the
+/// read: the health still answers, and marks the version counts.
+pub(super) fn read_stats(engine: &AletheiaDB) -> StatsRead {
+    let Ok(stats) = catch_unwind(AssertUnwindSafe(|| engine.stats())) else {
+        return StatsRead::Unread;
+    };
+    if depth_agrees(&stats.historical) {
+        StatsRead::Counted(Box::new(stats))
+    } else {
+        StatsRead::Miscounted(Box::new(stats))
+    }
+}
+
+/// True when the counters of `history`, as `stats()` gives them, agree.
+fn depth_agrees(history: &HistoricalDepthStats) -> bool {
     agree(
         [
             history.node_anchor_count,
@@ -67,7 +89,6 @@ pub(super) fn checked_stats(engine: &AletheiaDB) -> Option<DatabaseStats> {
             history.total_edge_versions,
         ],
     )
-    .then_some(stats)
 }
 
 /// Reads the counters of `engine`. A debug build of the engine panics when
@@ -106,8 +127,8 @@ async fn persist(db: &AletheiaDb) -> Result<(), AletheiaDbError> {
 ///
 /// It persists the indexes and calls `reopen` one time. `reopen` closes
 /// `db` and opens it again. When the persist fails, or the counters still
-/// disagree, it logs a warning and keeps the store. A health read then
-/// gives [`DISAGREE`].
+/// disagree, it logs [`DISAGREE`] and keeps the store. A health read then
+/// marks its version counts as miscounted.
 ///
 /// # Errors
 ///

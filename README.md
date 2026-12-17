@@ -78,10 +78,22 @@ The API key never goes in `lg.toml`. A change applies at the next start of
 
 ```toml
 [model]
-provider = "openrouter"       # offline, claude, openai or openrouter
+provider = "openrouter"       # offline, claude, openai, openrouter or chatgpt-plan
 name = "vendor/model"
 reasoning = "low"             # openai and openrouter only
 ```
+
+### Use a ChatGPT plan
+
+On Unix, `lg chatgpt-login` prints a local-browser sign-in link.
+Allow ChatGPT plan usage, run `lg chatgpt-models`, then try one task:
+
+```sh
+lg run --model chatgpt-plan --model-name <model-slug> "Reply with exactly: plan works."
+```
+
+This opt-in route uses your eligible ChatGPT plan allowance and does not
+fall back to a paid key. See the [standalone preview notes](docs/proposals/chatgpt-plan.md).
 
 ## Build features
 
@@ -504,6 +516,33 @@ It only reads, and it shows current facts and episodes only. The
 `semantic-reasoning` feature holds it, on by default. It needs `aletheia`
 and turns on the `semantic-reasoning` cohort of AletheiaDB.
 [ADR 0049](docs/adr/0049-connect-by-meaning.md) explains the design.
+
+### Explore the memory
+
+`explore` looks at the memory in ways that `recall` and `connect` cannot.
+Each call picks one `view`, and each view runs an engine of AletheiaDB:
+
+| View | Engine | What it answers |
+|---|---|---|
+| `thread` | Horizon | How far a `topic` reaches through the episodes and facts, and where it turns into something else |
+| `about` | The hybrid query | What the memory holds about one `entity`, as subject, object or mention, best first for an optional `topic` |
+| `duplicates` | The filtered vector search | Which current facts say the same thing twice |
+| `typical` | Archetype | The `core` and the `outliers` of a `topic` |
+| `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
+
+```text
+explore {"view": "thread", "topic": "the trip to Lisbon"}
+explore {"view": "about", "entity": "zerg", "topic": "deploys"}
+explore {"view": "duplicates"}
+```
+
+It only reads, and it shows current entries of your own memory only. A
+search that runs inside the index filters by scope, so the memory of
+another tenant never takes a place. The `explore` feature holds it, on by
+default. It needs `aletheia` and turns on the `semantic-search` and
+`semantic-characterization` cohorts. The `about` view needs
+`entity-graph`. [ADR: explore the memory](docs/adr/explore-the-memory.md)
+explains which engines fit and why the others wait.
 
 ## Morning brief
 
@@ -1305,7 +1344,7 @@ network = true
 approve = "dangerous"
 
 [sandbox.limits]
-default = { timeout_secs = 540 }   # the engine caps a tool call at 10 minutes
+default = { timeout_secs = 540 }   # the engine caps a tool call at 9 minutes
 
 [memory]
 enabled = false
@@ -1377,11 +1416,13 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   in a terminal of the editor, in the folder of the session, and the
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each
-  mode. The bridge stops a command after 10 minutes. It is off by
+  mode. No answer in 4 minutes counts as a refusal. The bridge stops a
+  command 8 minutes after the assistant asks for it. It is off by
   default, and an editor that offers no terminal never gets one.
 - **Modes.** In `Ask` mode, the default, each edit shows its diff and
-  waits for your permission in the editor. In `Edit` mode, edits go at
-  once, and the editor still shows each diff for review.
+  waits for your permission in the editor. No answer in 4 minutes counts
+  as a refusal. In `Edit` mode, edits go at once, and the editor still
+  shows each diff for review.
 - **MCP servers.** The MCP servers of the editor are not used: the tools
   of the assistant come from its own config.
 

@@ -199,6 +199,11 @@
           "const": "openrouter",
           "description": "OpenRouter.",
           "type": "string"
+        },
+        {
+          "const": "chatgpt-plan",
+          "description": "A local owner's subscription over the Responses API.",
+          "type": "string"
         }
       ]
     },

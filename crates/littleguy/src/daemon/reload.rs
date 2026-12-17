@@ -509,8 +509,8 @@ impl Kit {
         Ok(tools)
     }
 
-    /// Adds `recall`, and `connect` where the build has it, when memory is
-    /// on and the AletheiaDB store is open.
+    /// Adds `recall`, and `connect` and `explore` where the build has them,
+    /// when memory is on and the AletheiaDB store is open.
     ///
     /// # Errors
     ///
@@ -553,6 +553,20 @@ impl Kit {
             #[cfg(feature = "semantic-reasoning")]
             {
                 tools = tools.with(vec![crate::connect::tool(
+                    aletheia,
+                    config.owner.as_str(),
+                    #[cfg(feature = "explore")]
+                    refresh.clone(),
+                    #[cfg(not(feature = "explore"))]
+                    refresh,
+                )]);
+            }
+
+            // `explore` reads it through more engines (ADR
+            // `explore-the-memory`).
+            #[cfg(feature = "explore")]
+            {
+                tools = tools.with(vec![crate::explore::tool(
                     aletheia,
                     config.owner.as_str(),
                     refresh,
@@ -655,7 +669,7 @@ impl Kit {
                     settings = Some(crate::mutants::Settings {
                         projects: Arc::clone(&projects),
                         tool: Arc::new(crate::mutants::CargoMutants {
-                            sandbox: self.toolchains.apply(sandbox),
+                            sandbox: sandbox.clone(),
                             secrets: config.secret_vars(),
                         }),
                     });

@@ -96,13 +96,7 @@ fn finish_reasons_have_names() {
 fn a_spanned_tool_keeps_its_name_and_its_error() {
     let tool = SpannedTool::wrap(Arc::new(Broken));
     assert_eq!(tool.name(), "broken");
-    let ctx = ToolContext {
-        run_id: RunId::new("r-1"),
-        call_id: String::from("c-1"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    };
+    let ctx = ToolContext::new(RunId::new("r-1"), String::from("c-1"));
     let error = block_on(tool.execute(serde_json::json!({}), &ctx)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Provider);
 }
@@ -330,13 +324,7 @@ mod otel {
     fn a_failed_tool_call_is_an_error_span() {
         let spans = spans_of(|| {
             let tool = SpannedTool::wrap(Arc::new(Broken));
-            let ctx = ToolContext {
-                run_id: RunId::new("r-1"),
-                call_id: String::from("c-1"),
-                session_id: None,
-                step: 0,
-                workspace: None,
-            };
+            let ctx = ToolContext::new(RunId::new("r-1"), String::from("c-1"));
             let _ = block_on(tool.execute(serde_json::json!({}), &ctx));
         });
         let call = named(&spans, "execute_tool broken");

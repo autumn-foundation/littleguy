@@ -1067,12 +1067,30 @@ widgets:
         assert_eq!(authorize.host_str(), Some("auth.acme.example.com"));
         assert_eq!(query(&authorize, "client_id").as_deref(), Some("client-1"));
         let state = query(&authorize, "state").unwrap();
+        // San Mateo 0.3 binds the flow to the browser that starts it (RFC
+        // 9700, section 4.7.1). The browser sends the flow cookie of the
+        // start page with the callback.
+        let flow = start_page.headers()["set-cookie"].to_str().unwrap();
+        let flow = flow.split(';').next().unwrap().to_owned();
         let callback = format!(
             "{}/oauth/callback?code=code-1&state={state}",
             connections.server_url()
         );
-        let back = browser.get(callback).send().await.unwrap();
-        assert!(back.status().is_success(), "{}", back.status());
+        let stray = browser.get(&callback).send().await.unwrap();
+        assert_eq!(
+            stray.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "a callback without the flow cookie connects nothing"
+        );
+        let back = browser
+            .get(callback)
+            .header("cookie", flow)
+            .send()
+            .await
+            .unwrap();
+        let status = back.status();
+        let body = back.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {body}");
 
         let entries = connections.list().await.unwrap();
         assert_eq!(entries.len(), 1);

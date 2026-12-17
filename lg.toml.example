@@ -77,7 +77,7 @@ window = 80
 ## The model of this agent (ADR 0060). Each setting is optional and wins
 ## over its flag. A change applies at the next start of `lg serve`.
 # [model]
-# provider = "openrouter"             # offline, claude, openai or openrouter; --model
+# provider = "openrouter"             # offline, claude, openai, openrouter or chatgpt-plan; --model
 # name = "vendor/model"               # --model-name
 # reasoning = "low"                   # none, minimal, low, medium or high; openai and openrouter only
 # council_name = "vendor/small-model" # the model of [council]; --council-model-name

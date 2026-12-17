@@ -394,3 +394,101 @@ fn the_check_does_not_follow_the_graph() {
         vec![littleguy_stores::aletheia::RecallKind::Fact]
     );
 }
+
+#[tokio::test]
+async fn a_restore_after_a_crash_writes_the_entry_once() {
+    let kit = Kit::with(&[TEA]).await;
+    let id = kit
+        .record
+        .record_end(SCOPE, "memory", GYM, ROME, 1)
+        .unwrap();
+    let crashing = crate::held::crash::AfterCommit {
+        inner: Arc::clone(&kit.store) as Arc<dyn MemoryStore>,
+    };
+    let stopped = restore(&kit.record, &crashing, id).await.unwrap_err();
+    assert!(stopped.contains("did not restore"), "{stopped}");
+    assert_eq!(kit.record.fact_end(id).unwrap().unwrap().restored_ms, None);
+    restore(&kit.record, kit.store.as_ref(), id).await.unwrap();
+    assert!(
+        kit.record
+            .fact_end(id)
+            .unwrap()
+            .unwrap()
+            .restored_ms
+            .is_some()
+    );
+    let gym = conflict::without_date(GYM);
+    assert_eq!(kit.entries().await, vec![TEA.to_owned(), gym]);
+}
+
+#[tokio::test]
+async fn a_restore_refused_on_a_full_block_runs_again_once_there_is_room() {
+    let kit = Kit::with(&[]).await;
+    let scope = MemoryScope::new(SCOPE);
+    kit.store
+        .ensure_block(&scope, MemoryBlock::new("user", "", 12))
+        .await
+        .unwrap();
+    let big = MemoryOp::Add {
+        block: String::from("user"),
+        text: String::from("aaaaaaaaaa"),
+    };
+    kit.store
+        .apply(&scope, big, &EditKey::new("f1"))
+        .await
+        .unwrap();
+    let id = kit
+        .record
+        .record_end(SCOPE, "user", "bbbb", "x", 1)
+        .unwrap();
+    let full = restore(&kit.record, kit.store.as_ref(), id)
+        .await
+        .unwrap_err();
+    assert!(full.contains("did not restore"), "{full}");
+    let room = MemoryOp::Remove {
+        block: String::from("user"),
+        old: String::from("aaaaaaaaaa"),
+    };
+    kit.store
+        .apply(&scope, room, &EditKey::new("f2"))
+        .await
+        .unwrap();
+    restore(&kit.record, kit.store.as_ref(), id).await.unwrap();
+    let user = kit
+        .store
+        .load(&scope)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|block| block.label == "user")
+        .unwrap();
+    assert_eq!(user.entries, vec![String::from("bbbb")]);
+    assert!(
+        restore(&kit.record, kit.store.as_ref(), id)
+            .await
+            .unwrap_err()
+            .contains("restored already")
+    );
+}
+
+#[tokio::test]
+async fn a_restore_that_broke_before_the_commit_keeps_its_state_and_applies_later() {
+    let kit = Kit::with(&[TEA]).await;
+    let id = kit
+        .record
+        .record_end(SCOPE, "memory", "gym", ROME, 1)
+        .unwrap();
+    let down = crate::held::crash::Down {
+        inner: Arc::clone(&kit.store) as Arc<dyn MemoryStore>,
+    };
+    let broke = restore(&kit.record, &down, id).await.unwrap_err();
+    assert!(broke.contains("did not restore"), "{broke}");
+    let end = kit.record.fact_end(id).unwrap().unwrap();
+    assert!(end.attempt.is_some(), "a break keeps the state");
+    assert_eq!(end.restored_ms, None);
+    restore(&kit.record, kit.store.as_ref(), id).await.unwrap();
+    assert_eq!(
+        kit.entries().await,
+        vec![TEA.to_owned(), String::from("gym")]
+    );
+}

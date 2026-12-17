@@ -2262,22 +2262,25 @@ save. `lg reload` does the same at once and prints what changed:
 
 ```sh
 lg reload
-# applied: camel, discord
+# applied: system, discord, camel
 # at the next start of `lg serve`: ui
 ```
 
 A new camel route starts, and a removed one stops. The chat allow lists,
 the memory and brief schedules, the approvals, the flow rules, the
 `[permissions]` grants and the
-refine policy and the run retention apply at once. `owner`, `san_mateo`, `google`, `sandbox`,
-`mcp`, `ui`, `hooks` and `durability` wait for the next start. A new
+refine policy and the run retention apply at once. `owner`, `model`,
+`san_mateo`, `google`, `sandbox`, `scripts`, `jobs`, `mcp`, `ui`, `hooks`,
+`chat_relay`, `durability` and `telemetry` wait for the next start. A new
 toolchain on the host waits too, as `sandbox.toolchains`. A file that does
 not parse, or a route that does not build, changes nothing.
 
-`system`, `window`, `max_steps`, `max_request_bytes`, `compaction` and
-`tools` apply from the next message.
-autumn-harvest reads them once per run (autumn-harvest #2658), so the
-assistant ends its run after each message, and after a reload or a start
+The profile sections apply too: `system`, `user`, `window`, `max_steps`,
+`max_request_bytes`, `clock`, `mask_tool_results_over`, `steady_window`,
+`compaction` and `tools`. The engine reads the profile once per run. So
+after a start, and after each reload that applies a section, the daemon
+tells the engine to read the profile again (`Control::ReloadProfile`).
+The next message uses the new profile. A paused assistant stays paused
 (ADR 0035).
 [ADR 0018](docs/adr/0018-reload-the-config.md) explains the design.
 

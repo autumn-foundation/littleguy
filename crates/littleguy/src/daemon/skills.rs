@@ -3,9 +3,9 @@
 //! The `SKILL.md` files of the skills folder are the skills. The daemon puts
 //! them in the profile overlay whenever the folder changes, so the running
 //! assistant lists them in its prompt and loads them with `load_skill`. The
-//! overlay is read at each op, so no restart is needed (autumn-harvest
-//! #2658 does not bind it). The assistant drafts skills, and only the owner
-//! turns a draft into a file.
+//! engine reads the overlay at each op, so no restart and no profile reload
+//! is necessary. The assistant drafts skills, and only the owner turns a
+//! draft into a file.
 //!
 //! The module comes with the `skills` feature, which needs `refine`.
 

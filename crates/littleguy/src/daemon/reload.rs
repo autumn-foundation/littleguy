@@ -1231,7 +1231,6 @@ pub(super) fn reloaded(merge: &Merge) -> Response {
     Response::Reloaded {
         applied: names(&merge.applied),
         restart: names(&merge.restart),
-        profile: names(&merge.profile),
     }
 }
 
@@ -1393,16 +1392,15 @@ impl Daemon {
             self.refine = built.refine;
         }
         self.kit.config = config;
-        // The run ends before the next op, so that op reads the new
-        // profile (ADR 0035).
-        self.roll_due = true;
+        // The engine reads the profile again before the next op.
+        self.reload_due = true;
         // The refine loop or the skills folder may have changed.
         #[cfg(feature = "skills")]
         {
             self.skills_stamp = None;
             self.send_eval_settings();
         }
-        tracing::info!(applied = ?merge.applied, profile = ?merge.profile, restart = ?merge.restart, "the config reloaded");
+        tracing::info!(applied = ?merge.applied, restart = ?merge.restart, "the config reloaded");
         Ok(merge)
     }
 }
@@ -1513,7 +1511,7 @@ pub(super) async fn reload_job(
     #[cfg(feature = "camel")]
     let remap = merge.applied.contains(&"camel")
         || merge.applied.contains(&"memory")
-        || merge.profile.contains(&"clock");
+        || merge.applied.contains(&"clock");
     #[cfg(feature = "camel")]
     if remap
         && let Err(error) = reload_camel(

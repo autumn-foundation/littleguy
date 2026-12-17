@@ -132,10 +132,10 @@ async fn a_reload_turns_the_clock_off_and_on() {
     // The switch alone is a change, so the reload applies it.
     std::fs::write(&file, "owner = \"mark\"\nclock = true").unwrap();
     let answer = daemon.handle_request(UID, Request::Reload).await;
-    let Response::Reloaded { profile, .. } = answer else {
+    let Response::Reloaded { applied, .. } = answer else {
         panic!("no reload: {answer:?}");
     };
-    assert_eq!(profile, ["clock"]);
+    assert_eq!(applied, ["clock"]);
     daemon.handle_request(UID, request("t-2", "two")).await;
     assert!(
         model

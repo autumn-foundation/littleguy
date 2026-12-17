@@ -76,12 +76,13 @@ its engine fix is on crates.io.
   the checkpoint on, and the replicator of `[durability]` must be the one
   checkpointer. No call changes the limit of a block in a stored scope.
   `littleguy-stores` keeps the memory and the episodes until the engine
-  has both ([entry](roadmap/the-engine-keeps-the-memory.md)).
+  has both (autumn-harvest #3160 and #3161,
+  [entry](roadmap/the-engine-keeps-the-memory.md)).
 - autumn-harvest #2605 (a shared Claude model) shipped in 0.12 as a port.
   The port does not have the cache marks, the output cap, the cache
   diagnostics, the pricing or the replay rules of littleguy. The Claude
   adapter in `littleguy-models` stays until the engine has hooks for them
-  ([entry](roadmap/the-engine-claude-model.md)).
+  (autumn-harvest #3162, [entry](roadmap/the-engine-claude-model.md)).
 
 The Slack channel uses `autumn-plugin-slack` 0.4 for the signature check
 of the Events API only. The plugin has no Socket Mode, its Web API client

@@ -59,6 +59,7 @@ sequenceDiagram
   that names `memory.consolidate`.
 - The engine shipped durable stores in autumn-harvest-agent 0.12
   (autumn-harvest #2604). littleguy moves to them when the engine has two
-  parts: a store that opens a replicated file with the checkpoint off, and
-  a call that changes the limit of a stored block. The file format then
+  parts: a store that opens a replicated file with the checkpoint off
+  (autumn-harvest #3160), and a call that changes the limit of a stored
+  block (autumn-harvest #3161). The file format then
   needs a one-time copy (roadmap entry `the-engine-keeps-the-memory`).

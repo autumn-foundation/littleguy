@@ -611,13 +611,6 @@ impl Kit {
     /// The projects of `config`, when it has a `[projects]` section, San
     /// Mateo calls its remote, and the token of the remote names an agent.
     #[cfg(feature = "projects")]
-    #[cfg_attr(
-        not(any(feature = "mutants", feature = "project-sprite")),
-        expect(
-            clippy::needless_pass_by_ref_mut,
-            reason = "a build with the mutant gate or a project Sprite writes the kit"
-        )
-    )]
     fn projects_of(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
         let projects = self.projects_built(config);
         #[cfg(feature = "project-sprite")]

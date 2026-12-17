@@ -36,8 +36,17 @@ async fn open_with_api(dir: &Path, fake: &MemoryTransport) -> Daemon {
 /// A daemon with the API tools on `acme`. The owner has a connection when
 /// `connected` is set.
 async fn open_api(dir: &Path, fake: &MemoryTransport, connected: bool) -> Daemon {
+    open_api_with(dir, fake, connected, api_config()).await
+}
+
+/// [`open_api`] on `config`.
+async fn open_api_with(
+    dir: &Path,
+    fake: &MemoryTransport,
+    connected: bool,
+    config: Config,
+) -> Daemon {
     let db = dir.join("lg.db");
-    let config = api_config();
     let connections = start(&db, config.san_mateo.as_ref().unwrap(), fake)
         .await
         .unwrap();
@@ -277,6 +286,66 @@ async fn an_approve_with_no_connection_asks_again() {
         fake.requests_to(&items).len(),
         0,
         "no call goes out with no credential"
+    );
+    stop(&mut daemon).await;
+}
+
+/// The approver of a CLI request gets the notice with a fresh link, and the
+/// answer once a tick sees the connect, because no `lg approve` waits for
+/// it.
+#[cfg(feature = "slack")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_approver_gets_the_link_and_the_answer_after_the_connect() {
+    use littleguy_channels::testing::slack::{APP_TOKEN, BOT_TOKEN, FakeSlack};
+
+    let slack = FakeSlack::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let fake = MemoryTransport::new();
+    let items = format!("{ACME}/v1/items");
+    fake.reply(
+        "GET",
+        &items,
+        HttpResponse::json(200, &serde_json::json!({"items": []})),
+    );
+    let mut config = api_config();
+    config.approvals.approver = Some(littleguy_core::slack_sender("U9").unwrap());
+    let mut daemon = open_api_with(dir.path(), &fake, false, config).await;
+    daemon
+        .chats
+        .set_slack(SlackApi::new(slack.api_base.clone(), BOT_TOKEN, APP_TOKEN));
+
+    let waiting = daemon.handle_request(UID, request("s-1", GET)).await;
+    assert!(matches!(waiting, Response::Waiting { .. }), "{waiting:?}");
+    let posted = slack.posted();
+    assert_eq!(posted.len(), 1, "the approver gets one notice");
+    assert_eq!(posted[0].channel, "DU9");
+    assert!(
+        posted[0].text.contains("connect_session_token="),
+        "{}",
+        posted[0].text
+    );
+    assert!(posted[0].text.contains("lg deny"), "{}", posted[0].text);
+    let records = waiting_entries(&mut daemon).await;
+    assert!(
+        !records[0].text.contains("connect_session_token"),
+        "only the notice holds the link"
+    );
+
+    import(
+        daemon.connections.as_ref().unwrap(),
+        "acme",
+        "at-acme",
+        "mark",
+    )
+    .await;
+    daemon.tick().await.unwrap();
+    assert_eq!(fake.requests_to(&items).len(), 1);
+    let posted = slack.posted();
+    assert_eq!(posted.len(), 2, "the approver gets the answer: {posted:?}");
+    assert_eq!(posted[1].channel, "DU9");
+    assert!(
+        !posted[1].text.contains("connect_session_token"),
+        "the second message is the answer, not a notice"
     );
     stop(&mut daemon).await;
 }

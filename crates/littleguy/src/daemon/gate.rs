@@ -264,6 +264,27 @@ async fn connect_link(
     }
 }
 
+/// Sends `text`, the answer of the CLI request `record`, to `approver`.
+/// With no approver, `lg history` shows the answer.
+#[cfg(any(feature = "google", feature = "api"))]
+async fn tell_approver(
+    approver: Option<SenderId>,
+    chats: Arc<Chats>,
+    record: &ApprovalRecord,
+    text: &str,
+) {
+    let Some(approver) = approver else {
+        tracing::info!(
+            approval = record.id,
+            "a connect ended a request of `lg chat`: `lg history` shows the answer"
+        );
+        return;
+    };
+    if let Err(error) = chats.dm(&approver, text, &[]).await {
+        tracing::warn!(%error, approval = record.id, "the answer after a connect did not go out");
+    }
+}
+
 impl Daemon {
     /// The store of the calls that wait, or the error text for a daemon
     /// where no call can wait.
@@ -496,11 +517,19 @@ impl Daemon {
             "the owner connected, so the call goes on"
         );
         match self.decide(record.id, &Choice::Approve) {
-            Ok(Ok(record)) => {
-                if let Err(error) = self.resume(&record).await {
+            Ok(Ok(record)) => match self.resume(&record).await {
+                // `resume` answers only a CLI requester. No `lg approve`
+                // waits for that answer, so the approver gets it, as after
+                // a press.
+                Ok(Response::Reply { text, .. } | Response::NoAnswer { reason: text }) => {
+                    let approver = self.approver.clone();
+                    tell_approver(approver, Arc::clone(&self.chats), &record, &text).await;
+                }
+                Ok(_) => {}
+                Err(error) => {
                     tracing::error!(error = %format!("{error:#}"), "driving after a connect failed");
                 }
-            }
+            },
             Ok(Err(text)) => {
                 tracing::warn!(
                     approval = record.id,

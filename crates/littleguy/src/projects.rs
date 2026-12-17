@@ -499,6 +499,10 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
+/// What the state of a project Sprite says in place of its changed files.
+const SPRITE_CHANGES_NOTE: &str = "the changes live on the project Sprite: call project_status \
+     with this project to list them";
+
 /// The state of one project: whether it is checked out, its head, and the
 /// files that changed.
 async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentError> {
@@ -528,7 +532,13 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
         .await
         .map_err(refuse)?
     };
-    let changed: Vec<&str> = status.lines().collect();
+    // The changes of a project Sprite are unknown here, never empty: only
+    // `project_status` with `project` asks zerg for them.
+    let changed = if project.sprite {
+        Value::Null
+    } else {
+        json!(status.lines().collect::<Vec<&str>>())
+    };
     let base_ref = format!("refs/remotes/origin/{}", project.base);
     let ahead = git
         .ok(
@@ -548,7 +558,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
         )
         .await
         .unwrap_or_default();
-    Ok(json!({
+    let mut found = json!({
         "project": project.name,
         "repo": project.repo,
         "base": project.base,
@@ -559,7 +569,11 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
         "commits_past_base": ahead.trim().parse::<u64>().unwrap_or(0),
         "changed": changed,
         "branches": pushed.lines().collect::<Vec<_>>(),
-    }))
+    });
+    if project.sprite {
+        found["changed_note"] = json!(SPRITE_CHANGES_NOTE);
+    }
+    Ok(found)
 }
 
 /// `project_status`: every project, or one with its diff.
@@ -595,6 +609,9 @@ fn project_status(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                         Ok((changed, diff)) => {
                             found["changed"] = json!(changed);
                             found["diff"] = json!(cut(&diff, MAX_DIFF_CHARS));
+                            if let Some(fields) = found.as_object_mut() {
+                                fields.remove("changed_note");
+                            }
                         }
                         // The head and the branches still come from here.
                         Err(error) => found["note"] = json!(error.message()),

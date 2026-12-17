@@ -704,6 +704,41 @@ async fn status_calls_at_once_each_build_their_own_index() {
 }
 
 #[tokio::test]
+async fn the_list_of_every_project_never_shows_a_sprite_as_clean() {
+    let (rig, fake) = sprite_rig(false).await;
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(fake.tree().join("new.txt"), "new\n").unwrap();
+    let all = rig.ok("project_status", json!({})).await;
+    let app = all["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["project"] == "app")
+        .unwrap()
+        .clone();
+    // Unknown, with a note that says where to look, and never empty.
+    assert_eq!(app["changed"], Value::Null, "{app}");
+    assert!(
+        app["changed_note"]
+            .as_str()
+            .unwrap()
+            .contains("project_status"),
+        "{app}"
+    );
+    // The project itself lists the change, with no note.
+    let one = rig.ok("project_status", json!({"project": "app"})).await;
+    assert!(
+        one["changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c.as_str().unwrap().contains("new.txt")),
+        "{one}"
+    );
+    assert!(one.get("changed_note").is_none(), "{one}");
+}
+
+#[tokio::test]
 async fn a_branch_from_a_project_sprite_keeps_every_check() {
     let (rig, fake) = sprite_rig(false).await;
     rig.ok("project_sync", json!({"project": "app"})).await;

@@ -25,9 +25,112 @@ const PLAN: &str = "chatgpt.tokens.use.direct";
 const OAUTH_TIMEOUT: Duration = Duration::from_secs(25);
 const RECORD_LIMIT: u64 = 128 * 1024;
 
+/// The variable that holds the token of a relay, such as zerg. The relay
+/// holds the plan grant of the owner and adds it to each call, so `lg`
+/// sends this token and never a `ChatGPT` credential.
+pub const RELAY_TOKEN_VAR: &str = "LG_CHATGPT_PLAN_TOKEN";
+
+/// The `kind` of a grant that [`Session::hand_off`] writes.
+pub const GRANT_KIND: &str = "littleguy.chatgpt-plan.grant";
+
+/// The `version` of a grant that [`Session::hand_off`] writes. A reader
+/// refuses a version it does not know.
+pub const GRANT_VERSION: u32 = 1;
+
 /// One owner-scoped credential directory.
 #[derive(Debug)]
 pub struct Session(PathBuf);
+
+/// Where a plan call gets its access.
+pub enum Grant {
+    /// The session of the local owner. `lg` refreshes it.
+    Local(Session),
+    /// A relay that holds the grant and adds it to each call. `lg` never
+    /// refreshes it.
+    Relay {
+        /// The base of the Responses API on the relay, such as
+        /// `https://zerg.example.com/llm/chatgpt-plan/v1`.
+        base: String,
+        /// The token of the relay.
+        token: String,
+    },
+}
+
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Local(session) => f.debug_tuple("Local").field(session).finish(),
+            // The token never reaches a log.
+            Self::Relay { base, .. } => f
+                .debug_struct("Relay")
+                .field("base", base)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl From<Session> for Grant {
+    fn from(session: Session) -> Self {
+        Self::Local(session)
+    }
+}
+
+impl Grant {
+    /// A grant that a relay at `base` holds, reached with `token`.
+    ///
+    /// # Errors
+    ///
+    /// An error if `base` or `token` is blank, or `base` is not an HTTP URL.
+    pub fn relay(base: &str, token: &str) -> Result<Self, AgentError> {
+        let base = base.trim().trim_end_matches('/');
+        let token = token.trim();
+        let parsed =
+            Url::parse(base).map_err(|_| config("the ChatGPT plan relay URL is not valid"))?;
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return Err(config("the ChatGPT plan relay URL is not an HTTP URL"));
+        }
+        if token.is_empty() {
+            return Err(config("the ChatGPT plan relay needs a token"));
+        }
+        Ok(Self::Relay {
+            base: base.to_owned(),
+            token: token.to_owned(),
+        })
+    }
+
+    /// Check that the grant can serve a call without contacting anyone.
+    ///
+    /// # Errors
+    ///
+    /// An error if the local owner has not connected their plan.
+    pub fn require_connection(&self) -> Result<(), AgentError> {
+        match self {
+            Self::Local(session) => session.require_connection(),
+            Self::Relay { .. } => Ok(()),
+        }
+    }
+
+    /// The base of the Responses API and the bearer token of one call.
+    pub(super) async fn access(&self) -> Result<(String, String), AgentError> {
+        match self {
+            Self::Local(session) => Ok((RESOURCE.to_owned(), session.access_token().await?)),
+            Self::Relay { base, token } => Ok((base.clone(), token.clone())),
+        }
+    }
+}
+
+/// The grant as [`Session::hand_off`] writes it. Zerg reads this shape.
+#[derive(Serialize)]
+struct Export<'a> {
+    kind: &'static str,
+    version: u32,
+    client_id: &'a str,
+    subject: &'a str,
+    access_token: &'a str,
+    refresh_token: &'a str,
+    scopes: &'a str,
+    expires_at: u64,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -155,6 +258,53 @@ impl Session {
     fn write(&self, record: &Record) -> Result<(), AgentError> {
         let bytes = serde_json::to_vec(record).map_err(|_| bad_storage())?;
         write_private(&self.0, "session.json", &bytes)
+    }
+
+    /// Hands the grant of this session to `write` as one line of JSON, then
+    /// forgets it on this host.
+    ///
+    /// A refresh rotates the refresh token, so two holders of one grant
+    /// break each other at the first refresh. After a hand-off only the
+    /// receiver, such as zerg, refreshes the grant. The host ID stays, so
+    /// a later sign-in here keeps the same client registration.
+    ///
+    /// # Errors
+    ///
+    /// An error if the owner has not connected their plan, the plan scope
+    /// is missing, or `write` fails. The session stays when `write` fails.
+    pub fn hand_off(
+        &self,
+        write: impl FnOnce(&str) -> std::io::Result<()>,
+    ) -> Result<(), AgentError> {
+        let _lock = self.lock()?;
+        let record = self.connected_record()?;
+        record.check_plan()?;
+        let text = serde_json::to_string(&Export {
+            kind: GRANT_KIND,
+            version: GRANT_VERSION,
+            client_id: &record.client_id,
+            subject: &record.subject,
+            access_token: &record.access_token,
+            refresh_token: &record.refresh_token,
+            scopes: &record.scopes,
+            expires_at: record.expires_at,
+        })
+        .map_err(|_| bad_storage())?;
+        write(&text)
+            .map_err(|_| config("the ChatGPT grant was not written; it stays on this host"))?;
+        self.forget()
+    }
+
+    /// Removes the session file, so this host holds no grant.
+    fn forget(&self) -> Result<(), AgentError> {
+        match fs::remove_file(self.0.join("session.json")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(bad_storage()),
+        }
+        File::open(&self.0)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| bad_storage())
     }
 
     fn host(&self) -> Result<String, AgentError> {
@@ -530,11 +680,11 @@ struct Model {
 /// # Errors
 ///
 /// An error if the plan is unavailable or the model list cannot be read.
-pub async fn models(session: &Session) -> Result<Vec<String>, AgentError> {
-    let token = session.access_token().await?;
+pub async fn models(grant: &Grant) -> Result<Vec<String>, AgentError> {
+    let (base, token) = grant.access().await?;
     let list: ModelList = json_request(
         credential_client()?
-            .get(format!("{RESOURCE}/models"))
+            .get(format!("{base}/models"))
             .bearer_auth(token),
     )
     .await?;
@@ -612,5 +762,107 @@ mod tests {
             .unwrap();
         assert_eq!(record.refresh_token, "new-refresh");
         assert!(record.check_plan().is_err());
+    }
+
+    fn connected(dir: &Path, scopes: &str) -> Session {
+        let session = Session(dir.join("session"));
+        let _lock = session.lock().unwrap();
+        session
+            .write(&Record {
+                client_id: "oaiapp_fixture".into(),
+                subject: "sub".into(),
+                access_token: "access-fixture".into(),
+                refresh_token: "refresh-fixture".into(),
+                scopes: scopes.into(),
+                expires_at: 1_900_000_000,
+            })
+            .unwrap();
+        session
+    }
+
+    #[test]
+    fn a_hand_off_writes_the_grant_and_forgets_it_here() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = connected(temp.path(), &format!("openid {PLAN}"));
+        let host = session.host().unwrap();
+        let mut written = String::new();
+        session
+            .hand_off(|text| {
+                written = text.to_owned();
+                Ok(())
+            })
+            .unwrap();
+        let grant: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(grant["kind"], GRANT_KIND);
+        assert_eq!(grant["version"], GRANT_VERSION);
+        assert_eq!(grant["client_id"], "oaiapp_fixture");
+        assert_eq!(grant["refresh_token"], "refresh-fixture");
+        assert_eq!(grant["access_token"], "access-fixture");
+        assert_eq!(grant["scopes"], format!("openid {PLAN}"));
+        assert_eq!(grant["expires_at"], 1_900_000_000_u64);
+        assert!(!written.contains('\n'));
+        // The grant is gone, so nothing on this host refreshes it again.
+        assert!(session.require_connection().is_err());
+        assert!(session.hand_off(|_| Ok(())).is_err());
+        // The host ID stays for a later sign-in.
+        assert_eq!(session.host().unwrap(), host);
+    }
+
+    #[test]
+    fn a_failed_hand_off_keeps_the_session() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = connected(temp.path(), PLAN);
+        let error = session
+            .hand_off(|_| Err(std::io::Error::other("closed")))
+            .unwrap_err();
+        assert!(error.to_string().contains("stays on this host"));
+        assert!(session.require_connection().is_ok());
+    }
+
+    #[test]
+    fn a_hand_off_needs_the_plan_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let session = connected(temp.path(), "openid profile");
+        let mut called = false;
+        assert!(
+            session
+                .hand_off(|_| {
+                    called = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!called);
+        assert!(session.read().unwrap().is_some());
+    }
+
+    #[test]
+    fn a_relay_grant_needs_a_url_and_a_token_and_hides_the_token() {
+        let grant =
+            Grant::relay(" https://zerg.example.com/llm/chatgpt-plan/v1/ ", " t0k ").unwrap();
+        let Grant::Relay { base, token } = &grant else {
+            panic!("not a relay");
+        };
+        assert_eq!(base, "https://zerg.example.com/llm/chatgpt-plan/v1");
+        assert_eq!(token, "t0k");
+        assert!(grant.require_connection().is_ok());
+        assert!(!format!("{grant:?}").contains("t0k"));
+        for (base, token) in [
+            ("", "t"),
+            ("not a url", "t"),
+            ("ftp://zerg.example.com/v1", "t"),
+            ("https://zerg.example.com/v1", " "),
+        ] {
+            assert!(Grant::relay(base, token).is_err(), "{base:?} {token:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_grant_lends_its_token_to_each_call() {
+        let grant = Grant::relay("http://127.0.0.1:9/v1", "relay-token").unwrap();
+        assert_eq!(
+            grant.access().await.unwrap(),
+            ("http://127.0.0.1:9/v1".to_owned(), "relay-token".to_owned())
+        );
     }
 }

@@ -58,10 +58,12 @@ pub const FILE: &str = "house-keys.json";
 /// The house keys that each build knows by name. `lg keys import` seals
 /// these, and the variables that the config names.
 #[cfg(feature = "sealed-keys")]
-pub const KNOWN: [&str; 8] = [
+pub const KNOWN: [&str; 9] = [
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
+    // The token of a relay that holds a ChatGPT plan.
+    "LG_CHATGPT_PLAN_TOKEN",
     crate::tools::SEARCH_KEY_ENV,
     "DISCORD_BOT_TOKEN",
     "SLACK_BOT_TOKEN",

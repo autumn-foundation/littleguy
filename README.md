@@ -95,6 +95,12 @@ lg run --model chatgpt-plan --model-name <model-slug> "Reply with exactly: plan 
 This opt-in route uses your eligible ChatGPT plan allowance and does not
 fall back to a paid key. See the [standalone preview notes](docs/proposals/chatgpt-plan.md).
 
+On a zerg fleet, sign in once, then run `lg chatgpt-export` and paste the
+line that it prints on the Model keys page of zerg. That host forgets the
+grant, zerg refreshes it, and every agent of yours with
+`provider = "chatgpt-plan"` uses it through zerg
+([ADR](docs/adr/the-chatgpt-plan-through-a-relay.md)).
+
 ## Build features
 
 Each integration is a cargo feature, so a build carries only the crates it
@@ -2217,8 +2223,8 @@ it tells where a model key goes.
 
 ### House keys
 
-A house key is a secret that littleguy sends itself: a model key,
-`LG_BRAVE_API_KEY`, a Discord or Slack token, or a variable that the
+A house key is a secret that littleguy sends itself: a model key, the
+relay token `LG_CHATGPT_PLAN_TOKEN`, `LG_BRAVE_API_KEY`, a Discord or Slack token, or a variable that the
 config names (`token_env`, `client_secret_env`, `bearer_env`, the `env` of
 an MCP server). Each one can live in the environment, as above. Or the key
 ring of `LG_SAN_MATEO_KEY` seals it into `house-keys.json` next to

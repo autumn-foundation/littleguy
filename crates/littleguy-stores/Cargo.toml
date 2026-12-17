@@ -63,8 +63,8 @@ entity-graph = ["aletheia"]
 # search and the hybrid query (`explore`, ADR `explore-the-memory`).
 explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugin-aletheiadb/semantic-characterization"]
 # More `explore` views, each an engine of AletheiaDB that runs on a
-# throwaway copy of the memory of the caller, so it never reads another
-# owner (`explore-copy`, ADR `explore-through-a-copy`).
+# throwaway copy that holds only the nodes of the call (`explore-copy`,
+# ADR `explore-through-a-copy`).
 explore-copy = ["explore"]
 # The San Mateo store of the OAuth connections, with a connection per call
 # in a tenant database (`san_mateo`, ADR 0052).

@@ -12,7 +12,8 @@ fn scopes() -> Recall {
     recall("", Vec::new())
 }
 
-/// The memory scope of another owner.
+/// A scope that no call of these tests asks for. The database holds one
+/// owner, so this is a scope that the views must not read, not an owner.
 fn other() -> MemoryScope {
     MemoryScope::new("agent:assistant/ruth")
 }
@@ -102,7 +103,7 @@ async fn duplicates_pairs_two_facts_that_say_the_same_thing() {
 async fn duplicates_never_pairs_another_scope_or_an_ended_version() {
     let store = store().await;
     facts_in(&store, &scope(), &["Mark drinks green tea every morning"]).await;
-    // The same words in the memory of another owner.
+    // The same words in a scope that the call does not ask.
     facts_in(&store, &other(), &["Mark drinks green tea every morning"]).await;
     // A fact that the owner replaced with nearly the same words: the old
     // version ends, so only one version is current.
@@ -120,23 +121,24 @@ async fn duplicates_never_pairs_another_scope_or_an_ended_version() {
         .unwrap();
     let (pairs, more) = store.duplicates(&duplicates(None)).await.unwrap();
     assert_eq!((pairs, more), (Vec::new(), 0));
-    // The other owner sees no pair either.
+    // A call that asks only that scope sees no pair either.
     let mut theirs = duplicates(None);
     theirs.scopes.facts = other();
     assert_eq!(store.duplicates(&theirs).await.unwrap().0, Vec::new());
 }
 
 #[tokio::test]
-async fn duplicates_finds_a_pair_behind_closer_facts_of_other_owners() {
+async fn duplicates_finds_a_pair_behind_closer_facts_of_scopes_it_does_not_ask() {
     let store = store().await;
     let ours = [
         "Mark drinks green tea every morning",
         "every morning Mark drinks green tea",
     ];
-    // Six other owners hold the same words. Each is at least as close to
+    // Six scopes that the call does not ask hold the same words. Each is
+    // at least as close to
     // a candidate as its duplicate, more than the neighbours of a search.
     for n in 0..6 {
-        let theirs = MemoryScope::new(format!("agent:assistant/owner{n}"));
+        let theirs = MemoryScope::new(format!("agent:assistant/unasked{n}"));
         facts_in(&store, &theirs, &ours).await;
     }
     facts_in(&store, &scope(), &ours).await;
@@ -241,7 +243,7 @@ async fn typical_of_a_small_pool_splits_it_and_of_nothing_is_empty() {
         &["Mark drinks green tea", "Mark likes tea"],
     )
     .await;
-    // Another owner's tea stays out of the pool.
+    // Tea in a scope that the call does not ask stays out of the pool.
     facts_in(&store, &other(), &["Ruth drinks green tea"]).await;
     let shape = store.typical(&typical("tea", 20, 3)).await.unwrap();
     assert_eq!(shape.pool, 2);
@@ -428,7 +430,7 @@ async fn a_walk_from_a_seed_that_ended_or_went_is_none() {
 }
 
 #[tokio::test]
-async fn thread_never_shows_the_episodes_of_another_owner() {
+async fn thread_never_shows_the_episodes_of_a_scope_it_does_not_ask() {
     let store = store().await;
     let theirs = MemoryScope::new("agent:assistant/ruth:episodes");
     for (n, text) in [

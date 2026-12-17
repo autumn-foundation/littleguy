@@ -161,6 +161,7 @@ pub fn rig_with(
             repo: String::from("acme/app"),
             base: String::from("main"),
             unattended: ticks,
+            sprite: false,
         }],
     });
     let api = Arc::new(Remote::default());
@@ -979,6 +980,7 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
             repo: String::from("acme/app"),
             base: String::from("main"),
             unattended: false,
+            sprite: false,
         }],
     };
     let dir = super::Dir::new(PathBuf::from("projects"));

@@ -177,6 +177,12 @@ struct RawProject {
     /// open a draft PR. The default is false. The owner turns it on (ADR
     /// `one-permission-model`).
     unattended: Option<bool>,
+    /// Whether the work tree of the project lives on its own project
+    /// Sprite, which zerg holds (ADR `a-project-runs-on-its-own-sprite`).
+    /// lg keeps only the git folder then. zerg writes the key once the
+    /// project Sprite answers. The default is false. A build without the
+    /// feature `project-sprite` refuses true.
+    sprite: Option<bool>,
     /// A retired key: `unattended` now. lg still reads it, with a note.
     /// The schema leaves it out.
     #[schemars(skip)]
@@ -200,6 +206,12 @@ pub struct ProjectsConfig {
 }
 
 impl ProjectsConfig {
+    /// Whether a project of the section lives on a project Sprite.
+    #[must_use]
+    pub fn any_sprite(&self) -> bool {
+        self.projects.iter().any(|project| project.sprite)
+    }
+
     /// The project named `name`.
     #[must_use]
     pub fn project(&self, name: &str) -> Option<&Project> {
@@ -220,6 +232,8 @@ pub struct Project {
     pub base: String,
     /// Whether a run that no person watches may code in the project.
     pub unattended: bool,
+    /// Whether the work tree lives on the project Sprite of the project.
+    pub sprite: bool,
 }
 
 /// Whether `name` is a project name.
@@ -363,6 +377,7 @@ fn projects(
             repo: project.repo.to_ascii_lowercase(),
             base,
             unattended,
+            sprite: project.sprite.unwrap_or(false),
         });
     }
     Ok(ProjectsConfig {

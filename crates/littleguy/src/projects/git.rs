@@ -98,6 +98,60 @@ impl Git {
         }
     }
 
+    /// The same git with `index` as the index file. The tree of a project
+    /// Sprite builds in its own index, so the index of the git folder stays
+    /// as it is.
+    #[cfg(feature = "project-sprite")]
+    #[must_use]
+    pub fn with_index(&self, index: PathBuf) -> Self {
+        Self {
+            index: Some(index),
+            ..self.clone()
+        }
+    }
+
+    /// The whole stdout of a local `git` call that reads `input` on stdin.
+    ///
+    /// # Errors
+    ///
+    /// Returns why git did not run, or its stderr when it failed.
+    #[cfg(feature = "project-sprite")]
+    pub async fn bytes_in(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut command = self.command(args, false);
+        command.stdin(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("git did not start: {e}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| String::from("git has no stdin"))?;
+        let feed = async move {
+            let wrote = stdin.write_all(input).await;
+            // The end of stdin ends the input of git.
+            drop(stdin);
+            wrote
+        };
+        let (wrote, output) = tokio::time::timeout(GIT_TIMEOUT, async {
+            tokio::join!(feed, child.wait_with_output())
+        })
+        .await
+        .map_err(|_| format!("git {} took longer than {GIT_TIMEOUT:?}", args.join(" ")))?;
+        let output = output.map_err(|e| format!("git did not run: {e}"))?;
+        wrote.map_err(|e| format!("git did not read its input: {e}"))?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            let kept = &output.stderr[..output.stderr.len().min(MAX_OUTPUT)];
+            Err(format!(
+                "git {} failed: {}",
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(kept).trim()
+            ))
+        }
+    }
+
     /// Whether the project has a git folder.
     #[must_use]
     pub fn exists(&self) -> bool {

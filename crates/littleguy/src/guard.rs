@@ -326,6 +326,11 @@ pub struct Guard {
     pub colleague: Arc<Colleague>,
     /// The code calls that an unattended grant approved ahead of time.
     pub preapproved: Arc<Preapproved>,
+    /// The project tools, when a project has a project Sprite. `run_code`
+    /// with such a `project` then runs there, unasked (ADR
+    /// `a-project-runs-on-its-own-sprite`).
+    #[cfg(feature = "project-sprite")]
+    pub projects: Option<Arc<crate::projects::Projects>>,
 }
 
 /// The integration tools that are on. Each one has calls that always wait
@@ -373,6 +378,22 @@ impl Guard {
             })
     }
 
+    /// The `run_code` tool: the tool of `[sandbox]`, which a project
+    /// Sprite wraps when a project has one.
+    fn code_tool(&self) -> Option<Arc<dyn Tool>> {
+        let local = crate::sandbox::tool(
+            crate::sandbox::share(self.sandbox.as_ref()),
+            self.host.as_deref(),
+        );
+        #[cfg(feature = "project-sprite")]
+        if let Some(projects) = &self.projects {
+            return Some(
+                crate::projects::sprite::SpriteCode::new(local, Arc::clone(projects)).shared(),
+            );
+        }
+        local
+    }
+
     /// Gives the harness the `run_code` tool and the flow rules, and the
     /// profile the wait. Returns the gate, for the harness policy.
     #[must_use]
@@ -381,16 +402,31 @@ impl Guard {
         mut harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile, Arc<dyn ToolPolicy>) {
+        let code_tool = self.code_tool();
         let code = match (self.sandbox.is_some(), self.untrusted) {
             (false, _) => Code::Off,
             (true, _) if self.code_unasked => Code::Never,
             (true, None) => Code::Always,
             (true, Some(seen)) => Code::Untrusted(seen),
         };
-        harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref());
+        #[cfg(feature = "project-sprite")]
+        let sprites: BTreeSet<String> = self
+            .projects
+            .iter()
+            .flat_map(|projects| &projects.config.projects)
+            .filter(|project| project.sprite)
+            .map(|project| project.name.clone())
+            .collect();
+        #[cfg(not(feature = "project-sprite"))]
+        let sprites = BTreeSet::new();
+        harness = match code_tool {
+            Some(tool) => harness.tool(tool),
+            None => harness,
+        };
         let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow)
             .with_colleague(self.colleague)
-            .with_preapproved(self.preapproved);
+            .with_preapproved(self.preapproved)
+            .with_sprites(sprites);
         if !self.flow.is_empty() {
             harness = harness.flow_rules(self.flow);
         }
@@ -625,6 +661,8 @@ pub struct ApprovalGate {
     watched: BTreeSet<String>,
     colleague: Arc<Colleague>,
     preapproved: Arc<Preapproved>,
+    /// The projects with a project Sprite. `run_code` there runs unasked.
+    sprites: BTreeSet<String>,
 }
 
 impl ApprovalGate {
@@ -647,7 +685,27 @@ impl ApprovalGate {
             watched,
             colleague: Arc::default(),
             preapproved: Arc::default(),
+            sprites: BTreeSet::new(),
         }
+    }
+
+    /// The gate, with the projects that have a project Sprite. A code call
+    /// that names one runs there with no wait: the project Sprite holds
+    /// nothing of the agent, and its network reaches the package
+    /// registries only (ADR `a-project-runs-on-its-own-sprite`). The
+    /// colleague mark and the flow rules still hold.
+    #[must_use]
+    pub fn with_sprites(mut self, sprites: BTreeSet<String>) -> Self {
+        self.sprites = sprites;
+        self
+    }
+
+    /// Whether `call` names a project with a project Sprite.
+    fn on_sprite(&self, call: &ToolCall) -> bool {
+        call.arguments
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| self.sprites.contains(name))
     }
 
     /// The gate, with the code calls that the tick rule approves ahead of
@@ -667,7 +725,7 @@ impl ApprovalGate {
 
     /// Why `call` of the run `run` always waits for a person, or `None`.
     fn ask_reason(&self, run: &str, call: &ToolCall) -> Option<&'static str> {
-        if is_code(&call.name) && !self.preapproved.holds(run, &call.id) {
+        if is_code(&call.name) && !self.preapproved.holds(run, &call.id) && !self.on_sprite(call) {
             match &self.code {
                 Code::Off | Code::Never => {}
                 Code::Always => return Some(ASK_REASON),
@@ -1123,6 +1181,39 @@ mod tests {
         );
         let local = ApprovalGate::new(stores, Code::Never, Always::default(), &FlowRules::new());
         assert_eq!(local.decide_call(&job, None), ToolDecision::Allow);
+    }
+
+    #[test]
+    fn code_on_a_project_sprite_runs_unasked_but_keeps_the_colleague_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
+        let call = |arguments: serde_json::Value| ToolCall {
+            id: String::from("c-1"),
+            name: String::from(crate::sandbox::TOOL),
+            arguments,
+        };
+        let colleague = Arc::new(Colleague::default());
+        let gate = ApprovalGate::new(stores, Code::Always, Always::default(), &FlowRules::new())
+            .with_colleague(Arc::clone(&colleague))
+            .with_sprites(BTreeSet::from([String::from("app")]));
+        let boxed = call(json!({"project": "app", "runtime": "sh", "code": "cargo test"}));
+        assert_eq!(gate.decide_call(&boxed, None), ToolDecision::Allow);
+        // Code here, or in a project with no project Sprite, still asks.
+        let asks = ToolDecision::RequireApproval {
+            reason: String::from(ASK_REASON),
+        };
+        let here = call(json!({"runtime": "sh", "code": "ls"}));
+        assert_eq!(gate.decide_call(&here, None), asks);
+        let local = call(json!({"project": "local", "runtime": "sh", "code": "ls"}));
+        assert_eq!(gate.decide_call(&local, None), asks);
+        // After a colleague writes, the owner approves it.
+        colleague.see();
+        assert_eq!(
+            gate.decide_call(&boxed, None),
+            ToolDecision::RequireApproval {
+                reason: String::from(COLLEAGUE_REASON)
+            }
+        );
     }
 
     #[test]

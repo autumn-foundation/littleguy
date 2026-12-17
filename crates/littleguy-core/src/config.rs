@@ -6788,8 +6788,19 @@ mod tests {
                 repo: String::from("acme/app"),
                 base: String::from("main"),
                 unattended: false,
+                sprite: false,
             })
         );
+        let boxed = parse(
+            "[projects]\n[[projects.project]]\nname = \"app\"\nintegration = \"github\"\n\
+             repo = \"a/b\"\nsprite = true\n",
+        )
+        .unwrap()
+        .projects
+        .unwrap();
+        assert!(boxed.projects[0].sprite);
+        assert!(boxed.any_sprite());
+        assert!(!section.any_sprite());
         let bad = |rest: &str| match parse(rest) {
             Err(ConfigError::Projects(why)) => why,
             other => panic!("{rest}: {other:?}"),

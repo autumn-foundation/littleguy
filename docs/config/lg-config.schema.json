@@ -1742,6 +1742,13 @@
           "description": "The repository, `owner/name`.",
           "type": "string"
         },
+        "sprite": {
+          "description": "Whether the work tree of the project lives on its own project\nSprite, which zerg holds (ADR `a-project-runs-on-its-own-sprite`).\nlg keeps only the git folder then. zerg writes the key once the\nproject Sprite answers. The default is false. A build without the\nfeature `project-sprite` refuses true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "unattended": {
           "description": "Whether a heartbeat, a wake or another run that no person watches\nmay code in the project: sync, edit, run code, push a branch and\nopen a draft PR. The default is false. The owner turns it on (ADR\n`one-permission-model`).",
           "type": [

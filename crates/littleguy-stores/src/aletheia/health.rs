@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 
 use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, GOAL, IDEA, LOG,
-    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, SUBJECT,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, SUBJECT, TOOL,
 };
 use super::{AletheiaStores, agent, now_ms};
 use crate::memory_health::{
@@ -34,9 +34,9 @@ use crate::memory_health::{
 };
 
 /// Each label that littleguy writes, in the order that a page lists them.
-pub const LABELS: [&str; 18] = [
-    FACT, EPISODE, ENTITY, NOTE, IDEA, GOAL, SKILL, SCRIPT, FINDING, PAGE, SCOPE, EDIT_KEY, LOG,
-    LOG_ENTRY, LOG_KEY, DERIVED, CLEAR, META,
+pub const LABELS: [&str; 19] = [
+    FACT, EPISODE, ENTITY, NOTE, IDEA, GOAL, SKILL, SCRIPT, TOOL, FINDING, PAGE, SCOPE, EDIT_KEY,
+    LOG, LOG_ENTRY, LOG_KEY, DERIVED, CLEAR, META,
 ];
 
 /// The most nodes that one browse returns.

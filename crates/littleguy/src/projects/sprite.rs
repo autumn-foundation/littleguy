@@ -312,9 +312,14 @@ async fn whole_file(
         let window = match zerg.read(&project.name, path, offset).await {
             Ok(window) => window,
             Err(error) => {
-                // A path that its folder does not list is a new file.
-                if offset == 0 && !exists(zerg, project, path).await {
-                    return Ok(None);
+                // A path that its folder does not list is a new file. A
+                // list that fails proves nothing, so the edit stops.
+                if offset == 0 {
+                    match exists(zerg, project, path).await {
+                        Ok(false) => return Ok(None),
+                        Ok(true) => {}
+                        Err(listed) => return Err(zerg_failed(project, &listed)),
+                    }
                 }
                 return Err(zerg_failed(project, &error));
             }
@@ -334,15 +339,21 @@ async fn whole_file(
     }
 }
 
-/// Whether the folder of `path` lists it as a file. A folder that does not
-/// list is taken as missing.
-async fn exists(zerg: &Zerg, project: &Project, path: &str) -> bool {
+/// Whether the folder of `path` lists it as a file.
+///
+/// zerg answers 400 for a folder that does not exist, and then the file is
+/// missing too. Any other failure, such as a Sprite that does not answer,
+/// is an error: it proves nothing about the file, and an edit that took
+/// it as missing could overwrite the file with a create.
+async fn exists(zerg: &Zerg, project: &Project, path: &str) -> Result<bool, ZergError> {
     let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let Ok(listing) = zerg.list(&project.name, folder).await else {
-        return false;
+    let listing = match zerg.list(&project.name, folder).await {
+        Ok(listing) => listing,
+        Err(error) if error.status() == Some(400) => return Ok(false),
+        Err(error) => return Err(error),
     };
     // A long folder lists only its first page. Then the file may exist.
-    listing.more || listing.entries.iter().any(|entry| entry == name)
+    Ok(listing.more || listing.entries.iter().any(|entry| entry == name))
 }
 
 /// `project_read` on a project Sprite: a file from `offset`, or a folder.

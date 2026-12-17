@@ -38,6 +38,8 @@ struct State {
     seen: Vec<String>,
     /// Each run key that came.
     keys: Vec<String>,
+    /// Whether `read` and `list` fail as a Sprite that does not answer.
+    down: bool,
 }
 
 /// A fake zerg with the project Sprite of `app`.
@@ -249,6 +251,14 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
     if name == "run" {
         let (status, kind, bytes) = run(state, &op);
         return answer(&mut socket, status, kind, &bytes).await;
+    }
+    if state.lock().unwrap().down && (name == "read" || name == "list") {
+        return json_answer(
+            &mut socket,
+            502,
+            &json!({"error": "the Sprite did not answer"}),
+        )
+        .await;
     }
     let (status, value) = ops(state, &name, &op);
     json_answer(&mut socket, status, &value).await;
@@ -626,6 +636,42 @@ async fn read_edit_status_and_branch_go_through_zerg() {
     assert_eq!(commits.trim(), "2");
     assert_eq!(
         rig.remote_file("lg/mark/fix", "src/new.rs"),
+        "pub fn n() {}\n"
+    );
+}
+
+#[tokio::test]
+async fn a_create_never_overwrites_a_file_that_zerg_could_not_list() {
+    let (rig, fake) = sprite_rig(false).await;
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    // The read and the list both fail, so lg cannot tell that the file
+    // exists. The create is refused, and the file stays.
+    fake.state.lock().unwrap().down = true;
+    let refused = rig
+        .refused(
+            "project_edit",
+            json!({"project": "app", "edits": [
+                {"path": "src/lib.rs", "create": "pub fn gone() {}\n"},
+            ]}),
+        )
+        .await;
+    assert!(refused.contains("did not answer"), "{refused}");
+    assert!(!fake.seen().contains(&String::from("write")));
+    assert_eq!(
+        std::fs::read_to_string(fake.tree().join("src/lib.rs")).unwrap(),
+        "fn a() {}\nfn b() {}\n"
+    );
+    // A file in a folder that does not exist is new, as before.
+    fake.state.lock().unwrap().down = false;
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [
+            {"path": "deep/new/file.rs", "create": "pub fn n() {}\n"},
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(fake.tree().join("deep/new/file.rs")).unwrap(),
         "pub fn n() {}\n"
     );
 }

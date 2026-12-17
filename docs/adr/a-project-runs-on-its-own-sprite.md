@@ -2,12 +2,12 @@
 
 ## Status
 
-Proposed, 2026-12-17. Mark asked whether littleguy can take ideas from
+Accepted, 2026-12-17. Mark asked whether littleguy can take ideas from
 `superfly/pi-durable-sprites`, then asked for this ADR. On the draft he
 said: "this is actually beautiful. I love it. and they could have
-multiple project sprites to keep code checkouts separate." The owner
-decisions below still wait for him. zerg ADR `a-sprite-per-project` is
-the other half.
+multiple project sprites to keep code checkouts separate." He accepted
+the owner decisions below as proposed. zerg ADR `a-sprite-per-project`
+is the other half.
 
 ## Context
 
@@ -193,18 +193,20 @@ sequenceDiagram
 | Let the project Sprite push | Rejected. A push of `lg/<agent>/*` runs the workflows of the repository with its secrets. Only `lg` pushes, after the checks of `propose_branch`. |
 | Call the Sprites API from `lg` | Rejected. It needs an org token on the Sprite of the agent. zerg holds the token (zerg ADR 0018). |
 | Run pi-env, the daemon of pi-durable-sprites, on the project Sprite | Rejected. It is a second binary on the protocol of another stack. Plain exec and file calls of the Sprites API cover what `lg` needs. |
-| A Sprite per project, behind zerg | Proposed. |
+| A Sprite per project, behind zerg | Accepted. |
 
 ## Owner decisions
 
-- **On by default on Sprites 2?** Proposed: each new project on a
+Mark accepted each of these as proposed on 2026-12-17.
+
+- **On by default on Sprites 2.** Each new project on a
   Sprites 2 fleet gets a project Sprite. The Projects page of zerg has a
   switch per project to keep it on the Sprite of the agent.
-- **Each run unasked?** Proposed as above. The residual risk is the
+- **Each run unasked.** As the Decision says. The residual risk is the
   checkout: code that outside text steers can send the source of that
   one project to a host that the registries preset allows.
-- **Checkpoints and restore on a heartbeat?** Proposed: yes, under the
-  switch of the project.
+- **Checkpoints and restore on a heartbeat.** Yes, under the switch of
+  the project.
 
 ## Consequences
 

@@ -1205,8 +1205,10 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             let tool = bin.join("greet");
-            std::fs::write(&tool, "#!/bin/sh\necho \"$GREETING from greet\"\n").unwrap();
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::sandbox::toolchain::fake::script(
+                &tool,
+                "#!/bin/sh\necho \"$GREETING from greet\"\n",
+            );
             let settings = SandboxConfig {
                 backend: SandboxBackend::Process,
                 network: false,

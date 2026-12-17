@@ -91,31 +91,4 @@ pub fn kept(a: u64, b: u64, score: u16, threshold: u16) -> (r: bool)
     // mirror-end kept
 }
 
-// mirror: crates/littleguy-core/src/explore.rs audit_flag
-pub fn audit_flag(score: u16, threshold: u16) -> (r: bool)
-    ensures
-        // An edge is flagged exactly below its threshold.
-        r <==> score < threshold,
-        // The threshold itself is never flagged.
-        score >= threshold ==> !r,
-        // A threshold of zero flags nothing.
-        threshold == 0 ==> !r,
-{
-    // mirror-begin audit_flag
-    score < threshold
-    // mirror-end audit_flag
-}
-
-/// A flagged edge stays flagged at any lower score, and a clean edge stays
-/// clean at any higher score. So a higher threshold flags a superset.
-pub proof fn lemma_audit_flag_is_monotone(score: u16, lower: u16, threshold: u16, higher: u16)
-    requires
-        lower <= score,
-        threshold <= higher,
-    ensures
-        score < threshold ==> lower < threshold,
-        score < threshold ==> score < higher,
-{
-}
-
 } // verus!

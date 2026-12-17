@@ -15,8 +15,6 @@
 //!   through Archetype.
 //! - [`AletheiaStores::stale`]: how long a fact lasts, through the
 //!   Kaplan-Meier estimator of the half-life, and the oldest current facts.
-//! - [`AletheiaStores::audit`]: the ends, replaces and disputes that join
-//!   two entries that share little meaning, through Polygraph.
 //!
 //! Every view only reads. Every node that it shows passes [`keep`] with
 //! [`Window::Now`]: the right kind, the scope of that kind, and no end. So
@@ -26,7 +24,6 @@
 
 #[cfg(feature = "entity-graph")]
 mod about;
-mod audit;
 mod duplicates;
 mod stale;
 #[cfg(feature = "explore-copy")]
@@ -40,7 +37,6 @@ use littleguy_core::recall_window::Window;
 
 #[cfg(feature = "entity-graph")]
 pub use self::about::{About, AboutRow, Known, Role};
-pub use self::audit::{Audit, Audited, Checked, Flag, Origin};
 pub use self::duplicates::{CANDIDATES, Duplicates, NEIGHBOURS, Pair};
 pub use self::stale::{MIN_OBSERVATIONS, Old, Stale, Staleness};
 #[cfg(feature = "explore-copy")]
@@ -52,14 +48,6 @@ pub use self::typical::{Shape, Typical};
 pub mod thread_limits {
     pub use super::thread::{
         DEFAULT_DEPTH, DEFAULT_THRESHOLD, MAX_DEPTH, MAX_THRESHOLD, MIN_DEPTH, MIN_THRESHOLD,
-    };
-}
-
-/// The limits of the `audit` view.
-pub mod audit_limits {
-    pub use super::audit::{
-        CONTRADICTS_THRESHOLD, ENDS_THRESHOLD, MAX_HOPS, MAX_THRESHOLD, MIN_THRESHOLD,
-        REPLACES_THRESHOLD,
     };
 }
 

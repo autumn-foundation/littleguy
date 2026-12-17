@@ -535,30 +535,22 @@ Each call picks one `view`, and each view runs an engine of AletheiaDB:
 | `duplicates` | The filtered vector search | Which current facts say the same thing twice |
 | `typical` | Archetype | The `core` and the `outliers` of a `topic` |
 | `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
-| `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning, so a fact may have left the memory by mistake |
 | `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |
 
 ```text
 explore {"view": "thread", "topic": "the trip to Lisbon"}
 explore {"view": "about", "entity": "zerg", "topic": "deploys"}
 explore {"view": "duplicates"}
-explore {"view": "audit"}
 explore {"view": "themes", "count": 5}
 ```
 
-It only reads, and it shows current entries of your own memory only; an
-`audit` flag also shows the entry that ended. A row of `duplicates` or
-`audit` can carry a `suggest`: the input of one `memory` call that fixes
-it. The assistant sends it with the `memory` tool, so the held writes
-apply to it as to any edit. A
+It only reads, and it shows current entries of your own memory only. A
 search that runs inside the index filters by kind, scope and end, so an
 ended version or another kind never takes a place. The `explore` feature holds it, on by
-default. It needs `aletheia` and turns on the `semantic-search`,
-`semantic-characterization` and `semantic-diagnostics` cohorts. The
-`about` view needs `entity-graph`.
-[ADR: explore the memory](docs/adr/explore-the-memory.md) explains which
-engines fit, and [ADR: audit the ends](docs/adr/audit-the-ends.md) the
-`audit` view.
+default. It needs `aletheia` and turns on the `semantic-search` and
+`semantic-characterization` cohorts. The `about` view needs
+`entity-graph`. [ADR: explore the memory](docs/adr/explore-the-memory.md)
+explains which engines fit.
 
 Some engines read every node of their database, ended versions and every
 kind included. They run on a copy: a throwaway AletheiaDB that holds only

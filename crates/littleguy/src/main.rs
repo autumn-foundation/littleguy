@@ -98,6 +98,7 @@ mod mirror;
 mod mutants;
 #[cfg(feature = "notes")]
 mod notes;
+mod notices;
 #[cfg(feature = "oauth")]
 mod oauth;
 mod one_shot;

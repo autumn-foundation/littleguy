@@ -279,11 +279,12 @@ mod tests {
     fn the_brief_puts_the_owners_words_before_the_call() {
         let record = ApprovalRecord {
             id: 7,
-            call_id: String::from("c-7"),
+            truncated: false,
             tool: String::from("send_mail"),
             arguments: json!({"to": "a@b.c", "body": "hi"}),
             reason: String::from("it sends mail"),
             signal: None,
+            execution: None,
             requester: None,
             verdict: None,
             closed: false,

@@ -1,8 +1,11 @@
 //! A Claude model for the agent loop, over the Messages API.
 //!
 //! The adapter is a port of `examples/autoresearch/src/claude.rs` in
-//! autumn-harvest. Issue autumn-harvest#2605 moves one copy into the engine.
-//! littleguy adopts that copy at a later engine upgrade.
+//! autumn-harvest. autumn-harvest-agent 0.12 ships that port as
+//! `anthropic::ClaudeModel` (autumn-harvest#2605). It does not have the
+//! cache marks, the output cap, the cache diagnostics, the pricing or the
+//! replay rules below. So this adapter stays until the engine has hooks for
+//! them (roadmap entry `the-engine-claude-model`).
 //!
 //! [`ClaudeModel`] implements the provider-neutral `AgentModel`. The request
 //! uses `claude-opus-5-5` by default, adaptive thinking (the model default),

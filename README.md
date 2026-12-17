@@ -529,11 +529,13 @@ Each call picks one `view`, and each view runs an engine of AletheiaDB:
 | `duplicates` | The filtered vector search | Which current facts say the same thing twice |
 | `typical` | Archetype | The `core` and the `outliers` of a `topic` |
 | `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
+| `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |
 
 ```text
 explore {"view": "thread", "topic": "the trip to Lisbon"}
 explore {"view": "about", "entity": "zerg", "topic": "deploys"}
 explore {"view": "duplicates"}
+explore {"view": "themes", "count": 5}
 ```
 
 It only reads, and it shows current entries of your own memory only. A
@@ -542,7 +544,15 @@ another tenant never takes a place. The `explore` feature holds it, on by
 default. It needs `aletheia` and turns on the `semantic-search` and
 `semantic-characterization` cohorts. The `about` view needs
 `entity-graph`. [ADR: explore the memory](docs/adr/explore-the-memory.md)
-explains which engines fit and why the others wait.
+explains which engines fit.
+
+Some engines read every node of their database. They run on a copy: a
+throwaway AletheiaDB that holds only the current nodes of the owner, and
+that goes away when the call ends. A copy holds at most the cap of its
+view, and past the cap the call is refused whole. The `explore-copy`
+feature holds these views, on by default.
+[ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
+explains the copy and the views that come next.
 
 ## Morning brief
 

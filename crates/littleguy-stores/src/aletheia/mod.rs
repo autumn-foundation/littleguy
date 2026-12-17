@@ -54,6 +54,8 @@ mod log;
 mod mirror;
 #[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
 mod paths;
+#[cfg(feature = "explore-copy")]
+pub mod projection;
 mod rebuild;
 mod recall;
 mod recount;
@@ -346,6 +348,9 @@ impl AletheiaStores {
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| OpenError::Locked(lock_path.clone()))?;
         let lock = Arc::new(lock);
+        // A killed daemon can leave the folders of its copies.
+        #[cfg(feature = "explore-copy")]
+        projection::sweep(dir)?;
         reembed::settle(dir, &embedder).await?;
         let path = dir.to_string_lossy().into_owned();
         match Self::start(

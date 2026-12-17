@@ -147,7 +147,7 @@ async fn a_reload_keeps_a_paused_assistant_paused() {
 
     write(&file, "system = \"You are the new prompt.\"");
     let answer = daemon.handle_request(UID, Request::Reload).await;
-    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
     let before = sqlite::current_run(&daemon.rt, &id).unwrap();
     daemon.reload_profile().await.unwrap();
     // A good reload ends the run, so a new run reads the new profile.
@@ -220,7 +220,7 @@ async fn a_reload_before_the_first_chat_sends_no_op() {
     .with_config_file(file.clone(), None);
     write(&file, "system = \"You are the new prompt.\"");
     let answer = daemon.handle_request(UID, Request::Reload).await;
-    assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
     daemon.reload_profile().await.unwrap();
     let id = daemon.routing.assistant().clone();
     assert_eq!(sqlite::current_run(&daemon.rt, &id).unwrap(), None);
@@ -668,7 +668,7 @@ mod camel {
         assert!(!message.contains("the config applied"), "{message}");
         std::fs::write(&file, "system = \"new\"").unwrap();
         let answer = handle.ask(Request::Reload).await.unwrap();
-        assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+        assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
         stop_tx.send(()).unwrap();
         served.await.unwrap().unwrap();
     }

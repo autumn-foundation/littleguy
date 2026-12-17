@@ -53,7 +53,15 @@ pub(super) async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
         .unwrap();
     stores.mark_sent("brief:1").unwrap();
     stores
-        .record_approval("c", "run_code", &json!({"a": 1}), "ask")
+        .record_notice(&littleguy_stores::Notice {
+            key: "k",
+            execution: "e1",
+            signal: "tool_approval:0:0:c",
+            tool: "run_code",
+            arguments: &json!({"a": 1}),
+            truncated: false,
+            reason: "ask",
+        })
         .unwrap();
 }
 

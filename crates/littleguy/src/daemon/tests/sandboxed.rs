@@ -258,7 +258,7 @@ async fn a_wait_with_no_notice_can_only_be_denied() {
     let refused = daemon.handle_request(UID, Request::Approve { id: 2 }).await;
     assert!(
         matches!(&refused, Response::Error { message } if message.contains("only be denied")),
-        "{refused:?}"
+        "an approval of a deny-only call fails"
     );
     let denied = daemon
         .handle_request(
@@ -269,7 +269,10 @@ async fn a_wait_with_no_notice_can_only_be_denied() {
             },
         )
         .await;
-    assert!(matches!(denied, Response::Reply { .. }), "{denied:?}");
+    assert!(
+        matches!(denied, Response::Reply { .. }),
+        "a denial gets a reply"
+    );
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
 }
 

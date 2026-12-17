@@ -377,6 +377,21 @@ impl Connections {
         })
     }
 
+    /// Whether the owner has a working connection of `integration`. The
+    /// daemon asks at each tick while a call waits for a connect (ADR
+    /// `a-call-waits-for-a-connect`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store does not read.
+    #[cfg(any(feature = "google", feature = "api"))]
+    pub async fn has_connection(&self, integration: &str) -> Result<bool> {
+        let found = find_newest(&self.san, integration, &self.owner)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        Ok(found.is_some())
+    }
+
     /// Every connection, with no credentials.
     ///
     /// # Errors
@@ -595,14 +610,17 @@ fn catalog(file: Option<&Path>, base: Option<Catalog>) -> Result<Option<Catalog>
 }
 
 /// The newest connection of `integration` for `owner` whose refresh still
-/// works. `what` names the account in the message when there is none.
+/// works, or `None` when the owner has none.
+///
+/// # Errors
+///
+/// Returns the text of the failure when the store does not read.
 #[cfg(any(feature = "google", feature = "api", feature = "camel-san-mateo"))]
-pub async fn newest(
+async fn find_newest(
     san: &SanMateo,
     integration: &str,
     owner: &str,
-    what: &str,
-) -> Result<ConnectionKey, String> {
+) -> Result<Option<ConnectionKey>, String> {
     let filter = ConnectionFilter {
         provider_config_key: Some(integration.to_owned()),
         end_user_id: Some(owner.to_owned()),
@@ -612,14 +630,61 @@ pub async fn newest(
         .list_connections(ENVIRONMENT, &filter)
         .await
         .map_err(|e| format!("the connections do not read: {e}"))?;
-    let newest = summaries
+    Ok(summaries
         .into_iter()
         .filter(|c| !c.refresh_exhausted)
         .max_by_key(|c| c.created_at)
-        .ok_or_else(|| {
-            format!("no {what} is connected. The owner runs `lg connect {integration}`")
-        })?;
-    Ok(ConnectionKey::new(integration, &newest.connection_id))
+        .map(|newest| ConnectionKey::new(integration, &newest.connection_id)))
+}
+
+/// The text that says that no connection of `integration` exists. `what`
+/// names the account.
+#[cfg(any(feature = "google", feature = "api", feature = "camel-san-mateo"))]
+fn missing(integration: &str, what: &str) -> String {
+    format!("no {what} is connected. The owner runs `lg connect {integration}`")
+}
+
+/// The newest connection of `integration` for `owner` whose refresh still
+/// works. `what` names the account in the message when there is none.
+#[cfg(feature = "camel-san-mateo")]
+pub async fn newest(
+    san: &SanMateo,
+    integration: &str,
+    owner: &str,
+    what: &str,
+) -> Result<ConnectionKey, String> {
+    find_newest(san, integration, owner)
+        .await?
+        .ok_or_else(|| missing(integration, what))
+}
+
+/// The newest connection of `integration` for `owner`, for a tool call.
+///
+/// With no connection, the call asks for one (ADR
+/// `a-call-waits-for-a-connect`). An attended run then waits for the
+/// owner, and a run that cannot wait reads the reason. The request holds
+/// no link, because a link holds a session token and the request goes
+/// into the history. A store that does not read is a plain tool error.
+///
+/// # Errors
+///
+/// Returns `authorization_required` with no connection, and a tool error
+/// when the store does not read.
+#[cfg(any(feature = "google", feature = "api"))]
+pub async fn connection_or_ask(
+    san: &SanMateo,
+    integration: &str,
+    owner: &str,
+    what: &str,
+) -> Result<ConnectionKey, autumn_harvest_agent::AgentError> {
+    use autumn_harvest_agent::{AgentError, AuthorizationRequest, ErrorKind};
+    match find_newest(san, integration, owner).await {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) => Err(AgentError::authorization_required(
+            AuthorizationRequest::new(integration).reason(missing(integration, what)),
+        )),
+        Err(text) => Err(AgentError::new(ErrorKind::Tool, text)),
+    }
 }
 
 /// Adds `integration`, or updates it to match the config.
@@ -799,7 +864,18 @@ keyed:
         let Err(none) = api.send(request.clone()).await else {
             panic!("a call with no connection went out");
         };
-        assert!(none.to_string().contains("lg connect google"), "{none}");
+        // The call asks for a connect, and its reason names the command
+        // (ADR `a-call-waits-for-a-connect`).
+        let asked = none.authorization().expect("the call asks for a connect");
+        assert_eq!(asked.integration, "google");
+        assert!(
+            asked
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("lg connect google")),
+            "{none}"
+        );
+        assert_eq!(asked.connect_url, None, "the request holds no link");
         import_google(&connections, "someone-else").await;
         assert!(
             api.send(request.clone()).await.is_err(),
@@ -897,7 +973,18 @@ widgets:
         let Err(none) = api.send(call("w", "/v1/items")).await else {
             panic!("a call with no connection went out");
         };
-        assert!(none.to_string().contains("lg connect w"), "{none}");
+        // The call asks for a connect, and its reason names the command
+        // (ADR `a-call-waits-for-a-connect`).
+        let asked = none.authorization().expect("the call asks for a connect");
+        assert_eq!(asked.integration, "w");
+        assert!(
+            asked
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("lg connect w")),
+            "{none}"
+        );
+        assert_eq!(asked.connect_url, None, "the request holds no link");
         import(&connections, "w", "at-w", "mark").await;
         import(&connections, "acme", "at-acme", "mark").await;
         let Err(other) = api.send(call("acme", "/v1/items")).await else {

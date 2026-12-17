@@ -32,7 +32,7 @@ use littleguy_core::Project;
 use serde_json::{Value, json};
 use sha2::Digest as _;
 
-use super::git::Git;
+use super::git::{Git, TempIndex};
 use super::zerg::{Put, RunCall, Zerg, ZergError};
 use super::{Projects, files, refuse, text};
 use crate::patches::edit::{self, Change, Edit};
@@ -124,6 +124,8 @@ pub struct Built {
     pub git: Git,
     /// The tree.
     pub tree: String,
+    /// The index file of this build, which goes when the build goes.
+    pub index: TempIndex,
 }
 
 /// Builds the tree of the work tree of `project`: the commit [`SYNCED`],
@@ -150,7 +152,9 @@ pub async fn build(projects: &Projects, project: &Project, git: &Git) -> Result<
             project.name
         )));
     }
-    let staged = git.with_index(git.meta_dir.join("lg-sprite-index"));
+    // An index of its own: status calls of one project may run at once.
+    let index = TempIndex::new(&git.meta_dir, "lg-sprite-index");
+    let staged = git.with_index(index.path().to_path_buf());
     staged
         .ok(&["read-tree", &base], false)
         .await
@@ -207,6 +211,7 @@ pub async fn build(projects: &Projects, project: &Project, git: &Git) -> Result<
     Ok(Built {
         git: staged,
         tree: tree.trim().to_owned(),
+        index,
     })
 }
 

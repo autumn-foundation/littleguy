@@ -30,6 +30,41 @@ pub struct GitOutput {
     pub stderr: String,
 }
 
+/// An index file of one build of a tree, removed when it is dropped.
+///
+/// Each build takes a file of its own, so two builds of one project at
+/// once never share an index or its lock.
+#[derive(Debug)]
+#[must_use = "the index file goes when this is dropped"]
+pub struct TempIndex {
+    path: PathBuf,
+}
+
+impl TempIndex {
+    /// A new index file in `meta_dir`, with a name no other build of this
+    /// process holds.
+    pub fn new(meta_dir: &Path, stem: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            path: meta_dir.join(format!("{stem}-{}-{n}", std::process::id())),
+        }
+    }
+
+    /// The path of the index file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        // A file that was never written is not there to remove.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// The git of one project: its checkout, its git folder and the proxy.
 #[derive(Clone)]
 pub struct Git {

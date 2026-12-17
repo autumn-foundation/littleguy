@@ -677,6 +677,33 @@ async fn a_create_never_overwrites_a_file_that_zerg_could_not_list() {
 }
 
 #[tokio::test]
+async fn status_calls_at_once_each_build_their_own_index() {
+    let (rig, fake) = sprite_rig(false).await;
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(fake.tree().join("src/lib.rs"), "fn a() {}\n").unwrap();
+    let status = || rig.ok("project_status", json!({"project": "app"}));
+    let (a, b, c, d) = tokio::join!(status(), status(), status(), status());
+    let sees_the_change = |one: &Value| {
+        assert!(
+            one["diff"].as_str().unwrap().contains("-fn b() {}"),
+            "{one}"
+        );
+    };
+    sees_the_change(&a);
+    sees_the_change(&b);
+    sees_the_change(&c);
+    sees_the_change(&d);
+    // Each build removed its index file.
+    let left: Vec<String> = std::fs::read_dir(rig.dir.join(".git/app"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("lg-sprite-index"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[tokio::test]
 async fn a_branch_from_a_project_sprite_keeps_every_check() {
     let (rig, fake) = sprite_rig(false).await;
     rig.ok("project_sync", json!({"project": "app"})).await;

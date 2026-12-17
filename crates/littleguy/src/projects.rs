@@ -952,11 +952,12 @@ async fn push_branch(
     // checkout as it was.
     refuse_clash(projects, &git, topic, &branch).await?;
     let base_ref = format!("refs/remotes/origin/{}", project.base);
-    let git = if sprite {
+    // The index of a project Sprite tree lives to the end of the push.
+    let (git, _index) = if sprite {
         sprite_tree(projects, project, git).await?
     } else {
         git.ok(&["add", "-A"], false).await.map_err(refuse)?;
-        git
+        (git, None)
     };
     let Checked {
         head,
@@ -1016,10 +1017,15 @@ async fn push_branch(
 }
 
 /// The git of `project` with the tree of its project Sprite in an index
-/// of its own.
+/// of its own, and that index file, which goes when it is dropped.
 #[cfg(feature = "project-sprite")]
-async fn sprite_tree(projects: &Projects, project: &Project, git: Git) -> Result<Git, AgentError> {
-    Ok(sprite::build(projects, project, &git).await?.git)
+async fn sprite_tree(
+    projects: &Projects,
+    project: &Project,
+    git: Git,
+) -> Result<(Git, Option<git::TempIndex>), AgentError> {
+    let built = sprite::build(projects, project, &git).await?;
+    Ok((built.git, Some(built.index)))
 }
 
 /// The tree of a project Sprite. This build has no project Sprite.
@@ -1032,7 +1038,7 @@ async fn sprite_tree(
     _projects: &Projects,
     project: &Project,
     _git: Git,
-) -> Result<Git, AgentError> {
+) -> Result<(Git, Option<git::TempIndex>), AgentError> {
     Err(refuse(format!(
         "{} has no project Sprite in this build",
         project.name

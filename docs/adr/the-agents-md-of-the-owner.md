@@ -35,8 +35,8 @@ rules that the owner gives every agent, such as "cite each source" or
 - A head line says that the owner wrote these instructions for every
   agent, and that a request of the owner in the conversation wins over
   them.
-- `user` is already a profile section of a reload, so a new text applies
-  from the next message.
+- A reload applies `user` (ADR 0018), so a new text applies from the next
+  message.
 - The config view shows `user_agents_md_chars`, the length only.
 
 ## Consequences

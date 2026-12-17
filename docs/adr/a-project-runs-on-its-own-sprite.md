@@ -252,6 +252,11 @@ it differs from the text above, this section holds.
   call, and the runtime of the engine fixes its policy at start. So that
   is the next step of roadmap entry `coding-in-a-project`, not part of
   this build.
+- **The shell mode runs on project Sprites.** `[projects] tools =
+  "shell"` (ADR `the-harness-fits-the-model`) hides `project_read` and
+  `project_edit`. The config takes it only when each project has
+  `sprite = true`, because `run_code` reaches no other checkout. A
+  refusal that would name `project_edit` names `run_code` in this mode.
 - **Unasked, but under the flow rules.** The approval gate skips the code
   question for a call that names a project with a project Sprite. The
   colleague rule still holds. The tool keeps the effect `external`, since

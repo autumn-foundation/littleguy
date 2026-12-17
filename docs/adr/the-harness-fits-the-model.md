@@ -77,9 +77,10 @@ littleguy today:
   and leaves `run_code` with the checkout as its work folder. Git, the
   branch and the PR tools stay, because they go through the proxy of
   zerg. `shell` needs `run_code` in each checkout. `run_code` reaches a
-  checkout only on a project Sprite, so the config refuses `shell` for
-  now. Engine 0.12 binds folders read-write (autumn-harvest #2952), but
-  lg binds no local checkout into `run_code`.
+  checkout only on a project Sprite, so the config takes `shell` only
+  when each project has `sprite = true`. Engine 0.12 binds folders
+  read-write (autumn-harvest #2952), but lg binds no local checkout into
+  `run_code`. Mark chose this on 2026-12-17.
 - **The defaults come from a measurement.** A new xtask command,
   `cargo xtask harness-ablation`, runs a matched comparison:
   - It takes a task set of Harbor, one model and two configs that differ

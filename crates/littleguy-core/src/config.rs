@@ -6836,11 +6836,30 @@ mod tests {
         );
         let alone = Config::parse("owner = \"m\"\n[projects]\n");
         assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("remote")));
-        // The shell mode needs run_code in each checkout.
+        // The shell mode needs run_code in each checkout, so each project
+        // lives on a project Sprite.
         assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());
+        let local = bad(&format!("[projects]\ntools = \"shell\"\n{}", one("")));
         assert!(
-            bad(&format!("[projects]\ntools = \"shell\"\n{}", one(""))).contains("project Sprite")
+            local.contains("project Sprite") && local.contains("`app`"),
+            "{local}"
         );
+        let boxed = parse(&format!(
+            "[projects]\ntools = \"shell\"\n{}",
+            one("sprite = true\n")
+        ))
+        .unwrap();
+        assert_eq!(
+            boxed.projects.unwrap().tools,
+            crate::config::ProjectTools::Shell
+        );
+        let other = "[[projects.project]]\nname = \"web\"\nintegration = \"github\"\n\
+                     repo = \"a/c\"\n";
+        let mixed = bad(&format!(
+            "[projects]\ntools = \"shell\"\n{}{other}",
+            one("sprite = true\n")
+        ));
+        assert!(mixed.contains("`web`"), "{mixed}");
     }
 
     #[test]

@@ -668,9 +668,16 @@ async fn run(
             _ => true,
         };
         if given {
+            // The shell mode has no project_edit, so the hint names it only
+            // where it is.
+            let write = if projects.config.tools == littleguy_core::ProjectTools::Typed {
+                "write files with project_edit or with the code"
+            } else {
+                "write files with the code"
+            };
             return Err(refuse(format!(
                 "`{field}` does not go to a project Sprite. With `project`, send `runtime`, \
-                 `code` and `timeout_secs`, and write files with project_edit or with the code"
+                 `code` and `timeout_secs`, and {write}"
             )));
         }
     }

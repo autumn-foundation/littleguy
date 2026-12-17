@@ -282,7 +282,7 @@
         },
         {
           "const": "shell",
-          "description": "`run_code` with the checkout as its work folder, and no typed file\ntools. `run_code` reaches a checkout only on a project Sprite, so\nthe config refuses it for now.",
+          "description": "`run_code` with the checkout as its work folder, and no typed file\ntools. `run_code` reaches a checkout only on a project Sprite, so\nthe config needs `sprite = true` on each project.",
           "type": "string"
         }
       ]
@@ -1809,7 +1809,7 @@
               "type": "null"
             }
           ],
-          "description": "How the model works on the files: `typed` (the default) gives\n`project_read` and `project_edit`. `shell` hides them and leaves\n`run_code` in the checkout. `run_code` reaches a checkout only on a\nproject Sprite, so the config refuses `shell` for now."
+          "description": "How the model works on the files: `typed` (the default) gives\n`project_read` and `project_edit`. `shell` hides them and leaves\n`run_code` in the checkout. `run_code` reaches a checkout only on a\nproject Sprite, so `shell` needs `sprite = true` on each project."
         }
       },
       "type": "object"

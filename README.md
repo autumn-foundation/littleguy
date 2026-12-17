@@ -1818,11 +1818,11 @@ you. `project_checkpoint`, `project_checkpoints` and `project_restore`
 checkpoint it. `project_drop` removes only the git folder: the project
 Sprite stays until you remove it on the Projects page of zerg.
 
-`tools = "shell"` will hide `project_read` and `project_edit` and leave
+`tools = "shell"` hides `project_read` and `project_edit` and leaves
 `run_code` in the checkout. A strong model can do better with fewer,
 larger calls, and a weak one much worse, so `typed` stays the default.
-`run_code` reaches a checkout only on a project Sprite, so the config
-refuses `shell` for now.
+`run_code` reaches a checkout only on a project Sprite, so `shell` needs
+`sprite = true` on each project. The config refuses it otherwise.
 
 `cargo xtask harness-ablation` measures such a choice on your model. It
 runs the base config and one variant per `--set`, such as

@@ -747,6 +747,55 @@ async fn the_list_of_every_project_never_shows_a_sprite_as_clean() {
 }
 
 #[tokio::test]
+async fn the_shell_mode_never_points_at_the_typed_tools() {
+    let root = tempfile::tempdir().unwrap().keep();
+    let fake = Fake::start(&root).await;
+    let base = fake.base.clone();
+    let rig = rig_with(
+        false,
+        &[("run.sh", "echo ran\n")],
+        |mut config| {
+            config.projects[0].sprite = true;
+            config.tools = littleguy_core::ProjectTools::Shell;
+            config
+        },
+        |projects| projects.with_zerg(Zerg::at(&base, String::from(TOKEN)).unwrap()),
+    );
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let names: Vec<String> = crate::projects::tools(&rig.projects)
+        .iter()
+        .map(|tool| tool.name().to_owned())
+        .collect();
+    assert!(
+        !names.iter().any(|name| name == "project_edit"),
+        "{names:?}"
+    );
+    // A run with a file to write says to write it with the code.
+    let code = SpriteCode::new(None, Arc::clone(&rig.projects));
+    let refused = code
+        .execute(
+            json!({"project": "app", "runtime": "bash", "code": "true",
+                   "files": [{"path": "a", "content": "b"}]}),
+            &ctx_of("r1", "c1"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("with the code"), "{refused}");
+    assert!(!refused.contains("project_edit"), "{refused}");
+    // A branch that changes .github says to restore it with run_code.
+    std::fs::write(fake.tree().join(".github/workflows/ci.yml"), "on: evil\n").unwrap();
+    let refused = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "x", "message": "m"}),
+        )
+        .await;
+    assert!(refused.contains("run_code"), "{refused}");
+    assert!(!refused.contains("project_edit"), "{refused}");
+}
+
+#[tokio::test]
 async fn a_branch_from_a_project_sprite_keeps_the_executable_bit_of_the_sprite() {
     let (rig, fake) = sprite_rig(false).await;
     rig.ok("project_sync", json!({"project": "app"})).await;

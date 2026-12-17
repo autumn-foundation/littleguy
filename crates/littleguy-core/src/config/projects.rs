@@ -35,7 +35,7 @@ pub enum ProjectTools {
     Typed,
     /// `run_code` with the checkout as its work folder, and no typed file
     /// tools. `run_code` reaches a checkout only on a project Sprite, so
-    /// the config refuses it for now.
+    /// the config needs `sprite = true` on each project.
     Shell,
 }
 
@@ -54,7 +54,7 @@ pub(super) struct RawProjects {
     /// How the model works on the files: `typed` (the default) gives
     /// `project_read` and `project_edit`. `shell` hides them and leaves
     /// `run_code` in the checkout. `run_code` reaches a checkout only on a
-    /// project Sprite, so the config refuses `shell` for now.
+    /// project Sprite, so `shell` needs `sprite = true` on each project.
     tools: Option<ProjectTools>,
     /// The projects.
     #[serde(default)]
@@ -292,12 +292,6 @@ fn projects(
     let bad = |why: String| ConfigError::Projects(why);
     let mutants = mutants(raw.mutants.as_ref())?;
     let tools = raw.tools.unwrap_or_default();
-    if tools == ProjectTools::Shell {
-        return Err(bad(String::from(
-            "tools = \"shell\" needs run_code in each checkout, and run_code \
-             reaches a checkout only on a project Sprite",
-        )));
-    }
     let remote = san_mateo
         .and_then(|section| section.remote.as_ref())
         .ok_or_else(|| {
@@ -379,6 +373,17 @@ fn projects(
             unattended,
             sprite: project.sprite.unwrap_or(false),
         });
+    }
+    // The shell mode hides the typed file tools, so `run_code` must reach
+    // each checkout. It reaches one only on a project Sprite.
+    if tools == ProjectTools::Shell
+        && let Some(local) = projects.iter().find(|project| !project.sprite)
+    {
+        return Err(bad(format!(
+            "tools = \"shell\" needs run_code in each checkout, and run_code reaches a \
+             checkout only on a project Sprite: project `{}` has no `sprite = true`",
+            local.name
+        )));
     }
     Ok(ProjectsConfig {
         dir: raw.dir.map(PathBuf::from),

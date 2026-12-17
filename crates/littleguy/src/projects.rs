@@ -1275,9 +1275,16 @@ async fn check_tree(
         .iter()
         .find(|change| !littleguy_core::patch_path::is_patch_path_bytes(&change.path))
     {
+        // The shell mode has no project_edit: the model restores the file
+        // with run_code there.
+        let tool = if projects.config.tools == littleguy_core::ProjectTools::Typed {
+            "project_edit"
+        } else {
+            "run_code"
+        };
         return Err(refuse(format!(
             "the branch would change `{}`. A branch never changes .github/ or .git. Restore it \
-             with project_edit, or sync with `discard`",
+             with {tool}, or sync with `discard`",
             shown_name(projects, &bad.path)
         )));
     }

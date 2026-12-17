@@ -111,11 +111,14 @@ through `Cartographer::analyze`.
 
 ### 3. The views that come next
 
-Each is its own PR, on the same copy:
+Each is its own PR, on the same copy, unless the engine needs none.
+`audit` runs on the store: Polygraph has no `k`, so no node crowds its
+answer, and a copy would hold the same nodes
+([ADR: audit the ends](audit-the-ends.md)).
 
 | View | Engine | The question |
 |---|---|---|
-| `audit` | Polygraph | Which facts contradict each other? |
+| `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning? |
 | `related` | Prophet | Which entities are likely linked, but have no fact between them? |
 | `drift` | Aura, Thermos, Kairos, the drift math | How has a topic moved over time? |
 | `changes` | the temporal diff and Narrative | What changed in the memory between two times? |

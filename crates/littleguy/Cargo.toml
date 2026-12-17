@@ -277,8 +277,10 @@ entity-graph = ["aletheia", "fact-overwrite", "littleguy-stores/entity-graph"]
 # `explore`: the assistant looks at its memory through more engines of
 # AletheiaDB: how far a topic reaches (Horizon), what it knows of one
 # entity (the hybrid query), the facts it holds twice (the filtered vector
-# search), the core and the outliers of a topic (Archetype) and how long a
-# fact lasts (the half-life). It only reads (ADR `explore-the-memory`).
+# search), the core and the outliers of a topic (Archetype), how long a
+# fact lasts (the half-life) and the ends that join two unlike entries
+# (Polygraph). It only reads, and suggests a `memory` edit to fix a flag
+# (ADR `explore-the-memory`, ADR `audit-the-ends`).
 explore = ["aletheia", "littleguy-stores/explore"]
 # More `explore` views, each an engine of AletheiaDB that reads every node
 # of its database. Each runs on a throwaway copy that holds only the nodes

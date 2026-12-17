@@ -60,8 +60,9 @@ semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]
 entity-graph = ["aletheia"]
 # `explore`: read-only views of the memory through more engines of
 # AletheiaDB: Horizon, Archetype, the half-life curve, the filtered vector
-# search and the hybrid query (`explore`, ADR `explore-the-memory`).
-explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugin-aletheiadb/semantic-characterization"]
+# search, the hybrid query and Polygraph (`explore`, ADR
+# `explore-the-memory`, ADR `audit-the-ends`).
+explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugin-aletheiadb/semantic-characterization", "autumn-plugin-aletheiadb/semantic-diagnostics"]
 # More `explore` views, each an engine of AletheiaDB that runs on a
 # throwaway copy that holds only the nodes of the call (`explore-copy`,
 # ADR `explore-through-a-copy`).

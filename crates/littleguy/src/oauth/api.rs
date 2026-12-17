@@ -69,9 +69,8 @@ impl ApiProxy {
                 call.integration
             )));
         }
-        let key = super::newest(&self.san, &call.integration, &self.owner, "account")
-            .await
-            .map_err(tool_error)?;
+        let key =
+            super::connection_or_ask(&self.san, &call.integration, &self.owner, "account").await?;
         let mut proxy = ProxyRequest::new(&call.method, call.path);
         proxy.params = call.params;
         proxy.body = call.body;

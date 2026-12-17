@@ -393,6 +393,29 @@ pub mod fake {
 
     use super::{Host, Watch};
 
+    /// Writes the shell script `text` to `path`, makes it run, and waits
+    /// until it can run.
+    ///
+    /// A child that another test forks can hold the new file open for a
+    /// short time. Then exec fails with ETXTBSY, so the call waits for it.
+    ///
+    /// # Panics
+    ///
+    /// When the file does not write.
+    pub fn script(path: &Path, text: &str) {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        for _ in 0..100 {
+            match std::process::Command::new(path).output() {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => break,
+            }
+        }
+    }
+
     /// A cargo home with a `rustc` that prints the sysroot of the default
     /// toolchain. Each toolchain is a folder with `bin/rustc`.
     #[derive(Debug)]
@@ -411,20 +434,10 @@ pub mod fake {
         pub fn new(home: &Path) -> Self {
             let bin = home.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            let rustc = bin.join("rustc");
-            std::fs::write(&rustc, "#!/bin/sh\ncat \"$(dirname \"$0\")/../default\"\n").unwrap();
-            std::fs::set_permissions(&rustc, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
-            // A child that another test forks can hold the file open for a
-            // short time. Then exec fails with ETXTBSY, so wait for it.
-            for _ in 0..100 {
-                match std::process::Command::new(&rustc).output() {
-                    Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                    _ => break,
-                }
-            }
+            script(
+                &bin.join("rustc"),
+                "#!/bin/sh\ncat \"$(dirname \"$0\")/../default\"\n",
+            );
             Self {
                 home: home.to_owned(),
             }
@@ -640,10 +653,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
-        let rustc = bin.join("rustc");
-        std::fs::write(&rustc, "#!/bin/sh\nexit 3\n").unwrap();
-        std::fs::set_permissions(&rustc, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
+        fake::script(&bin.join("rustc"), "#!/bin/sh\nexit 3\n");
         let host = Host {
             path: None,
             cargo_home: Some(dir.path().to_owned()),

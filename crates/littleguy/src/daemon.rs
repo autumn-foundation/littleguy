@@ -530,7 +530,7 @@ pub fn harness(
         // A tick with no cap of its own takes this one too. With no bound
         // in the config, an op runs until the model answers (ADR 0034).
         .max_steps(config.max_steps.unwrap_or(u32::MAX))
-        // Each op ends its run, so the next op reads the profile again
+        // Each op ends its run, so a run holds the history of one op
         // (ADR 0035).
         .max_ops_per_run(runs::OPS_PER_RUN);
     // With no cap in the config, the cap follows the window of the model.
@@ -1293,11 +1293,12 @@ pub struct Daemon {
     kit: Box<reload::Kit>,
     /// The readers of the answers that the model writes now.
     live: Arc<live::Live>,
-    /// Whether the run of the assistant must end before the next op, so
-    /// that op reads a new profile (ADR 0035).
-    roll_due: bool,
-    /// The ends that this daemon asked for, for their idempotency keys.
-    rolls: u64,
+    /// Whether the engine must read the profile of the assistant again
+    /// before the next op (ADR 0035).
+    reload_due: bool,
+    /// The profile reloads that this daemon sent, for their idempotency
+    /// keys.
+    reloads: u64,
     /// When the last purge of the ended runs finished.
     purged_at: Option<Timestamp>,
     /// When the held memory writes last expired (ADR
@@ -1568,8 +1569,8 @@ impl Daemon {
             kit: Box::new(kit),
             live,
             // A run from before this start holds an old profile.
-            roll_due: true,
-            rolls: 0,
+            reload_due: true,
+            reloads: 0,
             purged_at: None,
             held_expired_at: None,
             #[cfg(feature = "fact-conflicts")]
@@ -2327,7 +2328,7 @@ impl Daemon {
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before this message.
-        self.roll().await?;
+        self.reload_profile().await?;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
@@ -2505,7 +2506,7 @@ impl Daemon {
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
             Response::Pairing { code } => (pairing_text(code.as_deref()), false),
-            Response::Waiting { approval } => (crate::approvals::waiting_text(approval), true),
+            Response::Waiting { approval } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
         Ok(Some(Outgoing {
@@ -3644,7 +3645,7 @@ impl Daemon {
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before a tick.
-        self.roll().await?;
+        self.reload_profile().await?;
         // A poll fires each due schedule, such as the nightly consolidation,
         // and drives every run once. The drive below drives the assistant
         // anyway, so the tick polls only when the poll has more to do.
@@ -3677,6 +3678,9 @@ impl Daemon {
         // A wait can start or end without a message: a brief tick asks, or
         // a deadline passes.
         self.settle(run.as_ref(), None).await?;
+        // A call that waits for a connect goes on once the owner connects
+        // (ADR `a-call-waits-for-a-connect`).
+        self.answer_connect().await;
         // The release sends the kept answers first.
         self.release_held().await;
         // The proposals of the ops of this tick get their marks, and then

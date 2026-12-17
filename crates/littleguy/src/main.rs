@@ -216,6 +216,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Connect a local `ChatGPT` plan in your browser.
+    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    ChatgptLogin,
+    /// List models available through the connected `ChatGPT` plan.
+    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    ChatgptModels,
     /// Run the daemon.
     Serve(ServeArgs),
     /// Send one message and print the answer.
@@ -993,6 +999,9 @@ enum ModelChoice {
     /// OpenRouter. It needs `OPENROUTER_API_KEY` and `--model-name`.
     #[value(name = "openrouter")]
     OpenRouter,
+    /// Use a local `ChatGPT` plan connection and an explicit model name.
+    #[value(name = "chatgpt-plan")]
+    ChatgptPlan,
 }
 
 /// The values of `--reasoning`.
@@ -1221,6 +1230,7 @@ fn build_model(
         ModelChoice::Claude => "anthropic",
         ModelChoice::OpenAi => "openai",
         ModelChoice::OpenRouter => "openrouter",
+        ModelChoice::ChatgptPlan => "chatgpt-plan",
     };
     // Each model call gets a span and its metrics (ADR `opentelemetry`).
     build_bare_model(args, db, key).map(|model| telemetry::SpannedModel::wrap(model, provider))
@@ -1254,6 +1264,7 @@ fn build_bare_model(
         );
     }
     Ok(match args.model {
+        ModelChoice::ChatgptPlan => chatgpt_plan_model(args)?,
         ModelChoice::Offline => Arc::new(
             args.offline_call_log
                 .clone()
@@ -1325,6 +1336,27 @@ fn build_bare_model(
             Arc::new(model)
         }
     })
+}
+
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+fn chatgpt_plan_model(args: &ServeArgs) -> Result<Arc<dyn AgentModel>> {
+    use littleguy_models::chatgpt_plan::{PlanModel, Session};
+    if args.base_url.is_some() {
+        anyhow::bail!("--model chatgpt-plan always uses the OpenAI Responses endpoint");
+    }
+    let name = args
+        .model_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .context("--model chatgpt-plan needs --model-name; see lg chatgpt-models")?;
+    let session = Session::local()?;
+    session.require_connection()?;
+    Ok(Arc::new(PlanModel::new(session, name)))
+}
+
+#[cfg(not(all(unix, feature = "chatgpt-plan")))]
+fn chatgpt_plan_model(_args: &ServeArgs) -> Result<Arc<dyn AgentModel>> {
+    anyhow::bail!("--model chatgpt-plan requires the chatgpt-plan feature on Unix")
 }
 
 /// The cache life of Tier 0 that `args` asks for, or an hour.
@@ -2266,6 +2298,7 @@ fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArg
             ModelProvider::Claude => ModelChoice::Claude,
             ModelProvider::OpenAi => ModelChoice::OpenAi,
             ModelProvider::OpenRouter => ModelChoice::OpenRouter,
+            ModelProvider::ChatgptPlan => ModelChoice::ChatgptPlan,
         };
     }
     if let Some(name) = &model.name {
@@ -2847,6 +2880,24 @@ async fn run(cli: Cli) -> Result<bool> {
     let env = Env::from_process();
     // A task needs no socket, so it needs no HOME for one.
     let command = match cli.command {
+        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        Command::ChatgptLogin => {
+            use littleguy_models::chatgpt_plan::{Session, login};
+            Box::pin(login(&Session::local()?, |url| {
+                eprintln!("Continue with ChatGPT in a browser on this computer:\n{url}");
+            }))
+            .await?;
+            println!("Connected. Run lg chatgpt-models to see available models.");
+            return Ok(true);
+        }
+        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        Command::ChatgptModels => {
+            use littleguy_models::chatgpt_plan::{Session, models};
+            for slug in Box::pin(models(&Session::local()?)).await? {
+                println!("{slug}");
+            }
+            return Ok(true);
+        }
         Command::Run(args) => return Box::pin(one_shot::run(args, &env)).await,
         // A fresh assistant needs no socket either.
         #[cfg(feature = "acp")]
@@ -2861,10 +2912,18 @@ async fn run(cli: Cli) -> Result<bool> {
         Some(socket) => socket,
         None => env.socket()?,
     };
+    run_with_socket(command, socket, &env).await
+}
+
+async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result<bool> {
     match command {
         // The task ran above, before the socket.
         Command::Run(_) => anyhow::bail!("lg run takes no socket"),
-        Command::Serve(args) => Box::pin(serve(socket, args, &env)).await.map(|()| true),
+        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        Command::ChatgptLogin | Command::ChatgptModels => {
+            anyhow::bail!("ChatGPT plan commands take no socket")
+        }
+        Command::Serve(args) => Box::pin(serve(socket, args, env)).await.map(|()| true),
         #[cfg(feature = "acp")]
         Command::Acp(_) => editor::serve(socket)
             .await
@@ -2941,9 +3000,9 @@ async fn run(cli: Cli) -> Result<bool> {
         Command::Reload => ask(&socket, &Request::Reload).await,
         Command::New => ask(&socket, &Request::NewConversation).await,
         #[cfg(feature = "sealed-keys")]
-        Command::Keys(args) => keys(args, &env),
+        Command::Keys(args) => keys(args, env),
         #[cfg(feature = "aletheia")]
-        Command::Embeddings(args) => embeddings(&args, &env),
+        Command::Embeddings(args) => embeddings(&args, env),
     }
 }
 

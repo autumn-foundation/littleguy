@@ -6,23 +6,35 @@ Accepted, 2026-12-17. Mark asked for the engines of AletheiaDB that
 [ADR: explore the memory](explore-the-memory.md) left out. Roadmap entry
 [explore-through-a-copy](../roadmap/explore-through-a-copy.md).
 
+Amended 2026-12-17: the first text said that many owners share one
+database, and that a copy keeps an engine from reading other owners.
+That is wrong. Each littleguy has its own database: one `lg serve`
+serves one owner (ADR `durability`). The copy stays, for the reasons
+that the context now gives.
+
 ## Context
 
-`explore` runs five reads of AletheiaDB that stay in the scopes of the
-caller. The ADR before this one left out about 50 engines. Most of them
-failed one question: can the answer stay in the scopes of the caller?
-Many owners share one database. An engine that reads every node, or the
-whole vector index with a fixed `k`, reads the memory of other owners.
+`explore` runs five reads of AletheiaDB that answer with current nodes
+only. The ADR before this one left out about 50 engines. Many of them
+read every node of the database, or the whole vector index with a fixed
+`k`, and take no node list. The database holds one owner, but it keeps
+every ended version as a node, beside the nodes of each kind and the
+entities. So such an engine reads the whole history of the memory:
+
+- Ended versions and other kinds crowd its answer. `themes` would group
+  old wordings of a fact that the owner replaced.
+- Its cost grows with the whole history, not with the question.
 
 The engines are already in AletheiaDB 0.4.0, the version that
 `autumn-plugin-aletheiadb` 0.5.0 links. No newer version changes them.
-So the work is to give an engine only the data of the caller.
+So the work is to give an engine only the nodes that the call asks for:
+the current nodes, a pool near a topic, or the newest of them.
 
 A survey read each engine left out and asked what it would take. Two
 groups came out of it:
 
 - About ten engines answer a question that an owner asks, once they
-  see only the memory of the caller: Cartographer, Polygraph, Prophet,
+  see only the nodes of the call: Cartographer, Polygraph, Prophet,
   Ariadne, Wormhole, Aura, Thermos, Kairos, the drift math, and the
   temporal diff with Narrative.
 - The rest do not answer such a question on this graph, or do not
@@ -49,8 +61,8 @@ A trial measured a copy:
 
 ### 1. A copy
 
-An engine that reads the whole database runs on a copy: a throwaway
-AletheiaDB that holds only the nodes of one call
+An engine that reads the whole database and takes no node list runs
+on a copy: a throwaway AletheiaDB that holds only the nodes of one call
 (`littleguy_stores::aletheia::projection`).
 
 - The view picks the rows: the current nodes of the scopes of the
@@ -152,23 +164,23 @@ needs `explore`. A build without it offers no `themes` view, adds no
 
 ### Brainstorm
 
-1. Filter the output of each engine after it reads the whole store.
+1. Run each engine on the store, and filter its output.
 2. Copy the math of each engine into littleguy.
 3. Run each engine on a throwaway copy of the scopes of the caller.
    (Chosen.)
-4. One database per owner.
-5. Wait for a version of AletheiaDB with a scope filter in each engine.
+4. Wait for a version of AletheiaDB with a node filter in each engine.
 
-Idea 1 fills the answer of a small scope with other scopes, and reads
-their text. Idea 2 drops the engines that Mark asked for. Idea 4 moves
-every store of every owner, for a read. Idea 5 waits on work that no one
-has planned.
+Idea 1 fills the answer with ended versions and other kinds, and its
+cost grows with the whole history. It still fits an engine that returns
+every match with no `k` and reads little: a later view can take it, and
+its ADR says so. Idea 2 drops the engines that Mark asked for. Idea 4
+waits on work that no one has planned.
 
 ### Reverse brainstorm
 
 | Risk | Counter |
 |---|---|
-| A copy holds a node of another scope. | The rows come from the scope index of the store, or from `nearest`, which passes `keep`. A test writes two scopes and asks each. |
+| A copy holds a node that the call does not ask for. | The rows come from the scope index of the store, or from `nearest`, which passes `keep`. A test writes a node in a scope that the call does not ask, and checks that no view shows it. |
 | An answer shows an ended version. | The pool skips a node with `ended_ms`, and each row passes `keep` again after the engine. A test replaces a fact. |
 | An answer shows an id of the copy. | `Copy::real` maps each id back. A row with no map is dropped. |
 | A copy grows past memory. | The cap refuses it whole, before it starts. |

@@ -545,16 +545,16 @@ explore {"view": "themes", "count": 5}
 ```
 
 It only reads, and it shows current entries of your own memory only. A
-search that runs inside the index filters by scope, so the memory of
-another tenant never takes a place. The `explore` feature holds it, on by
+search that runs inside the index filters by kind, scope and end, so an
+ended version or another kind never takes a place. The `explore` feature holds it, on by
 default. It needs `aletheia` and turns on the `semantic-search` and
 `semantic-characterization` cohorts. The `about` view needs
 `entity-graph`. [ADR: explore the memory](docs/adr/explore-the-memory.md)
 explains which engines fit.
 
-Some engines read every node of their database. They run on a copy: a
-throwaway AletheiaDB that holds only the current nodes of the owner, and
-that goes away when the call ends. A copy holds at most the cap of its
+Some engines read every node of their database, ended versions and every
+kind included. They run on a copy: a throwaway AletheiaDB that holds only
+the nodes that the view asks for, and that goes away when the call ends. A copy holds at most the cap of its
 view, and past the cap the call is refused whole. The `explore-copy`
 feature holds these views, on by default.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)

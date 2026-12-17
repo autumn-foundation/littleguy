@@ -2,10 +2,11 @@
 //! (ADR `explore-through-a-copy`).
 //!
 //! Some engines of AletheiaDB read every node of the database, with no
-//! filter. Many owners share the database of littleguy, so such an engine
-//! would read the memory of other owners. A copy holds only the nodes that
-//! the caller may read. The engine runs on the copy, and the copy goes away
-//! when the call ends. Anything the engine writes lands in the copy, so it
+//! filter, and take no node list. The database holds one owner, but it
+//! keeps every ended version as a node, beside each kind and the entities.
+//! So such an engine would read the whole history, and its cost would grow
+//! with it. A copy holds only the nodes that the call asks for. The engine
+//! runs on the copy, and the copy goes away when the call ends. Anything the engine writes lands in the copy, so it
 //! never reaches the memory.
 //!
 //! A copy has rules of its own:

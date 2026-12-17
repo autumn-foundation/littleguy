@@ -227,6 +227,53 @@ async fn a_wait_survives_a_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_wait_with_no_notice_can_only_be_denied() {
+    // The engine sends no notice for an old history, for a notice over its
+    // cap, or when the delivery fails. A closed record stands in for that.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let config = sandbox_config(None, 3600);
+    let backend = Arc::new(CountingBackend::default());
+    {
+        let mut daemon = open_sandboxed(&db, &config, &backend);
+        let waiting = daemon.handle_request(UID, request("u-1", "run date")).await;
+        assert_eq!(waiting, Response::Waiting { approval: 1 });
+    }
+    crate::memory::open(&db, None)
+        .unwrap()
+        .close_approval(1)
+        .unwrap();
+    let mut daemon = open_sandboxed(&db, &config, &backend);
+    // With no open record, the daemon sees the wait at the next drive.
+    let waiting = daemon.handle_request(UID, request("u-2", "hello")).await;
+    assert_eq!(waiting, Response::Waiting { approval: 2 });
+    let stores = daemon.approvals.clone().unwrap();
+    let placeholder = stores.approval(2).unwrap().unwrap();
+    assert_eq!(placeholder.tool, "unknown");
+    assert!(
+        placeholder.reason.contains("no notice"),
+        "{}",
+        placeholder.reason
+    );
+    let refused = daemon.handle_request(UID, Request::Approve { id: 2 }).await;
+    assert!(
+        matches!(&refused, Response::Error { message } if message.contains("only be denied")),
+        "{refused:?}"
+    );
+    let denied = daemon
+        .handle_request(
+            UID,
+            Request::Deny {
+                id: 2,
+                reason: None,
+            },
+        )
+        .await;
+    assert!(matches!(denied, Response::Reply { .. }), "{denied:?}");
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_deadline_denies_the_call() {
     let dir = tempfile::tempdir().unwrap();
     let backend = Arc::new(CountingBackend::default());

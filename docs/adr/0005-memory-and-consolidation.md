@@ -57,5 +57,8 @@ sequenceDiagram
   once, then counts its next slot from then.
 - A bad cron field or time zone fails `lg serve` at start, with a message
   that names `memory.consolidate`.
-- When the engine ships durable stores (#2604), littleguy can move to them
-  and drop this crate. The file format then needs a one-time copy.
+- The engine shipped durable stores in autumn-harvest-agent 0.12
+  (autumn-harvest #2604). littleguy moves to them when the engine has two
+  parts: a store that opens a replicated file with the checkpoint off, and
+  a call that changes the limit of a stored block. The file format then
+  needs a one-time copy (roadmap entry `the-engine-keeps-the-memory`).

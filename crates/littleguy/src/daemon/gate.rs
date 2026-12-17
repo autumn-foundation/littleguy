@@ -1,9 +1,11 @@
 //! The approval flow of the daemon.
 //!
-//! After each drive, [`Daemon::settle`] compares the wait of the run with
-//! the open records. A record whose wait ended closes, and its answer goes
-//! to the requester. A new wait claims its record, and the approver gets a
-//! notice. A decision sends the engine signal, then drives the run on.
+//! The engine sends a notice before a call waits, and the delivery keeps it
+//! as a record (`crate::notices`). After each drive, [`Daemon::settle`]
+//! compares the wait of the run with the open records. A record whose wait
+//! ended closes, and its answer goes to the requester. The record of a new
+//! wait takes the requester, and the approver gets a direct message. A
+//! decision sends the engine signal, then drives the run on.
 //!
 //! The store keeps each chat answer of an approval until a send works.
 //! Each tick sends the answers that are due (ADR
@@ -20,7 +22,7 @@ use littleguy_channels::{ChannelError, Service};
 use littleguy_core::SenderId;
 use littleguy_core::answer_retry;
 use littleguy_stores::kept_answers::KeptAnswer;
-use littleguy_stores::{ApprovalRecord, SqliteStores, Verdict};
+use littleguy_stores::{ApprovalRecord, Notice, SqliteStores, Verdict};
 use serde_json::Value;
 
 use super::Daemon;
@@ -28,8 +30,10 @@ use crate::approvals::{self, Choice, Requester};
 use crate::chats::Chats;
 use crate::protocol::{ApprovalEntry, Response};
 
-/// The reason of a placeholder record, for a wait with no record.
-const UNRECORDED: &str = "the call of this wait was not recorded";
+/// The reason of a placeholder record, for a wait with no engine notice.
+/// The engine sends none for an old history, for a notice over its cap, or
+/// when the delivery fails.
+const UNRECORDED: &str = "the engine sent no notice for this wait";
 
 /// The answer to a button press, sent before any slow work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,14 +44,14 @@ pub enum PressAnswer {
     Private(String),
 }
 
-/// The signal and the call id of the approval that a run waits on, if any.
-type Wait = Option<(String, String)>;
+/// The signal of the approval that a run waits on, if any.
+type Wait = Option<String>;
 
-/// The wait of `run`.
+/// The wait of `run`. Only an approval signal counts.
 fn wait_of(run: Option<&RunState>) -> Wait {
     match run {
-        Some(RunState::WaitingSignal(signal)) => {
-            approval_call_id(signal).map(|call| (signal.clone(), call.to_owned()))
+        Some(RunState::WaitingSignal(signal)) if approval_call_id(signal).is_some() => {
+            Some(signal.clone())
         }
         _ => None,
     }
@@ -213,7 +217,7 @@ async fn notify(approver: Option<SenderId>, chats: &Chats, record: &ApprovalReco
         .dm(
             &approver,
             &approvals::notice(record),
-            &approvals::buttons(record.id),
+            &approvals::buttons_for(record),
         )
         .await;
     match sent {
@@ -239,10 +243,10 @@ impl Daemon {
     /// Matches the open records to the wait of `run`.
     ///
     /// Each open record that the run no longer waits on closes, and its
-    /// answer goes to its requester. A new wait claims its record for
+    /// answer goes to its requester. The record of a new wait takes
     /// `requester`. With `approve = "auto"`, the reviewer decides it first,
     /// and the run goes on until a call waits for the owner. The approver
-    /// gets a notice once. Returns the request that the run waits on.
+    /// gets one direct message. Returns the request that the run waits on.
     ///
     /// # Errors
     ///
@@ -263,7 +267,10 @@ impl Daemon {
                 return Ok(None);
             };
             let id = record.id;
-            if let Some(next) = self.reviewed(&record).await? {
+            // The reviewer cannot approve a call that a person can only deny.
+            if !approvals::deny_only(&record)
+                && let Some(next) = self.reviewed(&record).await?
+            {
                 wait = next;
                 continue;
             }
@@ -319,21 +326,25 @@ impl Daemon {
         std::future::ready(Ok(None))
     }
 
-    /// Closes each open record that `wait` does not name, and claims the
-    /// record of `wait` for `requester`. Returns the claimed record.
+    /// Closes each open record that is not the record of `wait` in the
+    /// current run, and gives the record of `wait` to `requester`. Returns
+    /// that record.
     ///
     /// # Errors
     ///
-    /// Returns an error when the store fails.
+    /// Returns an error when the store or the runtime fails.
     async fn claim(
         &mut self,
         stores: &Arc<SqliteStores>,
         wait: Wait,
         requester: Option<&Requester>,
     ) -> Result<Option<ApprovalRecord>> {
-        for record in stores.open_approvals()? {
-            let ended = wait.as_ref().map(|(signal, _)| signal) != record.signal.as_ref();
-            if ended {
+        let run = sqlite::current_run(&self.rt, self.routing.assistant())?
+            .map(|exec| exec.to_string())
+            .unwrap_or_default();
+        for record in stores.unclosed_approvals()? {
+            let of_run = record.execution.as_ref().is_none_or(|exec| *exec == run);
+            if !(of_run && wait.is_some() && wait == record.signal) {
                 let state = sqlite::state(&self.rt, self.routing.assistant());
                 let chats = Arc::clone(&self.chats);
                 let now_ms = (self.clock)().as_millisecond();
@@ -341,23 +352,30 @@ impl Daemon {
                 Box::pin(finish(stores, &record, state, &chats, now_ms)).await?;
             }
         }
-        let Some((signal, call)) = wait else {
+        let Some(signal) = wait else {
             self.waiting = None;
             return Ok(None);
         };
         let requester = requester.map(Requester::encode);
-        let claim =
-            if let Some(claim) = stores.claim_approval(&signal, &call, requester.as_deref())? {
-                claim
-            } else {
-                // The policy always records first. A lost record still needs
-                // an answer, and it can only be denied.
-                stores.record_approval(&call, "unknown", &Value::Null, UNRECORDED)?;
-                stores
-                    .claim_approval(&signal, &call, requester.as_deref())?
-                    .context("the approval record did not save")?
-            };
-        Ok(Some(claim.record))
+        if let Some(record) = stores.claim_wait(&signal, &run, requester.as_deref())? {
+            return Ok(Some(record));
+        }
+        // A wait with no notice still needs an answer, and it can only be
+        // denied. A run waits on a signal once, so the run and the signal
+        // make a key of their own.
+        stores.record_notice(&Notice {
+            key: &format!("unrecorded:{run}:{signal}"),
+            execution: &run,
+            signal: &signal,
+            tool: "unknown",
+            arguments: &Value::Null,
+            truncated: false,
+            reason: UNRECORDED,
+        })?;
+        let record = stores
+            .claim_wait(&signal, &run, requester.as_deref())?
+            .context("the approval record did not save")?;
+        Ok(Some(record))
     }
 
     /// Sends `choice` on request `id` to the run. Returns the record, or
@@ -390,6 +408,14 @@ impl Daemon {
         };
         let exec = sqlite::current_run(&self.rt, self.routing.assistant())?
             .context("the assistant has no running run")?;
+        // A record of an earlier run must not answer the wait of this run.
+        if record
+            .execution
+            .as_ref()
+            .is_some_and(|run| *run != exec.to_string())
+        {
+            return Ok(Err(format!("request #{id} does not wait")));
+        }
         sqlite::decide(&mut self.rt, exec, &signal, &payload)?;
         let verdict = match choice {
             Choice::Approve => Verdict::Approved,

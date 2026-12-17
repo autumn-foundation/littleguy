@@ -3,7 +3,9 @@
 ## Status
 
 Accepted, 2026-11-09. [ADR 0009](0009-mcp-and-flow-rules.md) moves the
-approver and the deadline to `[approvals]`.
+approver and the deadline to `[approvals]`. [ADR the engine sends the
+approval notice](the-engine-sends-the-approval-notice.md) replaces the
+claim step.
 
 ## Context
 
@@ -29,6 +31,8 @@ Three gaps remain:
   belongs to which message.
 
 ## Decision
+
+The claim step below is replaced. See the status.
 
 - `[sandbox]` turns the tool on. `backend = "firecracker"` needs a
   `[sandbox.firecracker]` section and runs behind the jailer with the
@@ -90,5 +94,5 @@ sequenceDiagram
   system with the engine guest agent. littleguy does not build the image.
 - The held messages live in memory. A restart drops them, and the Discord
   history read after the reconnect brings them back.
-- Engine gap #2603 stays open. When the engine sends approval notices, the
-  claim step can go.
+- Engine gap #2603 closed in autumn-harvest-agent 0.12. The engine notice
+  replaced the claim step (ADR `the-engine-sends-the-approval-notice`).

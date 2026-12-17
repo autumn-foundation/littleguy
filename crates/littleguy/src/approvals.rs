@@ -1,14 +1,14 @@
 //! How a person sees and decides a call that waits.
 //!
-//! The daemon claims the record of each wait (`littleguy-stores`). It sends
-//! the approver a direct message on Discord or Slack with the call and two
-//! buttons. The owner can
-//! also decide with `lg approve` and `lg deny`. A decision answers the
+//! The engine sends a notice for each wait, and the daemon keeps it as a
+//! record (`littleguy-stores`). The daemon sends the approver a direct
+//! message on Discord or Slack with the call and two buttons. The owner
+//! can also decide with `lg approve` and `lg deny`. A decision answers the
 //! wait with an engine signal.
 //!
 //! An approval sends the recorded arguments back as an edit. So the call
-//! runs with exactly the arguments that the approver read, even when a
-//! model reused a call id.
+//! runs with exactly the arguments that the approver read. A call whose
+//! arguments the engine cut can only be denied.
 
 use std::fmt::Write as _;
 
@@ -78,12 +78,16 @@ pub const REVIEW_UNSURE: &str = ". The reviewer is unsure: ";
 ///
 /// # Errors
 ///
-/// Returns the text for the person when a call with unknown arguments is
-/// approved. Such a call can only be denied.
+/// Returns the text for the person when a call with unknown or cut
+/// arguments is approved. Such a call can only be denied.
 pub fn payload(record: &ApprovalRecord, choice: &Choice) -> Result<Approval, String> {
     match choice {
         Choice::Approve if record.arguments.is_null() => Err(format!(
             "request #{} has no recorded arguments, so it can only be denied",
+            record.id
+        )),
+        Choice::Approve if record.truncated => Err(format!(
+            "request #{} has cut arguments, so it can only be denied",
             record.id
         )),
         Choice::Approve => Ok(Approval::Edit {
@@ -93,6 +97,13 @@ pub fn payload(record: &ApprovalRecord, choice: &Choice) -> Result<Approval, Str
             reason: reason.clone(),
         }),
     }
+}
+
+/// Whether a person can only deny `record`: the engine cut its arguments,
+/// or sent no notice for its wait.
+#[must_use]
+pub fn deny_only(record: &ApprovalRecord) -> bool {
+    record.truncated || record.arguments.is_null()
 }
 
 /// The custom id of a button: `lg:approve:<id>` or `lg:deny:<id>`.
@@ -291,9 +302,32 @@ fn describe_within(record: &ApprovalRecord, shown: Option<usize>) -> String {
     text
 }
 
+/// The buttons of the notice of `record`. A record that a person can only
+/// deny gets only the deny button.
+#[must_use]
+pub fn buttons_for(record: &ApprovalRecord) -> Vec<Button> {
+    let [approve, deny] = buttons(record.id);
+    if deny_only(record) {
+        vec![deny]
+    } else {
+        vec![approve, deny]
+    }
+}
+
 /// The notice that asks the approver.
 #[must_use]
 pub fn notice(record: &ApprovalRecord) -> String {
+    if deny_only(record) {
+        return format!(
+            "Request #{}: {} (`{}`).\n{}\nThe engine cut the arguments or sent no notice. \
+             So you can only deny it here, or run `lg deny {}`.",
+            record.id,
+            record.reason,
+            record.tool,
+            describe_within(record, Some(MAX_SHOWN_CHARS)),
+            record.id
+        );
+    }
     format!(
         "Request #{}: {} (`{}`).\n{}\nApprove it here, or run `lg approve {}` or `lg deny {}`.",
         record.id,
@@ -322,11 +356,12 @@ mod tests {
     fn record(arguments: Value) -> ApprovalRecord {
         ApprovalRecord {
             id: 7,
-            call_id: String::from("call-1"),
+            truncated: false,
             tool: String::from("run_code"),
             arguments,
             reason: String::from("the assistant wants to run code"),
             signal: Some(String::from("tool_approval:1:0:call-1")),
+            execution: None,
             requester: None,
             verdict: None,
             closed: false,
@@ -375,11 +410,12 @@ mod tests {
     fn a_send_and_an_invite_show_what_goes_out() {
         let record = |tool: &str, arguments: serde_json::Value| ApprovalRecord {
             id: 4,
-            call_id: String::from("c"),
+            truncated: false,
             tool: tool.to_owned(),
             arguments,
             reason: String::from("r"),
             signal: None,
+            execution: None,
             requester: None,
             verdict: None,
             closed: false,
@@ -469,6 +505,34 @@ mod tests {
         let unknown = payload(&record(Value::Null), &Choice::Approve).unwrap_err();
         assert!(unknown.contains("only be denied"), "{unknown}");
         assert!(payload(&record(Value::Null), &Choice::Deny(String::new())).is_ok());
+    }
+
+    #[test]
+    fn a_call_that_can_only_be_denied_gets_only_the_deny_button() {
+        assert!(!deny_only(&record(json!({"code": "a"}))));
+        let cut = ApprovalRecord {
+            truncated: true,
+            ..record(json!("{"))
+        };
+        for record in [cut, record(Value::Null)] {
+            assert!(deny_only(&record));
+            let shown = buttons_for(&record);
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].custom_id, "lg:deny:7");
+            assert!(notice(&record).contains("only deny"), "{}", notice(&record));
+        }
+        assert_eq!(buttons_for(&record(json!({}))).len(), 2);
+    }
+
+    #[test]
+    fn a_call_with_cut_arguments_can_only_be_denied() {
+        let cut = ApprovalRecord {
+            truncated: true,
+            ..record(json!("{\"code\": \"ec"))
+        };
+        let refused = payload(&cut, &Choice::Approve).unwrap_err();
+        assert!(refused.contains("only be denied"), "{refused}");
+        assert!(payload(&cut, &Choice::Deny(String::new())).is_ok());
     }
 
     #[test]

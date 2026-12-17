@@ -55,6 +55,24 @@ fn wait_of(run: Option<&RunState>) -> Wait {
     }
 }
 
+/// The channel prefix of a kept answer to a user rather than to a
+/// channel. Each try opens the direct message channel of the user.
+const USER_CHANNEL: &str = "user:";
+
+/// Sends `text` on `service` to `channel`, or to the user that a
+/// [`USER_CHANNEL`] channel names.
+async fn send_answer(
+    chats: &Chats,
+    service: Service,
+    channel: &str,
+    text: &str,
+) -> Result<(), ChannelError> {
+    match channel.strip_prefix(USER_CHANNEL) {
+        Some(id) => chats.send_to_user(service, id, text).await,
+        None => chats.send(service, channel, text).await,
+    }
+}
+
 /// The sent-report key of the notice of `id`.
 fn notice_key(id: i64) -> String {
     format!("approval-notice:{id}")
@@ -111,7 +129,7 @@ async fn send_kept(
     // This is the last try. The row goes before the send, so this send
     // occurs one time only.
     stores.drop_answer(answer.approval)?;
-    let sent = chats.send(service, &answer.channel, &answer.text).await;
+    let sent = send_answer(chats, service, &answer.channel, &answer.text).await;
     if let Err(error) = &sent {
         tracing::warn!(%error, approval = answer.approval, tries, "the answer of a request did not go out, and the tries stop");
     }
@@ -132,7 +150,7 @@ async fn send_once(
 ) -> Result<bool> {
     let id = answer.approval;
     let tries = answer.tries;
-    match chats.send(service, &answer.channel, &answer.text).await {
+    match send_answer(chats, service, &answer.channel, &answer.text).await {
         Ok(()) => {
             stores.drop_answer(id)?;
             Ok(false)
@@ -264,24 +282,38 @@ async fn connect_link(
     }
 }
 
-/// Sends `text`, the answer of the CLI request `record`, to `approver`.
-/// With no approver, `lg history` shows the answer.
+/// Keeps `text`, the answer of the CLI request `record`, for `approver`,
+/// and sends it as its first try at `now_ms`. A failed send goes out again
+/// at a later tick, as the answer after a press does. With no approver,
+/// `lg history` shows the answer.
 #[cfg(any(feature = "google", feature = "api"))]
 async fn tell_approver(
     approver: Option<SenderId>,
-    chats: Arc<Chats>,
+    stores: &SqliteStores,
+    chats: &Chats,
     record: &ApprovalRecord,
     text: &str,
+    now_ms: i64,
 ) {
-    let Some(approver) = approver else {
+    let Some((service, id)) = approver
+        .as_ref()
+        .and_then(|approver| Service::split_sender(approver.as_str()))
+    else {
         tracing::info!(
             approval = record.id,
             "a connect ended a request of `lg chat`: `lg history` shows the answer"
         );
         return;
     };
-    if let Err(error) = chats.dm(&approver, text, &[]).await {
-        tracing::warn!(%error, approval = record.id, "the answer after a connect did not go out");
+    let answer = KeptAnswer {
+        approval: record.id,
+        service: service.name().to_owned(),
+        channel: format!("{USER_CHANNEL}{id}"),
+        text: text.to_owned(),
+        tries: 0,
+    };
+    if let Err(error) = deliver(stores, chats, service, answer, now_ms).await {
+        tracing::error!(error = %format!("{error:#}"), approval = record.id, "the store failed on the answer after a connect");
     }
 }
 
@@ -522,8 +554,12 @@ impl Daemon {
                 // waits for that answer, so the approver gets it, as after
                 // a press.
                 Ok(Response::Reply { text, .. } | Response::NoAnswer { reason: text }) => {
-                    let approver = self.approver.clone();
-                    tell_approver(approver, Arc::clone(&self.chats), &record, &text).await;
+                    if let Some(stores) = self.approvals.clone() {
+                        let approver = self.approver.clone();
+                        let chats = Arc::clone(&self.chats);
+                        let now_ms = (self.clock)().as_millisecond();
+                        tell_approver(approver, &stores, &chats, &record, &text, now_ms).await;
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => {

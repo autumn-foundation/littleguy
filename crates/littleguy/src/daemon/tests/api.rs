@@ -319,6 +319,9 @@ async fn the_approver_gets_the_link_and_the_answer_after_the_connect() {
         "only the notice holds the link"
     );
 
+    // The first send of the answer fails. The store keeps the answer, and a
+    // later tick sends it.
+    slack.fail_posts(1);
     import(
         daemon.connections.as_ref().unwrap(),
         "acme",
@@ -328,6 +331,23 @@ async fn the_approver_gets_the_link_and_the_answer_after_the_connect() {
     .await;
     daemon.tick().await.unwrap();
     assert_eq!(fake.requests_to(&items).len(), 1);
+    assert_eq!(
+        slack.posted().len(),
+        1,
+        "the first send of the answer fails"
+    );
+    let sent = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            daemon.tick().await.unwrap();
+            if slack.posted().len() == 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    assert!(sent.is_ok(), "the kept answer goes out again");
+    assert_eq!(fake.requests_to(&items).len(), 1, "the call goes out once");
     let posted = slack.posted();
     assert_eq!(posted.len(), 2, "the approver gets the answer");
     assert_eq!(posted[1].channel, "DU9");

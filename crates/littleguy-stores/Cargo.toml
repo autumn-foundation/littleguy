@@ -104,6 +104,9 @@ required-features = ["plans"]
 name = "heartbeat_precheck"
 required-features = ["plans"]
 
+[[example]]
+name = "news_fixture"
+
 [[test]]
 name = "conversation_open"
 required-features = ["history"]
@@ -135,6 +138,9 @@ required-features = ["plans"]
 [[test]]
 name = "plans_notes_sort_nothing"
 required-features = ["plans"]
+
+[[test]]
+name = "kept_news_trim_reads_little"
 
 [lints]
 workspace = true

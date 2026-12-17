@@ -1,5 +1,5 @@
 ---
-status: idea
+status: planned
 ---
 
 A project runs on its own Sprite: on a Sprites 2 fleet, each project of

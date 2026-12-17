@@ -95,6 +95,12 @@ lg run --model chatgpt-plan --model-name <model-slug> "Reply with exactly: plan 
 This opt-in route uses your eligible ChatGPT plan allowance and does not
 fall back to a paid key. See the [standalone preview notes](docs/proposals/chatgpt-plan.md).
 
+On a zerg fleet, sign in once, then run `lg chatgpt-export` and paste the
+line that it prints on the Model keys page of zerg. That host forgets the
+grant, zerg refreshes it, and every agent of yours with
+`provider = "chatgpt-plan"` uses it through zerg
+([ADR](docs/adr/the-chatgpt-plan-through-a-relay.md)).
+
 ## Build features
 
 Each integration is a cargo feature, so a build carries only the crates it

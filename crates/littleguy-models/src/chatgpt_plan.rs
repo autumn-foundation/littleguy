@@ -9,23 +9,24 @@ use serde_json::{Value, json};
 use crate::http::{MAX_BODY_BYTES, SseFrames, credential_client, error_kind};
 
 mod session;
-pub use session::{Session, login, models};
+pub use session::{GRANT_KIND, GRANT_VERSION, Grant, RELAY_TOKEN_VAR, Session, login, models};
 
-/// A model that uses the local owner's `ChatGPT` plan grant.
+/// A model that uses the owner's `ChatGPT` plan grant, held on this host
+/// or by a relay such as zerg.
 #[derive(Debug)]
 pub struct PlanModel {
-    session: Session,
+    grant: Grant,
     model: String,
     id: String,
     http: Result<reqwest::Client, AgentError>,
 }
 
 impl PlanModel {
-    /// Select a model and a local sign-in. No API key or fallback is used.
+    /// Select a model and a grant. No API key or fallback is used.
     #[must_use]
-    pub fn new(session: Session, model: &str) -> Self {
+    pub fn new(grant: impl Into<Grant>, model: &str) -> Self {
         Self {
-            session,
+            grant: grant.into(),
             model: model.to_owned(),
             id: format!("chatgpt-plan:{model}"),
             http: credential_client(),
@@ -38,12 +39,12 @@ impl PlanModel {
         on_delta: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<ChatResponse, AgentError> {
         let body = body(request, &self.model);
-        let token = self.session.access_token().await?;
+        let (base, token) = self.grant.access().await?;
         let call = self
             .http
             .as_ref()
             .map_err(Clone::clone)?
-            .post("https://api.openai.com/v1/responses")
+            .post(format!("{base}/responses"))
             .bearer_auth(token)
             .json(&body);
         stream(call, on_delta).await
@@ -338,6 +339,49 @@ mod tests {
             }
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_relay_grant_calls_the_relay_with_its_token() {
+        use autumn_harvest_agent::ChatMessage;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut io, _) = listener.accept().await.unwrap();
+            let mut head = [0_u8; 8192];
+            let count = io.read(&mut head).await.unwrap();
+            let head = String::from_utf8_lossy(&head[..count]).to_ascii_lowercase();
+            let events = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"relayed\"}]}]}}\n\n";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{events}",
+                events.len()
+            );
+            io.write_all(reply.as_bytes()).await.unwrap();
+            head
+        });
+        let grant = Grant::relay(
+            &format!("http://{addr}/llm/chatgpt-plan/v1/"),
+            "relay-token",
+        )
+        .unwrap();
+        let model = PlanModel::new(grant, "gpt-fixture");
+        let request = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hi")],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        };
+        let answer = model.chat(&request).await.unwrap();
+        assert!(matches!(&answer.content[0], ContentPart::Text(text) if text == "relayed"));
+        let head = server.await.unwrap();
+        assert!(
+            head.starts_with("post /llm/chatgpt-plan/v1/responses "),
+            "{head}"
+        );
+        assert!(head.contains("authorization: bearer relay-token"));
     }
 
     #[test]

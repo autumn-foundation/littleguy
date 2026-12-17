@@ -104,6 +104,44 @@ fn the_folder_of_a_copy_goes_with_it_and_the_open_sweeps_a_leftover() {
     sweep(&store).unwrap();
 }
 
+/// Each open of a store on disk sweeps the copies that a killed daemon
+/// left: the open that takes the lock, and the open on a durable fleet.
+#[tokio::test]
+async fn each_open_of_a_store_on_disk_sweeps_the_copies_left_behind() {
+    use super::super::tests::embedder;
+    use super::super::{TEST_HISTORY, fleet_template};
+
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("memory");
+    let left = root(&dir).join("123-0/wal");
+    std::fs::create_dir_all(&left).unwrap();
+    let store = AletheiaStores::open(&dir, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
+    assert!(!root(&dir).exists());
+    drop(store);
+
+    std::fs::create_dir_all(&left).unwrap();
+    let mut config = fleet_template(embedder().dimensions(), TEST_HISTORY);
+    config.path = dir.to_string_lossy().into_owned();
+    let db = autumn_plugin_aletheiadb::AletheiaDb::open(config)
+        .await
+        .unwrap();
+    let store = AletheiaStores::on_fleet(db, &dir, embedder(), TEST_HISTORY, 0)
+        .await
+        .unwrap();
+    assert!(!root(&dir).exists());
+    // A copy of the store on the fleet goes in the folder, and goes with
+    // the call.
+    let rows = rows(3);
+    let held = store
+        .with_copy(rows, Vec::new(), 10, |copy| Ok(copy.nodes()))
+        .await
+        .unwrap();
+    assert_eq!(held, 3);
+    assert_eq!(std::fs::read_dir(root(&dir)).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn a_panic_on_the_copy_is_an_error_and_lets_the_next_copy_run() {
     let store = store().await;

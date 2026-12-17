@@ -451,6 +451,10 @@ impl AletheiaStores {
         history: usize,
         open_millis: u64,
     ) -> Result<Self, OpenError> {
+        // The fleet holds the lock of `dir`, so no other daemon uses its
+        // copies. A killed daemon can leave the folders of its copies.
+        #[cfg(feature = "explore-copy")]
+        projection::sweep(dir)?;
         Self::assemble(
             db,
             Some(dir.to_path_buf()),

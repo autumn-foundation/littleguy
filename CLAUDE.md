@@ -74,7 +74,7 @@ with the files of its `// mirror:` lines.
 
 ## Engine facts that bind this repository
 
-- Depend on the published autumn-harvest crates (0.11 today). Work around a
+- Depend on the published autumn-harvest crates (0.12 today). Work around a
   missing engine piece here, and adopt the engine version at a later upgrade.
 - The SQLite runtime is a single writer. It takes `<db>.lock`, so a second
   daemon on one database fails to open it.

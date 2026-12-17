@@ -358,7 +358,7 @@ mod near_a_wake {
     async fn a_heartbeat_in_the_drive_of_an_editor_message_never_reaches_the_editor() {
         let mut ticked = 0;
         for reads in 0..12 {
-            let near = near_the_heartbeat(reads, Arc::new(MemoryModel::default())).await;
+            let near = Box::pin(near_the_heartbeat(reads, Arc::new(MemoryModel::default()))).await;
             ticked += usize::from(near.transcript.contains("editor_read"));
             assert!(
                 near.calls.is_empty(),
@@ -414,7 +414,7 @@ mod near_a_wake {
     /// message still reaches its editor.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_after_the_heartbeat_ran_still_reads_its_editor() {
-        let near = near_the_heartbeat(0, Arc::new(EditorOnly::default())).await;
+        let near = Box::pin(near_the_heartbeat(0, Arc::new(EditorOnly::default()))).await;
         assert!(near.transcript.contains("[littleguy heartbeat]"));
         let paths: Vec<_> = near
             .calls

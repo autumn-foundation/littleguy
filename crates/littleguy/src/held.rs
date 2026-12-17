@@ -623,7 +623,12 @@ pub async fn apply_once(
     let outcome = match &applied {
         Ok(_) => Outcome::Applied,
         // The store keeps a refusal under its key and changes nothing.
-        Err(error) if error.kind() == ErrorKind::Tool => Outcome::Refused,
+        // Engine 0.12 refuses an edit with `Refused` (autumn-harvest
+        // #3012). An app store, and a refusal that an older engine kept
+        // under its key, still give `Tool`.
+        Err(error) if matches!(error.kind(), ErrorKind::Refused | ErrorKind::Tool) => {
+            Outcome::Refused
+        }
         Err(_) => Outcome::Broke,
     };
     let kept = edit_attempt::kept_state(state, outcome);

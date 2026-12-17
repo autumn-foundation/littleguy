@@ -254,7 +254,7 @@ mod tests {
             .apply(&scope(), remove("fact "), &EditKey::new("x"))
             .await
             .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Tool);
+        assert_eq!(error.kind(), ErrorKind::Refused);
         assert!(error.to_string().contains("give more text"), "{error}");
         assert_eq!(entries(store.as_ref()).await, ["fact 1 a", "fact 10 b"]);
     }

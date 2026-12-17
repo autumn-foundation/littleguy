@@ -876,6 +876,7 @@ mod tests {
             steps_used: 0,
             max_steps: 8,
             usage: autumn_harvest_agent::TokenUsage::default(),
+            unattended: false,
         }
     }
 

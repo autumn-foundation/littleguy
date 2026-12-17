@@ -8,13 +8,7 @@ use super::*;
 use crate::protocol::{EditorAnswer, EditorFolder, EditorOp};
 
 fn ctx() -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("r"),
-        call_id: String::from("t-1"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("r"), String::from("t-1"))
 }
 
 fn folder(write: bool) -> EditorFolder {

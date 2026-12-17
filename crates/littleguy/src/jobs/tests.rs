@@ -465,13 +465,10 @@ async fn the_tools_offer_the_runtimes_and_the_effect_of_run_code() {
 async fn the_start_tool_runs_a_job_and_the_status_tool_lists_it() {
     let f = fixture(2);
     let tools = tools(&f.jobs);
-    let ctx = ToolContext {
-        run_id: autumn_harvest_agent::RunId::new("run-1"),
-        call_id: String::from("call-1"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    };
+    let ctx = ToolContext::new(
+        autumn_harvest_agent::RunId::new("run-1"),
+        String::from("call-1"),
+    );
     let started = tools[0]
         .execute(json!({"runtime": "sh", "code": "true"}), &ctx)
         .await

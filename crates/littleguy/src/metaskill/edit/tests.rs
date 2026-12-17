@@ -5,13 +5,7 @@ use littleguy_stores::skill_drafts::DraftEvals;
 use super::*;
 
 fn context(call: &str) -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: call.to_owned(),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("run-1"), call.to_owned())
 }
 
 const OWN: &str = r#"[{"task":"Plan a trip.","checks":[{"contains":"budget"}]}]"#;

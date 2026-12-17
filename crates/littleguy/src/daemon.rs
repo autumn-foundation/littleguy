@@ -584,23 +584,14 @@ pub fn harness(
         notes.clone(),
     ))
     .tool_output_limit(usize::MAX);
-    // The unattended calls run on the tick model, when the owner names one
-    // and batches are off (ADR `a-tick-runs-on-a-cheaper-model`). It reads
-    // the profile of the owner too.
-    #[cfg(feature = "tick-model")]
-    if let Some(tick) = &models.tick {
+    // The unattended calls run on the batch model or the tick model, when
+    // the owner turns one on (ADR `unhurried-turns-go-by-batch`, ADR
+    // `a-tick-runs-on-a-cheaper-model`). Each reads the profile of the
+    // owner too.
+    for (name, model) in models.named() {
         harness = harness.model_named(
-            crate::batch::TICK_MODEL,
-            keyed(stack(Arc::clone(tick)), config, stores, notes.clone()),
-        );
-    }
-    // The unattended calls run on the batch model, when the owner turned
-    // it on (ADR `unhurried-turns-go-by-batch`). It reads the profile of
-    // the owner too.
-    if let Some(batch) = &models.batch {
-        harness = harness.model_named(
-            crate::batch::BATCH_MODEL,
-            keyed(stack(Arc::clone(batch)), config, stores, notes),
+            name,
+            keyed(stack(Arc::clone(model)), config, stores, notes.clone()),
         );
     }
     let unattended = models.unattended();

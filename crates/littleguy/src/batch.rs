@@ -63,6 +63,21 @@ impl Models {
         let tick = false;
         unattended_name(self.batch.is_some(), tick)
     }
+
+    /// The models that the harness holds under a name, beside the live
+    /// model: the batch model and the tick model, when each is on.
+    #[must_use]
+    pub fn named(&self) -> Vec<(&'static str, &Arc<dyn AgentModel>)> {
+        let mut named = Vec::new();
+        #[cfg(feature = "tick-model")]
+        if let Some(tick) = &self.tick {
+            named.push((TICK_MODEL, tick));
+        }
+        if let Some(batch) = &self.batch {
+            named.push((BATCH_MODEL, batch));
+        }
+        named
+    }
 }
 
 /// What the batch model of an agent needs from the start: its live model

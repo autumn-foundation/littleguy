@@ -50,6 +50,7 @@ pub mod pairing;
 pub mod patch_path;
 pub mod permissions;
 pub mod project_sprite;
+pub mod projection;
 pub mod prompt_gate;
 pub mod quiet;
 pub mod quote;

@@ -439,6 +439,18 @@ fn closest_versions(mut hits: Vec<(u64, Recalled)>) -> Vec<(u64, Recalled)> {
     hits
 }
 
+/// The scope of `recall` that holds the nodes of `kind`.
+pub(super) const fn scope_of(kind: RecallKind, recall: &Recall) -> &MemoryScope {
+    match kind {
+        RecallKind::Fact => &recall.facts,
+        RecallKind::Episode => &recall.episodes,
+        RecallKind::Note => &recall.notes,
+        RecallKind::Idea | RecallKind::Goal => &recall.plans,
+        RecallKind::Skill | RecallKind::Script => &recall.skills,
+        RecallKind::Finding | RecallKind::Page => &recall.research,
+    }
+}
+
 /// The hit that `node` gives `recall` in `window`, or `None` when its
 /// scope, its kind or its time does not fit. The scopes come from
 /// `recall`, the time from `window` only.
@@ -450,14 +462,7 @@ pub(super) fn keep(
     kinds: &[RecallKind],
 ) -> Option<Recalled> {
     let kind = RecallKind::of(&node.label)?;
-    let wanted = match kind {
-        RecallKind::Fact => &recall.facts,
-        RecallKind::Episode => &recall.episodes,
-        RecallKind::Note => &recall.notes,
-        RecallKind::Idea | RecallKind::Goal => &recall.plans,
-        RecallKind::Skill | RecallKind::Script => &recall.skills,
-        RecallKind::Finding | RecallKind::Page => &recall.research,
-    };
+    let wanted = scope_of(kind, recall);
     if !kinds.contains(&kind) || text(node, "scope").as_deref() != Some(wanted.as_str()) {
         return None;
     }

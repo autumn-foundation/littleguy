@@ -15,7 +15,8 @@ provider errors.
 Map the full history, local function calls, and matching results to
 Responses items. Only a completed stream yields executable function
 calls. Keep timeout, rate limit, revocation, and incomplete stream as
-errors. Per-wake billing selection and Zerg are outside this preview.
+errors. Per-wake billing selection is outside this preview. Zerg holds
+the grant for a fleet: see ADR `the-chatgpt-plan-through-a-relay`.
 
 Contract: mock a split SSE stream, text and tool round-trips, a truncated
 stream, refusal, and authorization failures. Live acceptance is one

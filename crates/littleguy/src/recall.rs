@@ -84,12 +84,6 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
         Some(text) => Window::Then(as_of(text)?),
     };
     Ok(Recall {
-        facts: scope.clone(),
-        episodes: MemoryScope::new(format!("{}:episodes", scope.as_str())),
-        notes: MemoryScope::new(format!("{}:notes", scope.as_str())),
-        plans: MemoryScope::new(format!("{}:plans", scope.as_str())),
-        skills: MemoryScope::new(format!("{}:skills", scope.as_str())),
-        research: MemoryScope::new(format!("{}:research", scope.as_str())),
         query: query.to_owned(),
         limit,
         kinds,
@@ -97,7 +91,28 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
         // The tool follows the entities of its best facts (ADR
         // `memory-is-an-entity-graph`).
         expand: true,
+        ..scopes(scope)
     })
+}
+
+/// The scope of each kind of the memory of `scope`: the facts, and the
+/// episodes, notes, plans, skills and research beside them. The query is
+/// empty, the limit 1, and the search is of now with no entity hop.
+#[must_use]
+pub fn scopes(scope: &MemoryScope) -> Recall {
+    Recall {
+        facts: scope.clone(),
+        episodes: MemoryScope::new(format!("{}:episodes", scope.as_str())),
+        notes: MemoryScope::new(format!("{}:notes", scope.as_str())),
+        plans: MemoryScope::new(format!("{}:plans", scope.as_str())),
+        skills: MemoryScope::new(format!("{}:skills", scope.as_str())),
+        research: MemoryScope::new(format!("{}:research", scope.as_str())),
+        query: String::new(),
+        limit: 1,
+        kinds: Vec::new(),
+        window: Window::Now,
+        expand: false,
+    }
 }
 
 /// The epoch milliseconds of an RFC 3339 time, or of the end of a date.
@@ -929,13 +944,10 @@ mod tests {
 
     /// The context of one tool call in a test.
     fn context() -> autumn_harvest_agent::ToolContext {
-        autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("r"),
-            call_id: String::from("c"),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        }
+        autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("r"),
+            String::from("c"),
+        )
     }
 
     /// The stores after the edits of `ops`, in order.

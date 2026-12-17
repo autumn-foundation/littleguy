@@ -198,13 +198,7 @@ fn a_request_without_the_tool_stays() {
 #[tokio::test]
 async fn the_tool_checks_the_plan() {
     let tool = tool();
-    let ctx = autumn_harvest_agent::ToolContext {
-        run_id: autumn_harvest_agent::RunId::new("run"),
-        call_id: "c1".into(),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    };
+    let ctx = autumn_harvest_agent::ToolContext::new(autumn_harvest_agent::RunId::new("run"), "c1");
     let ok = tool.execute(steps("a", "todo"), &ctx).await.unwrap();
     assert_eq!(ok, json!({"ok": true, "steps": 1}));
     let refused = tool.execute(json!({"steps": []}), &ctx).await;

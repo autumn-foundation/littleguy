@@ -76,14 +76,16 @@ async fn a_fresh_assistant_answers_and_its_folder_goes_with_it() {
     let folder = first.folder().to_path_buf();
     assert!(folder.join("lg.db").exists());
     drop(first);
-    // The drop removes the folder and stops the loop. The loop removes the
-    // folder again once it ends and its memory has closed, so the folder
-    // goes within a short wait.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while folder.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(!folder.exists());
+    // The loop can still write a file while it stops. The task of the loop
+    // removes the folder again when the loop ends, so the folder goes soon.
+    let gone = async {
+        while folder.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), gone)
+        .await
+        .expect("the folder goes with the session");
     let answer = second.call(ask()).await.unwrap();
     assert!(matches!(answer, Response::Reply { .. }), "{answer:?}");
 }
@@ -202,4 +204,43 @@ async fn a_session_that_goes_ends_the_wait_of_its_op() {
         matches!(answer, crate::protocol::EditorAnswer::Failed { ref message } if message == daemon::live::STOPPED),
         "{answer:?}"
     );
+}
+
+/// When the loop of an assistant ends, no task of the loop holds the
+/// memory. So the lock of the memory is free at once, and no late write
+/// puts a file back in the folder of a session.
+#[cfg(feature = "aletheia")]
+#[tokio::test(flavor = "current_thread")]
+async fn the_memory_is_free_when_the_loop_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("lg.toml");
+    std::fs::write(&config, "owner = \"mark\"\n").unwrap();
+    let path = config.display().to_string();
+    let args = acp_args(&[
+        "lg", "acp", "--run", "--model", "offline", "--config", &path,
+    ]);
+    let setup = Setup::new(&args.serve, &Env::from_process()).unwrap();
+    let db = dir.path().join("lg.db");
+    let opened = one_shot::open(
+        &setup.config,
+        setup.folder.as_deref(),
+        &setup.serve,
+        &db,
+        setup.uid,
+        one_shot::Trial::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let listener = daemon::bind(&dir.path().join("lg.sock")).await.unwrap();
+    let (_, jobs) = daemon::jobs(setup.uid);
+    // The upkeep of the memory starts with the loop, and the loop then stops.
+    let stop = tokio::time::sleep(std::time::Duration::from_millis(200));
+    daemon::run(opened, listener, daemon::Links::default(), None, jobs, stop)
+        .await
+        .unwrap();
+    let memory = littleguy_stores::aletheia::path_for(&db);
+    let lock = memory.with_file_name(format!("{}.lock", littleguy_stores::aletheia::DIRECTORY));
+    let file = std::fs::File::open(&lock).unwrap();
+    file.try_lock().unwrap();
 }

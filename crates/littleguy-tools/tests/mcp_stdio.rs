@@ -64,13 +64,10 @@ async fn call(tools: &McpTools, name: &str, input: serde_json::Value) -> Result<
         .iter()
         .find(|t| t.name() == name)
         .ok_or_else(|| format!("no tool {name}"))?;
-    let ctx = autumn_harvest_agent::ToolContext {
-        run_id: autumn_harvest_agent::RunId::new("run-1"),
-        call_id: String::from("call-1"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    };
+    let ctx = autumn_harvest_agent::ToolContext::new(
+        autumn_harvest_agent::RunId::new("run-1"),
+        String::from("call-1"),
+    );
     let out = tool.execute(input, &ctx).await.map_err(|e| e.to_string())?;
     out.as_str()
         .map(str::to_owned)

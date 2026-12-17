@@ -353,13 +353,7 @@ fn a_run_with_no_load_skill_does_not_see_discover_skills() {
 // The tool.
 
 fn ctx() -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("r"),
-        call_id: String::from("c"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("r"), String::from("c"))
 }
 
 fn shelf() -> (tempfile::TempDir, SkillsDir) {

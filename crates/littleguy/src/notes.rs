@@ -289,13 +289,10 @@ mod tests {
                 tool.name()
             );
         }
-        let ctx = autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("r"),
-            call_id: String::from("c"),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("r"),
+            String::from("c"),
+        );
         let wrote = tool("note")
             .execute(
                 json!({"action": "write", "name": "drinks", "text": "Mark likes green tea."}),
@@ -365,13 +362,10 @@ mod tests {
             .iter()
             .find(|tool| tool.name() == "read_note")
             .unwrap();
-        let ctx = autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("r"),
-            call_id: String::from("c"),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("r"),
+            String::from("c"),
+        );
         let error = read.execute(json!({"name": 7}), &ctx).await.unwrap_err();
         assert!(error.message().contains("`name`"), "{error}");
         let listed = read.execute(json!({"name": null}), &ctx).await.unwrap();
@@ -400,13 +394,10 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        let ctx = autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("r"),
-            call_id: String::from("c"),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("r"),
+            String::from("c"),
+        );
 
         let read = tool("read_note")
             .execute(json!({"name": "todo"}), &ctx)
@@ -465,13 +456,10 @@ mod tests {
                 .unwrap()
                 .clone()
         };
-        let ctx = autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("r"),
-            call_id: String::from("c"),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("r"),
+            String::from("c"),
+        );
         let recall = |query: &str| {
             let mut recall = crate::recall::parse(
                 &json!({"query": query, "kind": "notes"}),

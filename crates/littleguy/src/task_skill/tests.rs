@@ -5,13 +5,7 @@ use super::*;
 use crate::skill_vet::tests::Scripted;
 
 fn context(call: &str) -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: call.to_owned(),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("run-1"), call.to_owned())
 }
 
 /// A writer over a fresh skills folder with one kept skill.

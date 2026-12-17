@@ -12,11 +12,8 @@ fn ctx(call: &str) -> ToolContext {
 
 fn ctx_at(call: &str, step: u32) -> ToolContext {
     ToolContext {
-        run_id: RunId::new("r"),
-        call_id: call.to_owned(),
-        session_id: None,
         step,
-        workspace: None,
+        ..ToolContext::new(RunId::new("r"), call.to_owned())
     }
 }
 

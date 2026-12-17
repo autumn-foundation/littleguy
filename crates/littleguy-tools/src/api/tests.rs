@@ -58,13 +58,7 @@ fn tools_on(fake: &Arc<Fake>, max_chars: usize) -> (Arc<dyn Tool>, Arc<dyn Tool>
 }
 
 async fn run(tool: &Arc<dyn Tool>, input: Value) -> Result<Value, AgentError> {
-    let ctx = ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: String::from("call-1"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    };
+    let ctx = ToolContext::new(RunId::new("run-1"), String::from("call-1"));
     tool.execute(input, &ctx).await
 }
 

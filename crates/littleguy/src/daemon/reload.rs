@@ -509,8 +509,8 @@ impl Kit {
         Ok(tools)
     }
 
-    /// Adds `recall`, and `connect` where the build has it, when memory is
-    /// on and the AletheiaDB store is open.
+    /// Adds `recall`, and `connect` and `explore` where the build has them,
+    /// when memory is on and the AletheiaDB store is open.
     ///
     /// # Errors
     ///
@@ -553,6 +553,20 @@ impl Kit {
             #[cfg(feature = "semantic-reasoning")]
             {
                 tools = tools.with(vec![crate::connect::tool(
+                    aletheia,
+                    config.owner.as_str(),
+                    #[cfg(feature = "explore")]
+                    refresh.clone(),
+                    #[cfg(not(feature = "explore"))]
+                    refresh,
+                )]);
+            }
+
+            // `explore` reads it through more engines (ADR
+            // `explore-the-memory`).
+            #[cfg(feature = "explore")]
+            {
+                tools = tools.with(vec![crate::explore::tool(
                     aletheia,
                     config.owner.as_str(),
                     refresh,
@@ -929,7 +943,10 @@ impl Kit {
             crate::sandbox::share(self.sandbox.as_ref().filter(|_| config.sandbox.is_some()));
         let (tools, always) = self.assistant_tools(config)?;
         let flow = config.flow.rules();
-        let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any());
+        // A tool that can ask for a connect needs the request store, even
+        // when no flow rule asks (ADR `a-call-waits-for-a-connect`).
+        let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any())
+            || can_ask_for_a_connect(config);
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;
@@ -1102,6 +1119,17 @@ fn arm_gate(
     (gate, listed)
 }
 
+/// Whether a tool of `config` can ask for a connect: a local San Mateo
+/// with the API tools or the Google tools. The remote mode keeps one
+/// connection for each integration, so no tool asks there.
+fn can_ask_for_a_connect(config: &Config) -> bool {
+    let local = config
+        .san_mateo
+        .as_ref()
+        .is_some_and(|section| section.remote.is_none());
+    local && (config.api.is_some() || config.google.is_some())
+}
+
 /// Whether a load of `config` opens the memory store. The brief keeps its
 /// sent reports there, and the guard keeps its calls that wait, when `asks`.
 /// The tick rule counts the calls of named tools there too. So each opens
@@ -1217,7 +1245,6 @@ pub(super) fn reloaded(merge: &Merge) -> Response {
     Response::Reloaded {
         applied: names(&merge.applied),
         restart: names(&merge.restart),
-        profile: names(&merge.profile),
     }
 }
 
@@ -1379,16 +1406,15 @@ impl Daemon {
             self.refine = built.refine;
         }
         self.kit.config = config;
-        // The run ends before the next op, so that op reads the new
-        // profile (ADR 0035).
-        self.roll_due = true;
+        // The engine reads the profile again before the next op.
+        self.reload_due = true;
         // The refine loop or the skills folder may have changed.
         #[cfg(feature = "skills")]
         {
             self.skills_stamp = None;
             self.send_eval_settings();
         }
-        tracing::info!(applied = ?merge.applied, profile = ?merge.profile, restart = ?merge.restart, "the config reloaded");
+        tracing::info!(applied = ?merge.applied, restart = ?merge.restart, "the config reloaded");
         Ok(merge)
     }
 }
@@ -1499,7 +1525,7 @@ pub(super) async fn reload_job(
     #[cfg(feature = "camel")]
     let remap = merge.applied.contains(&"camel")
         || merge.applied.contains(&"memory")
-        || merge.profile.contains(&"clock");
+        || merge.applied.contains(&"clock");
     #[cfg(feature = "camel")]
     if remap
         && let Err(error) = reload_camel(

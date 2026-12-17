@@ -1,0 +1,461 @@
+//! The subscription-backed Responses model.
+
+use autumn_harvest_agent::{
+    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
+    StopReason, TokenUsage,
+};
+use serde_json::{Value, json};
+
+use crate::http::{MAX_BODY_BYTES, SseFrames, credential_client, error_kind};
+
+mod session;
+pub use session::{GRANT_KIND, GRANT_VERSION, Grant, RELAY_TOKEN_VAR, Session, login, models};
+
+/// A model that uses the owner's `ChatGPT` plan grant, held on this host
+/// or by a relay such as zerg.
+#[derive(Debug)]
+pub struct PlanModel {
+    grant: Grant,
+    model: String,
+    id: String,
+    http: Result<reqwest::Client, AgentError>,
+}
+
+impl PlanModel {
+    /// Select a model and a grant. No API key or fallback is used.
+    #[must_use]
+    pub fn new(grant: impl Into<Grant>, model: &str) -> Self {
+        Self {
+            grant: grant.into(),
+            model: model.to_owned(),
+            id: format!("chatgpt-plan:{model}"),
+            http: credential_client(),
+        }
+    }
+
+    async fn answer(
+        &self,
+        request: &ChatRequest,
+        on_delta: &(dyn Fn(&str) + Send + Sync),
+    ) -> Result<ChatResponse, AgentError> {
+        let body = body(request, &self.model);
+        let (base, token) = self.grant.access().await?;
+        let call = self
+            .http
+            .as_ref()
+            .map_err(Clone::clone)?
+            .post(format!("{base}/responses"))
+            .bearer_auth(token)
+            .json(&body);
+        stream(call, on_delta).await
+    }
+}
+
+async fn stream(
+    call: reqwest::RequestBuilder,
+    on_delta: &(dyn Fn(&str) + Send + Sync),
+) -> Result<ChatResponse, AgentError> {
+    let mut response = call
+        .send()
+        .await
+        .map_err(|_| AgentError::new(ErrorKind::Transport, "ChatGPT plan request failed"))?;
+    let status = response.status().as_u16();
+    if !response.status().is_success() {
+        let detail = match status {
+            401 | 403 => "ChatGPT plan rejected access; check plan consent or sign in again",
+            429 => "ChatGPT plan is rate limited or out of allowance",
+            _ => "ChatGPT plan request was refused",
+        };
+        return Err(AgentError::new(
+            error_kind(status),
+            format!("{detail} (HTTP {status})"),
+        ));
+    }
+    let mut frames = SseFrames::default();
+    let mut total = 0_usize;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| AgentError::new(ErrorKind::Transport, "ChatGPT plan stream disconnected"))?
+    {
+        total = total.saturating_add(chunk.len());
+        if total > MAX_BODY_BYTES {
+            return Err(decode(
+                "ChatGPT plan stream exceeds the response size limit",
+            ));
+        }
+        for data in frames.push(&chunk) {
+            if let Some(answer) = event(&data, on_delta)? {
+                return Ok(answer);
+            }
+        }
+    }
+    for data in frames.end() {
+        if let Some(answer) = event(&data, on_delta)? {
+            return Ok(answer);
+        }
+    }
+    Err(decode(
+        "ChatGPT plan stream ended without response.completed",
+    ))
+}
+
+impl AgentModel for PlanModel {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        self.chat_stream(request, &|_| {})
+    }
+
+    fn chat_stream<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+        on_delta: &'a (dyn Fn(&str) + Send + Sync),
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        Box::pin(self.answer(request, on_delta))
+    }
+
+    fn model_id(&self) -> Option<&str> {
+        Some(&self.id)
+    }
+}
+
+fn decode(detail: &'static str) -> AgentError {
+    AgentError::new(ErrorKind::Decode, detail)
+}
+
+fn body(request: &ChatRequest, model: &str) -> Value {
+    let mut input = Vec::new();
+    for message in &request.messages {
+        let role = match message.role {
+            ChatRole::System => "developer",
+            ChatRole::User => "user",
+            ChatRole::Assistant => "assistant",
+            ChatRole::Tool => "tool",
+        };
+        for part in &message.content {
+            match part {
+                ContentPart::Text(text) if !text.is_empty() && role != "tool" => {
+                    input.push(json!({"type":"message", "role":role, "content":text}));
+                }
+                ContentPart::Text(_) => {}
+                ContentPart::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    input.push(json!({"type":"function_call", "namespace":"littleguy", "call_id":id, "name":name, "arguments":arguments.to_string()}));
+                }
+                ContentPart::ToolResult {
+                    tool_call_id,
+                    content,
+                } => {
+                    input.push(json!({"type":"function_call_output", "call_id":tool_call_id, "output":content}));
+                }
+            }
+        }
+    }
+    let mut result = json!({"model":model, "input":input, "store":false, "stream":true});
+    if !request.tools.is_empty() {
+        let tools: Vec<_> = request.tools.iter().map(|tool| {
+            json!({"type":"function", "name":tool.name, "description":tool.description, "parameters":tool.input_schema, "strict":false})
+        }).collect();
+        result["tools"] = json!([{"type":"namespace", "name":"littleguy", "description":"Local Littleguy tools", "tools":tools}]);
+    }
+    result
+}
+
+fn event(data: &str, on_delta: &dyn Fn(&str)) -> Result<Option<ChatResponse>, AgentError> {
+    if data == "[DONE]" {
+        return Ok(None);
+    }
+    let value: Value =
+        serde_json::from_str(data).map_err(|_| decode("invalid ChatGPT plan stream event"))?;
+    match value["type"].as_str() {
+        Some("response.output_text.delta") => {
+            if let Some(delta) = value["delta"].as_str() {
+                on_delta(delta);
+            }
+            Ok(None)
+        }
+        Some("response.completed") => completed(&value["response"]).map(Some),
+        Some("response.incomplete" | "response.failed" | "error" | "response.refusal.done") => {
+            Err(AgentError::new(
+                ErrorKind::Provider,
+                "ChatGPT plan did not complete the answer",
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn completed(response: &Value) -> Result<ChatResponse, AgentError> {
+    let items = response["output"]
+        .as_array()
+        .ok_or_else(|| decode("completed response has no output list"))?;
+    let mut content = Vec::new();
+    let mut has_calls = false;
+    for item in items {
+        match item["type"].as_str() {
+            Some("function_call") => {
+                if item["namespace"]
+                    .as_str()
+                    .is_some_and(|name| name != "littleguy")
+                {
+                    return Err(decode("unrecognized function call namespace"));
+                }
+                let id = item["call_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| decode("function call has no call_id"))?;
+                let name = item["name"]
+                    .as_str()
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| decode("function call has no name"))?;
+                let arguments: Value = item["arguments"]
+                    .as_str()
+                    .and_then(|raw| serde_json::from_str(raw).ok())
+                    .filter(Value::is_object)
+                    .ok_or_else(|| decode("function call arguments are not a JSON object"))?;
+                content.push(ContentPart::ToolCall {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    arguments,
+                });
+                has_calls = true;
+            }
+            Some("message") => {
+                for part in item["content"].as_array().into_iter().flatten() {
+                    match part["type"].as_str() {
+                        Some("output_text") => {
+                            let text = part["text"]
+                                .as_str()
+                                .ok_or_else(|| decode("output text is missing"))?;
+                            if !text.is_empty() {
+                                content.push(ContentPart::Text(text.to_owned()));
+                            }
+                        }
+                        Some("refusal") => {
+                            return Err(AgentError::new(
+                                ErrorKind::Provider,
+                                "ChatGPT plan model declined the request",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if content.is_empty() {
+        return Err(decode("ChatGPT plan returned no usable output"));
+    }
+    let usage = &response["usage"];
+    let count = |value: &Value| u32::try_from(value.as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+    let mut usage_tokens = TokenUsage::new(
+        count(&usage["input_tokens"]),
+        count(&usage["output_tokens"]),
+    );
+    usage_tokens.cache_read_tokens = count(&usage["input_tokens_details"]["cached_tokens"]);
+    let stop_reason = if has_calls {
+        StopReason::ToolUse
+    } else {
+        StopReason::EndTurn
+    };
+    Ok(ChatResponse {
+        content,
+        stop_reason,
+        usage: usage_tokens,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn reads_split_events_and_rejects_truncated_or_unauthorized_streams() {
+        for (status, events, succeeds) in [
+            (
+                "200 OK",
+                concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\r\n\r\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}]}}\r\n\r\n",
+                ),
+                true,
+            ),
+            (
+                "200 OK",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                false,
+            ),
+            ("403 Forbidden", "test secret is never surfaced", false),
+            (
+                "429 Too Many Requests",
+                "test secret is never surfaced",
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut io, _) = listener.accept().await.unwrap();
+                let mut headers = [0_u8; 4096];
+                let count = io.read(&mut headers).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&headers[..count])
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer fixture")
+                );
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\ncontent-length: {}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+                    events.len()
+                );
+                io.write_all(reply.as_bytes()).await.unwrap();
+                let (first, second) = events.as_bytes().split_at(events.len() / 2);
+                io.write_all(first).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                io.write_all(second).await.unwrap();
+            });
+            let call = credential_client()
+                .unwrap()
+                .post(format!("http://{addr}/responses"))
+                .bearer_auth("fixture");
+            let seen = std::sync::Mutex::new(String::new());
+            let answer = stream(call, &|text| seen.lock().unwrap().push_str(text)).await;
+            if succeeds {
+                assert!(
+                    matches!(&answer.unwrap().content[0], ContentPart::Text(text) if text == "hello")
+                );
+                assert_eq!(seen.into_inner().unwrap(), "hello");
+            } else {
+                assert!(!answer.unwrap_err().to_string().contains("test secret"));
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_grant_calls_the_relay_with_its_token() {
+        use autumn_harvest_agent::ChatMessage;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut io, _) = listener.accept().await.unwrap();
+            let mut head = [0_u8; 8192];
+            let count = io.read(&mut head).await.unwrap();
+            let head = String::from_utf8_lossy(&head[..count]).to_ascii_lowercase();
+            let events = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"relayed\"}]}]}}\n\n";
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{events}",
+                events.len()
+            );
+            io.write_all(reply.as_bytes()).await.unwrap();
+            head
+        });
+        let grant = Grant::relay(
+            &format!("http://{addr}/llm/chatgpt-plan/v1/"),
+            "relay-token",
+        )
+        .unwrap();
+        let model = PlanModel::new(grant, "gpt-fixture");
+        let request = ChatRequest {
+            messages: vec![ChatMessage::text(ChatRole::User, "hi")],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        };
+        let answer = model.chat(&request).await.unwrap();
+        assert!(matches!(&answer.content[0], ContentPart::Text(text) if text == "relayed"));
+        let head = server.await.unwrap();
+        assert!(
+            head.starts_with("post /llm/chatgpt-plan/v1/responses "),
+            "{head}"
+        );
+        assert!(head.contains("authorization: bearer relay-token"));
+    }
+
+    #[test]
+    fn tool_calls_require_a_completed_response() {
+        let premature =
+            json!({"type":"response.output_item.done", "item":{"type":"function_call"}});
+        assert!(event(&premature.to_string(), &|_| {}).unwrap().is_none());
+        for kind in [
+            "response.incomplete",
+            "response.failed",
+            "error",
+            "response.refusal.done",
+        ] {
+            assert!(event(&json!({"type":kind}).to_string(), &|_| {}).is_err());
+        }
+    }
+
+    #[test]
+    fn replays_history_with_matching_tool_ids_and_omits_unsupported_fields() {
+        use autumn_harvest_agent::{ChatMessage, ToolDefinition};
+        let request = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "Use a local tool."),
+                ChatMessage::text(ChatRole::User, "Look it up."),
+                ChatMessage {
+                    role: ChatRole::Assistant,
+                    content: vec![ContentPart::ToolCall {
+                        id: "call_1".into(),
+                        name: "lookup".into(),
+                        arguments: json!({"q":1}),
+                    }],
+                },
+                ChatMessage {
+                    role: ChatRole::Tool,
+                    content: vec![ContentPart::ToolResult {
+                        tool_call_id: "call_1".into(),
+                        content: "found".into(),
+                    }],
+                },
+            ],
+            tools: vec![ToolDefinition {
+                name: "lookup".into(),
+                description: "Find something.".into(),
+                input_schema: json!({"type":"object"}),
+            }],
+            max_tokens: Some(128),
+            temperature: Some(0.5),
+            draw: None,
+        };
+        let wire = body(&request, "model");
+        assert_eq!(wire["store"], false);
+        assert_eq!(wire["stream"], true);
+        assert!(wire.get("max_output_tokens").is_none());
+        assert!(wire.get("temperature").is_none());
+        assert_eq!(wire["input"][0]["role"], "developer");
+        assert_eq!(wire["input"][2]["call_id"], wire["input"][3]["call_id"]);
+        assert_eq!(wire["tools"][0]["name"], wire["input"][2]["namespace"]);
+        assert_eq!(wire["input"][3]["output"], "found");
+    }
+
+    #[test]
+    fn maps_usage_and_call_id() {
+        let response = json!({
+            "type":"response.completed",
+            "response":{
+                "output":[{"type":"function_call","id":"fc_wrong","call_id":"call_1","name":"lookup","arguments":"{\"q\":1}"}],
+                "usage":{"input_tokens":7,"output_tokens":4,"input_tokens_details":{"cached_tokens":3}}
+            }
+        });
+        let result = event(&response.to_string(), &|_| {}).unwrap().unwrap();
+        assert!(
+            matches!(&result.content[0], ContentPart::ToolCall { id, arguments, .. } if id == "call_1" && arguments["q"] == 1)
+        );
+        assert_eq!(result.stop_reason, StopReason::ToolUse);
+        assert_eq!(result.usage.cache_read_tokens, 3);
+    }
+}

@@ -163,7 +163,7 @@ async fn noon(dir: &Path, base: &str) -> (Daemon, HandClock) {
 async fn a_heartbeat_tick_goes_by_batch_and_a_chat_stays_live() {
     let dir = tempfile::tempdir().unwrap();
     let (base, seen) = open_router().await;
-    let (mut daemon, clock) = noon(dir.path(), &base).await;
+    let (mut daemon, clock) = Box::pin(noon(dir.path(), &base)).await;
     // The chat at noon ran on the live model, and sent no batch.
     assert!(seen.lock().unwrap().is_empty());
     let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());

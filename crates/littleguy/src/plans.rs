@@ -1256,11 +1256,8 @@ mod tests {
     #[cfg(feature = "plans")]
     fn ctx(call: &str, step: u32) -> ToolContext {
         ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("run-1"),
-            call_id: call.to_owned(),
-            session_id: None,
             step,
-            workspace: None,
+            ..ToolContext::new(autumn_harvest_agent::RunId::new("run-1"), call.to_owned())
         }
     }
 
@@ -1514,13 +1511,10 @@ mod tests {
     /// A context with no plans feature to need it.
     #[cfg(any(feature = "followups", feature = "skills"))]
     fn bare(call: &str) -> autumn_harvest_agent::ToolContext {
-        autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("run-1"),
-            call_id: call.to_owned(),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        }
+        autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("run-1"),
+            call.to_owned(),
+        )
     }
 
     #[cfg(feature = "followups")]

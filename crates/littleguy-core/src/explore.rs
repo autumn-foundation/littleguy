@@ -1,0 +1,164 @@
+//! The integer rules of the `explore` views (ADR `explore-the-memory`).
+//!
+//! The views of `explore` read the memory through engines of AletheiaDB.
+//! This kernel holds the parts that decide what an answer may show:
+//!
+//! - [`bound`] keeps an asked value in its range.
+//! - [`split`] cuts the core and the outliers of `typical` from one ranked
+//!   pool, so no row is in both.
+//! - [`pair_key`] and [`kept`] decide the pairs of `duplicates`, so each
+//!   pair shows once and never pairs a node with itself.
+//!
+//! A score reaches the kernel in thousandths, from 0 to 1 000.
+//!
+//! `formal/verus/src/explore.rs` proves each function. Its body between
+//! the mirror markers matches the proof. `verus_mirror` fails when they
+//! drift.
+
+/// The score of a full match, in thousandths.
+pub const FULL: u16 = 1_000;
+
+/// `value` held in `low..=high`. The caller keeps `low <= high`.
+#[must_use]
+pub const fn bound(value: u64, low: u64, high: u64) -> u64 {
+    // mirror-begin bound
+    if value < low {
+        low
+    } else if value > high {
+        high
+    } else {
+        value
+    }
+    // mirror-end bound
+}
+
+/// The core and the outliers of a pool of `len` rows, ranked from the
+/// most typical to the least: the core is the rows before the first
+/// number, and the outliers are the rows from the second number on.
+///
+/// Each side holds at most `limit` rows. With fewer than `2 * limit` rows,
+/// the core takes the first half, rounded up, and the outliers the rest.
+/// So no row is in both. With fewer than `2 * limit` rows, each row is on
+/// one side.
+#[must_use]
+pub const fn split(len: usize, limit: usize) -> (usize, usize) {
+    // mirror-begin split
+    let half = len / 2;
+    let core = if limit < len - half {
+        limit
+    } else {
+        len - half
+    };
+    let outliers = if limit < half { limit } else { half };
+    (core, len - outliers)
+    // mirror-end split
+}
+
+/// The key of the pair of `a` and `b`: the smaller id first. So the pair
+/// of `a` and `b` and the pair of `b` and `a` have one key.
+#[must_use]
+pub const fn pair_key(a: u64, b: u64) -> (u64, u64) {
+    // mirror-begin pair_key
+    if a <= b { (a, b) } else { (b, a) }
+    // mirror-end pair_key
+}
+
+/// Whether `a` and `b` are a pair of `duplicates`: two nodes, with a
+/// `score` at or above the `threshold`, both in thousandths.
+#[must_use]
+pub const fn kept(a: u64, b: u64, score: u16, threshold: u16) -> bool {
+    // mirror-begin kept
+    a != b && score >= threshold
+    // mirror-end kept
+}
+
+/// `score` in thousandths, from 0 to [`FULL`]. A score that is not a
+/// number is 0.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the clamp keeps the value from 0 to 1000, and NaN maps to 0"
+)]
+pub fn permille(score: f32) -> u16 {
+    if score.is_nan() {
+        return 0;
+    }
+    (score.clamp(0.0, 1.0) * f32::from(FULL)).round() as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn a_value_stays_in_its_range() {
+        assert_eq!(bound(0, 1, 20), 1);
+        assert_eq!(bound(7, 1, 20), 7);
+        assert_eq!(bound(99, 1, 20), 20);
+        assert_eq!(bound(u64::MAX, 300, 950), 950);
+    }
+
+    #[test]
+    fn a_small_pool_splits_in_halves() {
+        assert_eq!(split(0, 3), (0, 0));
+        assert_eq!(split(1, 3), (1, 1));
+        assert_eq!(split(2, 3), (1, 1));
+        assert_eq!(split(5, 3), (3, 3));
+        assert_eq!(split(6, 3), (3, 3));
+        assert_eq!(split(20, 3), (3, 17));
+    }
+
+    #[test]
+    fn a_pair_has_one_key_and_never_pairs_a_node_with_itself() {
+        assert_eq!(pair_key(9, 4), (4, 9));
+        assert_eq!(pair_key(4, 9), (4, 9));
+        assert!(kept(4, 9, 920, 920));
+        assert!(!kept(4, 9, 919, 920));
+        assert!(!kept(4, 4, FULL, 0));
+    }
+
+    #[test]
+    fn a_score_becomes_thousandths() {
+        assert_eq!(permille(0.9204), 920);
+        assert_eq!(permille(1.5), FULL);
+        assert_eq!(permille(-0.2), 0);
+        assert_eq!(permille(f32::NAN), 0);
+        assert_eq!(permille(f32::INFINITY), FULL);
+    }
+
+    proptest! {
+        #[test]
+        fn the_core_and_the_outliers_never_share_a_row(len in 0usize..10_000, limit in 0usize..100) {
+            let (core, outliers) = split(len, limit);
+            prop_assert!(core <= outliers);
+            prop_assert!(outliers <= len);
+            prop_assert!(core <= limit);
+            prop_assert!(len - outliers <= limit);
+            if len >= 2 * limit {
+                prop_assert_eq!(core, limit);
+                prop_assert_eq!(len - outliers, limit);
+            }
+        }
+
+        #[test]
+        fn a_pair_key_is_ordered_and_symmetric(a: u64, b: u64) {
+            let key = pair_key(a, b);
+            prop_assert_eq!(key, pair_key(b, a));
+            prop_assert!(key.0 <= key.1);
+            prop_assert!((key.0 == a && key.1 == b) || (key.0 == b && key.1 == a));
+        }
+
+        #[test]
+        fn a_bound_is_in_its_range(value: u64, low in 0u64..1_000, span in 0u64..1_000) {
+            let high = low + span;
+            let held = bound(value, low, high);
+            prop_assert!(low <= held && held <= high);
+            if (low..=high).contains(&value) {
+                prop_assert_eq!(held, value);
+            }
+        }
+    }
+}

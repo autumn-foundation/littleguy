@@ -358,7 +358,7 @@ mod near_a_wake {
     async fn a_heartbeat_in_the_drive_of_an_editor_message_never_reaches_the_editor() {
         let mut ticked = 0;
         for reads in 0..12 {
-            let near = near_the_heartbeat(reads, Arc::new(MemoryModel::default())).await;
+            let near = Box::pin(near_the_heartbeat(reads, Arc::new(MemoryModel::default()))).await;
             ticked += usize::from(near.transcript.contains("editor_read"));
             assert!(
                 near.calls.is_empty(),
@@ -414,7 +414,7 @@ mod near_a_wake {
     /// message still reaches its editor.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_message_after_the_heartbeat_ran_still_reads_its_editor() {
-        let near = near_the_heartbeat(0, Arc::new(EditorOnly::default())).await;
+        let near = Box::pin(near_the_heartbeat(0, Arc::new(EditorOnly::default()))).await;
         assert!(near.transcript.contains("[littleguy heartbeat]"));
         let paths: Vec<_> = near
             .calls
@@ -638,6 +638,58 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
     for result in &results {
         assert!(result.contains("stopped this op"), "{result}");
     }
+}
+
+/// Issue 317: the bridge closes its write side after it sends its request,
+/// and it continues to read. That is not a hang-up. When the bridge goes,
+/// its reader goes too. So each editor call of the op ends at once.
+#[tokio::test]
+async fn a_bridge_that_goes_takes_its_reader_with_it() {
+    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let (_read, mut write) = ours.into_split();
+    let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
+    let (reply, answer) = oneshot::channel();
+    let relayed = tokio::spawn(async move { relay(answer, taken, &mut write).await });
+    let (their_read, their_write) = theirs.into_split();
+    drop(their_write);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!pieces.is_closed(), "a closed write side is no hang-up");
+    drop(their_read);
+    tokio::time::timeout(Duration::from_secs(5), pieces.closed())
+        .await
+        .expect("the reader goes with the bridge");
+    reply.send(Response::Answered).unwrap();
+    let relayed = tokio::time::timeout(Duration::from_secs(5), relayed)
+        .await
+        .expect("the relay ends with the answer")
+        .unwrap();
+    assert!(
+        matches!(relayed, Ok(Response::Answered)),
+        "a hang-up keeps the answer: {relayed:?}"
+    );
+}
+
+/// A piece that the relay cannot write closes the pieces of the op too.
+#[tokio::test]
+async fn a_failed_write_takes_the_reader_with_it() {
+    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let (_read, mut write) = ours.into_split();
+    drop(theirs);
+    let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
+    pieces
+        .send(live::Piece::Text(String::from("hi")))
+        .await
+        .unwrap();
+    let (reply, answer) = oneshot::channel();
+    let relayed = tokio::spawn(async move { relay(answer, taken, &mut write).await });
+    tokio::time::timeout(Duration::from_secs(5), pieces.closed())
+        .await
+        .expect("the reader goes");
+    reply.send(Response::Answered).unwrap();
+    assert!(
+        relayed.await.unwrap().is_err(),
+        "a failed write is an error"
+    );
 }
 
 /// Calls one editor tool once, then answers.
@@ -1065,4 +1117,155 @@ async fn the_daemon_reads_64_kib_of_a_line_of_another_caller() {
             message: crate::protocol::too_long()
         }
     );
+}
+
+/// Issue 317, end to end: the bridge dies while an editor call waits, as
+/// when the owner closes the editor. The call and the next one fail at
+/// once. So the next message of any channel does not wait for the op.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model = Arc::new(Stubborn::default());
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), shared, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = tokio::spawn(async move {
+        let request = Request::EditorChat {
+            message_id: String::from("zed-1"),
+            text: String::from("read my notes"),
+            editor: Some(crate::protocol::EditorFolder {
+                cwd: String::from("/w"),
+                read: true,
+                write: false,
+                terminal: false,
+            }),
+        };
+        let mut line = serde_json::to_vec(&request).unwrap();
+        line.push(b'\n');
+        let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(&line).await.unwrap();
+        // `lg acp` closes its write side after the request. That is no
+        // hang-up: the bridge still reads the stream.
+        drop(write);
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let piece: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if piece["kind"] == "editor_call" {
+                break;
+            }
+        }
+        // The bridge dies with the call open.
+        drop(lines);
+        let started = std::time::Instant::now();
+        let ping = Request::Chat {
+            message_id: String::from("probe-1"),
+            text: String::from("ping"),
+        };
+        let answer =
+            tokio::time::timeout(Duration::from_secs(20), crate::client::send(&socket, &ping))
+                .await;
+        let waited = started.elapsed();
+        stop_tx.send(()).unwrap();
+        (answer, waited)
+    });
+    run(daemon, listener, Links::default(), None, jobs(uid).1, stop)
+        .await
+        .unwrap();
+    let (answer, waited) = client.await.unwrap();
+    let answer = answer
+        .expect("the next message waits for no editor")
+        .unwrap();
+    assert!(
+        waited < Duration::from_secs(5),
+        "the next message waited {waited:?}"
+    );
+    assert!(matches!(&answer, Response::Reply { .. }), "{answer:?}");
+    let seen = model.seen.lock().unwrap().clone();
+    let results = model.results.lock().unwrap().clone();
+    assert_eq!(results.len(), 2, "{results:?} {seen:?}");
+    for result in &results {
+        assert!(result.contains("the editor went away"), "{result}");
+    }
+}
+
+/// Issue 317, over zerg: the hook streams the pieces of a handle. When the
+/// HTTP client disconnects, the hook drops the receiver. Each editor call
+/// of the op then fails at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("lg.sock");
+    let uid = rustix::process::getuid().as_raw();
+    let model = Arc::new(Stubborn::default());
+    let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), shared, uid, false).unwrap();
+    let listener = bind(&socket).await.unwrap();
+    let (handle, jobs) = jobs(uid);
+    let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let stop = async {
+        let _ = stop_rx.await;
+    };
+    let client = tokio::spawn(async move {
+        let request = Request::EditorChat {
+            message_id: String::from("zed-1"),
+            text: String::from("read my notes"),
+            editor: Some(crate::protocol::EditorFolder {
+                cwd: String::from("/w"),
+                read: true,
+                write: false,
+                terminal: false,
+            }),
+        };
+        let mut pieces = handle.editor_live(request);
+        loop {
+            let piece = tokio::time::timeout(Duration::from_secs(30), pieces.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(piece, live::Piece::EditorCall(_)) {
+                break;
+            }
+        }
+        // The HTTP client disconnects with the call open.
+        drop(pieces);
+        let started = std::time::Instant::now();
+        let ping = Request::Chat {
+            message_id: String::from("probe-1"),
+            text: String::from("ping"),
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(20), handle.ask(ping)).await;
+        let waited = started.elapsed();
+        stop_tx.send(()).unwrap();
+        (answer, waited)
+    });
+    run(daemon, listener, Links::default(), None, jobs, stop)
+        .await
+        .unwrap();
+    let (answer, waited) = client.await.unwrap();
+    let answer = answer
+        .expect("the next message waits for no editor")
+        .unwrap();
+    assert!(matches!(&answer, Response::Reply { .. }), "{answer:?}");
+    assert!(
+        waited < Duration::from_secs(5),
+        "the next message waited {waited:?}"
+    );
+    let results = model.results.lock().unwrap().clone();
+    assert_eq!(results.len(), 2, "{results:?}");
+    for result in &results {
+        assert!(result.contains("the editor went away"), "{result}");
+    }
 }

@@ -57,13 +57,7 @@ impl Bench {
     }
 
     async fn call(&self, tool: &str, input: Value, call: &str) -> Result<Value, AgentError> {
-        let ctx = ToolContext {
-            run_id: RunId::new("run-1"),
-            call_id: call.into(),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = ToolContext::new(RunId::new("run-1"), call);
         self.tool(tool).execute(input, &ctx).await
     }
 
@@ -211,11 +205,8 @@ async fn a_reused_call_id_in_a_later_round_revises_the_draft() {
     let id = bench.propose("echo-args", ECHO, "p1").await;
     let first = bench.digest(id);
     let ctx = ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: String::from("p1"),
-        session_id: None,
         step: 1,
-        workspace: None,
+        ..ToolContext::new(RunId::new("run-1"), String::from("p1"))
     };
     let draft = json!({
         "name": "echo-args",

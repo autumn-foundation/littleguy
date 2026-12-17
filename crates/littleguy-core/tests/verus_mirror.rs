@@ -332,6 +332,22 @@ fn the_recount_proof_covers_the_shipped_kernels() -> TestResult {
 }
 
 #[test]
+fn the_explore_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/explore.rs",
+        "formal/verus/src/explore.rs",
+    )
+}
+
+#[test]
+fn the_projection_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/projection.rs",
+        "formal/verus/src/projection.rs",
+    )
+}
+
+#[test]
 fn the_find_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/find.rs",
@@ -496,6 +512,22 @@ fn the_byte_cut_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/byte_cut.rs",
         "formal/verus/src/byte_cut.rs",
+    )
+}
+
+#[test]
+fn the_edit_attempt_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/edit_attempt.rs",
+        "formal/verus/src/edit_attempt.rs",
+    )
+}
+
+#[test]
+fn the_list_marker_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/list_marker.rs",
+        "formal/verus/src/list_marker.rs",
     )
 }
 

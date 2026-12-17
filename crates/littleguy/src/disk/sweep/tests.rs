@@ -458,10 +458,22 @@ fn the_process_scan_reads_this_machine() {
         .arg("30")
         .spawn()
         .unwrap();
+    let pid = builder.id();
+    // The spawn returns when the exec replaces the memory of the child. The
+    // kernel gives the child its new name a moment later. So the test
+    // waits for the name, and a busy machine does not fail the scan.
+    let comm = format!("/proc/{pid}/comm");
+    for _ in 0..500 {
+        match std::fs::read_to_string(&comm) {
+            Ok(name) if name.trim() != "cargo" => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
     let seen = builders_run();
     // A miss says what the table held for the builder, so a rare miss
     // names its cause.
-    let pid = builder.id();
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
     let again = builders_run();
     builder.kill().unwrap();

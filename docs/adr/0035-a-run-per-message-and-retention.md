@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-11-16. It amends ADR 0018.
+Accepted, 2026-11-16. It amends ADR 0018. Amended, 2026-12-17: the
+daemon sends `Control::ReloadProfile`, not `Resume`.
 
 ## Context
 
@@ -23,7 +24,7 @@ still ran with 8 rounds, the bound that the run read at its start, and it
 stopped with "I used every tool round that one message gets".
 
 The engine fixes this with `Control::ReloadProfile` (autumn-harvest PR
-#2665). No release holds it yet.
+#2665). autumn-harvest 0.12 holds it.
 
 An ended run stays in the database with its history and its ledger rows.
 The SQLite runtime deletes none by itself. It has a purge,
@@ -38,9 +39,9 @@ The SQLite runtime deletes none by itself. It has a purge,
   in their own stores, and a new run does not touch them.
 - **A start and a reload end the run once more.** The next run starts at
   once after a checkpoint, and it reads the profile then, before a later
-  change. So after a start and after each reload, the daemon sends one op
-  that changes nothing: `Control::Resume`. The assistant is never paused,
-  so the op only ends the run. The run after it reads the new profile.
+  change. So after a start, and after each reload that applies a section,
+  the daemon sends `Control::ReloadProfile`. The engine reads the profile
+  again and ends the run. The op does not change a pause.
   With no run, the daemon sends nothing, and the first op reads the
   profile. While a call waits for a decision, the op of the run is not
   done, so the daemon sends the op after the decision.
@@ -55,7 +56,7 @@ The SQLite runtime deletes none by itself. It has a purge,
 ## Consequences
 
 - A change to `system`, `window`, `max_steps` or `tools` reaches the next
-  message, also after a restart. `lg reload` says "from the next message".
+  message, also after a restart. `lg reload` names it under "applied".
 - A run holds the history of one op, so a replay reads one op, not
   thousands.
 - Each message writes the state once more, as the input of the next run.
@@ -66,5 +67,6 @@ The SQLite runtime deletes none by itself. It has a purge,
   ends at its own size mark, and each run after it ends after one op.
 - The purge deletes the ledger rows of a run with the run. `model_usage`
   then sees at most `keep_days` of spending.
-- At the upgrade to an engine release with `Control::ReloadProfile`, the
-  daemon sends that op instead of `Resume`.
+- autumn-harvest 0.12 has `Control::ReloadProfile`, so the daemon sends
+  that op, not `Resume`. The engine reads the profile again and ends the
+  run. `Resume` also ended a pause. `ReloadProfile` keeps a pause.

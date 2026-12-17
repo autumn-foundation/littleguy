@@ -724,17 +724,62 @@ pub(super) fn committed_state(
     if !db.exists() {
         return Ok(Committed::NoRun);
     }
-    let read = reader.read(
+    let read = reader.read_with(
         db,
         autumn_harvest_agent::AGENT_WORKFLOW_NAME,
         id.as_str(),
         autumn_harvest::entity::ENTITY_STATE_SIDE_EFFECT,
+        |text| Ok(decode_snapshot(text)),
     )?;
-    let value = match read {
-        EntityState::NoRun => return Ok(Committed::NoRun),
-        EntityState::Unknown => return Ok(Committed::Unknown),
-        EntityState::Snapshot(value) => value,
-    };
+    match read {
+        EntityState::NoRun => Ok(Committed::NoRun),
+        EntityState::Unknown => Ok(Committed::Unknown),
+        EntityState::Snapshot(decoded) => decoded,
+    }
+}
+
+/// A state snapshot whose `state` is an object, decoded in one pass. The
+/// derive also takes an array, so [`decode_snapshot`] gives it only an
+/// object.
+#[derive(serde::Deserialize)]
+struct Snapshot {
+    #[serde(deserialize_with = "object")]
+    state: Box<AgentState>,
+}
+
+/// An [`AgentState`] from a JSON object only. The derive also takes an
+/// array, and the decode through a JSON value takes no array.
+fn object<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Box<AgentState>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Box<AgentState>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a state object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                .map(Box::new)
+        }
+    }
+    from.deserialize_map(Object)
+}
+
+/// The committed state in the snapshot text `text`.
+///
+/// A snapshot that holds a state object decodes straight into the state.
+/// Any other snapshot takes the decode through a JSON value, which says
+/// why it fails, or that the snapshot holds no state. The two agree on
+/// each snapshot that the first one takes.
+fn decode_snapshot(text: &str) -> Result<Committed> {
+    if text.trim_start().starts_with('{')
+        && let Ok(Snapshot { state }) = serde_json::from_str::<Snapshot>(text)
+    {
+        return Ok(Committed::State(state));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(text).context("a state snapshot is not JSON")?;
     let Some(state) = value.get("state").filter(|state| state.is_object()) else {
         return Ok(Committed::Unknown);
     };
@@ -878,6 +923,81 @@ mod tests {
     use littleguy_stores::task_skills::{FROM_GATE, NewTaskSkill, WriteUsage};
 
     use super::*;
+
+    /// The decode of a snapshot through a JSON value, as the read did it
+    /// before it decoded the state in one pass.
+    fn through_a_value(text: &str) -> Result<Committed> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).context("a state snapshot is not JSON")?;
+        let Some(state) = value.get("state").filter(|state| state.is_object()) else {
+            return Ok(Committed::Unknown);
+        };
+        let state = serde_json::from_value(state.clone()).context("decoding a state snapshot")?;
+        Ok(Committed::State(Box::new(state)))
+    }
+
+    /// A state with a conversation, as the engine records it.
+    fn a_state() -> AgentState {
+        let mut state = AgentState::default();
+        for n in 0..6 {
+            state
+                .transcript
+                .push(autumn_harvest_agent::ChatMessage::text(
+                    autumn_harvest_agent::ChatRole::User,
+                    format!("message {n} with \"quotes\", a tab\tand é"),
+                ));
+            state
+                .transcript
+                .push(autumn_harvest_agent::ChatMessage::text(
+                    autumn_harvest_agent::ChatRole::Assistant,
+                    format!("answer {n}"),
+                ));
+        }
+        state
+    }
+
+    /// What a decode gave, in a form that two decodes can compare.
+    fn shown(decoded: Result<Committed>) -> String {
+        match decoded {
+            Ok(Committed::NoRun) => String::from("no run"),
+            Ok(Committed::Unknown) => String::from("unknown"),
+            Ok(Committed::State(state)) => format!("state {state:?}"),
+            Err(error) => format!("error {error:#}"),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_decodes_as_the_decode_through_a_value_does() {
+        let state = serde_json::to_string(&a_state()).unwrap();
+        let snapshots = [
+            format!(r#"{{"state":{state},"stats":{{"ops":12}}}}"#),
+            format!(r#"  {{"stats":{{"ops":12}},"state":{state}}}"#),
+            String::from(r#"{"state":{},"stats":{}}"#),
+            // The engine leaves out a snapshot that is too large.
+            String::from(r#"{"__omitted":"too large","stats":{"ops":1}}"#),
+            String::from(r#"{"state":null}"#),
+            String::from(r#"{"state":[1,2]}"#),
+            String::from(r#"{"state":"text"}"#),
+            format!("[{state}]"),
+            format!(r#"[{{"state":{state}}}]"#),
+            String::from("null"),
+            String::from(r#"{"state":{"transcript":"not a list"}}"#),
+            format!(r#"{{"state":{state},"state":{{}}}}"#),
+            String::from("{not json"),
+            format!(r#"{{"state":{state}}} trailing"#),
+        ];
+        for text in &snapshots {
+            assert_eq!(
+                shown(decode_snapshot(text)),
+                shown(through_a_value(text)),
+                "{text}"
+            );
+        }
+        let Ok(Committed::State(decoded)) = decode_snapshot(&snapshots[0]) else {
+            panic!("the snapshot holds a state");
+        };
+        assert_eq!(*decoded, a_state());
+    }
 
     /// Each task skill is one call of the agent, shown as `(task skills)`.
     #[test]

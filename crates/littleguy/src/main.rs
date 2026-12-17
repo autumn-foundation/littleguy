@@ -1510,29 +1510,36 @@ fn build_batch(
     }
     // With a tick model, the batches name it (ADR
     // `a-tick-runs-on-a-cheaper-model`).
-    #[cfg(feature = "tick-model")]
-    let tick = args.tick_model_name.as_deref();
-    #[cfg(not(feature = "tick-model"))]
-    let tick = None;
-    let name = tick
-        .or(args.model_name.as_deref())
+    let tick = tick_name(args);
+    let main = args
+        .model_name
+        .as_deref()
         .context("[model] batch needs a model name")?;
-    let mut live = OpenAiModel::new(provider, api_key, name).prefix_ttl(prefix_ttl(args));
-    if let Some(base_url) = &args.base_url {
-        live = live.base_url(base_url);
-    }
-    if let Some(effort) = args.reasoning {
-        live = live.reasoning(effort.into());
-    }
-    #[cfg(feature = "council")]
-    let council = args.council_model_name.as_deref().map(|name| {
-        let mut council =
+    // The model `name` on OpenRouter. The main model thinks as
+    // `--reasoning` says. A side model thinks as its model does by
+    // default, as `build_side_model` does.
+    let router = |name: &str, main: bool| {
+        let mut model =
             OpenAiModel::new(provider, live_key(&key), name).prefix_ttl(prefix_ttl(args));
         if let Some(base_url) = &args.base_url {
-            council = council.base_url(base_url);
+            model = model.base_url(base_url);
         }
-        council
-    });
+        if let Some(effort) = args.reasoning.filter(|_| main) {
+            model = model.reasoning(effort.into());
+        }
+        model
+    };
+    let name = tick.unwrap_or(main);
+    let live = router(name, tick.is_none());
+    // The council keeps the main model when no `council_name` names
+    // another. The tick model never votes, since it only saves on
+    // the unattended work.
+    #[cfg(feature = "council")]
+    let council = match (args.council_model_name.as_deref(), tick) {
+        (Some(name), _) => Some(router(name, false)),
+        (None, Some(_)) => Some(router(main, true)),
+        (None, None) => None,
+    };
     #[cfg(not(feature = "council"))]
     let council = None;
     let minutes = littleguy_core::batch_wait::wait_minutes(
@@ -1545,6 +1552,19 @@ fn build_batch(
         council,
         minutes,
     }))
+}
+
+/// The tick model of `args`, when it names one (ADR
+/// `a-tick-runs-on-a-cheaper-model`).
+#[cfg(all(feature = "batch", feature = "tick-model"))]
+fn tick_name(args: &ServeArgs) -> Option<&str> {
+    args.tick_model_name.as_deref()
+}
+
+/// No tick model: this build has no `tick-model` feature.
+#[cfg(all(feature = "batch", not(feature = "tick-model")))]
+const fn tick_name(_args: &ServeArgs) -> Option<&str> {
+    None
 }
 
 /// The OpenRouter key that `key` reads, or an empty one.
@@ -3821,6 +3841,16 @@ mod tests {
         args.tick_model_name = Some(String::from("vendor/cheap"));
         let plan = build_batch(&args, &config, key).unwrap().unwrap();
         assert_eq!(plan.live.model_id(), Some("openrouter:vendor/cheap"));
+        // The council keeps the main model: the tick model never votes.
+        #[cfg(feature = "council")]
+        {
+            let council = plan.council.as_ref().map(AgentModel::model_id);
+            assert_eq!(council, Some(Some("openrouter:vendor/big")));
+            args.council_model_name = Some(String::from("vendor/voter"));
+            let plan = build_batch(&args, &config, key).unwrap().unwrap();
+            let council = plan.council.as_ref().map(AgentModel::model_id);
+            assert_eq!(council, Some(Some("openrouter:vendor/voter")));
+        }
     }
 
     #[cfg(feature = "tick-model")]

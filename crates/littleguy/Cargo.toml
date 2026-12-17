@@ -14,12 +14,12 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 axum = { version = "0.8", optional = true }
-autumn-harvest = "0.11.0"
+autumn-harvest = "0.12.0"
 autumn-harvest-agent = { workspace = true }
-autumn-harvest-plugin = { version = "0.11.0", optional = true, default-features = false, features = ["connectors"] }
+autumn-harvest-plugin = { version = "0.12.0", optional = true, default-features = false, features = ["connectors"] }
 autumn-harvest-sqlite = { workspace = true }
-autumn-web = { version = "0.11.0", default-features = false, features = ["maud", "htmx"] }
-autumn-plugin-slack = { version = "0.5", optional = true }
+autumn-web = { version = "0.12.0", default-features = false, features = ["maud", "htmx"] }
+autumn-plugin-slack = { version = "0.6", optional = true }
 form_urlencoded = "1"
 maud = "0.27"
 camel-api = { version = "0.72", optional = true }
@@ -30,7 +30,7 @@ camel-component-direct = { version = "0.72", optional = true }
 camel-component-file = { version = "0.72", optional = true }
 camel-component-timer = { version = "0.72", optional = true }
 camel-core = { version = "0.72", optional = true }
-harvest-camel = { version = "0.6", optional = true, default-features = false, features = ["sqlite"] }
+harvest-camel = { version = "0.7", optional = true, default-features = false, features = ["sqlite"] }
 clap = { workspace = true }
 getrandom = "0.4"
 littleguy-channels = { workspace = true }
@@ -43,8 +43,8 @@ littleguy-tools = { workspace = true }
 # The allocator of `lg` (feature `mimalloc`).
 mimalloc = { version = "0.1.52", optional = true }
 rustix = { workspace = true, features = ["fs"] }
-san-mateo = { version = "0.2", optional = true }
-san-mateo-camel = { version = "0.2", optional = true }
+san-mateo = { version = "0.3", optional = true }
+san-mateo-camel = { version = "0.3", optional = true }
 async-trait = { version = "0.1", optional = true }
 url = { version = "2", optional = true }
 serde = { workspace = true }
@@ -58,7 +58,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio-util = { version = "0.7", optional = true }
 base64 = { version = "0.23", optional = true }
-autumn-plugin-markstream = "0.4"
+autumn-plugin-markstream = "0.5"
 opentelemetry = { version = "0.33.1", optional = true, default-features = false, features = ["trace", "metrics", "logs"] }
 opentelemetry_sdk = { version = "0.33.1", optional = true, default-features = false, features = ["trace", "metrics", "logs"] }
 opentelemetry-otlp = { version = "0.33.1", optional = true, default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "logs"] }
@@ -68,7 +68,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
 
 [features]
-default = ["discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "sources"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "sources"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -94,6 +94,8 @@ slack = ["littleguy-channels/slack", "dep:autumn-plugin-slack"]
 chat-relay = ["littleguy-channels/relay"]
 # `--model claude`: Claude over the Messages API.
 claude = ["littleguy-models/claude"]
+# `--model chatgpt-plan`: sign in locally and use the owner's ChatGPT plan.
+chatgpt-plan = ["littleguy-models/chatgpt-plan"]
 # `--model openai` and `--model openrouter`.
 openai = ["littleguy-models/openai"]
 # `[model] batch = "unattended"`: the heartbeat, each reflection, each
@@ -278,6 +280,17 @@ semantic-reasoning = ["aletheia", "littleguy-stores/semantic-reasoning"]
 # the owner merges two names of one thing (ADR `memory-is-an-entity-graph`).
 # It needs the fact keys of `fact-overwrite`.
 entity-graph = ["aletheia", "fact-overwrite", "littleguy-stores/entity-graph"]
+# `explore`: the assistant looks at its memory through more engines of
+# AletheiaDB: how far a topic reaches (Horizon), what it knows of one
+# entity (the hybrid query), the facts it holds twice (the filtered vector
+# search), the core and the outliers of a topic (Archetype) and how long a
+# fact lasts (the half-life). It only reads (ADR `explore-the-memory`).
+explore = ["aletheia", "littleguy-stores/explore"]
+# More `explore` views, each an engine of AletheiaDB that reads every node
+# of its database. Each runs on a throwaway copy of the memory of the owner,
+# so it never reads another owner. `themes` groups the memory into its main
+# themes (Cartographer). (ADR `explore-through-a-copy`).
+explore-copy = ["explore", "littleguy-stores/explore-copy"]
 # `[council]`: model calls that decide proposals of goals, skills and
 # scripts for the owner (ADR 0027, ADR 0057).
 council = ["plans", "skills", "littleguy-stores/council"]
@@ -373,12 +386,12 @@ durability = ["autumn-web/sqlite", "autumn-web/http-client", "autumn-harvest-plu
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "testing"] }
-autumn-web = { version = "0.11.0", default-features = false, features = ["maud", "htmx", "test-support"] }
+autumn-web = { version = "0.12.0", default-features = false, features = ["maud", "htmx", "test-support"] }
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 proptest = { workspace = true }
 reqwest = { version = "0.12", default-features = false }
-rusqlite = { version = "0.42", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 littleguy-channels = { workspace = true, features = ["testing"] }
 littleguy-tools = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }

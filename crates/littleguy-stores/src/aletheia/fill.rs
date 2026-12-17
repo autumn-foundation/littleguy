@@ -18,7 +18,7 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaDbError, NodeView};
 use serde_json::Value;
 
-use super::graph::{EMBEDDING, find_all, patch, vector};
+use super::graph::{EMBEDDING, Reads, find_all, patch, vector};
 use super::reembed::{EMBEDDED, Settings, input};
 use super::{AletheiaStores, agent, now_ms};
 use crate::memory_health::Fill;
@@ -29,6 +29,22 @@ pub(super) fn waits(node: &NodeView, dims: usize) -> bool {
         .get(EMBEDDING)
         .and_then(Value::as_array)
         .is_none_or(|values| values.len() != dims)
+}
+
+/// The nodes of `tx` that the fill embeds: each node with a text and no
+/// vector of `dims` values. The move counts them too (issue #241).
+pub(super) fn waiting_in(tx: &impl Reads, dims: usize) -> Result<Vec<Waiting>, AletheiaDbError> {
+    let mut out = Vec::new();
+    for label in EMBEDDED {
+        for node in find_all(tx, label, "kind", label)? {
+            if waits(&node, dims)
+                && let Some(text) = input(label, &node)
+            {
+                out.push((node.id, label, text));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// The refusals of single texts in a row that stop a pass of the fill.
@@ -183,19 +199,7 @@ impl AletheiaStores {
     /// The nodes that wait for a vector of `dims` values and have a text.
     async fn waiting(&self, dims: usize) -> Result<Vec<Waiting>, AgentError> {
         self.db
-            .read(move |tx| {
-                let mut out = Vec::new();
-                for label in EMBEDDED {
-                    for node in find_all(tx, label, "kind", label)? {
-                        if waits(&node, dims)
-                            && let Some(text) = input(label, &node)
-                        {
-                            out.push((node.id, label, text));
-                        }
-                    }
-                }
-                Ok(out)
-            })
+            .read(move |tx| waiting_in(tx, dims))
             .await
             .map_err(|e| agent(&e))
     }

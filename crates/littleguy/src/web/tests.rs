@@ -2984,6 +2984,7 @@ async fn a_hook_during_a_memory_move_reports_its_progress() {
         updated_ms: 2,
         total: 9,
         done: 3,
+        waiting: None,
         backup: String::from("memory.aletheia.backup-256-1"),
         source: Vec::new(),
         rolled_back: false,

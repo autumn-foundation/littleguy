@@ -78,10 +78,28 @@ The API key never goes in `lg.toml`. A change applies at the next start of
 
 ```toml
 [model]
-provider = "openrouter"       # offline, claude, openai or openrouter
+provider = "openrouter"       # offline, claude, openai, openrouter or chatgpt-plan
 name = "vendor/model"
 reasoning = "low"             # openai and openrouter only
 ```
+
+### Use a ChatGPT plan
+
+On Unix, `lg chatgpt-login` prints a local-browser sign-in link.
+Allow ChatGPT plan usage, run `lg chatgpt-models`, then try one task:
+
+```sh
+lg run --model chatgpt-plan --model-name <model-slug> "Reply with exactly: plan works."
+```
+
+This opt-in route uses your eligible ChatGPT plan allowance and does not
+fall back to a paid key. See the [standalone preview notes](docs/proposals/chatgpt-plan.md).
+
+On a zerg fleet, sign in once, then run `lg chatgpt-export` and paste the
+line that it prints on the Model keys page of zerg. That host forgets the
+grant, zerg refreshes it, and every agent of yours with
+`provider = "chatgpt-plan"` uses it through zerg
+([ADR](docs/adr/the-chatgpt-plan-through-a-relay.md)).
 
 ## Build features
 
@@ -504,6 +522,43 @@ It only reads, and it shows current facts and episodes only. The
 `semantic-reasoning` feature holds it, on by default. It needs `aletheia`
 and turns on the `semantic-reasoning` cohort of AletheiaDB.
 [ADR 0049](docs/adr/0049-connect-by-meaning.md) explains the design.
+
+### Explore the memory
+
+`explore` looks at the memory in ways that `recall` and `connect` cannot.
+Each call picks one `view`, and each view runs an engine of AletheiaDB:
+
+| View | Engine | What it answers |
+|---|---|---|
+| `thread` | Horizon | How far a `topic` reaches through the episodes and facts, and where it turns into something else |
+| `about` | The hybrid query | What the memory holds about one `entity`, as subject, object or mention, best first for an optional `topic` |
+| `duplicates` | The filtered vector search | Which current facts say the same thing twice |
+| `typical` | Archetype | The `core` and the `outliers` of a `topic` |
+| `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
+| `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |
+
+```text
+explore {"view": "thread", "topic": "the trip to Lisbon"}
+explore {"view": "about", "entity": "zerg", "topic": "deploys"}
+explore {"view": "duplicates"}
+explore {"view": "themes", "count": 5}
+```
+
+It only reads, and it shows current entries of your own memory only. A
+search that runs inside the index filters by scope, so the memory of
+another tenant never takes a place. The `explore` feature holds it, on by
+default. It needs `aletheia` and turns on the `semantic-search` and
+`semantic-characterization` cohorts. The `about` view needs
+`entity-graph`. [ADR: explore the memory](docs/adr/explore-the-memory.md)
+explains which engines fit.
+
+Some engines read every node of their database. They run on a copy: a
+throwaway AletheiaDB that holds only the current nodes of the owner, and
+that goes away when the call ends. A copy holds at most the cap of its
+view, and past the cap the call is refused whole. The `explore-copy`
+feature holds these views, on by default.
+[ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
+explains the copy and the views that come next.
 
 ## Morning brief
 
@@ -1305,7 +1360,7 @@ network = true
 approve = "dangerous"
 
 [sandbox.limits]
-default = { timeout_secs = 540 }   # the engine caps a tool call at 10 minutes
+default = { timeout_secs = 540 }   # the engine caps a tool call at 9 minutes
 
 [memory]
 enabled = false
@@ -1377,11 +1432,13 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   in a terminal of the editor, in the folder of the session, and the
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each
-  mode. The bridge stops a command after 10 minutes. It is off by
+  mode. No answer in 4 minutes counts as a refusal. The bridge stops a
+  command 8 minutes after the assistant asks for it. It is off by
   default, and an editor that offers no terminal never gets one.
 - **Modes.** In `Ask` mode, the default, each edit shows its diff and
-  waits for your permission in the editor. In `Edit` mode, edits go at
-  once, and the editor still shows each diff for review.
+  waits for your permission in the editor. No answer in 4 minutes counts
+  as a refusal. In `Edit` mode, edits go at once, and the editor still
+  shows each diff for review.
 - **MCP servers.** The MCP servers of the editor are not used: the tools
   of the assistant come from its own config.
 
@@ -2176,8 +2233,8 @@ it tells where a model key goes.
 
 ### House keys
 
-A house key is a secret that littleguy sends itself: a model key,
-`LG_BRAVE_API_KEY`, a Discord or Slack token, or a variable that the
+A house key is a secret that littleguy sends itself: a model key, the
+relay token `LG_CHATGPT_PLAN_TOKEN`, `LG_BRAVE_API_KEY`, a Discord or Slack token, or a variable that the
 config names (`token_env`, `client_secret_env`, `bearer_env`, the `env` of
 an MCP server). Each one can live in the environment, as above. Or the key
 ring of `LG_SAN_MATEO_KEY` seals it into `house-keys.json` next to
@@ -2221,22 +2278,25 @@ save. `lg reload` does the same at once and prints what changed:
 
 ```sh
 lg reload
-# applied: camel, discord
+# applied: system, discord, camel
 # at the next start of `lg serve`: ui
 ```
 
 A new camel route starts, and a removed one stops. The chat allow lists,
 the memory and brief schedules, the approvals, the flow rules, the
 `[permissions]` grants and the
-refine policy and the run retention apply at once. `owner`, `san_mateo`, `google`, `sandbox`,
-`mcp`, `ui`, `hooks` and `durability` wait for the next start. A new
+refine policy and the run retention apply at once. `owner`, `model`,
+`san_mateo`, `google`, `sandbox`, `scripts`, `jobs`, `mcp`, `ui`, `hooks`,
+`chat_relay`, `durability` and `telemetry` wait for the next start. A new
 toolchain on the host waits too, as `sandbox.toolchains`. A file that does
 not parse, or a route that does not build, changes nothing.
 
-`system`, `window`, `max_steps`, `max_request_bytes`, `compaction` and
-`tools` apply from the next message.
-autumn-harvest reads them once per run (autumn-harvest #2658), so the
-assistant ends its run after each message, and after a reload or a start
+The profile sections apply too: `system`, `user`, `window`, `max_steps`,
+`max_request_bytes`, `clock`, `mask_tool_results_over`, `steady_window`,
+`compaction` and `tools`. The engine reads the profile once per run. So
+after a start, and after each reload that applies a section, the daemon
+tells the engine to read the profile again (`Control::ReloadProfile`).
+The next message uses the new profile. A paused assistant stays paused
 (ADR 0035).
 [ADR 0018](docs/adr/0018-reload-the-config.md) explains the design.
 

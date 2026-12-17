@@ -530,7 +530,7 @@ pub fn harness(
         // A tick with no cap of its own takes this one too. With no bound
         // in the config, an op runs until the model answers (ADR 0034).
         .max_steps(config.max_steps.unwrap_or(u32::MAX))
-        // Each op ends its run, so the next op reads the profile again
+        // Each op ends its run, so a run holds the history of one op
         // (ADR 0035).
         .max_ops_per_run(runs::OPS_PER_RUN);
     // With no cap in the config, the cap follows the window of the model.
@@ -1291,11 +1291,12 @@ pub struct Daemon {
     kit: Box<reload::Kit>,
     /// The readers of the answers that the model writes now.
     live: Arc<live::Live>,
-    /// Whether the run of the assistant must end before the next op, so
-    /// that op reads a new profile (ADR 0035).
-    roll_due: bool,
-    /// The ends that this daemon asked for, for their idempotency keys.
-    rolls: u64,
+    /// Whether the engine must read the profile of the assistant again
+    /// before the next op (ADR 0035).
+    reload_due: bool,
+    /// The profile reloads that this daemon sent, for their idempotency
+    /// keys.
+    reloads: u64,
     /// When the last purge of the ended runs finished.
     purged_at: Option<Timestamp>,
     /// When the held memory writes last expired (ADR
@@ -1566,8 +1567,8 @@ impl Daemon {
             kit: Box::new(kit),
             live,
             // A run from before this start holds an old profile.
-            roll_due: true,
-            rolls: 0,
+            reload_due: true,
+            reloads: 0,
             purged_at: None,
             held_expired_at: None,
             #[cfg(feature = "fact-conflicts")]
@@ -2326,7 +2327,7 @@ impl Daemon {
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before this message.
-        self.roll().await?;
+        self.reload_profile().await?;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
@@ -2504,7 +2505,7 @@ impl Daemon {
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
             Response::Pairing { code } => (pairing_text(code.as_deref()), false),
-            Response::Waiting { approval } => (crate::approvals::waiting_text(approval), true),
+            Response::Waiting { approval } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
         Ok(Some(Outgoing {
@@ -3643,7 +3644,7 @@ impl Daemon {
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before a tick.
-        self.roll().await?;
+        self.reload_profile().await?;
         // A poll fires each due schedule, such as the nightly consolidation,
         // and drives every run once. The drive below drives the assistant
         // anyway, so the tick polls only when the poll has more to do.
@@ -3676,6 +3677,9 @@ impl Daemon {
         // A wait can start or end without a message: a brief tick asks, or
         // a deadline passes.
         self.settle(run.as_ref(), None).await?;
+        // A call that waits for a connect goes on once the owner connects
+        // (ADR `a-call-waits-for-a-connect`).
+        self.answer_connect().await;
         // The release sends the kept answers first.
         self.release_held().await;
         // The proposals of the ops of this tick get their marks, and then
@@ -4626,6 +4630,33 @@ fn queue(
     (task, rx)
 }
 
+/// How long the loop waits for its aborted tasks. A task in a blocking
+/// call, such as a model call of an eval, stops only when the call ends.
+/// The loop does not wait that long.
+const TASKS_STOP: Duration = Duration::from_secs(5);
+
+/// Aborts each task beside the loop, and waits for it for at most
+/// [`TASKS_STOP`]. An aborted task stops only at its next await. So the
+/// loop waits, and no task holds a store when the loop ends. A late write
+/// then puts no file back in a folder that a fresh session removed.
+async fn stop_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for task in &tasks {
+        task.abort();
+    }
+    let joined = async {
+        for task in tasks {
+            if let Err(error) = task.await
+                && error.is_panic()
+            {
+                tracing::warn!(%error, "a task beside the loop panicked");
+            }
+        }
+    };
+    if tokio::time::timeout(TASKS_STOP, joined).await.is_err() {
+        tracing::warn!("a task beside the loop did not stop in time");
+    }
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -4731,9 +4762,7 @@ async fn serve(
         // Each job may change what a read sees: a pair, a reload, a skill.
         daemon.publish();
     }
-    for task in tasks {
-        task.abort();
-    }
+    stop_tasks(tasks).await;
     // No job runs now. A reply route that waits fails at once.
     drop(rx);
     #[cfg(feature = "camel")]
@@ -4968,10 +4997,16 @@ async fn stream_chat(
     result
 }
 
-/// Writes each piece as it comes, until the answer comes. The sink sends
-/// each piece during the drive, before the owner answers, so the pieces
-/// that still wait then are written first. A reader that goes keeps the op
-/// running to its end.
+/// How often a relay checks that its client is still connected.
+const HANG_UP_CHECK: Duration = Duration::from_secs(1);
+
+/// Writes each piece as it comes, until the answer comes.
+///
+/// The sink sends each piece during the drive, before the owner answers,
+/// so the pieces that still wait then are written first. When the reader
+/// goes, the op runs to its end. The relay then closes the pieces of the
+/// op. So each editor call of the op ends at once, and does not wait for
+/// its limit (issue 317).
 async fn relay(
     answer: oneshot::Receiver<Response>,
     mut taken: mpsc::Receiver<live::Piece>,
@@ -4979,6 +5014,7 @@ async fn relay(
 ) -> Result<Response> {
     let mut answer = std::pin::pin!(answer);
     let mut written = Ok(());
+    let mut gone = false;
     let response = loop {
         tokio::select! {
             biased;
@@ -4986,6 +5022,14 @@ async fn relay(
                 if let (Ok(()), Some(line)) = (&written, wire_piece(piece)) {
                     written = write_line(write, &line).await;
                 }
+                if written.is_err() && !gone {
+                    gone = true;
+                    taken.close();
+                }
+            }
+            () = hung_up(write), if !gone => {
+                gone = true;
+                taken.close();
             }
             response = &mut answer => break response,
         }
@@ -4996,6 +5040,19 @@ async fn relay(
         }
     }
     written.and_then(|()| response.context("the daemon dropped the request"))
+}
+
+/// Ends when the peer of `write` closes the whole stream.
+///
+/// The bridge closes its write side after it sends its request. So an end
+/// of file on the read side is not a hang-up.
+async fn hung_up(write: &tokio::net::unix::OwnedWriteHalf) {
+    loop {
+        match write.ready(tokio::io::Interest::WRITABLE).await {
+            Ok(ready) if !ready.is_write_closed() => tokio::time::sleep(HANG_UP_CHECK).await,
+            _ => return,
+        }
+    }
 }
 
 /// A live piece as a line of the wire. The answer is the response line,
@@ -7987,7 +8044,9 @@ mod tests {
                 let facts: Vec<serde_json::Value> = user
                     .lines()
                     .filter(|line| line.contains("tea"))
-                    .filter_map(|line| line.split("id=\"").nth(1)?.split('"').next())
+                    // Engine 0.12 lists the facts of the block first, each
+                    // with an id of its own. Only an episode is a source.
+                    .filter_map(|line| line.split("<episode id=\"").nth(1)?.split('"').next())
                     .map(|id| {
                         serde_json::json!({
                             "subject": "mark", "relation": "likes", "object": "tea",
@@ -8424,8 +8483,10 @@ mod tests {
                         passes.push(user.clone());
                         passes.len()
                     };
+                    // The facts of the block come first, with ids of their
+                    // own. The source is the episode.
                     let id = user
-                        .split("id=\"")
+                        .split("<episode id=\"")
                         .nth(1)
                         .and_then(|rest| rest.split('"').next())
                         .unwrap_or_default()

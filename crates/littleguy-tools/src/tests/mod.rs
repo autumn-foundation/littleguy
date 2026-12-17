@@ -8,10 +8,7 @@ mod web;
 
 fn ctx(workspace: Option<WorkspaceHandle>) -> ToolContext {
     ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: String::from("call-1"),
-        session_id: None,
-        step: 0,
         workspace,
+        ..ToolContext::new(RunId::new("run-1"), String::from("call-1"))
     }
 }

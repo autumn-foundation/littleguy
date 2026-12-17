@@ -45,9 +45,7 @@ fn tool_error(message: impl Into<String>) -> AgentError {
 impl GoogleProxy {
     /// The newest connection of the integration for the owner.
     async fn connection(&self) -> Result<ConnectionKey, AgentError> {
-        super::newest(&self.san, &self.integration, &self.owner, "Google account")
-            .await
-            .map_err(tool_error)
+        super::connection_or_ask(&self.san, &self.integration, &self.owner, "Google account").await
     }
 
     /// Sends `request` with the token of the owner.

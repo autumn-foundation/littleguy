@@ -352,7 +352,9 @@ pub fn arm_runtime(
     dir: PathBuf,
     timeout: std::time::Duration,
 ) -> Result<Arc<SandboxRuntime>> {
-    let config = &toolchain::Watch::start(Some(config)).apply(config);
+    // Each arm probes the host toolchains of `config` once, as a runtime
+    // of the daemon does at start (issue #268).
+    let config = &ToolchainWatch::start(Some(config)).apply(config);
     let backend: Arc<dyn Backend> = Arc::new(host::HostBackend::new(dir, secrets));
     let limits = littleguy_core::RunLimits {
         timeout_secs: Some(timeout.as_secs().max(1)),
@@ -645,6 +647,7 @@ fn process(files: &SandboxFiles) -> Result<Arc<dyn Backend>> {
                 .map(std::path::PathBuf::from)
                 .chain(read_only.iter().cloned())
                 .collect(),
+            read_write: Vec::new(),
         },
     };
     Ok(Arc::new(
@@ -1202,8 +1205,10 @@ mod tests {
             std::fs::create_dir(&bin).unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
             let tool = bin.join("greet");
-            std::fs::write(&tool, "#!/bin/sh\necho \"$GREETING from greet\"\n").unwrap();
-            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::sandbox::toolchain::fake::script(
+                &tool,
+                "#!/bin/sh\necho \"$GREETING from greet\"\n",
+            );
             let settings = SandboxConfig {
                 backend: SandboxBackend::Process,
                 network: false,

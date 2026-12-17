@@ -423,11 +423,7 @@ pub fn render(response: &Response) -> (String, bool) {
             ),
             false,
         ),
-        Response::Reloaded {
-            applied,
-            restart,
-            profile,
-        } => (render_reload(applied, restart, profile), true),
+        Response::Reloaded { applied, restart } => (render_reload(applied, restart), true),
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
@@ -1685,15 +1681,12 @@ fn render_past(turns: &[PastTurn]) -> String {
 }
 
 /// The sections a reload applied, and the sections that wait.
-fn render_reload(applied: &[String], restart: &[String], profile: &[String]) -> String {
-    let mut lines = vec![if applied.is_empty() && profile.is_empty() {
+fn render_reload(applied: &[String], restart: &[String]) -> String {
+    let mut lines = vec![if applied.is_empty() {
         String::from("the config changed nothing that runs")
     } else {
         format!("applied: {}", applied.join(", "))
     }];
-    if !profile.is_empty() {
-        lines.push(format!("from the next message: {}", profile.join(", ")));
-    }
     if !restart.is_empty() {
         lines.push(format!(
             "at the next start of `lg serve`: {}",
@@ -1783,6 +1776,38 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
+
+    #[test]
+    fn a_reload_names_the_applied_and_the_waiting_sections() {
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
+        let (text, ok) = render(&Response::Reloaded {
+            applied: names(&["system", "camel"]),
+            restart: names(&["ui"]),
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "applied: system, camel\nat the next start of `lg serve`: ui"
+        );
+        let (text, _) = render(&Response::Reloaded {
+            applied: Vec::new(),
+            restart: Vec::new(),
+        });
+        assert_eq!(text, "the config changed nothing that runs");
+    }
+
+    #[test]
+    fn an_old_reload_answer_with_profile_names_still_decodes() {
+        let line = r#"{"kind":"reloaded","applied":[],"restart":[],"profile":["system"]}"#;
+        let answer: Response = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            answer,
+            Response::Reloaded {
+                applied: Vec::new(),
+                restart: Vec::new(),
+            }
+        );
+    }
 
     #[test]
     fn the_thread_ends_with_the_news_that_left_the_window() {

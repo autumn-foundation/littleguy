@@ -8,8 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-autumn-harvest = { version = "0.11.0", default-features = false }
-autumn-harvest-agent = { version = "0.11.0", default-features = false }
+autumn-harvest = { version = "0.12.0", default-features = false }
+autumn-harvest-agent = { version = "0.12.0", default-features = false }
 serde = { workspace = true }
 schemars = "1.2"
 serde_json = { workspace = true }

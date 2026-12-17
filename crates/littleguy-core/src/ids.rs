@@ -137,11 +137,8 @@ mod tests {
 
     fn ctx(run: &str, step: u32, call: &str) -> ToolContext {
         ToolContext {
-            run_id: autumn_harvest_agent::RunId::new(run),
-            call_id: call.to_owned(),
-            session_id: None,
             step,
-            workspace: None,
+            ..ToolContext::new(autumn_harvest_agent::RunId::new(run), call.to_owned())
         }
     }
 

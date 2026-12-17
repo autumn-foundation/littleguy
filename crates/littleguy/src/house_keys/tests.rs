@@ -329,6 +329,15 @@ token_env = "LG_TEST_HOOK_TOKEN"
 }
 
 #[test]
+fn import_seals_the_token_of_a_chatgpt_plan_relay() {
+    let (_dir, db) = db();
+    let shell = env(&[(KEY_VAR, &key(7)), ("LG_CHATGPT_PLAN_TOKEN", "relay")]);
+    run(KeysCommand::Import { names: Vec::new() }, &db, &shell, "").unwrap();
+    let keys = HouseKeys::load(&db, env(&[(KEY_VAR, &key(7))])).unwrap();
+    assert_eq!(keys.get("LG_CHATGPT_PLAN_TOKEN").as_deref(), Some("relay"));
+}
+
+#[test]
 fn a_named_import_of_an_unset_variable_seals_nothing() {
     let (_dir, db) = db();
     let shell = env(&[(KEY_VAR, &key(7)), ("OPENAI_API_KEY", "sk-o")]);

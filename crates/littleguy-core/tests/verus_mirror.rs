@@ -340,6 +340,14 @@ fn the_explore_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_projection_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/projection.rs",
+        "formal/verus/src/projection.rs",
+    )
+}
+
+#[test]
 fn the_find_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/find.rs",

@@ -1,0 +1,180 @@
+# ADR: Explore through a copy
+
+## Status
+
+Accepted, 2026-12-17. Mark asked for the engines of AletheiaDB that
+[ADR: explore the memory](explore-the-memory.md) left out. Roadmap entry
+[explore-through-a-copy](../roadmap/explore-through-a-copy.md).
+
+## Context
+
+`explore` runs five reads of AletheiaDB that stay in the scopes of the
+caller. The ADR before this one left out about 50 engines. Most of them
+failed one question: can the answer stay in the scopes of the caller?
+Many owners share one database. An engine that reads every node, or the
+whole vector index with a fixed `k`, reads the memory of other owners.
+
+The engines are already in AletheiaDB 0.4.0, the version that
+`autumn-plugin-aletheiadb` 0.5.0 links. No newer version changes them.
+So the work is to give an engine only the data of the caller.
+
+A survey read each engine left out and asked what it would take. Two
+groups came out of it:
+
+- About ten engines answer a question that an owner asks, once they
+  see only the memory of the caller: Cartographer, Polygraph, Prophet,
+  Ariadne, Wormhole, Aura, Thermos, Kairos, the drift math, and the
+  temporal diff with Narrative.
+- The rest do not answer such a question on this graph, or do not
+  compile in 0.4.0. Luna, Chimera, Alchemy, the merge and the detector
+  of Highlander, Fishing, Sybil, Synergy and Voyager are among them.
+  Mosaic and Wildfire are not compiled. Each was left out for its value
+  or its function, not because it writes.
+
+An engine that writes is no problem in itself. The assistant writes its
+memory already, through the `memory` tool and the engine rules
+(ADR 0047). A write from outside text waits for the owner or carries a
+tag, by the policy of [ADR: outside text is held apart](outside-text-is-held-apart.md).
+
+AletheiaDB can open a second database in the same process.
+`AletheiaDB::with_full_config` takes the folder of its write-ahead log.
+A trial measured a copy:
+
+- 50 000 nodes with no vector index take about half a second.
+- 10 000 nodes with an HNSW index take 3 to 9 seconds.
+- One commit holds at most about 1 024 entries of the log.
+- Valid time can be set on a write. Transaction time cannot.
+
+## Decision
+
+### 1. A copy
+
+An engine that reads the whole database runs on a copy: a throwaway
+AletheiaDB that holds only the nodes of one call
+(`littleguy_stores::aletheia::projection`).
+
+- The view picks the rows: the current nodes of the scopes of the
+  caller, or fewer. A row carries only the properties that the engine
+  reads. So a copy for k-means holds a label and a vector, and no text.
+- A copy holds at most the cap of its view. Past the cap the call is
+  refused whole, with a hint to ask with a topic or a smaller pool. It
+  is never cut short in silence (`littleguy_core::projection::admit`).
+- It writes in chunks of at most 1 000 writes, and checks a 60 second
+  deadline between chunks (`littleguy_core::projection::chunks`).
+- One copy is built at a time in the process, behind a semaphore. The
+  permit moves into the blocking task, so a cancelled call cannot let a
+  second copy start while the first still runs.
+- Its log lives in `<store>.copies/<pid>-<n>`, beside the store, and goes
+  away when the copy drops. The open of the store sweeps that folder, so
+  a killed daemon leaves nothing behind. A store in memory puts the log
+  in a temporary folder.
+- The ids of a copy start again at 1. `Copy::real` maps each one back,
+  and no answer shows an id of the copy. Each answer row passes `keep`
+  with `Window::Now` against the store, as every `explore` row does. A
+  node that ended while the copy ran is not in the answer.
+- A panic of an engine on the copy is a `Tool` error. The next call
+  builds a new copy.
+
+### 2. `themes`
+
+The first view on a copy is `themes`: the main themes of the memory,
+through `Cartographer::analyze`.
+
+- It takes an optional `topic`, a `count` of 2 to 8 themes (4 by
+  default), a `pool` of 10 to 2 000 nodes (300 by default), and a
+  `limit` of 1 to 10 members per theme (3 by default).
+- With no topic, the pool is the newest current nodes of each kind in
+  the scopes of the caller, read by the scope index of the store. The
+  answer gives `total`, the count of all such nodes, and `sampled` when
+  the pool held fewer.
+- With a topic, the pool is the current nodes nearest to it, as
+  `recall` finds them. The answer gives no `total`.
+- Only finite vectors of the size of the store reach the copy. k-means
+  sizes its sums by the first vector, so a longer one would panic.
+- Each theme lists its members closest to its centre first, by
+  `closeness`, with its `size` and the members past the limit. The
+  largest theme comes first. An empty theme is left out.
+- k-means reads the pool up to 100 times per theme. The cap of the pool
+  bounds the cost of a call.
+
+### 3. The views that come next
+
+Each is its own PR, on the same copy:
+
+| View | Engine | The question |
+|---|---|---|
+| `audit` | Polygraph | Which facts contradict each other? |
+| `related` | Prophet | Which entities are likely linked, but have no fact between them? |
+| `drift` | Aura, Thermos, Kairos, the drift math | How has a topic moved over time? |
+| `changes` | the temporal diff and Narrative | What changed in the memory between two times? |
+| `trail` | Ariadne | How does one topic lead to another? |
+| `unlinked` | Wormhole | Which memories are close in meaning, but far apart in the graph? |
+
+- A view that finds something to fix, such as `audit` or `duplicates`,
+  answers with a suggested `memory` op. The assistant sends it with the
+  `memory` tool. So the engine rules and the held writes apply as to any
+  other write. No view writes the store itself, and no view adds an
+  approval of its own.
+- The history views copy each version with its valid time from
+  `added_ms` and `ended_ms`. They get their own feature,
+  `explore-history`, since a version history costs more to copy.
+- A cache of copies comes last, once a view shows that a copy costs too
+  much to build for each call.
+
+### 4. A kernel and its proof
+
+`littleguy_core::projection` holds the integer rules of a copy, and
+`formal/verus/src/projection.rs` proves them:
+
+- `admit`: a copy is built only when its rows fit the cap.
+- `next_end`: each chunk is not empty, holds at most the chunk size, and
+  stops at the end. The lemma `lemma_chunks_reach_the_end` shows that
+  the chunks reach the last row.
+
+### 5. A feature
+
+`explore-copy` holds the views on a copy, on by default (ADR 0026). It
+needs `explore`. A build without it offers no `themes` view, adds no
+`count` key to the schema of the tool, and sweeps no folder of copies.
+
+## Consequences
+
+- The assistant can ask what its memory is mostly about, over all of it
+  or near a topic.
+- A `themes` call reads up to 2 000 vectors and builds a copy of them,
+  under a second on the trial. A second call waits for the first copy.
+- A store on disk gets a sibling folder, `<store>.copies`, that is empty
+  between calls.
+- The plan for the rest of the engines is one view per PR, each on the
+  same copy.
+
+## Planning
+
+### Brainstorm
+
+1. Filter the output of each engine after it reads the whole store.
+2. Copy the math of each engine into littleguy.
+3. Run each engine on a throwaway copy of the scopes of the caller.
+   (Chosen.)
+4. One database per owner.
+5. Wait for a version of AletheiaDB with a scope filter in each engine.
+
+Idea 1 fills the answer of a small scope with other scopes, and reads
+their text. Idea 2 drops the engines that Mark asked for. Idea 4 moves
+every store of every owner, for a read. Idea 5 waits on work that no one
+has planned.
+
+### Reverse brainstorm
+
+| Risk | Counter |
+|---|---|
+| A copy holds a node of another scope. | The rows come from the scope index of the store, or from `nearest`, which passes `keep`. A test writes two scopes and asks each. |
+| An answer shows an ended version. | The pool skips a node with `ended_ms`, and each row passes `keep` again after the engine. A test replaces a fact. |
+| An answer shows an id of the copy. | `Copy::real` maps each id back. A row with no map is dropped. |
+| A copy grows past memory. | The cap refuses it whole, before it starts. |
+| Two copies at once double the cost. | One semaphore for the process. The permit lives in the blocking task. |
+| A commit holds too many entries. | Chunks of at most 1 000, proved to cover each row once. |
+| A copy runs past its time. | The deadline is checked between chunks, and after the build. |
+| A killed daemon leaves a log behind. | The open of the store sweeps `<store>.copies`. |
+| A vector of the wrong size panics k-means. | The pool takes only finite vectors of the size of the store. |
+| An engine panics. | The blocking task turns it into a `Tool` error, and the next call builds a new copy. |

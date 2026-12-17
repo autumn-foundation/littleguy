@@ -12,6 +12,8 @@
 //! - `typical`: the core and the outliers of a topic (Archetype).
 //! - `stale`: how long a fact lasts, and the oldest current facts (the
 //!   Kaplan-Meier half-life).
+//! - `themes`: the main themes of the memory, by k-means (Cartographer on
+//!   a copy of the memory of the owner, ADR `explore-through-a-copy`).
 //!
 //! Each view shows current nodes of the scopes of the owner only. A fact
 //! or an episode can hold what a page said, so the tool carries the
@@ -29,6 +31,8 @@ use littleguy_stores::aletheia::explore::{
     DEFAULT_ROWS, Duplicates, MAX_ROWS, Pair, Shape, Stale, Staleness, Thread, Threaded, Typical,
     duplicates_limits, thread_limits, typical_limits,
 };
+#[cfg(feature = "explore-copy")]
+use littleguy_stores::aletheia::explore::{Map, Themes, themes_limits};
 use littleguy_stores::aletheia::{AletheiaStores, Recalled};
 use serde_json::{Value, json};
 
@@ -40,6 +44,8 @@ pub const VIEWS: &[&str] = &[
     "duplicates",
     "typical",
     "stale",
+    #[cfg(feature = "explore-copy")]
+    "themes",
 ];
 
 fn refuse(message: impl Into<String>) -> AgentError {
@@ -60,6 +66,9 @@ pub enum View {
     Typical(Typical),
     /// How long a fact lasts.
     Stale(Stale),
+    /// The main themes of the memory.
+    #[cfg(feature = "explore-copy")]
+    Themes(Themes),
 }
 
 /// The whole number at `key`, held in `low..=high`, or `default` when the
@@ -127,6 +136,42 @@ fn maybe_words(input: &Value, key: &str) -> Result<Option<String>, AgentError> {
         Value::String(words) if !words.trim().is_empty() => Ok(Some(words.clone())),
         _ => Err(refuse(format!("`{key}` must hold words"))),
     }
+}
+
+/// The `themes` view that `input` asks for, in `scopes`.
+#[cfg(feature = "explore-copy")]
+fn themes(input: &Value, scopes: littleguy_stores::aletheia::Recall) -> Result<View, AgentError> {
+    Ok(View::Themes(Themes {
+        scopes,
+        topic: maybe_words(input, "topic")?,
+        count: count(
+            input,
+            "count",
+            (
+                themes_limits::MIN_COUNT,
+                themes_limits::MAX_COUNT,
+                themes_limits::DEFAULT_COUNT,
+            ),
+        )?,
+        pool: count(
+            input,
+            "pool",
+            (
+                themes_limits::MIN_POOL,
+                themes_limits::MAX_POOL,
+                themes_limits::DEFAULT_POOL,
+            ),
+        )?,
+        limit: count(
+            input,
+            "limit",
+            (
+                1,
+                themes_limits::MAX_MEMBERS,
+                themes_limits::DEFAULT_MEMBERS,
+            ),
+        )?,
+    }))
 }
 
 /// The view that `input` asks for, in the memory of `scope`, at `now_ms`.
@@ -206,6 +251,8 @@ pub fn parse(input: &Value, scope: &MemoryScope, now_ms: i64) -> Result<View, Ag
             limit: count(input, "limit", rows)?,
             now_ms,
         })),
+        #[cfg(feature = "explore-copy")]
+        "themes" => themes(input, scopes),
         other => Err(refuse(format!(
             "`view` is one of {}, not `{other}`",
             VIEWS
@@ -330,6 +377,30 @@ pub fn stale_reply(found: &Staleness) -> Value {
     })
 }
 
+/// The reply for the themes of the memory.
+#[cfg(feature = "explore-copy")]
+#[must_use]
+pub fn themes_reply(map: &Map) -> Value {
+    let themes: Vec<Value> = map
+        .themes
+        .iter()
+        .map(|theme| {
+            json!({
+                "size": theme.size,
+                "members": theme.members.iter().map(|hit| row_as(hit, Some("closeness"))).collect::<Vec<_>>(),
+                "more": theme.more,
+            })
+        })
+        .collect();
+    json!({
+        "view": "themes",
+        "themes": themes,
+        "pool": map.pool,
+        "total": map.total,
+        "sampled": map.total.is_some_and(|total| total > map.pool),
+    })
+}
+
 /// Runs `view` on `stores` and gives the reply.
 ///
 /// # Errors
@@ -346,6 +417,8 @@ pub async fn run(stores: &AletheiaStores, view: &View) -> Result<Value, AgentErr
         }
         View::Typical(typical) => typical_reply(&stores.typical(typical).await?),
         View::Stale(stale) => stale_reply(&stores.stale(stale).await?),
+        #[cfg(feature = "explore-copy")]
+        View::Themes(themes) => themes_reply(&stores.themes(themes).await?),
     })
 }
 
@@ -376,7 +449,62 @@ fn description() -> String {
          you change or drop it (`half_life_days`), and your oldest current facts with the chance \
          that a fact of that age still stands.",
     );
+    if cfg!(feature = "explore-copy") {
+        text.push_str(
+            " `themes` groups your newest entries, or those near an optional `topic`, into \
+             `count` themes: each theme lists its `members` closest to its centre first, by \
+             `closeness`, with its `size`; `sampled: true` means the `pool` held only your newest \
+             `pool` of `total` entries.",
+        );
+    }
     text
+}
+
+/// The largest `pool` of any view of this build.
+const fn max_pool() -> u64 {
+    #[cfg(feature = "explore-copy")]
+    {
+        themes_limits::MAX_POOL
+    }
+    #[cfg(not(feature = "explore-copy"))]
+    {
+        typical_limits::MAX_POOL
+    }
+}
+
+/// The input schema of the tool, with the keys of the views of this build.
+fn schema() -> Value {
+    #[cfg_attr(
+        not(feature = "explore-copy"),
+        expect(unused_mut, reason = "only `themes` adds a key")
+    )]
+    let mut schema = json!({
+        "type": "object",
+        "properties": {
+            "view": {"type": "string", "enum": VIEWS, "description": "What to look at."},
+            "topic": {"type": "string", "description": "The topic, in your own words. Needed by `thread` and `typical`."},
+            "entity": {"type": "string", "description": "The name for `about`."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ROWS, "description": "The most rows of each list. Default 10, and 3 for `typical` and `themes`."},
+            "depth": {"type": "integer", "minimum": thread_limits::MIN_DEPTH, "maximum": thread_limits::MAX_DEPTH, "description": "`thread`: the most hops. Default 3."},
+            "threshold": {"type": "number", "minimum": 0, "maximum": 1, "description": "`thread`: how close a node stays on the topic, default 0.5. `duplicates`: how close two facts are, default 0.92."},
+            "pool": {"type": "integer", "minimum": typical_limits::MIN_POOL, "maximum": max_pool(), "description": "`typical`: the nodes to shape. Default 20."},
+        },
+        "required": ["view"],
+    });
+    #[cfg(feature = "explore-copy")]
+    {
+        schema["properties"]["count"] = json!({
+            "type": "integer",
+            "minimum": themes_limits::MIN_COUNT,
+            "maximum": themes_limits::MAX_COUNT,
+            "description": "`themes`: the most themes. Default 4.",
+        });
+        schema["properties"]["pool"]["description"] = json!(
+            "`typical`: the nodes to shape, at most 50, default 20. `themes`: the entries to \
+             group, from 10, default 300."
+        );
+    }
+    schema
 }
 
 /// The `explore` tool over `stores`, for the assistant of `owner`. Each
@@ -389,35 +517,18 @@ pub fn tool(
 ) -> Arc<dyn Tool> {
     let stores = Arc::clone(stores);
     let scope = crate::recall::scope_of(owner);
-    FnTool::new(
-        "explore",
-        description(),
-        json!({
-            "type": "object",
-            "properties": {
-                "view": {"type": "string", "enum": VIEWS, "description": "What to look at."},
-                "topic": {"type": "string", "description": "The topic, in your own words. Needed by `thread` and `typical`."},
-                "entity": {"type": "string", "description": "The name for `about`."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ROWS, "description": "The most rows of each list. Default 10, and 3 for `typical`."},
-                "depth": {"type": "integer", "minimum": thread_limits::MIN_DEPTH, "maximum": thread_limits::MAX_DEPTH, "description": "`thread`: the most hops. Default 3."},
-                "threshold": {"type": "number", "minimum": 0, "maximum": 1, "description": "`thread`: how close a node stays on the topic, default 0.5. `duplicates`: how close two facts are, default 0.92."},
-                "pool": {"type": "integer", "minimum": typical_limits::MIN_POOL, "maximum": typical_limits::MAX_POOL, "description": "`typical`: the nodes to shape. Default 20."},
-            },
-            "required": ["view"],
-        }),
-        move |input| {
-            let stores = Arc::clone(&stores);
-            let scope = scope.clone();
-            let refresh = refresh.clone();
-            async move {
-                let view = parse(&input, &scope, now_ms())?;
-                if let Some(refresh) = &refresh {
-                    refresh.refresh().await;
-                }
-                run(&stores, &view).await
+    FnTool::new("explore", description(), schema(), move |input| {
+        let stores = Arc::clone(&stores);
+        let scope = scope.clone();
+        let refresh = refresh.clone();
+        async move {
+            let view = parse(&input, &scope, now_ms())?;
+            if let Some(refresh) = &refresh {
+                refresh.refresh().await;
             }
-        },
-    )
+            run(&stores, &view).await
+        }
+    })
     .effect(ToolEffect::ReadOnly)
     .label(labels::UNTRUSTED_INPUT)
     .shared()

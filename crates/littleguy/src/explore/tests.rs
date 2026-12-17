@@ -100,6 +100,79 @@ fn the_views_follow_the_build() {
         description().contains("`about`"),
         cfg!(feature = "entity-graph")
     );
+    assert_eq!(
+        VIEWS.contains(&"themes"),
+        cfg!(feature = "explore-copy"),
+        "{VIEWS:?}"
+    );
+    assert_eq!(
+        description().contains("`themes`"),
+        cfg!(feature = "explore-copy")
+    );
+    assert_eq!(
+        schema()["properties"]["count"].is_object(),
+        cfg!(feature = "explore-copy")
+    );
+}
+
+#[cfg(feature = "explore-copy")]
+#[test]
+fn themes_parses_with_its_defaults_and_holds_each_value_in_range() {
+    let View::Themes(themes) = view(&json!({"view": "themes"})) else {
+        panic!("themes");
+    };
+    assert_eq!(themes.topic, None);
+    assert_eq!((themes.count, themes.pool, themes.limit), (4, 300, 3));
+    assert_eq!(themes.scopes.facts.as_str(), "agent:assistant/mark");
+    let View::Themes(themes) = view(&json!({
+        "view": "themes", "topic": "tea", "count": 99, "pool": 1, "limit": 500,
+    })) else {
+        panic!("themes");
+    };
+    assert_eq!(themes.topic.as_deref(), Some("tea"));
+    assert_eq!((themes.count, themes.pool, themes.limit), (8, 10, 10));
+    let View::Themes(themes) = view(&json!({"view": "themes", "count": 1, "pool": 9_999})) else {
+        panic!("themes");
+    };
+    assert_eq!((themes.count, themes.pool), (2, 2000));
+    for input in [
+        json!({"view": "themes", "topic": " "}),
+        json!({"view": "themes", "count": "four"}),
+        json!({"view": "themes", "pool": 0}),
+    ] {
+        let error = parse(&input, &scope(), NOW).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Tool, "{input}");
+    }
+}
+
+#[cfg(feature = "explore-copy")]
+#[test]
+fn a_themes_reply_names_the_closeness_and_whether_the_pool_was_sampled() {
+    use littleguy_stores::aletheia::explore::Theme;
+    let map = Map {
+        themes: vec![Theme {
+            members: vec![hit("tea", 0.97)],
+            size: 3,
+            more: 2,
+        }],
+        pool: 3,
+        total: Some(40),
+    };
+    let reply = themes_reply(&map);
+    assert_eq!(reply["view"], json!("themes"));
+    assert_eq!(reply["themes"][0]["size"], json!(3));
+    assert_eq!(reply["themes"][0]["more"], json!(2));
+    assert_eq!(reply["themes"][0]["members"][0]["text"], json!("tea"));
+    assert!(reply["themes"][0]["members"][0]["closeness"].is_number());
+    assert!(reply["themes"][0]["members"][0].get("score").is_none());
+    assert_eq!(
+        (reply["pool"].clone(), reply["total"].clone()),
+        (json!(3), json!(40))
+    );
+    assert_eq!(reply["sampled"], json!(true));
+    let by_topic = themes_reply(&Map { total: None, ..map });
+    assert_eq!(by_topic["total"], Value::Null);
+    assert_eq!(by_topic["sampled"], json!(false));
 }
 
 #[cfg(feature = "entity-graph")]
@@ -272,4 +345,20 @@ async fn the_tool_reads_only_and_finds_two_facts_that_say_the_same_thing() {
         .unwrap();
     assert_eq!(stale["observations"], json!(3));
     assert_eq!(stale["insufficient_data"], json!(true));
+    #[cfg(feature = "explore-copy")]
+    {
+        let themes = run(&stores, &view(&json!({"view": "themes", "count": 2})))
+            .await
+            .unwrap();
+        assert_eq!(themes["pool"], json!(3), "{themes}");
+        assert_eq!(themes["total"], json!(3), "{themes}");
+        assert_eq!(themes["sampled"], json!(false), "{themes}");
+        let sizes: u64 = themes["themes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|theme| theme["size"].as_u64())
+            .sum();
+        assert_eq!(sizes, 3, "{themes}");
+    }
 }

@@ -219,9 +219,16 @@ enum Command {
     /// Connect a local `ChatGPT` plan in your browser.
     #[cfg(all(unix, feature = "chatgpt-plan"))]
     ChatgptLogin,
-    /// List models available through the connected `ChatGPT` plan.
+    /// List models available through the connected `ChatGPT` plan. With
+    /// `LG_CHATGPT_PLAN_TOKEN` and `LG_BASE_URL` set, ask the relay that
+    /// holds the plan, such as zerg.
     #[cfg(all(unix, feature = "chatgpt-plan"))]
     ChatgptModels,
+    /// Print the connected `ChatGPT` plan grant as one line of JSON, for
+    /// the Model keys page of zerg, and forget it on this host. Only one
+    /// holder may refresh a grant, so the grant leaves this host.
+    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    ChatgptExport,
     /// Run the daemon.
     Serve(ServeArgs),
     /// Send one message and print the answer.
@@ -1272,7 +1279,7 @@ fn build_bare_model(
         );
     }
     Ok(match args.model {
-        ModelChoice::ChatgptPlan => chatgpt_plan_model(args)?,
+        ModelChoice::ChatgptPlan => chatgpt_plan_model(args, &key)?,
         ModelChoice::Offline => Arc::new(
             args.offline_call_log
                 .clone()
@@ -1346,24 +1353,52 @@ fn build_bare_model(
     })
 }
 
+/// The plan model. With `--base-url`, a relay such as zerg holds the
+/// grant, and `lg` sends it the token in `LG_CHATGPT_PLAN_TOKEN`. Without
+/// one, `lg` uses the session of `lg chatgpt-login` on this host.
 #[cfg(all(unix, feature = "chatgpt-plan"))]
-fn chatgpt_plan_model(args: &ServeArgs) -> Result<Arc<dyn AgentModel>> {
-    use littleguy_models::chatgpt_plan::{PlanModel, Session};
-    if args.base_url.is_some() {
-        anyhow::bail!("--model chatgpt-plan always uses the OpenAI Responses endpoint");
-    }
+fn chatgpt_plan_model(
+    args: &ServeArgs,
+    key: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<dyn AgentModel>> {
+    use littleguy_models::chatgpt_plan::PlanModel;
     let name = args
         .model_name
         .as_deref()
         .filter(|name| !name.trim().is_empty())
         .context("--model chatgpt-plan needs --model-name; see lg chatgpt-models")?;
-    let session = Session::local()?;
-    session.require_connection()?;
-    Ok(Arc::new(PlanModel::new(session, name)))
+    let grant = plan_grant(args.base_url.as_deref(), key)?;
+    grant.require_connection()?;
+    Ok(Arc::new(PlanModel::new(grant, name)))
+}
+
+/// The plan grant: a relay at `base` when one is named, else the local
+/// session.
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+fn plan_grant(
+    base: Option<&str>,
+    key: &dyn Fn(&str) -> Option<String>,
+) -> Result<littleguy_models::chatgpt_plan::Grant> {
+    use littleguy_models::chatgpt_plan::{Grant, RELAY_TOKEN_VAR, Session};
+    let Some(base) = base else {
+        return Ok(Grant::Local(Session::local()?));
+    };
+    let token = key(RELAY_TOKEN_VAR)
+        .filter(|token| !token.trim().is_empty())
+        .with_context(|| {
+            format!(
+                "--model chatgpt-plan with a base URL calls a relay that holds the plan, such \
+                 as zerg: set {RELAY_TOKEN_VAR}"
+            )
+        })?;
+    Ok(Grant::relay(base, &token)?)
 }
 
 #[cfg(not(all(unix, feature = "chatgpt-plan")))]
-fn chatgpt_plan_model(_args: &ServeArgs) -> Result<Arc<dyn AgentModel>> {
+fn chatgpt_plan_model(
+    _args: &ServeArgs,
+    _key: &dyn Fn(&str) -> Option<String>,
+) -> Result<Arc<dyn AgentModel>> {
     anyhow::bail!("--model chatgpt-plan requires the chatgpt-plan feature on Unix")
 }
 
@@ -2958,10 +2993,31 @@ async fn run(cli: Cli) -> Result<bool> {
         }
         #[cfg(all(unix, feature = "chatgpt-plan"))]
         Command::ChatgptModels => {
-            use littleguy_models::chatgpt_plan::{Session, models};
-            for slug in Box::pin(models(&Session::local()?)).await? {
+            use littleguy_models::chatgpt_plan::{RELAY_TOKEN_VAR, models};
+            let var = |name: &str| std::env::var(name).ok();
+            // A relay token says that a relay holds the plan. Without one,
+            // the local session answers.
+            let base = var(RELAY_TOKEN_VAR)
+                .filter(|token| !token.trim().is_empty())
+                .and_then(|_| var("LG_BASE_URL"));
+            let grant = plan_grant(base.as_deref(), &var)?;
+            for slug in Box::pin(models(&grant)).await? {
                 println!("{slug}");
             }
+            return Ok(true);
+        }
+        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        Command::ChatgptExport => {
+            use std::io::Write as _;
+            littleguy_models::chatgpt_plan::Session::local()?.hand_off(|text| {
+                let mut out = std::io::stdout().lock();
+                writeln!(out, "{text}")?;
+                out.flush()
+            })?;
+            eprintln!(
+                "Paste the line above into the ChatGPT plan field of the Model keys page of \
+                 zerg. This host no longer holds the grant."
+            );
             return Ok(true);
         }
         Command::Run(args) => return Box::pin(one_shot::run(args, &env)).await,
@@ -2986,7 +3042,7 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         // The task ran above, before the socket.
         Command::Run(_) => anyhow::bail!("lg run takes no socket"),
         #[cfg(all(unix, feature = "chatgpt-plan"))]
-        Command::ChatgptLogin | Command::ChatgptModels => {
+        Command::ChatgptLogin | Command::ChatgptModels | Command::ChatgptExport => {
             anyhow::bail!("ChatGPT plan commands take no socket")
         }
         Command::Serve(args) => Box::pin(serve(socket, args, env)).await.map(|()| true),
@@ -3842,6 +3898,45 @@ mod tests {
     fn the_old_claude_model_flag_still_works() {
         let args = serve_args(&["lg", "serve", "--claude-model", "x"]);
         assert_eq!(args.model_name.as_deref(), Some("x"));
+    }
+
+    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    #[test]
+    fn a_chatgpt_plan_with_a_base_url_calls_the_relay_with_its_token() {
+        let db = Path::new("/d/lg.db");
+        let args = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "chatgpt-plan",
+            "--model-name",
+            "gpt-plan",
+            "--base-url",
+            "https://zerg.example.com/llm/chatgpt-plan/v1",
+        ]);
+        let token = |var: &str| (var == "LG_CHATGPT_PLAN_TOKEN").then(|| String::from("mcp"));
+        let model = build_model(&args, db, token).unwrap();
+        assert_eq!(model.model_id(), Some("chatgpt-plan:gpt-plan"));
+        // A model key is not the relay token, and a plan never falls back
+        // to an API key.
+        let keys = |var: &str| (var == "OPENAI_API_KEY").then(|| String::from("sk"));
+        let error = build_model(&args, db, keys).err().unwrap();
+        assert!(
+            error.to_string().contains("LG_CHATGPT_PLAN_TOKEN"),
+            "{error}"
+        );
+        let blank = |_: &str| Some(String::from(" "));
+        assert!(build_model(&args, db, blank).is_err());
+        let nameless = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "chatgpt-plan",
+            "--base-url",
+            "https://zerg.example.com/llm/chatgpt-plan/v1",
+        ]);
+        let error = build_model(&nameless, db, token).err().unwrap();
+        assert!(error.to_string().contains("--model-name"), "{error}");
     }
 
     #[cfg(feature = "openai")]

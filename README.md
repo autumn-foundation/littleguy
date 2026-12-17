@@ -95,6 +95,12 @@ lg run --model chatgpt-plan --model-name <model-slug> "Reply with exactly: plan 
 This opt-in route uses your eligible ChatGPT plan allowance and does not
 fall back to a paid key. See the [standalone preview notes](docs/proposals/chatgpt-plan.md).
 
+On a zerg fleet, sign in once, then run `lg chatgpt-export` and paste the
+line that it prints on the Model keys page of zerg. That host forgets the
+grant, zerg refreshes it, and every agent of yours with
+`provider = "chatgpt-plan"` uses it through zerg
+([ADR](docs/adr/the-chatgpt-plan-through-a-relay.md)).
+
 ## Build features
 
 Each integration is a cargo feature, so a build carries only the crates it
@@ -529,11 +535,13 @@ Each call picks one `view`, and each view runs an engine of AletheiaDB:
 | `duplicates` | The filtered vector search | Which current facts say the same thing twice |
 | `typical` | Archetype | The `core` and the `outliers` of a `topic` |
 | `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
+| `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |
 
 ```text
 explore {"view": "thread", "topic": "the trip to Lisbon"}
 explore {"view": "about", "entity": "zerg", "topic": "deploys"}
 explore {"view": "duplicates"}
+explore {"view": "themes", "count": 5}
 ```
 
 It only reads, and it shows current entries of your own memory only. A
@@ -542,7 +550,15 @@ another tenant never takes a place. The `explore` feature holds it, on by
 default. It needs `aletheia` and turns on the `semantic-search` and
 `semantic-characterization` cohorts. The `about` view needs
 `entity-graph`. [ADR: explore the memory](docs/adr/explore-the-memory.md)
-explains which engines fit and why the others wait.
+explains which engines fit.
+
+Some engines read every node of their database. They run on a copy: a
+throwaway AletheiaDB that holds only the current nodes of the owner, and
+that goes away when the call ends. A copy holds at most the cap of its
+view, and past the cap the call is refused whole. The `explore-copy`
+feature holds these views, on by default.
+[ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
+explains the copy and the views that come next.
 
 ## Morning brief
 
@@ -2217,8 +2233,8 @@ it tells where a model key goes.
 
 ### House keys
 
-A house key is a secret that littleguy sends itself: a model key,
-`LG_BRAVE_API_KEY`, a Discord or Slack token, or a variable that the
+A house key is a secret that littleguy sends itself: a model key, the
+relay token `LG_CHATGPT_PLAN_TOKEN`, `LG_BRAVE_API_KEY`, a Discord or Slack token, or a variable that the
 config names (`token_env`, `client_secret_env`, `bearer_env`, the `env` of
 an MCP server). Each one can live in the environment, as above. Or the key
 ring of `LG_SAN_MATEO_KEY` seals it into `house-keys.json` next to

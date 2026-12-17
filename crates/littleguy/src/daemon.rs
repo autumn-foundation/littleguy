@@ -8037,7 +8037,9 @@ mod tests {
                 let facts: Vec<serde_json::Value> = user
                     .lines()
                     .filter(|line| line.contains("tea"))
-                    .filter_map(|line| line.split("id=\"").nth(1)?.split('"').next())
+                    // Engine 0.12 lists the facts of the block first, each
+                    // with an id of its own. Only an episode is a source.
+                    .filter_map(|line| line.split("<episode id=\"").nth(1)?.split('"').next())
                     .map(|id| {
                         serde_json::json!({
                             "subject": "mark", "relation": "likes", "object": "tea",
@@ -8474,8 +8476,10 @@ mod tests {
                         passes.push(user.clone());
                         passes.len()
                     };
+                    // The facts of the block come first, with ids of their
+                    // own. The source is the episode.
                     let id = user
-                        .split("id=\"")
+                        .split("<episode id=\"")
                         .nth(1)
                         .and_then(|rest| rest.split('"').next())
                         .unwrap_or_default()

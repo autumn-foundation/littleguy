@@ -68,23 +68,23 @@ oauth = ["dep:async-trait", "dep:chrono", "dep:san-mateo", "dep:san-mateo-sqlite
 
 [dependencies]
 async-trait = { version = "0.1", optional = true }
-autumn-harvest-agent = { version = "0.11.0", default-features = false }
+autumn-harvest-agent = { version = "0.12.0", default-features = false }
 autumn-plugin-aletheiadb = { workspace = true, optional = true }
 chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "serde", "std"] }
 littleguy-core = { workspace = true, optional = true }
 rustix = { workspace = true, optional = true, features = ["fs"] }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true }
-rusqlite = { version = "0.42", features = ["bundled", "trace"] }
-san-mateo = { version = "0.2", optional = true }
-san-mateo-sqlite = { version = "0.3", optional = true }
+rusqlite = { version = "0.43", features = ["bundled", "trace"] }
+san-mateo = { version = "0.3", optional = true }
+san-mateo-sqlite = { version = "0.5", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { version = "1", optional = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
-san-mateo = { version = "0.2", features = ["test-support"] }
+san-mateo = { version = "0.3", features = ["test-support"] }
 autumn-harvest-sqlite = { workspace = true }
 littleguy-core = { workspace = true }
 tokio = { workspace = true }

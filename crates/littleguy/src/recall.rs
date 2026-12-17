@@ -944,13 +944,10 @@ mod tests {
 
     /// The context of one tool call in a test.
     fn context() -> autumn_harvest_agent::ToolContext {
-        autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("r"),
-            call_id: String::from("c"),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        }
+        autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("r"),
+            String::from("c"),
+        )
     }
 
     /// The stores after the edits of `ops`, in order.

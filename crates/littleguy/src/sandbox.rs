@@ -647,6 +647,7 @@ fn process(files: &SandboxFiles) -> Result<Arc<dyn Backend>> {
                 .map(std::path::PathBuf::from)
                 .chain(read_only.iter().cloned())
                 .collect(),
+            read_write: Vec::new(),
         },
     };
     Ok(Arc::new(

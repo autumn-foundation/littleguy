@@ -39,13 +39,7 @@ fn rig() -> Rig {
 }
 
 fn ctx(call: &str) -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("r"),
-        call_id: call.to_owned(),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("r"), call.to_owned())
 }
 
 impl Rig {

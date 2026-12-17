@@ -1175,9 +1175,11 @@ impl SqliteStores {
                 )
                 .optional()?;
             match stored {
-                // An edit fails only by the rules of `apply_op`, and each such
-                // error is a `Tool` error.
-                Some(Some(message)) => Ok(Err(AgentError::new(ErrorKind::Tool, message))),
+                // An edit fails only by the rules of `apply_op`, so each stored
+                // error is a refusal. Engine 0.12 gives a refusal the kind
+                // `Refused` (autumn-harvest #3012). A row of an older build holds
+                // a refusal too, so it replays as `Refused` as well.
+                Some(Some(message)) => Ok(Err(AgentError::refused(message))),
                 Some(None) => Ok(current(&blocks, op)),
                 None => {
                     let result = autumn_harvest_agent::memory::apply_to(&mut blocks, op, labels);
@@ -1356,9 +1358,7 @@ fn current(blocks: &[MemoryBlock], op: &MemoryOp) -> Result<MemoryBlock, AgentEr
         .iter()
         .find(|block| block.label == op.block())
         .cloned()
-        .ok_or_else(|| {
-            AgentError::new(ErrorKind::Tool, format!("no memory block {:?}", op.block()))
-        })
+        .ok_or_else(|| AgentError::refused(format!("no memory block {:?}", op.block())))
 }
 
 fn load_log(conn: &Connection, scope: &MemoryScope) -> Result<EpisodeLog, Failure> {

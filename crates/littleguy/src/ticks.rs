@@ -798,17 +798,11 @@ mod tests {
         Arc<crate::guard::Preapproved>,
         Arc<crate::guard::Colleague>,
     ) {
-        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
         let preapproved = Arc::new(crate::guard::Preapproved::default());
         let colleague = Arc::new(crate::guard::Colleague::default());
-        let gate = crate::guard::ApprovalGate::new(
-            stores,
-            code,
-            crate::guard::Always::default(),
-            &autumn_harvest_agent::flow::FlowRules::new(),
-        )
-        .with_colleague(Arc::clone(&colleague))
-        .with_preapproved(Arc::clone(&preapproved));
+        let gate = crate::guard::ApprovalGate::new(code, crate::guard::Always::default())
+            .with_colleague(Arc::clone(&colleague))
+            .with_preapproved(Arc::clone(&preapproved));
         (gate, preapproved, colleague)
     }
 

@@ -816,6 +816,11 @@ enum Notes {
 /// the id of its fifth newest note, and reads its notes from that id up,
 /// through the index on the owner and the id. So it reads the notes that
 /// it answers, and no older ones.
+///
+/// The statement has no `ORDER BY`. SQLite cannot know the order of the
+/// rows of `json_each`, so an order on the owner and the id sorts every
+/// row in a temporary B-tree. Each owner keeps its own list here, so the
+/// read orders the few notes of each owner by id instead.
 fn newest_notes(
     conn: &rusqlite::Connection,
     notes: Notes,
@@ -831,24 +836,29 @@ fn newest_notes(
         Notes::Idea => ("idea_notes", "idea"),
     };
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT n.{column}, n.at_ms, n.text \
+        "SELECT n.{column}, n.id, n.at_ms, n.text \
          FROM json_each(?1) AS j CROSS JOIN {table} AS n \
          WHERE n.{column} = j.value \
          AND n.id >= coalesce((SELECT m.id FROM {table} AS m WHERE m.{column} = j.value \
-                               ORDER BY m.id DESC LIMIT 1 OFFSET ?2 - 1), 0) \
-         ORDER BY n.{column}, n.id"
+                               ORDER BY m.id DESC LIMIT 1 OFFSET ?2 - 1), 0)"
     ))?;
     let array = serde_json::to_string(&owners)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let mut rows = statement.query(params![array, LISTED_NOTES])?;
+    let mut read: std::collections::HashMap<i64, Vec<(i64, Note)>> =
+        std::collections::HashMap::with_capacity(owners.len());
     while let Some(row) = rows.next()? {
-        found
-            .entry(row.get::<_, i64>(0)?)
-            .or_insert_with(Vec::new)
-            .push(Note {
-                at_ms: row.get(1)?,
-                text: row.get(2)?,
-            });
+        read.entry(row.get::<_, i64>(0)?).or_default().push((
+            row.get(1)?,
+            Note {
+                at_ms: row.get(2)?,
+                text: row.get(3)?,
+            },
+        ));
+    }
+    for (owner, mut notes) in read {
+        notes.sort_unstable_by_key(|(id, _)| *id);
+        found.insert(owner, notes.into_iter().map(|(_, note)| note).collect());
     }
     Ok(found)
 }

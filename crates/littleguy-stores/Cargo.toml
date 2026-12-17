@@ -132,5 +132,9 @@ required-features = ["plans"]
 name = "current_plans_skip_the_answered"
 required-features = ["plans"]
 
+[[test]]
+name = "plans_notes_sort_nothing"
+required-features = ["plans"]
+
 [lints]
 workspace = true

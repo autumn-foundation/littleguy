@@ -45,7 +45,6 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument as _;
 
 use crate::approvals::Requester;
-use crate::brief::BriefDelivery;
 use crate::camel::Camel;
 use crate::chats::Chats;
 #[cfg(feature = "oauth")]
@@ -499,8 +498,9 @@ fn notes_of(
 
 /// The harness of the assistant. With `memory`, the assistant keeps notes
 /// and an episode log in that store. `db` is the database that the
-/// consolidation dispatcher reads. With `brief`, the delivery sends the
-/// answer of each heartbeat tick to the owner. The daemon arms each tick.
+/// consolidation dispatcher reads. `delivery` keeps the engine notice of
+/// each call that waits, and with a brief it sends the answer of each
+/// heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
 /// approval gate. Each run that `holds` holds may only read (ADR 0054),
@@ -519,7 +519,7 @@ pub fn harness(
     config: &Config,
     models: &crate::batch::Models,
     memory: Option<(crate::memory::Stores, &Path)>,
-    brief: Option<Arc<BriefDelivery>>,
+    delivery: crate::notices::Notices,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
     holds: crate::guard::Holds,
@@ -643,9 +643,11 @@ pub fn harness(
         harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
         profile = crate::memory::profile(profile, &config.memory, unattended);
     }
-    if let Some(delivery) = brief {
-        harness = harness.delivery(delivery);
+    if delivery.delivers_reports() {
         profile = profile.deliver();
+    }
+    if !delivery.is_empty() {
+        harness = harness.delivery(Arc::new(delivery));
     }
     harness.agent(profile)
 }

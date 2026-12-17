@@ -880,17 +880,15 @@ impl Kit {
         }
     }
 
-    /// The guard of `config`: the calls that wait, kept in `stores`.
+    /// The guard of `config`: the tools and rules that make a call wait.
     fn guard(
         &self,
         config: &Config,
-        stores: Arc<SqliteStores>,
         flow: autumn_harvest_agent::flow::FlowRules,
         sandbox: Option<crate::sandbox::Runtime>,
         always: crate::guard::Always,
     ) -> crate::guard::Guard {
         crate::guard::Guard {
-            stores,
             timeout: Duration::from_secs(config.approvals.timeout_secs),
             flow,
             sandbox,
@@ -986,7 +984,7 @@ impl Kit {
             .models(Arc::clone(&self.model), stores.as_ref())?;
         models.window = self.window;
         self.set_limits(config, stores.as_ref())?;
-        let delivery = config
+        let brief = config
             .brief
             .as_ref()
             .zip(stores.as_ref())
@@ -999,12 +997,15 @@ impl Kit {
                 ))
             });
         let approvals = stores.clone().filter(|_| asks);
+        // The engine sends a notice for each call that waits, and the
+        // delivery keeps it.
+        let delivery = crate::notices::Notices::new(brief, approvals.clone());
         let calls = stores
             .clone()
             .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
         let guard = approvals
-            .clone()
-            .map(|stores| self.guard(config, stores, flow, runtime, always));
+            .is_some()
+            .then(|| self.guard(config, flow, runtime, always));
         let approver = config.approvals.approver.clone();
         warn_unreachable(approver.as_ref(), &self.services);
         refuse_left_out(config)?;

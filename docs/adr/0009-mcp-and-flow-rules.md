@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted, 2026-11-09.
+Accepted, 2026-11-09. Amended 2026-12-17: the engine notice replaces the
+advance records (ADR `the-engine-sends-the-approval-notice`).
 
 ## Context
 
@@ -62,11 +63,9 @@ arguments for that call.
 - **`[approvals]` holds the approver and the deadline** for every wait,
   from `run_code` or a flow rule. They move out of `[sandbox]`. M3.2 has
   not shipped, so no config breaks.
-- **The gate records each call that a rule may hold.** `ApprovalGate`
-  records each call whose tool carries a label of an `Ask` rule, with its
-  arguments, and lets it pass. When the engine then holds the call, the
-  daemon claims that record as for `run_code`. A record that no wait
-  claims is never shown, and the store drops it later.
+- **The engine notice records each held call.** The gate writes no
+  record. When a flow rule holds a call, the engine notice becomes its
+  record, as for `run_code` (ADR `the-engine-sends-the-approval-notice`).
 - **The guard is on only when a rule can trip.** It needs the sandbox, or
   tools that carry every label of some rule. The default tools carry no
   private data, so a config without MCP servers opens no approval store
@@ -75,11 +74,9 @@ arguments for that call.
 ```mermaid
 flowchart LR
   M[model turn] --> P[ApprovalGate]
-  P -->|run_code| A[RequireApproval, record]
-  P -->|labels a rule names| R[record, allow]
+  P -->|run_code| A[RequireApproval]
   P -->|other| X[allow]
-  R --> F{flow rules}
-  X --> F
+  X --> F{flow rules}
   F -->|set complete| W[wait for a person]
   F -->|not complete| T[run the MCP call]
   A --> W
@@ -96,13 +93,14 @@ flowchart LR
   outside call asks, until the transcript is cleared. littleguy has no
   command that clears it yet. Under `"until_approved"` the approver says
   yes once per op instead.
-- The gate writes one row for each watched call, also for a call that never
-  waits. The store keeps at most 1,000 rows, so the cost stays small.
+- The gate writes no row. The engine notice of each wait becomes one row
+  (ADR `the-engine-sends-the-approval-notice`). The store keeps at most
+  1,000 rows.
 - The trust of a server is the trust of its config. The labels describe
   what the owner knows about the server. A wrong label weakens the rule.
 - Tool descriptions come from the server, and the model reads them. They
   are cut at 1,024 characters and carry the server id.
 - The tool list is fixed when the daemon starts. A server that adds a tool
   needs a restart.
-- Engine gap #2603 stays open. When the engine names the call of a wait,
-  the gate can stop recording calls in advance.
+- Engine gap #2603 closed in autumn-harvest-agent 0.12. The gate no
+  longer records calls in advance.

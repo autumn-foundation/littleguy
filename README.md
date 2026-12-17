@@ -2223,8 +2223,8 @@ it tells where a model key goes.
 
 ### House keys
 
-A house key is a secret that littleguy sends itself: a model key,
-`LG_BRAVE_API_KEY`, a Discord or Slack token, or a variable that the
+A house key is a secret that littleguy sends itself: a model key, the
+relay token `LG_CHATGPT_PLAN_TOKEN`, `LG_BRAVE_API_KEY`, a Discord or Slack token, or a variable that the
 config names (`token_env`, `client_secret_env`, `bearer_env`, the `env` of
 an MCP server). Each one can live in the environment, as above. Or the key
 ring of `LG_SAN_MATEO_KEY` seals it into `house-keys.json` next to

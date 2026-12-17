@@ -35,9 +35,9 @@ key.
    `<base>/models` with the token of the relay, and never refreshes.
 2. **Picked by `--base-url`.** `--model chatgpt-plan` with `--base-url` (or
    `LG_BASE_URL`) reads the relay token from `LG_CHATGPT_PLAN_TOKEN`, a
-   house key like any model key. Without a token, `lg serve` fails at start
-   and names the variable. An API key never stands in: the plan still never
-   falls back to a paid model. Without `--base-url`, `lg` uses the local
+   house key like any model key: `lg keys import` seals it. Without a
+   token, `lg serve` fails at start and names the variable. An API key
+   never stands in: the plan still never falls back to a paid model. Without `--base-url`, `lg` uses the local
    session as before. `lg chatgpt-models` asks the relay when both
    variables are set.
 3. **A hand-off.** `lg chatgpt-export` prints the grant as one line of JSON,

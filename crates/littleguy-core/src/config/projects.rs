@@ -34,8 +34,8 @@ pub enum ProjectTools {
     #[default]
     Typed,
     /// `run_code` with the checkout as its work folder, and no typed file
-    /// tools. The config refuses it until `run_code` runs in a project
-    /// (autumn-harvest issue #2952).
+    /// tools. `run_code` reaches a checkout only on a project Sprite, so
+    /// the config refuses it for now.
     Shell,
 }
 
@@ -53,8 +53,8 @@ pub(super) struct RawProjects {
     git_url: Option<String>,
     /// How the model works on the files: `typed` (the default) gives
     /// `project_read` and `project_edit`. `shell` hides them and leaves
-    /// `run_code` in the checkout. `shell` waits for `run_code` in a
-    /// project (autumn-harvest issue #2952), so the config refuses it now.
+    /// `run_code` in the checkout. `run_code` reaches a checkout only on a
+    /// project Sprite, so the config refuses `shell` for now.
     tools: Option<ProjectTools>,
     /// The projects.
     #[serde(default)]
@@ -294,8 +294,8 @@ fn projects(
     let tools = raw.tools.unwrap_or_default();
     if tools == ProjectTools::Shell {
         return Err(bad(String::from(
-            "tools = \"shell\" needs run_code in a project, which waits for \
-             autumn-harvest issue #2952 in the engine that lg uses",
+            "tools = \"shell\" needs run_code in each checkout, and run_code \
+             reaches a checkout only on a project Sprite",
         )));
     }
     let remote = san_mateo

@@ -1821,8 +1821,8 @@ Sprite stays until you remove it on the Projects page of zerg.
 `tools = "shell"` will hide `project_read` and `project_edit` and leave
 `run_code` in the checkout. A strong model can do better with fewer,
 larger calls, and a weak one much worse, so `typed` stays the default.
-The config refuses `shell` until `run_code` runs in a project
-(autumn-harvest issue #2952).
+`run_code` reaches a checkout only on a project Sprite, so the config
+refuses `shell` for now.
 
 `cargo xtask harness-ablation` measures such a choice on your model. It
 runs the base config and one variant per `--set`, such as

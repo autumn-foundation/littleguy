@@ -6836,9 +6836,11 @@ mod tests {
         );
         let alone = Config::parse("owner = \"m\"\n[projects]\n");
         assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("remote")));
-        // The shell mode waits for run_code in a project (#2952).
+        // The shell mode needs run_code in each checkout.
         assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());
-        assert!(bad(&format!("[projects]\ntools = \"shell\"\n{}", one(""))).contains("#2952"));
+        assert!(
+            bad(&format!("[projects]\ntools = \"shell\"\n{}", one(""))).contains("project Sprite")
+        );
     }
 
     #[test]

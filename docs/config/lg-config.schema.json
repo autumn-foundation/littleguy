@@ -282,7 +282,7 @@
         },
         {
           "const": "shell",
-          "description": "`run_code` with the checkout as its work folder, and no typed file\ntools. The config refuses it until `run_code` runs in a project\n(autumn-harvest issue #2952).",
+          "description": "`run_code` with the checkout as its work folder, and no typed file\ntools. `run_code` reaches a checkout only on a project Sprite, so\nthe config refuses it for now.",
           "type": "string"
         }
       ]
@@ -1809,7 +1809,7 @@
               "type": "null"
             }
           ],
-          "description": "How the model works on the files: `typed` (the default) gives\n`project_read` and `project_edit`. `shell` hides them and leaves\n`run_code` in the checkout. `shell` waits for `run_code` in a\nproject (autumn-harvest issue #2952), so the config refuses it now."
+          "description": "How the model works on the files: `typed` (the default) gives\n`project_read` and `project_edit`. `shell` hides them and leaves\n`run_code` in the checkout. `run_code` reaches a checkout only on a\nproject Sprite, so the config refuses `shell` for now."
         }
       },
       "type": "object"

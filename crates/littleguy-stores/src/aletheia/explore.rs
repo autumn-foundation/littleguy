@@ -26,6 +26,8 @@
 mod about;
 mod duplicates;
 mod stale;
+#[cfg(feature = "explore-copy")]
+mod themes;
 mod thread;
 mod typical;
 
@@ -37,6 +39,8 @@ use littleguy_core::recall_window::Window;
 pub use self::about::{About, AboutRow, Known, Role};
 pub use self::duplicates::{CANDIDATES, Duplicates, NEIGHBOURS, Pair};
 pub use self::stale::{MIN_OBSERVATIONS, Old, Stale, Staleness};
+#[cfg(feature = "explore-copy")]
+pub use self::themes::{Map, Theme, Themes};
 pub use self::thread::{Thread, Threaded};
 pub use self::typical::{Shape, Typical};
 
@@ -50,6 +54,15 @@ pub mod thread_limits {
 /// The limits of the `duplicates` view.
 pub mod duplicates_limits {
     pub use super::duplicates::{DEFAULT_THRESHOLD, MAX_THRESHOLD, MIN_THRESHOLD};
+}
+
+/// The limits of the `themes` view.
+#[cfg(feature = "explore-copy")]
+pub mod themes_limits {
+    pub use super::themes::{
+        DEFAULT_COUNT, DEFAULT_MEMBERS, DEFAULT_POOL, MAX_COUNT, MAX_MEMBERS, MAX_POOL, MIN_COUNT,
+        MIN_POOL,
+    };
 }
 
 /// The limits of the `typical` view.

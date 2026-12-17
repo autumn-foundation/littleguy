@@ -97,8 +97,9 @@ that edit in `suggest`, as the input of the `memory` tool, with `why`:
 `duplicates` gets the same field. It suggests to remove the fact with
 the outside tag when only one of the two has it, else the older. The
 `memory` tool finds an entry by a part of its text. So when the text to
-drop is part of the other fact of its block, a remove would match both,
-and the view suggests none.
+drop is part of another current entry of its block, the other fact of
+the pair or any other, a remove would match both, and the view suggests
+none. The view reads the current entries of each block to check it.
 
 The assistant sends a suggestion with the `memory` tool, if it agrees.
 The engine rules, the fact keys and the held writes apply to it as to

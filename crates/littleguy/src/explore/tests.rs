@@ -228,6 +228,7 @@ fn a_reply_names_each_score_for_what_it_means() {
             score: 0.95,
         }],
         2,
+        &Blocks::new(),
     );
     assert_eq!(pairs["pairs"][0]["similarity"], json!(0.95));
     assert!(pairs["pairs"][0]["older"].get("score").is_none());
@@ -420,6 +421,8 @@ fn a_duplicate_suggests_to_drop_the_outside_text_else_the_older() {
     };
     let own = "Mark drinks tea";
     let page = littleguy_core::held::with_tag("Mark drinks tea daily");
+    let none = Blocks::new();
+    let duplicate_suggest = |pair: &Pair| duplicate_suggest(pair, &none);
     let plain = pair(
         in_block(own, "memory", 1),
         in_block("Mark drinks tea!", "user", 2),
@@ -465,9 +468,42 @@ fn a_duplicate_suggests_to_drop_the_outside_text_else_the_older() {
     );
     let unguarded = pair(in_block(own, "persona", 1), in_block(own, "memory", 2));
     assert_eq!(duplicate_suggest(&unguarded), (None, WHY_UNGUARDED));
-    let reply = duplicates_reply(&[unguarded], 0);
+    let reply = duplicates_reply(&[unguarded], 0, &none);
     assert_eq!(reply["pairs"][0]["suggest"], Value::Null);
     assert_eq!(reply["pairs"][0]["why"], json!(WHY_UNGUARDED));
+}
+
+#[test]
+fn a_duplicate_removal_must_name_one_entry_of_its_whole_block() {
+    let older = in_block("Mark drinks tea", "memory", 1);
+    let pair = Pair {
+        older: older.clone(),
+        newer: in_block("every day Mark has some tea", "memory", 2),
+        score: 0.95,
+    };
+    let blocks = |entries: &[&str]| -> Blocks {
+        [(
+            String::from("memory"),
+            entries.iter().map(|entry| (*entry).to_owned()).collect(),
+        )]
+        .into()
+    };
+    let remove = MemoryOp::Remove {
+        block: String::from("memory"),
+        old: older.text.clone(),
+    };
+    let alone = blocks(&[&older.text, "every day Mark has some tea"]);
+    assert_eq!(duplicate_suggest(&pair, &alone), (Some(remove), WHY_OLDER));
+    // A third entry, outside the pair, holds the text too.
+    let third = blocks(&[
+        &older.text,
+        "every day Mark has some tea",
+        "Mark drinks tea with honey",
+    ]);
+    assert_eq!(duplicate_suggest(&pair, &third), (None, WHY_INSIDE));
+    let reply = duplicates_reply(&[pair], 0, &third);
+    assert_eq!(reply["pairs"][0]["suggest"], Value::Null);
+    assert_eq!(reply["pairs"][0]["why"], json!(WHY_INSIDE));
 }
 
 #[test]

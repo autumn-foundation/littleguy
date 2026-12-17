@@ -26,10 +26,11 @@
 //! `memory` edit, verbatim. The assistant sends it with the `memory` tool,
 //! so the held writes apply to it as to any edit.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::memory::{MemoryOp, MemoryScope};
+use autumn_harvest_agent::memory::{MemoryOp, MemoryScope, MemoryStore};
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use littleguy_core::explore::bound;
 use littleguy_core::held::{guarded, tagged};
@@ -369,35 +370,50 @@ const WHY_OUTSIDE: &str = "the two say the same thing; this removes the one that
 /// guard.
 const WHY_UNGUARDED: &str = "the fact to drop is in a block that held writes do not guard, so \
                              the view suggests no edit to it";
-/// Why `duplicates` suggests no edit when one text holds the other.
-const WHY_INSIDE: &str = "the text of the fact to drop is part of the other fact, so a remove \
-                          cannot name it alone; edit them by hand";
+/// Why `duplicates` suggests no edit when another entry holds the text.
+const WHY_INSIDE: &str = "the text of the fact to drop is part of another entry of its block, \
+                          so a remove cannot name it alone; edit them by hand";
+
+/// The current entries of each block of the facts.
+pub type Blocks = BTreeMap<String, Vec<String>>;
+
+/// Whether `text` names one entry of `block` for the `memory` tool. The
+/// tool finds an entry by a part of its text, and refuses a part that two
+/// different entries hold.
+fn names_one(blocks: &Blocks, block: &str, text: &str) -> bool {
+    blocks.get(block).is_none_or(|entries| {
+        entries
+            .iter()
+            .filter(|entry| entry.contains(text))
+            .all(|entry| entry == text)
+    })
+}
 
 /// The `memory` edit that removes one fact of `pair`, and why: the one with
-/// the outside tag when only one has it, else the older. A fact of a block
-/// that held writes do not guard gets no edit. Nor does a fact whose text
-/// is part of the other fact of its block: the `memory` tool finds an
-/// entry by a part of its text, so its remove would match both.
+/// the outside tag when only one has it, else the older. `blocks` holds
+/// the current entries of each block. A fact of a block that held writes
+/// do not guard gets no edit. Nor does a fact whose text is part of
+/// another entry of its block, the other fact of the pair included: its
+/// remove would match both.
 #[must_use]
-pub fn duplicate_suggest(pair: &Pair) -> (Option<MemoryOp>, &'static str) {
+pub fn duplicate_suggest(pair: &Pair, blocks: &Blocks) -> (Option<MemoryOp>, &'static str) {
     let (drop, keep, why) = match (tagged(&pair.older.text), tagged(&pair.newer.text)) {
         (false, true) => (&pair.newer, &pair.older, WHY_OUTSIDE),
         (true, false) => (&pair.older, &pair.newer, WHY_OUTSIDE),
         _ => (&pair.older, &pair.newer, WHY_OLDER),
     };
-    if drop.block == keep.block && keep.text.contains(drop.text.as_str()) {
+    let Some(block) = drop.block.as_deref().filter(|block| guarded(block)) else {
+        return (None, WHY_UNGUARDED);
+    };
+    let inside = drop.block == keep.block && keep.text.contains(drop.text.as_str());
+    if inside || !names_one(blocks, block, &drop.text) {
         return (None, WHY_INSIDE);
     }
-    drop.block
-        .as_deref()
-        .filter(|block| guarded(block))
-        .map_or((None, WHY_UNGUARDED), |block| {
-            let op = MemoryOp::Remove {
-                block: block.to_owned(),
-                old: drop.text.clone(),
-            };
-            (Some(op), why)
-        })
+    let op = MemoryOp::Remove {
+        block: block.to_owned(),
+        old: drop.text.clone(),
+    };
+    (Some(op), why)
 }
 
 /// `op` as the JSON input of the `memory` tool, or null.
@@ -406,13 +422,14 @@ fn op_value(op: Option<&MemoryOp>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// The reply for the pairs of duplicates.
+/// The reply for the pairs of duplicates, with the current entries of each
+/// block of the facts in `blocks`.
 #[must_use]
-pub fn duplicates_reply(pairs: &[Pair], more: usize) -> Value {
+pub fn duplicates_reply(pairs: &[Pair], more: usize, blocks: &Blocks) -> Value {
     let pairs: Vec<Value> = pairs
         .iter()
         .map(|pair| {
-            let (suggest, why) = duplicate_suggest(pair);
+            let (suggest, why) = duplicate_suggest(pair, blocks);
             json!({
                 "older": row_as(&pair.older, None),
                 "newer": row_as(&pair.newer, None),
@@ -543,7 +560,12 @@ pub async fn run(stores: &AletheiaStores, view: &View) -> Result<Value, AgentErr
         View::About(about) => about_reply(&stores.about(about).await?, about.topic.is_some()),
         View::Duplicates(duplicates) => {
             let (pairs, more) = stores.duplicates(duplicates).await?;
-            duplicates_reply(&pairs, more)
+            let blocks: Blocks = MemoryStore::load(stores, &duplicates.scopes.facts)
+                .await?
+                .into_iter()
+                .map(|block| (block.label, block.entries))
+                .collect();
+            duplicates_reply(&pairs, more, &blocks)
         }
         View::Typical(typical) => typical_reply(&stores.typical(typical).await?),
         View::Stale(stale) => stale_reply(&stores.stale(stale).await?),

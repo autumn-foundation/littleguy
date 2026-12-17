@@ -78,13 +78,19 @@ pub const PR_TOOL: &str = "open_pr";
 /// script that the owner accepted, so it only reads (ADR 0046).
 pub const CODE_TOOLS: [&str; 2] = ["run_code", "start_job"];
 
-/// The tools that work in a project checkout, less [`PR_TOOL`] (ADR
-/// `coding-in-a-project`). Each names its project in `project`.
-pub const PROJECT_TOOLS: [&str; 4] = [
+/// The tools that work in a project checkout, less [`PR_TOOL`].
+///
+/// Each names its project in `project` (ADR `coding-in-a-project`). The
+/// checkpoint and the restore of a project Sprite are project writes too
+/// (ADR `a-project-runs-on-its-own-sprite`). `run_code` with `project`
+/// stays a code call: the tick rule needs the switch of that project.
+pub const PROJECT_TOOLS: [&str; 6] = [
     "project_sync",
     "project_edit",
     "propose_branch",
     "project_drop",
+    "project_checkpoint",
+    "project_restore",
 ];
 
 /// The capability of a call of the tool `name`, whose effect is `effect`.

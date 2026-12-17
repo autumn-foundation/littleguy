@@ -8,8 +8,7 @@ null-hypothesis gate for tests that an agent writes, measured by the
 mutants that they kill. It is issue #282. It builds on
 [ADR: Coding in a project](coding-in-a-project.md) and
 [ADR: Sandbox toolchains](sandbox-toolchains.md). The runner needs
-`run_code` in a project, so it ships with the engine release that binds a
-checkout read-write (autumn-harvest issue #2952).
+`run_code` in a project. The section "As built" says where it runs.
 
 ## Context
 
@@ -189,8 +188,8 @@ and the owner may open it anyway.
   branch that changes code and tests is measured on the changed code.
 - Inline test modules count for neither arm, and a fault that no mutant
   operator makes is not measured. Both are honest limits of the tool.
-- The gate needs `run_code` in a project, which waits for the engine
-  release with read-write binds. Until then `propose_branch` queues no
+- The gate needs code to run in a project. It runs on the `host` backend
+  only (see "As built"). On another backend `propose_branch` queues no
   run, and `open_pr` works as before.
 
 ## As built
@@ -200,10 +199,11 @@ The first build differs from the decision in these points.
 **Where the arms run**
 
 - **The `host` backend only.** autumn-harvest 0.11 does not bind a
-  folder read-write on the `process` or `firecracker` backend. So the
-  runner runs `cargo mutants` only when `[sandbox]` uses the `host`
-  backend. On another backend the daemon gives the project tools no gate:
-  `propose_branch` queues no run, and `open_pr` works as before.
+  folder read-write on the `process` or `firecracker` backend. Engine
+  0.12 does (#2952), but the runner still uses the `host` backend alone.
+  So the runner runs `cargo mutants` only when `[sandbox]` uses the
+  `host` backend. On another backend the daemon gives the project tools
+  no gate: `propose_branch` queues no run, and `open_pr` works as before.
 - **The host backend does not isolate the arm.** The code of the branch,
   its tests and its build scripts run as the user of `lg`, with the
   network of the host. `CARGO_NET_OFFLINE=true` stops only the fetches of

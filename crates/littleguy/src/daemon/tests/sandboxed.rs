@@ -2104,6 +2104,7 @@ fn coding_config(on: bool) -> Config {
             repo: String::from("acme/app"),
             base: String::from("main"),
             unattended: on,
+            sprite: false,
         }],
     });
     config

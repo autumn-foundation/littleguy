@@ -1466,6 +1466,8 @@ impl Daemon {
             projects_dir: crate::projects::Dir::default(),
             #[cfg(feature = "mutants")]
             projects: None,
+            #[cfg(feature = "project-sprite")]
+            sprite_projects: None,
             #[cfg(feature = "mutants")]
             mutants: crate::mutants::Link::default(),
             #[cfg(feature = "scripts")]

@@ -80,6 +80,7 @@ fn rig() -> Rig {
             repo: String::from("acme/app"),
             base: String::from("main"),
             unattended: false,
+            sprite: false,
         }],
     };
     let api = Arc::new(Remote::default());

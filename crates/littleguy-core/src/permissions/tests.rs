@@ -144,6 +144,25 @@ fn the_tools_sort_into_their_capabilities() {
         classify("project_edit", ToolEffect::Write, false),
         Capability::Project
     );
+    // The writes of a project Sprite are project writes too (ADR
+    // `a-project-runs-on-its-own-sprite`). A restore counts as one.
+    // `run_code` with `project` stays code.
+    assert_eq!(
+        classify("run_code", ToolEffect::External, false),
+        Capability::Code
+    );
+    for name in ["project_checkpoint", "project_restore"] {
+        assert_eq!(
+            classify(name, ToolEffect::External, false),
+            Capability::Project,
+            "{name}"
+        );
+    }
+    // The list of checkpoints only reads, as `project_read` does.
+    assert_eq!(
+        classify("project_checkpoints", ToolEffect::ReadOnly, false),
+        Capability::Read
+    );
     assert_eq!(
         classify("write_file", ToolEffect::Write, true),
         Capability::Workspace

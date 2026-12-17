@@ -64,8 +64,10 @@ opentelemetry_sdk = { version = "0.33.1", optional = true, default-features = fa
 opentelemetry-otlp = { version = "0.33.1", optional = true, default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "logs"] }
 opentelemetry-appender-tracing = { version = "0.33.1", optional = true }
 tracing-opentelemetry = { version = "0.34", optional = true, default-features = false }
-# The client of the OTLP exporters: the reqwest of opentelemetry-http.
-reqwest_otlp = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["blocking", "rustls-no-provider"] }
+# The reqwest of opentelemetry-http. The OTLP exporters use its blocking
+# client (feature `otel`), and the client of the project Sprites its async
+# client (feature `project-sprite`). Each feature adds what it needs.
+reqwest_13 = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
 
 [features]
 default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf"]
@@ -83,7 +85,7 @@ disk = []
 # and a context reset keeps it (ADR `the-harness-fits-the-model`).
 op-plan = []
 # Every integration.
-full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "durability"]
+full = ["default", "camel", "camel-san-mateo", "google", "api", "patches", "projects", "mutants", "project-sprite", "durability"]
 # Discord direct messages over the gateway.
 discord = ["littleguy-channels/discord"]
 # Slack direct messages over Socket Mode, or over the Events API as a hook.
@@ -225,7 +227,8 @@ otel = [
     "dep:opentelemetry-otlp",
     "dep:opentelemetry-appender-tracing",
     "dep:tracing-opentelemetry",
-    "dep:reqwest_otlp",
+    "dep:reqwest_13",
+    "reqwest_13/blocking",
 ]
 # `lg` allocates with mimalloc, not the allocator of the C library. Each
 # thread keeps its own free lists, so the many small JSON values of a
@@ -368,6 +371,12 @@ projects = ["patches"]
 # gate, and `open_pr` waits for its verdict (ADR `a-test-proves-its-kills`).
 # The runner runs `cargo mutants` on the `host` backend. Needs `projects`.
 mutants = ["projects", "jobs", "host-code", "littleguy-stores/mutants"]
+# `sprite = true` in `[[projects.project]]`: the work tree of the project
+# lives on a project Sprite of its own, which zerg holds. `run_code` with
+# `project`, the file tools and the checkpoint tools go there through zerg.
+# Git, the edit kernel and every check of a branch stay in lg (ADR
+# `a-project-runs-on-its-own-sprite`). Needs `projects`.
+project-sprite = ["projects", "dep:reqwest_13", "reqwest_13/json", "reqwest_13/stream", "dep:base64", "littleguy-core/pq-tls"]
 # `[durability]`: the memory, the episodes, the approvals, the refine
 # overlays and the OAuth connections live in a tenant database. It ships
 # with the runtime to a directory or an S3-compatible store, and comes

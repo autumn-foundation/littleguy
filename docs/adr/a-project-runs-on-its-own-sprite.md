@@ -85,7 +85,15 @@ tree and runs the code.
     restores the Sprite of the agent, whose restore would overwrite
     `lg.db`.
 
-  `project_status` and `project_checks` stay as they are.
+  - `project_status`: the head, the commits past the base, the pushed
+    branches and the mutant gate still come from the git folder of `lg`.
+    The changed files and their diff come from the project Sprite, since
+    the edits live there. `lg` asks zerg for the changes against the
+    commit that it last synced, as `propose_branch` does below, and
+    builds the list and the diff itself against the blobs of that commit.
+
+  `project_checks` stays as it is. With `sprite = true`, `lg` keeps no
+  work tree of the project on its own disk, only the git folder.
 - **Git stays in `lg`.** The daemon keeps the git folder of each project
   under `<data>/projects/.git/<name>`, as ADR `coding-in-a-project`
   says. It stays the only client of the git proxy of zerg.
@@ -171,7 +179,7 @@ sequenceDiagram
   `project_read` and `project_edit`, unchanged.
 - The tree checks of `propose_branch` stay as they are. Their input is
   the changed files from the project Sprite in place of the local work
-  tree.
+  tree. The diff of `project_status` takes the same input.
 
 ## Options
 

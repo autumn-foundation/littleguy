@@ -2503,7 +2503,7 @@ impl Daemon {
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
             Response::Pairing { code } => (pairing_text(code.as_deref()), false),
-            Response::Waiting { approval } => (crate::approvals::waiting_text(approval), true),
+            Response::Waiting { approval } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
         Ok(Some(Outgoing {
@@ -3675,6 +3675,9 @@ impl Daemon {
         // A wait can start or end without a message: a brief tick asks, or
         // a deadline passes.
         self.settle(run.as_ref(), None).await?;
+        // A call that waits for a connect goes on once the owner connects
+        // (ADR `a-call-waits-for-a-connect`).
+        self.answer_connect().await;
         // The release sends the kept answers first.
         self.release_held().await;
         // The proposals of the ops of this tick get their marks, and then

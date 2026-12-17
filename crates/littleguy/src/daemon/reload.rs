@@ -943,7 +943,10 @@ impl Kit {
             crate::sandbox::share(self.sandbox.as_ref().filter(|_| config.sandbox.is_some()));
         let (tools, always) = self.assistant_tools(config)?;
         let flow = config.flow.rules();
-        let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any());
+        // A tool that can ask for a connect needs the request store, even
+        // when no flow rule asks (ADR `a-call-waits-for-a-connect`).
+        let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any())
+            || can_ask_for_a_connect(config);
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;
@@ -1114,6 +1117,17 @@ fn arm_gate(
         Vec::new()
     };
     (gate, listed)
+}
+
+/// Whether a tool of `config` can ask for a connect: a local San Mateo
+/// with the API tools or the Google tools. The remote mode keeps one
+/// connection for each integration, so no tool asks there.
+fn can_ask_for_a_connect(config: &Config) -> bool {
+    let local = config
+        .san_mateo
+        .as_ref()
+        .is_some_and(|section| section.remote.is_none());
+    local && (config.api.is_some() || config.google.is_some())
 }
 
 /// Whether a load of `config` opens the memory store. The brief keeps its

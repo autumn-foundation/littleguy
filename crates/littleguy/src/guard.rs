@@ -396,7 +396,11 @@ impl Guard {
         }
         (
             harness,
-            profile.approval_timeout(self.timeout),
+            // A connect wait has the approval timeout too (ADR
+            // `a-call-waits-for-a-connect`).
+            profile
+                .approval_timeout(self.timeout)
+                .authorization_timeout(self.timeout),
             Arc::new(gate),
         )
     }

@@ -768,6 +768,81 @@ async fn a_loopback_hook_serves_the_pages_too() {
         .assert_status(200);
 }
 
+/// The routes that autumn-web mounts on its own besides the probes: the
+/// actuator and the CSRF token. lg serves none of them on a public bind.
+const FRAMEWORK_PATHS: [&str; 6] = [
+    "/actuator/health",
+    "/actuator/info",
+    "/actuator/metrics",
+    "/actuator/prometheus",
+    "/actuator/a11y",
+    "/_autumn/csrf",
+];
+
+/// A caller with no token reaches no route but a hook or a bare probe on a
+/// public bind (ADR 0015). The actuator of autumn-web counted each hook call by route
+/// and status, so anyone could read when the owner's Slack, relay, wakes
+/// and ticks arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_bind_answers_a_stranger_on_no_framework_route() {
+    let rig = rig(&hooked("0.0.0.0:0")).await;
+    rig.client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .assert_status(200);
+    for path in
+        FRAMEWORK_PATHS
+            .into_iter()
+            .chain(["/hooks/../actuator/metrics", "/", "/login?token=x"])
+    {
+        let answer = rig.client.get(path).send().await;
+        assert_eq!(answer.status, 404, "{path} answers a caller with no token");
+        assert!(
+            !answer.text().contains("/hooks/tick"),
+            "{path} shows the calls of the tick hook"
+        );
+    }
+    // The probes say only that the app is up, as ADR 0015 decides.
+    for probe in ["/health", "/live", "/ready", "/startup"] {
+        let answer = rig.client.get(probe).send().await;
+        answer.assert_status(200);
+        assert_eq!(answer.text(), r#"{"status":"ok"}"#, "{probe}");
+    }
+    // The hooks still serve.
+    rig.client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .assert_status(200);
+}
+
+/// Another user of the machine reaches a loopback address too. The pages
+/// need a session, and the telemetry of autumn-web needs one as much: it
+/// counted each page and hook call by route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loopback_bind_shows_no_telemetry_to_a_caller_with_no_session() {
+    let rig = rig(&hooked("127.0.0.1:0")).await;
+    sign_in(&rig).await;
+    for path in [
+        "/actuator/metrics",
+        "/actuator/prometheus",
+        "/actuator/info",
+        "/actuator/health",
+        "/%61ctuator/metrics",
+        "/ACTUATOR/metrics",
+        "//actuator/metrics",
+        "/actuator",
+    ] {
+        let answer = rig.client.get(path).send().await;
+        assert_eq!(answer.status, 404, "{path} answers on a loopback bind");
+    }
+    // The pages still serve.
+    rig.client.get("/").send().await.assert_status(200);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn without_hooks_the_tick_route_does_not_exist() {
     let rig = rig(&config(false)).await;

@@ -1584,6 +1584,28 @@ mod tests {
         assert!(error.message().contains("no skill draft"), "{error}");
     }
 
+    /// Opposite checks in one case score every answered trial alike, so
+    /// both arms tie and the gate reads the tie as a gain. The draft
+    /// refuses them before any trial runs.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn parsed_evals_refuse_checks_that_never_pass_together() {
+        let opposite =
+            json!([{"task": "Reply OK", "checks": [{"contains": "OK"}, {"absent": "ok"}]}]);
+        let error = parsed_evals("I answered by hand.", &opposite).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("case 1: check 1 requires text forbidden by check 2"),
+            "{error}"
+        );
+        let apart = json!([
+            {"task": "Reply OK", "checks": [{"contains": "OK"}]},
+            {"task": "Reply no", "checks": [{"absent": "ok"}]},
+        ]);
+        assert!(parsed_evals("I answered by hand.", &apart).is_ok());
+    }
+
     // Regression (#312): a retried call that the first call stored as a
     // variant answers with that draft. The waiting variant scores higher
     // than the kept skill, so the gate alone would refuse the retry.

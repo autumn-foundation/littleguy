@@ -1688,6 +1688,7 @@ mod load {
                     turn(Speaker::Unprompted, "The build is green."),
                 ],
             })
+            .call(listing(Some(9)))
             .stream(vec![Line::Response(reply("one"))])
             .stream(vec![Line::Response(reply("two"))]);
         // A restart: a new bridge, and the id that the editor kept.
@@ -1722,7 +1723,7 @@ mod load {
             message_id,
             editor: folder,
             ..
-        } = &script.seen()[2]
+        } = &script.seen()[3]
         else {
             panic!("not a chat: {:?}", script.seen());
         };
@@ -1764,7 +1765,8 @@ mod load {
             .collect();
         let script = Script::default()
             .call(listing(Some(4)))
-            .call(Response::History { turns });
+            .call(Response::History { turns })
+            .call(listing(Some(4)));
         let mut editor = start_on(Bridge::new(script).loading());
         initialized(&mut editor).await;
         let (loaded, before) = load(&mut editor, "lg-conversation-4-x").await;
@@ -1776,6 +1778,31 @@ mod load {
         assert_eq!(
             shown[crate::load::MAX_REPLAY].1,
             format!("t{}", load_turns() - 1)
+        );
+    }
+
+    /// A `/new` of another client between the two reads ends the load,
+    /// so a thread never shows the turns of another conversation.
+    #[tokio::test]
+    async fn a_new_conversation_during_the_load_ends_it() {
+        let script = Script::default()
+            .call(listing(Some(9)))
+            .call(Response::History {
+                turns: vec![turn(Speaker::Person, "the new one")],
+            })
+            .call(listing(Some(10)));
+        let mut editor = start_on(Bridge::new(script.clone()).loading());
+        initialized(&mut editor).await;
+        let (loaded, before) = load(&mut editor, "lg-conversation-9-x").await;
+        assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
+        assert_eq!(before, Vec::<Value>::new(), "no turn shows");
+        assert_eq!(
+            script.seen(),
+            vec![
+                Request::Conversations,
+                Request::History,
+                Request::Conversations
+            ]
         );
     }
 

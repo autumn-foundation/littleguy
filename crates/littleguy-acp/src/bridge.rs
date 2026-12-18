@@ -510,6 +510,12 @@ impl<D: Daemon> Bridge<D> {
             Response::History { turns } => turns,
             other => return Err(unexpected(&other)),
         };
+        // The two reads are apart, and another client may start a new
+        // conversation between them. So the conversation must still go on
+        // after the history read, or the turns may belong to another one.
+        if load::verdict(asked, self.live().await?) != Load::Attach {
+            return Err(RpcError::new(crate::rpc::INVALID_PARAMS, ENDED_THREAD));
+        }
         let id = request.session_id;
         let from = load::replay_from(turns.len(), load::MAX_REPLAY);
         if from > 0 {

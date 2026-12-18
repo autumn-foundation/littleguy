@@ -152,7 +152,10 @@ async fn rig_extras(
         #[cfg(feature = "chat-relay")]
         relay,
     };
-    let mut app = TestApp::new().config(settings(&plan)).routes(routes(&plan));
+    let mut app = TestApp::new()
+        .config(settings(&plan))
+        .routes(routes(&plan))
+        .layer(edge(&plan));
     if plan.pages {
         app = app.plugin(pages::Assets);
     }
@@ -766,6 +769,57 @@ async fn a_loopback_hook_serves_the_pages_too() {
         .send()
         .await
         .assert_status(200);
+}
+
+#[test]
+fn the_edge_admits_only_the_hooks_on_a_public_bind() {
+    let public = Edge::of(&Plan::of(&hooked("0.0.0.0:8080")));
+    assert!(public.admits("/hooks/tick"));
+    assert!(public.admits("/hooks/slack/events"));
+    for path in [
+        "/",
+        "/hooks",
+        "/actuator/metrics",
+        "/health/x",
+        "/_autumn/csrf",
+    ] {
+        assert!(!public.admits(path), "{path}");
+    }
+    for path in PROBES {
+        assert!(public.admits(path), "{path}");
+    }
+    // The probes of the edge are the probes of the app.
+    let probes = settings(&Plan::of(&hooked("0.0.0.0:8080"))).health;
+    let paths = [
+        probes.path,
+        probes.live_path,
+        probes.ready_path,
+        probes.startup_path,
+    ];
+    assert_eq!(PROBES.map(String::from), paths);
+    for plan in [
+        Plan::of(&hooked("127.0.0.1:8080")),
+        Plan::of(&config(false)),
+    ] {
+        let loopback = Edge::of(&plan);
+        for path in [
+            "/",
+            "/hooks/tick",
+            "/approvals",
+            "/_autumn/csrf",
+            "/actuators",
+        ] {
+            assert!(loopback.admits(path), "{path}");
+        }
+        for path in [
+            "/actuator",
+            "/actuator/metrics",
+            "/%41ctuator/info",
+            "//Actuator/health",
+        ] {
+            assert!(!loopback.admits(path), "{path}");
+        }
+    }
 }
 
 /// The routes that autumn-web mounts on its own besides the probes: the

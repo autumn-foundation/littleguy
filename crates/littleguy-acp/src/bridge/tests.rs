@@ -1585,3 +1585,299 @@ async fn a_failed_send_of_an_answer_tries_one_failure() {
         "{answers:?}"
     );
 }
+
+/// A thread of the editor reopens after a restart, while its conversation
+/// goes on (ADR `an-editor-thread-outlives-a-restart`, issue #494).
+#[cfg(feature = "load")]
+mod load {
+    use super::*;
+    use crate::wire::{ConversationEntry, Speaker, Turn};
+
+    fn listing(live: Option<i64>) -> Response {
+        let mut entries = vec![ConversationEntry { id: 3, live: false }];
+        if let Some(id) = live {
+            entries.insert(0, ConversationEntry { id, live: true });
+        }
+        Response::Conversations {
+            entries,
+            partial: false,
+        }
+    }
+
+    /// A listing after a purge took the first turns of the conversation
+    /// that goes on: the one entry is live, and its id moved on.
+    fn purged(live: i64) -> Response {
+        Response::Conversations {
+            entries: vec![ConversationEntry {
+                id: live,
+                live: true,
+            }],
+            partial: true,
+        }
+    }
+
+    fn turn(from: Speaker, text: &str) -> Turn {
+        Turn {
+            from,
+            text: text.to_owned(),
+        }
+    }
+
+    async fn initialized(editor: &mut Editor) -> Value {
+        let id = editor
+            .ask("initialize", json!({"protocolVersion": 1}))
+            .await;
+        editor.until(id).await.0
+    }
+
+    async fn load(editor: &mut Editor, session: &str) -> (Value, Vec<Value>) {
+        let id = editor
+            .ask(
+                "session/load",
+                json!({"sessionId": session, "cwd": "/w2", "mcpServers": []}),
+            )
+            .await;
+        editor.until(id).await
+    }
+
+    /// The kind and the text of each update in `messages`.
+    fn updates(messages: &[Value]) -> Vec<(String, String)> {
+        messages
+            .iter()
+            .map(|m| {
+                let update = &m["params"]["update"];
+                (
+                    update["sessionUpdate"].as_str().unwrap().to_owned(),
+                    update["content"]["text"].as_str().unwrap_or("").to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_a_bridge_that_loads_on_one_assistant_offers_loading() {
+        let mut editor = start_on(Bridge::new(Script::default()).loading());
+        let init = initialized(&mut editor).await;
+        assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+        let open: Opener<Script> = Arc::new(|_| Box::pin(async { Ok(Script::default()) }));
+        let mut editor = start_on(Bridge::fresh(open).loading());
+        let init = initialized(&mut editor).await;
+        assert_eq!(init["result"]["agentCapabilities"]["loadSession"], false);
+        let id = load(&mut editor, "lg-conversation-1-x").await;
+        assert_eq!(id.0["error"]["code"], crate::rpc::METHOD_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_new_thread_names_the_conversation_that_goes_on() {
+        let script = Script::default().call(listing(Some(9)));
+        let mut editor = start_on(Bridge::new(script.clone()).loading());
+        let session = editor.session().await;
+        assert!(session.starts_with("lg-conversation-9-"), "{session}");
+        assert_eq!(crate::load::conversation_of(&session), Some(9));
+        assert_eq!(script.seen(), vec![Request::Conversations]);
+    }
+
+    /// No conversation, or an assistant that does not answer, still gives
+    /// a thread. It only cannot reopen.
+    #[tokio::test]
+    async fn a_new_thread_with_no_conversation_still_opens() {
+        let script = Script::default().call(listing(None));
+        let mut editor = start_on(Bridge::new(script).loading());
+        let session = editor.session().await;
+        assert_eq!(crate::load::conversation_of(&session), None);
+        let mut editor = start_on(Bridge::new(Script::default()).loading());
+        let session = editor.session().await;
+        assert_eq!(crate::load::conversation_of(&session), None);
+    }
+
+    #[tokio::test]
+    async fn a_thread_of_the_live_conversation_reopens_with_its_turns() {
+        let framed = "fix it\n[From the editor, in the folder `/w`: editor_read and \
+                      editor_edit reach its files. The project tools act on other copies.]";
+        let script = Script::default()
+            .call(listing(Some(9)))
+            .call(Response::History {
+                turns: vec![
+                    turn(Speaker::Person, framed),
+                    turn(Speaker::Assistant, "Fixed."),
+                    turn(Speaker::Unprompted, "The build is green."),
+                ],
+            })
+            .call(listing(Some(9)))
+            .stream(vec![Line::Response(reply("one"))])
+            .stream(vec![Line::Response(reply("two"))]);
+        // A restart: a new bridge, and the id that the editor kept.
+        let mut editor = start_on(Bridge::new(script.clone()).loading());
+        initialized(&mut editor).await;
+        let session = "lg-conversation-9-18f3a-77-0";
+        let (loaded, before) = load(&mut editor, session).await;
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        assert_eq!(loaded["result"]["modes"]["currentModeId"], "ask");
+        assert_eq!(
+            updates(&before),
+            vec![
+                (String::from("user_message_chunk"), String::from("fix it")),
+                (String::from("agent_message_chunk"), String::from("Fixed.")),
+                (
+                    String::from("agent_message_chunk"),
+                    String::from("The build is green.")
+                ),
+            ]
+        );
+        assert!(before.iter().all(|m| m["params"]["sessionId"] == session));
+        let commands = editor.next().await;
+        assert_eq!(
+            commands["params"]["update"]["sessionUpdate"],
+            "available_commands_update"
+        );
+        let id = editor.prompt(session, "go on").await;
+        let (done, said_now) = editor.until(id).await;
+        assert_eq!(done["result"]["stopReason"], "end_turn");
+        assert_eq!(said(&said_now), "one");
+        let Request::EditorChat {
+            message_id,
+            editor: folder,
+            ..
+        } = &script.seen()[3]
+        else {
+            panic!("not a chat: {:?}", script.seen());
+        };
+        // The thread went on before the restart. A message id of the
+        // reopened thread is new, so the daemon never takes it as a repeat.
+        assert_ne!(message_id, &format!("{MESSAGE_ID_PREFIX}{session}-0"));
+        assert!(message_id.starts_with(&format!("{MESSAGE_ID_PREFIX}{session}-")));
+        assert_eq!(*folder, None, "this editor lends no file methods");
+    }
+
+    #[tokio::test]
+    async fn a_thread_of_an_ended_conversation_says_to_start_a_new_one() {
+        let script = Script::default().call(listing(Some(10)));
+        let mut editor = start_on(Bridge::new(script.clone()).loading());
+        initialized(&mut editor).await;
+        let (loaded, before) = load(&mut editor, "lg-conversation-9-x").await;
+        assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
+        assert_eq!(before, Vec::<Value>::new());
+        assert_eq!(script.seen(), vec![Request::Conversations]);
+        let id = editor.prompt("lg-conversation-9-x", "hi").await;
+        let (done, _) = editor.until(id).await;
+        assert!(done.get("error").is_some(), "an ended thread stays closed");
+    }
+
+    #[tokio::test]
+    async fn a_thread_that_names_no_conversation_asks_nothing() {
+        let script = Script::default();
+        let mut editor = start_on(Bridge::new(script.clone()).loading());
+        initialized(&mut editor).await;
+        let (loaded, _) = load(&mut editor, "18f3a2b-77-0").await;
+        assert_eq!(loaded["error"]["message"], UNKNOWN_THREAD, "{loaded}");
+        assert_eq!(script.seen(), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_long_thread_shows_its_last_turns_and_says_where_the_rest_are() {
+        let turns = (0..load_turns())
+            .map(|n| turn(Speaker::Assistant, &format!("t{n}")))
+            .collect();
+        let script = Script::default()
+            .call(listing(Some(4)))
+            .call(Response::History { turns })
+            .call(listing(Some(4)));
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, before) = load(&mut editor, "lg-conversation-4-x").await;
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        let shown = updates(&before);
+        assert_eq!(shown.len(), crate::load::MAX_REPLAY + 1);
+        assert!(shown[0].1.contains("5 older turns"), "{:?}", shown[0]);
+        assert_eq!(shown[1].1, "t5");
+        assert_eq!(
+            shown[crate::load::MAX_REPLAY].1,
+            format!("t{}", load_turns() - 1)
+        );
+    }
+
+    /// A `/new` of another client between the two reads ends the load,
+    /// so a thread never shows the turns of another conversation.
+    #[tokio::test]
+    async fn a_new_conversation_during_the_load_ends_it() {
+        let script = Script::default()
+            .call(listing(Some(9)))
+            .call(Response::History {
+                turns: vec![turn(Speaker::Person, "the new one")],
+            })
+            .call(listing(Some(10)));
+        let mut editor = start_on(Bridge::new(script.clone()).loading());
+        initialized(&mut editor).await;
+        let (loaded, before) = load(&mut editor, "lg-conversation-9-x").await;
+        assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
+        assert_eq!(before, Vec::<Value>::new(), "no turn shows");
+        assert_eq!(
+            script.seen(),
+            vec![
+                Request::Conversations,
+                Request::History,
+                Request::Conversations
+            ]
+        );
+    }
+
+    /// `[runs] keep_days` purged the first turns of the conversation, so
+    /// its id moved on with no `/new`. The thread still reopens.
+    #[tokio::test]
+    async fn a_thread_whose_first_turns_a_purge_took_reopens() {
+        let script = Script::default()
+            .call(purged(40))
+            .call(Response::History {
+                turns: vec![turn(Speaker::Assistant, "still here")],
+            })
+            .call(purged(40));
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, before) = load(&mut editor, "lg-conversation-9-x").await;
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        assert_eq!(
+            updates(&before),
+            vec![(
+                String::from("agent_message_chunk"),
+                String::from("still here")
+            )]
+        );
+        // A purge with a conversation that ended in the listing is no open
+        // start: the thread of an older id ended.
+        let script = Script::default().call(Response::Conversations {
+            entries: vec![
+                ConversationEntry { id: 40, live: true },
+                ConversationEntry {
+                    id: 20,
+                    live: false,
+                },
+            ],
+            partial: true,
+        });
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, _) = load(&mut editor, "lg-conversation-9-x").await;
+        assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
+    }
+
+    fn load_turns() -> usize {
+        crate::load::MAX_REPLAY + 5
+    }
+
+    #[tokio::test]
+    async fn a_daemon_error_fails_the_load_with_its_message() {
+        let script = Script::default().call(Response::Error {
+            message: String::from("past conversations are not in this build"),
+        });
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, _) = load(&mut editor, "lg-conversation-4-x").await;
+        assert!(
+            loaded["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("not in this build"),
+            "{loaded}"
+        );
+    }
+}

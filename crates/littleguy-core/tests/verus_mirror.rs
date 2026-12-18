@@ -73,6 +73,14 @@ fn the_call_answer_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_acp_load_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-acp/src/load.rs",
+        "formal/verus/src/acp_load.rs",
+    )
+}
+
+#[test]
 fn the_address_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/addr.rs",

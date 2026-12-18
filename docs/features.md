@@ -48,6 +48,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
 | `acp` | yes | `lg acp`: the assistant as an agent of Zed and other editors over the Agent Client Protocol, with each tool call shown live and the files of the editor through `editor_read` and `editor_edit` (ADR `the-assistant-in-an-editor`). | `async-trait`, `axum`, `chrono`, `littleguy-acp`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
+| `acp-load` | yes | `session/load` of `lg acp`: a thread of the editor reopens after a restart of the editor or of `lg serve`, and shows its turns again, while its conversation goes on. A thread of a conversation that `/new` ended says to start a new one (ADR `an-editor-thread-outlives-a-restart`). Needs `history`, which finds the conversation that goes on. | `async-trait`, `axum`, `chrono`, `littleguy-acp`, `san-mateo`, `san-mateo-sqlite`, `sha2`, `similar`, `tokio`, `url`, `uuid` |
 | `ahead` | yes | `lg ahead` and the Ahead page: one list of what wakes the assistant next, the booked wakes, the goal checks, the brief slots, the memory pass and the armed heartbeat, and whether that heartbeat spends a model call (ADR `the-owner-looks-ahead`). It reads the stores of `plans` and `followups`. | none |
 | `ahead-ics` | yes | `lg ahead --ics` and the calendar link of the Ahead page: the Ahead list as an iCalendar file, one event for each wake, so a calendar shows what wakes the assistant beside the day of the owner (ADR `the-owner-adds-ahead-to-a-calendar`). Needs `ahead`. | none |
 | `aletheia` | yes | The memory blocks and the episode log in AletheiaDB, and `recall`: the assistant finds an old fact or episode by meaning, at every time, now or as of a past time (ADR 0047). `[memory.embeddings]` also needs `openai`. | `autumn-plugin-aletheiadb`, `littleguy-core`, `rustix`, `tokio` |
@@ -124,6 +125,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
+| `load` | no | `session/load`: a thread of the editor reopens after a restart of the editor or of `lg serve`, while its conversation goes on (ADR `an-editor-thread-outlives-a-restart`). `lg acp` turns it on with the feature `acp-load` of `littleguy`. | none |
 | `zerg` | no | The `lg-acp` binary: the bridge reaches an agent on a Sprite through zerg over HTTPS, so it runs on Linux, macOS or Windows (zerg ADR `an-editor-reaches-an-agent`). `lg acp` needs none of it. | `reqwest`, `rustls`, `tokio/rt-multi-thread` |
 
 ### `littleguy-channels`

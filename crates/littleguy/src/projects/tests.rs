@@ -9,9 +9,9 @@ use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
-use super::{
-    MAX_LISTED_FILES, MAX_NAME_CHARS, Projects, agent_of_token, cut, is_topic, shown_name, tools,
-};
+#[cfg(target_os = "linux")]
+use super::{MAX_LISTED_FILES, cut};
+use super::{MAX_NAME_CHARS, Projects, agent_of_token, is_topic, shown_name, tools};
 use crate::patches::scannable;
 
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";

@@ -94,6 +94,7 @@ async fn dies(pid: &str) -> bool {
 }
 
 /// Whether the process `pid` is gone, or a zombie that no longer runs.
+#[cfg(target_os = "linux")]
 fn is_dead(pid: &str) -> bool {
     std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).map_or(true, |stat| {
         stat.rsplit(')')
@@ -101,6 +102,13 @@ fn is_dead(pid: &str) -> bool {
             .and_then(|rest| rest.split_whitespace().next())
             == Some("Z")
     })
+}
+
+/// Whether the process has exited and the system has reaped it.
+#[cfg(target_os = "macos")]
+fn is_dead(pid: &str) -> bool {
+    let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+    rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
 }
 
 #[tokio::test]
@@ -111,11 +119,8 @@ async fn the_code_runs_in_the_work_dir() {
     let lines: Vec<&str> = out.stdout.lines().collect();
     let dir = host.work_dir();
     assert_eq!(lines.first().copied(), dir.to_str(), "{out:?}");
-    assert_eq!(
-        lines.get(1).copied(),
-        host.work.path().to_str(),
-        "PWD names the work folder"
-    );
+    let pwd = Path::new(lines[1]).canonicalize().unwrap();
+    assert_eq!(pwd, dir, "PWD names the work folder");
 }
 
 #[tokio::test]

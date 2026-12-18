@@ -3263,9 +3263,8 @@ pub enum SandboxBackend {
     Process,
     /// A plain process of `lg`: its user, its network, and a work folder
     /// that keeps its files between calls. No namespace and no limit but
-    /// the wall clock. Nothing stands between the code and the machine, so
-    /// use it only on a throwaway box, such as a task container (ADR
-    /// `code-runs-unasked-on-a-throwaway-box`).
+    /// the wall clock. The backend does not isolate code from the machine
+    /// (ADR `code-runs-unasked-on-a-throwaway-box`).
     Host {
         /// The folder that the code runs in. `None` is the current folder
         /// of `lg` at start.

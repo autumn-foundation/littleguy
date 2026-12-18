@@ -707,8 +707,12 @@ mod tests {
             found.vars["RUSTC"],
             sysroot.join("bin/rustc").to_str().unwrap()
         );
-        let loader = Path::new(&found.vars["RUSTC_WRAPPER"]);
-        assert!(loader.is_absolute() && loader.exists(), "{loader:?}");
+        if cfg!(target_os = "macos") {
+            assert!(!found.vars.contains_key("RUSTC_WRAPPER"));
+        } else {
+            let loader = Path::new(&found.vars["RUSTC_WRAPPER"]);
+            assert!(loader.is_absolute() && loader.exists(), "{loader:?}");
+        }
         for name in found.vars.keys() {
             assert_eq!(littleguy_core::env_name_refusal(name), None, "{name}");
         }

@@ -45,7 +45,7 @@ read-only and still cannot call `run_code`. `lg serve` logs a warning at
 start that names the danger.
 
 **`backend = "host"`.** littleguy runs the plan itself, as a plain process
-of `lg`, behind the `host-code` feature:
+of `lg`, on Linux and macOS, behind the `host-code` feature:
 
 - The code runs as the user of `lg`, in `work_dir`, or in the folder that
   `lg` starts in. The files there stay between calls.
@@ -74,7 +74,10 @@ of `lg`, behind the `host-code` feature:
 - The only limit is the wall clock. The workspace forbids unsafe code, so
   no `setrlimit` runs in the child. A call ends when its main process
   exits, its wall clock runs out, or it is cancelled. Then the whole
-  process group gets `SIGKILL`, so no child outlives the call.
+  process group gets `SIGKILL` before littleguy reaps its leader. The
+  leader keeps its PID until that point, so the kill still targets the
+  group that littleguy started. The daemon and one-shot shutdown paths
+  both close the live group list before they exit.
 - The backend says it has the network, and it refuses a plan with no
   network, because only a namespace could take the network away.
 

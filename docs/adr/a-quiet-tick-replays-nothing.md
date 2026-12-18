@@ -61,6 +61,7 @@ list was 0.18M of it (29%). Only a commit starts or ends a run. So:
   and equal (`littleguy-core::quiet::relists`, proved in
   `formal/verus/src/quiet.rs`). A count that fails leads to a list.
 - The wakes depend on the clock, so the check reads them each tick.
+  ADR `a-quiet-tick-reads-its-wake-once` keeps that read too.
 - A reload can name another assistant, so it drops the kept list.
 
 ## Consequences

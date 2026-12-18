@@ -1333,12 +1333,20 @@ pub struct Daemon {
     /// The runs that the last idle check listed. No commit means no run
     /// started or ended, so the next check reuses them.
     listed: Option<Listed>,
+    /// The last wake read of the runtime, while no connection committed
+    /// since and it has not fallen due (ADR
+    /// `a-quiet-tick-reads-its-wake-once`). A lock holds it, so the view,
+    /// which has a shared borrow, keeps it too.
+    woke: std::sync::Mutex<Option<KeptWake>>,
     /// How many idle ticks drove the assistant. A test seam.
     #[cfg(test)]
     idle_drives: u64,
     /// How many idle checks listed the runs. A test seam.
     #[cfg(test)]
     idle_lists: u64,
+    /// How many times the daemon read the wake of the runtime. A test seam.
+    #[cfg(test)]
+    wake_reads: std::sync::atomic::AtomicU64,
 }
 
 /// The wall clock of the daemon. Tests set one clock for the daemon and its
@@ -1589,10 +1597,13 @@ impl Daemon {
             commits,
             quiet: None,
             listed: None,
+            woke: std::sync::Mutex::new(None),
             #[cfg(test)]
             idle_drives: 0,
             #[cfg(test)]
             idle_lists: 0,
+            #[cfg(test)]
+            wake_reads: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -3356,9 +3367,30 @@ impl Daemon {
     /// failed read logs and gives none, so a hook still answers.
     #[must_use]
     pub fn next_wake_ms(&self) -> Option<i64> {
-        self.rt.next_wake_at().unwrap_or_else(|error| {
+        self.next_wake(self.commit_count()).unwrap_or_else(|error| {
             tracing::warn!(error = %error, "the next wake could not be read");
             None
+        })
+    }
+
+    /// The time of the next wake of the runtime, in epoch milliseconds.
+    /// `count` is the commit count that the caller read before this call.
+    /// With no commit since the kept read and no kept wake due, the kept
+    /// wake answers (ADR `a-quiet-tick-reads-its-wake-once`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read its wakes.
+    fn next_wake(&self, count: Option<i64>) -> autumn_harvest_sqlite::SqliteResult<Option<i64>> {
+        let mut kept = self
+            .woke
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        KeptWake::or_read(&mut kept, count, &self.clock, || {
+            #[cfg(test)]
+            self.wake_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.rt.next_wake_at()
         })
     }
 
@@ -3528,7 +3560,7 @@ impl Daemon {
             return Ok(Poll::Needed);
         }
         let now = (self.clock)().as_millisecond();
-        if self.rt.next_wake_at()?.is_some_and(|at| at <= now) {
+        if self.next_wake(count)?.is_some_and(|at| at <= now) {
             return Ok(Poll::Needed);
         }
         Ok(Poll::Idle(listed.run))
@@ -3582,12 +3614,19 @@ impl Daemon {
             return Ok(None);
         };
         let before = self.commit_count();
-        if let (Some(quiet), Some(before)) = (&self.quiet, before) {
+        if let (Some(quiet), Some(before)) = (&mut self.quiet, before) {
             let now = (self.clock)().as_millisecond();
-            let due = self
-                .rt
-                .next_wake_since(quiet.started)?
-                .is_some_and(|at| at <= now);
+            // The wake since the drive keeps as the wake of the check does
+            // (ADR `a-quiet-tick-reads-its-wake-once`).
+            let (rt, started) = (&self.rt, quiet.started);
+            #[cfg(test)]
+            let reads = &self.wake_reads;
+            let due = KeptWake::or_read(&mut quiet.woke, Some(before), &self.clock, || {
+                #[cfg(test)]
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                rt.next_wake_since(started)
+            })?
+            .is_some_and(|at| at <= now);
             if littleguy_core::quiet::reuses(quiet.exec == exec, quiet.count, before, due) {
                 return Ok(Some(quiet.wait.state()));
             }
@@ -3609,6 +3648,7 @@ impl Daemon {
                 count: after,
                 started,
                 wait,
+                woke: None,
             });
         }
         Ok(state)
@@ -3616,7 +3656,7 @@ impl Daemon {
 
     /// The commit count of the runtime database, or `None` when it cannot
     /// be read. A tick without a count drives.
-    fn commit_count(&mut self) -> Option<i64> {
+    fn commit_count(&self) -> Option<i64> {
         self.commits
             .count()
             .inspect_err(|error| tracing::debug!(%error, "the commit count failed"))
@@ -3746,6 +3786,58 @@ struct Quiet {
     started: i64,
     /// The wait that the drive ended in.
     wait: Wait,
+    /// The wake since the start of the drive, as the last quiet tick read
+    /// it (ADR `a-quiet-tick-reads-its-wake-once`).
+    woke: Option<KeptWake>,
+}
+
+/// A wake read of the runtime, kept with the commit count before it and
+/// the time after it (ADR `a-quiet-tick-reads-its-wake-once`).
+///
+/// With no commit, the database is the same. A later read then only drops
+/// a backoff that ended, so a wake that has not fallen due stays the
+/// wake. The kept wake answers until a commit, until it falls due, or
+/// until the clock goes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeptWake {
+    /// The commit count before the read.
+    count: i64,
+    /// The time after the read, in epoch milliseconds.
+    read: i64,
+    /// The wake that the read gave, or `None` for no wake.
+    wake: Option<i64>,
+}
+
+impl KeptWake {
+    /// The wake in `kept` when the tick may answer with it, or else the
+    /// wake that `read` gives, which `kept` then keeps. `count` is the
+    /// commit count that the caller read before this call. A count that
+    /// failed keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `read`, and keeps nothing.
+    fn or_read<E>(
+        kept: &mut Option<Self>,
+        count: Option<i64>,
+        clock: &Clock,
+        read: impl FnOnce() -> Result<Option<i64>, E>,
+    ) -> Result<Option<i64>, E> {
+        let at = clock().as_millisecond();
+        if let Some(held) = *kept
+            && !littleguy_core::quiet::rereads(Some(held.count), count, held.read, held.wake, at)
+        {
+            return Ok(held.wake);
+        }
+        *kept = None;
+        let wake = read()?;
+        *kept = count.map(|count| Self {
+            count,
+            read: clock().as_millisecond(),
+            wake,
+        });
+        Ok(wake)
+    }
 }
 
 /// A wait that an idle tick may reuse: on a signal or on a timer.

@@ -1489,9 +1489,14 @@ impl Daemon {
         crate::memory::schedule(&mut self.rt, &config.memory)?;
         sqlite::register(&mut self.rt, Arc::new(built.harness));
         // New code can block a run in a new place, so the next tick drives.
-        // A new assistant makes the kept list name the wrong run.
+        // A new assistant makes the kept list name the wrong run. A new
+        // schedule can move the wake, so the next check reads it again.
         self.quiet = None;
         self.listed = None;
+        *self
+            .woke
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.routing = table;
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out

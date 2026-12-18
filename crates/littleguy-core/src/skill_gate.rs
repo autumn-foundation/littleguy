@@ -547,6 +547,102 @@ mod tests {
         assert!(refusal("h", &cases).is_some_and(|why| why.starts_with("case 2:")));
     }
 
+    /// Short texts from a small alphabet, so that conflicts are common.
+    fn small_text() -> impl Strategy<Value = String> {
+        "[aAbB ]{0,4}[aAbB]"
+    }
+
+    /// A check of [`small_text`].
+    fn small_check() -> impl Strategy<Value = Check> {
+        prop_oneof![
+            small_text().prop_map(Check::Contains),
+            small_text().prop_map(Check::Absent),
+        ]
+    }
+
+    /// `text` with the case of each letter flipped where `flips` says so.
+    fn flipped(text: &str, flips: &[bool]) -> String {
+        text.chars()
+            .zip(flips.iter().chain(std::iter::repeat(&false)))
+            .map(|(c, &flip)| {
+                if flip && c.is_lowercase() {
+                    c.to_uppercase().collect::<String>()
+                } else if flip {
+                    c.to_lowercase().collect::<String>()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
+    }
+
+    proptest! {
+        /// Sound, on answers that hold the required text: a random answer
+        /// seldom does, so it seldom tests anything. Half the time the
+        /// forbidden text is a part of the required one in another case,
+        /// so a refusal is common.
+        #[test]
+        fn a_refused_pair_fails_every_answer_that_holds_its_text(
+            required in "\\PC{1,8}",
+            cut in (0_usize..8, 0_usize..8),
+            flips in prop::collection::vec(any::<bool>(), 8),
+            prefix in "\\PC{0,6}",
+            suffix in "\\PC{0,6}",
+            other in "\\PC{1,4}",
+            take_part in any::<bool>(),
+        ) {
+            let chars: Vec<char> = required.chars().collect();
+            let (a, b) = (cut.0.min(chars.len() - 1), cut.1.min(chars.len() - 1));
+            let part: String = chars[a.min(b)..=a.max(b)].iter().collect();
+            let forbidden = if take_part { flipped(&part, &flips) } else { other };
+            prop_assume!(!required.trim().is_empty() && !forbidden.trim().is_empty());
+            let checks = vec![Check::Contains(required.clone()), Check::Absent(forbidden)];
+            let answer = format!("{prefix}{}{suffix}", flipped(&required, &flips));
+            if refusal("h", &checked(checks.clone())).is_some() {
+                prop_assert!(!checks.iter().all(|check| check.passes(&answer)));
+            }
+        }
+
+        /// Complete for a case of up to five checks: when `refusal` keeps
+        /// it, one answer passes every check. That answer is each required
+        /// text, joined by a character that no check holds. So three
+        /// checks never conflict unless two of them do.
+        #[test]
+        fn a_kept_case_has_an_answer_that_scores_full(
+            checks in prop::collection::vec(small_check(), 1..=MAX_CHECKS),
+        ) {
+            let cases = checked(checks);
+            let witness = cases[0]
+                .checks
+                .iter()
+                .filter_map(|check| match check {
+                    Check::Contains(text) => Some(text.as_str()),
+                    Check::Absent(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            match refusal("h", &cases) {
+                None => prop_assert_eq!(cases[0].score(&witness, true), FULL),
+                Some(why) => {
+                    prop_assert!(why.contains("requires text forbidden"), "{}", why);
+                    prop_assert!(cases[0].score(&witness, true) < FULL);
+                }
+            }
+        }
+
+        /// Sound for a case: a refused case caps every answer below full.
+        #[test]
+        fn a_refused_case_never_scores_full(
+            checks in prop::collection::vec(small_check(), 1..=MAX_CHECKS),
+            answer in "[aAbB |]{0,24}",
+        ) {
+            let cases = checked(checks);
+            if refusal("h", &cases).is_some() {
+                prop_assert!(cases[0].score(&answer, true) < FULL);
+            }
+        }
+    }
+
     proptest! {
         /// A refused pair never passes together, and a kept pair passes
         /// together on the answer that is its `contains` text.

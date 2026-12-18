@@ -518,7 +518,7 @@ pub fn evals_schema() -> Value {
                     "maxItems": littleguy_core::skill_gate::MAX_CHECKS,
                     "items": {
                         "type": "object",
-                        "description": "Exactly one key: contains or absent. Text matches in any case.",
+                        "description": "Exactly one key: contains or absent. Text matches in any case. An absent text must not be part of a contains text of the same case: no answer passes both, so the case is refused.",
                         "properties": {
                             "contains": {"type": "string"},
                             "absent": {"type": "string"},

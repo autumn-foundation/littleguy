@@ -17,6 +17,11 @@
 //!   Kaplan-Meier estimator of the half-life, and the oldest current facts.
 //! - [`AletheiaStores::audit`]: the ends, replaces and disputes that join
 //!   two entries that share little meaning, through Polygraph.
+//! - `AletheiaStores::related`: the entities that share neighbours with
+//!   one entity but no fact, through Prophet on a copy. It needs the
+//!   entity graph and the copies. Its rows are entities, which no recall
+//!   kind holds: each is a clean entity of the facts scope, and its
+//!   bridges pass [`keep`].
 //!
 //! Every view only reads. Every node that it shows passes [`keep`] with
 //! [`Window::Now`]: the right kind, the scope of that kind, and no end. So
@@ -28,6 +33,8 @@
 mod about;
 mod audit;
 mod duplicates;
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+mod related;
 mod stale;
 #[cfg(feature = "explore-copy")]
 mod themes;
@@ -42,6 +49,8 @@ use littleguy_core::recall_window::Window;
 pub use self::about::{About, AboutRow, Known, Role};
 pub use self::audit::{Audit, Audited, Checked, Flag, Origin};
 pub use self::duplicates::{CANDIDATES, Duplicates, NEIGHBOURS, Pair};
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+pub use self::related::{Related, RelatedRow, Relation};
 pub use self::stale::{MIN_OBSERVATIONS, Old, Stale, Staleness};
 #[cfg(feature = "explore-copy")]
 pub use self::themes::{Map, Theme, Themes};
@@ -66,6 +75,12 @@ pub mod audit_limits {
 /// The limits of the `duplicates` view.
 pub mod duplicates_limits {
     pub use super::duplicates::{DEFAULT_THRESHOLD, MAX_THRESHOLD, MIN_THRESHOLD};
+}
+
+/// The limits of the `related` view.
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+pub mod related_limits {
+    pub use super::related::{MAX_DEGREE, MAX_ENTITIES, MAX_HUBS, MAX_VIA};
 }
 
 /// The limits of the `themes` view.

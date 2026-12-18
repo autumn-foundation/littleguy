@@ -48,6 +48,9 @@ pub const MAX_MEMBERS: u64 = 10;
 /// The members of a theme when the call names no limit.
 pub const DEFAULT_MEMBERS: u64 = 3;
 
+/// How to ask `themes` for less.
+const HINT: &str = "ask with a topic or a smaller pool";
+
 /// One `themes` query.
 #[derive(Debug, Clone)]
 pub struct Themes {
@@ -123,7 +126,7 @@ impl AletheiaStores {
         let count = themes.count;
         let cap = usize::try_from(MAX_POOL).unwrap_or(usize::MAX);
         let scored = self
-            .with_copy(rows, Vec::new(), cap, move |copy| {
+            .with_copy(rows, Vec::new(), cap, HINT, move |copy| {
                 let found = Cartographer::new(copy.db()).analyze(EMBEDDING, count)?;
                 let mut scored = Vec::with_capacity(found.assignments.len());
                 for (id, theme) in found.assignments {

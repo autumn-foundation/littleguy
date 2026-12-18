@@ -287,8 +287,11 @@ entity-graph = ["aletheia", "fact-overwrite", "littleguy-stores/entity-graph"]
 explore = ["aletheia", "littleguy-stores/explore"]
 # More `explore` views, each an engine of AletheiaDB that reads every node
 # of its database. Each runs on a throwaway copy that holds only the nodes
-# of the call, so ended versions and other kinds never crowd it. `themes` groups the memory into its main
-# themes (Cartographer). (ADR `explore-through-a-copy`).
+# of the call, so ended versions and other kinds never crowd it. `themes`
+# groups the memory into its main themes (Cartographer). With
+# `entity-graph`, `related` finds the entities that share neighbours with
+# one entity but no fact (Prophet). (ADR `explore-through-a-copy`, ADR
+# `related-through-shared-entities`).
 explore-copy = ["explore", "littleguy-stores/explore-copy"]
 # `[council]`: model calls that decide proposals of goals, skills and
 # scripts for the owner (ADR 0027, ADR 0057).

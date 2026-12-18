@@ -82,6 +82,47 @@ pub const fn audit_flag(score: u16, threshold: u16) -> bool {
     // mirror-end audit_flag
 }
 
+/// Whether an entity of `related` is a hub: it shares a fact with more
+/// than `max_degree` other entities. A hub links almost everything, so a
+/// pair that shares only a hub is not related.
+#[must_use]
+pub const fn hub(degree: u64, max_degree: u64) -> bool {
+    // mirror-begin hub
+    degree > max_degree
+    // mirror-end hub
+}
+
+/// Whether `related` shows `candidate` for `target`: another entity, that
+/// no current fact links to the target, and no hub.
+#[must_use]
+pub const fn related_shown(
+    target: u64,
+    candidate: u64,
+    linked: bool,
+    degree: u64,
+    max_degree: u64,
+) -> bool {
+    // mirror-begin related_shown
+    candidate != target && !linked && !hub(degree, max_degree)
+    // mirror-end related_shown
+}
+
+/// A score of zero or more in thousandths, so two scores that differ in
+/// their last bits sort as one. A score that is not a number, or below
+/// zero, is 0. A score past the range is [`u32::MAX`].
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the clamp keeps the value from 0 to u32::MAX, and NaN maps to 0"
+)]
+pub fn thousandths(score: f64) -> u32 {
+    if score.is_nan() {
+        return 0;
+    }
+    (score * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
 /// `score` in thousandths, from 0 to [`FULL`]. A score that is not a
 /// number is 0.
 #[must_use]
@@ -184,6 +225,29 @@ mod tests {
             prop_assert!(low <= held && held <= high);
             if (low..=high).contains(&value) {
                 prop_assert_eq!(held, value);
+            }
+        }
+
+        #[test]
+        fn a_shown_entity_is_never_the_target_a_linked_one_or_a_hub(
+            target: u64,
+            candidate: u64,
+            linked: bool,
+            degree: u64,
+            max_degree: u64,
+        ) {
+            let shown = related_shown(target, candidate, linked, degree, max_degree);
+            prop_assert_eq!(
+                shown,
+                candidate != target && !linked && degree <= max_degree
+            );
+            prop_assert_eq!(hub(degree, max_degree), degree > max_degree);
+        }
+
+        #[test]
+        fn thousandths_never_go_down_as_a_score_grows(a in 0.0f64..1e9, b in 0.0f64..1e9) {
+            if a <= b {
+                prop_assert!(thousandths(a) <= thousandths(b));
             }
         }
 

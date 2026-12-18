@@ -38,16 +38,19 @@ fn passes(daemon: &Daemon) -> Vec<String> {
         .collect()
 }
 
-/// The time of the next slot of the nightly pass.
-fn next_slot(daemon: &Daemon) -> Timestamp {
-    daemon
+/// The time of the next slot of the nightly pass, and the jitter of its
+/// schedule. The engine fires a slot up to the jitter after it, at an
+/// offset that depends on the date of the slot.
+fn next_slot(daemon: &Daemon) -> (Timestamp, jiff::SignedDuration) {
+    let schedule = daemon
         .rt
         .list_schedules()
         .unwrap()
         .into_iter()
         .find(|schedule| schedule.workflow_name == CONSOLIDATE_ALL_WORKFLOW_NAME)
-        .and_then(|schedule| schedule.next_run_at)
-        .unwrap()
+        .unwrap();
+    let jitter = jiff::SignedDuration::try_from(schedule.jitter).unwrap();
+    (schedule.next_run_at.unwrap(), jitter)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -55,8 +58,9 @@ async fn a_tick_fires_the_nightly_pass_at_its_slot_and_not_before() {
     let dir = tempfile::tempdir().unwrap();
     let clock = HandClock::at("2026-11-14T12:00:00Z");
     let mut daemon = chatted(dir.path(), &clock).await;
-    let slot = next_slot(&daemon);
+    let (slot, jitter) = next_slot(&daemon);
 
+    // The jitter only delays a fire, so a tick before the slot fires none.
     clock.set(&(slot - jiff::SignedDuration::from_secs(1)).to_string());
     daemon.tick().await.unwrap();
     assert_eq!(
@@ -65,7 +69,8 @@ async fn a_tick_fires_the_nightly_pass_at_its_slot_and_not_before() {
         "no pass before the slot"
     );
 
-    clock.set(&(slot + jiff::SignedDuration::from_secs(1)).to_string());
+    // Past the slot and its whole jitter, the pass fires on any date.
+    clock.set(&(slot + jitter + jiff::SignedDuration::from_secs(1)).to_string());
     daemon.tick().await.unwrap();
     assert_eq!(passes(&daemon).len(), 1, "one pass at the slot");
 }

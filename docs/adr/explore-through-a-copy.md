@@ -119,7 +119,7 @@ answer, and a copy would hold the same nodes
 | View | Engine | The question |
 |---|---|---|
 | `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning? |
-| `related` | Prophet | Which entities are likely linked, but have no fact between them? |
+| `related` | Prophet | Which entities share neighbours, but no fact? It runs on a copy of the entity graph, not of the nodes ([ADR: related through shared entities](related-through-shared-entities.md)). |
 | `drift` | Aura, Thermos, Kairos, the drift math | How has a topic moved over time? |
 | `changes` | the temporal diff and Narrative | What changed in the memory between two times? |
 | `trail` | Ariadne | How does one topic lead to another? |

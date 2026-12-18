@@ -16,6 +16,9 @@
 //!   little meaning (Polygraph, ADR `audit-the-ends`).
 //! - `themes`: the main themes of the memory, by k-means (Cartographer on
 //!   a copy of the memory of the owner, ADR `explore-through-a-copy`).
+//! - `related`: the entities that share neighbours with one entity but no
+//!   fact (Prophet on a copy of the entity graph, ADR
+//!   `related-through-shared-entities`). It needs the entity graph.
 //!
 //! Each view shows current nodes of the scopes of the owner only, and
 //! `audit` the ended entries of its flags. A fact or an episode can hold
@@ -43,6 +46,8 @@ use littleguy_stores::aletheia::explore::{
 };
 #[cfg(feature = "explore-copy")]
 use littleguy_stores::aletheia::explore::{Map, Themes, themes_limits};
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+use littleguy_stores::aletheia::explore::{Related, Relation};
 use littleguy_stores::aletheia::{AletheiaStores, Recalled};
 use serde_json::{Value, json};
 
@@ -57,6 +62,8 @@ pub const VIEWS: &[&str] = &[
     "audit",
     #[cfg(feature = "explore-copy")]
     "themes",
+    #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+    "related",
 ];
 
 fn refuse(message: impl Into<String>) -> AgentError {
@@ -82,6 +89,9 @@ pub enum View {
     /// The main themes of the memory.
     #[cfg(feature = "explore-copy")]
     Themes(Themes),
+    /// The entities that share neighbours with one entity, but no fact.
+    #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+    Related(Related),
 }
 
 /// The whole number at `key`, held in `low..=high`, or `default` when the
@@ -290,6 +300,12 @@ pub fn parse(input: &Value, scope: &MemoryScope, now_ms: i64) -> Result<View, Ag
         })),
         #[cfg(feature = "explore-copy")]
         "themes" => themes(input, scopes),
+        #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+        "related" => Ok(View::Related(Related {
+            scopes,
+            entity: words(input, "entity", "the name of a person, place or thing")?,
+            limit: count(input, "limit", rows)?,
+        })),
         other => Err(refuse(format!(
             "`view` is one of {}, not `{other}`",
             VIEWS
@@ -548,6 +564,45 @@ pub fn themes_reply(map: &Map) -> Value {
     })
 }
 
+/// The reply for the entities related to one entity.
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+#[must_use]
+pub fn related_reply(relation: &Relation) -> Value {
+    match relation {
+        Relation::NoEntity => json!({"view": "related", "outcome": "no_entity"}),
+        Relation::Entity {
+            name,
+            rows,
+            more,
+            linked,
+            hubs,
+            hub_count,
+        } => {
+            let rows: Vec<Value> = rows
+                .iter()
+                .map(|row| {
+                    json!({
+                        "entity": row.name,
+                        "strength": round(row.strength),
+                        "shared": row.shared,
+                        "via": row.via,
+                        "bridges": row.bridges.iter().map(|hit| row_as(hit, None)).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            json!({
+                "view": "related",
+                "entity": name,
+                "rows": rows,
+                "more": more,
+                "linked": linked,
+                "hubs": hubs,
+                "hub_count": hub_count,
+            })
+        }
+    }
+}
+
 /// Runs `view` on `stores` and gives the reply.
 ///
 /// # Errors
@@ -572,6 +627,8 @@ pub async fn run(stores: &AletheiaStores, view: &View) -> Result<Value, AgentErr
         View::Audit(audit) => audit_reply(&stores.audit(audit).await?),
         #[cfg(feature = "explore-copy")]
         View::Themes(themes) => themes_reply(&stores.themes(themes).await?),
+        #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+        View::Related(related) => related_reply(&stores.related(related).await?),
     })
 }
 
@@ -615,6 +672,16 @@ fn description() -> String {
              `pool` of `total` entries.",
         );
     }
+    if cfg!(all(feature = "explore-copy", feature = "entity-graph")) {
+        text.push_str(
+            " `related` lists the entities that share neighbours with one `entity` in your facts, \
+             but no fact with it: each row gives its `strength` (more and rarer shared \
+             neighbours score higher; not a probability), how many it `shared`, the shared \
+             neighbours `via`, and the `bridges` facts that join them. `linked` counts the \
+             entities that already share a fact with it. A `hubs` entity links almost \
+             everything, so it is no path and never a row.",
+        );
+    }
     text
 }
 
@@ -641,7 +708,7 @@ fn schema() -> Value {
         "properties": {
             "view": {"type": "string", "enum": VIEWS, "description": "What to look at."},
             "topic": {"type": "string", "description": "The topic, in your own words. Needed by `thread` and `typical`."},
-            "entity": {"type": "string", "description": "The name for `about`."},
+            "entity": {"type": "string", "description": "The name for `about` and `related`."},
             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ROWS, "description": "The most rows of each list. Default 10, and 3 for `typical` and `themes`."},
             "depth": {"type": "integer", "minimum": thread_limits::MIN_DEPTH, "maximum": thread_limits::MAX_DEPTH, "description": "`thread`: the most hops. Default 3."},
             "threshold": {"type": "number", "minimum": 0, "maximum": 1, "description": "`thread`: how close a node stays on the topic, default 0.5. `duplicates`: how close two facts are, default 0.92. `audit`: how alike the two ends of a link must be, from 0.2 to 0.9; default 0.5, and 0.4 for a replace."},

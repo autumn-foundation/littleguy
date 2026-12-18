@@ -12141,6 +12141,8 @@ mod tests {
     #[cfg(feature = "mutants")]
     mod mutants;
     mod one_shot;
+    #[cfg(feature = "openai")]
+    mod openrouter;
     #[cfg(feature = "patches")]
     mod patches;
     #[cfg(feature = "camel")]

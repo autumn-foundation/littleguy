@@ -151,10 +151,7 @@ async fn a_case_whose_checks_never_pass_together_is_refused() {
         why: None,
     };
     let refused = daemon.handle_request(UID, draft).await;
-    assert!(
-        error(&refused).contains("the draft is not a case: the case: check 1 requires text"),
-        "{refused:?}"
-    );
+    assert!(error(&refused).contains("the draft is not a case: the case: check 1 requires text"));
     let stores = daemon.kit.stores().unwrap();
     assert_eq!(stores.prompt_cases().unwrap().len(), 0);
 }

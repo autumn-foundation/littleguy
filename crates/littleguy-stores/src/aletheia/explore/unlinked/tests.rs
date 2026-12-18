@@ -1,9 +1,10 @@
 //! The `unlinked` view: memories close in meaning that no entity or run
 //! ties together, through Wormhole on an indexed copy.
 
+use autumn_harvest_agent::episode::EpisodeStore;
 use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
 
-use super::super::super::tests::{add, recall, replace, scope, store};
+use super::super::super::tests::{add, episode, log_scope, recall, replace, scope, store};
 use super::*;
 
 async fn facts(store: &AletheiaStores, scope: &MemoryScope, list: &[&str]) {
@@ -152,6 +153,8 @@ fn the_copy_leaves_out_lone_ties_and_hubs_and_ties_a_run_to_its_facts() {
     ties.joins
         .insert(Tie::Run(100), BTreeSet::from([4, 5, 100]));
     ties.joins.insert(Tie::Run(600), BTreeSet::from([6, 7]));
+    // A run of more than MAX_DEGREE facts is no hub: one call wrote them.
+    ties.joins.insert(Tie::Run(700), (1..=66).collect());
     let (rows, links, hubs) = copy(&ties);
     assert_eq!(hubs, vec![Tie::Entity(502)]);
     let middles: BTreeSet<u64> = rows
@@ -159,7 +162,7 @@ fn the_copy_leaves_out_lone_ties_and_hubs_and_ties_a_run_to_its_facts() {
         .filter(|row| row.label == TIE)
         .map(|row| row.id)
         .collect();
-    assert_eq!(middles, BTreeSet::from([500, 600]));
+    assert_eq!(middles, BTreeSet::from([500, 600, 700]));
     let edges: BTreeSet<(u64, u64)> = links
         .iter()
         .map(|link| (link.source, link.target))
@@ -204,4 +207,94 @@ fn a_pair_counts_once_and_a_pair_of_duplicates_shows_there() {
         (best[&(1, 3)] - 0.82).abs() < f32::EPSILON,
         "the best score of the pair"
     );
+}
+
+/// Applies `fact` as a tool call of the run `run`.
+async fn in_run(store: &AletheiaStores, run: &str, call: &str, fact: &str) {
+    let context = autumn_harvest_agent::ToolContext::new(
+        autumn_harvest_agent::message::RunId::new(run),
+        call.to_owned(),
+    );
+    store
+        .apply(&scope(), add(fact), &EditKey::for_call(&context))
+        .await
+        .unwrap();
+}
+
+/// Appends the episode of the run `id` with `text`.
+async fn append(store: &AletheiaStores, id: &str, text: &str) {
+    store
+        .append(
+            &log_scope(),
+            &EditKey::new(format!("episode:{id}")),
+            episode(id, text),
+            50,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn facts_of_one_run_are_tied() {
+    let store = store().await;
+    in_run(&store, "inc:s1", "call_a", ALICE).await;
+    in_run(&store, "inc:s1", "call_b", BOB).await;
+    append(&store, "inc:s1", "the run that wrote the two facts").await;
+    let found = store.unlinked(&query(0.5)).await.unwrap();
+    assert_eq!(found.pool, 2, "{found:?}");
+    assert_eq!(texts(&found), Vec::new(), "one run ties them: {found:?}");
+}
+
+#[tokio::test]
+async fn an_episode_pairs_with_a_fact_that_shares_no_entity_with_it() {
+    let store = store().await;
+    facts(
+        &store,
+        &scope(),
+        &[ALICE, "Barbara | builds | wooden boats on the lake"],
+    )
+    .await;
+    // The episode names Barbara, so it ties to her fact. It is close to
+    // alice's fact in meaning, but names neither alice nor her object. A
+    // short name of one word is never mentioned, so the name is longer.
+    append(
+        &store,
+        "inc:s2",
+        "Barbara grows ripe tomatoes in a warm greenhouse",
+    )
+    .await;
+    let found = store.unlinked(&query(0.3)).await.unwrap();
+    assert_eq!(found.pool, 3, "{found:?}");
+    let episodes: Vec<&Gap> = found
+        .pairs
+        .iter()
+        .filter(|gap| {
+            gap.newer.kind == RecallKind::Episode || gap.older.kind == RecallKind::Episode
+        })
+        .collect();
+    assert_eq!(episodes.len(), 1, "{found:?}");
+    let other = if episodes[0].newer.kind == RecallKind::Episode {
+        &episodes[0].older
+    } else {
+        &episodes[0].newer
+    };
+    assert!(other.text.starts_with("alice"), "{found:?}");
+}
+
+#[tokio::test]
+async fn an_entity_that_ties_most_of_the_pool_is_a_named_hub() {
+    let store = store().await;
+    let many: Vec<String> = (0..=MAX_DEGREE)
+        .map(|n| format!("mark | keeps | jar{n}"))
+        .collect();
+    let list: Vec<&str> = many.iter().map(String::as_str).collect();
+    facts(&store, &scope(), &list).await;
+    let found = store.unlinked(&query(0.5)).await.unwrap();
+    assert_eq!(
+        (found.hub_count, found.hubs.as_slice()),
+        (1, &[String::from("mark")][..]),
+        "{found:?}"
+    );
+    // Mark ties nothing now, so the facts that share only mark are pairs.
+    assert!(!found.pairs.is_empty() || found.duplicates > 0, "{found:?}");
 }

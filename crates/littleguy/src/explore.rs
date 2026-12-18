@@ -874,7 +874,8 @@ fn description() -> String {
              shared entity, no shared run, and neither is the run of the other. Such a pair may \
              name one thing twice, or miss a fact that links them. `duplicates` counts the pairs \
              of facts close enough for the `duplicates` view, `untied` the memories that name no \
-             entity, and `hubs` the entities that tie almost everything, which count as no tie.",
+             entity or hold outside text, and `hubs` the entities that tie almost everything, \
+             which count as no tie.",
         );
     }
     if cfg!(all(feature = "explore-copy", feature = "entity-graph")) {

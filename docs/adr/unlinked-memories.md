@@ -38,8 +38,9 @@ takes a `threshold` of closeness from 0.5 to 0.99 (0.75 by default), a
   each with a finite vector of the size of the store that is not zero.
 - Each must name at least one clean entity: a fact through `SUBJECT` and
   `OBJECT` with no edge of outside text, an episode through `MENTIONS`.
-  The rest count as `untied` and stay out. Notes and the other kinds
-  stay out, since they never name an entity.
+  A fact with an edge of outside text ties nothing, as `recall` does
+  not follow it. These count as `untied` and stay out. Notes and the
+  other kinds stay out, since they never name an entity.
 
 ### 3. What ties two memories
 
@@ -56,9 +57,11 @@ linked.
 
 - A tie of fewer than two memories of the pool ties nothing, so it stays
   out. The copy stays small.
-- A tie of more than 64 memories of the pool is a hub. It would tie
-  almost everything, so it stays out too, and the answer names it. The
-  degree counts the pool only, from edges already read.
+- An entity that ties more than 64 memories of the pool is a hub
+  (`littleguy_core::explore::hub`). It would tie almost everything, so it
+  stays out too, and the answer names it. The degree counts the pool
+  only, from edges already read. A run is never a hub: the facts of one
+  call stay tied, however many there are.
 
 ### 4. The copy
 

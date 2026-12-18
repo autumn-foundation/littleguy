@@ -9,15 +9,17 @@
 //! a copy:
 //!
 //! - The pool is the newest current facts and episodes with a vector, each
-//!   tied to at least one clean entity. A memory that names no entity is
-//!   untied by construction, so the view counts it and leaves it out.
+//!   tied to at least one clean entity. A memory that names no entity, or
+//!   a fact of outside text, is untied by construction, so the view counts
+//!   it and leaves it out.
 //! - Two memories are linked when they share an entity (one `SAME_AS`
 //!   group), when they come from one run, or when one is the run of the
 //!   other. Each tie is a middle node of the copy, with an edge each way.
 //! - A middle node that ties fewer than two memories of the pool ties
-//!   nothing, so it stays out. One that ties more than [`MAX_DEGREE`] is a
-//!   hub: it would tie almost everything, so it stays out too, and the
-//!   answer names it.
+//!   nothing, so it stays out. An entity that ties more than
+//!   [`MAX_DEGREE`] is a hub: it would tie almost everything, so it stays
+//!   out too, and the answer names it. A run is never a hub: its facts
+//!   come from one call.
 //!
 //! A pair of facts as close as a pair of `duplicates` shows there, not
 //! here. The view counts it.
@@ -28,7 +30,7 @@ use autumn_harvest_agent::AgentError;
 use autumn_plugin_aletheiadb::aletheiadb::experimental::wormhole::WormholeDetector;
 use autumn_plugin_aletheiadb::aletheiadb::{self, NodeId, PropertyMapBuilder, PropertyValue};
 use autumn_plugin_aletheiadb::{AletheiaDbError, EdgeView, ErrorKind as DbErrorKind, ReadTx};
-use littleguy_core::explore::{kept, pair_key, permille};
+use littleguy_core::explore::{hub, kept, pair_key, permille};
 
 use super::super::entities::outside_of;
 use super::super::graph::{EMBEDDING, EPISODE, FACT, FROM, MENTIONS, OBJECT, SUBJECT, text};
@@ -55,11 +57,15 @@ pub const MAX_THRESHOLD: u64 = 990;
 pub const DEFAULT_THRESHOLD: u64 = 750;
 
 /// The closeness of two facts that `duplicates` shows, in thousandths.
-pub const DUPLICATE: u16 = 920;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the threshold of duplicates is at most 1000"
+)]
+pub const DUPLICATE: u16 = super::duplicates::DEFAULT_THRESHOLD as u16;
 
-/// The most memories of the pool that one tie may join. Past it the tie is
-/// a hub.
-pub const MAX_DEGREE: usize = 64;
+/// The most memories of the pool that one entity may tie. Past it the
+/// entity is a hub. A run is never a hub: its facts come from one call.
+pub const MAX_DEGREE: u64 = 64;
 
 /// The nearest memories that Wormhole checks for each memory. Memories of
 /// one run are each other's nearest, so a small number would hide the
@@ -118,11 +124,12 @@ pub struct Gaps {
     pub more: usize,
     /// The pairs of facts close enough for `duplicates`, left out.
     pub duplicates: usize,
-    /// The newest memories that name no entity, left out of the pool.
+    /// The newest memories left out of the pool: they name no entity, or
+    /// hold outside text.
     pub untied: usize,
-    /// The hubs left out of the ties: at most [`MAX_HUBS`] entity names.
+    /// The entity hubs left out of the ties: at most [`MAX_HUBS`] names.
     pub hubs: Vec<String>,
-    /// How many ties were hubs.
+    /// How many entities were hubs.
     pub hub_count: usize,
     /// The memories of the pool.
     pub pool: usize,
@@ -299,7 +306,8 @@ fn copy(ties: &Ties) -> (Vec<Row>, Vec<Link>, Vec<Tie>) {
         }
     };
     for (tie, joined) in &ties.joins {
-        if joined.len() > MAX_DEGREE {
+        let degree = u64::try_from(joined.len()).unwrap_or(u64::MAX);
+        if matches!(tie, Tie::Entity(_)) && hub(degree, MAX_DEGREE) {
             hubs.push(*tie);
             continue;
         }

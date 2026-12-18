@@ -461,8 +461,8 @@ async fn an_asked_no_op_sweep_publishes_its_report_and_stops_running() {
     worker.abort();
     let last = disk.health().unwrap().last_sweep.unwrap();
     assert_eq!(last.asked, Some(SweepScope::Stale));
-    assert!(last.removed.is_empty());
-    assert!(last.errors.is_empty());
+    assert_eq!(last.removed, Vec::<Removed>::new());
+    assert_eq!(last.errors, Vec::<String>::new());
     assert_eq!(last.freed_bytes, 0);
     assert_eq!(last.kept_busy, 0);
 }

@@ -36,15 +36,22 @@ fn broad(dir: &Path) -> Config {
     let mut config = config();
     config.tools.runs = true;
     config.tools.plans = true;
-    config.refine = Some(littleguy_core::RefineConfig::default());
-    config.sandbox = Some(littleguy_core::SandboxConfig {
-        backend: littleguy_core::SandboxBackend::Process,
-        network: false,
-        approve: littleguy_core::SandboxApprove::Always,
-        files: littleguy_core::SandboxFiles::Shared,
-        limits: littleguy_core::SandboxLimits::default(),
-        env: littleguy_core::RunEnv::default(),
-    });
+    // A section of a feature that the build leaves out fails the start.
+    #[cfg(feature = "refine")]
+    {
+        config.refine = Some(littleguy_core::RefineConfig::default());
+    }
+    #[cfg(feature = "sandbox")]
+    {
+        config.sandbox = Some(littleguy_core::SandboxConfig {
+            backend: littleguy_core::SandboxBackend::Process,
+            network: false,
+            approve: littleguy_core::SandboxApprove::Always,
+            files: littleguy_core::SandboxFiles::Shared,
+            limits: littleguy_core::SandboxLimits::default(),
+            env: littleguy_core::RunEnv::default(),
+        });
+    }
     #[cfg(feature = "scripts")]
     {
         config.scripts = Some(littleguy_core::ScriptsConfig {

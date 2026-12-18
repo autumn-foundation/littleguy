@@ -145,6 +145,12 @@ mod unit {
 
     use super::*;
 
+    /// `tool` as the harness takes it.
+    #[cfg(feature = "web")]
+    fn shared(tool: impl Tool) -> Arc<dyn Tool> {
+        Arc::new(tool)
+    }
+
     /// Each tool of this crate says whether a call that a restart starts
     /// again may run again (issue #474). A new tool picks a row.
     #[test]
@@ -157,9 +163,9 @@ mod unit {
                 #[cfg(feature = "search-notes")]
                 search_notes_tool(),
                 #[cfg(feature = "web")]
-                Arc::new(SearchTool::new("k")),
+                shared(SearchTool::new("k")),
                 #[cfg(feature = "web")]
-                Arc::new(FetchTool::new(1_000)),
+                shared(FetchTool::new(1_000)),
             ])
             .collect();
         let table: Vec<(&str, bool)> = tools

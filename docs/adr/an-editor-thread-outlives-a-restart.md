@@ -105,7 +105,7 @@ The daemon already has the two reads that a load needs:
 - A thread now shows every turn of the conversation, from each channel,
   as the history does. A message from Slack shows as a user chunk too.
 - Each `session/new` of a bridge that loads costs one `Conversations`
-  read, and each load costs two. It reads the clears and the turns of the runtime database, beside
-  the loop (ADR 0038).
+  read, and each load costs two. The read walks the clears and the turns
+  of the runtime database, beside the loop (ADR 0038).
 - A thread that started before the first turn of a conversation cannot
   reopen. Its error says what to do.

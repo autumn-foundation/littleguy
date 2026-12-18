@@ -533,13 +533,14 @@ fn the_reads_of_a_load_read_the_same_in_the_bridge_and_the_daemon() {
         read(&Response::Conversations {
             entries: vec![entry(9, true), entry(4, false)],
             keep_days: 30,
-            partial: false,
+            partial: true,
         }),
         WireResponse::Conversations {
             entries: vec![
                 WireEntry { id: 9, live: true },
                 WireEntry { id: 4, live: false },
             ],
+            partial: true,
         }
     );
 }

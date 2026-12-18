@@ -1598,7 +1598,22 @@ mod load {
         if let Some(id) = live {
             entries.insert(0, ConversationEntry { id, live: true });
         }
-        Response::Conversations { entries }
+        Response::Conversations {
+            entries,
+            partial: false,
+        }
+    }
+
+    /// A listing after a purge took the first turns of the conversation
+    /// that goes on: the one entry is live, and its id moved on.
+    fn purged(live: i64) -> Response {
+        Response::Conversations {
+            entries: vec![ConversationEntry {
+                id: live,
+                live: true,
+            }],
+            partial: true,
+        }
     }
 
     fn turn(from: Speaker, text: &str) -> Turn {
@@ -1804,6 +1819,45 @@ mod load {
                 Request::Conversations
             ]
         );
+    }
+
+    /// `[runs] keep_days` purged the first turns of the conversation, so
+    /// its id moved on with no `/new`. The thread still reopens.
+    #[tokio::test]
+    async fn a_thread_whose_first_turns_a_purge_took_reopens() {
+        let script = Script::default()
+            .call(purged(40))
+            .call(Response::History {
+                turns: vec![turn(Speaker::Assistant, "still here")],
+            })
+            .call(purged(40));
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, before) = load(&mut editor, "lg-conversation-9-x").await;
+        assert!(loaded.get("error").is_none(), "{loaded}");
+        assert_eq!(
+            updates(&before),
+            vec![(
+                String::from("agent_message_chunk"),
+                String::from("still here")
+            )]
+        );
+        // A purge with a conversation that ended in the listing is no open
+        // start: the thread of an older id ended.
+        let script = Script::default().call(Response::Conversations {
+            entries: vec![
+                ConversationEntry { id: 40, live: true },
+                ConversationEntry {
+                    id: 20,
+                    live: false,
+                },
+            ],
+            partial: true,
+        });
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, _) = load(&mut editor, "lg-conversation-9-x").await;
+        assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
     }
 
     fn load_turns() -> usize {

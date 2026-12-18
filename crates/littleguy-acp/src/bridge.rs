@@ -25,7 +25,7 @@ use crate::commands::{self, COMMANDS};
 use crate::daemon::{Daemon, DaemonError};
 use crate::files::{self, Mode};
 #[cfg(feature = "load")]
-use crate::load::{self, Load};
+use crate::load::{self, Live, Load};
 use crate::rpc::{Handler, Notice, Peer, Reply, RpcError};
 use crate::schema::{
     AgentCapabilities, AvailableCommand, CancelNotification, CommandInput, ContentBlock,
@@ -451,8 +451,8 @@ impl<D: Daemon> Bridge<D> {
             return nonce;
         }
         match self.live().await {
-            Ok(Some(live)) => load::session_id(live, &nonce),
-            Ok(None) => nonce,
+            Ok(Live { id: Some(live), .. }) => load::session_id(live, &nonce),
+            Ok(Live { id: None, .. }) => nonce,
             Err(error) => {
                 // A thread that cannot reopen still works now.
                 tracing::warn!(message = %error.message, "no conversation for the new thread");
@@ -463,19 +463,23 @@ impl<D: Daemon> Bridge<D> {
 
     /// The conversation that goes on now, if the assistant has one.
     #[cfg(feature = "load")]
-    async fn live(&self) -> Result<Option<i64>, RpcError> {
+    async fn live(&self) -> Result<Live, RpcError> {
         let Source::Shared(daemon) = &self.source else {
-            return Ok(None);
+            return Ok(Live {
+                id: None,
+                open_start: false,
+            });
         };
         match daemon
             .call(Request::Conversations)
             .await
             .map_err(|e| daemon_error(&e))?
         {
-            Response::Conversations { entries } => Ok(entries
-                .into_iter()
-                .find(|entry| entry.live)
-                .map(|entry| entry.id)),
+            Response::Conversations { entries, partial } => {
+                let pairs: Vec<(i64, bool)> =
+                    entries.iter().map(|entry| (entry.id, entry.live)).collect();
+                Ok(Live::of(&pairs, partial))
+            }
             other => Err(unexpected(&other)),
         }
     }
@@ -493,9 +497,12 @@ impl<D: Daemon> Bridge<D> {
         let asked = load::conversation_of(&request.session_id);
         let live = match asked {
             Some(_) => self.live().await?,
-            None => None,
+            None => Live {
+                id: None,
+                open_start: false,
+            },
         };
-        match load::verdict(asked, live) {
+        match load::verdict(asked, live.id, live.open_start) {
             Load::Attach => {}
             Load::Ended => return Err(RpcError::new(crate::rpc::INVALID_PARAMS, ENDED_THREAD)),
             Load::Unknown => {
@@ -513,7 +520,8 @@ impl<D: Daemon> Bridge<D> {
         // The two reads are apart, and another client may start a new
         // conversation between them. So the conversation must still go on
         // after the history read, or the turns may belong to another one.
-        if load::verdict(asked, self.live().await?) != Load::Attach {
+        let after = self.live().await?;
+        if after.id != live.id || load::verdict(asked, after.id, after.open_start) != Load::Attach {
             return Err(RpcError::new(crate::rpc::INVALID_PARAMS, ENDED_THREAD));
         }
         let id = request.session_id;

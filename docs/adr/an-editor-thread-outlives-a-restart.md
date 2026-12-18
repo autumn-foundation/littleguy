@@ -56,6 +56,19 @@ The daemon already has the two reads that a load needs:
     before the first turn): the error says that it cannot reopen and that
     a new thread goes on with the current conversation.
   The load asks the daemon nothing for an id that names no conversation.
+- **A purge does not end a thread.** The id of a conversation is the
+  place of its first turn that the database keeps. `[runs] keep_days`
+  purges old runs, so in a conversation that runs longer than that, the
+  id moves on with no `/new`. The listing says `partial` when a purge
+  took runs. When it is partial and lists no conversation that ended, the
+  start of the live one is open: an id at or before its oldest kept turn
+  still reopens, and so does any id when no turn of it is kept. A newer
+  id never reopens. The one wrong reopen left: a thread whose own turns
+  are all older than `keep_days`, in a conversation that a `/new` ended
+  where the listing holds no turn of the editor or the CLI from before
+  that `/new`. It reopens onto the current conversation, and it shows
+  that conversation's turns, so the thread never claims turns that are
+  not there.
   The two reads are apart, so the load reads `Conversations` again after
   `History`. A `/new` between them ends the load, and the thread never
   shows the turns of another conversation.
@@ -78,8 +91,10 @@ The daemon already has the two reads that a load needs:
 - **The proof.** Verus proves `verdict` and `replay_from`
   (`formal/verus/src/acp_load.rs`). A thread reopens exactly when it
   names the conversation that goes on, so it never reopens onto another
-  one. A replay holds at most its limit, ends at the last turn, and shows
-  a thread that fits whole.
+  one while the start of the live conversation is kept. After a purge,
+  only an id at or before the oldest kept turn reopens. A replay holds at
+  most its limit, ends at the last turn, and shows a thread that fits
+  whole.
 
 ## Alternatives
 

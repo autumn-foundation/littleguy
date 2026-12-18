@@ -17,30 +17,43 @@ pub enum Load {
 }
 
 // mirror: crates/littleguy-acp/src/load.rs verdict
-pub fn verdict(asked: Option<i64>, live: Option<i64>) -> (r: Load)
+pub fn verdict(asked: Option<i64>, live: Option<i64>, open_start: bool) -> (r: Load)
     ensures
-        // A thread reopens exactly when it names the conversation that
-        // goes on now. So a thread never reopens onto another conversation.
-        (r == Load::Attach) <==> (asked.is_some() && live.is_some()
-            && asked.unwrap() == live.unwrap()),
         // A thread that names no conversation is unknown, whatever goes on.
         (r == Load::Unknown) <==> asked.is_none(),
-        // A thread that names a conversation that no longer goes on ends.
-        (r == Load::Ended) <==> (asked.is_some() && (live.is_none()
-            || asked.unwrap() != live.unwrap())),
+        // With the start of the live conversation kept, a thread reopens
+        // exactly when it names that conversation. So it never reopens
+        // onto another one.
+        !open_start ==> ((r == Load::Attach) <==> (asked.is_some() && live.is_some()
+            && asked.unwrap() == live.unwrap())),
+        // A thread of the live conversation always reopens.
+        (asked.is_some() && live.is_some() && asked.unwrap() == live.unwrap())
+            ==> r == Load::Attach,
+        // Once a purge took the start, a thread reopens only with an id at
+        // or before the oldest kept turn: a purge only moves the id on. A
+        // newer id never reopens.
+        (r == Load::Attach && live.is_some()) ==> asked.unwrap() <= live.unwrap(),
+        // Each other thread ends.
+        (r == Load::Ended) <==> (asked.is_some() && r != Load::Attach),
 {
     // mirror-begin verdict
     match asked {
         None => Load::Unknown,
         Some(asked) => match live {
             Some(live) => {
-                if live == asked {
+                if live == asked || (open_start && asked < live) {
                     Load::Attach
                 } else {
                     Load::Ended
                 }
             }
-            None => Load::Ended,
+            None => {
+                if open_start {
+                    Load::Attach
+                } else {
+                    Load::Ended
+                }
+            }
         },
     }
     // mirror-end verdict

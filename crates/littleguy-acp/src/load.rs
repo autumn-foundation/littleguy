@@ -61,21 +61,57 @@ pub fn conversation_of(session: &str) -> Option<i64> {
     digits.parse().ok()
 }
 
-/// What a load of a session that names `asked` does, while `live` goes on.
+/// The conversation that goes on, as a load sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Live {
+    /// The id of the conversation that goes on: the place of its first
+    /// turn that the database keeps. `None` when it keeps no turn of it.
+    pub id: Option<i64>,
+    /// Whether the start of that conversation is gone: a purge took the
+    /// runs before the oldest that the file keeps, and the listing holds no
+    /// conversation that ended. So its first turns may be older than `id`.
+    pub open_start: bool,
+}
+
+impl Live {
+    /// The conversation that goes on, from a listing of `(id, live)` pairs
+    /// and whether a purge took its oldest runs.
+    #[must_use]
+    pub fn of(entries: &[(i64, bool)], partial: bool) -> Self {
+        Self {
+            id: entries.iter().find(|(_, live)| *live).map(|(id, _)| *id),
+            open_start: partial && entries.iter().all(|(_, live)| *live),
+        }
+    }
+}
+
+/// What a load of a session that names `asked` does, while `live` goes
+/// on.
+///
+/// With `open_start`, the purge of `[runs] keep_days` took the start
+/// of the conversation that goes on. Its id then moves past the id that a
+/// thread named, with no `/new`. So an older id still reattaches, and so
+/// does any id when the database keeps no turn of it.
 #[must_use]
-pub const fn verdict(asked: Option<i64>, live: Option<i64>) -> Load {
+pub const fn verdict(asked: Option<i64>, live: Option<i64>, open_start: bool) -> Load {
     // mirror-begin verdict
     match asked {
         None => Load::Unknown,
         Some(asked) => match live {
             Some(live) => {
-                if live == asked {
+                if live == asked || (open_start && asked < live) {
                     Load::Attach
                 } else {
                     Load::Ended
                 }
             }
-            None => Load::Ended,
+            None => {
+                if open_start {
+                    Load::Attach
+                } else {
+                    Load::Ended
+                }
+            }
         },
     }
     // mirror-end verdict
@@ -102,19 +138,57 @@ mod tests {
 
     #[test]
     fn a_session_of_the_live_conversation_reattaches() {
-        assert_eq!(verdict(Some(7), Some(7)), Load::Attach);
+        assert_eq!(verdict(Some(7), Some(7), false), Load::Attach);
+        assert_eq!(verdict(Some(7), Some(7), true), Load::Attach);
     }
 
     #[test]
     fn a_session_of_an_ended_conversation_ends() {
-        assert_eq!(verdict(Some(7), Some(9)), Load::Ended);
-        assert_eq!(verdict(Some(7), None), Load::Ended);
+        assert_eq!(verdict(Some(7), Some(9), false), Load::Ended);
+        assert_eq!(verdict(Some(7), None, false), Load::Ended);
+        // A newer id never names the start of the live conversation.
+        assert_eq!(verdict(Some(9), Some(7), true), Load::Ended);
+    }
+
+    /// The purge moves the id of the live conversation, with no `/new`.
+    #[test]
+    fn a_session_whose_first_turns_a_purge_took_reattaches() {
+        assert_eq!(verdict(Some(7), Some(9), true), Load::Attach);
+        assert_eq!(verdict(Some(7), None, true), Load::Attach);
     }
 
     #[test]
     fn a_session_that_names_no_conversation_is_unknown() {
-        assert_eq!(verdict(None, Some(7)), Load::Unknown);
-        assert_eq!(verdict(None, None), Load::Unknown);
+        assert_eq!(verdict(None, Some(7), true), Load::Unknown);
+        assert_eq!(verdict(None, None, false), Load::Unknown);
+    }
+
+    #[test]
+    fn the_start_is_open_only_after_a_purge_and_with_no_ended_conversation() {
+        let live = Live::of(&[(9, true)], true);
+        assert_eq!(
+            live,
+            Live {
+                id: Some(9),
+                open_start: true
+            }
+        );
+        assert!(!Live::of(&[(9, true)], false).open_start);
+        assert!(!Live::of(&[(9, true), (3, false)], true).open_start);
+        assert_eq!(
+            Live::of(&[], true),
+            Live {
+                id: None,
+                open_start: true
+            }
+        );
+        assert_eq!(
+            Live::of(&[(3, false)], true),
+            Live {
+                id: None,
+                open_start: false
+            }
+        );
     }
 
     #[test]

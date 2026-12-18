@@ -294,19 +294,41 @@ pub struct ConversationEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Known {
-    Reply { text: String },
-    Duplicate { last_answer: Option<String> },
-    NoAnswer { reason: String },
+    Reply {
+        text: String,
+    },
+    Duplicate {
+        last_answer: Option<String>,
+    },
+    NoAnswer {
+        reason: String,
+    },
     Dropped,
-    Waiting { approval: i64 },
-    Busy { approval: i64 },
-    Approvals { entries: Vec<ApprovalEntry> },
+    Waiting {
+        approval: i64,
+    },
+    Busy {
+        approval: i64,
+    },
+    Approvals {
+        entries: Vec<ApprovalEntry>,
+    },
     Cleared,
     Answered,
-    Stopped { stopped: bool },
-    History { turns: Vec<Turn> },
-    Conversations { entries: Vec<ConversationEntry> },
-    Error { message: String },
+    Stopped {
+        stopped: bool,
+    },
+    History {
+        turns: Vec<Turn>,
+    },
+    Conversations {
+        entries: Vec<ConversationEntry>,
+        #[serde(default)]
+        partial: bool,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// The kinds of [`Known`], as the wire spells them.
@@ -379,6 +401,9 @@ pub enum Response {
     Conversations {
         /// The conversations.
         entries: Vec<ConversationEntry>,
+        /// Whether a purge took the runs before the oldest that the file
+        /// keeps, so the first turns of the oldest conversation are gone.
+        partial: bool,
     },
     /// The request failed.
     Error {
@@ -406,7 +431,7 @@ impl From<Known> for Response {
             Known::Answered => Self::Answered,
             Known::Stopped { stopped } => Self::Stopped { stopped },
             Known::History { turns } => Self::History { turns },
-            Known::Conversations { entries } => Self::Conversations { entries },
+            Known::Conversations { entries, partial } => Self::Conversations { entries, partial },
             Known::Error { message } => Self::Error { message },
         }
     }

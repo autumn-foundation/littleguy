@@ -37,6 +37,18 @@ pub const MAX_KEPT: i64 = 500;
 const TRIM: &str = "DELETE FROM kept_news WHERE id < \
      (SELECT id FROM kept_news ORDER BY id DESC LIMIT 1 OFFSET ?1 - 1)";
 
+/// Whether a settle must trim the kept news: the `held` rows that it
+/// read and the `added` rows of its plan pass the `cap`. Only a settle
+/// adds rows, so a store under the cap stays under it when this is false.
+/// At the cap, an op with no news then reads no trim
+/// (`docs/sql-profiles/kept-news-trim-skip`). The sum never overflows.
+#[must_use]
+pub const fn must_trim(held: u64, added: u64, cap: u64) -> bool {
+    // mirror-begin must_trim
+    added > cap || held > cap - added
+    // mirror-end must_trim
+}
+
 /// One news turn that the owner did not see yet, kept outside the window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptNews {
@@ -102,7 +114,10 @@ impl SqliteStores {
                 write_mark(tx, mark)?;
             }
             let mark = read_mark(tx)?;
-            let plan = plan(mark.as_ref(), &kept_rows(tx)?);
+            let kept = kept_rows(tx)?;
+            let plan = plan(mark.as_ref(), &kept);
+            let held = u64::try_from(kept.len()).unwrap_or(u64::MAX);
+            let added = u64::try_from(plan.keep.len()).unwrap_or(u64::MAX);
             for id in plan.drop {
                 tx.execute(
                     "DELETE FROM kept_news WHERE id = ?1",
@@ -116,7 +131,9 @@ impl SqliteStores {
                     params![anchor.turns.cast_signed(), tail, text],
                 )?;
             }
-            tx.execute(TRIM, params![MAX_KEPT])?;
+            if must_trim(held, added, MAX_KEPT.cast_unsigned()) {
+                tx.execute(TRIM, params![MAX_KEPT])?;
+            }
             Ok(())
         })
     }
@@ -361,6 +378,66 @@ mod tests {
                 left_after(TRIM, &steps, cap),
                 left_after(scan, &steps, cap)
             );
+        }
+
+        /// The guard trims exactly when the rows that a settle held and the
+        /// rows that it adds pass the cap, at the ends of a `u64` too.
+        #[test]
+        fn the_guard_trims_past_the_cap(held: u64, added: u64, cap: u64) {
+            proptest::prop_assert_eq!(
+                must_trim(held, added, cap),
+                u128::from(held) + u128::from(added) > u128::from(cap)
+            );
+        }
+
+        /// The settles keep the same rows as a list that trims after each
+        /// settle: each step adds its rows, and drops the rows at its picks.
+        /// The steps run under the cap, to it and past it.
+        #[test]
+        fn the_settles_keep_the_rows_of_a_trim_at_each_settle(
+            steps in proptest::collection::vec(
+                (0_usize..260, proptest::collection::vec(0_usize..600, 0..4)),
+                0..6,
+            ),
+        ) {
+            let stores = SqliteStores::open_in_memory().unwrap();
+            let cap = usize::try_from(MAX_KEPT).unwrap();
+            let mut model: Vec<String> = Vec::new();
+            let mut next = 0_u64;
+            for (added, picks) in steps {
+                let texts: Vec<String> = (next..next + added as u64)
+                    .map(|n| n.to_string())
+                    .collect();
+                next += added as u64;
+                stores
+                    .settle_news(None, |_, kept| {
+                        let drop: Vec<u64> = picks
+                            .iter()
+                            .filter_map(|pick| kept.get(*pick).map(|row| row.id))
+                            .collect();
+                        NewsPlan {
+                            keep: texts.iter().map(|text| (anchor(0), text.clone())).collect(),
+                            drop,
+                        }
+                    })
+                    .unwrap();
+                let mut picked: Vec<usize> = picks.into_iter().filter(|pick| *pick < model.len()).collect();
+                picked.sort_unstable();
+                picked.dedup();
+                for pick in picked.into_iter().rev() {
+                    model.remove(pick);
+                }
+                model.extend(texts);
+                let over = model.len().saturating_sub(cap);
+                model.drain(..over);
+                let kept: Vec<String> = stores
+                    .kept_news()
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.text)
+                    .collect();
+                proptest::prop_assert_eq!(&kept, &model);
+            }
         }
     }
 

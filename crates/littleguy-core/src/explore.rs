@@ -107,6 +107,27 @@ pub const fn related_shown(
     // mirror-end related_shown
 }
 
+/// The end of bucket `i` of `n` equal buckets from `from` to `to`, in
+/// milliseconds. The last bucket ends at `to`. A bucket ends inside the
+/// span, and no bucket ends before the one before it.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    reason = "the span is positive and below 2^64, and the end lies between from and to"
+)]
+pub const fn bucket_end(from: i64, to: i64, n: u64, i: u64) -> i64 {
+    // mirror-begin bucket_end
+    if n == 0 || i + 1 >= n || to <= from {
+        return if to > from { to } else { from };
+    }
+    let span = ((to as i128) - (from as i128)) as u128;
+    let step = span * ((i + 1) as u128) / (n as u128);
+    ((from as i128) + (step as i128)) as i64
+    // mirror-end bucket_end
+}
+
 /// A score of zero or more in thousandths, so two scores that differ in
 /// their last bits sort as one. A score that is not a number, or below
 /// zero, is 0. A score past the range is [`u32::MAX`].
@@ -226,6 +247,26 @@ mod tests {
             if (low..=high).contains(&value) {
                 prop_assert_eq!(held, value);
             }
+        }
+
+        #[test]
+        fn the_buckets_end_inside_the_span_in_order_and_the_last_at_its_end(
+            from in -1_000_000_000_000i64..1_000_000_000_000,
+            span in 0i64..1_000_000_000_000,
+            n in 1u64..=12,
+        ) {
+            let to = from + span;
+            let mut last = from;
+            for i in 0..n {
+                let end = bucket_end(from, to, n, i);
+                prop_assert!(from <= end && end <= to);
+                prop_assert!(last <= end);
+                if span >= i64::try_from(n).unwrap() && i > 0 {
+                    prop_assert!(last < end, "the ends rise when the span holds a bucket each");
+                }
+                last = end;
+            }
+            prop_assert_eq!(bucket_end(from, to, n, n - 1), to);
         }
 
         #[test]

@@ -68,6 +68,10 @@ explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugi
 # Prophet with the entity graph (`explore-copy`, ADR
 # `explore-through-a-copy`, ADR `related-through-shared-entities`).
 explore-copy = ["explore", "autumn-plugin-aletheiadb/semantic-reasoning"]
+# An `explore` view that builds a history on a copy: how what the memory
+# held about a topic moved over time, through Kairos, Aura and Thermos
+# (`explore-history`, ADR `drift-of-a-topic`).
+explore-history = ["explore-copy"]
 # The San Mateo store of the OAuth connections, with a connection per call
 # in a tenant database (`san_mateo`, ADR 0052).
 oauth = ["dep:async-trait", "dep:chrono", "dep:san-mateo", "dep:san-mateo-sqlite", "dep:tokio", "dep:uuid"]

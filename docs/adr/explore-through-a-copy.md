@@ -6,6 +6,10 @@ Accepted, 2026-12-17. Mark asked for the engines of AletheiaDB that
 [ADR: explore the memory](explore-the-memory.md) left out. Roadmap entry
 [explore-through-a-copy](../roadmap/explore-through-a-copy.md).
 
+Amended 2026-12-18 by [ADR: drift of a topic](drift-of-a-topic.md): a
+view may count ended facts inside a centre or a count, though never
+show one as a row. §1, §3 and the reverse brainstorm hold that rule.
+
 Amended 2026-12-17: the first text said that many owners share one
 database, and that a copy keeps an engine from reading other owners.
 That is wrong. Each littleguy has its own database: one `lg serve`
@@ -120,7 +124,7 @@ answer, and a copy would hold the same nodes
 |---|---|---|
 | `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning? |
 | `related` | Prophet | Which entities share neighbours, but no fact? It runs on a copy of the entity graph, not of the nodes ([ADR: related through shared entities](related-through-shared-entities.md)). |
-| `drift` | Aura, Thermos, Kairos, the drift math | How has a topic moved over time? |
+| `drift` | Aura, Thermos, Kairos, the drift math | How has what the memory held about a topic moved over time? It rebuilds one history on a copy ([ADR: drift of a topic](drift-of-a-topic.md)). |
 | `changes` | the temporal diff and Narrative | What changed in the memory between two times? |
 | `trail` | Ariadne | How does one topic lead to another? |
 | `unlinked` | Wormhole | Which memories are close in meaning, but far apart in the graph? |
@@ -184,7 +188,7 @@ waits on work that no one has planned.
 | Risk | Counter |
 |---|---|
 | A copy holds a node that the call does not ask for. | The rows come from the scope index of the store, or from `nearest`, which passes `keep`. A test writes a node in a scope that the call does not ask, and checks that no view shows it. |
-| An answer shows an ended version. | The pool skips a node with `ended_ms`, and each row passes `keep` again after the engine. A test replaces a fact. |
+| An answer shows an ended version. | The pool skips a node with `ended_ms`, and each row passes `keep` again after the engine. A test replaces a fact. `drift` counts ended facts in its centres and counts only. |
 | An answer shows an id of the copy. | `Copy::real` maps each id back. A row with no map is dropped. |
 | A copy grows past memory. | The cap refuses it whole, before it starts. |
 | Two copies at once double the cost. | One semaphore for the process. The permit lives in the blocking task. |

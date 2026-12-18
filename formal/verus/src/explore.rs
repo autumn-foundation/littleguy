@@ -1,10 +1,12 @@
 //! The integer rules of the `explore` views (ADR `explore-the-memory`): the
-//! range of an asked value, the split of `typical`, and the pairs of
-//! `duplicates`.
+//! range of an asked value, the split of `typical`, the pairs of
+//! `duplicates`, the flags of `audit`, the rows of `related` and the
+//! buckets of `drift`.
 //!
 //! Each function mirrors `littleguy-core/src/explore.rs`. The bodies
 //! between the mirror markers must match the Rust source token for token.
 
+use vstd::arithmetic::div_mod::{lemma_div_by_multiple, lemma_div_is_ordered, lemma_div_pos_is_pos};
 use vstd::prelude::*;
 
 verus! {
@@ -139,6 +141,57 @@ pub fn related_shown(
     // mirror-begin related_shown
     candidate != target && !linked && !hub(degree, max_degree)
     // mirror-end related_shown
+}
+
+/// The step of a bucket that is not the last: `span * k / n` with `k` below
+/// `n`. The product fits a `u128`, and the step is never more than the span.
+pub proof fn lemma_bucket_step(span: int, k: int, n: int)
+    requires
+        0 < span < 0x1_0000_0000_0000_0000,
+        0 < k < n,
+        n < 0x1_0000_0000_0000_0000,
+    ensures
+        0 <= span * k < 0x1_0000_0000_0000_0000_0000_0000_0000_0000,
+        0 <= (span * k) / n <= span,
+{
+    assert(span * k <= span * n) by (nonlinear_arith)
+        requires
+            0 < span,
+            k < n,
+    ;
+    assert(0 <= span * k < 0x1_0000_0000_0000_0000_0000_0000_0000_0000) by (nonlinear_arith)
+        requires
+            0 < span < 0x1_0000_0000_0000_0000,
+            0 < k < 0x1_0000_0000_0000_0000,
+    ;
+    lemma_div_is_ordered(span * k, span * n, n);
+    lemma_div_by_multiple(span, n);
+    lemma_div_pos_is_pos(span * k, n);
+}
+
+// mirror: crates/littleguy-core/src/explore.rs bucket_end
+pub fn bucket_end(from: i64, to: i64, n: u64, i: u64) -> (r: i64)
+    requires
+        i < u64::MAX,
+    ensures
+        // A bucket ends inside the span.
+        from <= to && n > 0 && i < n ==> from <= r && r <= to,
+        // The last bucket ends at the end of the span.
+        from <= to && i + 1 == n ==> r == to,
+{
+    proof {
+        if n > 0 && i + 1 < n && to > from {
+            lemma_bucket_step(to - from, i + 1, n as int);
+        }
+    }
+    // mirror-begin bucket_end
+    if n == 0 || i + 1 >= n || to <= from {
+        return if to > from { to } else { from };
+    }
+    let span = ((to as i128) - (from as i128)) as u128;
+    let step = span * ((i + 1) as u128) / (n as u128);
+    ((from as i128) + (step as i128)) as i64
+    // mirror-end bucket_end
 }
 
 /// A higher cap never hides an entity that a lower cap shows.

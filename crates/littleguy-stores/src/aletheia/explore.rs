@@ -17,6 +17,9 @@
 //!   Kaplan-Meier estimator of the half-life, and the oldest current facts.
 //! - [`AletheiaStores::audit`]: the ends, replaces and disputes that join
 //!   two entries that share little meaning, through Polygraph.
+//! - `AletheiaStores::drift`: how what the memory held about a topic
+//!   moved over time, through Kairos, Aura and Thermos on a copy. Ended
+//!   facts count inside its centres and counts, and never show as rows.
 //! - `AletheiaStores::related`: the entities that share neighbours with
 //!   one entity but no fact, through Prophet on a copy. It needs the
 //!   entity graph and the copies. Its rows are entities, which no recall
@@ -32,6 +35,8 @@
 #[cfg(feature = "entity-graph")]
 mod about;
 mod audit;
+#[cfg(feature = "explore-history")]
+mod drift;
 mod duplicates;
 #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
 mod related;
@@ -48,6 +53,8 @@ use littleguy_core::recall_window::Window;
 #[cfg(feature = "entity-graph")]
 pub use self::about::{About, AboutRow, Known, Role};
 pub use self::audit::{Audit, Audited, Checked, Flag, Origin};
+#[cfg(feature = "explore-history")]
+pub use self::drift::{Bucket, Drift, Drifted, Jump};
 pub use self::duplicates::{CANDIDATES, Duplicates, NEIGHBOURS, Pair};
 #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
 pub use self::related::{Related, RelatedRow, Relation};
@@ -75,6 +82,15 @@ pub mod audit_limits {
 /// The limits of the `duplicates` view.
 pub mod duplicates_limits {
     pub use super::duplicates::{DEFAULT_THRESHOLD, MAX_THRESHOLD, MIN_THRESHOLD};
+}
+
+/// The limits of the `drift` view.
+#[cfg(feature = "explore-history")]
+pub mod drift_limits {
+    pub use super::drift::{
+        DEFAULT_BUCKETS, DEFAULT_POOL, DEFAULT_ROWS, DEFAULT_THRESHOLD, MAX_BUCKETS, MAX_POOL,
+        MAX_ROWS, MAX_THRESHOLD, MIN_BUCKETS, MIN_HELD, MIN_POOL, MIN_THRESHOLD,
+    };
 }
 
 /// The limits of the `related` view.

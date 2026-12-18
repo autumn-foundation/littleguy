@@ -8,6 +8,10 @@ search and other tools of AletheiaDB in littleguy. Roadmap entry
 [ADR 0049](0049-connect-by-meaning.md), [ADR 0050](0050-more-than-memory-in-aletheiadb.md)
 and [ADR: memory is an entity graph](memory-is-an-entity-graph.md).
 
+Amended 2026-12-18 by [ADR: drift of a topic](drift-of-a-topic.md): a
+view may count ended facts inside a centre or a count, though never
+show one as a row.
+
 Amended 2026-12-17: the first text said that many owners share one
 database. That is wrong. Since ADR `durability`, one `lg serve` serves
 one owner, and each littleguy has its own database. The scopes of the

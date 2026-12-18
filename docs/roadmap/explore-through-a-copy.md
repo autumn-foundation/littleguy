@@ -9,7 +9,9 @@ other kinds do not crowd its answer. `themes` groups the memory into its
 main themes with Cartographer, and `related` ranks the entities that
 share neighbours with Prophet
 ([related-through-shared-entities](related-through-shared-entities.md)).
-`drift`, `changes`, `trail` and `unlinked` follow, one per PR
+`drift` follows a topic over time with Kairos, Aura and Thermos
+([drift-of-a-topic](drift-of-a-topic.md)). `changes`, `trail` and
+`unlinked` follow, one per PR
 ([ADR: explore through a copy](../adr/explore-through-a-copy.md)).
 `audit` needs no copy, and runs on the store
 ([audit-the-ends](audit-the-ends.md)).

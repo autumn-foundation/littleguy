@@ -139,7 +139,53 @@ fn tls() {
 
 #[cfg(test)]
 mod unit {
+    use std::sync::Arc;
+
+    use autumn_harvest_agent::Tool;
+
     use super::*;
+
+    /// Each tool of this crate says whether a call that a restart starts
+    /// again may run again (issue #474). A new tool picks a row.
+    #[test]
+    fn each_tool_says_whether_a_repeat_changes_nothing() {
+        let tools: Vec<Arc<dyn Tool>> = file_tools()
+            .into_iter()
+            .chain([
+                #[cfg(feature = "grep-files")]
+                grep_files_tool(),
+                #[cfg(feature = "search-notes")]
+                search_notes_tool(),
+                #[cfg(feature = "web")]
+                Arc::new(SearchTool::new("k")),
+                #[cfg(feature = "web")]
+                Arc::new(FetchTool::new(1_000)),
+            ])
+            .collect();
+        let table: Vec<(&str, bool)> = tools
+            .iter()
+            .map(|tool| (tool.name(), tool.idempotent()))
+            .collect();
+        let want = [
+            ("read_file", true),
+            ("write_file", true),
+            ("list_files", true),
+            ("delete_file", true),
+            #[cfg(feature = "grep-files")]
+            ("grep_files", true),
+            #[cfg(feature = "search-notes")]
+            ("search_notes", true),
+            #[cfg(feature = "web")]
+            ("web_search", true),
+            // A fetch logs its page again.
+            #[cfg(feature = "web")]
+            ("web_fetch", false),
+        ];
+        assert_eq!(table, want);
+        for tool in &tools {
+            assert!(!tool.retriable(), "{} is never retriable", tool.name());
+        }
+    }
 
     #[test]
     fn clip_cuts_on_a_character_boundary() {

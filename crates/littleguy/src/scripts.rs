@@ -1070,6 +1070,9 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
     .shared()
 }
 
@@ -1164,6 +1167,7 @@ fn list_scripts(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -1215,6 +1219,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }

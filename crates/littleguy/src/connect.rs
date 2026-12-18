@@ -157,6 +157,7 @@ pub fn tool(
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }

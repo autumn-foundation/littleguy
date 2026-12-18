@@ -70,7 +70,7 @@ async fn a_call_sends_its_start_with_the_input_and_its_end_with_the_result() {
         .unwrap();
     assert_eq!(out, serde_json::json!("hi"));
     let start = tool_of(rx.try_recv().unwrap());
-    assert_eq!(start.call, "r:0:c-1");
+    assert_eq!(start.call, littleguy_core::call_key(&ctx("c-1")));
     assert_eq!(start.tool, "echo");
     assert_eq!(start.effect, "write");
     assert_eq!(start.phase, ToolPhase::Start);
@@ -157,10 +157,12 @@ async fn a_reused_call_id_in_a_later_round_is_a_new_call() {
     let calls: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
         .map(|piece| tool_of(piece).call)
         .collect();
-    assert_eq!(
-        calls,
-        ["r:0:call_0", "r:0:call_0", "r:1:call_0", "r:1:call_0"]
+    let (first, second) = (
+        littleguy_core::call_key(&ctx_at("call_0", 0)),
+        littleguy_core::call_key(&ctx_at("call_0", 1)),
     );
+    assert_ne!(first, second);
+    assert_eq!(calls, [first.clone(), first, second.clone(), second]);
 }
 
 /// A tool whose effect call returns an undo token.

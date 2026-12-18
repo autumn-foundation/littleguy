@@ -219,6 +219,10 @@ pub(super) struct Kit {
     /// Whether the conversation holds untrusted input, for `approve =
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,
+    /// The tools of the last assembly, as the harness got them. A test
+    /// reads what each one declares (issue #474).
+    #[cfg(test)]
+    pub(super) tools: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
     /// Who watches each run: the camel runs that may only read (ADR 0054),
     /// and the runs of the ops of a person (ADR
     /// `a-tick-writes-its-workspace`). It lives across reloads.
@@ -1129,13 +1133,18 @@ impl Kit {
         // `a-gate-picks-the-context`).
         #[cfg(feature = "gate")]
         let armed = arm_gate(config, &tools, &self.keys);
+        // Each tool call gets a span (ADR `opentelemetry`).
+        let tools = tools.spanned();
+        #[cfg(test)]
+        {
+            self.tools = tools.all().to_vec();
+        }
         let assistant = harness(
             config,
             &models,
             memory,
             delivery,
-            // Each tool call gets a span (ADR `opentelemetry`).
-            tools.spanned(),
+            tools,
             guard,
             crate::guard::Holds {
                 runs: self.presence.clone(),

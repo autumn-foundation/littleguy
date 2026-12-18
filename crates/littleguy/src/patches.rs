@@ -682,6 +682,9 @@ fn propose_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
     // The diff quotes the files of the repository.
     .label(labels::UNTRUSTED_INPUT)
     .shared()
@@ -714,6 +717,7 @@ fn read_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -748,6 +752,9 @@ fn list_patches(patches: &Arc<Patches>) -> Arc<dyn Tool> {
     )
     // It ends the patches whose PR ended, in the assistant's own store.
     .effect(ToolEffect::Internal)
+    // A list only brings the status of each patch level with its PR, so
+    // a repeat changes nothing more (issue #474).
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }

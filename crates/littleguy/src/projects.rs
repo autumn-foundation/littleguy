@@ -632,6 +632,7 @@ fn project_status(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     // The diff and the names quote the repository.
     .label(labels::UNTRUSTED_INPUT)
     .shared()
@@ -824,6 +825,7 @@ fn project_read(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -1487,6 +1489,7 @@ fn project_checks(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     // Check names, annotations and logs quote the repository and its CI.
     .label(labels::UNTRUSTED_INPUT)
     .shared()

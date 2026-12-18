@@ -466,6 +466,13 @@ impl Tool for ApiTool {
         }
     }
 
+    /// A GET reads only, so a repeat changes nothing (issue #474). A send
+    /// can land twice, because littleguy cannot know that its provider
+    /// dedupes it.
+    fn idempotent(&self) -> bool {
+        self.kind == Kind::Get
+    }
+
     fn labels(&self) -> &[String] {
         &self.labels
     }

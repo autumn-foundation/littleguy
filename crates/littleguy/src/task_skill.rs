@@ -286,6 +286,9 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
     .shared()
 }
 

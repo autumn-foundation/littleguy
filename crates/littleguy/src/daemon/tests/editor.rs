@@ -149,9 +149,10 @@ async fn an_editor_sees_the_text_and_the_tool_calls_of_its_message() {
     assert_eq!(text, "It is late.");
     let started = updates(&before, "tool_call");
     assert_eq!(started.len(), 1, "{before:?}");
-    // The id is the call key: the run, the round and the provider id.
+    // The id is the call key: the engine's key of the run, the round and
+    // the provider id.
     let id = started[0]["toolCallId"].as_str().unwrap();
-    assert!(id.ends_with(":0:t-1"), "{id}");
+    assert!(id.starts_with("ah1f-"), "{id}");
     assert_eq!(started[0]["title"], "now");
     assert_eq!(started[0]["kind"], "read");
     let ended = updates(&before, "tool_call_update");

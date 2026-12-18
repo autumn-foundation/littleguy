@@ -280,6 +280,7 @@ fn run_log(
             },
         )
         .effect(ToolEffect::ReadOnly)
+        .idempotent()
         .label(labels::UNTRUSTED_INPUT)
         .shared()
 }
@@ -317,6 +318,7 @@ fn model_usage(log: RunLog) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .shared()
 }
 

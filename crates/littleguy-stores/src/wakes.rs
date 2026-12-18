@@ -77,7 +77,8 @@ fn chain_start(tx: &Transaction<'_>) -> Result<i64, Failure> {
 }
 
 impl SqliteStores {
-    /// Books a wake at `at_ms` for the call `key`. Returns its id.
+    /// Books a wake at `at_ms` for the call `key`. Returns its id. A
+    /// retried call gets the id of its wake back before any check.
     /// The chain counts from the mark that [`Self::mark_person`] writes. A
     /// restart does not change this mark (#131).
     ///
@@ -94,16 +95,9 @@ impl SqliteStores {
         now_ms: i64,
     ) -> Result<i64, AgentError> {
         let about = about.trim();
-        if about.is_empty() {
-            return Err(refuse("say what to look at"));
-        }
-        if at_ms < now_ms.saturating_add(MIN_AHEAD_MS) {
-            return Err(refuse("a wake is at least one minute ahead"));
-        }
-        if at_ms > now_ms.saturating_add(MAX_AHEAD_MS) {
-            return Err(refuse(format!("a wake is at most {MAX_AHEAD} ahead")));
-        }
         self.write(|tx| {
+            // A retried call booked its wake already, so it answers before
+            // the checks: its time can be nearer than a minute by now.
             if let Some(id) = tx
                 .query_row("SELECT id FROM wakes WHERE key = ?1", params![key], |row| {
                     row.get(0)
@@ -111,6 +105,15 @@ impl SqliteStores {
                 .optional()?
             {
                 return Ok(Ok(id));
+            }
+            if about.is_empty() {
+                return Ok(Err(refuse("say what to look at")));
+            }
+            if at_ms < now_ms.saturating_add(MIN_AHEAD_MS) {
+                return Ok(Err(refuse("a wake is at least one minute ahead")));
+            }
+            if at_ms > now_ms.saturating_add(MAX_AHEAD_MS) {
+                return Ok(Err(refuse(format!("a wake is at most {MAX_AHEAD} ahead"))));
             }
             let pending: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM wakes WHERE status = 'pending'",
@@ -338,6 +341,21 @@ mod tests {
         let stores = stores();
         let first = stores.add_wake("k", 5 * MINUTE, "x", 0).unwrap();
         assert_eq!(stores.add_wake("k", 5 * MINUTE, "x", 0).unwrap(), first);
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+    }
+
+    // A restart can start a call again later, when its time is nearer than
+    // a minute (issue #474). The key answers first.
+    #[test]
+    fn a_retried_call_finds_its_wake_after_its_time_draws_near() {
+        let stores = stores();
+        let first = stores.add_wake("k", 5 * MINUTE, "x", 0).unwrap();
+        assert_eq!(
+            stores
+                .add_wake("k", 5 * MINUTE, "x", 4 * MINUTE + 30_000)
+                .unwrap(),
+            first
+        );
         assert_eq!(stores.pending_wakes().unwrap().len(), 1);
     }
 

@@ -119,16 +119,21 @@ id_type!(
     "owner name"
 );
 
-/// The retry key of one tool call: the run, the tool round and the provider
-/// call id.
+/// The retry key of one tool call: the engine's effect key of the run,
+/// the tool round and the provider call id (issue #474).
 ///
 /// A retried call has the same key, so a store writes its row once, and a
 /// route sends one idempotency key. A provider may reuse a call id in a
 /// later round of the same run (issue #139). The round keeps that call
 /// apart, as the engine does when it names an approval wait (ADR 0008).
+///
+/// The engine hashes the three parts, so no two calls share a key. A plain
+/// join with `:` did not: a run id and a call id can each hold a colon.
+/// The engine also reads this key when it decides whether a call that a
+/// restart started again may run again.
 #[must_use]
 pub fn call_key(ctx: &ToolContext) -> String {
-    format!("{}:{}:{}", ctx.run_id.as_str(), ctx.step, ctx.call_id)
+    ctx.effect_key()
 }
 
 #[cfg(test)]
@@ -143,23 +148,33 @@ mod tests {
     }
 
     #[test]
-    fn a_call_key_names_the_run_the_round_and_the_call() {
-        assert_eq!(call_key(&ctx("run-1", 2, "call_0")), "run-1:2:call_0");
+    fn a_call_key_is_the_effect_key_of_the_engine() {
+        let ctx = ctx("run-1", 2, "call_0");
+        assert_eq!(call_key(&ctx), ctx.effect_key());
+        assert!(call_key(&ctx).starts_with("ah1f-"));
+    }
+
+    #[test]
+    fn a_colon_in_a_run_id_or_a_call_id_makes_no_shared_key() {
+        // A plain join gives `r:1:2:c` for both calls.
+        assert_ne!(call_key(&ctx("r:1", 2, "c")), call_key(&ctx("r", 1, "2:c")));
     }
 
     proptest::proptest! {
-        /// Within one run, two calls share a key only when they share the
-        /// round and the call id. A call id may hold a colon.
+        /// Two calls share a key only when they share the run, the round
+        /// and the call id. A run id and a call id may hold a colon.
         #[test]
-        fn a_call_key_tells_calls_of_one_run_apart(
+        fn a_call_key_tells_calls_apart(
+            run_a in "[a-z:0-9]{1,6}",
+            run_b in "[a-z:0-9]{1,6}",
             step_a in 0_u32..1_000,
             step_b in 0_u32..1_000,
             call_a in "[a-z_:0-9]{1,8}",
             call_b in "[a-z_:0-9]{1,8}",
         ) {
-            let same = step_a == step_b && call_a == call_b;
-            let a = call_key(&ctx("run-1", step_a, &call_a));
-            let b = call_key(&ctx("run-1", step_b, &call_b));
+            let same = run_a == run_b && step_a == step_b && call_a == call_b;
+            let a = call_key(&ctx(&run_a, step_a, &call_a));
+            let b = call_key(&ctx(&run_b, step_b, &call_b));
             proptest::prop_assert_eq!(a == b, same);
         }
     }

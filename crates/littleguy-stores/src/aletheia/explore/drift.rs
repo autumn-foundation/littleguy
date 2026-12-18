@@ -15,7 +15,8 @@
 //! - A copy holds one node, the topic. Each centre is a version of it, with
 //!   the end of its bucket as its valid time. Kairos finds the jumps, Aura
 //!   how far the last centre lies from the mean of all of them, and Thermos
-//!   the length of the whole path.
+//!   the Euclidean length of the whole path. The straight line from the
+//!   first centre to the last is `reach`, on the same scale.
 //!
 //! The times are when the memory held a fact, not when the fact was true.
 //! An ended fact counts inside a centre and a count, and never shows as a
@@ -35,7 +36,7 @@ use autumn_plugin_aletheiadb::aletheiadb::experimental::kairos::{EventType, Kair
 use autumn_plugin_aletheiadb::aletheiadb::experimental::thermos::Thermos;
 use autumn_plugin_aletheiadb::aletheiadb::index::vector::temporal::DriftMetric;
 use autumn_plugin_aletheiadb::aletheiadb::{self, PropertyMapBuilder, PropertyValue};
-use littleguy_core::explore::bucket_end;
+use littleguy_core::explore::{bound, bucket_end};
 use littleguy_core::recall_window::{Window, fits};
 
 use super::super::graph::{EMBEDDING, FACT};
@@ -156,9 +157,13 @@ pub struct Drifted {
     pub insufficient: bool,
     /// The buckets, oldest first.
     pub buckets: Vec<Bucket>,
-    /// The cosine distance of the last centre from the first.
+    /// The cosine distance of the last centre from the first, as each
+    /// step is.
     pub net: Option<f32>,
-    /// The length of the path through the centres (Thermos).
+    /// The Euclidean distance of the last centre from the first.
+    pub reach: Option<f32>,
+    /// The Euclidean length of the path through the centres (Thermos). It
+    /// equals `reach` when the topic moved in a straight line.
     pub path: Option<f32>,
     /// How far the last centre lies from the mean of the centres (Aura).
     pub divergence: Option<f32>,
@@ -189,7 +194,8 @@ type Engines = (Vec<(usize, f32)>, f32, f32);
 
 /// The facts of `facts` nearest to `topic`, at most `pool`, in id order.
 /// Each holds a finite vector of `size` numbers that points the same way
-/// as the topic.
+/// as the topic. The first pass scores each vector where it lies, and only
+/// the facts that the pool keeps copy their vector.
 fn scan(
     engine: &aletheiadb::AletheiaDB,
     facts: &str,
@@ -198,7 +204,7 @@ fn scan(
     pool: usize,
 ) -> Scan {
     let mut found = Scan::default();
-    let mut scored = Vec::new();
+    let mut scored: Vec<(f32, aletheiadb::NodeId, i64, Option<i64>)> = Vec::new();
     let value = PropertyValue::from(facts);
     for node in engine.find_nodes_by_property(FACT, "scope", &value) {
         let read = engine.with_node(node, |node| {
@@ -208,45 +214,51 @@ fn scan(
                 .unwrap_or(false);
             let added = node
                 .get_property("added_ms")
-                .and_then(PropertyValue::as_int);
+                .and_then(PropertyValue::as_int)
+                .filter(|_| !undated);
             let ended = node
                 .get_property("ended_ms")
                 .and_then(PropertyValue::as_int);
-            let vector = node
+            let score = node
                 .get_property(EMBEDDING)
                 .and_then(PropertyValue::as_vector)
                 .filter(|vector| vector.len() == size && finite(vector))
-                .map(<[f32]>::to_vec);
-            (undated, added, ended, vector)
+                .map(|vector| cosine_similarity(topic, vector).unwrap_or(0.0));
+            (added, ended, score)
         });
-        let Ok((undated, added, ended, vector)) = read else {
+        let Ok((added, ended, score)) = read else {
             continue;
         };
-        let Some(added) = added.filter(|_| !undated) else {
+        let Some(added) = added else {
             found.undated += 1;
             continue;
         };
-        let Some(vector) = vector else {
+        let Some(score) = score else {
             found.waiting += 1;
             continue;
         };
-        let score = cosine_similarity(topic, &vector).unwrap_or(0.0);
         if score > 0.0 {
-            scored.push((
-                score,
-                Point {
-                    id: node.as_u64(),
-                    added,
-                    ended,
-                    vector,
-                },
-            ));
+            scored.push((score, node, added, ended));
         }
     }
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.truncate(pool);
+    for (_, node, added, ended) in scored {
+        let vector = engine.with_node(node, |node| {
+            node.get_property(EMBEDDING)
+                .and_then(PropertyValue::as_vector)
+                .map(<[f32]>::to_vec)
+        });
+        if let Ok(Some(vector)) = vector {
+            found.pool.push(Point {
+                id: node.as_u64(),
+                added,
+                ended,
+                vector,
+            });
+        }
+    }
     // The mean sums in id order, so it is the same on each call.
-    found.pool = scored.into_iter().map(|(_, point)| point).collect();
     found.pool.sort_by_key(|point| point.id);
     found
 }
@@ -382,7 +394,12 @@ impl AletheiaStores {
             return Ok(answer);
         };
         answer.from_ms = Some(from);
-        let n = u64::try_from(drift.buckets).unwrap_or(MAX_BUCKETS);
+        // The copy holds at most MAX_BUCKETS versions, whoever calls.
+        let n = bound(
+            u64::try_from(drift.buckets).unwrap_or(MAX_BUCKETS),
+            MIN_BUCKETS,
+            MAX_BUCKETS,
+        );
         // Too short a span gives two buckets one end.
         if i128::from(drift.now_ms) - i128::from(from) < i128::from(n) {
             answer.insufficient = true;
@@ -405,6 +422,10 @@ impl AletheiaStores {
         }
         answer.net = Some(
             metric_distance(&first.1, &last.1, DriftMetric::Cosine)
+                .map_err(|e| agent(&e.into()))?,
+        );
+        answer.reach = Some(
+            metric_distance(&first.1, &last.1, DriftMetric::Euclidean)
                 .map_err(|e| agent(&e.into()))?,
         );
         let timed: Vec<(i64, Vec<f32>)> = centres

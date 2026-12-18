@@ -127,6 +127,10 @@ fn the_views_follow_the_build() {
         schema()["properties"]["buckets"].is_object(),
         cfg!(feature = "explore-history")
     );
+    let pool = schema()["properties"]["pool"]["description"].to_string();
+    assert_eq!(pool.contains("`drift`"), cfg!(feature = "explore-history"));
+    let topic = schema()["properties"]["topic"]["description"].to_string();
+    assert_eq!(topic.contains("`drift`"), cfg!(feature = "explore-history"));
     let related = cfg!(all(feature = "explore-copy", feature = "entity-graph"));
     assert_eq!(VIEWS.contains(&"related"), related, "{VIEWS:?}");
     assert_eq!(description().contains("`related`"), related);
@@ -818,6 +822,7 @@ fn a_drift_reply_rounds_each_distance_and_dates_each_bucket() {
             },
         ],
         net: Some(0.612_34),
+        reach: Some(1.106_6),
         path: Some(1.106_6),
         divergence: Some(0.2),
         jumps: vec![Jump {
@@ -841,6 +846,7 @@ fn a_drift_reply_rounds_each_distance_and_dates_each_bucket() {
             .is_some_and(|end| end.ends_with('Z'))
     );
     assert_eq!(reply["net"], json!(0.612));
+    assert_eq!(reply["reach"], json!(1.107));
     assert_eq!(reply["path"], json!(1.107));
     assert_eq!(reply["jumps"][0]["distance"], json!(0.612));
     assert_eq!(

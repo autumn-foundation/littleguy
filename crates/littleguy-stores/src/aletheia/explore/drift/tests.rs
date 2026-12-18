@@ -93,6 +93,8 @@ async fn a_topic_that_changed_its_facts_jumps_once_with_its_new_facts() {
     // distance, which is the square root of twice the cosine distance.
     let path = found.path.unwrap();
     assert!((path - (2.0 * net).sqrt()).abs() < 1e-3, "{path} vs {net}");
+    // One step is a straight line, so the path is the reach.
+    assert!((path - found.reach.unwrap()).abs() < 1e-4, "{found:?}");
     // Aura: the mean of two centres lies between them.
     let divergence = found.divergence.unwrap();
     assert!(
@@ -124,6 +126,7 @@ async fn a_topic_that_holds_the_same_facts_does_not_move() {
     assert!(!found.insufficient, "{found:?}");
     assert!(found.net.unwrap().abs() < 1e-4, "{found:?}");
     assert!(found.path.unwrap().abs() < 1e-3, "{found:?}");
+    assert!(found.reach.unwrap().abs() < 1e-3, "{found:?}");
     assert!(found.divergence.unwrap().abs() < 1e-4, "{found:?}");
     assert_eq!(found.jumps, Vec::new());
 }
@@ -251,4 +254,68 @@ fn the_buckets_count_what_the_memory_held_at_each_end() {
     assert_eq!((list[1].held, list[1].entered, list[1].left), (3, 1, 1));
     assert_eq!(centres.len(), 2);
     assert!(list.iter().all(|bucket| bucket.centred));
+}
+
+/// The facts of a third era: a garden of water.
+const POND: [&str; 4] = [
+    "the garden pond holds fish and frogs",
+    "the garden pond freezes in winter over the fish",
+    "the garden frogs sing by the pond at dusk",
+    "the garden pond needs a pump for the fish",
+];
+
+#[tokio::test]
+async fn each_jump_lists_the_facts_that_came_in_since_the_jump_before() {
+    let store = store().await;
+    let eras: [&[&str]; 3] = [&SOIL, &ROBOTS, &POND];
+    let mut before: Option<&[&str]> = None;
+    for era in eras {
+        if let Some(old) = before {
+            for fact in old {
+                store
+                    .apply(&scope(), remove(fact), &EditKey::new(format!("end:{fact}")))
+                    .await
+                    .unwrap();
+            }
+        }
+        facts(&store, era).await;
+        before = Some(era);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // The eras switch about 500 and 1 000 ms after the first fact. A span
+    // of 1 250 ms puts each end of three buckets inside one era, at least
+    // 80 ms from a switch.
+    let from = store
+        .drift(&query(now_ms(), 3))
+        .await
+        .unwrap()
+        .from_ms
+        .unwrap();
+    let found = store.drift(&query(from + 1_250, 3)).await.unwrap();
+    assert_eq!(found.jumps.len(), 2, "{found:?}");
+    let texts =
+        |jump: &Jump| -> Vec<String> { jump.rows.iter().map(|hit| hit.text.clone()).collect() };
+    let robots = texts(&found.jumps[0]);
+    let pond = texts(&found.jumps[1]);
+    assert!(
+        robots
+            .iter()
+            .all(|text| ROBOTS.iter().any(|fact| text.starts_with(fact))),
+        "{robots:?}"
+    );
+    assert!(
+        pond.iter()
+            .all(|text| POND.iter().any(|fact| text.starts_with(fact))),
+        "{pond:?}"
+    );
+    assert!(found.jumps[0].end_ms < found.jumps[1].end_ms);
+    // Two turns: the path is longer than the straight line.
+    assert!(found.path.unwrap() > found.reach.unwrap(), "{found:?}");
+}
+
+#[tokio::test]
+async fn a_call_past_the_bucket_cap_holds_at_the_cap() {
+    let (store, now) = two_eras().await;
+    let found = store.drift(&query(now, 500)).await.unwrap();
+    assert_eq!(found.buckets.len(), 12, "{found:?}");
 }

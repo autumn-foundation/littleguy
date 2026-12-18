@@ -709,6 +709,7 @@ pub fn drift_reply(found: &Drifted) -> Value {
         "waiting": found.waiting,
         "buckets": buckets,
         "net": distance(found.net),
+        "reach": distance(found.reach),
         "path": distance(found.path),
         "divergence": distance(found.divergence),
         "jumps": jumps,
@@ -791,10 +792,13 @@ fn description() -> String {
             " `drift` follows what your memory held about a `topic` over time, ended facts \
              included, in `buckets` from your oldest fact on it to now: each bucket gives the \
              facts `held` at its end, those that `entered` and `left`, and the `step` its centre \
-             moved. `net` is how far the last centre lies from the first, `path` the whole way \
-             it went, and `divergence` how far now lies from the usual. Each of `jumps` moved at \
-             least `threshold` from the jump before, with the `facts` that came in since and \
-             still stand. The times are when your memory held a fact, not when it was true.",
+             moved, as a cosine distance. `net` is the cosine distance of the last centre from \
+             the first, and `divergence` how far now lies from the usual. `reach` and `path` are \
+             Euclidean: `reach` is the straight line from the first centre to the last, and \
+             `path` the whole way it went, equal to `reach` when the topic moved straight. Each \
+             of `jumps` moved at least `threshold` from the jump before, with the `facts` that \
+             came in since and still stand. The times are when your memory held a fact, not \
+             when it was true.",
         );
     }
     if cfg!(all(feature = "explore-copy", feature = "entity-graph")) {
@@ -851,8 +855,7 @@ fn schema() -> Value {
         });
         schema["properties"]["pool"]["description"] = json!(
             "`typical`: the nodes to shape, at most 50, default 20. `themes`: the entries to \
-             group, from 10, default 300. `drift`: the facts nearest the topic, at most 1000, \
-             default 200."
+             group, from 10, default 300."
         );
     }
     #[cfg(feature = "explore-history")]
@@ -863,6 +866,17 @@ fn schema() -> Value {
             "maximum": drift_limits::MAX_BUCKETS,
             "description": "`drift`: the spans of time to compare. Default 6.",
         });
+        schema["properties"]["pool"]["description"] = json!(
+            "`typical`: the nodes to shape, at most 50, default 20. `themes`: the entries to \
+             group, from 10, default 300. `drift`: the facts nearest the topic, from 10 to \
+             1000, default 200."
+        );
+        schema["properties"]["topic"]["description"] =
+            json!("The topic, in your own words. Needed by `thread`, `typical` and `drift`.");
+        schema["properties"]["limit"]["description"] = json!(
+            "The most rows of each list. Default 10, and 3 for `typical`, `themes` and each \
+             jump of `drift`."
+        );
         schema["properties"]["threshold"]["description"] = json!(
             "`thread`: how close a node stays on the topic, default 0.5. `duplicates`: how \
              close two facts are, default 0.92. `audit`: how alike the two ends of a link must \

@@ -169,6 +169,26 @@ pub proof fn lemma_bucket_step(span: int, k: int, n: int)
     lemma_div_pos_is_pos(span * k, n);
 }
 
+/// The ends of two buckets that are not the last rise with their index:
+/// the step of a later bucket is never smaller. With
+/// `lemma_bucket_step`, which holds each step within the span, the last
+/// end, the end of the span, comes after them all.
+pub proof fn lemma_bucket_ends_rise(span: int, a: int, b: int, n: int)
+    requires
+        0 <= span,
+        0 < a <= b,
+        0 < n,
+    ensures
+        (span * a) / n <= (span * b) / n,
+{
+    assert(span * a <= span * b) by (nonlinear_arith)
+        requires
+            0 <= span,
+            a <= b,
+    ;
+    lemma_div_is_ordered(span * a, span * b, n);
+}
+
 // mirror: crates/littleguy-core/src/explore.rs bucket_end
 pub fn bucket_end(from: i64, to: i64, n: u64, i: u64) -> (r: i64)
     requires

@@ -45,10 +45,11 @@ default), a jump `threshold` from 0.01 to 1 (0.1 by default) and a
 ### 2. The pool
 
 - The view scans every fact of the facts scope, ended ones included,
-  inside the engine. It keeps those with a finite vector of the size of
-  the store that point the same way as the topic, the nearest `pool`
-  first, then sorts them by id. The mean then sums in one order on each
-  call.
+  inside the engine. It scores each vector where it lies, and keeps
+  those with a finite vector of the size of the store that point the
+  same way as the topic, the nearest `pool` first. Only those copy their
+  vector. It then sorts them by id, so the mean sums in one order on
+  each call.
 - A fact with no add time came from `memory.db`. It counts as `undated`
   and stays out. A fact with no vector of the right size waits for the
   fill. It counts as `waiting` and stays out.
@@ -58,7 +59,9 @@ default), a jump `threshold` from 0.01 to 1 (0.1 by default) and a
 - The span runs from the oldest add of the pool to now, in equal
   buckets. `littleguy_core::explore::bucket_end` gives each end in exact
   integers, and `formal/verus/src/explore.rs` proves that each end lies
-  in the span and that the last is its end.
+  in the span, that the last is its end, and that no end comes before
+  the end of an earlier bucket. The store holds the count from 2 to 12,
+  whoever calls, so the copy holds at most twelve versions.
 - At each end the memory held the facts added by then and not ended by
   then (`littleguy_core::recall_window::fits` with `Window::Then`). The
   normalized mean of their vectors (`drift_alarm::centroid`) is the
@@ -80,8 +83,12 @@ with the end of its bucket as its valid time, one commit each. Then:
   transaction times of Kairos are never shown.
 - Aura, with a half-life of 0, gives `divergence`: how far the last
   centre lies from the mean of all of them.
-- Thermos gives `path`: the length of the walk through the centres.
-- `net` is the cosine distance of the last centre from the first.
+- Thermos gives `path`: the Euclidean length of the walk through the
+  centres.
+- `net` is the cosine distance of the last centre from the first, on the
+  scale of each `step` and each jump. `reach` is their Euclidean
+  distance, on the scale of `path`: the path equals the reach when the
+  topic moved in a straight line.
 
 ### 5. The rows
 

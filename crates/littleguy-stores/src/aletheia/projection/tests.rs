@@ -74,7 +74,9 @@ fn a_copy_past_its_cap_is_refused_whole() {
         matches!(error, CopyError::TooBig { len: 11, cap: 10 }),
         "{error}"
     );
-    assert_eq!(error.agent().kind(), ErrorKind::Refused);
+    let refused = error.agent("ask for less");
+    assert_eq!(refused.kind(), ErrorKind::Refused);
+    assert!(refused.to_string().contains("ask for less"), "{refused}");
     assert!(build(None, rows(10), &[], 10, soon()).is_ok());
 }
 
@@ -83,7 +85,7 @@ fn a_copy_past_its_deadline_stops_between_chunks() {
     let late = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
     let error = build(None, rows(3), &[], 10, late).unwrap_err();
     assert!(matches!(error, CopyError::Late), "{error}");
-    assert_eq!(error.agent().kind(), ErrorKind::Tool);
+    assert_eq!(error.agent("ask for less").kind(), ErrorKind::Tool);
 }
 
 #[test]
@@ -135,7 +137,7 @@ async fn each_open_of_a_store_on_disk_sweeps_the_copies_left_behind() {
     // the call.
     let rows = rows(3);
     let held = store
-        .with_copy(rows, Vec::new(), 10, |copy| Ok(copy.nodes()))
+        .with_copy(rows, Vec::new(), 10, "less", |copy| Ok(copy.nodes()))
         .await
         .unwrap();
     assert_eq!(held, 3);
@@ -150,18 +152,19 @@ async fn a_panic_on_the_copy_is_an_error_and_lets_the_next_copy_run() {
             rows(2),
             Vec::new(),
             10,
+            "less",
             |_copy| -> Result<(), aletheiadb::Error> { panic!("the engine broke") },
         )
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Tool);
     let nodes = store
-        .with_copy(rows(2), Vec::new(), 10, |copy| Ok(copy.nodes()))
+        .with_copy(rows(2), Vec::new(), 10, "less", |copy| Ok(copy.nodes()))
         .await
         .unwrap();
     assert_eq!(nodes, 2);
     let error = store
-        .with_copy(rows(3), Vec::new(), 2, |copy| Ok(copy.nodes()))
+        .with_copy(rows(3), Vec::new(), 2, "less", |copy| Ok(copy.nodes()))
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Refused);

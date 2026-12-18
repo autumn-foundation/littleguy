@@ -106,6 +106,51 @@ pub fn audit_flag(score: u16, threshold: u16) -> (r: bool)
     // mirror-end audit_flag
 }
 
+// mirror: crates/littleguy-core/src/explore.rs hub
+pub fn hub(degree: u64, max_degree: u64) -> (r: bool)
+    ensures
+        // A hub has more links than the cap, never as many.
+        r <==> degree > max_degree,
+        degree <= max_degree ==> !r,
+{
+    // mirror-begin hub
+    degree > max_degree
+    // mirror-end hub
+}
+
+// mirror: crates/littleguy-core/src/explore.rs related_shown
+pub fn related_shown(
+    target: u64,
+    candidate: u64,
+    linked: bool,
+    degree: u64,
+    max_degree: u64,
+) -> (r: bool)
+    ensures
+        // A shown entity is never the target itself.
+        r ==> candidate != target,
+        // A shown entity never shares a current fact with the target.
+        r ==> !linked,
+        // A shown entity is never a hub.
+        r ==> degree <= max_degree,
+        // Each other entity is shown.
+        (candidate != target && !linked && degree <= max_degree) ==> r,
+{
+    // mirror-begin related_shown
+    candidate != target && !linked && !hub(degree, max_degree)
+    // mirror-end related_shown
+}
+
+/// A higher cap never hides an entity that a lower cap shows.
+pub proof fn lemma_a_higher_cap_shows_more(degree: u64, lower: u64, higher: u64)
+    requires
+        lower <= higher,
+        degree <= lower,
+    ensures
+        degree <= higher,
+{
+}
+
 /// A flagged edge stays flagged at any lower score, and a clean edge stays
 /// clean at any higher score. So a higher threshold flags a superset.
 pub proof fn lemma_audit_flag_is_monotone(score: u16, lower: u16, threshold: u16, higher: u16)

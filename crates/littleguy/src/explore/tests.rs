@@ -114,6 +114,9 @@ fn the_views_follow_the_build() {
         description().contains("`themes`"),
         cfg!(feature = "explore-copy")
     );
+    let related = cfg!(all(feature = "explore-copy", feature = "entity-graph"));
+    assert_eq!(VIEWS.contains(&"related"), related, "{VIEWS:?}");
+    assert_eq!(description().contains("`related`"), related);
     assert_eq!(
         schema()["properties"]["count"].is_object(),
         cfg!(feature = "explore-copy")
@@ -639,4 +642,106 @@ async fn an_audit_suggestion_sent_back_through_the_memory_fixes_its_flag() {
         .await
         .unwrap();
     assert_eq!(after["flags"], json!([]), "{after}");
+}
+
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+#[test]
+fn related_parses_its_entity_and_refuses_none() {
+    let View::Related(related) = view(&json!({"view": "related", "entity": "zerg", "limit": 99}))
+    else {
+        panic!("related");
+    };
+    assert_eq!((related.entity.as_str(), related.limit), ("zerg", 20));
+    assert_eq!(related.scopes.facts.as_str(), "agent:assistant/mark");
+    for input in [
+        json!({"view": "related"}),
+        json!({"view": "related", "entity": " "}),
+    ] {
+        let error = parse(&input, &scope(), NOW).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Tool, "{input}");
+    }
+}
+
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+#[test]
+fn a_related_reply_names_each_row_and_the_hubs() {
+    use littleguy_stores::aletheia::explore::RelatedRow;
+    let reply = related_reply(&Relation::Entity {
+        name: String::from("alice"),
+        rows: vec![RelatedRow {
+            name: String::from("carol"),
+            strength: 2.353_45,
+            shared: 2,
+            via: vec![String::from("dave"), String::from("bob")],
+            bridges: vec![hit("alice | knows | dave", 0.0)],
+        }],
+        more: true,
+        linked: 2,
+        hubs: vec![String::from("mark")],
+        hub_count: 1,
+    });
+    assert_eq!(reply["entity"], json!("alice"));
+    let row = &reply["rows"][0];
+    assert_eq!(row["entity"], json!("carol"));
+    assert_eq!(row["strength"], json!(2.353));
+    assert_eq!(row["via"], json!(["dave", "bob"]));
+    assert_eq!(row["bridges"][0]["text"], json!("alice | knows | dave"));
+    assert!(row["bridges"][0].get("score").is_none());
+    assert_eq!(
+        (
+            &reply["more"],
+            &reply["linked"],
+            &reply["hubs"],
+            &reply["hub_count"]
+        ),
+        (&json!(true), &json!(2), &json!(["mark"]), &json!(1))
+    );
+    assert_eq!(
+        related_reply(&Relation::NoEntity),
+        json!({"view": "related", "outcome": "no_entity"})
+    );
+}
+
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+#[tokio::test]
+async fn the_tool_finds_an_entity_related_through_shared_neighbours() {
+    let stores = Arc::new(
+        AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap(),
+    );
+    for (n, text) in [
+        "alice | works with | bob",
+        "bob | works with | carol",
+        "alice | knows | dave",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let op = MemoryOp::Add {
+            block: "memory".into(),
+            text: text.into(),
+        };
+        stores
+            .apply(&scope(), op, &EditKey::new(format!("k{n}")))
+            .await
+            .unwrap();
+    }
+    let reply = run(
+        &stores,
+        &view(&json!({"view": "related", "entity": "alice"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["rows"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_eq!(reply["rows"][0]["entity"], json!("carol"));
+    assert_eq!(reply["rows"][0]["via"], json!(["bob"]));
+    assert_eq!(reply["linked"], json!(2));
+    let none = run(
+        &stores,
+        &view(&json!({"view": "related", "entity": "zerg"})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(none["outcome"], json!("no_entity"));
 }

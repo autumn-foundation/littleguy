@@ -160,19 +160,14 @@ impl From<aletheiadb::Error> for CopyError {
 }
 
 impl CopyError {
-    /// The error of the call. A copy past its cap is refused before it
-    /// starts, and the same call gets the same refusal. A deadline is the
-    /// caller's to change too, so it is a `Tool` error.
-    fn agent(&self) -> AgentError {
+    /// The error of the call, with the `hint` of its view: how to ask for
+    /// less. A copy past its cap is refused before it starts, and the same
+    /// call gets the same refusal. A deadline is the caller's to change
+    /// too, so it is a `Tool` error.
+    fn agent(&self, hint: &str) -> AgentError {
         match self {
-            Self::TooBig { .. } => AgentError::new(
-                ErrorKind::Refused,
-                format!("{self}: ask with a topic or a smaller pool"),
-            ),
-            Self::Late => AgentError::new(
-                ErrorKind::Tool,
-                format!("{self}: ask with a topic or a smaller pool"),
-            ),
+            Self::TooBig { .. } => AgentError::new(ErrorKind::Refused, format!("{self}: {hint}")),
+            Self::Late => AgentError::new(ErrorKind::Tool, format!("{self}: {hint}")),
             Self::Engine(_) => AgentError::new(ErrorKind::Unavailable, self.to_string()),
         }
     }
@@ -288,7 +283,8 @@ pub fn build(
 impl AletheiaStores {
     /// Runs `run` on a copy of `rows` and `links`, and drops the copy. The
     /// copy waits for any other copy of the process, and builds on a thread
-    /// of its own.
+    /// of its own. A refusal or a late copy names `hint`: how to ask the
+    /// view for less.
     ///
     /// # Errors
     ///
@@ -300,6 +296,7 @@ impl AletheiaStores {
         rows: Vec<Row>,
         links: Vec<Link>,
         cap: usize,
+        hint: &'static str,
         run: F,
     ) -> Result<T, AgentError>
     where
@@ -312,7 +309,7 @@ impl AletheiaStores {
                 len: rows.len(),
                 cap,
             }
-            .agent());
+            .agent(hint));
         }
         let permit = BUILDS.acquire().await.map_err(|_| {
             AgentError::new(ErrorKind::Unavailable, "the copies of the store are closed")
@@ -338,7 +335,7 @@ impl AletheiaStores {
                 format!("the engine stopped on the copy: {error}"),
             )
         })?;
-        ran.map_err(|error| error.agent())
+        ran.map_err(|error| error.agent(hint))
     }
 }
 

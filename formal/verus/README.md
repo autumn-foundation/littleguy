@@ -5,6 +5,7 @@ skip the download.
 
 | Proof | Mirrors | Property |
 |---|---|---|
+| `src/acp_load.rs` `verdict`, `replay_from` | `crates/littleguy-acp/src/load.rs` | A thread of the editor reopens exactly when it names the conversation that goes on now, so it never reopens onto another one. A thread that names no conversation is unknown, and one whose conversation ended ends. A reopened thread shows at most its limit of turns, always ends at the last turn, and shows whole when it fits |
 | `src/addr.rs` `is_public_v4` | `crates/littleguy-core/src/addr.rs` `is_public_v4` | A web tool reaches no private, loopback, link-local or reserved IPv4 address |
 | `src/ahead.rs` `minutes_until`, `in_window`, `beat_spends` | `crates/littleguy-core/src/ahead.rs` | The look-ahead list counts the minutes to a wake rounded up, never more than one minute over, and never overflows. A wake that has come stays in the window. A heartbeat spends a model call only when a goal check is due by then, or an idea waits and the heartbeat researches |
 | `src/answer_retry.rs` `wait_ms`, `next_try_ms`, one lemma | `crates/littleguy-core/src/answer_retry.rs` | A lost answer waits 5 seconds to 10 minutes before each try, and a wait never gets shorter. A try is never before now. The tries stop exactly after 16 failed sends |

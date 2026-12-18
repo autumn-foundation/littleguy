@@ -24,6 +24,8 @@ use tokio::sync::{OnceCell, mpsc, watch};
 use crate::commands::{self, COMMANDS};
 use crate::daemon::{Daemon, DaemonError};
 use crate::files::{self, Mode};
+#[cfg(feature = "load")]
+use crate::load::{self, Load};
 use crate::rpc::{Handler, Notice, Peer, Reply, RpcError};
 use crate::schema::{
     AgentCapabilities, AvailableCommand, CancelNotification, CommandInput, ContentBlock,
@@ -33,10 +35,14 @@ use crate::schema::{
     SessionMode, SessionModeState, SessionNotification, SessionUpdate, SetSessionModeRequest,
     StopReason, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate,
 };
+#[cfg(feature = "load")]
+use crate::schema::{LoadSessionRequest, LoadSessionResponse};
 use crate::text::{self, Answer};
 use crate::wire::{
     EditorAnswer, EditorFolder, Line, Piece, Request, Response, ToolPhase, ToolPiece,
 };
+#[cfg(feature = "load")]
+use crate::wire::{Speaker, Turn};
 
 /// The prefix of each message id of the bridge. The history of the web
 /// and the CLI shows the turns whose id starts with `cli-`.
@@ -59,6 +65,16 @@ pub const MAX_BUSY: usize = 3;
 /// How many lines of a stream wait for the bridge. A transport that reads
 /// faster than the bridge shows waits for room.
 pub const STREAM_LINES: usize = 256;
+
+/// The error of a load of a thread whose conversation ended.
+#[cfg(feature = "load")]
+pub const ENDED_THREAD: &str = "the conversation of this thread ended: a /new started another one. \
+     Start a new thread to go on with the current conversation.";
+
+/// The error of a load of a thread that names no conversation.
+#[cfg(feature = "load")]
+pub const UNKNOWN_THREAD: &str = "this thread names no conversation of the assistant, so it \
+     cannot reopen. Start a new thread: it goes on with the current conversation.";
 
 /// The reason of a denial from the editor.
 pub const DENY_REASON: &str = "the owner denied this call in the editor";
@@ -101,6 +117,9 @@ struct Session<D> {
     cancel: watch::Sender<u64>,
     /// The prompts so far, for the message ids.
     prompts: AtomicU64,
+    /// The key of the message ids of the session. A session that a load
+    /// opens again gets a new key, so its prompts never reuse an id.
+    key: String,
     /// The folder of the session, which the editor tools reach.
     cwd: String,
     /// The mode of the session.
@@ -132,6 +151,9 @@ pub struct Bridge<D> {
     writes: AtomicBool,
     /// Whether the editor runs commands in its terminals.
     terminals: AtomicBool,
+    /// Whether a thread of the editor reopens after a restart.
+    #[cfg(feature = "load")]
+    loads: bool,
 }
 
 /// How a prompt goes on after a response.
@@ -166,6 +188,34 @@ fn chunk(session: &str, text: impl Into<String>) -> SessionNotification {
         update: SessionUpdate::AgentMessageChunk {
             content: ContentBlock::text(text),
         },
+    }
+}
+
+/// The error of an answer of the assistant that a request did not expect.
+#[cfg(feature = "load")]
+fn unexpected(response: &Response) -> RpcError {
+    match response {
+        Response::Error { message } => RpcError::internal(message.clone()),
+        other => RpcError::internal(format!("the assistant answered with {other:?}")),
+    }
+}
+
+/// The update that shows `turn` again, as the thread had it.
+#[cfg(feature = "load")]
+fn replayed(session: &str, turn: &Turn) -> SessionNotification {
+    let update = match turn.from {
+        Speaker::Person => SessionUpdate::UserMessageChunk {
+            content: ContentBlock::text(load::unframed(&turn.text)),
+        },
+        Speaker::Assistant | Speaker::Unprompted | Speaker::Other => {
+            SessionUpdate::AgentMessageChunk {
+                content: ContentBlock::text(turn.text.clone()),
+            }
+        }
+    };
+    SessionNotification {
+        session_id: session.to_owned(),
+        update,
     }
 }
 
@@ -273,7 +323,74 @@ impl<D: Daemon> Bridge<D> {
             reads: AtomicBool::new(false),
             writes: AtomicBool::new(false),
             terminals: AtomicBool::new(false),
+            #[cfg(feature = "load")]
+            loads: false,
         }
+    }
+
+    /// The agent, where a thread of the editor reopens after a restart
+    /// while its conversation goes on (ADR
+    /// `an-editor-thread-outlives-a-restart`). A fresh session has no
+    /// conversation that goes on, so it never reopens.
+    #[cfg(feature = "load")]
+    #[must_use]
+    pub const fn loading(mut self) -> Self {
+        self.loads = matches!(self.source, Source::Shared(_));
+        self
+    }
+
+    /// Whether the agent offers `session/load`.
+    #[cfg(feature = "load")]
+    const fn loads(&self) -> bool {
+        self.loads
+    }
+
+    /// Whether the agent offers `session/load`: never, in this build.
+    #[cfg(not(feature = "load"))]
+    #[expect(clippy::unused_self, reason = "the build with `load` reads the bridge")]
+    const fn loads(&self) -> bool {
+        false
+    }
+
+    /// A text that no other session of any bridge has: the time, the
+    /// process and a count.
+    fn nonce(&self) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let made = self.made.fetch_add(1, Ordering::Relaxed);
+        format!("{nanos:x}-{}-{made}", std::process::id())
+    }
+
+    /// Keeps a session as `id`, in the folder `cwd`, and answers with its
+    /// modes and then its slash commands.
+    fn open(
+        &self,
+        id: String,
+        key: String,
+        cwd: String,
+        answer: impl FnOnce(SessionModeState) -> Result<Reply, RpcError>,
+    ) -> Result<Reply, RpcError> {
+        let (cancel, _) = watch::channel(0);
+        let session = Session {
+            cancel,
+            prompts: AtomicU64::new(0),
+            key,
+            cwd,
+            mode: Mutex::new(Mode::Ask),
+            streaming: Mutex::new(None),
+            daemon: OnceCell::new(),
+            calling: Mutex::new(None),
+        };
+        let commands = serde_json::to_value(commands_update(&id))
+            .map_err(|e| RpcError::internal(e.to_string()))?;
+        self.sessions().insert(id, Arc::new(session));
+        let mut reply = answer(modes(Mode::Ask))?;
+        reply.then.push(Notice {
+            method: "session/update",
+            params: commands,
+        });
+        Ok(reply)
     }
 
     fn sessions(&self) -> MutexGuard<'_, HashMap<String, Arc<Session<D>>>> {
@@ -298,7 +415,7 @@ impl<D: Daemon> Bridge<D> {
         Reply::of(InitializeResponse {
             protocol_version: request.protocol_version.min(PROTOCOL_VERSION),
             agent_capabilities: AgentCapabilities {
-                load_session: false,
+                load_session: self.loads(),
                 prompt_capabilities: PromptCapabilities::default(),
             },
             auth_methods: Vec::new(),
@@ -309,7 +426,8 @@ impl<D: Daemon> Bridge<D> {
         })
     }
 
-    fn new_session(&self, request: &NewSessionRequest) -> Result<Reply, RpcError> {
+    /// Opens a session as `id`.
+    fn new_session(&self, request: NewSessionRequest, id: String) -> Result<Reply, RpcError> {
         if !request.mcp_servers.is_empty() {
             // The tools of the assistant come from its own config and the
             // gateway, under its flow rules. A server of the editor runs
@@ -319,33 +437,97 @@ impl<D: Daemon> Bridge<D> {
                 "the MCP servers of the editor are not used"
             );
         }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let made = self.made.fetch_add(1, Ordering::Relaxed);
-        let id = format!("{nanos:x}-{}-{made}", std::process::id());
-        let (cancel, _) = watch::channel(0);
-        let session = Session {
-            cancel,
-            prompts: AtomicU64::new(0),
-            cwd: request.cwd.clone(),
-            mode: Mutex::new(Mode::Ask),
-            streaming: Mutex::new(None),
-            daemon: OnceCell::new(),
-            calling: Mutex::new(None),
+        let session_id = id.clone();
+        self.open(id.clone(), id, request.cwd, |modes| {
+            Reply::of(NewSessionResponse { session_id, modes })
+        })
+    }
+
+    /// The id of a new session. When threads reopen, it names the
+    /// conversation that goes on, so a load finds it again.
+    #[cfg(feature = "load")]
+    async fn named(&self, nonce: String) -> String {
+        if !self.loads {
+            return nonce;
+        }
+        match self.live().await {
+            Ok(Some(live)) => load::session_id(live, &nonce),
+            Ok(None) => nonce,
+            Err(error) => {
+                // A thread that cannot reopen still works now.
+                tracing::warn!(message = %error.message, "no conversation for the new thread");
+                nonce
+            }
+        }
+    }
+
+    /// The conversation that goes on now, if the assistant has one.
+    #[cfg(feature = "load")]
+    async fn live(&self) -> Result<Option<i64>, RpcError> {
+        let Source::Shared(daemon) = &self.source else {
+            return Ok(None);
         };
-        self.sessions().insert(id.clone(), Arc::new(session));
-        let mut reply = Reply::of(NewSessionResponse {
-            session_id: id.clone(),
-            modes: modes(Mode::Ask),
-        })?;
-        let commands = serde_json::to_value(commands_update(&id))
-            .map_err(|e| RpcError::internal(e.to_string()))?;
-        reply.then.push(Notice {
-            method: "session/update",
-            params: commands,
-        });
-        Ok(reply)
+        match daemon
+            .call(Request::Conversations)
+            .await
+            .map_err(|e| daemon_error(&e))?
+        {
+            Response::Conversations { entries } => Ok(entries
+                .into_iter()
+                .find(|entry| entry.live)
+                .map(|entry| entry.id)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Opens a thread of the editor again, while its conversation goes on.
+    /// It shows the turns again, then answers (ADR
+    /// `an-editor-thread-outlives-a-restart`).
+    #[cfg(feature = "load")]
+    async fn load(&self, peer: &Peer, request: LoadSessionRequest) -> Result<Reply, RpcError> {
+        // Only a bridge on one assistant loads, so a fresh one never gets
+        // here.
+        let Source::Shared(daemon) = &self.source else {
+            return Err(RpcError::no_method("session/load"));
+        };
+        let asked = load::conversation_of(&request.session_id);
+        let live = match asked {
+            Some(_) => self.live().await?,
+            None => None,
+        };
+        match load::verdict(asked, live) {
+            Load::Attach => {}
+            Load::Ended => return Err(RpcError::new(crate::rpc::INVALID_PARAMS, ENDED_THREAD)),
+            Load::Unknown => {
+                return Err(RpcError::new(crate::rpc::INVALID_PARAMS, UNKNOWN_THREAD));
+            }
+        }
+        let turns = match daemon
+            .call(Request::History)
+            .await
+            .map_err(|e| daemon_error(&e))?
+        {
+            Response::History { turns } => turns,
+            other => return Err(unexpected(&other)),
+        };
+        let id = request.session_id;
+        let from = load::replay_from(turns.len(), load::MAX_REPLAY);
+        if from > 0 {
+            peer.notify(
+                "session/update",
+                chunk(
+                    &id,
+                    format!("({from} older turns of this conversation stay in `lg history`.)"),
+                ),
+            );
+        }
+        for turn in turns.into_iter().skip(from) {
+            peer.notify("session/update", replayed(&id, &turn));
+        }
+        let key = format!("{id}-{}", self.nonce());
+        self.open(id, key, request.cwd, |modes| {
+            Reply::of(LoadSessionResponse { modes })
+        })
     }
 
     fn set_mode(&self, request: &SetSessionModeRequest) -> Result<Reply, RpcError> {
@@ -454,7 +636,7 @@ impl<D: Daemon> Bridge<D> {
             return Ok(StopReason::EndTurn);
         }
         let n = session.prompts.fetch_add(1, Ordering::Relaxed);
-        let message_id = format!("{MESSAGE_ID_PREFIX}{id}-{n}");
+        let message_id = format!("{MESSAGE_ID_PREFIX}{}-{n}", session.key);
         let mut busy = 0;
         let mut decisions = 0;
         loop {
@@ -720,9 +902,11 @@ impl<D: Daemon> Bridge<D> {
                 approval,
                 retry: true,
             },
-            Response::Approvals { .. } | Response::Answered | Response::Stopped { .. } => {
-                Next::Stop(StopReason::EndTurn)
-            }
+            Response::Approvals { .. }
+            | Response::Answered
+            | Response::Stopped { .. }
+            | Response::History { .. }
+            | Response::Conversations { .. } => Next::Stop(StopReason::EndTurn),
             Response::Error { message } if message.contains(UNKNOWN_REQUEST) => {
                 say(String::from(
                     "This assistant is too old for an editor. Upgrade `lg` where it runs.",
@@ -807,7 +991,15 @@ impl<D: Daemon> Handler for Bridge<D> {
             "initialize" => self.initialize(&params(value)?),
             "session/set_mode" => self.set_mode(&params(value)?),
             "authenticate" => Reply::of(serde_json::json!({})),
-            "session/new" => self.new_session(&params(value)?),
+            "session/new" => {
+                let request = params(value)?;
+                let id = self.nonce();
+                #[cfg(feature = "load")]
+                let id = self.named(id).await;
+                self.new_session(request, id)
+            }
+            #[cfg(feature = "load")]
+            "session/load" if self.loads() => self.load(&peer, params(value)?).await,
             "session/prompt" => self.prompt(&peer, place, params(value)?).await,
             other => Err(RpcError::no_method(other)),
         }

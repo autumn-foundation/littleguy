@@ -480,3 +480,89 @@ async fn a_refusal_comes_back_when_the_daemon_closes_early() {
         })
     );
 }
+
+/// The bridge reads the conversation that goes on and its turns, to
+/// reopen a thread of the editor (ADR
+/// `an-editor-thread-outlives-a-restart`). Each request and each answer
+/// reads the same on both sides.
+#[cfg(feature = "acp-load")]
+#[test]
+fn the_reads_of_a_load_read_the_same_in_the_bridge_and_the_daemon() {
+    use littleguy_acp::wire::{ConversationEntry as WireEntry, Request as Wire, Speaker, Turn};
+
+    use crate::protocol::{ConversationEntry, Speaker as Who, Turn as DaemonTurn};
+    for (wire, daemon) in [
+        (Wire::History, Request::History),
+        (Wire::Conversations, Request::Conversations),
+    ] {
+        let line = serde_json::to_string(&wire).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), daemon);
+    }
+    let read = |response: &Response| {
+        let line = serde_json::to_string(response).unwrap();
+        WireResponse::parse(&line).unwrap()
+    };
+    let turns = [Who::Person, Who::Assistant, Who::Unprompted]
+        .into_iter()
+        .map(|from| DaemonTurn {
+            from,
+            text: String::from("t"),
+        })
+        .collect();
+    assert_eq!(
+        read(&Response::History { turns }),
+        WireResponse::History {
+            turns: [Speaker::Person, Speaker::Assistant, Speaker::Unprompted]
+                .into_iter()
+                .map(|from| Turn {
+                    from,
+                    text: String::from("t"),
+                })
+                .collect()
+        }
+    );
+    let entry = |id, live| ConversationEntry {
+        id,
+        started_ms: 1,
+        last_ms: 2,
+        turns: 3,
+        first_text: String::from("hi"),
+        live,
+    };
+    assert_eq!(
+        read(&Response::Conversations {
+            entries: vec![entry(9, true), entry(4, false)],
+            keep_days: 30,
+            partial: false,
+        }),
+        WireResponse::Conversations {
+            entries: vec![
+                WireEntry { id: 9, live: true },
+                WireEntry { id: 4, live: false },
+            ],
+        }
+    );
+}
+
+/// A reopened thread shows the words of the owner without the line that
+/// the daemon adds to an editor message.
+#[cfg(feature = "acp-load")]
+#[test]
+fn a_reopened_thread_drops_each_frame_that_the_daemon_adds() {
+    use crate::protocol::EditorFolder;
+    for (read, write, terminal) in [
+        (true, true, false),
+        (true, false, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let folder = EditorFolder {
+            cwd: String::from("C:\\w [x]"),
+            read,
+            write,
+            terminal,
+        };
+        let text = framed("fix [it]\nnow", Some(&folder));
+        assert_eq!(littleguy_acp::load::unframed(&text), "fix [it]\nnow");
+    }
+}

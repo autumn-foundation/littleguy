@@ -538,6 +538,7 @@ Each call picks one `view`, and each view runs an engine of AletheiaDB:
 | `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning, so a fact may have left the memory by mistake |
 | `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |
 | `related` | Prophet, on a copy of the entity graph | The entities that share neighbours with one `entity` but no fact with it, with the facts that bridge them |
+| `unlinked` | Wormhole, on an indexed copy | Pairs of facts and episodes close in meaning that no entity or run ties together |
 | `drift` | Kairos, Aura and Thermos, on a copy that rebuilds a history | How what the memory held about a `topic` moved over time, with the facts that came in at each jump |
 
 ```text
@@ -547,6 +548,7 @@ explore {"view": "duplicates"}
 explore {"view": "audit"}
 explore {"view": "themes", "count": 5}
 explore {"view": "related", "entity": "zerg"}
+explore {"view": "unlinked", "threshold": 0.8}
 explore {"view": "drift", "topic": "the garden", "buckets": 4}
 ```
 
@@ -568,13 +570,14 @@ Some engines read every node of their database, ended versions and every
 kind included. They run on a copy: a throwaway AletheiaDB that holds only
 the nodes that the view asks for, and that goes away when the call ends. A copy holds at most the cap of its
 view, and past the cap the call is refused whole. The `explore-copy`
-feature holds these views, on by default. `related` also needs
-`entity-graph`, and `explore-history` holds `drift`, whose centres count
+feature holds these views, on by default. `related` and `unlinked` also
+need `entity-graph`, and `explore-history` holds `drift`, whose centres count
 ended facts too, though no ended fact shows as a row.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
 explains the copy and the views that come next,
 [ADR: related through shared entities](docs/adr/related-through-shared-entities.md)
-the `related` view, and [ADR: drift of a topic](docs/adr/drift-of-a-topic.md)
+the `related` view, [ADR: unlinked memories](docs/adr/unlinked-memories.md)
+the `unlinked` view, and [ADR: drift of a topic](docs/adr/drift-of-a-topic.md)
 the `drift` view.
 
 ## Morning brief

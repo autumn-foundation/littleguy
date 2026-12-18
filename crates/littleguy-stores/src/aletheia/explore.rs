@@ -20,6 +20,8 @@
 //! - `AletheiaStores::drift`: how what the memory held about a topic
 //!   moved over time, through Kairos, Aura and Thermos on a copy. Ended
 //!   facts count inside its centres and counts, and never show as rows.
+//! - `AletheiaStores::unlinked`: the memories close in meaning that no
+//!   entity or run ties together, through Wormhole on an indexed copy.
 //! - `AletheiaStores::related`: the entities that share neighbours with
 //!   one entity but no fact, through Prophet on a copy. It needs the
 //!   entity graph and the copies. Its rows are entities, which no recall
@@ -45,6 +47,8 @@ mod stale;
 mod themes;
 mod thread;
 mod typical;
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+mod unlinked;
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaDbError, ErrorKind as DbErrorKind, NodeView};
@@ -63,6 +67,8 @@ pub use self::stale::{MIN_OBSERVATIONS, Old, Stale, Staleness};
 pub use self::themes::{Map, Theme, Themes};
 pub use self::thread::{Thread, Threaded};
 pub use self::typical::{Shape, Typical};
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+pub use self::unlinked::{Gap, Gaps, Unlinked};
 
 /// The limits of the `thread` view.
 pub mod thread_limits {
@@ -90,6 +96,15 @@ pub mod drift_limits {
     pub use super::drift::{
         DEFAULT_BUCKETS, DEFAULT_POOL, DEFAULT_ROWS, DEFAULT_THRESHOLD, MAX_BUCKETS, MAX_POOL,
         MAX_ROWS, MAX_THRESHOLD, MIN_BUCKETS, MIN_HELD, MIN_POOL, MIN_THRESHOLD,
+    };
+}
+
+/// The limits of the `unlinked` view.
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+pub mod unlinked_limits {
+    pub use super::unlinked::{
+        DEFAULT_POOL, DEFAULT_THRESHOLD, DUPLICATE, MAX_DEGREE, MAX_HUBS, MAX_POOL, MAX_THRESHOLD,
+        MIN_POOL, MIN_THRESHOLD, NEAREST,
     };
 }
 

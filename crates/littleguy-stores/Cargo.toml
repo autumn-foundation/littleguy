@@ -65,8 +65,9 @@ entity-graph = ["aletheia"]
 explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugin-aletheiadb/semantic-characterization", "autumn-plugin-aletheiadb/semantic-diagnostics"]
 # More `explore` views, each an engine of AletheiaDB that runs on a
 # throwaway copy that holds only the nodes of the call: Cartographer, and
-# Prophet with the entity graph (`explore-copy`, ADR
-# `explore-through-a-copy`, ADR `related-through-shared-entities`).
+# Prophet and Wormhole with the entity graph (`explore-copy`, ADR
+# `explore-through-a-copy`, ADR `related-through-shared-entities`, ADR
+# `unlinked-memories`).
 explore-copy = ["explore", "autumn-plugin-aletheiadb/semantic-reasoning"]
 # An `explore` view that builds a history on a copy: how what the memory
 # held about a topic moved over time, through Kairos, Aura and Thermos

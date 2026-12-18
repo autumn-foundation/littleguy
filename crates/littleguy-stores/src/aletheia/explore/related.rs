@@ -143,11 +143,11 @@ impl Links {
 
 /// The groups of the entities that a read met: the clean representative
 /// of each entity, or `None` when no member is clean.
-type Groups = HashMap<u64, Option<u64>>;
+pub(super) type Groups = HashMap<u64, Option<u64>>;
 
 /// The representative of the group of `id`: its smallest clean member, or
 /// `None`. A clear can retract an entity, so a missing one has none.
-fn representative(
+pub(super) fn representative(
     tx: &ReadTx<'_>,
     id: u64,
     groups: &mut Groups,

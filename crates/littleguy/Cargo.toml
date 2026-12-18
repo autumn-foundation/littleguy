@@ -290,8 +290,9 @@ explore = ["aletheia", "littleguy-stores/explore"]
 # of the call, so ended versions and other kinds never crowd it. `themes`
 # groups the memory into its main themes (Cartographer). With
 # `entity-graph`, `related` finds the entities that share neighbours with
-# one entity but no fact (Prophet). (ADR `explore-through-a-copy`, ADR
-# `related-through-shared-entities`).
+# one entity but no fact (Prophet), and `unlinked` the memories close in
+# meaning that nothing ties (Wormhole). (ADR `explore-through-a-copy`, ADR
+# `related-through-shared-entities`, ADR `unlinked-memories`).
 explore-copy = ["explore", "littleguy-stores/explore-copy"]
 # An `explore` view on a copy that rebuilds a history: `drift` follows
 # what the memory held about a topic over time, ended facts included,

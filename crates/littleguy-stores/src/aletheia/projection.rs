@@ -32,6 +32,7 @@ use std::time::{Duration, Instant};
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::aletheiadb::core::version::AnchorConfig;
+use autumn_plugin_aletheiadb::aletheiadb::index::vector::{DistanceMetric, HnswConfig};
 use autumn_plugin_aletheiadb::aletheiadb::{
     self, AletheiaDB, NodeId, PropertyMap, WalConfigBuilder, WriteOps,
 };
@@ -39,6 +40,7 @@ use littleguy_core::projection::{CHUNK, admit, chunks};
 use tokio::sync::Semaphore;
 
 use super::AletheiaStores;
+use super::graph::EMBEDDING;
 
 /// How long one copy and the engine on it may take.
 pub const COPY_TIME: Duration = Duration::from_secs(60);
@@ -207,6 +209,28 @@ pub fn build(
     cap: usize,
     deadline: Instant,
 ) -> Result<Copy, CopyError> {
+    build_with(root, rows, links, cap, deadline, None)
+}
+
+/// [`build`], with a cosine vector index of `index` numbers.
+///
+/// With a size in `index`, the copy indexes `embedding`. The index comes
+/// before the first row, so each row joins it in the order of `rows`, and
+/// the graph of the index is the same on each call. A vector of another
+/// size fails the copy, so the view keeps only vectors of the size.
+///
+/// # Errors
+///
+/// As [`build`], and [`CopyError::Engine`] when the engine refuses the
+/// index.
+pub fn build_with(
+    root: Option<&Path>,
+    rows: Vec<Row>,
+    links: &[Link],
+    cap: usize,
+    deadline: Instant,
+    index: Option<usize>,
+) -> Result<Copy, CopyError> {
     if !admit(rows.len(), cap) {
         return Err(CopyError::TooBig {
             len: rows.len(),
@@ -229,6 +253,9 @@ pub fn build(
         }
         None => (AletheiaDB::new()?, None),
     };
+    if let Some(size) = index {
+        db.enable_vector_index(EMBEDDING, HnswConfig::new(size, DistanceMetric::Cosine))?;
+    }
     let mut copy = Copy {
         db,
         real: HashMap::with_capacity(rows.len()),
@@ -303,6 +330,29 @@ impl AletheiaStores {
         T: Send + 'static,
         F: FnOnce(&Copy) -> Result<T, aletheiadb::Error> + Send + 'static,
     {
+        self.with_indexed_copy(rows, links, cap, hint, None, run)
+            .await
+    }
+
+    /// [`Self::with_copy`], with a cosine vector index of `index` numbers
+    /// on the copy when `index` names a size ([`build_with`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_copy`].
+    pub(super) async fn with_indexed_copy<T, F>(
+        &self,
+        rows: Vec<Row>,
+        links: Vec<Link>,
+        cap: usize,
+        hint: &'static str,
+        index: Option<usize>,
+        run: F,
+    ) -> Result<T, AgentError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Copy) -> Result<T, aletheiadb::Error> + Send + 'static,
+    {
         // A copy past its cap is refused before it waits for another.
         if !admit(rows.len(), cap) {
             return Err(CopyError::TooBig {
@@ -320,7 +370,7 @@ impl AletheiaStores {
             // The permit goes with the thread, so a caller that stops
             // waiting does not let a second copy start beside this one.
             let _permit = permit;
-            let copy = build(root.as_deref(), rows, &links, cap, deadline)?;
+            let copy = build_with(root.as_deref(), rows, &links, cap, deadline, index)?;
             if Instant::now() >= deadline {
                 return Err(CopyError::Late);
             }

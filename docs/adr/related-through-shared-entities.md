@@ -56,8 +56,9 @@ Prophet on a copy of it.
   same as on the whole graph with the links of the hubs left out
   (section 3).
 - The copy carries no vectors, so the score is Adamic-Adar alone, the
-  same on each call. How close two entities are in meaning is the
-  question of `unlinked` (Wormhole).
+  same on each call. How close two memories are in meaning, with no tie
+  between them, is the question of `unlinked` (Wormhole,
+  [ADR: unlinked memories](unlinked-memories.md)).
 - A copy holds at most 2 000 entities. Past it the call is refused
   whole, with a hint to ask about an entity with fewer facts. An entity
   that shares a fact with 2 000 others or more is refused before the

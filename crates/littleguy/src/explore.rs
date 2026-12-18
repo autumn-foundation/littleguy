@@ -12,24 +12,34 @@
 //! - `typical`: the core and the outliers of a topic (Archetype).
 //! - `stale`: how long a fact lasts, and the oldest current facts (the
 //!   Kaplan-Meier half-life).
+//! - `audit`: the ends, replaces and disputes whose two entries share
+//!   little meaning (Polygraph, ADR `audit-the-ends`).
 //! - `themes`: the main themes of the memory, by k-means (Cartographer on
 //!   a copy of the memory of the owner, ADR `explore-through-a-copy`).
 //!
-//! Each view shows current nodes of the scopes of the owner only. A fact
-//! or an episode can hold what a page said, so the tool carries the
-//! `untrusted_input` label, as `recall` does.
+//! Each view shows current nodes of the scopes of the owner only, and
+//! `audit` the ended entries of its flags. A fact or an episode can hold
+//! what a page said, so the tool carries the `untrusted_input` label, as
+//! `recall` does.
+//!
+//! The tool changes nothing. A `suggest` of `duplicates` or of `audit` is a
+//! `memory` edit, verbatim. The assistant sends it with the `memory` tool,
+//! so the held writes apply to it as to any edit.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::memory::MemoryScope;
+use autumn_harvest_agent::memory::{MemoryOp, MemoryScope, MemoryStore};
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use littleguy_core::explore::bound;
+use littleguy_core::held::{guarded, tagged};
 #[cfg(feature = "entity-graph")]
 use littleguy_stores::aletheia::explore::{About, Known, Role};
 use littleguy_stores::aletheia::explore::{
-    DEFAULT_ROWS, Duplicates, MAX_ROWS, Pair, Shape, Stale, Staleness, Thread, Threaded, Typical,
-    duplicates_limits, thread_limits, typical_limits,
+    Audit, Audited, Checked, DEFAULT_ROWS, Duplicates, MAX_ROWS, Origin, Pair, Shape, Stale,
+    Staleness, Thread, Threaded, Typical, audit_limits, duplicates_limits, thread_limits,
+    typical_limits,
 };
 #[cfg(feature = "explore-copy")]
 use littleguy_stores::aletheia::explore::{Map, Themes, themes_limits};
@@ -44,6 +54,7 @@ pub const VIEWS: &[&str] = &[
     "duplicates",
     "typical",
     "stale",
+    "audit",
     #[cfg(feature = "explore-copy")]
     "themes",
 ];
@@ -66,6 +77,8 @@ pub enum View {
     Typical(Typical),
     /// How long a fact lasts.
     Stale(Stale),
+    /// The links whose two entries share little meaning.
+    Audit(Audit),
     /// The main themes of the memory.
     #[cfg(feature = "explore-copy")]
     Themes(Themes),
@@ -95,8 +108,28 @@ fn score(
     key: &str,
     (low, high, default): (u64, u64, u64),
 ) -> Result<f32, AgentError> {
-    let thousandths = match &input[key] {
-        Value::Null => default,
+    Ok(maybe_score(input, key, (low, high))?.unwrap_or_else(|| thousandths(default)))
+}
+
+/// `thousandths` as a number from 0 to 1.
+fn thousandths(thousandths: u64) -> f32 {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a value of at most 1000 is exact in an f32"
+    )]
+    let value = thousandths.min(1000) as f32 / 1000.0;
+    value
+}
+
+/// The score at `key`, from 0 to 1, held in `low..=high` thousandths, or
+/// `None` when the call names none.
+fn maybe_score(
+    input: &Value,
+    key: &str,
+    (low, high): (u64, u64),
+) -> Result<Option<f32>, AgentError> {
+    let asked = match &input[key] {
+        Value::Null => return Ok(None),
         value => {
             let value = value
                 .as_f64()
@@ -108,16 +141,11 @@ fn score(
                 clippy::cast_sign_loss,
                 reason = "the value is from 0 to 1"
             )]
-            let thousandths = (value * 1000.0).round() as u64;
-            thousandths
+            let asked = (value * 1000.0).round() as u64;
+            asked
         }
     };
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a value of at most 1000 is exact in an f32"
-    )]
-    let held = bound(thousandths, low, high) as f32 / 1000.0;
-    Ok(held)
+    Ok(Some(thousandths(bound(asked, low, high))))
 }
 
 /// The words at `key`, or a `Tool` error.
@@ -251,6 +279,15 @@ pub fn parse(input: &Value, scope: &MemoryScope, now_ms: i64) -> Result<View, Ag
             limit: count(input, "limit", rows)?,
             now_ms,
         })),
+        "audit" => Ok(View::Audit(Audit {
+            scopes,
+            threshold: maybe_score(
+                input,
+                "threshold",
+                (audit_limits::MIN_THRESHOLD, audit_limits::MAX_THRESHOLD),
+            )?,
+            limit: count(input, "limit", rows)?,
+        })),
         #[cfg(feature = "explore-copy")]
         "themes" => themes(input, scopes),
         other => Err(refuse(format!(
@@ -324,16 +361,81 @@ pub fn about_reply(known: &Known, ranked: bool) -> Value {
     }
 }
 
-/// The reply for the pairs of duplicates.
+/// Why `duplicates` suggests to drop the older of two facts.
+const WHY_OLDER: &str = "the two say the same thing; this removes the older";
+/// Why `duplicates` suggests to drop the fact with the outside tag.
+const WHY_OUTSIDE: &str = "the two say the same thing; this removes the one that holds outside \
+                           text and keeps your own words";
+/// Why `duplicates` suggests no edit to a block that held writes do not
+/// guard.
+const WHY_UNGUARDED: &str = "the fact to drop is in a block that held writes do not guard, so \
+                             the view suggests no edit to it";
+/// Why `duplicates` suggests no edit when another entry holds the text.
+const WHY_INSIDE: &str = "the text of the fact to drop is part of another entry of its block, \
+                          so a remove cannot name it alone; edit them by hand";
+
+/// The current entries of each block of the facts.
+pub type Blocks = BTreeMap<String, Vec<String>>;
+
+/// Whether `text` names one entry of `block` for the `memory` tool. The
+/// tool finds an entry by a part of its text, and refuses a part that two
+/// different entries hold.
+fn names_one(blocks: &Blocks, block: &str, text: &str) -> bool {
+    blocks.get(block).is_none_or(|entries| {
+        entries
+            .iter()
+            .filter(|entry| entry.contains(text))
+            .all(|entry| entry == text)
+    })
+}
+
+/// The `memory` edit that removes one fact of `pair`, and why: the one with
+/// the outside tag when only one has it, else the older. `blocks` holds
+/// the current entries of each block. A fact of a block that held writes
+/// do not guard gets no edit. Nor does a fact whose text is part of
+/// another entry of its block, the other fact of the pair included: its
+/// remove would match both.
 #[must_use]
-pub fn duplicates_reply(pairs: &[Pair], more: usize) -> Value {
+pub fn duplicate_suggest(pair: &Pair, blocks: &Blocks) -> (Option<MemoryOp>, &'static str) {
+    let (drop, keep, why) = match (tagged(&pair.older.text), tagged(&pair.newer.text)) {
+        (false, true) => (&pair.newer, &pair.older, WHY_OUTSIDE),
+        (true, false) => (&pair.older, &pair.newer, WHY_OUTSIDE),
+        _ => (&pair.older, &pair.newer, WHY_OLDER),
+    };
+    let Some(block) = drop.block.as_deref().filter(|block| guarded(block)) else {
+        return (None, WHY_UNGUARDED);
+    };
+    let inside = drop.block == keep.block && keep.text.contains(drop.text.as_str());
+    if inside || !names_one(blocks, block, &drop.text) {
+        return (None, WHY_INSIDE);
+    }
+    let op = MemoryOp::Remove {
+        block: block.to_owned(),
+        old: drop.text.clone(),
+    };
+    (Some(op), why)
+}
+
+/// `op` as the JSON input of the `memory` tool, or null.
+fn op_value(op: Option<&MemoryOp>) -> Value {
+    op.and_then(|op| serde_json::to_value(op).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// The reply for the pairs of duplicates, with the current entries of each
+/// block of the facts in `blocks`.
+#[must_use]
+pub fn duplicates_reply(pairs: &[Pair], more: usize, blocks: &Blocks) -> Value {
     let pairs: Vec<Value> = pairs
         .iter()
         .map(|pair| {
+            let (suggest, why) = duplicate_suggest(pair, blocks);
             json!({
                 "older": row_as(&pair.older, None),
                 "newer": row_as(&pair.newer, None),
                 "similarity": round(f64::from(pair.score)),
+                "suggest": op_value(suggest.as_ref()),
+                "why": why,
             })
         })
         .collect();
@@ -377,6 +479,51 @@ pub fn stale_reply(found: &Staleness) -> Value {
     })
 }
 
+/// The reply for an audit.
+#[must_use]
+pub fn audit_reply(found: &Audited) -> Value {
+    let flags: Vec<Value> = found
+        .flags
+        .iter()
+        .map(|flag| {
+            let mut to = row_as(&flag.to, None);
+            if tagged(&flag.to.text) {
+                to["outside"] = json!(true);
+            }
+            let mut row = json!({
+                "edge": match flag.edge {
+                    Checked::Ends => "ends",
+                    Checked::Replaces => "replaces",
+                    Checked::Contradicts => "contradicts",
+                },
+                "from": row_as(&flag.from, None),
+                "to": to,
+                "similarity": round(f64::from(flag.similarity)),
+                "at_least": round(f64::from(flag.threshold)),
+                "suggest": op_value(flag.suggest.as_ref()),
+                "why": flag.why,
+            });
+            if let Some(by) = &flag.by {
+                row["by"] = row_as(by, None);
+            }
+            if let Some(origin) = flag.origin {
+                row["origin"] = json!(match origin {
+                    Origin::Pass => "pass",
+                    Origin::Edit => "edit",
+                });
+            }
+            row
+        })
+        .collect();
+    json!({
+        "view": "audit",
+        "flags": flags,
+        "more": found.more,
+        "checked": found.checked,
+        "unchecked": found.unchecked,
+    })
+}
+
 /// The reply for the themes of the memory.
 #[cfg(feature = "explore-copy")]
 #[must_use]
@@ -413,10 +560,16 @@ pub async fn run(stores: &AletheiaStores, view: &View) -> Result<Value, AgentErr
         View::About(about) => about_reply(&stores.about(about).await?, about.topic.is_some()),
         View::Duplicates(duplicates) => {
             let (pairs, more) = stores.duplicates(duplicates).await?;
-            duplicates_reply(&pairs, more)
+            let blocks: Blocks = MemoryStore::load(stores, &duplicates.scopes.facts)
+                .await?
+                .into_iter()
+                .map(|block| (block.label, block.entries))
+                .collect();
+            duplicates_reply(&pairs, more, &blocks)
         }
         View::Typical(typical) => typical_reply(&stores.typical(typical).await?),
         View::Stale(stale) => stale_reply(&stores.stale(stale).await?),
+        View::Audit(audit) => audit_reply(&stores.audit(audit).await?),
         #[cfg(feature = "explore-copy")]
         View::Themes(themes) => themes_reply(&stores.themes(themes).await?),
     })
@@ -444,10 +597,15 @@ fn description() -> String {
     }
     text.push_str(
         "`duplicates` finds facts that say the same thing twice, near an optional `topic` or \
-         among your newest; fix them with the `memory` tool. `typical` gives the `core` and the \
-         `outliers` of a `topic`, by `purity`. `stale` gives how many days a fact lasts before \
-         you change or drop it (`half_life_days`), and your oldest current facts with the chance \
-         that a fact of that age still stands.",
+         among your newest. `typical` gives the `core` and the `outliers` of a `topic`, by \
+         `purity`. `stale` gives how many days a fact lasts before you change or drop it \
+         (`half_life_days`), and your oldest current facts with the chance that a fact of that \
+         age still stands. `audit` checks the links between your entries: a fact that ended or \
+         replaced another, and two findings marked as a dispute. It lists each link whose two \
+         ends share little meaning (`similarity` below `at_least`), newest first; `by` is the \
+         fact that now stands for an ended one. A row of `duplicates` or `audit` can carry a \
+         `suggest`: the input of one `memory` call that fixes it, with `why`. Send it with the \
+         `memory` tool only if you agree.",
     );
     if cfg!(feature = "explore-copy") {
         text.push_str(
@@ -486,7 +644,7 @@ fn schema() -> Value {
             "entity": {"type": "string", "description": "The name for `about`."},
             "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ROWS, "description": "The most rows of each list. Default 10, and 3 for `typical` and `themes`."},
             "depth": {"type": "integer", "minimum": thread_limits::MIN_DEPTH, "maximum": thread_limits::MAX_DEPTH, "description": "`thread`: the most hops. Default 3."},
-            "threshold": {"type": "number", "minimum": 0, "maximum": 1, "description": "`thread`: how close a node stays on the topic, default 0.5. `duplicates`: how close two facts are, default 0.92."},
+            "threshold": {"type": "number", "minimum": 0, "maximum": 1, "description": "`thread`: how close a node stays on the topic, default 0.5. `duplicates`: how close two facts are, default 0.92. `audit`: how alike the two ends of a link must be, from 0.2 to 0.9; default 0.5, and 0.4 for a replace."},
             "pool": {"type": "integer", "minimum": typical_limits::MIN_POOL, "maximum": max_pool(), "description": "`typical`: the nodes to shape. Default 20."},
         },
         "required": ["view"],

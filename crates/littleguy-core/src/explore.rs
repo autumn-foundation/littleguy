@@ -72,6 +72,16 @@ pub const fn kept(a: u64, b: u64, score: u16, threshold: u16) -> bool {
     // mirror-end kept
 }
 
+/// Whether an edge of `audit` is flagged: its two ends share less meaning
+/// than its rule asks. The `score` and the `threshold` are in thousandths,
+/// and the threshold itself is never flagged.
+#[must_use]
+pub const fn audit_flag(score: u16, threshold: u16) -> bool {
+    // mirror-begin audit_flag
+    score < threshold
+    // mirror-end audit_flag
+}
+
 /// `score` in thousandths, from 0 to [`FULL`]. A score that is not a
 /// number is 0.
 #[must_use]
@@ -129,6 +139,22 @@ mod tests {
         assert_eq!(permille(f32::INFINITY), FULL);
     }
 
+    #[test]
+    fn an_edge_is_flagged_only_below_its_threshold() {
+        assert!(audit_flag(0, 500));
+        assert!(audit_flag(499, 500));
+        assert!(!audit_flag(500, 500));
+        assert!(!audit_flag(1000, 500));
+        assert!(!audit_flag(0, 0));
+        // A negative or missing similarity is 0 thousandths, so it flags.
+        assert!(audit_flag(permille(-0.4), 500));
+        assert!(audit_flag(permille(f32::NAN), 500));
+        // Rounding never flags what the engine left clean: 0.4996 rounds
+        // to the threshold itself.
+        assert!(!audit_flag(permille(0.4996), 500));
+        assert!(audit_flag(permille(0.4994), 500));
+    }
+
     proptest! {
         #[test]
         fn the_core_and_the_outliers_never_share_a_row(len in 0usize..10_000, limit in 0usize..100) {
@@ -158,6 +184,17 @@ mod tests {
             prop_assert!(low <= held && held <= high);
             if (low..=high).contains(&value) {
                 prop_assert_eq!(held, value);
+            }
+        }
+
+        #[test]
+        fn a_flag_is_monotone(score: u16, lower in 0u16..=1000, threshold: u16, higher: u16) {
+            prop_assert_eq!(audit_flag(score, threshold), score < threshold);
+            if audit_flag(score, threshold) && lower <= score {
+                prop_assert!(audit_flag(lower, threshold));
+            }
+            if audit_flag(score, threshold) && threshold <= higher {
+                prop_assert!(audit_flag(score, higher));
             }
         }
     }

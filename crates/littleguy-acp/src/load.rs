@@ -43,11 +43,11 @@ pub enum Load {
     Unknown,
 }
 
-/// The id of a session on `conversation`. `nonce` keeps two threads on one
+/// The id of a session on `conversation`. `stamp` keeps two threads on one
 /// conversation apart.
 #[must_use]
-pub fn session_id(conversation: i64, nonce: &str) -> String {
-    format!("{CONVERSATION_PREFIX}{conversation}-{nonce}")
+pub fn session_id(conversation: i64, stamp: &str) -> String {
+    format!("{CONVERSATION_PREFIX}{conversation}-{stamp}")
 }
 
 /// The conversation that the session id `session` names, if it names one.
@@ -232,9 +232,9 @@ mod tests {
         #[test]
         fn each_id_names_its_conversation_back(
             conversation in 0..i64::MAX,
-            nonce in "[0-9a-f]{1,16}-[0-9]{1,6}-[0-9]{1,4}",
+            stamp in "[0-9a-f]{1,16}-[0-9]{1,6}-[0-9]{1,4}",
         ) {
-            prop_assert_eq!(conversation_of(&session_id(conversation, &nonce)), Some(conversation));
+            prop_assert_eq!(conversation_of(&session_id(conversation, &stamp)), Some(conversation));
         }
 
         #[test]

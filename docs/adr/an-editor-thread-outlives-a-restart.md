@@ -45,9 +45,9 @@ The daemon already has the two reads that a load needs:
   `loadSession: false`.
 - **A session id names its conversation.** At `session/new`, a bridge
   that loads asks `Conversations`. When one goes on, the id is
-  `lg-conversation-<id>-<nonce>`. The nonce keeps two threads on one
+  `lg-conversation-<id>-<stamp>`. The stamp keeps two threads on one
   conversation apart. With no live conversation, or no answer, the id is
-  the nonce, as before. A new thread never fails for want of an id.
+  the stamp, as before. A new thread never fails for want of an id.
 - **A load compares two conversations.** `load::verdict(asked, live)`:
   - the id names the live conversation: the thread reopens;
   - the id names another conversation, or none goes on: the error says
@@ -80,7 +80,7 @@ The daemon already has the two reads that a load needs:
   slash commands, as `session/new` does.
 - **A reopened thread takes a new key for its message ids.** The ids are
   `cli-acp-<key>-<n>`. A new session keys them by its id. A reopened one
-  keys them by its id and a new nonce. Otherwise its first prompt would
+  keys them by its id and a new stamp. Otherwise its first prompt would
   reuse the id of the first prompt before the restart, and the daemon
   would answer `duplicate`.
 - **Only the shared assistant loads.** `lg acp --run` opens a fresh

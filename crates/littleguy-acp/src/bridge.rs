@@ -353,8 +353,9 @@ impl<D: Daemon> Bridge<D> {
     }
 
     /// A text that no other session of any bridge has: the time, the
-    /// process and a count.
-    fn nonce(&self) -> String {
+    /// process and a count. It is no secret and guards nothing. It only
+    /// tells sessions and their message ids apart.
+    fn stamp(&self) -> String {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
@@ -446,17 +447,17 @@ impl<D: Daemon> Bridge<D> {
     /// The id of a new session. When threads reopen, it names the
     /// conversation that goes on, so a load finds it again.
     #[cfg(feature = "load")]
-    async fn named(&self, nonce: String) -> String {
+    async fn named(&self, stamp: String) -> String {
         if !self.loads {
-            return nonce;
+            return stamp;
         }
         match self.live().await {
-            Ok(Live { id: Some(live), .. }) => load::session_id(live, &nonce),
-            Ok(Live { id: None, .. }) => nonce,
+            Ok(Live { id: Some(live), .. }) => load::session_id(live, &stamp),
+            Ok(Live { id: None, .. }) => stamp,
             Err(error) => {
                 // A thread that cannot reopen still works now.
                 tracing::warn!(message = %error.message, "no conversation for the new thread");
-                nonce
+                stamp
             }
         }
     }
@@ -538,7 +539,7 @@ impl<D: Daemon> Bridge<D> {
         for turn in turns.into_iter().skip(from) {
             peer.notify("session/update", replayed(&id, &turn));
         }
-        let key = format!("{id}-{}", self.nonce());
+        let key = format!("{id}-{}", self.stamp());
         self.open(id, key, request.cwd, |modes| {
             Reply::of(LoadSessionResponse { modes })
         })
@@ -1007,7 +1008,7 @@ impl<D: Daemon> Handler for Bridge<D> {
             "authenticate" => Reply::of(serde_json::json!({})),
             "session/new" => {
                 let request = params(value)?;
-                let id = self.nonce();
+                let id = self.stamp();
                 #[cfg(feature = "load")]
                 let id = self.named(id).await;
                 self.new_session(request, id)

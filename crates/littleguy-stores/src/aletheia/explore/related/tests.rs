@@ -144,8 +144,18 @@ async fn a_hub_is_not_a_path_and_never_a_row() {
     many.push(String::from("carol | knows | mark"));
     let list: Vec<&str> = many.iter().map(String::as_str).collect();
     facts(&store, &list).await;
-    // Bob reaches mark, a hub: mark never shows.
+    // Bob reaches mark, a hub: mark never shows. Bob is no hub.
     let found = related(&store, "alice", 10).await;
+    assert_eq!(names(&found), Vec::<&str>::new(), "{found:?}");
+    let Relation::Entity {
+        hubs, hub_count, ..
+    } = &found
+    else {
+        panic!("an entity");
+    };
+    assert_eq!((hubs.len(), *hub_count), (0, 0));
+    // Carol shares only mark with bob, so the copy does not go past it.
+    let found = related(&store, "carol", 10).await;
     assert_eq!(names(&found), Vec::<&str>::new(), "{found:?}");
     let Relation::Entity {
         hubs, hub_count, ..
@@ -157,13 +167,6 @@ async fn a_hub_is_not_a_path_and_never_a_row() {
         (hubs.as_slice(), *hub_count),
         (&[String::from("mark")][..], 1)
     );
-    // Carol shares only mark with bob, so the copy does not go past it.
-    let found = related(&store, "carol", 10).await;
-    assert_eq!(names(&found), Vec::<&str>::new(), "{found:?}");
-    let Relation::Entity { hubs, .. } = &found else {
-        panic!("an entity");
-    };
-    assert_eq!(hubs, &[String::from("mark")]);
 }
 
 #[tokio::test]
@@ -223,4 +226,132 @@ fn ties_sort_by_shared_neighbours_then_by_id() {
     // One thousandth: 0.910. Two shared beat one, and the smaller id comes
     // first between equals.
     assert_eq!(ids, vec![5, 3, 7, 9]);
+}
+
+/// The first read of `entity`, as `related` makes it.
+async fn first(store: &AletheiaStores, entity: &str) -> Ego {
+    let entity = entity.to_owned();
+    store
+        .db
+        .read(move |tx| ego(tx, &recall("", Vec::new()), &entity))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// The answer for the first read `ego` and the candidates `found`, as the
+/// store is now.
+async fn now(store: &AletheiaStores, ego: Ego, found: Vec<(u64, f64, usize)>) -> Relation {
+    store
+        .db
+        .read(move |tx| answer(tx, &ego, &found, &recall("", Vec::new()), 10))
+        .await
+        .unwrap()
+}
+
+/// The representative of the entity `name`.
+async fn id_of(store: &AletheiaStores, name: &str) -> u64 {
+    first(store, name).await.rep
+}
+
+#[tokio::test]
+async fn a_merge_while_the_copy_runs_never_shows_the_entity_as_related_to_itself() {
+    for (older, newer) in [("bob", "robert"), ("robert", "bob")] {
+        let store = store().await;
+        // The first fact makes the smaller id.
+        facts(
+            &store,
+            &[
+                &format!("{older} | knows | carol"),
+                &format!("{newer} | knows | dave"),
+                "carol | knows | dave",
+            ],
+        )
+        .await;
+        let ego = first(&store, newer).await;
+        let candidate = id_of(&store, older).await;
+        store.merge_entities(&scope(), newer, older).await.unwrap();
+        let found = now(&store, ego, vec![(candidate, 1.0, 1)]).await;
+        assert_eq!(names(&found), Vec::<&str>::new(), "{older}: {found:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_clear_while_the_copy_runs_leaves_no_entity() {
+    let store = store().await;
+    facts(&store, &["alice | knows | bob", "bob | knows | carol"]).await;
+    let ego = first(&store, "alice").await;
+    let carol = id_of(&store, "carol").await;
+    store.clear(&scope()).await.unwrap();
+    assert_eq!(
+        now(&store, ego, vec![(carol, 1.0, 1)]).await,
+        Relation::NoEntity
+    );
+}
+
+#[tokio::test]
+async fn a_fact_written_or_ended_while_the_copy_runs_counts() {
+    let store = store().await;
+    facts(
+        &store,
+        &[
+            "alice | knows | bob",
+            "bob | knows | carol",
+            "bob | knows | dave",
+        ],
+    )
+    .await;
+    let ego = first(&store, "alice").await;
+    let (carol, dave) = (id_of(&store, "carol").await, id_of(&store, "dave").await);
+    // A new fact links alice to carol, and the bridge to dave ends.
+    facts(&store, &["alice | met | carol"]).await;
+    store
+        .apply(&scope(), remove("bob | knows | dave"), &EditKey::new("end"))
+        .await
+        .unwrap();
+    let found = now(&store, ego, vec![(carol, 1.0, 1), (dave, 1.0, 1)]).await;
+    assert_eq!(names(&found), vec!["dave"], "{found:?}");
+    let (list, linked) = rows(&found);
+    assert_eq!(linked, 2, "bob and carol");
+    let bridges: Vec<&str> = list[0]
+        .bridges
+        .iter()
+        .map(|hit| hit.text.as_str())
+        .collect();
+    assert_eq!(bridges.len(), 1, "the ended bridge is gone: {bridges:?}");
+    assert!(bridges[0].starts_with("alice | knows | bob"), "{bridges:?}");
+}
+
+#[tokio::test]
+async fn a_long_history_makes_a_hub_however_few_its_neighbours() {
+    let store = store().await;
+    facts(&store, &["alice | knows | bob", "bob | knows | carol"]).await;
+    // Each edit ends a version of one fact, and an ended version keeps its
+    // edges.
+    let mut last = String::from("bob | knows | carol");
+    for n in 0..=MAX_FACTS {
+        let next = format!("bob | knows | carol ({n})");
+        store
+            .apply(
+                &scope(),
+                super::super::super::tests::replace(&last, &next),
+                &EditKey::new(format!("v{n}")),
+            )
+            .await
+            .unwrap();
+        last = next;
+    }
+    let found = related(&store, "alice", 10).await;
+    let Relation::Entity { hub_count, .. } = &found else {
+        panic!("an entity");
+    };
+    assert_eq!(*hub_count, 1, "bob reads past MAX_FACTS facts: {found:?}");
+}
+
+#[test]
+fn a_refusal_names_the_cap_and_how_to_ask_for_less() {
+    let error = too_big(MAX_ENTITIES + 1);
+    assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::Refused);
+    assert!(error.to_string().contains(HINT), "{error}");
+    assert!(error.to_string().contains("2000"), "{error}");
 }

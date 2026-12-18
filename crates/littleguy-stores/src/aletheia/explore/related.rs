@@ -15,7 +15,8 @@
 //! for one entity. A neighbour with more than [`MAX_DEGREE`] neighbours of
 //! its own is a hub: it links almost everything, so the copy does not go
 //! past it, and the answer names it. A candidate that is a hub does not
-//! show either.
+//! show either. A read of a neighbour or a candidate stops at the first
+//! sign of a hub, or at [`MAX_FACTS`] facts.
 //!
 //! Only clean facts count. A fact with an edge of outside text draws no
 //! edge, and an entity that only outside text names does not show. The
@@ -24,11 +25,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use autumn_harvest_agent::AgentError;
+use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::aletheiadb::experimental::prophet::Prophet;
 use autumn_plugin_aletheiadb::aletheiadb::{NodeId, PropertyMap};
 use autumn_plugin_aletheiadb::{AletheiaDbError, EdgeView, ErrorKind as DbErrorKind, ReadTx};
 use littleguy_core::explore::{hub, pair_key, related_shown, thousandths};
+use littleguy_core::projection::admit;
 use littleguy_core::recall_window::Window;
 
 use super::super::entities::{group, lookup, outside_of};
@@ -50,6 +52,12 @@ pub const MAX_VIA: usize = 3;
 
 /// The most hubs that an answer names.
 pub const MAX_HUBS: usize = 5;
+
+/// The most facts that a read of a neighbour or of a candidate looks at.
+/// Ended versions keep their edges, so an entity with a long history has
+/// many facts and few neighbours. One that reaches this cap counts as a
+/// hub.
+pub const MAX_FACTS: usize = 1_000;
 
 /// The label of an edge of the copy.
 const LINKED: &str = "LINKED";
@@ -103,10 +111,10 @@ pub enum Relation {
         more: bool,
         /// How many entities share a current fact with it.
         linked: usize,
-        /// The hubs that the copy does not go past, or that a candidate
-        /// was: at most [`MAX_HUBS`] names.
+        /// The neighbours of the entity that are hubs, so the copy does
+        /// not go past them: at most [`MAX_HUBS`] names.
         hubs: Vec<String>,
-        /// How many hubs there were.
+        /// How many neighbours of the entity are hubs.
         hub_count: usize,
     },
 }
@@ -121,6 +129,16 @@ struct Links {
     /// Each group that shares a current clean fact with this one, the
     /// other objects of a list fact included.
     linked: BTreeSet<u64>,
+    /// Whether a capped read stopped: past `stop` neighbours, or at
+    /// [`MAX_FACTS`] facts.
+    cut: bool,
+}
+
+impl Links {
+    /// Whether the group is a hub, by its read.
+    fn hub(&self) -> bool {
+        self.cut || hub(self.neighbours.len() as u64, MAX_DEGREE)
+    }
 }
 
 /// The groups of the entities that a read met: the clean representative
@@ -170,8 +188,9 @@ fn into(tx: &ReadTx<'_>, id: u64, label: &str) -> Result<Vec<EdgeView>, Aletheia
 }
 
 /// The current clean facts of the group of `rep`, in `scopes`. With
-/// `stop`, the read stops once more than `stop` neighbours show: a hub
-/// needs no more.
+/// `stop`, the read stops once more than `stop` neighbours show, or at
+/// [`MAX_FACTS`] facts: a hub needs no more. A group that a clear
+/// retracted has no facts.
 fn links(
     tx: &ReadTx<'_>,
     scopes: &Recall,
@@ -179,7 +198,11 @@ fn links(
     stop: Option<u64>,
     groups: &mut Groups,
 ) -> Result<Links, AletheiaDbError> {
-    let members = group(tx, rep)?;
+    let members = match group(tx, rep) {
+        Ok(members) => members,
+        Err(error) if error.kind() == DbErrorKind::NotFound => return Ok(Links::default()),
+        Err(error) => return Err(error),
+    };
     let mut facts: BTreeMap<u64, bool> = BTreeMap::new();
     for member in &members {
         for edge in into(tx, *member, SUBJECT)? {
@@ -191,8 +214,11 @@ fn links(
     }
     let mut found = Links::default();
     // The newest fact first, so each neighbour keeps its newest fact.
-    for (fact, subject) in facts.into_iter().rev() {
-        if stop.is_some_and(|stop| hub(found.neighbours.len() as u64, stop)) {
+    for (read, (fact, subject)) in facts.into_iter().rev().enumerate() {
+        if let Some(stop) = stop
+            && (hub(found.neighbours.len() as u64, stop) || read == MAX_FACTS)
+        {
+            found.cut = true;
             break;
         }
         let node = match tx.get_node(fact) {
@@ -245,6 +271,9 @@ fn links(
 /// answer needs from the read.
 #[derive(Debug, Default)]
 struct Ego {
+    /// The nodes that the copy would hold, when they pass
+    /// [`MAX_ENTITIES`] before the read of the neighbours.
+    too_big: Option<usize>,
     rep: u64,
     name: String,
     /// The neighbours of the entity.
@@ -338,6 +367,49 @@ fn rank(found: &mut [(u64, f64, usize)]) {
     });
 }
 
+/// The first read: the entity of `entity` in the facts scope and its ego
+/// graph, or `None` when no clean entity has the name. An entity with more
+/// neighbours than a copy holds is refused before the read of each
+/// neighbour.
+fn ego(tx: &ReadTx<'_>, scopes: &Recall, entity: &str) -> Result<Option<Ego>, AletheiaDbError> {
+    let Some((id, _)) = lookup(tx, scopes.facts.as_str(), entity)? else {
+        return Ok(None);
+    };
+    let mut groups = Groups::new();
+    let Some(rep) = representative(tx, id, &mut groups)? else {
+        return Ok(None);
+    };
+    let first = links(tx, scopes, rep, None, &mut groups)?;
+    let mut ego = Ego {
+        rep,
+        name: name_of(tx, rep)?,
+        ..Ego::default()
+    };
+    let nodes = first.neighbours.len() + 1;
+    if !admit(nodes, MAX_ENTITIES) {
+        ego.too_big = Some(nodes);
+        return Ok(Some(ego));
+    }
+    for near in first.neighbours.keys() {
+        let second = links(tx, scopes, *near, Some(MAX_DEGREE), &mut groups)?;
+        if second.hub() {
+            ego.hubs.insert(*near);
+        } else {
+            ego.second.insert(*near, second);
+        }
+    }
+    ego.first = first;
+    Ok(Some(ego))
+}
+
+/// The refusal of a copy of `nodes` entities, past [`MAX_ENTITIES`].
+fn too_big(nodes: usize) -> AgentError {
+    AgentError::new(
+        ErrorKind::Refused,
+        format!("this view would copy {nodes} nodes, more than its cap of {MAX_ENTITIES}: {HINT}"),
+    )
+}
+
 impl AletheiaStores {
     /// The entities that share neighbours with the entity of `related`,
     /// but no current fact, the strongest first.
@@ -353,37 +425,15 @@ impl AletheiaStores {
         let scopes = related.scopes.clone();
         let ego = self
             .db
-            .read(move |tx| {
-                let scope = scopes.facts.as_str().to_owned();
-                let Some((id, _)) = lookup(tx, &scope, &entity)? else {
-                    return Ok::<_, AletheiaDbError>(None);
-                };
-                let mut groups = Groups::new();
-                let Some(rep) = representative(tx, id, &mut groups)? else {
-                    return Ok(None);
-                };
-                let first = links(tx, &scopes, rep, None, &mut groups)?;
-                let mut ego = Ego {
-                    rep,
-                    name: name_of(tx, rep)?,
-                    ..Ego::default()
-                };
-                for near in first.neighbours.keys() {
-                    let second = links(tx, &scopes, *near, Some(MAX_DEGREE), &mut groups)?;
-                    if hub(second.neighbours.len() as u64, MAX_DEGREE) {
-                        ego.hubs.insert(*near);
-                    } else {
-                        ego.second.insert(*near, second);
-                    }
-                }
-                ego.first = first;
-                Ok(Some(ego))
-            })
+            .read(move |tx| ego(tx, &scopes, &entity))
             .await
             .map_err(|e| agent(&e))?;
         let Some(ego) = ego else {
             return Ok(Relation::NoEntity);
         };
+        if let Some(nodes) = ego.too_big {
+            return Err(too_big(nodes));
+        }
         let (rows, links) = ego.copy();
         let target = ego.rep;
         let found = self
@@ -418,8 +468,9 @@ impl AletheiaStores {
 }
 
 /// The answer from the ranked candidates `found`, checked against the
-/// store as it is now: a fact written while the copy ran can link a
-/// candidate, and a candidate can be a hub.
+/// store as it is now. While the copy ran, a fact can link a candidate, a
+/// merge can join a candidate to the entity, and a clear can take the
+/// entity away. A candidate can also be a hub.
 fn answer(
     tx: &ReadTx<'_>,
     ego: &Ego,
@@ -428,22 +479,27 @@ fn answer(
     limit: usize,
 ) -> Result<Relation, AletheiaDbError> {
     let mut groups = Groups::new();
-    let now = links(tx, scopes, ego.rep, None, &mut groups)?;
-    let mut hubs = ego.hubs.clone();
+    // A merge can give the entity a new representative.
+    let Some(target) = representative(tx, ego.rep, &mut groups)? else {
+        return Ok(Relation::NoEntity);
+    };
+    let now = links(tx, scopes, target, None, &mut groups)?;
     let mut rows = Vec::new();
     let mut more = false;
     for (candidate, strength, shared) in found {
+        // A candidate merged into another group, the group of the entity
+        // too, is no longer this candidate.
         if representative(tx, *candidate, &mut groups)? != Some(*candidate) {
             continue;
         }
-        let degree = links(tx, scopes, *candidate, Some(MAX_DEGREE), &mut groups)?
-            .neighbours
-            .len() as u64;
+        let read = links(tx, scopes, *candidate, Some(MAX_DEGREE), &mut groups)?;
+        let degree = if read.cut {
+            u64::MAX
+        } else {
+            read.neighbours.len() as u64
+        };
         let linked = now.linked.contains(candidate);
-        if !related_shown(ego.rep, *candidate, linked, degree, MAX_DEGREE) {
-            if hub(degree, MAX_DEGREE) {
-                hubs.insert(*candidate);
-            }
+        if !related_shown(target, *candidate, linked, degree, MAX_DEGREE) {
             continue;
         }
         if rows.len() == limit {
@@ -479,18 +535,18 @@ fn answer(
             bridges,
         });
     }
-    let hub_count = hubs.len();
     Ok(Relation::Entity {
         name: ego.name.clone(),
         rows,
         more,
         linked: now.linked.len(),
-        hubs: hubs
+        hub_count: ego.hubs.len(),
+        hubs: ego
+            .hubs
             .iter()
             .take(MAX_HUBS)
             .map(|id| name_of(tx, *id))
             .collect::<Result<_, _>>()?,
-        hub_count,
     })
 }
 

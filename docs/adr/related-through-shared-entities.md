@@ -53,12 +53,15 @@ Prophet on a copy of it.
 - The copy holds the ego graph of the entity: the entity, the entities
   that share a fact with it, and theirs, with the edges of the first
   two. That is all that Prophet reads for one entity, so the score is the
-  same as on the whole graph.
+  same as on the whole graph with the links of the hubs left out
+  (section 3).
 - The copy carries no vectors, so the score is Adamic-Adar alone, the
   same on each call. How close two entities are in meaning is the
   question of `unlinked` (Wormhole).
 - A copy holds at most 2 000 entities. Past it the call is refused
-  whole, with a hint to ask about an entity with fewer facts.
+  whole, with a hint to ask about an entity with fewer facts. An entity
+  that shares a fact with 2 000 others or more is refused before the
+  read of its neighbours.
 
 ### 3. Hubs
 
@@ -69,12 +72,17 @@ two hops apart, and the work grows with the square of its degree.
 - An entity with more than 64 neighbours is a hub
   (`littleguy_core::explore::hub`). Adamic-Adar weighs a hub of degree
   `d` by `1 / ln(d)`, so past 64 it adds less than 0.25.
-- The read stops at 65 neighbours of an entity, so a hub costs little.
+- The read of a neighbour or of a candidate stops at 65 neighbours, or at
+  1 000 facts. Ended versions keep their edges, so an entity with a long
+  history has many facts and few neighbours. One that reaches 1 000
+  facts counts as a hub. The read of the edge list of an entity is the
+  one cost that these caps do not bound.
 - A neighbour of the entity that is a hub stays in the copy as a node,
   so the degrees of the others stay right. Its own neighbours are not
   copied, so a pair that shares only a hub is not related.
 - A candidate that is a hub does not show.
-- The answer names the hubs, at most five, and counts them.
+- The answer names the neighbours of the entity that are hubs, at most
+  five, and counts them. That count does not change with the limit.
 
 ### 4. The answer
 
@@ -88,7 +96,10 @@ two hops apart, and the work grows with the square of its degree.
   candidate that a current fact links to the entity does not show, so a
   fact written while the copy ran counts. The check reads every fact of
   the entity, with no cap. A candidate merged into another group since
-  does not show.
+  does not show. A merge can give the entity a new representative, so
+  the check compares each candidate with the representative now: an
+  alias of the entity never shows. An entity that a clear took away
+  gives no answer, and a bridge that ended since does not show.
 - The kernel `littleguy_core::explore::related_shown` decides each row:
   another entity, not linked, and no hub. `formal/verus/src/explore.rs`
   proves that a shown entity is none of the three.
@@ -116,7 +127,8 @@ the entity graph offers no `related` view.
 - The assistant can ask who or what is close to one entity in the
   memory, without a fact that says so, and see why.
 - The view reads only the neighbourhood of one entity, not the whole
-  history. A hub costs at most 65 neighbours to read.
+  history. A neighbour costs at most 65 neighbours or 1 000 facts to
+  read, beside its edge list.
 - The score leaves out the hubs, so two entities that share only the
   owner are not related. The answer names the hubs, so this is never
   silent.

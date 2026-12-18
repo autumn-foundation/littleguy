@@ -34,7 +34,7 @@ use autumn_plugin_aletheiadb::{AletheiaDbError, AletheiaTime, NodeView, ReadTx, 
 use serde_json::{Map, Value};
 
 use super::graph::{
-    EDGES, EPISODE, FACT, FROM, GOAL, IDEA, META, NEXT, NOTE, REPLACES, Reads, SCRIPT, SKILL,
+    EDGES, EPISODE, FACT, FROM, GOAL, IDEA, META, NEXT, NOTE, REPLACES, Reads, SCRIPT, SKILL, TOOL,
     find_one, int, text,
 };
 use super::{AletheiaStores, agent, now, now_ms, put_version};
@@ -48,7 +48,7 @@ const EDGES_ENDED: &str = "edges_ended_ms";
 pub const EDGES_VERSION: i64 = 1;
 
 /// The labels whose new version records the old one in `replaces`.
-pub const VERSIONED: [&str; 6] = [FACT, NOTE, IDEA, GOAL, SKILL, SCRIPT];
+pub const VERSIONED: [&str; 7] = [FACT, NOTE, IDEA, GOAL, SKILL, SCRIPT, TOOL];
 
 /// The most edges that one write of the backfill or of a clear holds. A
 /// transaction holds at most 50 000 operations.

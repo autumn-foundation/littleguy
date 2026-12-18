@@ -133,3 +133,83 @@ async fn an_inexact_execute_tool_call_runs_nothing() {
     assert!(text.contains("Give {} for no arguments"));
     assert_eq!(sends.load(Ordering::SeqCst), 0);
 }
+
+/// The tools that the mirror of `stores` holds for the owner of `config`,
+/// once the load of the config has mirrored `want` of them, or after a
+/// second.
+#[cfg(feature = "aletheia")]
+async fn mirrored_tools(
+    stores: &littleguy_stores::aletheia::AletheiaStores,
+    config: &Config,
+    want: usize,
+) -> anyhow::Result<Vec<String>> {
+    let scope = crate::mirror::tools_scope(config.owner.as_str());
+    let mut names = Vec::new();
+    for _ in 0..200 {
+        names = stores
+            .mirrored_docs(littleguy_stores::aletheia::Mirrored::Tool, &scope)
+            .await?
+            .into_keys()
+            .collect();
+        if names.len() >= want {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    Ok(names)
+}
+
+#[cfg(feature = "aletheia")]
+async fn open_with_memory(
+    dir: &Path,
+    config: &Config,
+) -> anyhow::Result<Arc<littleguy_stores::aletheia::AletheiaStores>> {
+    let stores = Arc::new(
+        littleguy_stores::aletheia::AletheiaStores::open_in_memory(
+            Arc::new(littleguy_core::embed::HashingEmbedder::default()),
+            0,
+        )
+        .await?,
+    );
+    let sends = Arc::new(AtomicUsize::new(0));
+    Daemon::open_with(
+        &dir.join("lg.db"),
+        config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        Extras {
+            mcp: vec![send_tool(&sends)],
+            aletheia: Some(Arc::clone(&stores)),
+            ..Extras::default()
+        },
+    )?;
+    Ok(stores)
+}
+
+#[cfg(feature = "aletheia")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_with_memory_on_mirrors_each_catalog_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.memory.enabled = true;
+    let stores = open_with_memory(dir.path(), &cfg).await.unwrap();
+    let names = mirrored_tools(&stores, &cfg, 1).await.unwrap();
+    assert!(names.contains(&String::from("send")), "{names:?}");
+    // A core tool stays in each call, so it is not in the catalog.
+    assert!(!names.contains(&String::from("read_file")), "{names:?}");
+}
+
+#[cfg(feature = "aletheia")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_with_memory_off_mirrors_no_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg.memory.enabled = false;
+    let stores = open_with_memory(dir.path(), &cfg).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        mirrored_tools(&stores, &cfg, 0).await.unwrap(),
+        Vec::<String>::new()
+    );
+}

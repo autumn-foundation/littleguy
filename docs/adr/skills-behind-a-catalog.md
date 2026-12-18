@@ -6,7 +6,8 @@ Accepted, 2026-12-11. Mark asked for it: the tools catalog should also
 help the prompt cache when an owner adds tools, servers or skills. It
 follows ADR `tools-behind-a-catalog`, ADR `a-frozen-prefix-for-the-cache`
 and ADR `the-memory-snapshot-follows-the-message`. It also changes when
-the meta tools of the tools catalog join the tools.
+the meta tools of the tools catalog join the tools. Amended by ADR
+`catalogs-search-by-meaning`: `discover_skills` also ranks by meaning.
 
 ## Context
 

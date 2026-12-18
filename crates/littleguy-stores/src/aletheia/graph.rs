@@ -39,6 +39,9 @@ pub const IDEA: &str = "Idea";
 pub const GOAL: &str = "Goal";
 /// The label of one version of one accepted skill (ADR 0050).
 pub const SKILL: &str = "Skill";
+/// The label of one version of one catalog tool, its name and its
+/// description (ADR `catalogs-search-by-meaning`).
+pub const TOOL: &str = "Tool";
 /// The label of one version of one accepted script of `memory.db`
 /// (ADR 0050).
 pub const SCRIPT: &str = "Script";

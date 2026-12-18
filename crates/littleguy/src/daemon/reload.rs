@@ -34,6 +34,10 @@ use crate::wake::Wake;
 /// What a reload needs that the config does not hold, and the config that
 /// runs.
 pub(super) struct Kit {
+    /// The mirror of the catalog tools. It keeps the reconciles of the
+    /// loads in order (ADR `catalogs-search-by-meaning`).
+    #[cfg(all(feature = "catalog", feature = "aletheia"))]
+    pub(super) tool_mirror: crate::mirror::ToolMirror,
     /// The database path of the owner. Its folder holds the other files of
     /// the owner, such as `memory.db` and the workspace.
     pub(super) db: PathBuf,
@@ -225,6 +229,14 @@ pub(super) struct Kit {
     pub(super) boot: crate::config_view::Boot,
 }
 
+/// Whether `config` offers `discover_skills`. Skills reach the assistant
+/// only through the refine overlay, so the skill catalog needs a
+/// `[refine]` section (ADR `skills-behind-a-catalog`).
+#[cfg(feature = "skill-catalog")]
+fn skill_catalog_on(config: &Config) -> bool {
+    config.skills.catalog_on() && config.refine.is_some()
+}
+
 /// The parts of the daemon that a config shapes.
 pub(super) struct Assembled {
     pub(super) harness: AgentHarness,
@@ -341,7 +353,13 @@ impl Kit {
             config.editor.is_some_and(|editor| editor.run),
         ));
         #[cfg(feature = "skill-catalog")]
-        let tools = tools.with(self.skill_catalog_tool(config));
+        let tools = {
+            #[cfg(feature = "aletheia")]
+            let meaning = self.skill_meaning(config)?;
+            #[cfg(not(feature = "aletheia"))]
+            let meaning = None;
+            tools.with(self.skill_catalog_tool(config, meaning))
+        };
         // The writer of task skills lists every other tool (ADR
         // `a-metaskill-writes-the-skill`).
         #[cfg(feature = "skills")]
@@ -364,10 +382,78 @@ impl Kit {
     /// `load_skill` only with a skill, and the skill lens shows
     /// `discover_skills` only beside it. So the first skill adds both tools
     /// once, and each later skill that is not core changes no tool.
+    /// With `meaning`, it ranks by the meaning too.
     #[cfg(feature = "skill-catalog")]
-    fn skill_catalog_tool(&self, config: &Config) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
-        (config.skills.catalog_on() && config.refine.is_some())
-            .then(|| crate::skill_catalog::tool(&self.skills_dir))
+    fn skill_catalog_tool(
+        &self,
+        config: &Config,
+        meaning: Option<crate::discover::ByMeaning>,
+    ) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
+        skill_catalog_on(config).then(|| crate::skill_catalog::tool(&self.skills_dir, meaning))
+    }
+
+    /// The meaning search of `discover_skills` over the mirror of the
+    /// skills, when memory is on and the AletheiaDB store is open (ADR
+    /// `catalogs-search-by-meaning`). Each search first brings the skills
+    /// of the mirror level with the folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(all(feature = "skill-catalog", feature = "aletheia"))]
+    fn skill_meaning(&mut self, config: &Config) -> Result<Option<crate::discover::ByMeaning>> {
+        let Some(aletheia) = self
+            .meaning_store(config)
+            .filter(|_| skill_catalog_on(config))
+        else {
+            return Ok(None);
+        };
+        let owner = config.owner.as_str();
+        let refresh = crate::mirror::KnowledgeMirror::new(&aletheia, &self.stores()?, owner)
+            .with_skills(&self.skills_dir)
+            .skills_only();
+        let search = crate::mirror::MirrorSearch::new(
+            &aletheia,
+            littleguy_stores::aletheia::Mirrored::Skill,
+            crate::mirror::skills_scope(owner),
+            Some(Arc::new(refresh)),
+        );
+        Ok(Some(crate::discover::ByMeaning::new(Arc::new(search))))
+    }
+
+    /// The AletheiaDB store of a discover search, when memory is on and
+    /// the store is open and up.
+    #[cfg(all(
+        any(feature = "catalog", feature = "skill-catalog"),
+        feature = "aletheia"
+    ))]
+    fn meaning_store(
+        &self,
+        config: &Config,
+    ) -> Option<Arc<littleguy_stores::aletheia::AletheiaStores>> {
+        self.aletheia
+            .clone()
+            .filter(|_| config.memory.enabled && self.memory_down.is_none())
+    }
+
+    /// Mirrors each catalog tool of `tools` in the background, and ranks
+    /// `discover_tools` by the meaning of the mirror (ADR
+    /// `catalogs-search-by-meaning`). Nothing changes with the catalog
+    /// off, or with memory off or down.
+    #[cfg(all(feature = "catalog", feature = "aletheia"))]
+    fn search_tools_by_meaning(&self, tools: &crate::tools::Tools, config: &Config) {
+        let (Some(catalog), Some(aletheia)) = (tools.catalog(), self.meaning_store(config)) else {
+            return;
+        };
+        let owner = config.owner.as_str();
+        self.tool_mirror.mirror(&aletheia, owner, &catalog);
+        let search = crate::mirror::MirrorSearch::new(
+            &aletheia,
+            littleguy_stores::aletheia::Mirrored::Tool,
+            crate::mirror::tools_scope(owner),
+            None,
+        );
+        catalog.search_by(crate::discover::ByMeaning::new(Arc::new(search)));
     }
 
     /// The writer of task skills with `[skills] mode = "metaskill"`,
@@ -934,6 +1020,9 @@ impl Kit {
         // `tools-behind-a-catalog`). The summary joins the catalog too.
         #[cfg(feature = "catalog")]
         let tools = tools.catalogued(&config.tools);
+        // A discover call finds a catalog tool by its meaning too.
+        #[cfg(all(feature = "catalog", feature = "aletheia"))]
+        self.search_tools_by_meaning(&tools, config);
         // The mark counts a call of a tool that it does not know, so it
         // learns the final list, with the summary and the meta tools.
         self.untrusted.learn(tools.all());

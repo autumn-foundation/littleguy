@@ -41,19 +41,20 @@ use serde_json::Value;
 
 use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, Fnv, GOAL, IDEA, LOG,
-    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, find_all, find_one, patch, text,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, TOOL, find_all, find_one, patch,
+    text,
 };
 use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, mirror, now_ms};
 
 /// Every label of the store. The check counts each one.
-const LABELS: [&str; 18] = [
+const LABELS: [&str; 19] = [
     SCOPE, FACT, EDIT_KEY, LOG, EPISODE, LOG_ENTRY, LOG_KEY, DERIVED, CLEAR, NOTE, IDEA, GOAL,
-    SKILL, SCRIPT, FINDING, PAGE, META, ENTITY,
+    SKILL, SCRIPT, TOOL, FINDING, PAGE, META, ENTITY,
 ];
 
 /// The labels whose nodes carry an embedding.
-pub(super) const EMBEDDED: [&str; 9] = [
-    FACT, EPISODE, NOTE, IDEA, GOAL, SKILL, SCRIPT, FINDING, PAGE,
+pub(super) const EMBEDDED: [&str; 10] = [
+    FACT, EPISODE, NOTE, IDEA, GOAL, SKILL, SCRIPT, TOOL, FINDING, PAGE,
 ];
 
 /// The properties of the meta node that the move changes. The check skips
@@ -511,7 +512,9 @@ async fn stale(db: &AletheiaDb, dims: usize) -> Result<Vec<u64>, AletheiaDbError
 pub(super) fn input(label: &str, node: &NodeView) -> Option<String> {
     let body = text(node, "text")?;
     Some(match text(node, "name") {
-        Some(name) if label == NOTE || label == SKILL => mirror::embed_input(&name, &body),
+        Some(name) if label == NOTE || label == SKILL || label == TOOL => {
+            mirror::embed_input(&name, &body)
+        }
         _ => body,
     })
 }

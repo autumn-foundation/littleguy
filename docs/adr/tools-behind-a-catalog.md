@@ -3,6 +3,8 @@
 ## Status
 
 Accepted, 2026-12-10. Mark asked for it after ADR `one-tool-per-family`.
+Amended by ADR `catalogs-search-by-meaning`: `discover_tools` also ranks
+by meaning (idea 9).
 Research shows that a long tool list makes a harness worse. MCP servers
 and integrations can still add tools with no limit.
 

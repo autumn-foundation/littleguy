@@ -108,7 +108,7 @@ fn grep(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
             searched += 1;
             if found.len() == limit {
                 // The room is full: a match here is one more than it shows.
-                more = more || regex.is_match(text);
+                more = more || hits(path, text, &regex, 0).1;
                 continue;
             }
             let (hits, cut) = hits(path, text, &regex, limit - found.len());

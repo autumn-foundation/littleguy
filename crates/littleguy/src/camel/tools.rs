@@ -479,14 +479,11 @@ mod tests {
         assert_eq!(text["status"], json!(201));
         let seen = seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 3);
-        assert_eq!(seen[0].0.as_deref(), Some("run-1:0:c-1"));
+        let key = littleguy_core::call_key(&ctx());
+        assert_eq!(seen[0].0.as_deref(), Some(key.as_str()));
         assert_eq!(seen[0].1, None, "a read sends no idempotency key");
         assert!(matches!(seen[0].2, Body::Empty));
-        assert_eq!(
-            seen[1].1.as_deref(),
-            Some("run-1:0:c-1"),
-            "a send sends one"
-        );
+        assert_eq!(seen[1].1.as_deref(), Some(key.as_str()), "a send sends one");
         assert!(matches!(&seen[1].2, Body::Json(v) if *v == json!({"title": "tea"})));
         assert!(matches!(&seen[2].2, Body::Text(t) if t == "plain"));
     }

@@ -98,6 +98,7 @@ pub fn tool(zone: TimeZone) -> std::sync::Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .shared()
 }
 

@@ -796,6 +796,7 @@ fn job_status(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     // The output of a job may hold outside text.
     .label(labels::UNTRUSTED_INPUT)
     .shared()
@@ -827,6 +828,7 @@ fn job_wait(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -859,6 +861,9 @@ fn job_cancel(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // A second cancel of a job finds it ended and changes nothing more
+    // (issue #474).
+    .idempotent()
     .shared()
 }
 

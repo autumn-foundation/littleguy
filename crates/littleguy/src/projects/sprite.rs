@@ -539,6 +539,7 @@ fn project_checkpoints(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     // A comment may come from a run of the repository.
     .label(labels::UNTRUSTED_INPUT)
     .shared()

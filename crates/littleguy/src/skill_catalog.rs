@@ -359,6 +359,11 @@ impl Tool for Discover {
         ToolEffect::ReadOnly
     }
 
+    /// A read changes nothing, so a repeat changes nothing (issue #474).
+    fn idempotent(&self) -> bool {
+        true
+    }
+
     fn interruptible(&self) -> bool {
         true
     }

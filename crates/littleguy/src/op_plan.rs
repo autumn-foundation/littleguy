@@ -79,6 +79,7 @@ pub fn tool() -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .shared()
 }
 

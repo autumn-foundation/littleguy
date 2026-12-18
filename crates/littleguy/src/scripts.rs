@@ -1070,6 +1070,9 @@ fn propose_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // Not idempotent: a later draft of the same name takes over the row
+    // and its key. A call that a restart starts again would then miss its
+    // key and write over the later draft, so the engine refuses it.
     .shared()
 }
 
@@ -1164,6 +1167,7 @@ fn list_scripts(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -1215,6 +1219,7 @@ fn read_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }

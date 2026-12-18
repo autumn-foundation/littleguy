@@ -28,6 +28,118 @@ use littleguy_tools::{FetchLog, file_tools};
 #[cfg(feature = "web")]
 use littleguy_tools::{FetchTool, SearchTool};
 
+/// The methods of [`Tool`] that a wrapper passes to its `inner` tool as
+/// they are (issue #473).
+///
+/// A wrapper that drops one of them makes the harness read its default. So
+/// each wrapper of this crate expands this one list, and a new trait method
+/// needs one edit here.
+///
+/// The list leaves out four groups:
+///
+/// - `execute`, `execute_effect`, `reconcile` and `compensate`. Each one
+///   runs a call, so each wrapper keeps its own work around it.
+/// - `confinement` and `builtin`. Each returns a sealed marker that binds
+///   the concrete type. A forwarded marker grants nothing, so the default
+///   `None` says the same.
+macro_rules! forward_tool {
+    () => {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn description(&self) -> &str {
+            self.inner.description()
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            self.inner.input_schema()
+        }
+
+        fn effect(&self) -> autumn_harvest_agent::ToolEffect {
+            self.inner.effect()
+        }
+
+        fn labels(&self) -> &[String] {
+            self.inner.labels()
+        }
+
+        fn interruptible(&self) -> bool {
+            self.inner.interruptible()
+        }
+
+        fn uses_workspace(&self) -> bool {
+            self.inner.uses_workspace()
+        }
+
+        fn reversibility(&self) -> autumn_harvest_agent::reversibility::Reversibility {
+            self.inner.reversibility()
+        }
+
+        fn idempotent(&self) -> bool {
+            self.inner.idempotent()
+        }
+
+        fn retriable(&self) -> bool {
+            self.inner.retriable()
+        }
+
+        fn reconciles(&self) -> bool {
+            self.inner.reconciles()
+        }
+
+        fn key_placement(&self) -> Option<autumn_harvest_agent::reversibility::KeyPlacement> {
+            self.inner.key_placement()
+        }
+
+        fn compensates(&self) -> bool {
+            self.inner.compensates()
+        }
+
+        fn captures(&self) -> bool {
+            self.inner.captures()
+        }
+
+        fn classify<'a>(
+            &'a self,
+            input: serde_json::Value,
+            ctx: &'a autumn_harvest_agent::ToolContext,
+        ) -> autumn_harvest_agent::BoxFuture<
+            'a,
+            Result<
+                autumn_harvest_agent::reversibility::Classified,
+                autumn_harvest_agent::AgentError,
+            >,
+        > {
+            self.inner.classify(input, ctx)
+        }
+
+        fn discards_before_image(&self) -> bool {
+            self.inner.discards_before_image()
+        }
+
+        fn discard_before_image<'a>(
+            &'a self,
+            copy: &'a autumn_harvest_agent::reversibility::RemoteCopy,
+            ctx: &'a autumn_harvest_agent::ToolContext,
+        ) -> autumn_harvest_agent::BoxFuture<'a, Result<(), autumn_harvest_agent::AgentError>> {
+            self.inner.discard_before_image(copy, ctx)
+        }
+
+        fn fence(&self) -> autumn_harvest_agent::reversibility::Fence {
+            self.inner.fence()
+        }
+
+        fn fence_case(
+            &self,
+        ) -> Option<autumn_harvest_agent::reversibility::conformance::FenceCase> {
+            self.inner.fence_case()
+        }
+    };
+}
+
+pub(crate) use forward_tool;
+
 /// The variable that holds the Brave Search API key.
 pub const SEARCH_KEY_ENV: &str = "LG_BRAVE_API_KEY";
 
@@ -319,6 +431,9 @@ pub fn workspace_store(root: PathBuf) -> WorkspaceStore {
         PayloadCodecs::default(),
     )
 }
+
+#[cfg(test)]
+mod forward_tests;
 
 #[cfg(test)]
 mod tests {

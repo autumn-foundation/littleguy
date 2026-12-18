@@ -1527,6 +1527,8 @@ impl Daemon {
             #[cfg(feature = "gate")]
             gate_waiting: None,
             untrusted: Arc::default(),
+            #[cfg(test)]
+            tools: Vec::new(),
             presence: crate::ticks::Presence::default(),
             #[cfg(feature = "self-debug")]
             boot: crate::config_view::Boot::this_process().clone(),
@@ -12147,6 +12149,7 @@ mod tests {
     mod patches;
     #[cfg(feature = "camel")]
     mod replies;
+    mod reruns;
     #[cfg(feature = "research")]
     mod research;
     #[cfg(feature = "camel-san-mateo")]

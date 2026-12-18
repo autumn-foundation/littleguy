@@ -154,8 +154,7 @@ async fn a_case_whose_checks_contradict_is_refused() {
     assert!(
         error(&refused).contains(
             "the draft is not a case: the case: check 1 requires text forbidden by check 2"
-        ),
-        "{refused:?}"
+        )
     );
     let stores = daemon.kit.stores().unwrap();
     assert_eq!(stores.prompt_cases().unwrap().len(), 0);

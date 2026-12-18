@@ -36,7 +36,8 @@ fields:
 - `evals`: one to five cases. A case is a `task`, which is one message to
   the agent, and one to five `checks` on the answer. A check is
   `{"contains": "..."}` or `{"absent": "..."}`, matched without regard to
-  case. No model judges an answer.
+  case. No model judges an answer. The checks of a case must be able to
+  pass together ([ADR: contradictory checks are refused](contradictory-checks-are-refused.md)).
 
 A draft without them is refused with the reason. A revision replaces
 them, as it replaces the text.

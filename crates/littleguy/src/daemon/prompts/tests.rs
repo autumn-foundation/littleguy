@@ -13,9 +13,12 @@ use super::*;
 
 const UID: u32 = 1000;
 
-/// A model that drafts one check for any request.
+/// A model that answers every request with its text.
 #[derive(Debug)]
-struct Drafter;
+struct Drafter(&'static str);
+
+/// Two checks that a right answer passes together.
+const DRAFTED: &str = r#"Checks: [{"contains": "tuesday"}, {"absent": "monday"}]"#;
 
 impl AgentModel for Drafter {
     fn chat<'a>(
@@ -24,9 +27,7 @@ impl AgentModel for Drafter {
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
             Ok(ChatResponse {
-                content: vec![ContentPart::Text(String::from(
-                    r#"Checks: [{"contains": "tuesday"}, {"absent": "monday"}]"#,
-                ))],
+                content: vec![ContentPart::Text(String::from(self.0))],
                 stop_reason: StopReason::EndTurn,
                 usage: TokenUsage::new(1, 1),
             })
@@ -35,9 +36,20 @@ impl AgentModel for Drafter {
 }
 
 fn open(dir: &Path, refine: bool) -> Daemon {
+    open_with(dir, refine, DRAFTED)
+}
+
+fn open_with(dir: &Path, refine: bool, drafts: &'static str) -> Daemon {
     let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
     config.refine = refine.then(RefineConfig::default);
-    Daemon::open(&dir.join("lg.db"), &config, Arc::new(Drafter), UID, false).unwrap()
+    Daemon::open(
+        &dir.join("lg.db"),
+        &config,
+        Arc::new(Drafter(drafts)),
+        UID,
+        false,
+    )
+    .unwrap()
 }
 
 async fn put(daemon: &mut Daemon, task: &str) -> Response {
@@ -108,6 +120,45 @@ async fn a_case_with_no_check_or_of_a_skill_is_refused() {
     };
     let refused = daemon.handle_request(UID, skill).await;
     assert!(error(&refused).contains("belongs to a skill"));
+}
+
+/// A case whose checks no answer passes together is refused on both
+/// paths, and nothing is saved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_case_whose_checks_contradict_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open_with(
+        dir.path(),
+        true,
+        r#"[{"contains": "OK"}, {"absent": "ok"}]"#,
+    );
+    let put = Request::PromptCasePut {
+        id: None,
+        task: String::from("Reply OK"),
+        checks: vec![
+            Check::Contains(String::from("OK")),
+            Check::Absent(String::from("ok")),
+        ],
+    };
+    let refused = daemon.handle_request(UID, put).await;
+    assert_eq!(
+        error(&refused),
+        "the case: check 1 requires text forbidden by check 2, so no answer passes both"
+    );
+    let draft = Request::PromptCaseDraft {
+        task: String::from("Reply OK"),
+        reply: String::from("no"),
+        why: None,
+    };
+    let refused = daemon.handle_request(UID, draft).await;
+    assert!(
+        error(&refused).contains(
+            "the draft is not a case: the case: check 1 requires text forbidden by check 2"
+        ),
+        "{refused:?}"
+    );
+    let stores = daemon.kit.stores().unwrap();
+    assert_eq!(stores.prompt_cases().unwrap().len(), 0);
 }
 
 /// Puts 12 owner cases, enough for a run.

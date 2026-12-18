@@ -518,7 +518,7 @@ pub fn evals_schema() -> Value {
                     "maxItems": littleguy_core::skill_gate::MAX_CHECKS,
                     "items": {
                         "type": "object",
-                        "description": "Exactly one key: contains or absent. Text matches in any case.",
+                        "description": "Exactly one key: contains or absent. Text matches in any case. An absent text must not be part of a contains text of the same case: no answer passes both, so the case is refused.",
                         "properties": {
                             "contains": {"type": "string"},
                             "absent": {"type": "string"},
@@ -1548,6 +1548,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message().contains("book, cancel"), "{error}");
+    }
+
+    /// A draft whose case needs text that the same case forbids is refused
+    /// before a trial runs: every answer scores the same 500, and that tie
+    /// reads as a gain.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_draft_whose_checks_contradict_is_refused() {
+        let evals = json!([
+            {"task": "Name the capital of France.", "checks": [{"contains": "Paris"}]},
+            {"task": "Reply OK", "checks": [{"absent": "ok"}, {"contains": "OK"}]},
+        ]);
+        let error = parsed_evals("I did it by hand.", &evals).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("case 2: check 2 requires text forbidden by check 1"),
+            "{error}"
+        );
+        let apart = json!([
+            {"task": "Reply OK", "checks": [{"contains": "OK"}]},
+            {"task": "Reply no", "checks": [{"absent": "ok"}]},
+        ]);
+        assert!(parsed_evals("I did it by hand.", &apart).is_ok());
     }
 
     #[cfg(feature = "skills")]

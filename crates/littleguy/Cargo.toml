@@ -70,7 +70,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_13 = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -293,6 +293,10 @@ explore = ["aletheia", "littleguy-stores/explore"]
 # one entity but no fact (Prophet). (ADR `explore-through-a-copy`, ADR
 # `related-through-shared-entities`).
 explore-copy = ["explore", "littleguy-stores/explore-copy"]
+# An `explore` view on a copy that rebuilds a history: `drift` follows
+# what the memory held about a topic over time, ended facts included,
+# through Kairos, Aura and Thermos (ADR `drift-of-a-topic`).
+explore-history = ["explore-copy", "littleguy-stores/explore-history"]
 # `[council]`: model calls that decide proposals of goals, skills and
 # scripts for the owner (ADR 0027, ADR 0057).
 council = ["plans", "skills", "littleguy-stores/council"]

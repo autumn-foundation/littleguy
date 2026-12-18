@@ -114,6 +114,23 @@ fn the_views_follow_the_build() {
         description().contains("`themes`"),
         cfg!(feature = "explore-copy")
     );
+    assert_eq!(
+        VIEWS.contains(&"drift"),
+        cfg!(feature = "explore-history"),
+        "{VIEWS:?}"
+    );
+    assert_eq!(
+        description().contains("`drift`"),
+        cfg!(feature = "explore-history")
+    );
+    assert_eq!(
+        schema()["properties"]["buckets"].is_object(),
+        cfg!(feature = "explore-history")
+    );
+    let pool = schema()["properties"]["pool"]["description"].to_string();
+    assert_eq!(pool.contains("`drift`"), cfg!(feature = "explore-history"));
+    let topic = schema()["properties"]["topic"]["description"].to_string();
+    assert_eq!(topic.contains("`drift`"), cfg!(feature = "explore-history"));
     let related = cfg!(all(feature = "explore-copy", feature = "entity-graph"));
     assert_eq!(VIEWS.contains(&"related"), related, "{VIEWS:?}");
     assert_eq!(description().contains("`related`"), related);
@@ -744,4 +761,130 @@ async fn the_tool_finds_an_entity_related_through_shared_neighbours() {
     .await
     .unwrap();
     assert_eq!(none["outcome"], json!("no_entity"));
+}
+
+#[cfg(feature = "explore-history")]
+#[test]
+fn drift_parses_with_its_defaults_and_holds_each_value_in_range() {
+    let View::Drift(drift) = view(&json!({"view": "drift", "topic": "the garden"})) else {
+        panic!("drift");
+    };
+    assert_eq!(drift.topic, "the garden");
+    assert_eq!(
+        (drift.buckets, drift.pool, drift.limit, drift.now_ms),
+        (6, 200, 3, NOW)
+    );
+    assert!((drift.threshold - 0.1).abs() < f32::EPSILON);
+    let View::Drift(held) = view(&json!({
+        "view": "drift", "topic": "tea", "buckets": 99, "pool": 1, "limit": 50, "threshold": 0.0,
+    })) else {
+        panic!("drift");
+    };
+    assert_eq!((held.buckets, held.pool, held.limit), (12, 10, 10));
+    assert!((held.threshold - 0.01).abs() < f32::EPSILON);
+    for input in [
+        json!({"view": "drift"}),
+        json!({"view": "drift", "topic": "tea", "buckets": 0}),
+        json!({"view": "drift", "topic": "tea", "threshold": 2}),
+    ] {
+        let error = parse(&input, &scope(), NOW).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Tool, "{input}");
+    }
+}
+
+#[cfg(feature = "explore-history")]
+#[test]
+fn a_drift_reply_rounds_each_distance_and_dates_each_bucket() {
+    use littleguy_stores::aletheia::explore::{Bucket, Jump};
+    let reply = drift_reply(&Drifted {
+        from_ms: Some(NOW - 1_000),
+        to_ms: NOW,
+        pool: 8,
+        undated: 1,
+        waiting: 2,
+        insufficient: false,
+        buckets: vec![
+            Bucket {
+                end_ms: NOW - 500,
+                held: 4,
+                entered: 4,
+                left: 0,
+                step: None,
+                centred: true,
+            },
+            Bucket {
+                end_ms: NOW,
+                held: 4,
+                entered: 4,
+                left: 4,
+                step: Some(0.612_34),
+                centred: true,
+            },
+        ],
+        net: Some(0.612_34),
+        reach: Some(1.106_6),
+        path: Some(1.106_6),
+        divergence: Some(0.2),
+        jumps: vec![Jump {
+            end_ms: NOW,
+            distance: 0.612_34,
+            rows: vec![hit("the garden robot reads its sensors", 0.9)],
+            more: 1,
+        }],
+    });
+    assert_eq!(reply["view"], json!("drift"));
+    assert_eq!(
+        (&reply["pool"], &reply["undated"], &reply["waiting"]),
+        (&json!(8), &json!(1), &json!(2))
+    );
+    assert_eq!(reply["buckets"][0]["step"], Value::Null);
+    assert_eq!(reply["buckets"][1]["step"], json!(0.612));
+    assert_eq!(reply["buckets"][1]["left"], json!(4));
+    assert!(
+        reply["buckets"][1]["end"]
+            .as_str()
+            .is_some_and(|end| end.ends_with('Z'))
+    );
+    assert_eq!(reply["net"], json!(0.612));
+    assert_eq!(reply["reach"], json!(1.107));
+    assert_eq!(reply["path"], json!(1.107));
+    assert_eq!(reply["jumps"][0]["distance"], json!(0.612));
+    assert_eq!(
+        reply["jumps"][0]["facts"][0]["text"],
+        json!("the garden robot reads its sensors")
+    );
+    assert!(reply["jumps"][0]["facts"][0].get("score").is_none());
+    assert_eq!(reply["jumps"][0]["more"], json!(1));
+}
+
+#[cfg(feature = "explore-history")]
+#[tokio::test]
+async fn the_tool_says_when_a_topic_holds_too_little_to_follow() {
+    let stores = Arc::new(
+        AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap(),
+    );
+    let op = MemoryOp::Add {
+        block: "memory".into(),
+        text: "the garden grows tomatoes".into(),
+    };
+    stores
+        .apply(&scope(), op, &EditKey::new("k1"))
+        .await
+        .unwrap();
+    let reply = run(
+        &stores,
+        &parse(
+            &json!({"view": "drift", "topic": "garden", "buckets": 2}),
+            &scope(),
+            now_ms() + 60_000,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["insufficient"], json!(true), "{reply}");
+    assert_eq!(reply["pool"], json!(1));
+    assert_eq!(reply["jumps"], json!([]));
 }

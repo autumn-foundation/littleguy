@@ -16,6 +16,9 @@
 //!   little meaning (Polygraph, ADR `audit-the-ends`).
 //! - `themes`: the main themes of the memory, by k-means (Cartographer on
 //!   a copy of the memory of the owner, ADR `explore-through-a-copy`).
+//! - `drift`: how what the memory held about a topic moved over time
+//!   (Kairos, Aura and Thermos on a copy that rebuilds a history, ADR
+//!   `drift-of-a-topic`).
 //! - `related`: the entities that share neighbours with one entity but no
 //!   fact (Prophet on a copy of the entity graph, ADR
 //!   `related-through-shared-entities`). It needs the entity graph.
@@ -44,6 +47,8 @@ use littleguy_stores::aletheia::explore::{
     Staleness, Thread, Threaded, Typical, audit_limits, duplicates_limits, thread_limits,
     typical_limits,
 };
+#[cfg(feature = "explore-history")]
+use littleguy_stores::aletheia::explore::{Drift, Drifted, drift_limits};
 #[cfg(feature = "explore-copy")]
 use littleguy_stores::aletheia::explore::{Map, Themes, themes_limits};
 #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
@@ -64,6 +69,8 @@ pub const VIEWS: &[&str] = &[
     "themes",
     #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
     "related",
+    #[cfg(feature = "explore-history")]
+    "drift",
 ];
 
 fn refuse(message: impl Into<String>) -> AgentError {
@@ -92,6 +99,9 @@ pub enum View {
     /// The entities that share neighbours with one entity, but no fact.
     #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
     Related(Related),
+    /// How what the memory held about a topic moved over time.
+    #[cfg(feature = "explore-history")]
+    Drift(Drift),
 }
 
 /// The whole number at `key`, held in `low..=high`, or `default` when the
@@ -212,6 +222,52 @@ fn themes(input: &Value, scopes: littleguy_stores::aletheia::Recall) -> Result<V
     }))
 }
 
+/// The `drift` view that `input` asks for, in `scopes`, at `now_ms`.
+#[cfg(feature = "explore-history")]
+fn drift(
+    input: &Value,
+    scopes: littleguy_stores::aletheia::Recall,
+    now_ms: i64,
+) -> Result<View, AgentError> {
+    Ok(View::Drift(Drift {
+        scopes,
+        topic: words(input, "topic", "the topic to follow over time")?,
+        buckets: count(
+            input,
+            "buckets",
+            (
+                drift_limits::MIN_BUCKETS,
+                drift_limits::MAX_BUCKETS,
+                drift_limits::DEFAULT_BUCKETS,
+            ),
+        )?,
+        pool: count(
+            input,
+            "pool",
+            (
+                drift_limits::MIN_POOL,
+                drift_limits::MAX_POOL,
+                drift_limits::DEFAULT_POOL,
+            ),
+        )?,
+        threshold: score(
+            input,
+            "threshold",
+            (
+                drift_limits::MIN_THRESHOLD,
+                drift_limits::MAX_THRESHOLD,
+                drift_limits::DEFAULT_THRESHOLD,
+            ),
+        )?,
+        limit: count(
+            input,
+            "limit",
+            (1, drift_limits::MAX_ROWS, drift_limits::DEFAULT_ROWS),
+        )?,
+        now_ms,
+    }))
+}
+
 /// The view that `input` asks for, in the memory of `scope`, at `now_ms`.
 ///
 /// # Errors
@@ -306,6 +362,8 @@ pub fn parse(input: &Value, scope: &MemoryScope, now_ms: i64) -> Result<View, Ag
             entity: words(input, "entity", "the name of a person, place or thing")?,
             limit: count(input, "limit", rows)?,
         })),
+        #[cfg(feature = "explore-history")]
+        "drift" => drift(input, scopes, now_ms),
         other => Err(refuse(format!(
             "`view` is one of {}, not `{other}`",
             VIEWS
@@ -603,6 +661,61 @@ pub fn related_reply(relation: &Relation) -> Value {
     }
 }
 
+/// A distance in thousandths, or null.
+#[cfg(feature = "explore-history")]
+fn distance(value: Option<f32>) -> Value {
+    value.map_or(Value::Null, |value| json!(round(f64::from(value))))
+}
+
+/// The reply for the drift of a topic.
+#[cfg(feature = "explore-history")]
+#[must_use]
+pub fn drift_reply(found: &Drifted) -> Value {
+    let buckets: Vec<Value> = found
+        .buckets
+        .iter()
+        .map(|bucket| {
+            json!({
+                "end": crate::stamp::from_millis(bucket.end_ms).map_or(Value::Null, |at| {
+                    json!(at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+                }),
+                "held": bucket.held,
+                "entered": bucket.entered,
+                "left": bucket.left,
+                "step": distance(bucket.step),
+                "centred": bucket.centred,
+            })
+        })
+        .collect();
+    let jumps: Vec<Value> = found
+        .jumps
+        .iter()
+        .map(|jump| {
+            json!({
+                "end": crate::stamp::from_millis(jump.end_ms).map_or(Value::Null, |at| {
+                    json!(at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+                }),
+                "distance": distance(Some(jump.distance)),
+                "facts": jump.rows.iter().map(|hit| row_as(hit, None)).collect::<Vec<_>>(),
+                "more": jump.more,
+            })
+        })
+        .collect();
+    json!({
+        "view": "drift",
+        "insufficient": found.insufficient,
+        "pool": found.pool,
+        "undated": found.undated,
+        "waiting": found.waiting,
+        "buckets": buckets,
+        "net": distance(found.net),
+        "reach": distance(found.reach),
+        "path": distance(found.path),
+        "divergence": distance(found.divergence),
+        "jumps": jumps,
+    })
+}
+
 /// Runs `view` on `stores` and gives the reply.
 ///
 /// # Errors
@@ -629,6 +742,8 @@ pub async fn run(stores: &AletheiaStores, view: &View) -> Result<Value, AgentErr
         View::Themes(themes) => themes_reply(&stores.themes(themes).await?),
         #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
         View::Related(related) => related_reply(&stores.related(related).await?),
+        #[cfg(feature = "explore-history")]
+        View::Drift(drift) => drift_reply(&stores.drift(drift).await?),
     })
 }
 
@@ -672,6 +787,20 @@ fn description() -> String {
              `pool` of `total` entries.",
         );
     }
+    if cfg!(feature = "explore-history") {
+        text.push_str(
+            " `drift` follows what your memory held about a `topic` over time, ended facts \
+             included, in `buckets` from your oldest fact on it to now: each bucket gives the \
+             facts `held` at its end, those that `entered` and `left`, and the `step` its centre \
+             moved, as a cosine distance. `net` is the cosine distance of the last centre from \
+             the first, and `divergence` how far now lies from the usual. `reach` and `path` are \
+             Euclidean: `reach` is the straight line from the first centre to the last, and \
+             `path` the whole way it went, equal to `reach` when the topic moved straight. Each \
+             of `jumps` moved at least `threshold` from the jump before, with the `facts` that \
+             came in since and still stand. The times are when your memory held a fact, not \
+             when it was true.",
+        );
+    }
     if cfg!(all(feature = "explore-copy", feature = "entity-graph")) {
         text.push_str(
             " `related` lists the entities that share neighbours with one `entity` in your facts, \
@@ -701,7 +830,7 @@ const fn max_pool() -> u64 {
 fn schema() -> Value {
     #[cfg_attr(
         not(feature = "explore-copy"),
-        expect(unused_mut, reason = "only `themes` adds a key")
+        expect(unused_mut, reason = "only `themes` and `drift` add a key")
     )]
     let mut schema = json!({
         "type": "object",
@@ -727,6 +856,32 @@ fn schema() -> Value {
         schema["properties"]["pool"]["description"] = json!(
             "`typical`: the nodes to shape, at most 50, default 20. `themes`: the entries to \
              group, from 10, default 300."
+        );
+    }
+    #[cfg(feature = "explore-history")]
+    {
+        schema["properties"]["buckets"] = json!({
+            "type": "integer",
+            "minimum": drift_limits::MIN_BUCKETS,
+            "maximum": drift_limits::MAX_BUCKETS,
+            "description": "`drift`: the spans of time to compare. Default 6.",
+        });
+        schema["properties"]["pool"]["description"] = json!(
+            "`typical`: the nodes to shape, at most 50, default 20. `themes`: the entries to \
+             group, from 10, default 300. `drift`: the facts nearest the topic, from 10 to \
+             1000, default 200."
+        );
+        schema["properties"]["topic"]["description"] =
+            json!("The topic, in your own words. Needed by `thread`, `typical` and `drift`.");
+        schema["properties"]["limit"]["description"] = json!(
+            "The most rows of each list. Default 10, and 3 for `typical`, `themes` and each \
+             jump of `drift`."
+        );
+        schema["properties"]["threshold"]["description"] = json!(
+            "`thread`: how close a node stays on the topic, default 0.5. `duplicates`: how \
+             close two facts are, default 0.92. `audit`: how alike the two ends of a link must \
+             be, from 0.2 to 0.9; default 0.5, and 0.4 for a replace. `drift`: the distance \
+             that makes a jump, from 0.01, default 0.1."
         );
     }
     schema

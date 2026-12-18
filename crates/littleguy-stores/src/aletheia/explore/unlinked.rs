@@ -218,23 +218,27 @@ fn out(tx: &ReadTx<'_>, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaD
 }
 
 /// The ties of the memory `candidate`: its entity groups, and for a fact
-/// its run. A fact with an edge of outside text ties nothing, as `recall`
-/// does not follow it.
+/// the episodes of its run. A run can keep an episode in more than one
+/// scope, so a fact keeps each. A fact with an edge of outside text ties
+/// nothing, as `recall` does not follow it.
 fn ties_of(
     tx: &ReadTx<'_>,
     candidate: &Candidate,
     groups: &mut Groups,
-) -> Result<(Vec<Tie>, Option<u64>), AletheiaDbError> {
-    let (named, run) = if candidate.label == FACT {
+) -> Result<(Vec<Tie>, Vec<u64>), AletheiaDbError> {
+    let (named, runs) = if candidate.label == FACT {
         let mut named = out(tx, candidate.id, SUBJECT)?;
         named.extend(out(tx, candidate.id, OBJECT)?);
         if named.iter().any(outside_of) {
-            return Ok((Vec::new(), None));
+            return Ok((Vec::new(), Vec::new()));
         }
-        let run = out(tx, candidate.id, FROM)?.first().map(|edge| edge.target);
-        (named, run)
+        let runs = out(tx, candidate.id, FROM)?
+            .into_iter()
+            .map(|edge| edge.target)
+            .collect();
+        (named, runs)
     } else {
-        (out(tx, candidate.id, MENTIONS)?, None)
+        (out(tx, candidate.id, MENTIONS)?, Vec::new())
     };
     let mut ties = Vec::new();
     for edge in named {
@@ -242,7 +246,7 @@ fn ties_of(
     }
     ties.sort_unstable();
     ties.dedup();
-    Ok((ties, run))
+    Ok((ties, runs))
 }
 
 /// The newest `pool` memories of `candidates` that name an entity, and the
@@ -255,7 +259,7 @@ fn ties(tx: &ReadTx<'_>, candidates: Vec<Candidate>, pool: usize) -> Result<Ties
         if found.pool.len() == pool {
             break;
         }
-        let (entities, run) = ties_of(tx, &candidate, &mut groups)?;
+        let (entities, episodes) = ties_of(tx, &candidate, &mut groups)?;
         if entities.is_empty() {
             found.untied += 1;
             continue;
@@ -263,9 +267,7 @@ fn ties(tx: &ReadTx<'_>, candidates: Vec<Candidate>, pool: usize) -> Result<Ties
         for tie in entities {
             found.joins.entry(tie).or_default().insert(candidate.id);
         }
-        if let Some(run) = run {
-            runs.push((candidate.id, run));
-        }
+        runs.extend(episodes.into_iter().map(|run| (candidate.id, run)));
         found.pool.push(candidate);
     }
     // A run ties the facts it wrote, and itself when it is in the pool.

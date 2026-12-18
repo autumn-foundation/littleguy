@@ -298,3 +298,41 @@ async fn an_entity_that_ties_most_of_the_pool_is_a_named_hub() {
     // Mark ties nothing now, so the facts that share only mark are pairs.
     assert!(!found.pairs.is_empty() || found.duplicates > 0, "{found:?}");
 }
+
+#[tokio::test]
+async fn a_run_with_an_episode_in_two_scopes_ties_its_fact_to_the_one_in_the_pool() {
+    let store = store().await;
+    facts(
+        &store,
+        &scope(),
+        &["Barbara | builds | wooden boats on the lake"],
+    )
+    .await;
+    in_run(&store, "inc:s9", "call_a", ALICE).await;
+    // The run keeps an episode in another log first, then in this one.
+    // Neither names alice, so only the run ties the fact to them.
+    let other = MemoryScope::new("agent:assistant/other:episodes");
+    store
+        .append(
+            &other,
+            &EditKey::new("episode:other"),
+            episode("inc:s9", "Barbara grows red tomatoes in a warm greenhouse"),
+            50,
+        )
+        .await
+        .unwrap();
+    append(
+        &store,
+        "inc:s9",
+        "Barbara grows red tomatoes in a warm greenhouse",
+    )
+    .await;
+    let found = store.unlinked(&query(0.3)).await.unwrap();
+    assert_eq!(found.pool, 3, "{found:?}");
+    let tied = found.pairs.iter().any(|gap| {
+        let kinds = [gap.newer.kind, gap.older.kind];
+        kinds.contains(&RecallKind::Episode)
+            && (gap.newer.text.starts_with("alice") || gap.older.text.starts_with("alice"))
+    });
+    assert!(!tied, "the run ties the fact to its episode: {found:?}");
+}

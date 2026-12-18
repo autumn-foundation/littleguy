@@ -416,6 +416,14 @@ const PER_OP: [(&str, &str); 3] = [
     ),
 ];
 
+/// The work of one tick, each with its label: the read of the next wake
+/// of the runtime. An idle tick reads it to learn whether a wake fell
+/// due. The summary divides its cost by the ticks.
+const PER_TICK: [(&str, &str); 1] = [(
+    "wake read",
+    "<autumn_harvest_sqlite::runtime::SqliteRuntime>::next_wake_since ",
+)];
+
 /// The inclusive cost and the call count of the function `name` in a
 /// `callgrind_annotate --inclusive=yes --tree=caller` summary.
 ///
@@ -488,6 +496,11 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
                     "tick: {calls} calls, {} instructions each",
                     cost / calls
                 );
+                for (label, name) in PER_TICK {
+                    if let Some((cost, _)) = per_call(&tree, name) {
+                        let _ = writeln!(head, "{label}: {} instructions per tick", cost / calls);
+                    }
+                }
             }
             if let Some((cost, ops)) = per_call(&tree, OP_FN) {
                 let _ = writeln!(head, "op: {ops} calls, {} instructions each", cost / ops);

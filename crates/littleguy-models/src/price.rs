@@ -51,6 +51,22 @@ pub struct CacheWrites {
     pub one_hour: u32,
 }
 
+/// The token counts of one call: input, output, cache reads and cache
+/// writes. The engine asks for the cost of a call by its usage alone, so
+/// an adapter keeps the cost of each recent call under this key.
+pub type UsageKey = (u32, u32, u32, u32);
+
+/// The token counts of `usage`, as a key.
+#[must_use]
+pub const fn usage_key(usage: &TokenUsage) -> UsageKey {
+    (
+        usage.input_tokens,
+        usage.output_tokens,
+        usage.cache_read_tokens,
+        usage.cache_write_tokens,
+    )
+}
+
 /// The name of `model` with no settings and no date: the part before the
 /// first `+`, with a trailing `-YYYYMMDD` cut off.
 #[must_use]

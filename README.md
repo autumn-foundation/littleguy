@@ -2350,8 +2350,11 @@ a longer text, such as a log, put it in a file in `workspace/`, next to
 
 A `reply` on the socket carries the `usage` of its op: the model calls that
 its drive recorded in the cost ledger, their tokens, the cost of the priced
-calls in millionths of a dollar, and the count of unpriced calls. A program
-that drives the assistant over the socket can cap its spend with it. A
+calls in millionths of a dollar, and the count of unpriced calls. A Claude
+call is priced from the rate table of littleguy, and an OpenRouter call from
+the `usage.cost` that OpenRouter reports. A call to OpenAI or a local server
+has no price. A program that drives the assistant over the socket can cap
+its spend with it. A
 `duplicate` ran nothing, so it has no usage. A reply after an approval spans
 two drives, so it leaves the usage out.
 

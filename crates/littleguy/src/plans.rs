@@ -1034,9 +1034,9 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
         },
     )
     .effect(ToolEffect::Internal)
-    // The store keys each write by the call key, so a call that a
-    // restart starts again lands once (issue #474).
-    .idempotent()
+    // Not idempotent: a later draft of the same name takes over the row
+    // and its key. A call that a restart starts again would then miss its
+    // key and write over the later draft, so the engine refuses it.
     .shared()
 }
 

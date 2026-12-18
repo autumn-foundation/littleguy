@@ -75,6 +75,7 @@ fn broad(dir: &Path) -> Config {
 /// refuses a call of one that a restart starts again. Each one can land
 /// twice: a note write, an editor edit, a call of any catalog tool, a
 /// script or a job that runs again, and a fetch that logs its page again.
+/// A script or skill draft can write over a later draft of its name.
 /// A new tool goes here only when it can land twice too.
 const UNDECLARED: &[&str] = &[
     #[cfg(feature = "acp")]
@@ -83,6 +84,10 @@ const UNDECLARED: &[&str] = &[
     "execute_tool",
     #[cfg(feature = "notes")]
     "note",
+    #[cfg(feature = "scripts")]
+    "propose_script",
+    #[cfg(feature = "skills")]
+    "propose_skill",
     #[cfg(feature = "scripts")]
     "run_script",
     #[cfg(feature = "jobs")]
@@ -112,8 +117,6 @@ const RUN_AGAIN: &[&str] = &[
     "list_plans",
     #[cfg(feature = "followups")]
     "wake",
-    #[cfg(feature = "skills")]
-    "propose_skill",
     #[cfg(feature = "self-debug")]
     "run_log",
     #[cfg(feature = "self-debug")]

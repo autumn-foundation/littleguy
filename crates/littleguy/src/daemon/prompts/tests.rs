@@ -13,11 +13,11 @@ use super::*;
 
 const UID: u32 = 1000;
 
-/// A model that answers every request with its text.
+/// A model that drafts the same checks for any request.
 #[derive(Debug)]
 struct Drafter(&'static str);
 
-/// Two checks that a right answer passes together.
+/// The checks that [`Drafter`] drafts by default.
 const DRAFTED: &str = r#"Checks: [{"contains": "tuesday"}, {"absent": "monday"}]"#;
 
 impl AgentModel for Drafter {
@@ -39,13 +39,13 @@ fn open(dir: &Path, refine: bool) -> Daemon {
     open_with(dir, refine, DRAFTED)
 }
 
-fn open_with(dir: &Path, refine: bool, drafts: &'static str) -> Daemon {
+fn open_with(dir: &Path, refine: bool, drafted: &'static str) -> Daemon {
     let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
     config.refine = refine.then(RefineConfig::default);
     Daemon::open(
         &dir.join("lg.db"),
         &config,
-        Arc::new(Drafter(drafts)),
+        Arc::new(Drafter(drafted)),
         UID,
         false,
     )
@@ -122,10 +122,10 @@ async fn a_case_with_no_check_or_of_a_skill_is_refused() {
     assert!(error(&refused).contains("belongs to a skill"));
 }
 
-/// A case whose checks no answer passes together is refused on both
-/// paths, and nothing is saved.
+/// A case whose checks never pass together scores every answer alike.
+/// The owner put and the model draft both refuse it, and neither stores it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_case_whose_checks_contradict_is_refused() {
+async fn a_case_whose_checks_never_pass_together_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut daemon = open_with(
         dir.path(),
@@ -137,7 +137,7 @@ async fn a_case_whose_checks_contradict_is_refused() {
         task: String::from("Reply OK"),
         checks: vec![
             Check::Contains(String::from("OK")),
-            Check::Absent(String::from("ok")),
+            Check::Absent(String::from("k")),
         ],
     };
     let refused = daemon.handle_request(UID, put).await;
@@ -151,11 +151,7 @@ async fn a_case_whose_checks_contradict_is_refused() {
         why: None,
     };
     let refused = daemon.handle_request(UID, draft).await;
-    assert!(
-        error(&refused).contains(
-            "the draft is not a case: the case: check 1 requires text forbidden by check 2"
-        )
-    );
+    assert!(error(&refused).contains("the draft is not a case: the case: check 1 requires text"));
     let stores = daemon.kit.stores().unwrap();
     assert_eq!(stores.prompt_cases().unwrap().len(), 0);
 }

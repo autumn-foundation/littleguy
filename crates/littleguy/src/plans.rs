@@ -1550,30 +1550,6 @@ mod tests {
         assert!(error.message().contains("book, cancel"), "{error}");
     }
 
-    /// A draft whose case needs text that the same case forbids is refused
-    /// before a trial runs: every answer scores the same 500, and that tie
-    /// reads as a gain.
-    #[cfg(feature = "skills")]
-    #[test]
-    fn a_draft_whose_checks_contradict_is_refused() {
-        let evals = json!([
-            {"task": "Name the capital of France.", "checks": [{"contains": "Paris"}]},
-            {"task": "Reply OK", "checks": [{"absent": "ok"}, {"contains": "OK"}]},
-        ]);
-        let error = parsed_evals("I did it by hand.", &evals).unwrap_err();
-        assert!(
-            error
-                .message()
-                .contains("case 2: check 2 requires text forbidden by check 1"),
-            "{error}"
-        );
-        let apart = json!([
-            {"task": "Reply OK", "checks": [{"contains": "OK"}]},
-            {"task": "Reply no", "checks": [{"absent": "ok"}]},
-        ]);
-        assert!(parsed_evals("I did it by hand.", &apart).is_ok());
-    }
-
     #[cfg(feature = "skills")]
     #[tokio::test]
     async fn list_plans_reads_one_draft_in_full_with_its_id() {
@@ -1606,6 +1582,28 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message().contains("no skill draft"), "{error}");
+    }
+
+    /// Opposite checks in one case score every answered trial alike, so
+    /// both arms tie and the gate reads the tie as a gain. The draft
+    /// refuses them before any trial runs.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn parsed_evals_refuse_checks_that_never_pass_together() {
+        let opposite =
+            json!([{"task": "Reply OK", "checks": [{"contains": "OK"}, {"absent": "ok"}]}]);
+        let error = parsed_evals("I answered by hand.", &opposite).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("case 1: check 1 requires text forbidden by check 2"),
+            "{error}"
+        );
+        let apart = json!([
+            {"task": "Reply OK", "checks": [{"contains": "OK"}]},
+            {"task": "Reply no", "checks": [{"absent": "ok"}]},
+        ]);
+        assert!(parsed_evals("I answered by hand.", &apart).is_ok());
     }
 
     // Regression (#312): a retried call that the first call stored as a

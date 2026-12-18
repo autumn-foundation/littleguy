@@ -132,6 +132,10 @@ fn the_views_follow_the_build() {
     let topic = schema()["properties"]["topic"]["description"].to_string();
     assert_eq!(topic.contains("`drift`"), cfg!(feature = "explore-history"));
     let related = cfg!(all(feature = "explore-copy", feature = "entity-graph"));
+    assert_eq!(VIEWS.contains(&"unlinked"), related, "{VIEWS:?}");
+    assert_eq!(description().contains("`unlinked`"), related);
+    let threshold = schema()["properties"]["threshold"]["description"].to_string();
+    assert_eq!(threshold.contains("`unlinked`"), related);
     assert_eq!(VIEWS.contains(&"related"), related, "{VIEWS:?}");
     assert_eq!(description().contains("`related`"), related);
     assert_eq!(
@@ -887,4 +891,96 @@ async fn the_tool_says_when_a_topic_holds_too_little_to_follow() {
     assert_eq!(reply["insufficient"], json!(true), "{reply}");
     assert_eq!(reply["pool"], json!(1));
     assert_eq!(reply["jumps"], json!([]));
+}
+
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+#[test]
+fn unlinked_parses_with_its_defaults_and_holds_each_value_in_range() {
+    let View::Unlinked(found) = view(&json!({"view": "unlinked"})) else {
+        panic!("unlinked");
+    };
+    assert_eq!((found.pool, found.limit), (200, 10));
+    assert!((found.threshold - 0.75).abs() < f32::EPSILON);
+    let View::Unlinked(held) =
+        view(&json!({"view": "unlinked", "threshold": 0.1, "pool": 9_999, "limit": 99}))
+    else {
+        panic!("unlinked");
+    };
+    assert_eq!((held.pool, held.limit), (500, 20));
+    assert!((held.threshold - 0.5).abs() < f32::EPSILON);
+    for input in [
+        json!({"view": "unlinked", "threshold": "close"}),
+        json!({"view": "unlinked", "pool": 0}),
+    ] {
+        let error = parse(&input, &scope(), NOW).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Tool, "{input}");
+    }
+}
+
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+#[test]
+fn an_unlinked_reply_names_both_memories_and_what_it_left_out() {
+    use littleguy_stores::aletheia::explore::Gap;
+    let reply = unlinked_reply(&Gaps {
+        pairs: vec![Gap {
+            newer: hit("bob | grows | ripe tomatoes", 0.81),
+            older: hit("alice | grows | red tomatoes", 0.81),
+            similarity: 0.812_34,
+        }],
+        more: 2,
+        duplicates: 1,
+        untied: 3,
+        hubs: vec![String::from("mark")],
+        hub_count: 2,
+        pool: 40,
+    });
+    assert_eq!(reply["view"], json!("unlinked"));
+    let pair = &reply["pairs"][0];
+    assert_eq!(pair["similarity"], json!(0.812));
+    assert_eq!(pair["newer"]["text"], json!("bob | grows | ripe tomatoes"));
+    assert!(pair["older"].get("score").is_none());
+    assert_eq!(
+        (
+            &reply["more"],
+            &reply["duplicates"],
+            &reply["untied"],
+            &reply["hub_count"]
+        ),
+        (&json!(2), &json!(1), &json!(3), &json!(2))
+    );
+    assert_eq!(reply["hubs"], json!(["mark"]));
+}
+
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+#[tokio::test]
+async fn the_tool_finds_two_close_memories_that_nothing_ties() {
+    let stores = Arc::new(
+        AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap(),
+    );
+    for (n, text) in [
+        "alice | grows | red tomatoes in the warm greenhouse",
+        "bob | grows | ripe tomatoes in the warm greenhouse",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let op = MemoryOp::Add {
+            block: "memory".into(),
+            text: text.into(),
+        };
+        stores
+            .apply(&scope(), op, &EditKey::new(format!("k{n}")))
+            .await
+            .unwrap();
+    }
+    let reply = run(
+        &stores,
+        &view(&json!({"view": "unlinked", "threshold": 0.5})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["pairs"].as_array().map(Vec::len), Some(1), "{reply}");
+    assert_eq!(reply["pool"], json!(2));
 }

@@ -36,8 +36,17 @@ fields:
 - `evals`: one to five cases. A case is a `task`, which is one message to
   the agent, and one to five `checks` on the answer. A check is
   `{"contains": "..."}` or `{"absent": "..."}`, matched without regard to
-  case. No model judges an answer. The checks of a case must be able to
-  pass together ([ADR: contradictory checks are refused](contradictory-checks-are-refused.md)).
+  case. No model judges an answer.
+
+A case whose checks can never all pass is refused. That is a `contains`
+check whose text holds the text of an `absent` check of the same case,
+in any case: `{"contains": "OK"}` with `{"absent": "ok"}` or
+`{"absent": "K"}`. No answer earns full credit. With equal texts every
+answered trial scores the same, so both arms tie and the tie reads as a
+gain. The test lowercases as the scorer does, so it refuses only pairs
+that the scorer can never pass. The reason names the checks by number.
+The same rule holds for the prompt cases that the owner puts and that a
+model drafts. Stored cases are not checked again.
 
 A draft without them is refused with the reason. A revision replaces
 them, as it replaces the text.

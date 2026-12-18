@@ -19,6 +19,9 @@
 //! - `drift`: how what the memory held about a topic moved over time
 //!   (Kairos, Aura and Thermos on a copy that rebuilds a history, ADR
 //!   `drift-of-a-topic`).
+//! - `unlinked`: the memories close in meaning that no entity or run ties
+//!   together (Wormhole on an indexed copy, ADR `unlinked-memories`). It
+//!   needs the entity graph.
 //! - `related`: the entities that share neighbours with one entity but no
 //!   fact (Prophet on a copy of the entity graph, ADR
 //!   `related-through-shared-entities`). It needs the entity graph.
@@ -49,10 +52,10 @@ use littleguy_stores::aletheia::explore::{
 };
 #[cfg(feature = "explore-history")]
 use littleguy_stores::aletheia::explore::{Drift, Drifted, drift_limits};
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+use littleguy_stores::aletheia::explore::{Gaps, Related, Relation, Unlinked, unlinked_limits};
 #[cfg(feature = "explore-copy")]
 use littleguy_stores::aletheia::explore::{Map, Themes, themes_limits};
-#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
-use littleguy_stores::aletheia::explore::{Related, Relation};
 use littleguy_stores::aletheia::{AletheiaStores, Recalled};
 use serde_json::{Value, json};
 
@@ -69,6 +72,8 @@ pub const VIEWS: &[&str] = &[
     "themes",
     #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
     "related",
+    #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+    "unlinked",
     #[cfg(feature = "explore-history")]
     "drift",
 ];
@@ -99,6 +104,9 @@ pub enum View {
     /// The entities that share neighbours with one entity, but no fact.
     #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
     Related(Related),
+    /// The memories close in meaning that nothing ties together.
+    #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+    Unlinked(Unlinked),
     /// How what the memory held about a topic moved over time.
     #[cfg(feature = "explore-history")]
     Drift(Drift),
@@ -268,6 +276,33 @@ fn drift(
     }))
 }
 
+/// The `unlinked` view that `input` asks for, in `scopes`.
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+fn unlinked(input: &Value, scopes: littleguy_stores::aletheia::Recall) -> Result<View, AgentError> {
+    Ok(View::Unlinked(Unlinked {
+        scopes,
+        threshold: score(
+            input,
+            "threshold",
+            (
+                unlinked_limits::MIN_THRESHOLD,
+                unlinked_limits::MAX_THRESHOLD,
+                unlinked_limits::DEFAULT_THRESHOLD,
+            ),
+        )?,
+        pool: count(
+            input,
+            "pool",
+            (
+                unlinked_limits::MIN_POOL,
+                unlinked_limits::MAX_POOL,
+                unlinked_limits::DEFAULT_POOL,
+            ),
+        )?,
+        limit: count(input, "limit", (1, MAX_ROWS, DEFAULT_ROWS))?,
+    }))
+}
+
 /// The view that `input` asks for, in the memory of `scope`, at `now_ms`.
 ///
 /// # Errors
@@ -364,6 +399,8 @@ pub fn parse(input: &Value, scope: &MemoryScope, now_ms: i64) -> Result<View, Ag
         })),
         #[cfg(feature = "explore-history")]
         "drift" => drift(input, scopes, now_ms),
+        #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+        "unlinked" => unlinked(input, scopes),
         other => Err(refuse(format!(
             "`view` is one of {}, not `{other}`",
             VIEWS
@@ -716,6 +753,33 @@ pub fn drift_reply(found: &Drifted) -> Value {
     })
 }
 
+/// The reply for the memories that nothing ties together.
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+#[must_use]
+pub fn unlinked_reply(found: &Gaps) -> Value {
+    let pairs: Vec<Value> = found
+        .pairs
+        .iter()
+        .map(|gap| {
+            json!({
+                "newer": row_as(&gap.newer, None),
+                "older": row_as(&gap.older, None),
+                "similarity": round(f64::from(gap.similarity)),
+            })
+        })
+        .collect();
+    json!({
+        "view": "unlinked",
+        "pairs": pairs,
+        "more": found.more,
+        "duplicates": found.duplicates,
+        "untied": found.untied,
+        "hubs": found.hubs,
+        "hub_count": found.hub_count,
+        "pool": found.pool,
+    })
+}
+
 /// Runs `view` on `stores` and gives the reply.
 ///
 /// # Errors
@@ -742,6 +806,8 @@ pub async fn run(stores: &AletheiaStores, view: &View) -> Result<Value, AgentErr
         View::Themes(themes) => themes_reply(&stores.themes(themes).await?),
         #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
         View::Related(related) => related_reply(&stores.related(related).await?),
+        #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+        View::Unlinked(unlinked) => unlinked_reply(&stores.unlinked(unlinked).await?),
         #[cfg(feature = "explore-history")]
         View::Drift(drift) => drift_reply(&stores.drift(drift).await?),
     })
@@ -799,6 +865,17 @@ fn description() -> String {
              of `jumps` moved at least `threshold` from the jump before, with the `facts` that \
              came in since and still stand. The times are when your memory held a fact, not \
              when it was true.",
+        );
+    }
+    if cfg!(all(feature = "explore-copy", feature = "entity-graph")) {
+        text.push_str(
+            " `unlinked` lists pairs of your newest facts and episodes that are close in \
+             meaning (`similarity` at least `threshold`) but that nothing ties together: no \
+             shared entity, no shared run, and neither is the run of the other. Such a pair may \
+             name one thing twice, or miss a fact that links them. `duplicates` counts the pairs \
+             of facts close enough for the `duplicates` view, `untied` the memories that name no \
+             entity or hold outside text, and `hubs` the entities that tie almost everything, \
+             which count as no tie.",
         );
     }
     if cfg!(all(feature = "explore-copy", feature = "entity-graph")) {
@@ -883,6 +960,23 @@ fn schema() -> Value {
              be, from 0.2 to 0.9; default 0.5, and 0.4 for a replace. `drift`: the distance \
              that makes a jump, from 0.01, default 0.1."
         );
+    }
+    #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+    for (key, more) in [
+        (
+            "threshold",
+            " `unlinked`: how close two memories are, from 0.5 to 0.99, default 0.75.",
+        ),
+        (
+            "pool",
+            " `unlinked`: the newest facts and episodes to compare, from 10 to 500, default 200.",
+        ),
+    ] {
+        let text = schema["properties"][key]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        schema["properties"][key]["description"] = json!(format!("{text}{more}"));
     }
     schema
 }

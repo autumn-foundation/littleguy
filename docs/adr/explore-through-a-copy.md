@@ -127,7 +127,7 @@ answer, and a copy would hold the same nodes
 | `drift` | Aura, Thermos, Kairos, the drift math | How has what the memory held about a topic moved over time? It rebuilds one history on a copy ([ADR: drift of a topic](drift-of-a-topic.md)). |
 | `changes` | the temporal diff and Narrative | What changed in the memory between two times? |
 | `trail` | Ariadne | How does one topic lead to another? |
-| `unlinked` | Wormhole | Which memories are close in meaning, but far apart in the graph? |
+| `unlinked` | Wormhole | Which memories are close in meaning, but tied by no entity or run? It runs on a copy with a vector index ([ADR: unlinked memories](unlinked-memories.md)). |
 
 - A view that finds something to fix, such as `audit` or `duplicates`,
   answers with a suggested `memory` op. The assistant sends it with the

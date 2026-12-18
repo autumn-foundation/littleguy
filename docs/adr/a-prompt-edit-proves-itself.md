@@ -82,10 +82,8 @@ asks for a sweep that pins an overlay version and a held-out gate in
 ## Decision
 
 **The agent keeps prompt cases.** A case has the shape of a skill eval
-case: a `task` and one to five `contains` or `absent` checks, which must
-be able to pass together
-([ADR: contradictory checks are refused](contradictory-checks-are-refused.md)).
-A store table `prompt_cases` keeps them. Cases come from three places:
+case: a `task` and one to five `contains` or `absent` checks. A store
+table `prompt_cases` keeps them. Cases come from three places:
 
 - The owner writes one on the Prompt tab or with `lg refine case add`.
 - The owner marks a reply as wrong. One model call drafts a case from

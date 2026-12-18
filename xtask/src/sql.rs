@@ -14,9 +14,13 @@
 //! Before the daemon starts, the run fills `memory.db` with the goals and
 //! ideas of a long-lived agent, through the public calls of the store
 //! (`littleguy-stores/examples/plans_fixture.rs`). Their count grows with
-//! the turns. Then it reads the plans once, as the plans page, the plans
-//! tool, a recall and each heartbeat precheck do. After the daemon stops,
-//! it runs the heartbeat precheck once on the same file. A recall runs
+//! the turns. It also fills the kept news of an owner who reads the
+//! replies on a chat service and never opens the web chat
+//! (`littleguy-stores/examples/news_fixture.rs`): one row for each six
+//! turns, up to the cap of the store. Each op reads and trims those rows.
+//! Then it reads the plans once, as the plans page, the plans tool, a
+//! recall and each heartbeat precheck do. After the daemon stops, it runs
+//! the heartbeat precheck once on the same file. A recall runs
 //! twice, and the run reports the second, which finds the mirror of the
 //! plans level.
 //!
@@ -67,6 +71,10 @@ const TURNS_PER_GOAL: u32 = 100;
 
 /// One message in this many comes from another source.
 const OTHER_SOURCE_EVERY: u32 = 4;
+
+/// The turns of the history for each kept news row. The store keeps 500
+/// rows at most and drops the oldest.
+const TURNS_PER_KEPT_NEWS: u32 = 6;
 
 /// The counters that SQLite reports for each statement.
 const COUNTERS: [&str; 4] = ["vm_steps", "fullscan_steps", "sorts", "autoindex_rows"];
@@ -352,14 +360,40 @@ fn seed_plans(root: &Path, home: &Path, turns: u32) -> Result<()> {
     Ok(())
 }
 
+/// Fills `memory.db` of `home` with the kept news of an owner who does not
+/// open the web chat, through the public calls of the store. Each op of
+/// the send phase reads and trims these rows.
+fn seed_news(root: &Path, home: &Path, turns: u32) -> Result<()> {
+    sh::cargo()
+        .args([
+            "run",
+            "--quiet",
+            "--profile",
+            "profiling",
+            "--locked",
+            "-p",
+            "littleguy-stores",
+            "--example",
+            "news_fixture",
+            "--",
+        ])
+        .arg(home.join("memory.db"))
+        .arg((turns / TURNS_PER_KEPT_NEWS).to_string())
+        .dir(root)
+        .echo()
+        .run()?;
+    Ok(())
+}
+
 /// Starts `lg serve` with the offline model in a fresh `home`, with the
-/// goals and ideas of `turns` turns.
+/// goals, the ideas and the kept news of `turns` turns.
 fn serve(root: &Path, lg_bin: &Path, home: &Path, log: &Path, turns: u32) -> Result<Daemon> {
     if home.exists() {
         std::fs::remove_dir_all(home).context("clearing the last home")?;
     }
     fs::create_dir_all(home)?;
     seed_plans(root, home, turns)?;
+    seed_news(root, home, turns)?;
     let config = home.join("lg.toml");
     fs::write_string(&config, crate::profile::DAEMON_CONFIG)?;
     let socket = home.join("lg.sock");

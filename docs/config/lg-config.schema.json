@@ -289,7 +289,7 @@
         },
         {
           "const": "shell",
-          "description": "`run_code` with the checkout as its work folder, and no typed file\ntools. The config refuses it until `run_code` runs in a project\n(autumn-harvest issue #2952).",
+          "description": "`run_code` with the checkout as its work folder, and no typed file\ntools. `run_code` reaches a checkout only on a project Sprite, so\nthe config needs `sprite = true` on each project.",
           "type": "string"
         }
       ]
@@ -1749,6 +1749,13 @@
           "description": "The repository, `owner/name`.",
           "type": "string"
         },
+        "sprite": {
+          "description": "Whether the work tree of the project lives on its own project\nSprite, which zerg holds (ADR `a-project-runs-on-its-own-sprite`).\nlg keeps only the git folder then. zerg writes the key once the\nproject Sprite answers. The default is false. A build without the\nfeature `project-sprite` refuses true.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "unattended": {
           "description": "Whether a heartbeat, a wake or another run that no person watches\nmay code in the project: sync, edit, run code, push a branch and\nopen a draft PR. The default is false. The owner turns it on (ADR\n`one-permission-model`).",
           "type": [
@@ -1809,7 +1816,7 @@
               "type": "null"
             }
           ],
-          "description": "How the model works on the files: `typed` (the default) gives\n`project_read` and `project_edit`. `shell` hides them and leaves\n`run_code` in the checkout. `shell` waits for `run_code` in a\nproject (autumn-harvest issue #2952), so the config refuses it now."
+          "description": "How the model works on the files: `typed` (the default) gives\n`project_read` and `project_edit`. `shell` hides them and leaves\n`run_code` in the checkout. `run_code` reaches a checkout only on a\nproject Sprite, so `shell` needs `sprite = true` on each project."
         }
       },
       "type": "object"

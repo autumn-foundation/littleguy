@@ -539,6 +539,12 @@ async fn add_remote(
 /// row and keeps the old name.
 pub async fn open_store(db: &Path, tenant: Option<&Path>) -> Result<SanMateoStore> {
     let old = path_for(db);
+    // The first start opens San Mateo before the runtime makes the data
+    // folder, so the store makes it.
+    if let (None, Some(parent)) = (tenant, old.parent().filter(|p| !p.as_os_str().is_empty())) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
     let store = match tenant {
         Some(tenant) => SanMateoStore::open_shared(tenant)
             .with_context(|| format!("opening San Mateo in {}", tenant.display()))?,
@@ -1564,6 +1570,16 @@ widgets:
             "the link stays"
         );
         assert_eq!(rows(&keeper, "sm_connections"), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_store_opens_in_a_data_folder_that_does_not_exist_yet() {
+        // The first start of `lg serve` opens San Mateo before the runtime
+        // makes the data folder.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("share").join("littleguy").join("lg.db");
+        drop(open_store(&db, None).await.unwrap());
+        assert!(path_for(&db).exists(), "san-mateo.db is beside lg.db");
     }
 
     #[tokio::test(flavor = "multi_thread")]

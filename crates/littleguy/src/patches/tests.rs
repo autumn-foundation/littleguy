@@ -96,6 +96,24 @@ async fn a_retried_propose_patch_adds_one_patch() {
     assert_ne!(propose_at(&rig, "c1", 1).await, first, "a later round");
 }
 
+// A restart can start a call again after its patch landed and `main`
+// moved on (issue #474). The retry answers with the stored patch, not a
+// new preparation that no longer applies.
+#[tokio::test]
+async fn a_retried_propose_patch_answers_with_its_stored_patch_after_main_moves() {
+    let rig = rig();
+    let first = rig.call("propose_patch", fix(), "c1").await.unwrap();
+    {
+        let mut repo = rig.github.repo();
+        let moved = repo.commit(&[("src/lib.rs", "fn a() {}\nfn c() {}\n")], Some(&rig.main));
+        repo.branches.insert(String::from("main"), moved);
+    }
+    let again = rig.call("propose_patch", fix(), "c1").await.unwrap();
+    assert_eq!(again, first);
+    assert_eq!(again["base"], rig.main.as_str());
+    assert_eq!(again["files"], json!(["src/lib.rs"]));
+}
+
 #[tokio::test]
 async fn each_tool_runs_on_a_tick() {
     let rig = rig();

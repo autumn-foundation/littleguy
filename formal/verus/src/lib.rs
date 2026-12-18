@@ -6,6 +6,7 @@
 
 use vstd::prelude::*;
 
+pub mod acp_load;
 pub mod addr;
 pub mod ahead;
 pub mod answer_retry;
@@ -58,6 +59,7 @@ pub mod run_key;
 pub mod scope_rebuild;
 pub mod shelf;
 pub mod script_name;
+pub mod project_sprite;
 pub mod prompt_gate;
 pub mod skill_chain;
 pub mod metaskill_gate;

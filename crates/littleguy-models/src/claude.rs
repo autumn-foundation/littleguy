@@ -71,7 +71,7 @@ use autumn_harvest_agent::{
 use serde_json::{Value, json};
 
 pub use crate::prefix::{CacheTtl, MEMORY_HEAD, prefix_blocks, split_snapshot, system_blocks};
-use crate::price::{self, CacheWrites};
+use crate::price::{self, CacheWrites, UsageKey, usage_key};
 use crate::recent::Recent;
 use crate::turn_store::Chain;
 
@@ -112,10 +112,6 @@ pub struct ClaudeModel {
     ids: Recent<String, String>,
 }
 
-/// The token counts of one call: input, output, cache reads and cache
-/// writes. The engine asks for the cost of a call by its usage alone.
-type UsageKey = (u32, u32, u32, u32);
-
 /// The most calls whose cost the model keeps. The engine asks for the
 /// cost right after the call, so a few suffice.
 const KEPT_COSTS: usize = 256;
@@ -137,16 +133,6 @@ const TURN_FILE_AGE: Duration = Duration::from_hours(7 * 24);
 
 /// How often the model prunes the turn directory.
 const PRUNE_EVERY: Duration = Duration::from_hours(24);
-
-/// The token counts of `usage`, as a key.
-const fn usage_key(usage: &TokenUsage) -> UsageKey {
-    (
-        usage.input_tokens,
-        usage.output_tokens,
-        usage.cache_read_tokens,
-        usage.cache_write_tokens,
-    )
-}
 
 /// The key stays out of every log line.
 impl std::fmt::Debug for ClaudeModel {
@@ -2361,7 +2347,7 @@ mod tests {
         let lose = |lost: usize| {
             let turns = Turns::default();
             let keys = keep_turns(&turns, 3);
-            turns.memory.remove(&keys[lost]);
+            turns.memory.forget(&keys[lost]);
             replayed(&replay_body(&turns, &talk(3)))
         };
         // A lost turn drops every turn after it, never one in the middle.
@@ -3286,7 +3272,7 @@ mod tests {
             for (step, lost_now) in losses.iter().enumerate().take(answers.len() + 1) {
                 for (key, lost) in keys.iter().zip(lost_now) {
                     if let (Some(key), true) = (key, lost) {
-                        turns.memory.remove(key);
+                        turns.memory.forget(key);
                     }
                 }
                 let asked = talk(step);

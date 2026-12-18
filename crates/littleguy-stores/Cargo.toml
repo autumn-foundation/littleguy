@@ -60,12 +60,19 @@ semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]
 entity-graph = ["aletheia"]
 # `explore`: read-only views of the memory through more engines of
 # AletheiaDB: Horizon, Archetype, the half-life curve, the filtered vector
-# search and the hybrid query (`explore`, ADR `explore-the-memory`).
-explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugin-aletheiadb/semantic-characterization"]
+# search, the hybrid query and Polygraph (`explore`, ADR
+# `explore-the-memory`, ADR `audit-the-ends`).
+explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugin-aletheiadb/semantic-characterization", "autumn-plugin-aletheiadb/semantic-diagnostics"]
 # More `explore` views, each an engine of AletheiaDB that runs on a
-# throwaway copy of the memory of the caller, so it never reads another
-# owner (`explore-copy`, ADR `explore-through-a-copy`).
-explore-copy = ["explore"]
+# throwaway copy that holds only the nodes of the call: Cartographer, and
+# Prophet and Wormhole with the entity graph (`explore-copy`, ADR
+# `explore-through-a-copy`, ADR `related-through-shared-entities`, ADR
+# `unlinked-memories`).
+explore-copy = ["explore", "autumn-plugin-aletheiadb/semantic-reasoning"]
+# An `explore` view that builds a history on a copy: how what the memory
+# held about a topic moved over time, through Kairos, Aura and Thermos
+# (`explore-history`, ADR `drift-of-a-topic`).
+explore-history = ["explore-copy"]
 # The San Mateo store of the OAuth connections, with a connection per call
 # in a tenant database (`san_mateo`, ADR 0052).
 oauth = ["dep:async-trait", "dep:chrono", "dep:san-mateo", "dep:san-mateo-sqlite", "dep:tokio", "dep:uuid"]
@@ -104,6 +111,9 @@ required-features = ["plans"]
 name = "heartbeat_precheck"
 required-features = ["plans"]
 
+[[example]]
+name = "news_fixture"
+
 [[test]]
 name = "conversation_open"
 required-features = ["history"]
@@ -135,6 +145,9 @@ required-features = ["plans"]
 [[test]]
 name = "plans_notes_sort_nothing"
 required-features = ["plans"]
+
+[[test]]
+name = "kept_news_trim_reads_little"
 
 [lints]
 workspace = true

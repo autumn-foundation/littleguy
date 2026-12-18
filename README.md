@@ -535,30 +535,50 @@ Each call picks one `view`, and each view runs an engine of AletheiaDB:
 | `duplicates` | The filtered vector search | Which current facts say the same thing twice |
 | `typical` | Archetype | The `core` and the `outliers` of a `topic` |
 | `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
+| `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning, so a fact may have left the memory by mistake |
 | `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |
+| `related` | Prophet, on a copy of the entity graph | The entities that share neighbours with one `entity` but no fact with it, with the facts that bridge them |
+| `unlinked` | Wormhole, on an indexed copy | Pairs of facts and episodes close in meaning that no entity or run ties together |
+| `drift` | Kairos, Aura and Thermos, on a copy that rebuilds a history | How what the memory held about a `topic` moved over time, with the facts that came in at each jump |
 
 ```text
 explore {"view": "thread", "topic": "the trip to Lisbon"}
 explore {"view": "about", "entity": "zerg", "topic": "deploys"}
 explore {"view": "duplicates"}
+explore {"view": "audit"}
 explore {"view": "themes", "count": 5}
+explore {"view": "related", "entity": "zerg"}
+explore {"view": "unlinked", "threshold": 0.8}
+explore {"view": "drift", "topic": "the garden", "buckets": 4}
 ```
 
-It only reads, and it shows current entries of your own memory only. A
-search that runs inside the index filters by scope, so the memory of
-another tenant never takes a place. The `explore` feature holds it, on by
-default. It needs `aletheia` and turns on the `semantic-search` and
-`semantic-characterization` cohorts. The `about` view needs
-`entity-graph`. [ADR: explore the memory](docs/adr/explore-the-memory.md)
-explains which engines fit.
+It only reads, and it shows current entries of your own memory only; an
+`audit` flag also shows the entry that ended. A row of `duplicates` or
+`audit` can carry a `suggest`: the input of one `memory` call that fixes
+it. The assistant sends it with the `memory` tool, so the held writes
+apply to it as to any edit. A
+search that runs inside the index filters by kind, scope and end, so an
+ended version or another kind never takes a place. The `explore` feature holds it, on by
+default. It needs `aletheia` and turns on the `semantic-search`,
+`semantic-characterization` and `semantic-diagnostics` cohorts. The
+`about` view needs `entity-graph`.
+[ADR: explore the memory](docs/adr/explore-the-memory.md) explains which
+engines fit, and [ADR: audit the ends](docs/adr/audit-the-ends.md) the
+`audit` view.
 
-Some engines read every node of their database. They run on a copy: a
-throwaway AletheiaDB that holds only the current nodes of the owner, and
-that goes away when the call ends. A copy holds at most the cap of its
+Some engines read every node of their database, ended versions and every
+kind included. They run on a copy: a throwaway AletheiaDB that holds only
+the nodes that the view asks for, and that goes away when the call ends. A copy holds at most the cap of its
 view, and past the cap the call is refused whole. The `explore-copy`
-feature holds these views, on by default.
+feature holds these views, on by default. `related` and `unlinked` also
+need `entity-graph`, and `explore-history` holds `drift`, whose centres count
+ended facts too, though no ended fact shows as a row.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
-explains the copy and the views that come next.
+explains the copy and the views that come next,
+[ADR: related through shared entities](docs/adr/related-through-shared-entities.md)
+the `related` view, [ADR: unlinked memories](docs/adr/unlinked-memories.md)
+the `unlinked` view, and [ADR: drift of a topic](docs/adr/drift-of-a-topic.md)
+the `drift` view.
 
 ## Morning brief
 
@@ -1776,6 +1796,7 @@ integration = "github"
 repo = "acme/app"
 # base = "main"
 # unattended = false   # true lets a heartbeat code here, builds included
+# sprite = false       # zerg writes true when the project has a project Sprite
 ```
 
 The tools: `project_status`, `project_sync` (clone or fetch, then move a
@@ -1804,11 +1825,24 @@ approval and no cap (ADR `one-permission-model`). On the `host` backend
 that code runs as `lg`, with no isolation. `run_code` in an isolated
 checkout waits for the next engine release (ADR `coding-in-a-project`).
 
-`tools = "shell"` will hide `project_read` and `project_edit` and leave
+With `sprite = true` (feature `project-sprite`), the work tree of the
+project lives on a project Sprite of its own, which zerg makes and holds
+([ADR](docs/adr/a-project-runs-on-its-own-sprite.md)). It holds no key,
+no store and no token, and its network reaches the package registries
+only. lg keeps only the git folder of the project and every check:
+`project_sync` sends a git bundle, `project_read` and `project_edit` go
+through zerg, and `project_status` and `propose_branch` build the tree
+from the files that changed there. `run_code` with `project` runs on the
+project Sprite with no approval wait; a colleague's ask still waits for
+you. `project_checkpoint`, `project_checkpoints` and `project_restore`
+checkpoint it. `project_drop` removes only the git folder: the project
+Sprite stays until you remove it on the Projects page of zerg.
+
+`tools = "shell"` hides `project_read` and `project_edit` and leaves
 `run_code` in the checkout. A strong model can do better with fewer,
 larger calls, and a weak one much worse, so `typed` stays the default.
-The config refuses `shell` until `run_code` runs in a project
-(autumn-harvest issue #2952).
+`run_code` reaches a checkout only on a project Sprite, so `shell` needs
+`sprite = true` on each project. The config refuses it otherwise.
 
 `cargo xtask harness-ablation` measures such a choice on your model. It
 runs the base config and one variant per `--set`, such as
@@ -2316,8 +2350,11 @@ a longer text, such as a log, put it in a file in `workspace/`, next to
 
 A `reply` on the socket carries the `usage` of its op: the model calls that
 its drive recorded in the cost ledger, their tokens, the cost of the priced
-calls in millionths of a dollar, and the count of unpriced calls. A program
-that drives the assistant over the socket can cap its spend with it. A
+calls in millionths of a dollar, and the count of unpriced calls. A Claude
+call is priced from the rate table of littleguy, and an OpenRouter call from
+the `usage.cost` that OpenRouter reports. A call to OpenAI or a local server
+has no price. A program that drives the assistant over the socket can cap
+its spend with it. A
 `duplicate` ran nothing, so it has no usage. A reply after an approval spans
 two drives, so it leaves the usage out.
 

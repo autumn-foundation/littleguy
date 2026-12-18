@@ -12,6 +12,9 @@
 
 use std::sync::Arc;
 
+use autumn_harvest_agent::reversibility::{
+    Classified, CompensationStatus, Executed, Reconciled, UndoToken,
+};
 use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
 
 use crate::daemon::live::{Live, STOPPED};
@@ -67,38 +70,34 @@ impl Watched {
     }
 }
 
-impl Tool for Watched {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn description(&self) -> &str {
-        self.inner.description()
-    }
-
-    fn input_schema(&self) -> serde_json::Value {
-        self.inner.input_schema()
-    }
-
-    fn execute<'a>(
+impl Watched {
+    /// `run`, with a piece sent to the live taps when it starts and ends.
+    ///
+    /// `input` is the text of the start piece, and `shown` gives the text of
+    /// the end piece. A `stoppable` call fails without running once the
+    /// owner stops the op. An undo is not stoppable: the owner asks for it.
+    fn watch<'a, T: Send + 'a>(
         &'a self,
-        input: serde_json::Value,
         ctx: &'a ToolContext,
-    ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+        input: Option<String>,
+        stoppable: bool,
+        shown: fn(&T) -> String,
+        run: impl FnOnce() -> BoxFuture<'a, Result<T, AgentError>> + Send + 'a,
+    ) -> BoxFuture<'a, Result<T, AgentError>> {
         Box::pin(async move {
-            let run = ctx.run_id.as_str();
+            let run_id = ctx.run_id.as_str();
             let (name, effect) = (self.inner.name(), self.inner.effect());
             // A provider can use one call id again. The call key adds the
             // run and the round, so an editor shows each call apart.
             let call = littleguy_core::call_key(ctx);
             let mut start = piece(&call, name, effect, ToolPhase::Start);
-            start.input = Some(cut(&input.to_string()));
-            self.live.tool(run, start);
+            start.input = input.as_deref().map(cut);
+            self.live.tool(run_id, start);
             // A stopped op runs no more tools. The model reads why.
-            let result = if self.live.stopped(run) {
+            let result = if stoppable && self.live.stopped(run_id) {
                 Err(AgentError::new(ErrorKind::Tool, STOPPED))
             } else {
-                self.inner.execute(input, ctx).await
+                run().await
             };
             let (phase, output) = match &result {
                 Ok(value) => (ToolPhase::Done, shown(value)),
@@ -106,25 +105,74 @@ impl Tool for Watched {
             };
             let mut end = piece(&call, name, effect, phase);
             end.output = Some(cut(&output));
-            self.live.tool(run, end);
+            self.live.tool(run_id, end);
             result
         })
     }
+}
 
-    fn effect(&self) -> ToolEffect {
-        self.inner.effect()
+/// The text of a reconcile: the output of a call that landed, or the
+/// outcome otherwise.
+fn shown_reconciled(reconciled: &Reconciled) -> String {
+    match reconciled {
+        Reconciled::Landed { output, .. } => shown(output),
+        other => format!("{other:?}"),
+    }
+}
+
+impl Tool for Watched {
+    crate::tools::forward_tool!();
+
+    fn execute<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+        let text = input.to_string();
+        self.watch(ctx, Some(text), true, shown, move || {
+            self.inner.execute(input, ctx)
+        })
     }
 
-    fn labels(&self) -> &[String] {
-        self.inner.labels()
+    fn execute_effect<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        let text = input.to_string();
+        self.watch(
+            ctx,
+            Some(text),
+            true,
+            |done: &Executed| shown(&done.output),
+            move || self.inner.execute_effect(input, ctx),
+        )
     }
 
-    fn interruptible(&self) -> bool {
-        self.inner.interruptible()
+    fn reconcile<'a>(
+        &'a self,
+        input: serde_json::Value,
+        capture: Option<&'a Classified>,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+        let text = input.to_string();
+        self.watch(ctx, Some(text), true, shown_reconciled, move || {
+            self.inner.reconcile(input, capture, ctx)
+        })
     }
 
-    fn uses_workspace(&self) -> bool {
-        self.inner.uses_workspace()
+    fn compensate<'a>(
+        &'a self,
+        token: &'a UndoToken,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        self.watch(
+            ctx,
+            None,
+            false,
+            |status: &CompensationStatus| format!("{status:?}"),
+            move || self.inner.compensate(token, ctx),
+        )
     }
 }
 

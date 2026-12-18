@@ -151,6 +151,7 @@ pub fn grep_files_tool() -> Arc<dyn Tool> {
         |input, ctx| async move { grep(&input, &ctx) },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .uses_workspace()
     .shared()
 }

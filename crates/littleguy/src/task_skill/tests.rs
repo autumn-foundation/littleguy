@@ -283,3 +283,42 @@ async fn the_wrapper_sends_the_dropped_history() {
     assert_eq!(model.model_id(), Some("vetter-1"));
     assert_eq!(inner.seen.lock().unwrap().as_slice(), ["next"]);
 }
+
+/// The op that settles its task skills finds the rows of its tool calls by
+/// its run. A call key of the engine is a hash, so the key of a row puts
+/// the run first (issue #474). A tick of another run keeps its rows.
+#[test]
+fn an_op_settles_the_task_skill_that_its_tool_call_wrote() {
+    let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+    let call = |run: &str| ToolContext::new(RunId::new(run), "c1");
+    let (ours, tick) = (row_key(&call("inc:s4")), row_key(&call("inc:s40")));
+    for key in [ours.as_str(), tick.as_str()] {
+        stores
+            .add_task_skill(&littleguy_stores::task_skills::NewTaskSkill {
+                key,
+                source: FROM_TOOL,
+                task_digest: "t1",
+                metaskill: "m1",
+                text: key,
+                model: "vendor/model",
+                usage: None,
+                at_ms: 1,
+            })
+            .unwrap();
+    }
+    let op = littleguy_stores::task_skills::OpKeys {
+        gate: "gate:m1",
+        run: Some("inc:s4"),
+    };
+    assert_eq!(stores.settle_task_skills(0, &op, "answered").unwrap(), 1);
+    let settled: Vec<(String, Option<String>)> = stores
+        .task_skills(10)
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.text, row.outcome))
+        .collect();
+    assert_eq!(
+        settled,
+        [(tick, None), (ours, Some(String::from("answered")))]
+    );
+}

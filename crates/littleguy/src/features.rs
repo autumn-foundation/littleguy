@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 70] = [
+pub const ALL: [Feature; 73] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -125,6 +125,10 @@ pub const ALL: [Feature; 70] = [
         on: cfg!(feature = "explore-copy"),
     },
     Feature {
+        name: "explore-history",
+        on: cfg!(feature = "explore-history"),
+    },
+    Feature {
         name: "refine",
         on: cfg!(feature = "refine"),
     },
@@ -167,6 +171,10 @@ pub const ALL: [Feature; 70] = [
     Feature {
         name: "acp",
         on: cfg!(feature = "acp"),
+    },
+    Feature {
+        name: "acp-load",
+        on: cfg!(feature = "acp-load"),
     },
     Feature {
         name: "disk",
@@ -301,6 +309,10 @@ pub const ALL: [Feature; 70] = [
         on: cfg!(feature = "mutants"),
     },
     Feature {
+        name: "project-sprite",
+        on: cfg!(feature = "project-sprite"),
+    },
+    Feature {
         name: "durability",
         on: cfg!(feature = "durability"),
     },
@@ -366,6 +378,14 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
                 .is_some_and(|section| section.mutants.set),
             "[projects.mutants]",
             "mutants",
+        ),
+        (
+            config
+                .projects
+                .as_ref()
+                .is_some_and(littleguy_core::ProjectsConfig::any_sprite),
+            "sprite = true in [[projects.project]]",
+            "project-sprite",
         ),
         (config.editor.is_some(), "[editor]", "acp"),
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
@@ -713,6 +733,27 @@ mod tests {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("[projects.mutants]"), "{error}");
             assert!(error.contains("`mutants`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_project_sprite_needs_its_feature() {
+        if !has("projects") {
+            return;
+        }
+        let projects = "owner = \"mark\"\n[san_mateo]\nremote = { url = \"https://z.dev/sm\", \
+                        bearer_env = \"T\" }\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                        provider = \"github\"\n[projects]\n[[projects.project]]\nname = \"app\"\n\
+                        integration = \"github\"\nrepo = \"a/b\"\n";
+        // A project on the Sprite of the agent needs no more.
+        check(&parse(projects)).unwrap();
+        let result = check(&parse(&format!("{projects}sprite = true\n")));
+        if has("project-sprite") {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("sprite = true"), "{error}");
+            assert!(error.contains("`project-sprite`"), "{error}");
         }
     }
 

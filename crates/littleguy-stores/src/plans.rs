@@ -386,6 +386,10 @@ impl SqliteStores {
     ) -> Result<(), AgentError> {
         let note = checked("note", note)?;
         self.write(|tx| {
+            // A retried call landed already, so it answers before the check.
+            if keyed(tx, "idea_notes", key)?.is_some() {
+                return Ok(Ok(()));
+            }
             if status(tx, "ideas", id)?.as_deref() != Some("open") {
                 return Ok(Err(refuse(format!("idea {id} is not open"))));
             }
@@ -615,7 +619,7 @@ impl SqliteStores {
 
     /// Adds a progress note to the active goal `id`, for the call `key`. A
     /// goal with checks has its next check due one interval from now. With
-    /// `finished`, the goal is done.
+    /// `finished`, the goal is done. A retried call succeeds once more.
     ///
     /// # Errors
     ///
@@ -631,6 +635,10 @@ impl SqliteStores {
     ) -> Result<(), AgentError> {
         let note = checked("note", note)?;
         self.write(|tx| {
+            // A retried call landed already, so it answers before the check.
+            if keyed(tx, "goal_notes", key)?.is_some() {
+                return Ok(Ok(()));
+            }
             if status(tx, "goals", id)?.as_deref() != Some(GoalStatus::Active.as_str()) {
                 return Ok(Err(refuse(format!("goal {id} is not active"))));
             }
@@ -1347,6 +1355,39 @@ mod tests {
         let plans = stores.plans().unwrap();
         assert_eq!(plans.ideas[0].notes.len(), 1);
         assert_eq!(plans.goals.len(), 1);
+    }
+
+    // A restart can start a call again after it landed (issue #474). The
+    // second run answers as the first did, even though the first moved
+    // the goal or the idea on.
+    #[test]
+    fn a_retried_call_after_its_own_move_answers_again() {
+        let stores = stores();
+        let goal = stores.propose_goal("g", "G", "w", None, None, 0).unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        stores
+            .goal_progress("done", goal, "shipped", true, 1)
+            .unwrap();
+        stores
+            .goal_progress("done", goal, "shipped", true, 2)
+            .unwrap();
+        let idea = stores.add_idea("i", "I", "b", 0).unwrap();
+        stores.research_idea("look", idea, "found it", 1).unwrap();
+        stores.conclude_idea("close", idea, "answered", 2).unwrap();
+        stores.research_idea("look", idea, "found it", 3).unwrap();
+        // A new call on the moved rows is still refused.
+        refused(stores.goal_progress("late", goal, "more", false, 3));
+        refused(stores.research_idea("late", idea, "more", 4));
+        let notes: i64 = stores
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM goal_notes) + (SELECT COUNT(*) FROM idea_notes)",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(notes, 3);
     }
 
     #[test]

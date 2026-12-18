@@ -225,3 +225,86 @@ Mark accepted each of these as proposed on 2026-12-17.
 - The tests use a fake zerg. The first real run checks the exec framing
   without a TTY, the file calls of the Sprites API and the egress policy
   of a project Sprite.
+
+## Amendment: as built
+
+The build follows the wire contract that littleguy and zerg share. Where
+it differs from the text above, this section holds.
+
+- **The engine waits on nothing.** The Context and the Consequences above
+  say that `run_code` in a project, `cargo clippy`, `cargo fmt` and doc
+  tests wait on autumn-harvest #2952 and #3082. That is wrong. Engine
+  0.12, which lg uses, already binds folders read-write in the pivot
+  (`FsIsolation::Pivot { read_only, read_write }`, #2952) and mounts a
+  new procfs at `/proc` there (#3082). The value of a project Sprite is
+  elsewhere: each checkout is apart from every other, the network is
+  bounded to the package registries, no key and no store of the agent
+  are on it, and its builds fill a disk of their own.
+- **`run_code` keeps its name.** With a project that has a project
+  Sprite, the guard wraps the tool of `[sandbox]` in
+  `projects::sprite::SpriteCode`, as `HostCode` keeps the name for the
+  host backend. A call with `project` naming such a project runs there
+  through the `run` op, with the effect key of the call as its key. A
+  call without `project` goes to the tool of `[sandbox]` as before. With
+  no `[sandbox]`, `run_code` exists only for project Sprites. A call that
+  names a project without `sprite = true` is refused. Binding a local
+  checkout read-write through the engine pivot needs a policy for each
+  call, and the runtime of the engine fixes its policy at start. So that
+  is the next step of roadmap entry `coding-in-a-project`, not part of
+  this build.
+- **The shell mode runs on project Sprites.** `[projects] tools =
+  "shell"` (ADR `the-harness-fits-the-model`) hides `project_read` and
+  `project_edit`. The config takes it only when each project has
+  `sprite = true`, because `run_code` reaches no other checkout. A
+  refusal that would name `project_edit` names `run_code` in this mode.
+- **Unasked, but under the flow rules.** The approval gate skips the code
+  question for a call that names a project with a project Sprite. The
+  colleague rule still holds. The tool keeps the effect `external`, since
+  the code reaches the registries, so the Rule of Two still holds as it
+  does for `approve = "dangerous"`. With a project Sprite, `run_code`
+  carries `untrusted_input`: the output comes from code of the
+  repository. A tick may run code that names a project only when that
+  project is on; the grant of code outside a project does not reach it.
+- **The run log is outside the work tree.** zerg keeps the whole output
+  in `/home/sprite/.lg-runs/<sha256 of the key>.log`, not in `.lg/runs/`
+  of the project folder, so a log never shows in `changes` or in a
+  branch. The answer names that path. The contract has a `log` op that
+  pages it. lg does not offer it as a tool yet: the answer keeps the last
+  256 KiB of each stream, and a later run can read the log with `cat`.
+- **The synced base is a ref.** The git folder of lg keeps the ref
+  `refs/lg/box` at the commit that the project Sprite last checked out.
+  It is the base of each `changes` call. HEAD of that folder is the
+  synced commit, or the branch that lg pushed since. `propose_branch` and
+  `project_status` build the tree from `refs/lg/box` and the changed
+  bytes, in an index of their own (`hash-object`, `update-index
+  --index-info`, `write-tree`). zerg says whether each changed file is
+  executable, so a new script or a change of the bit alone keeps the mode
+  of the work tree. An answer without the bit is refused. An answer of `changes` with `cut` is refused, so a branch
+  never leaves out a change in silence.
+- **A sync sends the whole branch.** Each sync bundles `refs/lg/sync` with
+  its whole history, so a project Sprite that a restore took back never
+  lacks a commit. A bundle of only the new commits is later work, for a
+  large repository.
+- **A checkpoint keeps its base.** `project_checkpoint` keeps the synced
+  commit under `refs/lg/checkpoints/<id>`. `project_restore` moves
+  `refs/lg/box` back to it. A checkpoint that lg did not make has no
+  such ref: the restore then removes `refs/lg/box`, and the agent must
+  sync with `discard` before it pushes. `project_checkpoints` only reads,
+  so a tick may list in any project, as it may read.
+- **`project_drop` keeps the project Sprite.** It removes the git folder
+  of lg and says that the project Sprite and its unpushed changes stay
+  until the owner removes it on the Projects page of zerg. lg never asks
+  zerg to destroy one.
+- **The route kernel runs in each tool.** `project_sprite::route` takes
+  the switch of each project and whether a person watches the run (the
+  named runs of the tick rule). A project write of a tick in a project
+  that is off is refused in the tool too, behind the tick rule.
+- **The feature is in `full`, not in `default`.** `project-sprite` needs
+  `projects`, which is in `full` only, so it sits beside `mutants`.
+- **Not yet checked against a real zerg and Sprite.** The tests use a
+  fake zerg in the process, with real git. The first real run must check
+  the NDJSON framing of `run` through a Sprite exec with no TTY, that a
+  closed link ends the run, the status zerg answers for a `read` of a
+  missing file or of a folder (lg then lists the folder to tell them
+  apart), a bundle of a large repository within the bounds, and the
+  egress policy of a project Sprite.

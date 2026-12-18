@@ -72,6 +72,78 @@ pub const fn kept(a: u64, b: u64, score: u16, threshold: u16) -> bool {
     // mirror-end kept
 }
 
+/// Whether an edge of `audit` is flagged: its two ends share less meaning
+/// than its rule asks. The `score` and the `threshold` are in thousandths,
+/// and the threshold itself is never flagged.
+#[must_use]
+pub const fn audit_flag(score: u16, threshold: u16) -> bool {
+    // mirror-begin audit_flag
+    score < threshold
+    // mirror-end audit_flag
+}
+
+/// Whether an entity of `related` is a hub: it shares a fact with more
+/// than `max_degree` other entities. A hub links almost everything, so a
+/// pair that shares only a hub is not related.
+#[must_use]
+pub const fn hub(degree: u64, max_degree: u64) -> bool {
+    // mirror-begin hub
+    degree > max_degree
+    // mirror-end hub
+}
+
+/// Whether `related` shows `candidate` for `target`: another entity, that
+/// no current fact links to the target, and no hub.
+#[must_use]
+pub const fn related_shown(
+    target: u64,
+    candidate: u64,
+    linked: bool,
+    degree: u64,
+    max_degree: u64,
+) -> bool {
+    // mirror-begin related_shown
+    candidate != target && !linked && !hub(degree, max_degree)
+    // mirror-end related_shown
+}
+
+/// The end of bucket `i` of `n` equal buckets from `from` to `to`, in
+/// milliseconds. The last bucket ends at `to`. A bucket ends inside the
+/// span, and no bucket ends before the one before it.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap,
+    reason = "the span is positive and below 2^64, and the end lies between from and to"
+)]
+pub const fn bucket_end(from: i64, to: i64, n: u64, i: u64) -> i64 {
+    // mirror-begin bucket_end
+    if n == 0 || i + 1 >= n || to <= from {
+        return if to > from { to } else { from };
+    }
+    let span = ((to as i128) - (from as i128)) as u128;
+    let step = span * ((i + 1) as u128) / (n as u128);
+    ((from as i128) + (step as i128)) as i64
+    // mirror-end bucket_end
+}
+
+/// A score of zero or more in thousandths, so two scores that differ in
+/// their last bits sort as one. A score that is not a number, or below
+/// zero, is 0. A score past the range is [`u32::MAX`].
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the clamp keeps the value from 0 to u32::MAX, and NaN maps to 0"
+)]
+pub fn thousandths(score: f64) -> u32 {
+    if score.is_nan() {
+        return 0;
+    }
+    (score * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32
+}
+
 /// `score` in thousandths, from 0 to [`FULL`]. A score that is not a
 /// number is 0.
 #[must_use]
@@ -129,6 +201,22 @@ mod tests {
         assert_eq!(permille(f32::INFINITY), FULL);
     }
 
+    #[test]
+    fn an_edge_is_flagged_only_below_its_threshold() {
+        assert!(audit_flag(0, 500));
+        assert!(audit_flag(499, 500));
+        assert!(!audit_flag(500, 500));
+        assert!(!audit_flag(1000, 500));
+        assert!(!audit_flag(0, 0));
+        // A negative or missing similarity is 0 thousandths, so it flags.
+        assert!(audit_flag(permille(-0.4), 500));
+        assert!(audit_flag(permille(f32::NAN), 500));
+        // Rounding never flags what the engine left clean: 0.4996 rounds
+        // to the threshold itself.
+        assert!(!audit_flag(permille(0.4996), 500));
+        assert!(audit_flag(permille(0.4994), 500));
+    }
+
     proptest! {
         #[test]
         fn the_core_and_the_outliers_never_share_a_row(len in 0usize..10_000, limit in 0usize..100) {
@@ -158,6 +246,60 @@ mod tests {
             prop_assert!(low <= held && held <= high);
             if (low..=high).contains(&value) {
                 prop_assert_eq!(held, value);
+            }
+        }
+
+        #[test]
+        fn the_buckets_end_inside_the_span_in_order_and_the_last_at_its_end(
+            from in -1_000_000_000_000i64..1_000_000_000_000,
+            span in 0i64..1_000_000_000_000,
+            n in 1u64..=12,
+        ) {
+            let to = from + span;
+            let mut last = from;
+            for i in 0..n {
+                let end = bucket_end(from, to, n, i);
+                prop_assert!(from <= end && end <= to);
+                prop_assert!(last <= end);
+                if span >= i64::try_from(n).unwrap() && i > 0 {
+                    prop_assert!(last < end, "the ends rise when the span holds a bucket each");
+                }
+                last = end;
+            }
+            prop_assert_eq!(bucket_end(from, to, n, n - 1), to);
+        }
+
+        #[test]
+        fn a_shown_entity_is_never_the_target_a_linked_one_or_a_hub(
+            target: u64,
+            candidate: u64,
+            linked: bool,
+            degree: u64,
+            max_degree: u64,
+        ) {
+            let shown = related_shown(target, candidate, linked, degree, max_degree);
+            prop_assert_eq!(
+                shown,
+                candidate != target && !linked && degree <= max_degree
+            );
+            prop_assert_eq!(hub(degree, max_degree), degree > max_degree);
+        }
+
+        #[test]
+        fn thousandths_never_go_down_as_a_score_grows(a in 0.0f64..1e9, b in 0.0f64..1e9) {
+            if a <= b {
+                prop_assert!(thousandths(a) <= thousandths(b));
+            }
+        }
+
+        #[test]
+        fn a_flag_is_monotone(score: u16, lower in 0u16..=1000, threshold: u16, higher: u16) {
+            prop_assert_eq!(audit_flag(score, threshold), score < threshold);
+            if audit_flag(score, threshold) && lower <= score {
+                prop_assert!(audit_flag(lower, threshold));
+            }
+            if audit_flag(score, threshold) && threshold <= higher {
+                prop_assert!(audit_flag(score, higher));
             }
         }
     }

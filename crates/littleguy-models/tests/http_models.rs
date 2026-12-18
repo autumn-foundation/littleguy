@@ -471,6 +471,8 @@ async fn openai_sends_a_bearer_key_and_reads_the_reply() -> TestResult {
     let reply = model.chat(&ask("hi")).await?;
     assert_eq!(reply.content, vec![ContentPart::Text("hello".into())]);
     assert_eq!(reply.usage.input_tokens, 9);
+    // OpenAI reports no cost, so the call has no price.
+    assert_eq!(model.cost_usd_micros(&reply.usage), None);
     let requests = seen(&log)?;
     let head = &requests[0];
     assert!(
@@ -549,7 +551,7 @@ async fn openrouter_streams_each_text_delta_and_returns_the_message() -> TestRes
     let chunks = [
         json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hel"}, "finish_reason": null}]}),
         json!({"choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": "stop"}]}),
-        json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2}}),
+        json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2, "cost": 0.000_183}}),
     ];
     let mut body = chunks.iter().fold(String::new(), |mut body, chunk| {
         let _ = write!(body, ": OPENROUTER PROCESSING\n\ndata: {chunk}\n\n");
@@ -578,6 +580,8 @@ async fn openrouter_streams_each_text_delta_and_returns_the_message() -> TestRes
     assert_eq!(response.content, vec![ContentPart::Text("hello".into())]);
     assert_eq!(response.stop_reason, StopReason::EndTurn);
     assert_eq!(response.usage.output_tokens, 2);
+    // The last chunk carries the cost that OpenRouter charged.
+    assert_eq!(model.cost_usd_micros(&response.usage), Some(183));
     assert_eq!(pieces.lock().map_err(|e| e.to_string())?.as_str(), "hello");
     let requests = seen(&log)?;
     assert_eq!(requests[0].body["stream"], true);
@@ -590,6 +594,56 @@ async fn openrouter_streams_each_text_delta_and_returns_the_message() -> TestRes
         return Err("an error status gave a reply".into());
     };
     assert_eq!(failure.kind(), ErrorKind::Authentication);
+    Ok(())
+}
+
+/// A completion of `text` with `prompt_tokens`, whose usage also holds
+/// the cost fields of `cost`.
+fn priced(text: &str, prompt_tokens: u32, cost: &Value) -> Value {
+    let mut usage = json!({"prompt_tokens": prompt_tokens, "completion_tokens": 2});
+    if let (Some(usage), Some(cost)) = (usage.as_object_mut(), cost.as_object()) {
+        usage.extend(cost.clone());
+    }
+    json!({
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+        "usage": usage,
+    })
+}
+
+#[tokio::test]
+async fn openrouter_reports_the_cost_of_each_call() -> TestResult {
+    let (endpoint, _) = serve(vec![
+        Canned::json(
+            200,
+            &priced("a", 9, &json!({"cost": 0.0123, "is_byok": false})),
+        ),
+        // With a key of the owner at the vendor, the vendor bills the
+        // upstream cost on top of the fee of OpenRouter.
+        Canned::json(
+            200,
+            &priced(
+                "b",
+                10,
+                &json!({"cost": 0.0001, "is_byok": true,
+                        "cost_details": {"upstream_inference_cost": 0.002}}),
+            ),
+        ),
+        Canned::json(200, &priced("c", 11, &json!({}))),
+        // A later call with the same counts and no cost drops the old one.
+        Canned::json(200, &priced("d", 9, &json!({}))),
+    ])
+    .await?;
+    let model = OpenAiModel::new(Provider::OpenRouter, "sk-or", "a/b").base_url(base(&endpoint));
+    let first = model.chat(&ask("hi")).await?.usage;
+    let byok = model.chat(&ask("hi")).await?.usage;
+    let none = model.chat(&ask("hi")).await?.usage;
+    assert_eq!(model.cost_usd_micros(&first), Some(12_300));
+    // A clone, such as the one the batch model holds, shares the costs.
+    assert_eq!(model.clone().cost_usd_micros(&byok), Some(2_100));
+    assert_eq!(model.cost_usd_micros(&none), None);
+    let again = model.chat(&ask("hi")).await?.usage;
+    assert_eq!(again, first);
+    assert_eq!(model.cost_usd_micros(&first), None);
     Ok(())
 }
 

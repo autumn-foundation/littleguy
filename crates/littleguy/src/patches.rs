@@ -666,18 +666,17 @@ fn propose_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
         move |input, ctx| {
             let patches = Arc::clone(&shared);
             async move {
+                let key = call_key(&ctx);
+                // A retried call answers with the patch that it stored,
+                // before a new preparation against a branch that moved.
+                if let Some(stored) = patches.stores.patch_by_key(&key)? {
+                    return Ok(proposed(stored.id, &stored.new, &files_of(&stored.new.edits)));
+                }
                 let proposal = proposal_of(&input)?;
                 let prepared = patches.prepare(proposal).await.map_err(refuse)?;
-                let id = patches
-                    .stores
-                    .add_patch(&call_key(&ctx), &prepared.patch, now_ms())?;
-                Ok(json!({
-                    "patch": id,
-                    "status": "waits for the owner",
-                    "base": prepared.patch.base,
-                    "files": prepared.changes.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
-                    "diff": prepared.patch.diff,
-                }))
+                let id = patches.stores.add_patch(&key, &prepared.patch, now_ms())?;
+                let files: Vec<&str> = prepared.changes.iter().map(|c| c.path.as_str()).collect();
+                Ok(proposed(id, &prepared.patch, &files))
             }
         },
     )
@@ -688,6 +687,26 @@ fn propose_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
     // The diff quotes the files of the repository.
     .label(labels::UNTRUSTED_INPUT)
     .shared()
+}
+
+/// The answer of `propose_patch` for the patch `id`, which changes
+/// `files`.
+fn proposed(id: i64, patch: &NewPatch, files: &impl serde::Serialize) -> Value {
+    json!({
+        "patch": id,
+        "status": "waits for the owner",
+        "base": patch.base,
+        "files": files,
+        "diff": patch.diff,
+    })
+}
+
+/// The paths that the stored `edits` change, in order and once each, as
+/// [`edit::apply`] gives its changes.
+fn files_of(edits: &str) -> Vec<String> {
+    let edits: Vec<Edit> = serde_json::from_str(edits).unwrap_or_default();
+    let paths: std::collections::BTreeSet<&str> = edits.iter().map(Edit::path).collect();
+    paths.into_iter().map(str::to_owned).collect()
 }
 
 /// `read_patch`: one patch whole.

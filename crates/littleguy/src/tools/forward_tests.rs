@@ -320,7 +320,8 @@ async fn the_traces_record_an_effect_call_a_reconcile_and_an_undo() {
     let token = executed.undo.expect("the inner token");
     tool.reconcile(json!({}), None, &ctx).await.unwrap();
     tool.compensate(&token, &ctx).await.unwrap();
-    assert_eq!(traces.tools_of("r"), vec!["declares"; 3]);
+    let trace = traces.take_unprompted().expect("the run of the calls");
+    assert_eq!(trace.tools, vec!["declares"; 3]);
 }
 
 #[test]

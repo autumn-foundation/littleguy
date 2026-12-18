@@ -1109,13 +1109,18 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
             async move {
                 match text(&input, "action")? {
                     "book" => {
+                        let key = call_key(&ctx);
+                        // A retried call answers with the wake that it
+                        // booked. A new clock would give a later time.
+                        if let Some((id, at)) = stores.wake_by_key(&key)? {
+                            return Ok(json!({"wake": id, "at": time(Some(at))}));
+                        }
                         let minutes = input["in_minutes"]
                             .as_i64()
                             .ok_or_else(|| refuse("`in_minutes` must be a whole number"))?;
                         let now = now_ms();
                         let at = now.saturating_add(minutes.saturating_mul(60_000));
-                        let id =
-                            stores.add_wake(&call_key(&ctx), at, text(&input, "about")?, now)?;
+                        let id = stores.add_wake(&key, at, text(&input, "about")?, now)?;
                         links.changed.store(true, Ordering::SeqCst);
                         Ok(json!({"wake": id, "at": time(Some(at))}))
                     }
@@ -1525,6 +1530,22 @@ mod tests {
             autumn_harvest_agent::RunId::new("run-1"),
             call.to_owned(),
         )
+    }
+
+    /// A restart can start a booking again after it landed (issue #474).
+    /// The retry answers with the time of the stored wake, not a new one.
+    #[cfg(feature = "followups")]
+    #[tokio::test]
+    async fn a_retried_booking_answers_with_the_time_of_its_wake() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let wake = wake_tool(&stores, &WakeLinks::default());
+        let book = |minutes: i64| json!({"action": "book", "in_minutes": minutes, "about": "CI"});
+        let first = wake.execute(book(10), &bare("c0")).await.unwrap();
+        // A later clock gives a later time, as an input with more minutes
+        // does here.
+        let again = wake.execute(book(30), &bare("c0")).await.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
     }
 
     #[cfg(feature = "followups")]

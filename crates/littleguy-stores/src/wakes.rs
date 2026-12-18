@@ -245,6 +245,24 @@ impl SqliteStores {
         })
     }
 
+    /// The id and the time of the wake that the call `key` booked, if
+    /// any. A retried call answers with them (issue #474).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn wake_by_key(&self, key: &str) -> Result<Option<(i64, i64)>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, at_ms FROM wakes WHERE key = ?1",
+                    params![key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
     /// The pending wakes, the first due first.
     ///
     /// # Errors

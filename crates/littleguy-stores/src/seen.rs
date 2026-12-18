@@ -37,11 +37,13 @@ pub const MAX_KEPT: i64 = 500;
 const TRIM: &str = "DELETE FROM kept_news WHERE id < \
      (SELECT id FROM kept_news ORDER BY id DESC LIMIT 1 OFFSET ?1 - 1)";
 
-/// Whether a settle must trim the kept news: the `held` rows that it
-/// read and the `added` rows of its plan pass the `cap`. Only a settle
-/// adds rows, so a store under the cap stays under it when this is false.
-/// At the cap, an op with no news then reads no trim
-/// (`docs/sql-profiles/kept-news-trim-skip`). The sum never overflows.
+/// Whether a settle must trim the kept news.
+///
+/// It must when the `held` rows that it read and the `added` rows of its
+/// plan pass the `cap`. Only a settle adds rows, so a store under the cap
+/// stays under it when this is false. At the cap, an op with no news then
+/// reads no trim (`docs/sql-profiles/kept-news-trim-skip`). The sum never
+/// overflows.
 #[must_use]
 pub const fn must_trim(held: u64, added: u64, cap: u64) -> bool {
     // mirror-begin must_trim

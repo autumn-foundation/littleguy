@@ -105,7 +105,12 @@ pub fn fold(text: &str) -> String {
 /// Whether `answer` says that the source does not answer.
 #[must_use]
 pub fn says_not_in_source(answer: &str) -> bool {
-    answer.to_lowercase().contains(NOT_IN_SOURCE)
+    answer
+        .trim()
+        .strip_suffix('.')
+        .unwrap_or_else(|| answer.trim())
+        .trim_end()
+        .eq_ignore_ascii_case(NOT_IN_SOURCE)
 }
 
 /// Why a quote fails the copy check.
@@ -223,7 +228,16 @@ mod tests {
     #[test]
     fn not_in_the_source_passes_with_no_quote() {
         assert_eq!(check("Not in the source.", &[PAGE]), Ok(()));
+        assert_eq!(check("  not IN THE source  ", &[PAGE]), Ok(()));
         assert_eq!(check("It opened in 1932.", &[PAGE]), Err(Refusal::NoQuote));
+        assert_eq!(
+            check("It opened in 1931. Not in the source.", &[PAGE]),
+            Err(Refusal::NoQuote)
+        );
+        assert_eq!(
+            check("Not in the source; the bridge opened in 1931.", &[PAGE]),
+            Err(Refusal::NoQuote)
+        );
     }
 
     #[test]

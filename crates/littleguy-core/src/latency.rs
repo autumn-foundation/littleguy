@@ -32,7 +32,7 @@ pub const fn bucket(micros: u64) -> usize {
 /// has no bound, so it reports [`u64::MAX`].
 #[must_use]
 pub const fn upper_micros(index: usize) -> u64 {
-    if index + 1 >= BUCKETS {
+    if index >= BUCKETS - 1 {
         u64::MAX
     } else {
         (1_u64 << index) - 1
@@ -175,6 +175,8 @@ mod tests {
         assert_eq!(upper_micros(2), 3);
         assert_eq!(upper_micros(10), 1_023);
         assert_eq!(upper_micros(BUCKETS - 1), u64::MAX);
+        assert_eq!(upper_micros(BUCKETS), u64::MAX);
+        assert_eq!(upper_micros(usize::MAX), u64::MAX);
     }
 
     #[test]

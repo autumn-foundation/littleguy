@@ -555,11 +555,8 @@ impl Durability {
             .context("preparing the tenant database")?
             .with_context(|| format!("preparing {}", path.display()))?;
         tracing::info!(path = %path.display(), "the tenant database is open");
-        let epoch = self
-            .databases
-            .ownership()
-            .and_then(|ownership| ownership.epoch_for(key.routing_slot()))
-            .map(autumn_web::lock::FencingToken::get);
+        // The lease can lapse during preparation. Keep the epoch we opened under.
+        let epoch = database.epoch().map(autumn_web::lock::FencingToken::get);
         let runtime = runtime_of(&path);
         let (root, file, replica) = (
             runtime_root(&self.prefix, &key),

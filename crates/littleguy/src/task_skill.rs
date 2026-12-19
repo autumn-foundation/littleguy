@@ -398,10 +398,8 @@ struct Dropping {
 impl Dropping {
     /// `request` without old task skills, or `None` when nothing changes.
     fn dropped(request: &ChatRequest) -> Option<ChatRequest> {
-        dropped(&request.messages).map(|messages| ChatRequest {
-            messages,
-            ..request.clone()
-        })
+        dropped(&request.messages)
+            .map(|messages| crate::request_parts::with_messages(request, messages))
     }
 }
 

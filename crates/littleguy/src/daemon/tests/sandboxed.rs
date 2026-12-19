@@ -2180,3 +2180,42 @@ async fn a_heartbeat_in_a_project_that_is_off_says_why_it_cannot_build() {
     assert!(outcome.contains("unattended coding"), "{outcome}");
     let _ = outcome;
 }
+
+/// Shadow changes no decision: a code call waits for the owner and runs
+/// once approved, as it does with reversibility off (ADR
+/// `write-reversibility-in-shadow`).
+#[cfg(feature = "reversibility")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_call_waits_the_same_in_shadow_as_off() {
+    use littleguy_core::{ReversibilityConfig, ReversibilityMode};
+
+    let mut seen = Vec::new();
+    for mode in [ReversibilityMode::Off, ReversibilityMode::Shadow] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(CountingBackend::default());
+        let mut config = sandbox_config(None, 3600);
+        config.reversibility = Some(ReversibilityConfig { mode });
+        let mut daemon = open_sandboxed(&dir.path().join("lg.db"), &config, &backend);
+        let waiting = daemon
+            .handle_request(UID, request("s-1", "run echo hi"))
+            .await;
+        assert_eq!(backend.runs.load(Ordering::SeqCst), 0, "{mode:?}");
+        let answer = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+        let counters = sqlite::state(&daemon.rt, daemon.assistant())
+            .await
+            .unwrap()
+            .unwrap()
+            .reversibility;
+        seen.push((
+            waiting,
+            answer,
+            backend.runs.load(Ordering::SeqCst),
+            counters.is_some(),
+        ));
+    }
+    assert_eq!(seen[0].0, Response::Waiting { approval: 1 });
+    assert_eq!(seen[0].0, seen[1].0);
+    assert_eq!(seen[0].1, seen[1].1);
+    assert_eq!((seen[0].2, seen[1].2), (1, 1));
+    assert_eq!((seen[0].3, seen[1].3), (false, true));
+}

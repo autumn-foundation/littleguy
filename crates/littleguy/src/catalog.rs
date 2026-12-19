@@ -602,11 +602,7 @@ pub fn shown(request: &ChatRequest, catalog: &Catalog) -> Option<ChatRequest> {
                 .collect(),
         })
         .collect();
-    changed.then(|| ChatRequest {
-        messages,
-        tools,
-        ..request.clone()
-    })
+    changed.then(|| crate::request_parts::with_parts(request, messages, tools))
 }
 
 /// `part` as the engine reads it: an exact `execute_tool` call of a hidden,

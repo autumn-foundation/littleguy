@@ -500,6 +500,14 @@ fn the_folder_path_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_shadow_load_proof_covers_the_shipped_share() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/reversibility.rs",
+        "formal/verus/src/shadow_load.rs",
+    )
+}
+
+#[test]
 fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/shelf.rs",
@@ -544,6 +552,14 @@ fn the_mutant_gate_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/mutant_gate.rs",
         "formal/verus/src/mutant_gate.rs",
+    )
+}
+
+#[test]
+fn the_news_trim_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-stores/src/seen.rs",
+        "formal/verus/src/news_trim.rs",
     )
 }
 

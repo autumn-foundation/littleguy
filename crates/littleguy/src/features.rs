@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 73] = [
+pub const ALL: [Feature; 74] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -103,6 +103,10 @@ pub const ALL: [Feature; 73] = [
     Feature {
         name: "shelf",
         on: cfg!(feature = "shelf"),
+    },
+    Feature {
+        name: "reversibility",
+        on: cfg!(feature = "reversibility"),
     },
     Feature {
         name: "aletheia",
@@ -440,6 +444,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "op-plan",
         ),
         (config.research.is_some(), "[research]", "research"),
+        (
+            config.reversibility.is_some(),
+            "[reversibility]",
+            "reversibility",
+        ),
     ]
     .into_iter()
     .chain(context_needs(config))
@@ -697,6 +706,11 @@ mod tests {
             "owner = \"mark\"\n[gate]\nbackend = \"words\"",
             "[gate]",
             "gate",
+        ),
+        (
+            "owner = \"mark\"\n[reversibility]\nmode = \"shadow\"",
+            "[reversibility]",
+            "reversibility",
         ),
     ];
 

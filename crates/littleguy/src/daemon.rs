@@ -650,6 +650,44 @@ pub fn harness(
     if !delivery.is_empty() {
         harness = harness.delivery(Arc::new(delivery));
     }
+    opted_in(harness, profile, config)
+}
+
+/// `harness` with the assistant of `profile`, in the reversibility mode of
+/// `config` (ADR `write-reversibility-in-shadow`). Under `shadow`, the
+/// profile opts in and the ceiling of the worker allows it, so the engine
+/// records the class of each call and counts what `enforce` would do. No
+/// decision changes. With no section or `off`, the profile stays as it
+/// was, so an op records no new patch marker.
+#[cfg(feature = "reversibility")]
+fn opted_in(harness: AgentHarness, mut profile: AgentProfile, config: &Config) -> AgentHarness {
+    use autumn_harvest_agent::reversibility::RevMode;
+    use littleguy_core::ReversibilityMode;
+
+    let mode = config
+        .reversibility
+        .map_or(ReversibilityMode::Off, |section| section.mode);
+    if mode == ReversibilityMode::Off {
+        return harness.agent(profile);
+    }
+    match harness.clone().reversibility_ceiling(RevMode::Shadow) {
+        Ok(raised) => {
+            profile.reversibility = Some(RevMode::Shadow);
+            raised.agent(profile)
+        }
+        // The engine refuses only a mode of a newer release, never
+        // `Shadow`. So this arm keeps the assistant as it was.
+        Err(error) => {
+            tracing::warn!(%error, "the engine refused the shadow ceiling, so reversibility is off");
+            harness.agent(profile)
+        }
+    }
+}
+
+/// A build without reversibility adds the assistant as it is. A config
+/// with the section fails the start ([`crate::features::check`]).
+#[cfg(not(feature = "reversibility"))]
+fn opted_in(harness: AgentHarness, profile: AgentProfile, _config: &Config) -> AgentHarness {
     harness.agent(profile)
 }
 
@@ -1998,6 +2036,7 @@ impl Daemon {
                 },
             )),
             Request::History => self.history().await,
+            Request::Reversibility => self.reversibility().await,
             Request::Unread => self.unread().await,
             Request::MarkSeen { mark, shown } => self.mark_seen(&mark, shown).await,
             Request::Thread => self.thread().await,
@@ -2619,6 +2658,32 @@ impl Daemon {
             let turns = state.map_or_else(Vec::new, |state| turns(&state.transcript));
             Ok(Response::History { turns })
         }
+    }
+
+    /// The reversibility counters of the assistant, read by the loop when
+    /// the snapshot cannot give the state (ADR
+    /// `write-reversibility-in-shadow`).
+    #[cfg(feature = "reversibility")]
+    fn reversibility(&self) -> impl Future<Output = Result<Response>> + Send + 'static {
+        // The query starts now, so the future holds no borrow of the daemon.
+        let query = self.state();
+        let config = self.kit.config.clone();
+        async move {
+            let state = query.await?;
+            Ok(reversibility::answer(&config, state.as_ref()))
+        }
+    }
+
+    /// Reversibility is off in a build without it.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reversibility reads the state of the assistant"
+    )]
+    fn reversibility(&self) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("reversibility", "reversibility"),
+        }))
     }
 
     /// How many turns that the assistant sent on its own came after the
@@ -5413,6 +5478,8 @@ mod refine;
 mod reload;
 #[cfg(feature = "camel")]
 mod replies;
+#[cfg(feature = "reversibility")]
+mod reversibility;
 #[cfg(feature = "auto-approve")]
 mod review;
 #[cfg(feature = "rhythm")]
@@ -12162,6 +12229,8 @@ mod tests {
     mod reruns;
     #[cfg(feature = "research")]
     mod research;
+    #[cfg(feature = "reversibility")]
+    mod reversibility;
     #[cfg(feature = "camel-san-mateo")]
     mod routes;
     #[cfg(feature = "sandbox")]

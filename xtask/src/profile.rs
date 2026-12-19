@@ -400,12 +400,21 @@ const TICK_FN: &str = "<lg::daemon::Daemon>::tick::{closure#0} ";
 const OP_FN: &str = "<lg::daemon::Daemon>::handle::{closure#0} ";
 
 /// The work of one op, each with its label: the two reads of the
-/// committed state, and the memory work. The read of the stored
-/// log runs on a blocking thread, so it is not inside the append. The
-/// append is async, and callgrind counts each poll as a call, so the
+/// committed state, the model stack and the memory work. The read of the
+/// stored log runs on a blocking thread, so it is not inside the append.
+/// The append is async, and callgrind counts each poll as a call, so the
 /// summary divides its cost by the ops.
-const PER_OP: [(&str, &str); 3] = [
+///
+/// The model stack is the chain of wrappers that the daemon puts around
+/// the model. The engine calls the outermost one, the fact pass of a
+/// default build. Its cost holds each rewrite of the request and the
+/// answer of the offline model at the end.
+const PER_OP: [(&str, &str); 4] = [
     ("state read", "<lg::daemon::Daemon>::op_state::{closure#0} "),
+    (
+        "model stack",
+        "<lg::facts::PassModel as autumn_harvest_agent::model::AgentModel>::chat_stream::{closure#0} ",
+    ),
     (
         "episode append",
         "<littleguy_stores::aletheia::AletheiaStores as autumn_harvest_agent::episode::EpisodeStore>::append::{closure#0} ",

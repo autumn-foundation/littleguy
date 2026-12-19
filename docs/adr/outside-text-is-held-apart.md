@@ -123,10 +123,26 @@ follows the window and clears with a new conversation.
   tag goes before ` [episodes: ...]`, beside the date of ADR
   `a-fact-ends-what-it-makes-false`, so the fact keeps its shape. Under
   `"tag"`,
-  a marked replace or remove of a clean entry is still held, the
-  same-key replace of `Superseding` too. So a tag never lets a page end
-  a true entry (ADR `a-fact-ends-what-it-makes-false`). `"off"` writes
+  a marked replace or remove of a clean entry from the `memory` tool is
+  still held, and so is a same-key fact from that tool. `"off"` writes
   as before this change. Each owner can pick.
+- **Amended 2026-12-19: under `"tag"`, a fact of the nightly pass goes in
+  with the tag.** A pass fact with the key of a clean fact, or a copy of
+  one, is a supersede (`Edit::Supersede` in the kernel). It takes the
+  place of the clean fact with the tag on, and nothing waits. Before
+  this, each such fact was held. Each memory from before `"tag"` is
+  clean, so almost every update of the pass waited for the owner. The
+  fact keeps its episodes, so the owner can still trace it, and
+  `lg memory restore` brings back the fact it ended. A page can now end
+  a clean fact through the pass under `"tag"`. That is the cost of the
+  choice; `"hold"` keeps the old guarantee.
+- **Amended 2026-12-19: one held edit waits for each entry.** Each pass
+  can hold the same change again. A new held edit takes the place of
+  each older waiting edit of the same entry: the same scope and block,
+  and the same old entry, or for an add the same text. The older edit
+  ends as `superseded`. A keep that finds its old entry gone from the
+  block ends the edit as `stale`, and says so. Before this, a keep of
+  one copy left each other copy to fail as "no entry contains".
 - **Notes keep today's rule.** `read_note` is outside text as a whole, so
   a note never marks a run as clean. A note can hold what a page said, and
   its reader is marked. The clean-up of ADR `memory-makes-room` moves

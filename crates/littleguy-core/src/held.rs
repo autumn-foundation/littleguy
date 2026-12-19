@@ -4,8 +4,9 @@
 //!
 //! A write waits only when its block is guarded and the write carries the
 //! outside mark. Under [`OutsidePolicy::Hold`], each such write waits.
-//! Under [`OutsidePolicy::Tag`], an add goes in with a tag. A replace or a
-//! remove of an entry with no tag waits, so a page never ends a true
+//! Under [`OutsidePolicy::Tag`], an add goes in with a tag. So does a fact
+//! of the nightly pass that takes the place of a fact of its key. A replace
+//! or a remove of an entry with no tag waits, so a page never ends a true
 //! entry.
 //!
 //! `formal/verus/src/held.rs` proves the kernel. Each body between the
@@ -28,6 +29,10 @@ pub enum Edit {
     Replace,
     /// An entry taken out.
     Remove,
+    /// A fact of the nightly pass that takes the place of a fact of its key,
+    /// or restates it. The fact keeps its episodes, so the owner can trace
+    /// it. Under tag it goes in with the tag.
+    Supersede,
 }
 
 /// What a write does.
@@ -62,7 +67,7 @@ pub const fn choose(
             OutsidePolicy::Off => Choice::Write,
             OutsidePolicy::Hold => Choice::Hold,
             OutsidePolicy::Tag => match edit {
-                Edit::Add => Choice::Tag,
+                Edit::Add | Edit::Supersede => Choice::Tag,
                 Edit::Replace => {
                     if old_tagged {
                         Choice::Tag

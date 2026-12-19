@@ -452,7 +452,7 @@ async fn a_held_same_key_fact_waits_as_a_replace_and_a_changed_target_fails_the_
     let stale = keep(&kit.record, store, waiting[0].id, &digest(&waiting[0]))
         .await
         .unwrap_err();
-    assert!(stale.contains("did not apply"), "{stale}");
+    assert!(stale.contains("no longer in memory"), "{stale}");
     assert_eq!(
         kit.entries("memory").await,
         vec![String::from("mark | lives in | Chile [episodes: 1:s3]")],
@@ -655,10 +655,17 @@ async fn a_keep_that_broke_before_the_commit_keeps_its_state_and_applies_later()
 #[tokio::test]
 async fn a_refused_keep_clears_its_state() {
     let kit = Kit::new();
+    for (key, text) in [("r:1:1", "black tea"), ("r:1:2", "green tea")] {
+        kit.inner
+            .apply(&scope(), add("memory", text), &EditKey::new(key))
+            .await
+            .unwrap();
+    }
+    // Two entries hold the text, so the store refuses the remove.
     let entry = hold(
         &kit,
         HeldEdit::Remove {
-            old: String::from("absent"),
+            old: String::from("tea"),
         },
     );
     let store = kit.inner.as_ref() as &dyn MemoryStore;
@@ -687,4 +694,153 @@ async fn apply_once_refuses_a_decided_row_and_applies_nothing() {
     .unwrap_err();
     assert!(decided.message().contains("decided already"), "{decided}");
     assert_eq!(kit.entries("memory").await, Vec::<String>::new());
+}
+
+/// Notes a pass over one marked episode, `1:s2`.
+fn marked_pass(kit: &Kit) {
+    kit.record.mark_episode("1:s2", true, 2).unwrap();
+    let request = ChatRequest {
+        messages: vec![ChatMessage::text(
+            ChatRole::User,
+            "<episode id=\"1:s2\">b</episode>",
+        )],
+        tools: vec![],
+        max_tokens: None,
+        temperature: None,
+        draw: None,
+    };
+    PassNote::note(kit.passes.as_ref(), &request);
+}
+
+#[tokio::test]
+async fn tag_writes_a_pass_fact_over_a_clean_one_with_the_tag() {
+    let kit = Kit::new();
+    kit.inner
+        .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    marked_pass(&kit);
+    let newer = "mark | lives in | Peru [episodes: 1:s2]";
+    let block = kit
+        .held(OutsidePolicy::Tag)
+        .apply(
+            &scope(),
+            add("memory", newer),
+            &EditKey::new("consolidate:e1:h1"),
+        )
+        .await
+        .unwrap();
+    let tagged = "mark | lives in | Peru [outside] [episodes: 1:s2]";
+    assert!(block.entries.contains(&String::from(tagged)), "{block:?}");
+    assert_eq!(
+        kit.record.held_waiting().unwrap().len(),
+        0,
+        "nothing waits for the owner"
+    );
+}
+
+#[tokio::test]
+async fn tag_still_holds_a_tool_replace_of_a_clean_entry() {
+    let kit = Kit::new();
+    kit.inner
+        .apply(
+            &scope(),
+            add("memory", "mark likes tea"),
+            &EditKey::new("r:1:1"),
+        )
+        .await
+        .unwrap();
+    kit.mark.see();
+    let replace = MemoryOp::Replace {
+        block: String::from("memory"),
+        old: String::from("mark likes tea"),
+        text: String::from("mark likes coffee"),
+    };
+    assert!(
+        kit.held(OutsidePolicy::Tag)
+            .apply(&scope(), replace, &EditKey::new("r:1:2"))
+            .await
+            .is_err()
+    );
+    assert_eq!(kit.record.held_waiting().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_newer_hold_of_the_same_entry_takes_the_place_of_the_older() {
+    let kit = Kit::new();
+    kit.inner
+        .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    marked_pass(&kit);
+    let held = kit.held(OutsidePolicy::Hold);
+    for (key, text) in [
+        (
+            "consolidate:e1:h1",
+            "mark | lives in | Peru [episodes: 1:s2]",
+        ),
+        (
+            "consolidate:e2:h1",
+            "mark | lives in | Peru [episodes: 1:s2, 1:s3]",
+        ),
+    ] {
+        held.apply(&scope(), add("memory", text), &EditKey::new(key))
+            .await
+            .unwrap();
+    }
+    let waiting = kit.record.held_waiting().unwrap();
+    assert_eq!(
+        waiting.len(),
+        1,
+        "one write waits for the entry: {waiting:?}"
+    );
+    assert_eq!(
+        waiting[0].edit.text(),
+        "mark | lives in | Peru [episodes: 1:s2, 1:s3]",
+        "the newer write waits"
+    );
+    let older = kit.record.held_entry(waiting[0].id - 1).unwrap().unwrap();
+    assert_eq!(older.state, HeldState::Superseded);
+    // A replay of the newer write under its own key changes nothing.
+    held.apply(
+        &scope(),
+        add("memory", "mark | lives in | Peru [episodes: 1:s2, 1:s3]"),
+        &EditKey::new("consolidate:e2:h1"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(kit.record.held_waiting().unwrap(), waiting);
+}
+
+#[tokio::test]
+async fn a_keep_of_an_entry_that_is_gone_drops_it_and_says_why() {
+    let kit = Kit::new();
+    kit.inner
+        .apply(&scope(), add("memory", FACT), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    let entry = hold(
+        &kit,
+        HeldEdit::Replace {
+            old: String::from(FACT),
+            text: String::from("mark | lives in | Peru [episodes: 1:s2]"),
+        },
+    );
+    let remove = MemoryOp::Remove {
+        block: String::from("memory"),
+        old: String::from(FACT),
+    };
+    kit.inner
+        .apply(&scope(), remove, &EditKey::new("r:2:1"))
+        .await
+        .unwrap();
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    let gone = keep(&kit.record, store, entry.id, &digest(&entry))
+        .await
+        .unwrap_err();
+    assert!(gone.contains("no longer in memory"), "{gone}");
+    let after = kit.record.held_entry(entry.id).unwrap().unwrap();
+    assert_eq!(after.state, HeldState::Stale);
+    assert_eq!(kit.record.held_waiting().unwrap().len(), 0);
+    assert_eq!(kit.entries("memory").await.len(), 0, "nothing went in");
 }

@@ -38,7 +38,8 @@ which wakes it. zerg also already proxies the provider calls of an agent
    `POST <url>/dm` with `service` and `user`, which answers `channel`.
    lg sends the full text. zerg splits and escapes it for its service.
 3. **The relay is one more way in.** zerg calls two hooks with the owner
-   hook token:
+   hook token. Each hook checks the token before it reads the body. The
+   two hooks are:
    - `POST /hooks/relay/message` takes `owner`, `service` and `message`
      (`id`, `channel_id`, `author_id`, `content`). It runs the message as
      a Discord or Slack message runs today, and answers once the reply
@@ -52,7 +53,9 @@ which wakes it. zerg also already proxies the provider calls of an agent
      `custom_id` and `channel_id`. It answers `{"update": text}`,
      `{"private": text}` or `{}`, and zerg shows it. It answers after an
      approved run resumed and sent its replies, so the request holds the
-     Sprite awake for that work too.
+     Sprite awake for that work too. A reply that did not go out stays in
+     the stores, and a later tick sends it. The hook answer gives the next
+     try as the next wake (ADR `a-lost-answer-goes-out-again`).
 4. **Every check stays in lg.** The sender is `slack:<user>` or
    `discord:<user>`, as before. Pairing, `allowed`, the approver and the
    message id as the op key all work as they do for a native bot. zerg

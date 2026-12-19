@@ -61,6 +61,29 @@ pub fn size(bytes: u64) -> String {
     format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
 }
 
+/// The history line of `lg memory`. Counts that the engine miscounted
+/// (issue #228) are named as such, never shown as if they were right.
+fn history_line(versions: &littleguy_stores::memory_health::Versions) -> String {
+    if !versions.miscounted {
+        return format!(
+            "history: {} node versions, {} edge versions ({} whole, {} deltas)\n",
+            versions.node_versions, versions.edge_versions, versions.anchors, versions.deltas
+        );
+    }
+    let counted = if versions.node_versions == 0 && versions.edge_versions == 0 {
+        String::from("not counted")
+    } else {
+        format!(
+            "{} node versions, {} edge versions",
+            versions.node_versions, versions.edge_versions
+        )
+    };
+    format!(
+        "history: {counted}. The engine counted a replayed version two times (issue #228), \
+         so the whole and delta counts are off. The memory still works\n"
+    )
+}
+
 /// The health as text, for `lg memory`.
 #[must_use]
 pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
@@ -74,12 +97,13 @@ pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
     for label in &health.labels {
         let _ = writeln!(out, "  {}: {}", label.label, label.nodes);
     }
-    let versions = &health.versions;
+    // Whether the graph grows (ADR `memory-is-an-entity-graph`).
     let _ = writeln!(
         out,
-        "history: {} node versions, {} edge versions ({} whole, {} deltas)",
-        versions.node_versions, versions.edge_versions, versions.anchors, versions.deltas
+        "entity graph: {} entities, {} relations",
+        health.entities, health.relations
     );
+    out.push_str(&history_line(&health.versions));
     match &health.history {
         Some(history) => {
             let _ = writeln!(
@@ -116,6 +140,12 @@ pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
     );
     let _ = writeln!(out, "open: {} ms", health.open_millis);
     let _ = writeln!(out, "{}", fill_line(&health.embedding));
+    let held = &health.held;
+    let _ = writeln!(
+        out,
+        "held writes, last 30 days: {} wait, {} kept, {} dropped, {} expired",
+        held.waiting, held.kept, held.dropped, held.expired
+    );
     for calls in &health.calls {
         let _ = writeln!(
             out,
@@ -141,14 +171,19 @@ pub fn fill_line(fill: &littleguy_stores::memory_health::Fill) -> String {
         format!("filling, {} of {} nodes", fill.done, fill.waiting)
     } else if fill.finished_ms.is_none() {
         String::from("no pass yet")
-    } else if fill.done < fill.waiting {
+    } else if fill.done + fill.skipped < fill.waiting {
         format!("{} of {} nodes, then stopped", fill.done, fill.waiting)
     } else {
         format!("done, {} nodes in the last pass", fill.done)
     };
+    let refused = match (fill.skipped, &fill.skip_error) {
+        (0, _) => String::new(),
+        (count, Some(error)) => format!("; the embedder refused {count} ({error})"),
+        (count, None) => format!("; the embedder refused {count}"),
+    };
     fill.last_error.as_ref().map_or_else(
-        || format!("vector fill: {state}"),
-        |error| format!("vector fill: {state} ({error})"),
+        || format!("vector fill: {state}{refused}"),
+        |error| format!("vector fill: {state}{refused} ({error})"),
     )
 }
 
@@ -219,6 +254,12 @@ pub async fn answer(
                         Err(error) => {
                             tracing::warn!(%error, "the memory samples do not read");
                         }
+                    }
+                    let since = jiff::Timestamp::now().as_millisecond()
+                        - littleguy_stores::held::EXPIRE_DAYS * 86_400_000;
+                    match stores.held_stats(since) {
+                        Ok(held) => health.held = held,
+                        Err(error) => tracing::warn!(%error, "the held counts do not read"),
                     }
                 }
                 Response::MemoryHealth {
@@ -309,7 +350,8 @@ pub async fn sample_forever(
     loop {
         ticker.tick().await;
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        if let Err(error) = sample_if_due(&memory, &stores, now_ms).await {
+        let sample = sample_if_due(&memory, &stores, now_ms);
+        if let Err(error) = crate::sprite_task::while_busy(sample).await {
             tracing::warn!(error = %format!("{error:#}"), "the memory sample waits for the next tick");
         }
     }
@@ -430,6 +472,38 @@ mod tests {
     }
 
     #[test]
+    fn the_history_line_names_a_miscount() {
+        use littleguy_stores::memory_health::Versions;
+        let mut versions = Versions {
+            node_versions: 73,
+            edge_versions: 4,
+            anchors: 58,
+            deltas: 20,
+            miscounted: false,
+        };
+        assert_eq!(
+            history_line(&versions),
+            "history: 73 node versions, 4 edge versions (58 whole, 20 deltas)\n"
+        );
+        // A release build of the engine counts the versions right, and the
+        // anchors and the deltas one too many (issue #228).
+        versions.miscounted = true;
+        let line = history_line(&versions);
+        assert!(
+            line.starts_with("history: 73 node versions, 4 edge versions."),
+            "{line}"
+        );
+        assert!(line.contains("issue #228"), "{line}");
+        assert!(!line.contains("58 whole"), "{line}");
+        // A debug build of the engine reads no counts at all.
+        let line = history_line(&Versions {
+            miscounted: true,
+            ..Versions::default()
+        });
+        assert!(line.starts_with("history: not counted."), "{line}");
+    }
+
+    #[test]
     fn the_fill_line_says_what_the_fill_does() {
         use littleguy_stores::memory_health::Fill;
         let mut fill = Fill::default();
@@ -450,6 +524,14 @@ mod tests {
         assert_eq!(
             fill_line(&fill),
             "vector fill: done, 900 nodes in the last pass"
+        );
+        fill.done = 899;
+        fill.skipped = 1;
+        fill.skip_error = Some(String::from("answered 400: too long"));
+        assert_eq!(
+            fill_line(&fill),
+            "vector fill: done, 899 nodes in the last pass; the embedder refused 1 \
+             (answered 400: too long)"
         );
     }
 

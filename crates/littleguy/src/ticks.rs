@@ -26,12 +26,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use autumn_harvest_agent::{
     AgentState, BoxFuture, RunInfo, Tool, ToolCall, ToolDecision, ToolEffect, ToolPolicy,
 };
+use littleguy_core::permissions::{
+    Answer, Capability, CodeAsk, PermissionsConfig, Why, classify, decide, refusal,
+};
 use littleguy_core::tick_calls::{DAY_MS, tick_verdict};
 use littleguy_stores::SqliteStores;
 
 /// The reason for a call that a tick may not make. The model reads it.
-pub const TICK_REFUSAL: &str = "no one is present on this tick, so it may only read, keep \
-     notes and change the files of its workspace. Leave this for when the owner writes";
+pub const TICK_REFUSAL: &str = refusal(Why::Unnamed);
 
 /// The reason for a named call when the log of tick calls fails. The model
 /// reads it. The call does not run, because an unknown count may be past
@@ -87,6 +89,22 @@ impl Attended {
         self.first.store(on, Ordering::SeqCst);
     }
 
+    /// Whether `run_id`, or the run that started it, is named as the run
+    /// of an op of a person. It takes no run in the first mode: the tick
+    /// rule named the run before the call ran.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "projects"),
+        expect(dead_code, reason = "only the project tools ask it")
+    )]
+    pub fn named(&self, run_id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|id| starts(id, run_id))
+    }
+
     /// Whether `run_id`, or the run that started it, is the run of an op of
     /// a person. In the first mode, it names the run first.
     #[must_use]
@@ -129,17 +147,6 @@ fn starts(named: &str, run_id: &str) -> bool {
     run_id
         .strip_prefix(named)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
-}
-
-/// Whether a tick may call `tool`: one that reads, one that changes the
-/// own state of the assistant, or one that writes only the workspace.
-#[must_use]
-pub fn tick_may_call(tool: &dyn Tool) -> bool {
-    match tool.effect() {
-        ToolEffect::ReadOnly | ToolEffect::Internal => true,
-        ToolEffect::Write => tool.uses_workspace(),
-        ToolEffect::External => false,
-    }
 }
 
 /// The tools that a tick may call beyond its workspace, each with its cap
@@ -212,44 +219,21 @@ fn spent(tool: &str, cap: u32) -> String {
     )
 }
 
-/// The tools that work in a project (ADR `coding-in-a-project`). A tick
-/// may call them only in a project with `ticks = true`.
-pub const PROJECT_TOOLS: [&str; 5] = [
-    "project_sync",
-    "project_edit",
-    "propose_branch",
-    "open_pr",
-    "project_drop",
-];
-
-/// The project tool that a tick calls only up to its cap of
-/// `[tools.tick_calls]`, even in a project with `ticks = true`.
-pub const CAPPED_PROJECT_TOOL: &str = "open_pr";
-
-/// The projects where a tick may work, for the tick rule.
+/// The projects where an unattended run may code, for the tick rule.
 #[derive(Debug, Clone, Default)]
 pub struct ProjectTicks {
-    /// Whether the config has `[projects]`. Without it, no tool is a
-    /// project tool.
-    active: bool,
     on: Vec<String>,
 }
 
-/// The reason for a project call that a tick may not make. The model
-/// reads it.
-pub const PROJECT_TICK_REFUSAL: &str = "the owner has not let ticks work in this project. \
-     Leave it for when the owner writes, or ask the owner to turn on ticks for it";
-
 impl ProjectTicks {
-    /// The projects of `config` with `ticks = true`.
+    /// The projects of `config` with `unattended = true`.
     #[must_use]
     pub fn of(config: &littleguy_core::ProjectsConfig) -> Self {
         Self {
-            active: true,
             on: config
                 .projects
                 .iter()
-                .filter(|p| p.ticks)
+                .filter(|p| p.unattended)
                 .map(|p| p.name.clone())
                 .collect(),
         }
@@ -261,33 +245,39 @@ impl ProjectTicks {
         config.projects.as_ref().map(Self::of).unwrap_or_default()
     }
 
-    /// Whether a tick may call `tool` with `arguments`. `None` when the
-    /// tool is not a project tool, so the other tick rules decide.
+    /// Whether any project is on. A code call names no project, and code
+    /// is what a project build needs.
     #[must_use]
-    pub fn allows(&self, tool: &str, arguments: &serde_json::Value) -> Option<bool> {
-        if !self.active || !PROJECT_TOOLS.contains(&tool) {
-            return None;
-        }
+    pub const fn any(&self) -> bool {
+        !self.on.is_empty()
+    }
+
+    /// Whether the project that `arguments` name is on.
+    #[must_use]
+    pub fn names_one_on(&self, arguments: &serde_json::Value) -> bool {
         let project = arguments.get("project").and_then(serde_json::Value::as_str);
-        Some(project.is_some_and(|name| self.on.iter().any(|on| on == name)))
+        project.is_some_and(|name| self.on.iter().any(|on| on == name))
     }
 }
 
-/// A policy that gives a tick the workspace and nothing more. `inner`
-/// decides each call of an attended run, and each call that a tick may
-/// make, so a flow rule still holds it. With `calls`, a tick may also call
-/// each named tool up to its cap.
+/// The unattended column of the permission table (ADR
+/// `one-permission-model`). `inner` decides each call of an attended run,
+/// and each unattended call that the table lets through, so the colleague
+/// mark and the flow rules still hold. A tool that the owner capped runs
+/// up to its cap.
 #[derive(Debug)]
 pub struct TickRuns {
     inner: Arc<dyn ToolPolicy>,
     attended: Arc<Attended>,
     calls: Option<TickCalls>,
+    grants: PermissionsConfig,
     projects: ProjectTicks,
+    preapproved: Arc<crate::guard::Preapproved>,
 }
 
 impl TickRuns {
-    /// `inner`, with the tick rule for each run that `attended` does not
-    /// name, and the named tools of `calls`.
+    /// `inner`, with the unattended column for each run that `attended`
+    /// does not name, and the caps of `calls`.
     #[must_use]
     pub fn new(
         inner: Arc<dyn ToolPolicy>,
@@ -298,15 +288,81 @@ impl TickRuns {
             inner,
             attended,
             calls,
+            grants: PermissionsConfig::default(),
             projects: ProjectTicks::default(),
+            preapproved: Arc::default(),
         }
     }
 
-    /// The rule with the projects where a tick may work.
+    /// The rule with the cell that tells the approval gate which code calls
+    /// an unattended grant approved ahead of time.
+    #[must_use]
+    pub fn with_preapproved(mut self, preapproved: Arc<crate::guard::Preapproved>) -> Self {
+        self.preapproved = preapproved;
+        self
+    }
+
+    /// `inner` decides `call`. A code call that an unattended grant
+    /// covers is approved ahead of time: the gate skips the sandbox
+    /// question for it, and nothing else. No one would answer a wait, but
+    /// the colleague mark and the flow rules still hold.
+    async fn inner_decides(
+        &self,
+        call: &ToolCall,
+        tool: Option<&dyn Tool>,
+        info: &RunInfo,
+        preapproved: bool,
+    ) -> ToolDecision {
+        if !preapproved {
+            return self.inner.decide(call, tool, info).await;
+        }
+        let run = info.run_id.as_str();
+        self.preapproved.grant(run, &call.id);
+        let decision = self.inner.decide(call, tool, info).await;
+        self.preapproved.clear(run, &call.id);
+        decision
+    }
+
+    /// The rule with the grants of `[permissions]`.
+    #[must_use]
+    pub fn with_grants(mut self, grants: PermissionsConfig) -> Self {
+        self.grants = grants;
+        self
+    }
+
+    /// The rule with the projects where an unattended run may code.
     #[must_use]
     pub fn with_projects(mut self, projects: ProjectTicks) -> Self {
         self.projects = projects;
         self
+    }
+
+    /// The cell of the table for `call` of `tool` on an unattended run.
+    fn cell(&self, tool: &dyn Tool, call: &ToolCall) -> (Capability, Answer, Why) {
+        let effect = tool.effect();
+        let capability = classify(tool.name(), effect, tool.uses_workspace());
+        let mut grants = self.grants.grants(tool.name());
+        grants.contained = matches!(effect, ToolEffect::ReadOnly | ToolEffect::Internal);
+        grants.project = match capability {
+            // A code call that names a project runs in that project (ADR
+            // `a-project-runs-on-its-own-sprite`), so it needs its switch.
+            Capability::Code if call.arguments.get("project").is_some() => {
+                // The grant of code outside a project does not reach the
+                // project Sprite of a project that is off.
+                grants.code = false;
+                self.projects.names_one_on(&call.arguments)
+            }
+            Capability::Code => self.projects.any(),
+            Capability::Project | Capability::PullRequest => {
+                self.projects.names_one_on(&call.arguments)
+            }
+            _ => false,
+        };
+        // The approval gate keeps the attended rule of code. The table
+        // only decides whether the call may run at all.
+        grants.code_ask = CodeAsk::Never;
+        let (answer, why) = decide(capability, false, grants);
+        (capability, answer, why)
     }
 }
 
@@ -323,26 +379,22 @@ impl ToolPolicy for TickRuns {
             let Some(known) = tool else {
                 return self.inner.decide(call, tool, info).await;
             };
+            if self.attended.holds(info.run_id.as_str()) {
+                return self.inner.decide(call, tool, info).await;
+            }
             let refuse = |reason: String| ToolDecision::Deny { reason };
-            match self.projects.allows(known.name(), &call.arguments) {
-                Some(_) if self.attended.holds(info.run_id.as_str()) => {
-                    return self.inner.decide(call, tool, info).await;
+            let (capability, answer, why) = self.cell(known, call);
+            let preapproved =
+                capability == Capability::Code && matches!(why, Why::ProjectOn | Why::CodeOn);
+            match answer {
+                Answer::Deny => return refuse(String::from(refusal(why))),
+                Answer::Allow | Answer::Ask | Answer::AskAfterOutside => {
+                    return self.inner_decides(call, tool, info, preapproved).await;
                 }
-                Some(false) => return refuse(String::from(PROJECT_TICK_REFUSAL)),
-                // The owner let ticks work here. Only a draft PR counts
-                // against a cap.
-                Some(true) if known.name() != CAPPED_PROJECT_TOOL => {
-                    return self.inner.decide(call, tool, info).await;
-                }
-                Some(true) => {}
-                None => {
-                    if tick_may_call(known) || self.attended.holds(info.run_id.as_str()) {
-                        return self.inner.decide(call, tool, info).await;
-                    }
-                }
+                Answer::Capped => {}
             }
             let Some(calls) = &self.calls else {
-                return refuse(String::from(TICK_REFUSAL));
+                return refuse(String::from(TICK_COUNT_FAILED));
             };
             let now = jiff::Timestamp::now().as_millisecond();
             let id = match calls.take(known.name(), now) {
@@ -354,7 +406,7 @@ impl ToolPolicy for TickRuns {
                     return refuse(String::from(TICK_COUNT_FAILED));
                 }
             };
-            let decision = self.inner.decide(call, tool, info).await;
+            let decision = self.inner_decides(call, tool, info, preapproved).await;
             // A call that a later rule refused does not run, so it does not
             // count.
             if matches!(decision, ToolDecision::Deny { .. }) {
@@ -391,6 +443,7 @@ mod tests {
             steps_used: 0,
             max_steps: 8,
             usage: TokenUsage::default(),
+            unattended: false,
         }
     }
 
@@ -403,50 +456,76 @@ mod tests {
         policy.decide(&call, Some(tool.as_ref()), &info(run)).await
     }
 
+    /// The tick rule with the grants that the tests of a tick that writes
+    /// assume: the workspace, and each capped tool named.
+    fn tick_runs(
+        inner: Arc<dyn ToolPolicy>,
+        attended: Arc<Attended>,
+        calls: Option<TickCalls>,
+    ) -> TickRuns {
+        let caps = calls.as_ref().map(|c| c.caps.clone()).unwrap_or_default();
+        TickRuns::new(inner, attended, calls).with_grants(PermissionsConfig {
+            workspace: true,
+            code: false,
+            tools: caps.keys().cloned().collect(),
+            caps,
+        })
+    }
+
     fn denied(decision: &ToolDecision) -> bool {
         matches!(decision, ToolDecision::Deny { reason } if reason == TICK_REFUSAL)
     }
 
-    #[test]
-    fn a_tick_may_read_keep_notes_and_write_its_workspace() {
-        assert!(tick_may_call(
-            tool("read_file", ToolEffect::ReadOnly, true).as_ref()
-        ));
-        assert!(tick_may_call(
-            tool("web_fetch", ToolEffect::ReadOnly, false).as_ref()
-        ));
-        assert!(tick_may_call(
-            tool("write_note", ToolEffect::Internal, false).as_ref()
-        ));
-        assert!(tick_may_call(
-            tool("write_file", ToolEffect::Write, true).as_ref()
-        ));
-        assert!(tick_may_call(
-            tool("delete_file", ToolEffect::Write, true).as_ref()
-        ));
+    #[tokio::test]
+    async fn a_tick_may_read_keep_notes_and_write_its_workspace() {
+        let policy = tick_runs(Arc::new(AllowAll), Arc::new(Attended::default()), None);
+        for (name, effect, workspace) in [
+            ("read_file", ToolEffect::ReadOnly, true),
+            ("web_fetch", ToolEffect::ReadOnly, false),
+            ("note", ToolEffect::Internal, false),
+            ("write_file", ToolEffect::Write, true),
+            ("delete_file", ToolEffect::Write, true),
+        ] {
+            let tool = tool(name, effect, workspace);
+            assert_eq!(
+                decide(&policy, &tool, "r:s1").await,
+                ToolDecision::Allow,
+                "{name}"
+            );
+        }
     }
 
-    #[test]
-    fn a_tick_may_not_write_outside_or_act_outside() {
-        // A mail draft or a calendar event is a write that leaves the
-        // workspace.
-        assert!(!tick_may_call(
-            tool("mail_draft", ToolEffect::Write, false).as_ref()
-        ));
-        assert!(!tick_may_call(
-            tool("api_send", ToolEffect::External, false).as_ref()
-        ));
-        // A tool that acts outside never runs on a tick, also when it reads
-        // the workspace too.
-        assert!(!tick_may_call(
-            tool("publish", ToolEffect::External, true).as_ref()
+    #[tokio::test]
+    async fn a_tick_may_not_write_outside_or_act_outside() {
+        let policy = tick_runs(Arc::new(AllowAll), Arc::new(Attended::default()), None);
+        // A mail draft is a write that leaves the workspace. A tool that
+        // acts outside never runs unnamed, also when it reads the
+        // workspace too.
+        for (name, effect, workspace) in [
+            ("mail_draft", ToolEffect::Write, false),
+            ("api_send", ToolEffect::External, false),
+            ("publish", ToolEffect::External, true),
+        ] {
+            let tool = tool(name, effect, workspace);
+            assert!(denied(&decide(&policy, &tool, "r:s1").await), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_workspace_is_a_grant_of_its_own() {
+        let policy = TickRuns::new(Arc::new(AllowAll), Arc::new(Attended::default()), None)
+            .with_projects(projects());
+        let write = tool("write_file", ToolEffect::Write, true);
+        assert!(matches!(
+            decide(&policy, &write, "r:s1").await,
+            ToolDecision::Deny { reason } if reason == refusal(Why::WorkspaceOff)
         ));
     }
 
     #[tokio::test]
     async fn a_run_that_no_one_named_gets_the_tick_rules() {
         let attended = Arc::new(Attended::default());
-        let policy = TickRuns::new(Arc::new(AllowAll), Arc::clone(&attended), None);
+        let policy = tick_runs(Arc::new(AllowAll), Arc::clone(&attended), None);
         let write = tool("write_file", ToolEffect::Write, true);
         let draft = tool("mail_draft", ToolEffect::Write, false);
         let send = tool("api_send", ToolEffect::External, false);
@@ -458,7 +537,7 @@ mod tests {
     #[tokio::test]
     async fn the_run_of_an_op_and_its_children_keep_every_tool() {
         let attended = Arc::new(Attended::default());
-        let policy = TickRuns::new(Arc::new(AllowAll), Arc::clone(&attended), None);
+        let policy = tick_runs(Arc::new(AllowAll), Arc::clone(&attended), None);
         let send = tool("api_send", ToolEffect::External, false);
         attended.name("r:s4");
         assert_eq!(decide(&policy, &send, "r:s4").await, ToolDecision::Allow);
@@ -474,7 +553,7 @@ mod tests {
     #[tokio::test]
     async fn the_first_mode_names_the_first_run_that_asks() {
         let attended = Arc::new(Attended::default());
-        let policy = TickRuns::new(Arc::new(AllowAll), Arc::clone(&attended), None);
+        let policy = tick_runs(Arc::new(AllowAll), Arc::clone(&attended), None);
         let send = tool("api_send", ToolEffect::External, false);
         attended.first(true);
         assert_eq!(decide(&policy, &send, "r:s0").await, ToolDecision::Allow);
@@ -488,7 +567,7 @@ mod tests {
     #[tokio::test]
     async fn the_first_mode_waits_for_a_call_that_needs_it() {
         let attended = Arc::new(Attended::default());
-        let policy = TickRuns::new(Arc::new(AllowAll), Arc::clone(&attended), None);
+        let policy = tick_runs(Arc::new(AllowAll), Arc::clone(&attended), None);
         let read = tool("read_file", ToolEffect::ReadOnly, true);
         let send = tool("api_send", ToolEffect::External, false);
         attended.first(true);
@@ -502,7 +581,7 @@ mod tests {
         let attended = Arc::new(Attended::default());
         let deny =
             ToolRules::only_effects(&std::collections::BTreeSet::from([ToolEffect::ReadOnly]));
-        let policy = TickRuns::new(Arc::new(deny), attended, None);
+        let policy = tick_runs(Arc::new(deny), attended, None);
         let write = tool("write_file", ToolEffect::Write, true);
         assert!(matches!(
             decide(&policy, &write, "r:s1").await,
@@ -521,7 +600,7 @@ mod tests {
 
     fn named_policy(inner: Arc<dyn ToolPolicy>, caps: &[(&str, u32)]) -> TickRuns {
         let (calls, _) = named(caps);
-        TickRuns::new(inner, Arc::new(Attended::default()), Some(calls))
+        tick_runs(inner, Arc::new(Attended::default()), Some(calls))
     }
 
     async fn decide_in(
@@ -538,19 +617,26 @@ mod tests {
         policy.decide(&call, Some(tool.as_ref()), &info(run)).await
     }
 
-    fn with_projects(policy: TickRuns) -> TickRuns {
-        let project = |name: &str, ticks: bool| littleguy_core::Project {
+    fn projects() -> ProjectTicks {
+        let project = |name: &str, unattended: bool| littleguy_core::Project {
             name: name.to_owned(),
             integration: String::from("github"),
             repo: String::from("acme/app"),
             base: String::from("main"),
-            ticks,
+            unattended,
+            sprite: false,
         };
-        policy.with_projects(ProjectTicks::of(&littleguy_core::ProjectsConfig {
+        ProjectTicks::of(&littleguy_core::ProjectsConfig {
+            mutants: littleguy_core::MutantsConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example/git"),
+            tools: littleguy_core::ProjectTools::Typed,
             projects: vec![project("on", true), project("off", false)],
-        }))
+        })
+    }
+
+    fn with_projects(policy: TickRuns) -> TickRuns {
+        policy.with_projects(projects())
     }
 
     #[tokio::test]
@@ -561,12 +647,16 @@ mod tests {
             Arc::clone(&attended),
             None,
         ));
-        let refused = |d: &ToolDecision| matches!(d, ToolDecision::Deny { reason } if reason == PROJECT_TICK_REFUSAL);
+        let refused = |d: &ToolDecision| matches!(d, ToolDecision::Deny { reason } if reason == refusal(Why::ProjectOff));
         for (name, effect) in [
             ("project_sync", ToolEffect::Write),
             ("project_edit", ToolEffect::Write),
             ("propose_branch", ToolEffect::External),
             ("project_drop", ToolEffect::Write),
+            // The writes of a project Sprite, and code that names a
+            // project (ADR `a-project-runs-on-its-own-sprite`).
+            ("project_checkpoint", ToolEffect::Write),
+            ("project_restore", ToolEffect::Write),
         ] {
             let tool = tool(name, effect, false);
             assert_eq!(
@@ -590,21 +680,45 @@ mod tests {
             decide_in(&policy, &read, "r:s1", "off").await,
             ToolDecision::Allow
         );
+        let list = tool("project_checkpoints", ToolEffect::ReadOnly, false);
+        assert_eq!(
+            decide_in(&policy, &list, "r:s1", "off").await,
+            ToolDecision::Allow
+        );
+        // Code that names a project needs that project on. Code that names
+        // none needs only one project on.
+        let code = tool("run_code", ToolEffect::External, false);
+        assert_eq!(
+            decide_in(&policy, &code, "r:s1", "on").await,
+            ToolDecision::Allow
+        );
+        assert!(matches!(
+            decide_in(&policy, &code, "r:s1", "off").await,
+            ToolDecision::Deny { .. }
+        ));
+        assert_eq!(decide(&policy, &code, "r:s1").await, ToolDecision::Allow);
     }
 
     #[tokio::test]
     async fn a_tick_opens_a_draft_only_under_its_cap_in_a_project_turned_on() {
         let open = tool("open_pr", ToolEffect::External, false);
+        // Caps are off unless the owner sets one (ADR
+        // `one-permission-model`).
         let uncapped = with_projects(TickRuns::new(
             Arc::new(AllowAll),
             Arc::new(Attended::default()),
             None,
         ));
-        assert!(denied(&decide_in(&uncapped, &open, "r:s1", "on").await));
+        for run in ["r:s1", "r:s2", "r:s3", "r:s4", "r:s5"] {
+            assert_eq!(
+                decide_in(&uncapped, &open, run, "on").await,
+                ToolDecision::Allow
+            );
+        }
         let capped = with_projects(named_policy(Arc::new(AllowAll), &[("open_pr", 1)]));
         assert!(matches!(
             decide_in(&capped, &open, "r:s1", "off").await,
-            ToolDecision::Deny { reason } if reason == PROJECT_TICK_REFUSAL
+            ToolDecision::Deny { reason } if reason == refusal(Why::ProjectOff)
         ));
         assert_eq!(
             decide_in(&capped, &open, "r:s1", "on").await,
@@ -616,14 +730,128 @@ mod tests {
         ));
     }
 
+    /// The acceptance test of Mark, through the approval gate that asks for
+    /// each code call: a heartbeat in a project that is on syncs, edits,
+    /// builds, pushes and opens a draft, with no other key and no cap.
     #[tokio::test]
-    async fn without_projects_no_tool_is_a_project_tool() {
-        let policy = named_policy(Arc::new(AllowAll), &[("open_pr", 1)]);
-        let open = tool("open_pr", ToolEffect::External, false);
+    async fn a_heartbeat_codes_end_to_end_in_a_project_that_is_on() {
+        let (gate, preapproved, _) = gate_with(crate::guard::Code::Always);
+        let policy = TickRuns::new(Arc::new(gate), Arc::new(Attended::default()), None)
+            .with_projects(projects())
+            .with_preapproved(Arc::clone(&preapproved));
+        for (name, effect) in [
+            ("project_sync", ToolEffect::Write),
+            ("project_edit", ToolEffect::Write),
+            ("run_code", ToolEffect::External),
+            ("propose_branch", ToolEffect::External),
+            ("open_pr", ToolEffect::External),
+        ] {
+            let tool = tool(name, effect, false);
+            assert_eq!(
+                decide_in(&policy, &tool, "r:s1", "on").await,
+                ToolDecision::Allow,
+                "{name}"
+            );
+        }
+        // The approval ahead of time ends with the call.
+        assert!(!preapproved.holds("r:s1", "c-run_code"));
+        // An attended code call still asks, as `approve = "always"` says.
+        let attended = Arc::new(Attended::default());
+        attended.name("r:op");
+        let (gate, preapproved, _) = gate_with(crate::guard::Code::Always);
+        let policy = TickRuns::new(Arc::new(gate), attended, None)
+            .with_projects(projects())
+            .with_preapproved(preapproved);
+        let code = tool("run_code", ToolEffect::External, false);
+        assert!(matches!(
+            decide_in(&policy, &code, "r:op", "on").await,
+            ToolDecision::RequireApproval { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_grant_holds_only_for_the_call_of_its_own_run() {
+        // A provider can use one call id in two runs at the same time.
+        let (gate, preapproved, _) = gate_with(crate::guard::Code::Always);
+        preapproved.grant("r:s1", "c-run_code");
+        let code = tool("run_code", ToolEffect::External, false);
+        let call = ToolCall {
+            id: String::from("c-run_code"),
+            name: String::from("run_code"),
+            arguments: json!({"project": "on"}),
+        };
+        assert!(matches!(
+            gate.decide(&call, Some(code.as_ref()), &info("r:op")).await,
+            ToolDecision::RequireApproval { .. }
+        ));
         assert_eq!(
-            decide_in(&policy, &open, "r:s1", "x").await,
+            gate.decide(&call, Some(code.as_ref()), &info("r:s1")).await,
             ToolDecision::Allow
         );
+    }
+
+    /// A gate that asks for code as `code` says, with its cells.
+    fn gate_with(
+        code: crate::guard::Code,
+    ) -> (
+        crate::guard::ApprovalGate,
+        Arc<crate::guard::Preapproved>,
+        Arc<crate::guard::Colleague>,
+    ) {
+        let preapproved = Arc::new(crate::guard::Preapproved::default());
+        let colleague = Arc::new(crate::guard::Colleague::default());
+        let gate = crate::guard::ApprovalGate::new(code, crate::guard::Always::default())
+            .with_colleague(Arc::clone(&colleague))
+            .with_preapproved(Arc::clone(&preapproved));
+        (gate, preapproved, colleague)
+    }
+
+    #[tokio::test]
+    async fn a_grant_answers_the_sandbox_question_but_not_a_colleague() {
+        let (gate, preapproved, colleague) = gate_with(crate::guard::Code::Always);
+        colleague.see();
+        let policy = TickRuns::new(Arc::new(gate), Arc::new(Attended::default()), None)
+            .with_projects(projects())
+            .with_preapproved(preapproved);
+        let code = tool("run_code", ToolEffect::External, false);
+        assert_eq!(
+            decide_in(&policy, &code, "r:s1", "on").await,
+            ToolDecision::RequireApproval {
+                reason: String::from(crate::guard::COLLEAGUE_REASON)
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_owner_cap_on_code_holds_on_a_project_that_is_on() {
+        let (calls, _) = named(&[("run_code", 1)]);
+        let (gate, preapproved, _) = gate_with(crate::guard::Code::Always);
+        let mut grants = PermissionsConfig::default();
+        grants.tools.insert(String::from("run_code"));
+        grants.caps.insert(String::from("run_code"), 1);
+        let policy = TickRuns::new(Arc::new(gate), Arc::new(Attended::default()), Some(calls))
+            .with_grants(grants)
+            .with_projects(projects())
+            .with_preapproved(preapproved);
+        let code = tool("run_code", ToolEffect::External, false);
+        assert_eq!(
+            decide_in(&policy, &code, "r:s1", "on").await,
+            ToolDecision::Allow
+        );
+        assert!(matches!(
+            decide_in(&policy, &code, "r:s1", "on").await,
+            ToolDecision::Deny { reason } if reason.contains("cap")
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_draft_needs_a_project_that_is_on() {
+        let policy = named_policy(Arc::new(AllowAll), &[("open_pr", 1)]);
+        let open = tool("open_pr", ToolEffect::External, false);
+        assert!(matches!(
+            decide_in(&policy, &open, "r:s1", "x").await,
+            ToolDecision::Deny { reason } if reason == refusal(Why::ProjectOff)
+        ));
     }
 
     #[test]
@@ -657,7 +885,7 @@ mod tests {
     #[tokio::test]
     async fn a_plain_call_takes_no_place_under_a_cap() {
         let (calls, log) = named(&[("read_file", 1), ("fleet__fleet_chat", 1)]);
-        let policy = TickRuns::new(
+        let policy = tick_runs(
             Arc::new(AllowAll),
             Arc::new(Attended::default()),
             Some(calls),
@@ -678,7 +906,7 @@ mod tests {
     async fn an_attended_run_takes_no_place_under_a_cap() {
         let (calls, _) = named(&[("fleet__fleet_chat", 1)]);
         let attended = Arc::new(Attended::default());
-        let policy = TickRuns::new(Arc::new(AllowAll), Arc::clone(&attended), Some(calls));
+        let policy = tick_runs(Arc::new(AllowAll), Arc::clone(&attended), Some(calls));
         let chat = tool("fleet__fleet_chat", ToolEffect::External, false);
         attended.name("r:s1");
         for _ in 0..3 {
@@ -697,7 +925,7 @@ mod tests {
         let deny =
             ToolRules::only_effects(&std::collections::BTreeSet::from([ToolEffect::ReadOnly]));
         let (calls, log) = named(&[("fleet__fleet_chat", 1)]);
-        let policy = TickRuns::new(Arc::new(deny), Arc::new(Attended::default()), Some(calls));
+        let policy = tick_runs(Arc::new(deny), Arc::new(Attended::default()), Some(calls));
         let chat = tool("fleet__fleet_chat", ToolEffect::External, false);
         for run in ["r:s1", "r:s2"] {
             assert!(matches!(
@@ -715,7 +943,7 @@ mod tests {
     #[tokio::test]
     async fn the_cap_holds_across_a_new_policy_on_the_same_log() {
         let (calls, log) = named(&[("fleet__fleet_chat", 1)]);
-        let first = TickRuns::new(
+        let first = tick_runs(
             Arc::new(AllowAll),
             Arc::new(Attended::default()),
             Some(calls),
@@ -724,7 +952,7 @@ mod tests {
         assert_eq!(decide(&first, &chat, "r:s1").await, ToolDecision::Allow);
         // A reload builds a new policy on the same store.
         let caps = BTreeMap::from([(String::from("fleet__fleet_chat"), 1)]);
-        let again = TickRuns::new(
+        let again = tick_runs(
             Arc::new(AllowAll),
             Arc::new(Attended::default()),
             TickCalls::new(&caps, log),

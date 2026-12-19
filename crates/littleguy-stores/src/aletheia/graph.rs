@@ -39,6 +39,9 @@ pub const IDEA: &str = "Idea";
 pub const GOAL: &str = "Goal";
 /// The label of one version of one accepted skill (ADR 0050).
 pub const SKILL: &str = "Skill";
+/// The label of one version of one catalog tool, its name and its
+/// description (ADR `catalogs-search-by-meaning`).
+pub const TOOL: &str = "Tool";
 /// The label of one version of one accepted script of `memory.db`
 /// (ADR 0050).
 pub const SCRIPT: &str = "Script";
@@ -49,18 +52,45 @@ pub const FINDING: &str = "Finding";
 pub const PAGE: &str = "Page";
 /// The label of the one node that describes the directory.
 pub const META: &str = "Meta";
+/// The label of one thing that facts name: a person, a project, a place
+/// (ADR `memory-is-an-entity-graph`).
+pub const ENTITY: &str = "Entity";
 
 /// The label of the edge from a new version to the version it replaces.
 pub const REPLACES: &str = "REPLACES";
 /// The label of the edge from a fact to the episode of the run that wrote
 /// it, and from a finding to the page it read.
 pub const FROM: &str = "FROM";
+/// A finding that contradicts another finding of the same sweep (ADR
+/// `a-finding-quotes-its-source`). The judge names the pair. It never
+/// picks a winner.
+pub const CONTRADICTS: &str = "CONTRADICTS";
 /// The label of the edge from an episode to the next episode of its scope.
 pub const NEXT: &str = "NEXT";
+/// The label of the edge from a new fact to an older entry that the new
+/// fact made false (ADR `a-fact-ends-what-it-makes-false`).
+pub const ENDS: &str = "ENDS";
+
+/// The edge from a fact to the entity that it is about.
+pub const SUBJECT: &str = "SUBJECT";
+/// The edge from a fact to each entity that it relates its subject to.
+#[cfg(feature = "entity-graph")]
+pub const OBJECT: &str = "OBJECT";
+/// The edge from an episode to an entity that its text names.
+#[cfg(feature = "entity-graph")]
+pub const MENTIONS: &str = "MENTIONS";
+/// The edge from an entity to another name of the same thing. Only the
+/// owner writes it.
+#[cfg(feature = "entity-graph")]
+pub const SAME_AS: &str = "SAME_AS";
 
 /// The property of the `Meta` node that records the edge layout of the
 /// directory.
 pub const EDGES: &str = "edges";
+
+/// The property of the `Meta` node that records that the episodes of the
+/// directory link their mentions.
+pub const ENTITIES: &str = "entities";
 
 /// The property that carries the embedding of a fact, an episode or a
 /// note.
@@ -92,6 +122,9 @@ pub trait Reads {
     -> Result<Vec<u64>, AletheiaDbError>;
     /// The current edges `label` out of the node `id`.
     fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError>;
+    /// The current edges `label` into the node `id`.
+    #[cfg(feature = "entity-graph")]
+    fn inward(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError>;
 }
 
 impl Reads for WriteTx<'_> {
@@ -111,6 +144,11 @@ impl Reads for WriteTx<'_> {
     fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
         self.outgoing(id, Some(label))
     }
+
+    #[cfg(feature = "entity-graph")]
+    fn inward(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
+        self.incoming(id, Some(label))
+    }
 }
 
 impl Reads for ReadTx<'_> {
@@ -129,6 +167,11 @@ impl Reads for ReadTx<'_> {
 
     fn out(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
         self.outgoing(id, Some(label))
+    }
+
+    #[cfg(feature = "entity-graph")]
+    fn inward(&self, id: u64, label: &str) -> Result<Vec<EdgeView>, AletheiaDbError> {
+        self.incoming(id, Some(label))
     }
 }
 
@@ -154,6 +197,30 @@ pub fn find_all(
         .into_iter()
         .map(|id| tx.node(id))
         .collect()
+}
+
+/// The 64-bit FNV-1a hash. It is stable across builds, so a journal keeps
+/// its meaning after an upgrade.
+pub struct Fnv(u64);
+
+impl Fnv {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    /// Adds `part`, then a separator, so two parts never read as one.
+    pub fn add(&mut self, part: &str) {
+        for byte in part.bytes().chain(std::iter::once(0x1f)) {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    #[must_use]
+    pub const fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 /// The properties of a new node: `kind`, `scope`, then `more`.

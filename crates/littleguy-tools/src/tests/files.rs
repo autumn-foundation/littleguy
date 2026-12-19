@@ -349,6 +349,13 @@ async fn grep_files_finds_each_matching_line_with_its_path_and_number() {
     assert_eq!(found["matches"].as_array().unwrap().len(), 1);
     assert_eq!(found["more"], true);
 
+    // The first file fills the limit. The second matches only without its trailing newline.
+    let anchored = grep
+        .execute(json!({"pattern": "^fn begin|^pub .+$", "limit": 1}), &call)
+        .await
+        .unwrap();
+    assert_eq!(anchored["more"], true);
+
     // A pattern as plain text, and a bad one.
     let found = grep
         .execute(json!({"pattern": "begin_turn()", "literal": true}), &call)

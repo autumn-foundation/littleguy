@@ -12,7 +12,7 @@ use autumn_harvest_agent::{
     AgentModel, ChatMessage, ChatRequest, ChatRole, ContentPart, ErrorKind, StopReason,
 };
 use littleguy_core::embed::Embedder;
-use littleguy_models::{ClaudeModel, OpenAiEmbedder, OpenAiModel, Provider};
+use littleguy_models::{CacheTtl, ClaudeModel, OpenAiEmbedder, OpenAiModel, Provider};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -182,13 +182,120 @@ async fn a_reply_comes_back_and_its_thinking_block_is_replayed() -> TestResult {
     assert_eq!(head.header("x-api-key").as_deref(), Some("sk-test"));
     assert!(head.header("anthropic-version").is_some());
     assert_eq!(head.body["model"], "claude-opus-5-5");
-    assert_eq!(head.body["system"], "You are littleguy.");
+    assert_eq!(head.body["system"][0]["text"], "You are littleguy.");
     // The second request sends the first turn back with its thinking block.
     let replayed = &requests[1].body["messages"][1];
     assert_eq!(replayed["role"], "assistant");
     assert_eq!(replayed["content"][0]["type"], "thinking");
     assert_eq!(replayed["content"][0]["signature"], "sig-1");
     assert_eq!(replayed["content"][1]["text"], "hello");
+    // The first ask is one-shot and carries no mark on the conversation.
+    // The second one marks the opening of each message for the hour, and
+    // its last block carries a mark, so the top level carries none.
+    assert!(head.body.get("cache_control").is_none());
+    let hour = json!({"type": "ephemeral", "ttl": "1h"});
+    let next = &requests[1].body;
+    assert_eq!(next["messages"][0]["content"][0]["cache_control"], hour);
+    assert_eq!(next["messages"][2]["content"][0]["cache_control"], hour);
+    assert!(next.get("cache_control").is_none());
+    Ok(())
+}
+
+/// A turn directory that cannot be written costs the restart its replay,
+/// not the paid call (ADR `the-turn-key-binds-tools-and-model`).
+#[tokio::test]
+async fn a_turn_dir_that_cannot_be_written_does_not_fail_the_chat() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &answer("hello")),
+        Canned::json(200, &answer("again")),
+    ])
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("a-file");
+    std::fs::write(&file, b"x")?;
+    let model = ClaudeModel::new("sk-test")
+        .endpoint(endpoint)
+        .turn_dir(file.join("turns"));
+    let first = model.chat(&ask("hi")).await?;
+    assert_eq!(first.content, vec![ContentPart::Text("hello".into())]);
+    let mut next = ask("hi");
+    next.messages
+        .push(ChatMessage::text(ChatRole::Assistant, "hello"));
+    next.messages
+        .push(ChatMessage::text(ChatRole::User, "more"));
+    model.chat(&next).await?;
+    // The memory still replays the thinking block.
+    let replayed = &seen(&log)?[1].body["messages"][1];
+    assert_eq!(replayed["content"][0]["signature"], "sig-1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_keeps_tier_0_for_an_hour_unless_told_five_minutes() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &answer("one")),
+        Canned::json(200, &answer("two")),
+    ])
+    .await?;
+    let hour = ClaudeModel::new("sk-test").endpoint(endpoint.clone());
+    hour.chat(&ask("hi")).await?;
+    let five = ClaudeModel::new("sk-test")
+        .endpoint(endpoint)
+        .prefix_ttl(CacheTtl::FiveMinutes);
+    five.chat(&ask("hi")).await?;
+    let requests = seen(&log)?;
+    assert_eq!(
+        requests[0].body["system"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(
+        requests[1].body["system"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    // One question with no tools is one-shot: nothing reads a mark on the
+    // conversation, so it carries none.
+    for request in &requests {
+        assert!(request.body.get("cache_control").is_none());
+        assert!(
+            request.body["messages"][0]["content"][0]
+                .get("cache_control")
+                .is_none()
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_on_openrouter_keeps_tier_0_for_the_ttl_it_is_given() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &completion("one")),
+        Canned::json(200, &completion("two")),
+    ])
+    .await?;
+    let base = endpoint.trim_end_matches("/messages").to_owned();
+    let claude = "anthropic/claude-opus-5-5";
+    OpenAiModel::new(Provider::OpenRouter, "sk-or", claude)
+        .base_url(base.clone())
+        .chat(&ask("hi"))
+        .await?;
+    OpenAiModel::new(Provider::OpenRouter, "sk-or", claude)
+        .base_url(base)
+        .prefix_ttl(CacheTtl::FiveMinutes)
+        .chat(&ask("hi"))
+        .await?;
+    let requests = seen(&log)?;
+    assert_eq!(
+        requests[0].body["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral", "ttl": "1h"})
+    );
+    assert_eq!(
+        requests[1].body["messages"][0]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    // A one-shot ask carries no mark on the conversation.
+    for request in &requests {
+        assert!(request.body.get("cache_control").is_none());
+    }
     Ok(())
 }
 
@@ -288,6 +395,56 @@ async fn a_stream_passes_each_text_delta_and_returns_the_message() -> TestResult
     Ok(())
 }
 
+/// A plain answer with the id `id` and the text `text`.
+fn answer_with_id(id: &str, text: &str) -> Value {
+    json!({
+        "type": "message",
+        "id": id,
+        "model": "claude-opus-5-5",
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 10, "output_tokens": 4},
+        "diagnostics": null,
+    })
+}
+
+#[tokio::test]
+async fn a_local_endpoint_sends_no_diagnostics_unless_asked() -> TestResult {
+    let (endpoint, log) = serve(vec![
+        Canned::json(200, &answer_with_id("msg_1", "hello")),
+        Canned::json(200, &answer_with_id("msg_2", "hello")),
+        Canned::json(200, &answer_with_id("msg_3", "again")),
+    ])
+    .await?;
+    // A proxy may refuse a field it does not know.
+    ClaudeModel::new("sk-test")
+        .endpoint(endpoint.clone())
+        .chat(&ask("hi"))
+        .await?;
+    let model = ClaudeModel::new("sk-test")
+        .endpoint(endpoint)
+        .diagnostics(true);
+    model.chat(&ask("hi")).await?;
+    let mut next = ask("hi");
+    next.messages
+        .push(ChatMessage::text(ChatRole::Assistant, "hello"));
+    next.messages
+        .push(ChatMessage::text(ChatRole::User, "more"));
+    model.chat(&next).await?;
+    let requests = seen(&log)?;
+    assert!(requests[0].body.get("diagnostics").is_none());
+    assert_eq!(
+        requests[1].body["diagnostics"],
+        json!({"previous_message_id": null})
+    );
+    assert_eq!(
+        requests[2].body["diagnostics"],
+        json!({"previous_message_id": "msg_2"})
+    );
+    Ok(())
+}
+
 #[test]
 fn the_model_id_names_the_settings() {
     let model = ClaudeModel::new("sk-test");
@@ -314,6 +471,8 @@ async fn openai_sends_a_bearer_key_and_reads_the_reply() -> TestResult {
     let reply = model.chat(&ask("hi")).await?;
     assert_eq!(reply.content, vec![ContentPart::Text("hello".into())]);
     assert_eq!(reply.usage.input_tokens, 9);
+    // OpenAI reports no cost, so the call has no price.
+    assert_eq!(model.cost_usd_micros(&reply.usage), None);
     let requests = seen(&log)?;
     let head = &requests[0];
     assert!(
@@ -328,6 +487,10 @@ async fn openai_sends_a_bearer_key_and_reads_the_reply() -> TestResult {
     assert_eq!(head.header("x-title"), None);
     assert_eq!(head.body["model"], "gpt-test");
     assert_eq!(head.body["messages"][0]["role"], "system");
+    // A server at another URL than OpenAI's may refuse a field it does not
+    // know (ADR `requests-stick-to-a-warm-cache`).
+    assert!(head.body.get("prompt_cache_key").is_none());
+    assert!(head.body.get("session_id").is_none());
     Ok(())
 }
 
@@ -350,10 +513,11 @@ async fn openrouter_names_the_app_and_maps_an_upstream_error() -> TestResult {
     };
     assert_eq!(failure.kind(), ErrorKind::Provider);
     assert!(failure.message().contains("no credits"));
-    assert_eq!(
-        seen(&log)?[0].header("x-title").as_deref(),
-        Some("littleguy")
-    );
+    let requests = seen(&log)?;
+    assert_eq!(requests[0].header("x-title").as_deref(), Some("littleguy"));
+    // A live call sticks to the provider that holds its cache.
+    let key = littleguy_models::openai::cache_key("a/b", &ask("hi")).ok_or("no key")?;
+    assert_eq!(requests[0].body["session_id"], json!(key));
     Ok(())
 }
 
@@ -387,7 +551,7 @@ async fn openrouter_streams_each_text_delta_and_returns_the_message() -> TestRes
     let chunks = [
         json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": "hel"}, "finish_reason": null}]}),
         json!({"choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": "stop"}]}),
-        json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2}}),
+        json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 2, "cost": 0.000_183}}),
     ];
     let mut body = chunks.iter().fold(String::new(), |mut body, chunk| {
         let _ = write!(body, ": OPENROUTER PROCESSING\n\ndata: {chunk}\n\n");
@@ -416,15 +580,70 @@ async fn openrouter_streams_each_text_delta_and_returns_the_message() -> TestRes
     assert_eq!(response.content, vec![ContentPart::Text("hello".into())]);
     assert_eq!(response.stop_reason, StopReason::EndTurn);
     assert_eq!(response.usage.output_tokens, 2);
+    // The last chunk carries the cost that OpenRouter charged.
+    assert_eq!(model.cost_usd_micros(&response.usage), Some(183));
     assert_eq!(pieces.lock().map_err(|e| e.to_string())?.as_str(), "hello");
     let requests = seen(&log)?;
     assert_eq!(requests[0].body["stream"], true);
     assert_eq!(requests[0].header("x-title").as_deref(), Some("littleguy"));
+    // The stream sticks to the cache of the plain request.
+    let key = littleguy_models::openai::cache_key("a/b", &ask("hi")).ok_or("no key")?;
+    assert_eq!(requests[0].body["session_id"], json!(key));
     // An error status fails before any text, as a plain request does.
     let Err(failure) = model.chat_stream(&ask("hi"), &on_delta).await else {
         return Err("an error status gave a reply".into());
     };
     assert_eq!(failure.kind(), ErrorKind::Authentication);
+    Ok(())
+}
+
+/// A completion of `text` with `prompt_tokens`, whose usage also holds
+/// the cost fields of `cost`.
+fn priced(text: &str, prompt_tokens: u32, cost: &Value) -> Value {
+    let mut usage = json!({"prompt_tokens": prompt_tokens, "completion_tokens": 2});
+    if let (Some(usage), Some(cost)) = (usage.as_object_mut(), cost.as_object()) {
+        usage.extend(cost.clone());
+    }
+    json!({
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": text}}],
+        "usage": usage,
+    })
+}
+
+#[tokio::test]
+async fn openrouter_reports_the_cost_of_each_call() -> TestResult {
+    let (endpoint, _) = serve(vec![
+        Canned::json(
+            200,
+            &priced("a", 9, &json!({"cost": 0.0123, "is_byok": false})),
+        ),
+        // With a key of the owner at the vendor, the vendor bills the
+        // upstream cost on top of the fee of OpenRouter.
+        Canned::json(
+            200,
+            &priced(
+                "b",
+                10,
+                &json!({"cost": 0.0001, "is_byok": true,
+                        "cost_details": {"upstream_inference_cost": 0.002}}),
+            ),
+        ),
+        Canned::json(200, &priced("c", 11, &json!({}))),
+        // A later call with the same counts and no cost drops the old one.
+        Canned::json(200, &priced("d", 9, &json!({}))),
+    ])
+    .await?;
+    let model = OpenAiModel::new(Provider::OpenRouter, "sk-or", "a/b").base_url(base(&endpoint));
+    let first = model.chat(&ask("hi")).await?.usage;
+    let byok = model.chat(&ask("hi")).await?.usage;
+    let none = model.chat(&ask("hi")).await?.usage;
+    assert_eq!(model.cost_usd_micros(&first), Some(12_300));
+    // A clone, such as the one the batch model holds, shares the costs.
+    assert_eq!(model.clone().cost_usd_micros(&byok), Some(2_100));
+    assert_eq!(model.cost_usd_micros(&none), None);
+    let again = model.chat(&ask("hi")).await?.usage;
+    assert_eq!(again, first);
+    assert_eq!(model.cost_usd_micros(&first), None);
     Ok(())
 }
 
@@ -493,5 +712,60 @@ async fn an_embeddings_error_maps_to_its_kind() -> TestResult {
     let gone = OpenAiEmbedder::new("http://127.0.0.1:9", "m", 1, None);
     let transport = gone.embed(&texts).await.err().map(|e| e.kind());
     assert_eq!(transport, Some(ErrorKind::Transport));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_jev_gate_posts_nouls_with_the_key_and_reads_the_answers() -> TestResult {
+    use littleguy_core::gate::{Ask, Gate, Kind, Question};
+    use littleguy_models::JevGate;
+    let (endpoint, log) = serve(vec![Canned::json(
+        200,
+        &json!({
+            "model": "jev-1.14.0",
+            "answers": {"q0": {"type": "noul", "noul": 0.9}, "q1": {"type": "noul", "noul": 0.2}},
+        }),
+    )])
+    .await?;
+    let url = endpoint.replace("/v1/messages", "/v1/systemone");
+    let gate = JevGate::new(&url, "jev-latest", "ts-key");
+    let questions = [Question {
+        kind: Kind::Skill,
+        name: String::from("triage-inbox"),
+        about: String::from("Sort the inbox."),
+        group: None,
+    }];
+    let asks = [Ask::Need(Kind::Skill), Ask::Piece(0)];
+    let answers = gate.ask("sort my mail", &asks, &questions).await?;
+    assert_eq!(answers.scores, [900, 200]);
+    assert_eq!(answers.model, "jev-1.14.0");
+    let seen = seen(&log)?;
+    assert!(seen[0].head.starts_with("POST /v1/systemone "));
+    assert_eq!(
+        seen[0].header("authorization").as_deref(),
+        Some("Bearer ts-key")
+    );
+    assert_eq!(seen[0].body["state"], "sort my mail");
+    assert_eq!(seen[0].body["questions"]["q1"]["type"], "noul");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_jev_error_maps_to_its_kind() -> TestResult {
+    use littleguy_core::gate::{Ask, Gate, Kind, Question};
+    let (endpoint, _log) = serve(vec![Canned::json(429, &json!({"error": "slow"}))]).await?;
+    let gate = littleguy_models::JevGate::new(&endpoint, "m", "k");
+    let questions = [Question {
+        kind: Kind::Tool,
+        name: String::from("t"),
+        about: String::from("x"),
+        group: None,
+    }];
+    let error = gate
+        .ask("hi", &[Ask::Piece(0)], &questions)
+        .await
+        .err()
+        .ok_or("a 429 must fail")?;
+    assert_eq!(error.kind(), autumn_harvest_agent::ErrorKind::RateLimited);
     Ok(())
 }

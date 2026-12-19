@@ -17,6 +17,10 @@
 //! it when they disagree. An accepted goal promotes its idea, and the owner
 //! drops an idea that is open or answered.
 //!
+//! An idea stays open while a goal from it waits (ADR
+//! `a-waiting-goal-keeps-its-idea-open`). The assistant cannot conclude
+//! it, and a drop declines the goal.
+//!
 //! Each insert of a tool call carries the key of that call. A retried call
 //! therefore adds one row, and gets back the same id.
 
@@ -40,6 +44,37 @@ pub const LISTED_NOTES: i64 = 5;
 
 /// The answered ideas in the owner's listing, the last concluded first.
 pub const LISTED_ANSWERED: i64 = 20;
+
+/// The longest time between two checks of a goal, in seconds: one year.
+/// A longer interval is refused (issue #140).
+pub const MAX_CHECK_EVERY_SECS: i64 = 365 * 24 * 60 * 60;
+
+/// The longest time between two checks, for messages.
+pub const MAX_CHECK_EVERY: &str = "one year";
+
+/// When the next check of a goal is due: `every_secs` after `now_ms`, in
+/// epoch milliseconds.
+///
+/// The sum runs in `i128` and stays in the bounds of an `i64`. So it never
+/// overflows, and SQLite never stores it as a REAL (issue #140). Verus
+/// proves it in `formal/verus/src/goal_check.rs`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the sum is in the bounds of an i64 before the cast"
+)]
+pub const fn next_check_ms(now_ms: i64, every_secs: i64) -> i64 {
+    // mirror-begin next_check_ms
+    let due = now_ms as i128 + every_secs as i128 * 1_000;
+    if due > i64::MAX as i128 {
+        i64::MAX
+    } else if due < i64::MIN as i128 {
+        i64::MIN
+    } else {
+        due as i64
+    }
+    // mirror-end next_check_ms
+}
 
 /// Where a goal stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,7 +152,8 @@ pub struct Goal {
     pub title: String,
     /// Why it matters.
     pub why: String,
-    /// The time between two checks, in seconds. `None`: no checks.
+    /// The time between two checks, in seconds, at most
+    /// [`MAX_CHECK_EVERY_SECS`]. `None`: no checks.
     pub check_every_secs: Option<i64>,
     /// When the next check is due, in epoch milliseconds. Only an active
     /// goal has one.
@@ -142,6 +178,16 @@ pub struct Plans {
     /// first. Only the owner's listing shows them: the assistant's working
     /// set is the open ideas.
     pub answered: Vec<Idea>,
+}
+
+/// The goals that wait or are active and the open ideas: the working set
+/// of the assistant, without the answered ideas of the owner's listing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Current {
+    /// The active goals, the first due first, then the proposed ones.
+    pub goals: Vec<Goal>,
+    /// The open ideas, the oldest first.
+    pub ideas: Vec<Idea>,
 }
 
 /// A refusal that the model can read and act on.
@@ -226,6 +272,71 @@ fn move_goal(
     )? == 1)
 }
 
+/// Sets the next check of goal `id` one interval after `now_ms`. A goal
+/// with no interval keeps no check. Rust computes the time, so SQL does
+/// not overflow it into a REAL (issue #140).
+fn plan_check(tx: &Transaction<'_>, id: i64, now_ms: i64) -> Result<(), Failure> {
+    let every: Option<i64> = tx
+        .query_row(
+            "SELECT check_every_secs FROM goals WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(every) = every {
+        tx.execute(
+            "UPDATE goals SET next_check_ms = ?2 WHERE id = ?1",
+            params![id, next_check_ms(now_ms, every)],
+        )?;
+    }
+    Ok(())
+}
+
+/// Repairs the goals that an older build stored (issue #140), at each
+/// open. A goal is broken when its interval is over
+/// [`MAX_CHECK_EVERY_SECS`] or is not an integer, or when SQL overflowed
+/// its next check into a REAL. For each broken goal:
+///
+/// - The interval is held between one minute and the bound.
+/// - An active goal with an interval is due one interval after `now_ms`.
+///   Any other goal has no check.
+///
+/// One read finds the broken goals. A store with none takes no write, so
+/// an open does not wait for a lock.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub(crate) fn repair_goals(conn: &rusqlite::Connection, now_ms: i64) -> rusqlite::Result<()> {
+    let broken: Vec<(i64, String, Option<i64>)> = conn
+        .prepare(
+            "SELECT id, status, CAST(check_every_secs AS INTEGER) FROM goals \
+             WHERE typeof(check_every_secs) NOT IN ('integer', 'null') \
+             OR check_every_secs > ?1 \
+             OR typeof(next_check_ms) NOT IN ('integer', 'null')",
+        )?
+        .query_map(params![MAX_CHECK_EVERY_SECS], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if broken.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (id, status, every) in broken {
+        let every = every.map(|every| every.clamp(60, MAX_CHECK_EVERY_SECS));
+        let next = every
+            .filter(|_| status == GoalStatus::Active.as_str())
+            .map(|every| next_check_ms(now_ms, every));
+        tx.execute(
+            "UPDATE goals SET check_every_secs = ?2, next_check_ms = ?3 WHERE id = ?1",
+            params![id, every, next],
+        )?;
+    }
+    tx.commit()
+}
+
 impl SqliteStores {
     /// Files an idea for the call `key`. Returns its id.
     ///
@@ -249,8 +360,7 @@ impl SqliteStores {
             if count(tx, "ideas", "open")? >= MAX_OPEN_IDEAS {
                 return Ok(Err(refuse(format!(
                     "{MAX_OPEN_IDEAS} ideas are open. Conclude the ones that you answered, \
-                     propose a goal from one, or ask the owner to drop some, before you file \
-                     another"
+                     or ask the owner to drop some, before you file another"
                 ))));
             }
             tx.execute(
@@ -276,6 +386,10 @@ impl SqliteStores {
     ) -> Result<(), AgentError> {
         let note = checked("note", note)?;
         self.write(|tx| {
+            // A retried call landed already, so it answers before the check.
+            if keyed(tx, "idea_notes", key)?.is_some() {
+                return Ok(Ok(()));
+            }
             if status(tx, "ideas", id)?.as_deref() != Some("open") {
                 return Ok(Err(refuse(format!("idea {id} is not open"))));
             }
@@ -290,8 +404,9 @@ impl SqliteStores {
     ///
     /// # Errors
     ///
-    /// Returns a `Tool` error for an empty note, or an idea that is not
-    /// open. Returns an error when the store fails.
+    /// Returns a `Tool` error for an empty note, an idea that is not open,
+    /// or an idea with a goal that waits for the owner (issue 141).
+    /// Returns an error when the store fails.
     pub fn conclude_idea(
         &self,
         key: &str,
@@ -311,6 +426,19 @@ impl SqliteStores {
                     return Ok(Err(refuse(format!("idea {id} is answered already"))));
                 }
                 _ => return Ok(Err(refuse(format!("idea {id} is not open")))),
+            }
+            let waiting: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM goals WHERE idea = ?1 AND status = ?2 ORDER BY id LIMIT 1",
+                    params![id, GoalStatus::Proposed.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(goal) = waiting {
+                return Ok(Err(refuse(format!(
+                    "goal {goal} from idea {id} waits for the owner. The owner decides on \
+                     it first"
+                ))));
             }
             add_note(tx, "idea_notes", id, key, note, now_ms)?;
             tx.execute(
@@ -346,19 +474,31 @@ impl SqliteStores {
         })?
     }
 
-    /// Drops the open or answered idea `id`. Returns whether it was open or
-    /// answered. Only the owner drops an idea.
+    /// Drops the open or answered idea `id`, and declines each goal that
+    /// waits on it (issue 141). Returns whether it was open or answered.
+    /// Only the owner drops an idea.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn drop_idea(&self, id: i64) -> Result<bool, AgentError> {
         self.write(|tx| {
-            Ok(tx.execute(
+            let dropped = tx.execute(
                 "UPDATE ideas SET status = 'dropped' WHERE id = ?1 \
                  AND status IN ('open', 'answered')",
                 params![id],
-            )? == 1)
+            )? == 1;
+            if dropped {
+                tx.execute(
+                    "UPDATE goals SET status = ?3 WHERE idea = ?1 AND status = ?2",
+                    params![
+                        id,
+                        GoalStatus::Proposed.as_str(),
+                        GoalStatus::Declined.as_str()
+                    ],
+                )?;
+            }
+            Ok(dropped)
         })
     }
 
@@ -368,8 +508,9 @@ impl SqliteStores {
     /// # Errors
     ///
     /// Returns a `Tool` error for an empty text, an interval under
-    /// a minute, an idea that is not open, or when [`MAX_PROPOSED_GOALS`]
-    /// wait. Returns an error when the store fails.
+    /// a minute or over [`MAX_CHECK_EVERY_SECS`], an idea that is not
+    /// open, or when [`MAX_PROPOSED_GOALS`] wait. Returns an error when
+    /// the store fails.
     pub fn propose_goal(
         &self,
         key: &str,
@@ -383,6 +524,11 @@ impl SqliteStores {
         let why = checked("reason", why)?;
         if check_every_secs.is_some_and(|every| every < 60) {
             return Err(refuse("a check interval is at least one minute"));
+        }
+        if check_every_secs.is_some_and(|every| every > MAX_CHECK_EVERY_SECS) {
+            return Err(refuse(format!(
+                "a check interval is at most {MAX_CHECK_EVERY}"
+            )));
         }
         self.write(|tx| {
             if let Some(id) = keyed(tx, "goals", key)? {
@@ -417,8 +563,11 @@ impl SqliteStores {
     }
 
     /// Accepts the proposed goal `id` at `now_ms`. Its first check is due
-    /// one interval later, and its idea is promoted. Returns whether it was
-    /// proposed. Only the owner accepts.
+    /// one interval later. It promotes the idea of the goal in each status.
+    /// An older store can hold a waiting goal whose idea is answered or
+    /// dropped (ADR `a-waiting-goal-keeps-its-idea-open`). Returns whether
+    /// it was proposed. Only the owner, or the council for the owner,
+    /// accepts.
     ///
     /// # Errors
     ///
@@ -435,13 +584,13 @@ impl SqliteStores {
                 ))));
             }
             tx.execute(
-                "UPDATE goals SET status = ?2, \
-                 next_check_ms = ?3 + check_every_secs * 1000 WHERE id = ?1",
-                params![id, GoalStatus::Active.as_str(), now_ms],
+                "UPDATE goals SET status = ?2 WHERE id = ?1",
+                params![id, GoalStatus::Active.as_str()],
             )?;
+            plan_check(tx, id, now_ms)?;
             tx.execute(
-                "UPDATE ideas SET status = 'promoted' WHERE status = 'open' \
-                 AND id = (SELECT idea FROM goals WHERE id = ?1)",
+                "UPDATE ideas SET status = 'promoted' \
+                 WHERE id = (SELECT idea FROM goals WHERE id = ?1)",
                 params![id],
             )?;
             Ok(Ok(true))
@@ -470,7 +619,7 @@ impl SqliteStores {
 
     /// Adds a progress note to the active goal `id`, for the call `key`. A
     /// goal with checks has its next check due one interval from now. With
-    /// `finished`, the goal is done.
+    /// `finished`, the goal is done. A retried call succeeds once more.
     ///
     /// # Errors
     ///
@@ -486,6 +635,10 @@ impl SqliteStores {
     ) -> Result<(), AgentError> {
         let note = checked("note", note)?;
         self.write(|tx| {
+            // A retried call landed already, so it answers before the check.
+            if keyed(tx, "goal_notes", key)?.is_some() {
+                return Ok(Ok(()));
+            }
             if status(tx, "goals", id)?.as_deref() != Some(GoalStatus::Active.as_str()) {
                 return Ok(Err(refuse(format!("goal {id} is not active"))));
             }
@@ -493,11 +646,7 @@ impl SqliteStores {
             if finished {
                 move_goal(tx, id, GoalStatus::Active, GoalStatus::Done)?;
             } else {
-                tx.execute(
-                    "UPDATE goals SET next_check_ms = ?2 + check_every_secs * 1000 \
-                     WHERE id = ?1 AND check_every_secs IS NOT NULL",
-                    params![id, now_ms],
-                )?;
+                plan_check(tx, id, now_ms)?;
             }
             Ok(Ok(()))
         })?
@@ -519,96 +668,404 @@ impl SqliteStores {
         })
     }
 
+    /// Whether a heartbeat at `now_ms` has work: a goal is due, or, with
+    /// `research`, an idea is open. This is the precheck of each heartbeat,
+    /// so it runs at every tick of an idle daemon.
+    ///
+    /// It runs two statements, and each stops at the first row that answers
+    /// it. It reads no listing and no note (ADR `sql-profiling`).
+    ///
+    /// A failed read of the due goals answers `true`, so the tick runs and
+    /// says why.
+    #[must_use]
+    pub fn heartbeat_has_work(&self, now_ms: i64, research: bool) -> bool {
+        let due = self.due_goals(now_ms).map(|due| !due.is_empty());
+        due.unwrap_or(true) || (research && self.idea_open().unwrap_or(false))
+    }
+
+    /// Whether an idea is open.
+    fn idea_open(&self) -> Result<bool, AgentError> {
+        self.read(|conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM ideas WHERE status = 'open')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
+    /// The active and proposed goals and the open ideas, each with its
+    /// newest notes, as [`Self::plans`] lists them.
+    ///
+    /// The read runs four statements: the goals, the open ideas, the notes
+    /// of the goals and the notes of the ideas. It reads no answered idea,
+    /// so its cost does not grow with them (ADR `sql-profiling`).
+    ///
+    /// The mirror of the plans reads it at each recall and connect. The
+    /// read of the agenda and the council read it too. None of them shows
+    /// an answered idea, so the read leaves them out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn current_plans(&self) -> Result<Current, AgentError> {
+        self.read(|conn| {
+            let plans = listing(conn, Answered::Skip)?;
+            Ok(Current {
+                goals: plans.goals,
+                ideas: plans.ideas,
+            })
+        })
+    }
+
     /// The active and proposed goals, the open ideas and the newest
     /// answered ones, each with its newest notes.
+    ///
+    /// The read runs five statements, however many goals and ideas it
+    /// lists: the goals, the open ideas, the answered ideas, then the notes
+    /// of all the goals and the notes of all the ideas (ADR
+    /// `sql-profiling`).
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn plans(&self) -> Result<Plans, AgentError> {
-        self.read(|conn| {
-            let notes = |table: &str, column: &str, owner: i64| -> rusqlite::Result<Vec<Note>> {
-                let mut statement = conn.prepare(&format!(
-                    "SELECT at_ms, text FROM (SELECT id, at_ms, text FROM {table} \
-                     WHERE {column} = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id"
-                ))?;
-                let rows = statement.query_map(params![owner, LISTED_NOTES], |row| {
-                    Ok(Note {
-                        at_ms: row.get(0)?,
-                        text: row.get(1)?,
-                    })
-                })?;
-                rows.collect()
-            };
-            let mut statement = conn.prepare(
-                "SELECT id, status, title, why, check_every_secs, next_check_ms, idea, \
-                 created_ms FROM goals WHERE status IN ('active', 'proposed') \
-                 ORDER BY status = 'proposed', next_check_ms IS NULL, next_check_ms, id",
-            )?;
-            let goals = statement
-                .query_map([], |row| {
-                    let status: String = row.get(1)?;
-                    Ok(Goal {
-                        id: row.get(0)?,
-                        status: GoalStatus::parse(&status).unwrap_or(GoalStatus::Proposed),
-                        title: row.get(2)?,
-                        why: row.get(3)?,
-                        check_every_secs: row.get(4)?,
-                        next_check_ms: row.get(5)?,
-                        idea: row.get(6)?,
-                        created_ms: row.get(7)?,
-                        notes: Vec::new(),
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|mut goal| {
-                    goal.notes = notes("goal_notes", "goal", goal.id)?;
-                    Ok(goal)
-                })
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let ideas = |query: &str| -> rusqlite::Result<Vec<Idea>> {
-                let mut statement = conn.prepare(query)?;
-                statement
-                    .query_map([], |row| {
-                        Ok(Idea {
-                            id: row.get(0)?,
-                            title: row.get(1)?,
-                            body: row.get(2)?,
-                            created_ms: row.get(3)?,
-                            notes: Vec::new(),
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
-                    .into_iter()
-                    .map(|mut idea| {
-                        idea.notes = notes("idea_notes", "idea", idea.id)?;
-                        Ok(idea)
-                    })
-                    .collect()
-            };
-            let open = ideas(
-                "SELECT id, title, body, created_ms FROM ideas WHERE status = 'open' ORDER BY id",
-            )?;
-            // The closing note is the newest note of an answered idea, so
-            // its time orders the list.
-            let answered = ideas(&format!(
-                "SELECT id, title, body, created_ms FROM ideas WHERE status = 'answered' \
-                 ORDER BY (SELECT MAX(id) FROM idea_notes WHERE idea = ideas.id) DESC, id DESC \
-                 LIMIT {LISTED_ANSWERED}"
-            ))?;
-            Ok(Plans {
-                goals,
-                ideas: open,
-                answered,
-            })
-        })
+        self.read(|conn| listing(conn, Answered::List))
     }
+}
+
+/// Whether a read of the plans lists the newest answered ideas.
+#[derive(Debug, Clone, Copy)]
+enum Answered {
+    List,
+    Skip,
+}
+
+/// The goals and the open ideas, and the newest answered ideas when
+/// `answered` lists them, each with its newest notes.
+fn listing(conn: &rusqlite::Connection, answered: Answered) -> Result<Plans, Failure> {
+    let mut statement = conn.prepare(
+        "SELECT id, status, title, why, check_every_secs, next_check_ms, idea, \
+         created_ms FROM goals WHERE status IN ('active', 'proposed') \
+         ORDER BY status = 'proposed', next_check_ms IS NULL, next_check_ms, id",
+    )?;
+    let mut goals = statement
+        .query_map([], |row| {
+            let status: String = row.get(1)?;
+            Ok(Goal {
+                id: row.get(0)?,
+                status: GoalStatus::parse(&status).unwrap_or(GoalStatus::Proposed),
+                title: row.get(2)?,
+                why: row.get(3)?,
+                check_every_secs: row.get(4)?,
+                next_check_ms: row.get(5)?,
+                idea: row.get(6)?,
+                created_ms: row.get(7)?,
+                notes: Vec::new(),
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ideas = |query: &str| -> rusqlite::Result<Vec<Idea>> {
+        let mut statement = conn.prepare(query)?;
+        statement
+            .query_map([], |row| {
+                Ok(Idea {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    body: row.get(2)?,
+                    created_ms: row.get(3)?,
+                    notes: Vec::new(),
+                })
+            })?
+            .collect()
+    };
+    let mut open =
+        ideas("SELECT id, title, body, created_ms FROM ideas WHERE status = 'open' ORDER BY id")?;
+    // The closing note is the newest note of an answered idea, so its
+    // time orders the list.
+    let mut answered = match answered {
+        Answered::List => ideas(&format!(
+            "SELECT id, title, body, created_ms FROM ideas WHERE status = 'answered' \
+             ORDER BY (SELECT MAX(id) FROM idea_notes WHERE idea = ideas.id) DESC, id DESC \
+             LIMIT {LISTED_ANSWERED}"
+        ))?,
+        Answered::Skip => Vec::new(),
+    };
+    let mut goal_notes = newest_notes(conn, Notes::Goal, goals.iter().map(|goal| goal.id))?;
+    for goal in &mut goals {
+        goal.notes = goal_notes.remove(&goal.id).unwrap_or_default();
+    }
+    let mut idea_notes = newest_notes(
+        conn,
+        Notes::Idea,
+        open.iter().chain(&answered).map(|idea| idea.id),
+    )?;
+    for idea in open.iter_mut().chain(&mut answered) {
+        idea.notes = idea_notes.remove(&idea.id).unwrap_or_default();
+    }
+    Ok(Plans {
+        goals,
+        ideas: open,
+        answered,
+    })
+}
+
+/// The notes of goals, or of ideas.
+#[derive(Debug, Clone, Copy)]
+enum Notes {
+    Goal,
+    Idea,
+}
+
+/// The newest [`LISTED_NOTES`] notes of each of `owners`, oldest first, in
+/// one statement. An owner with no notes has no entry.
+///
+/// The statement walks the owners as a JSON array. For each one it finds
+/// the id of its fifth newest note, and reads its notes from that id up,
+/// through the index on the owner and the id. So it reads the notes that
+/// it answers, and no older ones.
+///
+/// The statement has no `ORDER BY`. SQLite cannot know the order of the
+/// rows of `json_each`, so an order on the owner and the id sorts every
+/// row in a temporary B-tree. Each owner keeps its own list here, so the
+/// read orders the few notes of each owner by id instead.
+fn newest_notes(
+    conn: &rusqlite::Connection,
+    notes: Notes,
+    owners: impl Iterator<Item = i64>,
+) -> rusqlite::Result<std::collections::HashMap<i64, Vec<Note>>> {
+    let owners: Vec<i64> = owners.collect();
+    let mut found = std::collections::HashMap::with_capacity(owners.len());
+    if owners.is_empty() {
+        return Ok(found);
+    }
+    let (table, column) = match notes {
+        Notes::Goal => ("goal_notes", "goal"),
+        Notes::Idea => ("idea_notes", "idea"),
+    };
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT n.{column}, n.id, n.at_ms, n.text \
+         FROM json_each(?1) AS j CROSS JOIN {table} AS n \
+         WHERE n.{column} = j.value \
+         AND n.id >= coalesce((SELECT m.id FROM {table} AS m WHERE m.{column} = j.value \
+                               ORDER BY m.id DESC LIMIT 1 OFFSET ?2 - 1), 0)"
+    ))?;
+    let array = serde_json::to_string(&owners)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let mut rows = statement.query(params![array, LISTED_NOTES])?;
+    let mut read: std::collections::HashMap<i64, Vec<(i64, Note)>> =
+        std::collections::HashMap::with_capacity(owners.len());
+    while let Some(row) = rows.next()? {
+        read.entry(row.get::<_, i64>(0)?).or_default().push((
+            row.get(1)?,
+            Note {
+                at_ms: row.get(2)?,
+                text: row.get(3)?,
+            },
+        ));
+    }
+    for (owner, mut notes) in read {
+        notes.sort_unstable_by_key(|(id, _)| *id);
+        found.insert(owner, notes.into_iter().map(|(_, note)| note).collect());
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The read of the notes of one owner before the batched read: the
+    /// newest [`LISTED_NOTES`], oldest first.
+    fn notes_alone(conn: &rusqlite::Connection, notes: Notes, owner: i64) -> Vec<Note> {
+        let (table, column) = match notes {
+            Notes::Goal => ("goal_notes", "goal"),
+            Notes::Idea => ("idea_notes", "idea"),
+        };
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT at_ms, text FROM (SELECT id, at_ms, text FROM {table} \
+                 WHERE {column} = ?1 ORDER BY id DESC LIMIT ?2) ORDER BY id"
+            ))
+            .unwrap();
+        statement
+            .query_map(params![owner, LISTED_NOTES], |row| {
+                Ok(Note {
+                    at_ms: row.get(0)?,
+                    text: row.get(1)?,
+                })
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    proptest::proptest! {
+        /// The batched read answers, for each owner, what a read of that
+        /// owner alone answers: owners with no notes, with fewer notes than
+        /// the cap and with more, notes of owners outside the list, equal
+        /// times, and owners in any order.
+        #[test]
+        fn the_batched_notes_match_the_read_of_each_owner(
+            writes in proptest::collection::vec((0_i64..8, 0_i64..4), 0..80),
+            owners in proptest::collection::btree_set(0_i64..10, 0..10),
+            goal in proptest::bool::ANY,
+            reversed in proptest::bool::ANY,
+        ) {
+            let notes = if goal { Notes::Goal } else { Notes::Idea };
+            let (table, column) = match notes {
+                Notes::Goal => ("goal_notes", "goal"),
+                Notes::Idea => ("idea_notes", "idea"),
+            };
+            let stores = stores();
+            stores
+                .write(|tx| {
+                    for (n, (owner, at)) in writes.iter().enumerate() {
+                        tx.execute(
+                            &format!("INSERT INTO {table} ({column}, text, at_ms) VALUES (?1, ?2, ?3)"),
+                            params![owner, format!("note {n}"), at],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let mut owners: Vec<i64> = owners.into_iter().collect();
+            if reversed {
+                owners.reverse();
+            }
+            stores
+                .read(|conn| {
+                    let mut batched = newest_notes(conn, notes, owners.iter().copied())?;
+                    for owner in &owners {
+                        let alone = notes_alone(conn, notes, *owner);
+                        let got = batched.remove(owner).unwrap_or_default();
+                        assert_eq!(got, alone, "owner {owner}");
+                    }
+                    assert!(batched.is_empty(), "notes of owners outside the list: {batched:?}");
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        /// The precheck answers what the precheck that read the whole plans
+        /// listing answered: open, researched, answered, reopened and
+        /// dropped ideas, goals that wait, are active, are done or are
+        /// dropped, goals with no check interval, checks at every moment,
+        /// and research on and off.
+        #[test]
+        fn the_precheck_matches_the_read_of_the_listing(
+            ops in proptest::collection::vec((0_u8..10, 1_i64..7, 0_i64..12), 0..40),
+            now in -1_i64..30,
+            research in proptest::bool::ANY,
+        ) {
+            const STEP: i64 = 1_000;
+            let stores = stores();
+            for (n, (op, target, at)) in ops.iter().copied().enumerate() {
+                let key = format!("k{n}");
+                let at = at * STEP;
+                // A refusal is part of the history, so the result is not
+                // read.
+                let _ = match op {
+                    0 => stores.add_idea(&key, "Idea", "Why.", at).map(drop),
+                    1 => stores.research_idea(&key, target, "Note.", at),
+                    2 => stores.conclude_idea(&key, target, "Answered.", at),
+                    3 => stores.reopen_idea(target).map(drop),
+                    4 => stores.drop_idea(target).map(drop),
+                    5 => stores
+                        .propose_goal(&key, "Goal", "Why.", (target % 3 != 0).then_some(target), None, at)
+                        .map(drop),
+                    6 => stores.accept_goal(target, at).map(drop),
+                    7 => stores.goal_progress(&key, target, "Check.", false, at),
+                    8 => stores.goal_progress(&key, target, "Done.", true, at),
+                    _ => stores.drop_goal(target).map(drop),
+                };
+            }
+            let now = now * STEP;
+            let listing = !stores.due_goals(now).unwrap().is_empty()
+                || (research && !stores.plans().unwrap().ideas.is_empty());
+            proptest::prop_assert_eq!(stores.heartbeat_has_work(now, research), listing);
+        }
+    }
+
+    proptest::proptest! {
+        /// The current plans are the goals and the open ideas of the whole
+        /// listing, notes and order included: open, researched, answered,
+        /// reopened and dropped ideas, goals that wait, are active, are
+        /// done or are dropped, goals with no check interval, and equal
+        /// times.
+        #[test]
+        fn the_current_plans_match_the_listing(
+            ops in proptest::collection::vec((0_u8..10, 1_i64..7, 0_i64..12), 0..60),
+        ) {
+            let stores = stores();
+            for (n, (op, target, at)) in ops.iter().copied().enumerate() {
+                let key = format!("k{n}");
+                // A refusal is part of the history, so the result is not
+                // read.
+                let _ = match op {
+                    0 => stores.add_idea(&key, "Idea", "Why.", at).map(drop),
+                    1 => stores.research_idea(&key, target, &format!("Note {n}."), at),
+                    2 => stores.conclude_idea(&key, target, "Answered.", at),
+                    3 => stores.reopen_idea(target).map(drop),
+                    4 => stores.drop_idea(target).map(drop),
+                    5 => stores
+                        .propose_goal(&key, "Goal", "Why.", (target % 3 != 0).then_some(target), None, at)
+                        .map(drop),
+                    6 => stores.accept_goal(target, at).map(drop),
+                    7 => stores.goal_progress(&key, target, &format!("Check {n}."), false, at),
+                    8 => stores.goal_progress(&key, target, "Done.", true, at),
+                    _ => stores.drop_goal(target).map(drop),
+                };
+            }
+            let plans = stores.plans().unwrap();
+            let current = stores.current_plans().unwrap();
+            proptest::prop_assert_eq!(current.goals, plans.goals);
+            proptest::prop_assert_eq!(current.ideas, plans.ideas);
+        }
+    }
+
+    proptest::proptest! {
+        /// The idea of a waiting goal is never answered or dropped, and
+        /// the idea of an accepted goal is promoted (issue 141). The ops mix owner and assistant
+        /// calls in any order. So the assistant tries to conclude an idea,
+        /// and the owner drops or reopens it, while a goal from it waits.
+        #[test]
+        fn the_idea_of_a_goal_follows_the_goal(
+            ops in proptest::collection::vec((0_u8..9, 1_i64..4), 0..40),
+        ) {
+            let stores = stores();
+            for (n, (op, target)) in ops.iter().copied().enumerate() {
+                let key = format!("k{n}");
+                // A refusal is part of the history, so the result is not
+                // read.
+                let _ = match op {
+                    0 => stores.add_idea(&key, "Idea", "Why.", 0).map(drop),
+                    1 => stores.conclude_idea(&key, target, "Answered.", 0),
+                    2 => stores.reopen_idea(target).map(drop),
+                    3 => stores.drop_idea(target).map(drop),
+                    4 => stores.propose_goal(&key, "Goal", "Why.", None, Some(target), 0).map(drop),
+                    5 => stores.accept_goal(target, 0).map(drop),
+                    6 => stores.decline_goal(target).map(drop),
+                    7 => stores.goal_progress(&key, target, "Done.", true, 0),
+                    _ => stores.drop_goal(target).map(drop),
+                };
+                let stray: i64 = stores
+                    .read(|db| {
+                        Ok(db.query_row(
+                            "SELECT COUNT(*) FROM goals JOIN ideas ON ideas.id = goals.idea \
+                             WHERE (goals.status = 'proposed' \
+                             AND ideas.status IN ('answered', 'dropped')) \
+                             OR (goals.status IN ('active', 'done', 'dropped') \
+                             AND ideas.status != 'promoted')",
+                            [],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .unwrap();
+                proptest::prop_assert_eq!(stray, 0, "after op {} on {}", op, target);
+            }
+        }
+    }
 
     fn stores() -> SqliteStores {
         SqliteStores::open_in_memory().unwrap()
@@ -662,6 +1119,124 @@ mod tests {
         refused(stores.research_idea("k5", idea, "late", 12_000));
     }
 
+    proptest::proptest! {
+        /// The kernel is the exact sum, held in the bounds of an `i64`, and
+        /// never before now. Verus proves the same in `goal_check.rs`.
+        #[test]
+        fn the_next_check_is_the_held_sum(now in proptest::num::i64::ANY, every in proptest::num::i64::ANY) {
+            let exact = i128::from(now) + i128::from(every) * 1_000;
+            let held = exact.clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+            let next = next_check_ms(now, every);
+            proptest::prop_assert_eq!(i128::from(next), held);
+            if every >= 0 {
+                proptest::prop_assert!(next >= now);
+            }
+        }
+    }
+
+    /// One year, in seconds. The tests use a literal, so they also check
+    /// the value of the bound.
+    const YEAR_SECS: i64 = 365 * 24 * 60 * 60;
+
+    #[test]
+    fn a_check_interval_over_one_year_is_refused() {
+        let stores = stores();
+        // Issue #140: the tool saturates `minutes * 60` to `i64::MAX`.
+        refused(stores.propose_goal("a", "G", "w", Some(i64::MAX), None, 0));
+        refused(stores.propose_goal("b", "G", "w", Some(YEAR_SECS + 1), None, 0));
+        let goal = stores
+            .propose_goal("c", "G", "w", Some(YEAR_SECS), None, 0)
+            .unwrap();
+        assert!(stores.accept_goal(goal, 1_000).unwrap());
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.goals[0].check_every_secs, Some(YEAR_SECS));
+        assert_eq!(
+            plans.goals[0].next_check_ms,
+            Some(1_000 + YEAR_SECS * 1_000)
+        );
+    }
+
+    #[test]
+    fn the_next_check_never_overflows_into_a_real() {
+        let stores = stores();
+        let goal = stores
+            .propose_goal("a", "G", "w", Some(YEAR_SECS), None, 0)
+            .unwrap();
+        // An accept near the end of time holds the next check at the bound.
+        assert!(stores.accept_goal(goal, i64::MAX - 1).unwrap());
+        assert_eq!(
+            stores.plans().unwrap().goals[0].next_check_ms,
+            Some(i64::MAX)
+        );
+        // A progress note moves the check in the same way.
+        stores
+            .goal_progress("b", goal, "Checked.", false, i64::MAX - 2)
+            .unwrap();
+        assert_eq!(
+            stores.plans().unwrap().goals[0].next_check_ms,
+            Some(i64::MAX)
+        );
+        assert_eq!(stores.due_goals(i64::MAX).unwrap(), [goal]);
+    }
+
+    #[test]
+    fn an_open_repairs_the_goals_that_an_older_build_broke() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        drop(SqliteStores::open(&path).unwrap());
+        // An older build stored these rows (issue #140):
+        // 1. An active goal whose next check overflowed into a REAL.
+        // 2. A proposed goal with an interval far over the bound.
+        // 3. An active goal over the bound whose sum did not overflow. Its
+        //    next check is centuries away.
+        // 4. An active goal whose interval is a REAL.
+        // 5. A goal in bounds. It keeps its values.
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO goals (id, title, why, status, check_every_secs, next_check_ms, created_ms) \
+             VALUES (1, 'Overflowed', 'w', 'active', 12000000000000000, 1.2e19, 0), \
+                    (2, 'Proposed', 'w', 'proposed', 12000000000000000, NULL, 0), \
+                    (3, 'Far', 'w', 'active', 10000000000, 10000000000000, 0), \
+                    (4, 'Real', 'w', 'active', 1.0e30, 1.0e33, 0), \
+                    (5, 'Fine', 'w', 'active', 60, 5000, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let before = crate::sql_profile::now_ms();
+        let stores = SqliteStores::open(&path).unwrap();
+        let after = crate::sql_profile::now_ms();
+        let goals = stores.plans().unwrap().goals;
+        let goal = |id: i64| goals.iter().find(|goal| goal.id == id).unwrap();
+        let due = before + YEAR_SECS * 1_000..=after + YEAR_SECS * 1_000;
+        for id in [1, 3, 4] {
+            assert_eq!(goal(id).check_every_secs, Some(YEAR_SECS), "goal {id}");
+            let next = goal(id).next_check_ms.unwrap();
+            assert!(due.contains(&next), "goal {id} is due in one year: {next}");
+        }
+        assert_eq!(goal(2).check_every_secs, Some(YEAR_SECS));
+        assert_eq!(goal(2).next_check_ms, None, "a proposal has no check yet");
+        assert_eq!(
+            (goal(5).check_every_secs, goal(5).next_check_ms),
+            (Some(60), Some(5_000))
+        );
+    }
+
+    #[test]
+    fn a_repair_of_a_sound_store_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let stores = SqliteStores::open(&path).unwrap();
+        let goal = stores
+            .propose_goal("a", "G", "w", Some(YEAR_SECS), None, 0)
+            .unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        drop(stores);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        repair_goals(&conn, 1_000).unwrap();
+        assert_eq!(conn.total_changes(), 0);
+    }
+
     #[test]
     fn a_declined_goal_leaves_its_idea_open() {
         let stores = stores();
@@ -674,6 +1249,95 @@ mod tests {
         let plans = stores.plans().unwrap();
         assert_eq!(plans.goals, []);
         assert_eq!(plans.ideas.len(), 1);
+    }
+
+    /// The status of the row `id` of `table`, read raw.
+    fn status_of(stores: &SqliteStores, table: &str, id: i64) -> String {
+        stores
+            .write(|tx| Ok(status(tx, table, id)?.unwrap_or_default()))
+            .unwrap()
+    }
+
+    // Issue 141: the assistant cannot conclude an idea while a goal from it
+    // waits. The owner decides on the goal first.
+    #[test]
+    fn an_idea_with_a_waiting_goal_is_not_concluded() {
+        let stores = stores();
+        let idea = stores.add_idea("i", "I", "b", 0).unwrap();
+        let goal = stores
+            .propose_goal("g", "G", "w", None, Some(idea), 0)
+            .unwrap();
+        let error = stores.conclude_idea("c1", idea, "No goal.", 1).unwrap_err();
+        assert!(
+            error.to_string().contains(&format!("goal {goal}")),
+            "{error}"
+        );
+        assert_eq!(status_of(&stores, "ideas", idea), "open");
+        assert_eq!(stores.plans().unwrap().ideas[0].notes, [], "no note");
+
+        assert!(stores.decline_goal(goal).unwrap());
+        stores.conclude_idea("c2", idea, "No goal.", 2).unwrap();
+        assert_eq!(status_of(&stores, "ideas", idea), "answered");
+    }
+
+    // Issue 141: an owner who drops an idea declines each goal that waits
+    // on it. So no accept, by the owner or the council, starts it later.
+    #[test]
+    fn a_dropped_idea_declines_its_waiting_goals() {
+        let stores = stores();
+        let idea = stores.add_idea("i", "I", "b", 0).unwrap();
+        let other = stores.add_idea("j", "J", "b", 0).unwrap();
+        let first = stores
+            .propose_goal("g1", "G1", "w", None, Some(idea), 0)
+            .unwrap();
+        let second = stores
+            .propose_goal("g2", "G2", "w", None, Some(idea), 0)
+            .unwrap();
+        let kept = stores
+            .propose_goal("g3", "G3", "w", None, Some(other), 0)
+            .unwrap();
+        let active = stores.propose_goal("g4", "G4", "w", None, None, 0).unwrap();
+        stores.accept_goal(active, 0).unwrap();
+
+        assert!(stores.drop_idea(idea).unwrap());
+        assert_eq!(status_of(&stores, "goals", first), "declined");
+        assert_eq!(status_of(&stores, "goals", second), "declined");
+        assert_eq!(status_of(&stores, "goals", kept), "proposed");
+        assert_eq!(status_of(&stores, "goals", active), "active");
+        assert!(!stores.accept_goal(first, 1).unwrap());
+        assert_eq!(status_of(&stores, "ideas", idea), "dropped");
+    }
+
+    // An older store can hold a waiting goal whose idea is answered or
+    // dropped. An accept promotes the idea in each status.
+    #[test]
+    fn an_accept_promotes_the_idea_of_an_older_row() {
+        let stores = stores();
+        let answered = stores.add_idea("a", "A", "b", 0).unwrap();
+        let dropped = stores.add_idea("b", "B", "b", 0).unwrap();
+        let first = stores
+            .propose_goal("g1", "G1", "w", None, Some(answered), 0)
+            .unwrap();
+        let second = stores
+            .propose_goal("g2", "G2", "w", None, Some(dropped), 0)
+            .unwrap();
+        stores
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE ideas SET status = CASE id WHEN ?1 THEN 'answered' ELSE 'dropped' END \
+                     WHERE id IN (?1, ?2)",
+                    params![answered, dropped],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(stores.accept_goal(first, 1).unwrap());
+        assert!(stores.accept_goal(second, 1).unwrap());
+        assert_eq!(status_of(&stores, "ideas", answered), "promoted");
+        assert_eq!(status_of(&stores, "ideas", dropped), "promoted");
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.answered, [], "the idea leaves Answered");
+        assert!(!stores.reopen_idea(answered).unwrap(), "no Reopen");
     }
 
     #[test]
@@ -691,6 +1355,39 @@ mod tests {
         let plans = stores.plans().unwrap();
         assert_eq!(plans.ideas[0].notes.len(), 1);
         assert_eq!(plans.goals.len(), 1);
+    }
+
+    // A restart can start a call again after it landed (issue #474). The
+    // second run answers as the first did, even though the first moved
+    // the goal or the idea on.
+    #[test]
+    fn a_retried_call_after_its_own_move_answers_again() {
+        let stores = stores();
+        let goal = stores.propose_goal("g", "G", "w", None, None, 0).unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        stores
+            .goal_progress("done", goal, "shipped", true, 1)
+            .unwrap();
+        stores
+            .goal_progress("done", goal, "shipped", true, 2)
+            .unwrap();
+        let idea = stores.add_idea("i", "I", "b", 0).unwrap();
+        stores.research_idea("look", idea, "found it", 1).unwrap();
+        stores.conclude_idea("close", idea, "answered", 2).unwrap();
+        stores.research_idea("look", idea, "found it", 3).unwrap();
+        // A new call on the moved rows is still refused.
+        refused(stores.goal_progress("late", goal, "more", false, 3));
+        refused(stores.research_idea("late", idea, "more", 4));
+        let notes: i64 = stores
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM goal_notes) + (SELECT COUNT(*) FROM idea_notes)",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(notes, 3);
     }
 
     #[test]

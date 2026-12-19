@@ -116,6 +116,78 @@ pub enum Stores {
     ),
 }
 
+impl Stores {
+    /// The store of the memory blocks, to read them.
+    #[cfg(feature = "fact-overwrite")]
+    #[must_use]
+    pub fn store(&self) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+        match self {
+            Self::Sqlite(stores) => stores.clone(),
+            #[cfg(feature = "aletheia")]
+            Self::Aletheia(stores, _) => stores.clone(),
+        }
+    }
+}
+
+impl Stores {
+    /// The SQLite stores that keep the record beside the memory: the marks
+    /// of the episodes and the held entries (ADR
+    /// `outside-text-is-held-apart`).
+    #[cfg(feature = "held-memory")]
+    #[must_use]
+    pub fn record(&self) -> Arc<SqliteStores> {
+        match self {
+            Self::Sqlite(stores) => Arc::clone(stores),
+            #[cfg(feature = "aletheia")]
+            Self::Aletheia(_, log) => Arc::clone(log),
+        }
+    }
+}
+
+/// A hook that reads each consolidation pass before the model answers it.
+pub trait PassNote: Send + Sync + std::fmt::Debug {
+    /// Reads the request of a pass.
+    #[cfg_attr(
+        not(feature = "fact-overwrite"),
+        expect(dead_code, reason = "only the keyed model reads a pass")
+    )]
+    fn note(&self, request: &autumn_harvest_agent::ChatRequest);
+}
+
+/// The parts that hold a write from outside text apart (ADR
+/// `outside-text-is-held-apart`).
+#[cfg(feature = "held-memory")]
+pub type HeldParts = crate::held::Parts;
+
+/// A build without the feature holds no write.
+#[cfg(not(feature = "held-memory"))]
+pub type HeldParts = std::convert::Infallible;
+
+/// The pass hook of `held`.
+#[cfg(feature = "held-memory")]
+#[must_use]
+pub fn pass_notes(held: Option<&HeldParts>) -> Option<Arc<dyn PassNote>> {
+    held.map(crate::held::Parts::notes)
+}
+
+/// A build without the feature reads no pass.
+#[cfg(not(feature = "held-memory"))]
+#[must_use]
+pub fn pass_notes(_held: Option<&HeldParts>) -> Option<Arc<dyn PassNote>> {
+    None
+}
+
+/// The memory scope of the assistant of `owner`, as the engine names it:
+/// `agent:<kind>/<owner>`. The episodes live in `<scope>:episodes`.
+#[cfg(any(feature = "aletheia", feature = "fact-overwrite"))]
+#[must_use]
+pub fn assistant_scope(owner: &str) -> autumn_harvest_agent::memory::MemoryScope {
+    autumn_harvest_agent::memory::MemoryScope::new(format!(
+        "agent:{}/{owner}",
+        littleguy_core::ASSISTANT_KIND
+    ))
+}
+
 /// The store that `config` asks for. With no `backend`, a build with the
 /// `aletheia` feature takes AletheiaDB, with or without `[durability]`
 /// (ADR `aletheiadb-memory-is-durable`). A build without it takes SQLite.
@@ -154,17 +226,131 @@ pub fn directory(config: Option<&Config>, db: &Path) -> PathBuf {
 /// Gives the harness the stores, and the agents of `db` a directory, so the
 /// consolidation dispatcher finds the assistant.
 #[must_use]
-pub fn harness(harness: AgentHarness, stores: Stores, db: &Path) -> AgentHarness {
-    let harness = match stores {
-        Stores::Sqlite(stores) => harness
-            .memory(recorded(stores.clone(), &stores))
-            .episodes(stores),
+pub fn harness(
+    harness: AgentHarness,
+    stores: Stores,
+    db: &Path,
+    held: Option<HeldParts>,
+    zone: &str,
+) -> AgentHarness {
+    let (memory, episodes) = stack(stores, held, zone);
+    harness
+        .memory(memory)
+        .episodes(episodes)
+        .directory(Arc::new(autumn_harvest_agent::sqlite::Directory::open(db)))
+}
+
+/// The memory store below the hold: a write here is never held. An owner
+/// keep writes here (ADR `outside-text-is-held-apart`).
+///
+/// It does not tidy an edit (issue #241). The hold keeps the tidy edit with
+/// the full text of its entry. When that entry changes, the keep must fail.
+#[cfg(feature = "held-memory")]
+#[must_use]
+pub fn written(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    match stores {
+        Stores::Sqlite(stores) => superseding(recorded(stores.clone(), stores), stores, zone),
         #[cfg(feature = "aletheia")]
-        Stores::Aletheia(stores, log) => harness
-            .memory(recorded(stores.clone(), &log))
-            .episodes(stores),
+        Stores::Aletheia(stores, log) => superseding(recorded(stores.clone(), log), log, zone),
+    }
+}
+
+/// The memory and the episode stores of the harness. The hold wraps the
+/// memory store, and [`crate::tidy`] wraps the hold, so the hold sees the
+/// tidy edit.
+fn stack(
+    stores: Stores,
+    held: Option<HeldParts>,
+    zone: &str,
+) -> (
+    Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+) {
+    // Each arm builds both stores. A build without `aletheia` has one arm,
+    // and a match that only takes the stores out fails clippy there.
+    let (memory, episodes): (
+        Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+        Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+    ) = match stores {
+        Stores::Sqlite(stores) => (
+            superseding(recorded(stores.clone(), &stores), &stores, zone),
+            stores,
+        ),
+        #[cfg(feature = "aletheia")]
+        Stores::Aletheia(stores, log) => (
+            superseding(recorded(stores.clone(), &log), &log, zone),
+            stores,
+        ),
     };
-    harness.directory(Arc::new(autumn_harvest_agent::sqlite::Directory::open(db)))
+    let (memory, episodes) = holding(memory, episodes, held);
+    (crate::tidy::wrap(memory), episodes)
+}
+
+/// `memory` and `episodes` with each write from outside text held apart
+/// (ADR `outside-text-is-held-apart`).
+#[cfg(feature = "held-memory")]
+fn holding(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    episodes: Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+    held: Option<HeldParts>,
+) -> (
+    Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+) {
+    match held {
+        Some(parts) => parts.wrap(memory, episodes),
+        None => (memory, episodes),
+    }
+}
+
+/// A build without the feature holds no write.
+#[cfg(not(feature = "held-memory"))]
+fn holding(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    episodes: Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+    _held: Option<HeldParts>,
+) -> (
+    Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    Arc<dyn autumn_harvest_agent::episode::EpisodeStore>,
+) {
+    (memory, episodes)
+}
+
+/// `memory`, in which a newer fact replaces the older one of its subject
+/// and relation (ADR `a-newer-fact-replaces-the-older`). It wraps the
+/// record, so the record keeps each fact that a newer one replaces.
+///
+/// With the `fact-conflicts` feature, it also dates each entry in the zone
+/// `zone` and keeps the backlog of the conflict check in `log` (ADR
+/// `a-fact-ends-what-it-makes-false`).
+#[cfg(feature = "fact-overwrite")]
+fn superseding(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    log: &Arc<SqliteStores>,
+    zone: &str,
+) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    if cfg!(feature = "fact-conflicts") {
+        let zone = jiff::tz::TimeZone::get(zone).unwrap_or(jiff::tz::TimeZone::UTC);
+        crate::facts::wrap_dated(
+            memory,
+            crate::facts::Dating {
+                zone,
+                record: Arc::clone(log),
+            },
+        )
+    } else {
+        crate::facts::wrap_store(memory)
+    }
+}
+
+/// A build without the feature adds each fact as it comes.
+#[cfg(not(feature = "fact-overwrite"))]
+fn superseding(
+    memory: Arc<dyn autumn_harvest_agent::memory::MemoryStore>,
+    _log: &Arc<SqliteStores>,
+    _zone: &str,
+) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    memory
 }
 
 /// `memory`, with a record in `log` of each entry that leaves a block
@@ -253,27 +439,98 @@ pub async fn open_aletheia(
     Ok(Arc::new(stores))
 }
 
+/// What [`import_once`] found and did.
+#[cfg(feature = "aletheia")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    /// The rows of the source moved in now.
+    Now,
+    /// No source: the store is marked, and nothing moved.
+    Marked,
+    /// The move ran before, and the source is gone or did not change.
+    Same,
+    /// The move ran before, and the source changed since. The store does
+    /// not read the change.
+    Changed,
+    /// The move ran before this check existed. The store keeps the digest
+    /// of the source as it is now.
+    Baseline,
+    /// The source does not read, so the check did not run.
+    Unchecked,
+}
+
 /// Moves the memory rows of `source` into `stores` the first time, and
 /// marks the store imported. With no `source`, it only marks it. `from` and
 /// `to` name the two places for the log.
+///
+/// The store keeps a digest of the rows that it moved. Each later start
+/// compares that digest with `source` (issue 130). When the owner edits
+/// the memory on `backend = "sqlite"` after the move, the digests differ.
+/// The store does not read the edit, so each start logs a warning. The
+/// check only warns: when it fails, the start goes on.
 #[cfg(feature = "aletheia")]
 async fn import_once(
     stores: &littleguy_stores::aletheia::AletheiaStores,
     source: Option<&SqliteStores>,
     from: &Path,
     to: &Path,
-) -> Result<()> {
+) -> Result<Moved> {
     if stores.imported().await? {
-        return Ok(());
+        return Ok(match compare(stores, source, from).await {
+            Ok(moved) => moved,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    file = %from.display(),
+                    "the check of the memory rows of this file failed, and the start goes on"
+                );
+                Moved::Unchecked
+            }
+        });
     }
     let Some(source) = source else {
         stores.mark_imported().await?;
-        return Ok(());
+        stores
+            .set_moved_digest(littleguy_stores::EMPTY_MEMORY_DIGEST)
+            .await?;
+        return Ok(Moved::Marked);
     };
+    let digest = source.memory_digest()?;
     if stores.import(source.memory_rows()?).await? {
         tracing::info!(from = %from.display(), to = %to.display(), "the memory moved into AletheiaDB");
     }
-    Ok(())
+    stores.set_moved_digest(&digest).await?;
+    Ok(Moved::Now)
+}
+
+/// Compares the digest of `source` with the digest that `stores` kept at
+/// the move. With no `source`, nothing waits unread. A store with no
+/// digest takes the digest of `source` as its baseline.
+#[cfg(feature = "aletheia")]
+async fn compare(
+    stores: &littleguy_stores::aletheia::AletheiaStores,
+    source: Option<&SqliteStores>,
+    from: &Path,
+) -> Result<Moved> {
+    let digest = match source {
+        Some(source) => source.memory_digest()?,
+        None => littleguy_stores::EMPTY_MEMORY_DIGEST.to_owned(),
+    };
+    Ok(match stores.moved_digest().await? {
+        None => {
+            stores.set_moved_digest(&digest).await?;
+            Moved::Baseline
+        }
+        Some(kept) if kept == digest || source.is_none() => Moved::Same,
+        Some(_) => {
+            tracing::warn!(
+                file = %from.display(),
+                "the memory rows of this file changed after the move into AletheiaDB. \
+                 AletheiaDB does not read the change. To use it, set backend = \"sqlite\""
+            );
+            Moved::Changed
+        }
+    })
 }
 
 /// Opens the AletheiaDB store of the owner on the memory fleet of
@@ -365,16 +622,27 @@ async fn open_on_fleet(
         Err(error) if data.exists() => {
             tracing::info!(error = %format!("{error:#}"), "the memory opens again without its temporal vector index");
             AletheiaStores::forget_history(data)?;
-            durability.open_memory(template).await?
+            durability.open_memory(template.clone()).await?
         }
         Err(error) => return Err(error),
     };
+    // A full replay of the log sometimes counts a version two times (issue
+    // #228). The recount persists the indexes, then closes the memory and
+    // opens it again. The close also ships one generation.
+    let started = std::time::Instant::now();
+    let db = aletheia::open_counted(opened.db, |db| async {
+        drop(db);
+        durability.close_memory().await;
+        anyhow::Ok(durability.open_memory(template.clone()).await?.db)
+    })
+    .await?;
+    let recount_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(AletheiaStores::on_fleet(
-        opened.db,
+        db,
         &opened.data,
         Arc::clone(embedder),
         history,
-        opened.open_millis,
+        opened.open_millis.saturating_add(recount_millis),
     )
     .await)
 }
@@ -434,9 +702,23 @@ pub async fn fill_forever(stores: Arc<littleguy_stores::aletheia::AletheiaStores
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
-        if let Err(error) = stores.fill(&settings).await {
+        // A pause in the middle of a pass froze its read, and the read
+        // timed out at the next wake (issue #289).
+        if let Err(error) = crate::sprite_task::while_busy(stores.fill(&settings)).await {
             tracing::warn!(%error, "the vectors that wait fill at the next tick");
         }
+    }
+}
+
+/// Links the facts and episodes that wait for their entities, once (ADR
+/// `memory-is-an-entity-graph`). A failed pass only logs: the next start
+/// tries again, and a recall answers meanwhile with fewer graph hits.
+#[cfg(feature = "entity-graph")]
+pub async fn link_entities(stores: Arc<littleguy_stores::aletheia::AletheiaStores>) {
+    match stores.link_entities().await {
+        Ok(0) => {}
+        Ok(linked) => tracing::info!(linked, "the memory linked the entities of older facts"),
+        Err(error) => tracing::warn!(%error, "the entities of older facts link at the next start"),
     }
 }
 
@@ -476,7 +758,7 @@ pub fn move_status(dir: &Path, json: bool) -> Result<String> {
         Phase::Done => format!(
             "done: {} nodes wait for new vectors, which fill in the background \
              (`lg memory` shows the fill); the old memory is at {}",
-            journal.done,
+            journal.waiting.unwrap_or(journal.done),
             backup.display()
         ),
     });
@@ -534,6 +816,101 @@ pub fn schedule(rt: &mut SqliteRuntime, config: &MemoryConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An owner keep sends the full text of the entry that the hold saw.
+    /// When that entry changed, the keep fails. The store below the hold
+    /// does not read `old` again (issue #241).
+    #[cfg(feature = "held-memory")]
+    #[tokio::test]
+    async fn an_owner_keep_does_not_read_old_again() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
+        let scope = MemoryScope::new("agent:assistant/mark");
+        let raw = Arc::new(SqliteStores::open_in_memory().unwrap());
+        // An entry from before the fix keeps its dash. Then a later edit
+        // changes it, while a remove of the old text waits in the hold.
+        for (key, op) in [
+            (
+                "a",
+                MemoryOp::Add {
+                    block: "memory".into(),
+                    text: "- prefers tea".into(),
+                },
+            ),
+            (
+                "b",
+                MemoryOp::Replace {
+                    block: "memory".into(),
+                    old: "- prefers tea".into(),
+                    text: "prefers tea".into(),
+                },
+            ),
+        ] {
+            raw.apply(&scope, op, &EditKey::new(key)).await.unwrap();
+        }
+        let keep = MemoryOp::Remove {
+            block: "memory".into(),
+            old: "- prefers tea".into(),
+        };
+        let store = written(&Stores::Sqlite(Arc::clone(&raw)), "UTC");
+        assert!(store.apply(&scope, keep, &EditKey::new("k")).await.is_err());
+        let entries = raw
+            .load(&scope)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|block| block.label == "memory")
+            .unwrap()
+            .entries;
+        assert_eq!(entries, ["prefers tea"]);
+    }
+
+    /// Issue #241: the stack of the harness keeps a list item with no dash,
+    /// and finds the entry of a padded `old`.
+    #[tokio::test]
+    async fn the_memory_stack_tidies_each_edit() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
+        async fn memory(store: &dyn MemoryStore, scope: &MemoryScope) -> Vec<String> {
+            store
+                .load(scope)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|block| block.label == "memory")
+                .unwrap()
+                .entries
+        }
+        let scope = MemoryScope::new("agent:assistant/mark");
+        let sqlite = Stores::Sqlite(Arc::new(SqliteStores::open_in_memory().unwrap()));
+        let stores = vec![stack(sqlite, None, "UTC").0];
+        for (n, store) in (1..).zip(stores) {
+            // With `fact-conflicts`, each entry ends with its date.
+            let entry = format!("fact {n} a");
+            for (key, text) in [("a", format!("- {entry}")), ("b", format!("fact {n}0 b"))] {
+                let op = MemoryOp::Add {
+                    block: "memory".into(),
+                    text,
+                };
+                store
+                    .apply(&scope, op, &EditKey::new(format!("{n}{key}")))
+                    .await
+                    .unwrap();
+            }
+            let held = memory(store.as_ref(), &scope).await;
+            assert!(held.iter().any(|e| e.starts_with(&entry)), "{held:?}");
+            assert!(held.iter().all(|e| !e.starts_with('-')), "{held:?}");
+            let op = MemoryOp::Remove {
+                block: "memory".into(),
+                old: format!("fact {n} "),
+            };
+            store
+                .apply(&scope, op, &EditKey::new(format!("{n}r")))
+                .await
+                .unwrap();
+            let held = memory(store.as_ref(), &scope).await;
+            assert!(!held.iter().any(|e| e.starts_with(&entry)), "{held:?}");
+            assert!(held.iter().any(|e| e.starts_with(&format!("fact {n}0 b"))));
+        }
+    }
 
     /// A tenant file in WAL mode that another connection keeps open, as
     /// the replicator does.
@@ -599,6 +976,179 @@ mod tests {
         assert!(
             path_for(&db).exists(),
             "memory.db stays, so an owner can go back"
+        );
+    }
+
+    /// A memory op that adds `text` to the `memory` block.
+    #[cfg(feature = "aletheia")]
+    fn add_op(text: &str) -> autumn_harvest_agent::memory::MemoryOp {
+        autumn_harvest_agent::memory::MemoryOp::Add {
+            block: "memory".into(),
+            text: text.into(),
+        }
+    }
+
+    /// The `memory.db` and the AletheiaDB store beside `db`.
+    #[cfg(feature = "aletheia")]
+    async fn both(
+        db: &Path,
+    ) -> (
+        Arc<SqliteStores>,
+        littleguy_stores::aletheia::AletheiaStores,
+    ) {
+        let sqlite = open(db, None).unwrap();
+        let dir = littleguy_stores::aletheia::path_for(db);
+        let embedder = Arc::new(littleguy_core::embed::HashingEmbedder::new(16));
+        let stores = littleguy_stores::aletheia::AletheiaStores::open(&dir, embedder, 0)
+            .await
+            .unwrap();
+        (sqlite, stores)
+    }
+
+    /// Issue 130: an edit on the sqlite backend after the move is named at
+    /// the next AletheiaDB start, and is not read.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_change_of_memory_db_after_the_move_is_named() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        let scope = MemoryScope::new("agent:assistant/mark");
+        sqlite
+            .apply(&scope, add_op("A"), &EditKey::new("k1"))
+            .await
+            .unwrap();
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        let moved = || import_once(&stores, Some(&*sqlite), &from, &to);
+        assert_eq!(moved().await.unwrap(), Moved::Now);
+        assert_eq!(moved().await.unwrap(), Moved::Same);
+        // The owner goes back to `backend = "sqlite"` and adds C there.
+        sqlite
+            .apply(&scope, add_op("C"), &EditKey::new("k2"))
+            .await
+            .unwrap();
+        assert_eq!(moved().await.unwrap(), Moved::Changed);
+        assert_eq!(
+            moved().await.unwrap(),
+            Moved::Changed,
+            "each start names the change"
+        );
+        let blocks = MemoryStore::load(&stores, &scope).await.unwrap();
+        let memory = blocks.into_iter().find(|b| b.label == "memory").unwrap();
+        assert_eq!(memory.entries, vec![String::from("A")]);
+    }
+
+    /// Issue 130: a store that moved before the check takes the digest of
+    /// the source as its baseline, and names no change.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_move_from_before_the_check_takes_a_baseline() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        let scope = MemoryScope::new("agent:assistant/mark");
+        sqlite
+            .apply(&scope, add_op("A"), &EditKey::new("k1"))
+            .await
+            .unwrap();
+        stores.import(sqlite.memory_rows().unwrap()).await.unwrap();
+        assert_eq!(stores.moved_digest().await.unwrap(), None);
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        let moved = || import_once(&stores, Some(&*sqlite), &from, &to);
+        assert_eq!(moved().await.unwrap(), Moved::Baseline);
+        assert_eq!(moved().await.unwrap(), Moved::Same);
+    }
+
+    /// Issue 130: a store that started with no memory rows names the rows
+    /// that `memory.db` gains later.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn memory_rows_after_a_start_with_none_are_named() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        assert_eq!(
+            import_once(&stores, None, &from, &to).await.unwrap(),
+            Moved::Marked
+        );
+        // A memory.db with no memory row changes nothing.
+        sqlite.mark_sent("brief:1").unwrap();
+        let moved = || import_once(&stores, Some(&*sqlite), &from, &to);
+        assert_eq!(moved().await.unwrap(), Moved::Same);
+        sqlite
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                add_op("C"),
+                &EditKey::new("k1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved().await.unwrap(), Moved::Changed);
+    }
+
+    /// Issue 130: a source that does not read stops no start. The check
+    /// only warns.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_source_that_does_not_read_stops_no_start() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        sqlite
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                add_op("A"),
+                &EditKey::new("k1"),
+            )
+            .await
+            .unwrap();
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        let moved = || import_once(&stores, Some(&*sqlite), &from, &to);
+        assert_eq!(moved().await.unwrap(), Moved::Now);
+        rusqlite::Connection::open(path_for(&db))
+            .unwrap()
+            .execute_batch("DROP TABLE episode_logs")
+            .unwrap();
+        assert_eq!(moved().await.unwrap(), Moved::Unchecked);
+    }
+
+    /// Issue 130: a store that moved before the check, with no source now,
+    /// takes the empty baseline. A later memory.db with rows is named.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_move_from_before_the_check_with_no_source_takes_the_empty_baseline() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let (sqlite, stores) = both(&db).await;
+        stores.mark_imported().await.unwrap();
+        let (from, to) = (path_for(&db), dir.path().join("memory.aletheia"));
+        assert_eq!(
+            import_once(&stores, None, &from, &to).await.unwrap(),
+            Moved::Baseline
+        );
+        assert_eq!(
+            stores.moved_digest().await.unwrap().as_deref(),
+            Some(littleguy_stores::EMPTY_MEMORY_DIGEST)
+        );
+        sqlite
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                add_op("C"),
+                &EditKey::new("k1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            import_once(&stores, Some(&*sqlite), &from, &to)
+                .await
+                .unwrap(),
+            Moved::Changed
         );
     }
 
@@ -757,6 +1307,7 @@ mod tests {
             updated_ms: 2,
             total: 9,
             done: 3,
+            waiting: None,
             backup: String::from("memory.aletheia.backup-256-1"),
             source: Vec::new(),
             rolled_back: false,
@@ -792,6 +1343,22 @@ mod tests {
         write(&journal);
         let text = move_status(&dir, false).unwrap();
         assert!(text.contains("memory.aletheia.backup-256-1"), "{text}");
+        // A journal from before the count has no `waiting` key. It shows
+        // the vectors that came off.
+        let mut old = serde_json::to_value(&journal).unwrap();
+        old.as_object_mut().unwrap().remove("waiting");
+        std::fs::write(
+            reembed::journal_path(&dir),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        let text = move_status(&dir, false).unwrap();
+        assert!(text.contains("done: 3 nodes wait"), "{text}");
+        // Issue #241: the count of the nodes that wait, with no vector too.
+        journal.waiting = Some(7);
+        write(&journal);
+        let text = move_status(&dir, false).unwrap();
+        assert!(text.contains("done: 7 nodes wait"), "{text}");
         journal.rolled_back = true;
         write(&journal);
         assert!(move_status(&dir, false).unwrap().contains("rolled back"));
@@ -926,11 +1493,14 @@ mod tests {
             mark_entries(&*stores).await,
             vec![String::from("Mark drinks tea")]
         );
+        let moved = rows.memory_digest().unwrap();
+        assert_eq!(stores.moved_digest().await.unwrap(), Some(moved.clone()));
         drop(stores);
         durability.close_memory().await;
         // A row that the tenant gains later does not move: the import ran
         // once. The rows stay in the tenant database.
         add_fact(&*rows, "stale").await;
+        assert_ne!(rows.memory_digest().unwrap(), moved, "the start names it");
         let stores = open_aletheia_durable(&durability, &db, &MemoryConfig::default(), |_| None)
             .await
             .unwrap();
@@ -943,6 +1513,137 @@ mod tests {
             vec![String::from("Mark drinks tea"), String::from("stale")]
         );
         drop((stores, rows));
+        durability.close().await;
+    }
+
+    /// Issue 130: the first durable start moves memory.aletheia into the
+    /// fleet and memory.db into the tenant. The digest of the tenant rows
+    /// is the digest of the move, so the start names no change.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_move_into_durability_keeps_the_digest_of_the_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        std::fs::create_dir_all(&volume).unwrap();
+        add_fact(&*open(&db, None).unwrap(), "Mark drinks tea").await;
+        let config = MemoryConfig::default();
+        let digest = open(&db, None).unwrap().memory_digest().unwrap();
+        let stores = open_aletheia(&db, &config, |_| None).await.unwrap();
+        assert_eq!(stores.moved_digest().await.unwrap(), Some(digest.clone()));
+        drop(stores);
+        let durability = durable(&volume, &replica).await;
+        let stores = open_aletheia_durable(&durability, &db, &config, |_| None)
+            .await
+            .unwrap();
+        let tenant = durability.tenant().unwrap().path().to_path_buf();
+        let rows = open(&db, Some(&tenant)).unwrap();
+        assert_eq!(rows.memory_digest().unwrap(), digest);
+        assert_eq!(stores.moved_digest().await.unwrap(), Some(digest));
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        drop((stores, rows));
+        durability.close().await;
+    }
+
+    /// Appends the episode `id` of one chat of Mark.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    async fn chat(stores: &littleguy_stores::aletheia::AletheiaStores, id: &str) {
+        use autumn_harvest_agent::episode::{Episode, EpisodeStore};
+        use autumn_harvest_agent::memory::{EditKey, MemoryScope};
+        let episode = Episode {
+            id: id.into(),
+            text: "a chat".into(),
+            stop: autumn_harvest_agent::AgentStop::Completed,
+            at_ms: 1_700_000_000_000,
+            labels: std::collections::BTreeSet::new(),
+        };
+        stores
+            .append(
+                &MemoryScope::new("agent:assistant/mark:episodes"),
+                &EditKey::new(format!("episode:{id}")),
+                episode,
+                100,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Issue #228: a crash leaves a durable memory with its WAL alone. The
+    /// open replays it in full and recounts, so the health answers.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_memory_recounts_after_a_full_replay() {
+        use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        // Each chat writes its fact, then its episode, as the daemon does.
+        add_fact(&*stores, "Mark drinks tea").await;
+        chat(&stores, "e1").await;
+        let replace = MemoryOp::Replace {
+            block: "memory".into(),
+            old: "tea".into(),
+            text: "Mark drinks coffee".into(),
+        };
+        stores
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                replace,
+                &EditKey::new("replace"),
+            )
+            .await
+            .unwrap();
+        chat(&stores, "e2").await;
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        // The WAL alone, as a crash before a persist leaves it.
+        let wal = dir.path().join("wal");
+        std::fs::create_dir_all(&wal).unwrap();
+        for file in std::fs::read_dir(data.join("wal")).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), wal.join(file.file_name())).unwrap();
+        }
+        drop(stores);
+        durability.close_memory().await;
+        std::fs::remove_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::rename(&wal, data.join("wal")).unwrap();
+        // The replay counts a version two times. So the test shows the bug.
+        let template = littleguy_stores::aletheia::fleet_template(16, 0);
+        let opened = durability.open_memory(template).await.unwrap();
+        assert!(
+            !littleguy_stores::aletheia::counters_agree(&opened.db)
+                .await
+                .unwrap()
+        );
+        drop(opened);
+        durability.close_memory().await;
+        std::fs::remove_dir_all(data.join("indexes")).unwrap();
+
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        let versions = stores.health().await.unwrap().versions;
+        assert!(!versions.miscounted, "{versions:?}");
+        assert_eq!(
+            versions.anchors + versions.deltas,
+            versions.node_versions + versions.edge_versions,
+            "{versions:?}"
+        );
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks coffee")]
+        );
+        drop(stores);
         durability.close().await;
     }
 

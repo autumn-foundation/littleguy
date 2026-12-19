@@ -9,13 +9,7 @@ use super::*;
 use crate::testing::{self, TestServer};
 
 fn ctx() -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: String::from("call-1"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("run-1"), String::from("call-1"))
 }
 
 fn http(url: &str, bearer_env: Option<&str>) -> McpServer {
@@ -193,6 +187,26 @@ async fn the_bearer_token_comes_from_its_variable() {
     }
     // The token never shows in an error.
     assert!(!format!("{:?}", wrong.failed).contains("s3cret"));
+}
+
+/// The test server lists its tools out of name order. The tools come back
+/// in name order, so a server that reorders its list keeps the prompt
+/// cache of the tools at a restart.
+#[tokio::test]
+async fn the_tools_of_a_server_come_back_in_name_order() {
+    let server = testing::serve_http(None).await.unwrap();
+    let tools = connect(&[http(&server.url, None)], &vars(&[])).await;
+    let names: Vec<&str> = tools.tools.iter().map(|tool| tool.name()).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    let mut listed = testing::TOOLS;
+    listed.sort_unstable();
+    assert_ne!(
+        listed,
+        testing::TOOLS,
+        "the server lists its tools in order"
+    );
+    assert_eq!(names, sorted);
 }
 
 #[tokio::test]

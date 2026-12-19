@@ -63,7 +63,7 @@ impl Chats {
         let Some(relay) = self.relay.get().cloned() else {
             return;
         };
-        tokio::spawn(async move {
+        crate::sprite_task::spawn(async move {
             if let Err(error) = relay.release().await {
                 tracing::warn!(%error, "the relay did not take the release");
             }
@@ -151,6 +151,24 @@ impl Chats {
         let channel = self.open_dm(service, id).await?;
         self.send_with_buttons(service, &channel, text, buttons)
             .await
+    }
+
+    /// Sends `text` to the direct message channel of the user `id` on
+    /// `service`. It opens the channel at each call, so a kept answer to a
+    /// user reaches a service that was off at its first try.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the service is off, or the open or the send
+    /// fails.
+    pub async fn send_to_user(
+        &self,
+        service: Service,
+        id: &str,
+        text: &str,
+    ) -> Result<(), ChannelError> {
+        let channel = self.open_dm(service, id).await?;
+        self.send(service, &channel, text).await
     }
 
     /// Opens the direct message channel of the user `id` on `service`.

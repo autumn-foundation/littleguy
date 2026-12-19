@@ -68,10 +68,13 @@ across parallel branches.
 `formal/verus` proves the kernels. Each proved function mirrors a Rust
 function between `// mirror-begin` and `// mirror-end` markers. The test
 `verus_mirror` fails when the two drift. Change both in the same commit.
+A new proof module gets a row in `formal/verus/README.md`, in name order,
+with the files of its `// mirror:` lines.
+`cargo xtask mirror` fails without it.
 
 ## Engine facts that bind this repository
 
-- Depend on the published autumn-harvest crates (0.11 today). Work around a
+- Depend on the published autumn-harvest crates (0.12 today). Work around a
   missing engine piece here, and adopt the engine version at a later upgrade.
 - The SQLite runtime is a single writer. It takes `<db>.lock`, so a second
   daemon on one database fails to open it.

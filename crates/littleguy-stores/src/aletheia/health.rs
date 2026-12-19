@@ -24,8 +24,8 @@ use littleguy_core::latency::{self, Histogram};
 use serde_json::{Map, Value};
 
 use super::graph::{
-    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, EPISODE, FACT, FINDING, GOAL, IDEA, LOG, LOG_ENTRY,
-    LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL,
+    CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, GOAL, IDEA, LOG,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, SUBJECT, TOOL,
 };
 use super::{AletheiaStores, agent, now_ms};
 use crate::memory_health::{
@@ -34,9 +34,9 @@ use crate::memory_health::{
 };
 
 /// Each label that littleguy writes, in the order that a page lists them.
-pub const LABELS: [&str; 17] = [
-    FACT, EPISODE, NOTE, IDEA, GOAL, SKILL, SCRIPT, FINDING, PAGE, SCOPE, EDIT_KEY, LOG, LOG_ENTRY,
-    LOG_KEY, DERIVED, CLEAR, META,
+pub const LABELS: [&str; 19] = [
+    FACT, EPISODE, ENTITY, NOTE, IDEA, GOAL, SKILL, SCRIPT, TOOL, FINDING, PAGE, SCOPE, EDIT_KEY,
+    LOG, LOG_ENTRY, LOG_KEY, DERIVED, CLEAR, META,
 ];
 
 /// The most nodes that one browse returns.
@@ -115,6 +115,23 @@ impl Calls {
         }
     }
 
+    /// Counts an error of `kind` that a call that committed found, such as
+    /// a value that did not decode. It records no latency: the call itself
+    /// was counted already.
+    fn fail(&self, kind: Kind, message: String) {
+        self.kinds[kind.index()]
+            .errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .last_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(LastError {
+            at_ms: now_ms(),
+            kind: kind.name().to_owned(),
+            message,
+        });
+    }
+
     /// The stats of each kind with at least one call.
     fn stats(&self) -> Vec<CallStats> {
         Kind::ALL
@@ -164,7 +181,13 @@ impl Db {
         &self.calls
     }
 
+    /// Runs one call, counts it, and holds the Sprite while it runs (issue
+    /// #289). A pause would freeze the call, and its timeout would count
+    /// the pause, so the call would fail on the next wake. The guard covers
+    /// every caller, held work or not. A call of a few milliseconds holds
+    /// nothing.
     async fn timed<T>(&self, kind: Kind, call: impl Future<Output = DbResult<T>>) -> DbResult<T> {
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         let started = Instant::now();
         let result = call.await;
         self.calls.record(kind, started, &result);
@@ -187,6 +210,12 @@ impl Db {
         T: Send + 'static,
     {
         self.timed(Kind::Write, self.inner.write(body)).await
+    }
+
+    /// Counts an error that a write found after it committed, so health
+    /// reports it as the last error of a write.
+    pub(crate) fn write_failed(&self, message: String) {
+        self.calls.fail(Kind::Write, message);
     }
 
     /// [`AletheiaDb::semantic_search`], counted.
@@ -244,6 +273,52 @@ struct EngineStats {
 /// A count as `u64`.
 fn count(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+/// The nodes, the edges, the versions and the WAL of `read`. A read that
+/// panicked takes the nodes and the edges from the current state, which
+/// keeps no version counters. Its versions and its WAL stay empty.
+fn from_read(
+    read: super::recount::StatsRead,
+    engine: &autumn_plugin_aletheiadb::aletheiadb::AletheiaDB,
+) -> (u64, u64, Versions, Wal) {
+    use super::recount::StatsRead;
+    let (stats, miscounted) = match read {
+        StatsRead::Counted(stats) => (stats, false),
+        StatsRead::Miscounted(stats) => (stats, true),
+        StatsRead::Unread => {
+            let versions = Versions {
+                miscounted: true,
+                ..Versions::default()
+            };
+            return (
+                count(engine.node_count()),
+                count(engine.edge_count()),
+                versions,
+                Wal::default(),
+            );
+        }
+    };
+    let historical = &stats.historical;
+    let versions = Versions {
+        node_versions: count(historical.total_node_versions),
+        edge_versions: count(historical.total_edge_versions),
+        anchors: count(historical.anchor_count),
+        deltas: count(historical.delta_count),
+        miscounted,
+    };
+    let wal = Wal {
+        durability: stats.wal.durability_mode.clone(),
+        lsn: stats.wal.current_lsn,
+        appends: stats.wal.total_appends,
+        healthy: stats.wal.healthy,
+    };
+    (
+        count(stats.current.node_count),
+        count(stats.current.edge_count),
+        versions,
+        wal,
+    )
 }
 
 /// The bytes under `path`, with each file in each directory under it. A
@@ -343,7 +418,10 @@ impl AletheiaStores {
         let stats = self
             .db
             .with_engine("memory_health", |engine| {
-                let stats = engine.stats();
+                // Counters that disagree make `stats()` panic in a debug
+                // build, and give an incorrect count in a release build
+                // (issue #228). Neither fails the read.
+                let read = super::recount::read_stats(engine);
                 // The planner counts the labels and the vectors. A refresh
                 // reads index lengths, never each node.
                 engine.refresh_statistics();
@@ -359,28 +437,25 @@ impl AletheiaStores {
                     })
                     .filter(|label| label.nodes > 0)
                     .collect();
-                let historical = &stats.historical;
+                let (nodes, edges, versions, wal) = from_read(read, engine);
                 Ok::<_, AletheiaDbError>(EngineStats {
-                    nodes: count(stats.current.node_count),
-                    edges: count(stats.current.edge_count),
+                    nodes,
+                    edges,
                     vectors: count(planner.vector_count()),
                     labels,
-                    versions: Versions {
-                        node_versions: count(historical.total_node_versions),
-                        edge_versions: count(historical.total_edge_versions),
-                        anchors: count(historical.anchor_count),
-                        deltas: count(historical.delta_count),
-                    },
-                    wal: Wal {
-                        durability: stats.wal.durability_mode.clone(),
-                        lsn: stats.wal.current_lsn,
-                        appends: stats.wal.total_appends,
-                        healthy: stats.wal.healthy,
-                    },
+                    versions,
+                    wal,
                 })
             })
             .await
             .map_err(|e| agent(&e))?;
+        // The planner counts the entities as it counts each label.
+        let entities = stats
+            .labels
+            .iter()
+            .find(|label| label.label == ENTITY)
+            .map_or(0, |label| label.nodes);
+        let relations = self.relations().await?;
         let history = self.history_snapshots().await?.map(|snapshots| History {
             snapshots: count(snapshots),
             max_snapshots: count(self.history),
@@ -411,7 +486,27 @@ impl AletheiaStores {
             last_error: self.db.calls().last_error(),
             samples: Vec::new(),
             embedding: self.filler.progress(),
+            held: crate::held::HeldStats::default(),
+            entities,
+            relations,
         })
+    }
+
+    /// The `SUBJECT` edges into the current entities: one for each fact
+    /// version that links entities (ADR `memory-is-an-entity-graph`). The
+    /// engine keeps no count of an edge label, so it reads the edges of
+    /// each entity once.
+    async fn relations(&self) -> Result<u64, AgentError> {
+        self.db
+            .read(|tx| {
+                let mut relations = 0;
+                for id in tx.find_nodes(ENTITY, "kind", &Value::from(ENTITY))? {
+                    relations += count(tx.incoming(id, Some(SUBJECT))?.len());
+                }
+                Ok(relations)
+            })
+            .await
+            .map_err(|e| agent(&e))
     }
 
     /// The newest `limit` current nodes of `label`, newest first, at most
@@ -517,7 +612,60 @@ pub(super) fn dir_of(path: &str, on_disk: bool) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use littleguy_core::embed::HashingEmbedder;
+
     use super::*;
+
+    /// The guards of the test holder that are alive.
+    static LIVE: AtomicU64 = AtomicU64::new(0);
+
+    struct Counted;
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn counted() -> Box<dyn Send + Sync> {
+        LIVE.fetch_add(1, Ordering::SeqCst);
+        Box::new(Counted)
+    }
+
+    /// Regression for issue #289: the background fill read the store with
+    /// no hold, a pause froze the read, and the read timed out at the wake.
+    /// Each call through `Db` now holds the Sprite while it runs, whoever
+    /// calls it.
+    #[tokio::test]
+    async fn every_store_call_holds_the_sprite_while_it_runs() {
+        littleguy_core::sprite_hold::install(counted);
+        let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap();
+        let in_read = stores
+            .db
+            .read(|_| Ok(LIVE.load(Ordering::SeqCst)))
+            .await
+            .unwrap();
+        assert!(in_read >= 1, "a read runs under a guard");
+        let in_write = stores
+            .db
+            .write(|_| Ok(LIVE.load(Ordering::SeqCst)))
+            .await
+            .unwrap();
+        assert!(in_write >= 1, "a write runs under a guard");
+        let in_engine = stores
+            .db
+            .with_engine("count", |_| {
+                Ok::<_, AletheiaDbError>(LIVE.load(Ordering::SeqCst))
+            })
+            .await
+            .unwrap();
+        assert!(in_engine >= 1, "an engine call runs under a guard");
+    }
 
     #[test]
     fn a_failed_call_counts_and_keeps_its_error() {

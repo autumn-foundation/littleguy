@@ -37,6 +37,7 @@ pub(super) struct RawTelemetry {
     /// The percent of new traces to keep, from 0 to 100. A span with a
     /// parent follows the choice of its parent. The default is 100, and 0 is
     /// refused while traces go out, because a ratio of zero drops every one.
+    #[schemars(range(max = 100))]
     sample_percent: Option<u8>,
     /// Whether spans go out. The default is true.
     traces: Option<bool>,
@@ -46,6 +47,7 @@ pub(super) struct RawTelemetry {
     logs: Option<bool>,
     /// The seconds between two metric exports, at least 5. The default
     /// is 60.
+    #[schemars(range(min = MIN_METRICS_SECS))]
     metrics_secs: Option<u64>,
 }
 
@@ -199,12 +201,14 @@ mod tests {
     fn a_zero_sample_percent_is_refused_rather_than_dropping_every_trace() {
         // `traces = true` with `sample_percent = 0` said that traces go out
         // while the SDK would drop all of them.
-        assert!(error("endpoint = \"https://z.example\"\nsample_percent = 0")
-            .contains("traces = false"));
+        assert!(
+            error("endpoint = \"https://z.example\"\nsample_percent = 0")
+                .contains("traces = false")
+        );
         // With traces already off, a zero ratio drops nothing that was not
         // dropped already, so it is allowed.
-        let config = parse("endpoint = \"https://z.example\"\nsample_percent = 0\ntraces = false")
-            .unwrap();
+        let config =
+            parse("endpoint = \"https://z.example\"\nsample_percent = 0\ntraces = false").unwrap();
         assert_eq!(config.telemetry.unwrap().sample_percent, 0);
         // A single percent is a small ratio, not a dropped one.
         let config = parse("endpoint = \"https://z.example\"\nsample_percent = 1").unwrap();

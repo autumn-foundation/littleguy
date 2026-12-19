@@ -250,14 +250,32 @@ pub fn plan(
             .with_context(|| format!("[telemetry] bearer_env names {name}, which is not set"))?;
         headers.insert(String::from("authorization"), format!("Bearer {token}"));
     }
-    Ok(Plan {
-        headers,
-        resource: vec![
-            ("service.name", config.service_name.clone()),
-            ("service.version", String::from(env!("CARGO_PKG_VERSION"))),
-            ("lg.owner", owner.to_owned()),
-        ],
-    })
+    let mut resource = vec![
+        ("service.name", config.service_name.clone()),
+        ("service.version", String::from(env!("CARGO_PKG_VERSION"))),
+        ("lg.owner", owner.to_owned()),
+    ];
+    if let Some(commit) = revision(REVISION) {
+        resource.push(("vcs.ref.head.revision", commit));
+    }
+    Ok(Plan { headers, resource })
+}
+
+/// The commit of this build, as `cargo xtask dist` stamps it. The index of
+/// an owner resolves the code location of a span at this commit (zerg ADR
+/// `runtime-in-the-index`). A build with no stamp sends none.
+const REVISION: Option<&str> = option_env!("LG_GIT_REVISION");
+
+/// `stamp` when it is a whole commit id: 40 lowercase hex characters. A
+/// short or malformed stamp is no revision, so the index never pins a span
+/// to the wrong commit.
+fn revision(stamp: Option<&str>) -> Option<String> {
+    let stamp = stamp?.trim();
+    (stamp.len() == 40
+        && stamp
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then(|| stamp.to_owned())
 }
 
 /// Starts the exporters of `config` into `late`, for the agent of `owner`.
@@ -345,9 +363,9 @@ pub fn start(
 /// A blocking HTTP client for the exporters. They export from threads of
 /// their own, with no Tokio runtime. A blocking client must not build on a
 /// runtime thread, so it builds on a thread of its own.
-fn blocking_client() -> Result<reqwest_otlp::blocking::Client> {
+fn blocking_client() -> Result<reqwest_13::blocking::Client> {
     std::thread::spawn(|| {
-        reqwest_otlp::blocking::Client::builder()
+        reqwest_13::blocking::Client::builder()
             .timeout(EXPORT_TIMEOUT)
             .build()
     })
@@ -361,6 +379,7 @@ fn blocking_client() -> Result<reqwest_otlp::blocking::Client> {
 struct Meters {
     model_duration: Histogram<f64>,
     model_tokens: Histogram<u64>,
+    cache_tokens: Histogram<u64>,
     tool_duration: Histogram<f64>,
     tool_errors: Counter<u64>,
     job_duration: Histogram<f64>,
@@ -378,6 +397,16 @@ impl Meters {
                 .u64_histogram("gen_ai.client.token.usage")
                 .with_unit("{token}")
                 .with_description("The tokens of one model call")
+                .build(),
+            // The input count of `gen_ai.client.token.usage` holds the
+            // cached tokens already. So the cache reads and writes go to an
+            // instrument of their own, and no token counts twice.
+            cache_tokens: meter
+                .u64_histogram("lg.model.cache.tokens")
+                .with_unit("{token}")
+                .with_description(
+                    "The prompt tokens of one model call read from or written to the cache",
+                )
                 .build(),
             tool_duration: meter
                 .f64_histogram("lg.tool.duration")
@@ -409,28 +438,50 @@ pub fn model_call(
     usage: Option<&autumn_harvest_agent::TokenUsage>,
     error: Option<&str>,
 ) {
-    let Some(meters) = METERS.get() else {
-        return;
-    };
-    let mut attributes = vec![
-        KeyValue::new("gen_ai.operation.name", "chat"),
-        KeyValue::new("gen_ai.provider.name", provider),
-        KeyValue::new("gen_ai.request.model", model.to_owned()),
-    ];
-    if let Some(error) = error {
-        attributes.push(KeyValue::new("error.type", error.to_owned()));
+    if let Some(meters) = METERS.get() {
+        meters.model_call(provider, model, started, usage, error);
     }
-    meters
-        .model_duration
-        .record(started.elapsed().as_secs_f64(), &attributes);
-    if let Some(usage) = usage {
-        for (kind, tokens) in [
-            ("input", usage.input_tokens),
-            ("output", usage.output_tokens),
-        ] {
-            let mut attributes = attributes.clone();
-            attributes.push(KeyValue::new("gen_ai.token.type", kind));
-            meters.model_tokens.record(u64::from(tokens), &attributes);
+}
+
+impl Meters {
+    /// Records one model call on these instruments. See [`model_call`].
+    fn model_call(
+        &self,
+        provider: &'static str,
+        model: &str,
+        started: Instant,
+        usage: Option<&autumn_harvest_agent::TokenUsage>,
+        error: Option<&str>,
+    ) {
+        let meters = self;
+        let mut attributes = vec![
+            KeyValue::new("gen_ai.operation.name", "chat"),
+            KeyValue::new("gen_ai.provider.name", provider),
+            KeyValue::new("gen_ai.request.model", model.to_owned()),
+        ];
+        if let Some(error) = error {
+            attributes.push(KeyValue::new("error.type", error.to_owned()));
+        }
+        meters
+            .model_duration
+            .record(started.elapsed().as_secs_f64(), &attributes);
+        if let Some(usage) = usage {
+            for (kind, tokens) in [
+                ("input", usage.input_tokens),
+                ("output", usage.output_tokens),
+            ] {
+                let mut attributes = attributes.clone();
+                attributes.push(KeyValue::new("gen_ai.token.type", kind));
+                meters.model_tokens.record(u64::from(tokens), &attributes);
+            }
+            for (kind, tokens) in [
+                ("read", usage.cache_read_tokens),
+                ("write", usage.cache_write_tokens),
+            ] {
+                let mut attributes = attributes.clone();
+                attributes.push(KeyValue::new("lg.cache.kind", kind));
+                meters.cache_tokens.record(u64::from(tokens), &attributes);
+            }
         }
     }
 }
@@ -486,5 +537,117 @@ pub(super) mod testing {
             f();
             exporter.get_finished_spans().unwrap_or_default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry_sdk::metrics::InMemoryMetricExporter;
+    use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+
+    use super::*;
+
+    #[test]
+    fn only_a_whole_commit_id_is_a_revision() {
+        let commit = "0c039b0e5a1f4b8f0d6a2c9e7b1d3f5a8c0e2d4b";
+        assert_eq!(revision(Some(commit)).as_deref(), Some(commit));
+        assert_eq!(
+            revision(Some(&format!(" {commit}\n"))).as_deref(),
+            Some(commit)
+        );
+        for bad in [
+            "",
+            "0c039b0",
+            "0C039B0E5A1F4B8F0D6A2C9E7B1D3F5A8C0E2D4B",
+            "unknown",
+        ] {
+            assert_eq!(revision(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(revision(None), None);
+    }
+
+    #[test]
+    fn each_span_names_its_file_and_line_for_the_index() {
+        let spans = testing::spans_of(|| {
+            let span = tracing::info_span!("execute_tool run_code");
+            drop(span.enter());
+        });
+        let span = spans.first().expect("one span");
+        let attribute = |key: &str| {
+            span.attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == key)
+                .map(|kv| kv.value.to_string())
+        };
+        assert_eq!(
+            attribute("code.file.path").as_deref(),
+            Some("crates/littleguy/src/telemetry/otel.rs")
+        );
+        assert!(attribute("code.line.number").is_some());
+    }
+
+    /// The sum and the count of `metric` at each value of `key`.
+    fn by_kind(metrics: &[ResourceMetrics], metric: &str, key: &str) -> Vec<(String, u64, u64)> {
+        let mut points = Vec::new();
+        for resource in metrics {
+            for scope in resource.scope_metrics() {
+                for found in scope.metrics().filter(|m| m.name() == metric) {
+                    let AggregatedMetrics::U64(MetricData::Histogram(histogram)) = found.data()
+                    else {
+                        panic!("{metric} is not a u64 histogram");
+                    };
+                    for point in histogram.data_points() {
+                        let kind = point
+                            .attributes()
+                            .find(|kv| kv.key.as_str() == key)
+                            .map(|kv| kv.value.to_string())
+                            .unwrap_or_default();
+                        points.push((kind, point.sum(), point.count()));
+                    }
+                }
+            }
+        }
+        points.sort();
+        points
+    }
+
+    #[test]
+    fn the_cache_tokens_go_to_an_instrument_of_their_own() {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        let meters = Meters::new(&provider.meter(SCOPE));
+        let usage = autumn_harvest_agent::TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 20,
+            cache_read_tokens: 700,
+            cache_write_tokens: 200,
+        };
+        meters.model_call(
+            "anthropic",
+            "claude-opus-5-5",
+            Instant::now(),
+            Some(&usage),
+            None,
+        );
+        provider.force_flush().unwrap();
+        let metrics = exporter.get_finished_metrics().unwrap();
+        assert_eq!(
+            by_kind(&metrics, "lg.model.cache.tokens", "lg.cache.kind"),
+            [
+                (String::from("read"), 700, 1),
+                (String::from("write"), 200, 1)
+            ]
+        );
+        // The token usage keeps its input and output only: the input holds
+        // the cached tokens already.
+        assert_eq!(
+            by_kind(&metrics, "gen_ai.client.token.usage", "gen_ai.token.type"),
+            [
+                (String::from("input"), 1_000, 1),
+                (String::from("output"), 20, 1)
+            ]
+        );
     }
 }

@@ -28,6 +28,118 @@ use littleguy_tools::{FetchLog, file_tools};
 #[cfg(feature = "web")]
 use littleguy_tools::{FetchTool, SearchTool};
 
+/// The methods of [`Tool`] that a wrapper passes to its `inner` tool as
+/// they are (issue #473).
+///
+/// A wrapper that drops one of them makes the harness read its default. So
+/// each wrapper of this crate expands this one list, and a new trait method
+/// needs one edit here.
+///
+/// The list leaves out four groups:
+///
+/// - `execute`, `execute_effect`, `reconcile` and `compensate`. Each one
+///   runs a call, so each wrapper keeps its own work around it.
+/// - `confinement` and `builtin`. Each returns a sealed marker that binds
+///   the concrete type. A forwarded marker grants nothing, so the default
+///   `None` says the same.
+macro_rules! forward_tool {
+    () => {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn description(&self) -> &str {
+            self.inner.description()
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            self.inner.input_schema()
+        }
+
+        fn effect(&self) -> autumn_harvest_agent::ToolEffect {
+            self.inner.effect()
+        }
+
+        fn labels(&self) -> &[String] {
+            self.inner.labels()
+        }
+
+        fn interruptible(&self) -> bool {
+            self.inner.interruptible()
+        }
+
+        fn uses_workspace(&self) -> bool {
+            self.inner.uses_workspace()
+        }
+
+        fn reversibility(&self) -> autumn_harvest_agent::reversibility::Reversibility {
+            self.inner.reversibility()
+        }
+
+        fn idempotent(&self) -> bool {
+            self.inner.idempotent()
+        }
+
+        fn retriable(&self) -> bool {
+            self.inner.retriable()
+        }
+
+        fn reconciles(&self) -> bool {
+            self.inner.reconciles()
+        }
+
+        fn key_placement(&self) -> Option<autumn_harvest_agent::reversibility::KeyPlacement> {
+            self.inner.key_placement()
+        }
+
+        fn compensates(&self) -> bool {
+            self.inner.compensates()
+        }
+
+        fn captures(&self) -> bool {
+            self.inner.captures()
+        }
+
+        fn classify<'a>(
+            &'a self,
+            input: serde_json::Value,
+            ctx: &'a autumn_harvest_agent::ToolContext,
+        ) -> autumn_harvest_agent::BoxFuture<
+            'a,
+            Result<
+                autumn_harvest_agent::reversibility::Classified,
+                autumn_harvest_agent::AgentError,
+            >,
+        > {
+            self.inner.classify(input, ctx)
+        }
+
+        fn discards_before_image(&self) -> bool {
+            self.inner.discards_before_image()
+        }
+
+        fn discard_before_image<'a>(
+            &'a self,
+            copy: &'a autumn_harvest_agent::reversibility::RemoteCopy,
+            ctx: &'a autumn_harvest_agent::ToolContext,
+        ) -> autumn_harvest_agent::BoxFuture<'a, Result<(), autumn_harvest_agent::AgentError>> {
+            self.inner.discard_before_image(copy, ctx)
+        }
+
+        fn fence(&self) -> autumn_harvest_agent::reversibility::Fence {
+            self.inner.fence()
+        }
+
+        fn fence_case(
+            &self,
+        ) -> Option<autumn_harvest_agent::reversibility::conformance::FenceCase> {
+            self.inner.fence_case()
+        }
+    };
+}
+
+pub(crate) use forward_tool;
+
 /// The variable that holds the Brave Search API key.
 pub const SEARCH_KEY_ENV: &str = "LG_BRAVE_API_KEY";
 
@@ -160,19 +272,22 @@ fn web_tools(
 /// The tools that `config` turns on, and the workspace store they need.
 #[derive(Debug, Default)]
 pub struct Tools {
-    tools: Vec<Arc<dyn Tool>>,
+    list: Vec<Arc<dyn Tool>>,
     workspace: Option<PathBuf>,
+    /// The tools behind the meta tools (ADR `tools-behind-a-catalog`).
+    #[cfg(feature = "catalog")]
+    catalog: Option<Arc<crate::catalog::Catalog>>,
 }
 
 impl Tools {
-    /// The tools of `config`. The workspace lives beside `db`, and the run
-    /// log tools read `runtime`. Web search needs `search_key`, and
-    /// `web_fetch` reports each page to `fetch_log`.
+    /// The tools of `config`. The workspace lives beside `db`. Web search
+    /// needs `search_key`, and `web_fetch` reports each page to
+    /// `fetch_log`. The run log tools read the memory store too, so the
+    /// daemon adds them with the own tools of the assistant.
     #[must_use]
     pub fn new(
         config: &ToolsConfig,
         db: &Path,
-        runtime: &Path,
         search_key: Option<&str>,
         fetch_log: Option<Arc<dyn FetchLog>>,
     ) -> Self {
@@ -190,33 +305,76 @@ impl Tools {
             #[cfg(feature = "grep-files")]
             tools.push(littleguy_tools::grep_files_tool());
         }
-        #[cfg(feature = "self-debug")]
-        if config.runs {
-            tools.extend(crate::runlog::tools(runtime));
-        }
-        #[cfg(not(feature = "self-debug"))]
-        let _ = runtime;
         Self {
-            tools,
+            list: tools,
             workspace: config.files.then(|| workspace_for(db)),
+            #[cfg(feature = "catalog")]
+            catalog: None,
         }
     }
 
     /// Adds `extra`, such as the tools of the MCP servers.
     #[must_use]
     pub fn with(mut self, extra: impl IntoIterator<Item = Arc<dyn Tool>>) -> Self {
-        self.tools.extend(extra);
+        self.list.extend(extra);
         self
+    }
+
+    /// The tools, with each tool that is not core behind the meta tools,
+    /// when `config` turns the catalog on (ADR `tools-behind-a-catalog`).
+    /// The meta tools join even with no tool to hide. So the first tool of
+    /// a new MCP server joins the catalog, and the tools that the provider
+    /// sees stay the same.
+    #[cfg(feature = "catalog")]
+    #[must_use]
+    pub fn catalogued(mut self, config: &ToolsConfig) -> Self {
+        if !config.catalog_on() {
+            return self;
+        }
+        let unmatched = crate::catalog::unmatched(&self.list, &config.catalog_keep);
+        if !unmatched.is_empty() {
+            tracing::warn!(names = ?unmatched, "[tools] catalog_keep names no tool");
+        }
+        let catalog = crate::catalog::Catalog::new(&self.list, &config.catalog_keep);
+        if catalog.is_empty() {
+            tracing::info!("the catalog has no tool yet: the meta tools wait for one");
+        } else {
+            tracing::info!(tools = ?catalog.names(), "the catalog tools");
+        }
+        let catalog = Arc::new(catalog);
+        self.list.extend(crate::catalog::tools(&catalog));
+        self.catalog = Some(catalog);
+        self
+    }
+
+    /// The catalog of the meta tools, when the catalog is on.
+    #[cfg(feature = "catalog")]
+    #[must_use]
+    pub fn catalog(&self) -> Option<Arc<crate::catalog::Catalog>> {
+        self.catalog.clone()
     }
 
     /// Each tool, with its calls recorded in `traces` (ADR 0028).
     #[cfg(feature = "self-debug")]
     #[must_use]
     pub fn traced(mut self, traces: &Arc<crate::trace::Traces>) -> Self {
-        self.tools = self
-            .tools
+        self.list = self
+            .list
             .into_iter()
             .map(|tool| crate::trace::Traced::wrap(tool, traces))
+            .collect();
+        self
+    }
+
+    /// Each tool, with each call sent to the live taps for an editor (ADR
+    /// `the-assistant-in-an-editor`).
+    #[cfg(feature = "acp")]
+    #[must_use]
+    pub fn watched(mut self, live: &Arc<crate::daemon::live::Live>) -> Self {
+        self.list = self
+            .list
+            .into_iter()
+            .map(|tool| crate::watched::Watched::wrap(tool, live))
             .collect();
         self
     }
@@ -225,8 +383,8 @@ impl Tools {
     /// `opentelemetry`).
     #[must_use]
     pub fn spanned(mut self) -> Self {
-        self.tools = self
-            .tools
+        self.list = self
+            .list
             .into_iter()
             .map(crate::telemetry::SpannedTool::wrap)
             .collect();
@@ -236,13 +394,13 @@ impl Tools {
     /// The tools, in order.
     #[must_use]
     pub fn all(&self) -> &[Arc<dyn Tool>] {
-        &self.tools
+        &self.list
     }
 
     /// The names of the tools, in order.
     #[must_use]
     pub fn names(&self) -> Vec<&str> {
-        self.tools.iter().map(|tool| tool.name()).collect()
+        self.list.iter().map(|tool| tool.name()).collect()
     }
 
     /// Gives the harness the tools and the workspace store, and the
@@ -253,7 +411,7 @@ impl Tools {
         harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile) {
-        let harness = harness.tools(self.tools);
+        let harness = harness.tools(self.list);
         match self.workspace {
             Some(root) => (
                 harness.workspace(workspace_store(root)),
@@ -275,13 +433,16 @@ pub fn workspace_store(root: PathBuf) -> WorkspaceStore {
 }
 
 #[cfg(test)]
+mod forward_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_config_picks_the_tools() {
         let db = Path::new("/var/lg/lg.db");
-        let all = Tools::new(&ToolsConfig::default(), db, db, Some("k"), None);
+        let all = Tools::new(&ToolsConfig::default(), db, Some("k"), None);
         let web: &[&str] = if cfg!(feature = "web") {
             &["web_fetch", "web_search"]
         } else {
@@ -294,17 +455,7 @@ mod tests {
         if cfg!(feature = "grep-files") {
             files.push("grep_files");
         }
-        let runs: &[&str] = if cfg!(feature = "self-debug") {
-            &["recent_runs", "failed_attempts", "model_usage"]
-        } else {
-            &[]
-        };
-        let expected: Vec<&str> = web
-            .iter()
-            .copied()
-            .chain(files)
-            .chain(runs.iter().copied())
-            .collect();
+        let expected: Vec<&str> = web.iter().copied().chain(files).collect();
         assert_eq!(all.names(), expected);
         assert_eq!(
             all.workspace.as_deref(),
@@ -312,7 +463,7 @@ mod tests {
         );
 
         // Without a key there is no search.
-        let keyless = Tools::new(&ToolsConfig::default(), db, db, None, None);
+        let keyless = Tools::new(&ToolsConfig::default(), db, None, None);
         assert!(!keyless.names().contains(&"web_search"));
 
         let none = ToolsConfig {
@@ -322,9 +473,72 @@ mod tests {
             runs: false,
             ..ToolsConfig::default()
         };
-        let empty = Tools::new(&none, db, db, Some("k"), None);
+        let empty = Tools::new(&none, db, Some("k"), None);
         assert_eq!(empty.names().len(), 0);
         assert_eq!(empty.workspace, None);
+    }
+
+    /// When each tool is kept, the catalog is empty. The meta tools still
+    /// join the list, so a later tool changes no tool that the provider
+    /// sees.
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn a_list_with_each_tool_kept_still_gets_the_meta_tools() {
+        let mut config = ToolsConfig::default();
+        let tools = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None);
+        config.catalog_keep = tools.names().iter().map(ToString::to_string).collect();
+        let before = tools.names().len();
+        let tools = tools.catalogued(&config);
+        assert_eq!(tools.names().len(), before + 3);
+        assert!(tools.catalog().is_some_and(|catalog| catalog.is_empty()));
+        for meta in littleguy_core::catalog::META_TOOLS {
+            assert!(tools.names().contains(&meta), "{meta}");
+        }
+    }
+
+    /// A new tool, such as one of a new MCP server, joins the catalog. The
+    /// tools that the provider sees stay byte for byte the same, from the
+    /// first tool of the catalog on (ADR `tools-behind-a-catalog`).
+    #[cfg(feature = "catalog")]
+    #[test]
+    fn a_new_tool_changes_no_tool_that_the_provider_sees() {
+        use autumn_harvest_agent::{ChatRequest, FnTool};
+        let mcp = |name: &str| -> Arc<dyn Tool> {
+            Arc::new(FnTool::new(
+                name,
+                "A tool of a new server.",
+                serde_json::json!({"type": "object"}),
+                |_| async { Ok(serde_json::json!("done")) },
+            ))
+        };
+        let mut config = ToolsConfig::default();
+        let base = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None);
+        config.catalog_keep = base.names().iter().map(ToString::to_string).collect();
+        let sent = |extra: Vec<Arc<dyn Tool>>| {
+            let tools = Tools::new(
+                &ToolsConfig::default(),
+                Path::new("/var/lg/lg.db"),
+                None,
+                None,
+            )
+            .with(extra)
+            .catalogued(&config);
+            let request = ChatRequest {
+                messages: Vec::new(),
+                tools: tools.all().iter().map(|tool| tool.definition()).collect(),
+                max_tokens: None,
+                temperature: None,
+                draw: None,
+            };
+            let catalog = tools.catalog().unwrap_or_default();
+            crate::catalog::shown(&request, &catalog).map_or(request.tools, |seen| seen.tools)
+        };
+        let none = sent(Vec::new());
+        assert_eq!(sent(vec![mcp("fleet__fleet_chat")]), none);
+        assert_eq!(
+            sent(vec![mcp("fleet__fleet_chat"), mcp("mail__send")]),
+            none
+        );
     }
 
     #[cfg(not(feature = "mcp"))]
@@ -391,14 +605,7 @@ mod tests {
             runs: false,
             ..ToolsConfig::default()
         };
-        let tools = Tools::new(
-            &config,
-            Path::new("/var/lg/lg.db"),
-            Path::new("/var/lg/lg.db"),
-            None,
-            None,
-        )
-        .with(mcp);
+        let tools = Tools::new(&config, Path::new("/var/lg/lg.db"), None, None).with(mcp);
         assert_eq!(tools.names(), ["web_fetch", "web__echo"]);
         assert_eq!(tools.all().len(), 2);
     }

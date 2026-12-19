@@ -22,7 +22,7 @@ use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, WorkspaceMount};
 use littleguy_core::Config;
 use littleguy_stores::SqliteStores;
-use littleguy_stores::runtime_state::{EntityState, entity_state};
+use littleguy_stores::runtime_state::{EntityState, StateReader};
 
 use crate::protocol::{Request, Response, WorkspaceEntry};
 
@@ -32,6 +32,10 @@ pub struct View {
     pub(super) owner_uid: u32,
     /// The next wake of the runtime when the view was published.
     pub(super) next_wake_ms: Option<i64>,
+    /// The kind of that wake, when the armed wake is due then.
+    pub(super) next_wake_kind: Option<&'static str>,
+    /// The next try of a kept answer (ADR `a-lost-answer-goes-out-again`).
+    pub(super) next_answer_ms: Option<i64>,
     /// The time of the armed heartbeat, when the engine timer aims at one
     /// (ADR `the-owner-looks-ahead`).
     #[cfg(feature = "ahead")]
@@ -46,6 +50,8 @@ pub struct View {
     /// The runtime database, for the state of the assistant and its past
     /// conversations.
     pub(super) runtime: PathBuf,
+    /// The reader of the state of the assistant, which the daemon keeps.
+    pub(super) state_reader: Arc<StateReader>,
     pub(super) assistant: AgentId,
     /// The pairs, from the routing in memory.
     pub(super) pairs: Response,
@@ -53,6 +59,9 @@ pub struct View {
     pub(super) refine: Option<Arc<crate::refine::Refine>>,
     #[cfg(feature = "skills")]
     pub(super) skills_dir: Option<PathBuf>,
+    /// The vet model, for a dry run of the vet beside the loop.
+    #[cfg(feature = "skills")]
+    pub(super) vet: Arc<dyn autumn_harvest_agent::AgentModel>,
     #[cfg(feature = "oauth")]
     pub(super) connections: Option<crate::oauth::Lister>,
     #[cfg(feature = "patches")]
@@ -67,6 +76,9 @@ pub struct View {
     /// Why the AletheiaDB store did not open at start.
     #[cfg(feature = "aletheia")]
     pub(super) memory_down: Option<String>,
+    /// The build sweep (ADR `old-builds-leave-the-disk`).
+    #[cfg(feature = "disk")]
+    pub(super) disk: Option<Arc<crate::disk::sweep::Disk>>,
 }
 
 impl std::fmt::Debug for View {
@@ -89,6 +101,17 @@ impl Reads {
         *self.now.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(view));
     }
 
+    /// The uid of the owner, from the newest view. `None` before the first
+    /// view.
+    #[cfg(feature = "acp")]
+    pub fn owner_uid(&self) -> Option<u32> {
+        self.now
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|view| view.owner_uid)
+    }
+
     /// The status of a hook answer, from the newest view: the next wake as
     /// the loop last saw it, and the waiting counts read now. `None` before
     /// the first view.
@@ -98,8 +121,14 @@ impl Reads {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()?;
+        // A kept answer can need a tick before the runtime wake. That tick
+        // has no kind.
+        let next_wake_ms = super::earlier(view.next_wake_ms, view.next_answer_ms);
         Some(super::HookStatus {
-            next_wake_ms: view.next_wake_ms,
+            next_wake_ms,
+            next_wake_kind: view
+                .next_wake_kind
+                .filter(|_| next_wake_ms == view.next_wake_ms),
             waiting: view
                 .stores
                 .as_deref()
@@ -201,12 +230,207 @@ impl View {
         })
     }
 
-    /// The look-ahead or the look-back list, for a request of either.
-    /// `None` for any other request.
+    /// The diary of the last `days` local days (ADR
+    /// `the-owner-reads-the-diary`).
+    #[cfg(feature = "diary")]
+    async fn diary(&self, days: Option<u32>) -> Result<Response> {
+        super::diary::answer(
+            &self.runtime,
+            self.stores.as_deref(),
+            &self.config.memory.timezone,
+            days,
+            jiff::Timestamp::now(),
+        )
+        .await
+    }
+
+    /// The diary is off in a build without it.
+    #[cfg(not(feature = "diary"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with the diary reads the ledger and the stores of the view"
+    )]
+    fn diary(&self, _days: Option<u32>) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("the diary", "diary"),
+        }))
+    }
+
+    /// The spend or the diary, the two reads of the cost ledger.
+    async fn ledger(&self, request: &Request) -> Result<Response> {
+        match request {
+            Request::Diary { days } => self.diary(*days).await,
+            Request::Spend { since_ms } => {
+                spend(&self.runtime, self.stores.as_deref(), *since_ms).await
+            }
+            _ => Ok(Response::Error {
+                message: String::from("this read cannot be answered"),
+            }),
+        }
+    }
+
+    /// The turns of the owner that hold `words` (ADR
+    /// `the-owner-finds-a-past-conversation`).
+    #[cfg(feature = "history-find")]
+    fn find_past(&self, words: &str) -> Result<Response> {
+        super::history::find(&self.runtime, &self.assistant, words)
+    }
+
+    /// The find is off in a build without it.
+    #[cfg(not(feature = "history-find"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the find reads the runtime database of the view, which can fail"
+    )]
+    fn find_past(&self, _words: &str) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("finding past conversations", "history-find"),
+        })
+    }
+
+    /// When the owner wrote in the last `days` days (ADR
+    /// `the-owner-sees-when-they-write`).
+    #[cfg(feature = "rhythm")]
+    fn rhythm(&self, days: Option<u32>) -> Result<Response> {
+        super::rhythm::answer(
+            &self.config,
+            &self.runtime,
+            &self.assistant,
+            days,
+            jiff::Timestamp::now(),
+        )
+    }
+
+    /// The rhythm is off in a build without it.
+    #[cfg(not(feature = "rhythm"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the rhythm reads the runtime database of the view, which can fail"
+    )]
+    fn rhythm(&self, _days: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the rhythm", "rhythm"),
+        })
+    }
+
+    /// How long the brief waited for the owner in the last `days` days
+    /// (ADR `the-brief-meets-the-owner`).
+    #[cfg(feature = "brief-wait")]
+    fn brief_wait(&self, days: Option<u32>) -> Result<Response> {
+        super::brief_wait::answer(
+            &self.config,
+            &self.runtime,
+            &self.assistant,
+            days,
+            jiff::Timestamp::now(),
+        )
+    }
+
+    /// The brief wait is off in a build without it.
+    #[cfg(not(feature = "brief-wait"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the brief wait reads the runtime database of the view, which can fail"
+    )]
+    fn brief_wait(&self, _days: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the brief wait", "brief-wait"),
+        })
+    }
+
+    /// Which kept skills the ops of the last `days` days loaded (ADR
+    /// `the-owner-sees-which-skills-earn-their-place`).
+    #[cfg(feature = "shelf")]
+    fn shelf(&self, days: Option<u32>) -> Result<Response> {
+        super::shelf::answer(
+            &self.config,
+            self.skills_dir.as_deref(),
+            self.refine.is_some(),
+            self.stores.as_deref(),
+            days,
+            jiff::Timestamp::now().as_millisecond(),
+        )
+    }
+
+    /// The shelf is off in a build without it.
+    #[cfg(not(feature = "shelf"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the shelf reads the skills folder and the stores of the view, which can fail"
+    )]
+    fn shelf(&self, _days: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the shelf", "shelf"),
+        })
+    }
+
+    /// The reversibility counters of the assistant (ADR
+    /// `write-reversibility-in-shadow`). `None` when the snapshot cannot
+    /// give the state, so the loop reads it.
+    #[cfg(feature = "reversibility")]
+    fn reversibility(&self) -> Option<Result<Response>> {
+        let state = self.state()?;
+        Some(state.map(|state| super::reversibility::answer(&self.config, state.as_ref())))
+    }
+
+    /// Reversibility is off in a build without it.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with reversibility reads the state of the view, which the loop may have to read"
+    )]
+    fn reversibility(&self) -> Option<Result<Response>> {
+        Some(Ok(Response::Off {
+            message: crate::features::missing("reversibility", "reversibility"),
+        }))
+    }
+
+    /// The look-ahead list, the look-back list, the shelf or the
+    /// reversibility counters, for a request of one of them. `None` for
+    /// any other request, and for a state that the snapshot cannot give.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             Request::Ahead { hours } => Some(self.ahead(*hours)),
             Request::Lately { hours } => Some(self.lately(*hours)),
+            Request::Shelf { days } => Some(self.shelf(*days)),
+            Request::Reversibility => self.reversibility(),
+            _ => None,
+        }
+    }
+
+    /// The past conversations (ADR 0039): the list, one conversation, a
+    /// find, the rhythm of the turns, or the wait of the brief. `None` for
+    /// any other request.
+    fn past(&self, request: &Request) -> Option<Result<Response>> {
+        match request {
+            #[cfg(feature = "history")]
+            Request::Conversations => Some(super::history::listing(
+                &self.config,
+                &self.runtime,
+                &self.assistant,
+            )),
+            #[cfg(feature = "history")]
+            Request::Conversation { id } => Some(super::history::conversation(
+                &self.runtime,
+                &self.assistant,
+                *id,
+            )),
+            #[cfg(not(feature = "history"))]
+            Request::Conversations => Some(Ok(Response::Off {
+                message: crate::features::missing("past conversations", "history"),
+            })),
+            #[cfg(not(feature = "history"))]
+            Request::Conversation { .. } => Some(Ok(Response::Error {
+                message: crate::features::missing("past conversations", "history"),
+            })),
+            Request::FindPast { words } => Some(self.find_past(words)),
+            Request::Rhythm { days } => Some(self.rhythm(*days)),
+            Request::BriefWait { days } => Some(self.brief_wait(*days)),
             _ => None,
         }
     }
@@ -221,15 +445,9 @@ impl View {
                     turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
                 })
             }
-            // The seen mark is page bookkeeping in one row that no run
-            // owns, so the write needs no loop. Before the stores open, the
-            // loop opens them.
-            Request::Unread => {
-                let stores = self.stores.as_deref()?;
-                let state = self.state()?;
-                state.and_then(|state| super::unread_of(state.as_ref(), stores))
+            Request::Unread | Request::MarkSeen { .. } | Request::Thread => {
+                return self.news(request);
             }
-            Request::MarkSeen { mark } => super::mark_seen(self.stores.as_deref()?, mark),
             Request::Workspace => {
                 let state = self.state()?;
                 match state {
@@ -244,40 +462,43 @@ impl View {
                     Err(error) => Err(error),
                 }
             }
-            #[cfg(feature = "history")]
-            Request::Conversations => {
-                super::history::listing(&self.config, &self.runtime, &self.assistant)
+            Request::Conversations
+            | Request::Conversation { .. }
+            | Request::FindPast { .. }
+            | Request::Rhythm { .. }
+            | Request::BriefWait { .. } => {
+                return self.past(request);
             }
-            #[cfg(feature = "history")]
-            Request::Conversation { id } => {
-                super::history::conversation(&self.runtime, &self.assistant, *id)
-            }
-            #[cfg(not(feature = "history"))]
-            Request::Conversations => Ok(Response::Off {
-                message: crate::features::missing("past conversations", "history"),
-            }),
-            #[cfg(not(feature = "history"))]
-            Request::Conversation { .. } => Ok(Response::Error {
-                message: crate::features::missing("past conversations", "history"),
-            }),
             Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
+            Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),
+            Request::MemoryEnded => super::conflicts::listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
-            Request::Ahead { .. } | Request::Lately { .. } => return self.looks(request),
-            Request::Spend { since_ms } => spend(&self.runtime, *since_ms).await,
+            Request::Ahead { .. }
+            | Request::Lately { .. }
+            | Request::Shelf { .. }
+            | Request::Reversibility => {
+                return self.looks(request);
+            }
+            Request::Spend { .. } | Request::Diary { .. } => self.ledger(request).await,
             Request::Recall { .. } => Ok(self.recall(request).await),
             Request::MemoryHealth | Request::MemoryNodes { .. } | Request::MemoryNode { .. } => {
                 Ok(self.memory_answer(request).await)
             }
+            #[cfg(feature = "disk")]
+            Request::Disk | Request::DiskSweep { .. } => {
+                Ok(super::disk::answer(self.disk.as_ref(), request))
+            }
+            #[cfg(not(feature = "disk"))]
+            Request::Disk | Request::DiskSweep { .. } => Ok(super::disk::answer(request)),
             #[cfg(feature = "plans")]
             Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
-            #[cfg(feature = "skills")]
-            Request::Skills => super::skills::listing_of(
-                self.skills_dir.as_deref(),
-                self.refine.is_some(),
-                self.stores.as_deref(),
-            ),
+            Request::Skills => self.skills_listing(false),
+            Request::SkillConsolidation => self.skills_listing(true),
+            // A dry run waits on one model call per item. Beside the loop,
+            // it holds no chat, approval or timer back.
+            Request::VetKept { name } => self.vet_kept(name.as_deref()).await,
             #[cfg(feature = "refine")]
             Request::Overlays | Request::OverlayShow { .. } => {
                 super::refine::read(self.refine.as_deref(), request.clone()).await
@@ -287,10 +508,6 @@ impl View {
             #[cfg(not(feature = "plans"))]
             Request::Plans => Ok(Response::Off {
                 message: crate::features::missing("goals and ideas", "plans"),
-            }),
-            #[cfg(not(feature = "skills"))]
-            Request::Skills => Ok(Response::Off {
-                message: crate::features::missing("skills", "skills"),
             }),
             #[cfg(not(feature = "refine"))]
             Request::Overlays => Ok(Response::Off {
@@ -314,6 +531,105 @@ impl View {
             Request::Scripts => Ok(super::scripts::off(request)),
             Request::Pairs => Ok(self.pairs.clone()),
             _ => return None,
+        })
+    }
+
+    /// The skills, the drafts and the evals of the skills, or the
+    /// consolidation alone when `consolidation_only`.
+    #[cfg(feature = "skills")]
+    fn skills_listing(&self, consolidation_only: bool) -> Result<Response> {
+        let listed = super::skills::listing_of(
+            self.skills_dir.as_deref(),
+            self.refine.is_some(),
+            self.stores.as_deref(),
+            &self.config.skills,
+            consolidation_only,
+        )?;
+        #[cfg(feature = "scripts")]
+        let scripts = Some(super::scripts::listing_of(self.scripts.as_deref())?);
+        #[cfg(not(feature = "scripts"))]
+        let scripts: Option<Response> = None;
+        Ok(super::skills::with_chains(listed, scripts.as_ref()))
+    }
+
+    /// The unread count, a seen mark and the chat thread (ADR 0052, ADR
+    /// `news-outlives-the-window`).
+    fn news(&self, request: &Request) -> Option<Result<Response>> {
+        Some(match request {
+            // The seen mark is page bookkeeping in one row that no run
+            // owns, so the write needs no loop. Before the stores open, the
+            // loop opens them.
+            Request::Unread => {
+                let stores = self.stores.as_deref()?;
+                // Read the kept news before the thread. Then the thread is
+                // at least as new as the anchor of each row.
+                let kept = stores.kept_news();
+                let state = self.state()?;
+                state.and_then(|state| super::unread_of(state.as_ref(), stores, &kept?))
+            }
+            Request::MarkSeen { mark, shown } => {
+                let stores = self.stores.as_deref()?;
+                let state = self.state()?;
+                state.and_then(|state| super::mark_seen(state.as_ref(), stores, mark, *shown))
+            }
+            Request::Thread => {
+                // Read the kept news before the thread. Then the thread is
+                // at least as new as the anchor of each row.
+                let kept = self.stores.as_deref()?.kept_news();
+                let state = self.state()?;
+                state.and_then(|state| Ok(super::thread_of(state.as_ref(), &kept?)))
+            }
+            _ => return None,
+        })
+    }
+
+    /// A dry run of the vet over the kept library (ADR
+    /// `a-skill-is-vetted-for-its-use`). Its rows are bookkeeping that no
+    /// run owns, so the write needs no loop.
+    #[cfg(feature = "skills")]
+    async fn vet_kept(&self, name: Option<&str>) -> Result<Response> {
+        let has_refine = self.refine.is_some();
+        if let Some(message) = super::skills::off_for(self.skills_dir.is_some(), has_refine) {
+            return Ok(Response::Error { message });
+        }
+        let Some(dir) = self.skills_dir.as_deref() else {
+            return Ok(Response::Error {
+                message: String::from("skills need a folder"),
+            });
+        };
+        let library = super::skills::KeptLibrary {
+            dir,
+            stores: self.stores.clone(),
+            #[cfg(feature = "scripts")]
+            scripts: self.scripts.as_deref(),
+            model: Arc::clone(&self.vet),
+        };
+        let run = super::skills::gather_kept(&library, name)?;
+        super::skills::vet_dry_run(run).await
+    }
+
+    /// A build without skills vets nothing.
+    #[cfg(not(feature = "skills"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with skills reads the skills folder of the view"
+    )]
+    fn vet_kept(&self, _name: Option<&str>) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("skills", "skills"),
+        }))
+    }
+
+    /// A build without skills has none to list.
+    #[cfg(not(feature = "skills"))]
+    #[expect(
+        clippy::unnecessary_wraps,
+        clippy::unused_self,
+        reason = "the build with skills reads the store, which can fail"
+    )]
+    fn skills_listing(&self, _consolidation_only: bool) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("skills", "skills"),
         })
     }
 
@@ -356,7 +672,7 @@ impl View {
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
     fn state(&self) -> Option<Result<Option<AgentState>>> {
-        match committed_state(&self.runtime, &self.assistant) {
+        match committed_state(&self.state_reader, &self.runtime, &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
             Ok(Committed::State(state)) => Some(Ok(Some(*state))),
             Ok(Committed::Unknown) => None,
@@ -427,21 +743,70 @@ pub(super) enum Committed {
 ///
 /// Returns an error when the file cannot be read or a snapshot does not
 /// decode.
-pub(super) fn committed_state(db: &std::path::Path, id: &AgentId) -> Result<Committed> {
+pub(super) fn committed_state(
+    reader: &StateReader,
+    db: &std::path::Path,
+    id: &AgentId,
+) -> Result<Committed> {
     if !db.exists() {
         return Ok(Committed::NoRun);
     }
-    let read = entity_state(
+    let read = reader.read_with(
         db,
         autumn_harvest_agent::AGENT_WORKFLOW_NAME,
         id.as_str(),
         autumn_harvest::entity::ENTITY_STATE_SIDE_EFFECT,
+        |text| Ok(decode_snapshot(text)),
     )?;
-    let value = match read {
-        EntityState::NoRun => return Ok(Committed::NoRun),
-        EntityState::Unknown => return Ok(Committed::Unknown),
-        EntityState::Snapshot(value) => value,
-    };
+    match read {
+        EntityState::NoRun => Ok(Committed::NoRun),
+        EntityState::Unknown => Ok(Committed::Unknown),
+        EntityState::Snapshot(decoded) => decoded,
+    }
+}
+
+/// A state snapshot whose `state` is an object, decoded in one pass. The
+/// derive also takes an array, so [`decode_snapshot`] gives it only an
+/// object.
+#[derive(serde::Deserialize)]
+struct Snapshot {
+    #[serde(deserialize_with = "object")]
+    state: Box<AgentState>,
+}
+
+/// An [`AgentState`] from a JSON object only. The derive also takes an
+/// array, and the decode through a JSON value takes no array.
+fn object<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Box<AgentState>, D::Error> {
+    struct Object;
+    impl<'de> serde::de::Visitor<'de> for Object {
+        type Value = Box<AgentState>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a state object")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            serde::Deserialize::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                .map(Box::new)
+        }
+    }
+    from.deserialize_map(Object)
+}
+
+/// The committed state in the snapshot text `text`.
+///
+/// A snapshot that holds a state object decodes straight into the state.
+/// Any other snapshot takes the decode through a JSON value, which says
+/// why it fails, or that the snapshot holds no state. The two agree on
+/// each snapshot that the first one takes.
+fn decode_snapshot(text: &str) -> Result<Committed> {
+    if text.trim_start().starts_with('{')
+        && let Ok(Snapshot { state }) = serde_json::from_str::<Snapshot>(text)
+    {
+        return Ok(Committed::State(state));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(text).context("a state snapshot is not JSON")?;
     let Some(state) = value.get("state").filter(|state| state.is_object()) else {
         return Ok(Committed::Unknown);
     };
@@ -452,7 +817,11 @@ pub(super) fn committed_state(db: &std::path::Path, id: &AgentId) -> Result<Comm
 /// What the assistant spent since `since_ms`. The ledger read blocks,
 /// so it runs on a blocking thread.
 #[cfg(feature = "self-debug")]
-async fn spend(runtime: &std::path::Path, since_ms: i64) -> Result<Response> {
+async fn spend(
+    runtime: &std::path::Path,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    since_ms: i64,
+) -> Result<Response> {
     let log = littleguy_stores::runlog::RunLog::new(runtime);
     let rows = tokio::task::spawn_blocking(move || log.usage(since_ms))
         .await
@@ -469,8 +838,95 @@ async fn spend(runtime: &std::path::Path, since_ms: i64) -> Result<Response> {
             unpriced_calls: count(row.unpriced),
             model: row.model,
         })
+        .chain(trial_spend(stores, since_ms)?)
         .collect();
     Ok(Response::Spend { since_ms, models })
+}
+
+/// The model calls of the eval trials of skills since `since_ms`, one row
+/// per model with ` (skill evals)` after its name, then those of the
+/// prompt optimizer with ` (prompt evals)`, then the vet calls with
+/// ` (skill vet)`, then the writing calls of task skills with
+/// ` (task skills)`. The trials run on the model of this agent, so their
+/// cost is its own (ADR `a-skill-proves-its-gain`).
+#[cfg(all(feature = "self-debug", feature = "skills"))]
+fn trial_spend(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    since_ms: i64,
+) -> Result<Vec<crate::protocol::ModelSpend>> {
+    let Some(stores) = stores else {
+        return Ok(Vec::new());
+    };
+    let rows =
+        stores
+            .skill_trial_spend(since_ms)?
+            .into_iter()
+            .map(|row| crate::protocol::ModelSpend {
+                model: format!("{} (skill evals)", row.model),
+                calls: row.calls,
+                input_tokens: row.input_tokens,
+                output_tokens: row.output_tokens,
+                cost_usd_micros: row.cost_usd_micros,
+                unpriced_calls: row.unpriced,
+            });
+    // The trials of the prompt optimizer run on the same model (ADR
+    // `a-prompt-edit-proves-itself`).
+    #[cfg(feature = "prompt-optimizer")]
+    let prompts: Vec<crate::protocol::ModelSpend> = stores
+        .prompt_trial_spend(since_ms)?
+        .into_iter()
+        .map(|row| crate::protocol::ModelSpend {
+            model: format!("{} (prompt evals)", row.model),
+            calls: row.calls,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_usd_micros: row.cost_usd_micros,
+            unpriced_calls: row.unpriced,
+        })
+        .collect();
+    #[cfg(not(feature = "prompt-optimizer"))]
+    let prompts = Vec::new();
+    // Each vet of a draft is one call, charged to the agent (ADR
+    // `a-skill-is-vetted-for-its-use`).
+    let vets = stores
+        .vet_spend(since_ms)?
+        .into_iter()
+        .map(|row| crate::protocol::ModelSpend {
+            model: format!("{} (skill vet)", row.model),
+            calls: row.calls,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cost_usd_micros: row.cost_usd_micros,
+            unpriced_calls: row.unpriced,
+        });
+    // Each task skill is one writing call, charged to the agent (ADR
+    // `a-metaskill-writes-the-skill`).
+    let written =
+        stores
+            .task_skill_spend(since_ms)?
+            .into_iter()
+            .map(|row| crate::protocol::ModelSpend {
+                model: format!("{} (task skills)", row.model),
+                calls: row.calls,
+                input_tokens: row.input_tokens,
+                output_tokens: row.output_tokens,
+                cost_usd_micros: row.cost_usd_micros,
+                unpriced_calls: row.unpriced,
+            });
+    Ok(rows.chain(prompts).chain(vets).chain(written).collect())
+}
+
+/// A build without skills runs no eval trials.
+#[cfg(all(feature = "self-debug", not(feature = "skills")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with skills reads the store, which can fail"
+)]
+const fn trial_spend(
+    _stores: Option<&littleguy_stores::SqliteStores>,
+    _since_ms: i64,
+) -> Result<Vec<crate::protocol::ModelSpend>> {
+    Ok(Vec::new())
 }
 
 /// The spend answer of a build without the run log, which reads no ledger.
@@ -479,8 +935,124 @@ async fn spend(runtime: &std::path::Path, since_ms: i64) -> Result<Response> {
     clippy::unused_async,
     reason = "the run log build awaits a blocking read, and the caller awaits both"
 )]
-async fn spend(_runtime: &std::path::Path, _since_ms: i64) -> Result<Response> {
+async fn spend(
+    _runtime: &std::path::Path,
+    _stores: Option<&littleguy_stores::SqliteStores>,
+    _since_ms: i64,
+) -> Result<Response> {
     Ok(Response::Off {
         message: crate::features::missing("the spend read", "self-debug"),
     })
+}
+
+#[cfg(all(test, feature = "self-debug", feature = "skills"))]
+mod tests {
+    use littleguy_stores::task_skills::{FROM_GATE, NewTaskSkill, WriteUsage};
+
+    use super::*;
+
+    /// The decode of a snapshot through a JSON value, as the read did it
+    /// before it decoded the state in one pass.
+    fn through_a_value(text: &str) -> Result<Committed> {
+        let value: serde_json::Value =
+            serde_json::from_str(text).context("a state snapshot is not JSON")?;
+        let Some(state) = value.get("state").filter(|state| state.is_object()) else {
+            return Ok(Committed::Unknown);
+        };
+        let state = serde_json::from_value(state.clone()).context("decoding a state snapshot")?;
+        Ok(Committed::State(Box::new(state)))
+    }
+
+    /// A state with a conversation, as the engine records it.
+    fn a_state() -> AgentState {
+        let mut state = AgentState::default();
+        for n in 0..6 {
+            state
+                .transcript
+                .push(autumn_harvest_agent::ChatMessage::text(
+                    autumn_harvest_agent::ChatRole::User,
+                    format!("message {n} with \"quotes\", a tab\tand é"),
+                ));
+            state
+                .transcript
+                .push(autumn_harvest_agent::ChatMessage::text(
+                    autumn_harvest_agent::ChatRole::Assistant,
+                    format!("answer {n}"),
+                ));
+        }
+        state
+    }
+
+    /// What a decode gave, in a form that two decodes can compare.
+    fn shown(decoded: Result<Committed>) -> String {
+        match decoded {
+            Ok(Committed::NoRun) => String::from("no run"),
+            Ok(Committed::Unknown) => String::from("unknown"),
+            Ok(Committed::State(state)) => format!("state {state:?}"),
+            Err(error) => format!("error {error:#}"),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_decodes_as_the_decode_through_a_value_does() {
+        let state = serde_json::to_string(&a_state()).unwrap();
+        let snapshots = [
+            format!(r#"{{"state":{state},"stats":{{"ops":12}}}}"#),
+            format!(r#"  {{"stats":{{"ops":12}},"state":{state}}}"#),
+            String::from(r#"{"state":{},"stats":{}}"#),
+            // The engine leaves out a snapshot that is too large.
+            String::from(r#"{"__omitted":"too large","stats":{"ops":1}}"#),
+            String::from(r#"{"state":null}"#),
+            String::from(r#"{"state":[1,2]}"#),
+            String::from(r#"{"state":"text"}"#),
+            format!("[{state}]"),
+            format!(r#"[{{"state":{state}}}]"#),
+            String::from("null"),
+            String::from(r#"{"state":{"transcript":"not a list"}}"#),
+            format!(r#"{{"state":{state},"state":{{}}}}"#),
+            String::from("{not json"),
+            format!(r#"{{"state":{state}}} trailing"#),
+        ];
+        for text in &snapshots {
+            assert_eq!(
+                shown(decode_snapshot(text)),
+                shown(through_a_value(text)),
+                "{text}"
+            );
+        }
+        let Ok(Committed::State(decoded)) = decode_snapshot(&snapshots[0]) else {
+            panic!("the snapshot holds a state");
+        };
+        assert_eq!(*decoded, a_state());
+    }
+
+    /// Each task skill is one call of the agent, shown as `(task skills)`.
+    #[test]
+    fn the_spend_shows_the_task_skills_apart() {
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        stores
+            .add_task_skill(&NewTaskSkill {
+                key: "k",
+                source: FROM_GATE,
+                task_digest: "t",
+                metaskill: "m",
+                text: "1. Do.",
+                model: "vendor/model",
+                usage: Some(WriteUsage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    cost_usd_micros: Some(9),
+                }),
+                at_ms: 50,
+            })
+            .unwrap();
+        let rows = trial_spend(Some(&stores), 0).unwrap();
+        let written: Vec<_> = rows
+            .iter()
+            .filter(|row| row.model == "vendor/model (task skills)")
+            .collect();
+        assert_eq!(written.len(), 1);
+        assert_eq!((written[0].calls, written[0].cost_usd_micros), (1, 9));
+        assert_eq!(trial_spend(Some(&stores), 51).unwrap().len(), 0);
+    }
 }

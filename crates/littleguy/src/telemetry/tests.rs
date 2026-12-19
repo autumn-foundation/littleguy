@@ -96,13 +96,7 @@ fn finish_reasons_have_names() {
 fn a_spanned_tool_keeps_its_name_and_its_error() {
     let tool = SpannedTool::wrap(Arc::new(Broken));
     assert_eq!(tool.name(), "broken");
-    let ctx = ToolContext {
-        run_id: RunId::new("r-1"),
-        call_id: String::from("c-1"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    };
+    let ctx = ToolContext::new(RunId::new("r-1"), String::from("c-1"));
     let error = block_on(tool.execute(serde_json::json!({}), &ctx)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Provider);
 }
@@ -183,17 +177,154 @@ mod otel {
         );
     }
 
+    /// A model that read and wrote the cache, and says why it missed, as
+    /// the Claude adapter does.
+    #[derive(Debug)]
+    struct Cached;
+
+    impl AgentModel for Cached {
+        fn chat<'a>(
+            &'a self,
+            _: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            Box::pin(async {
+                tracing::Span::current().record("lg.cache.miss_reason", "messages_changed");
+                Ok(ChatResponse {
+                    content: Vec::new(),
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage {
+                        input_tokens: 900,
+                        output_tokens: 7,
+                        cache_read_tokens: 600,
+                        cache_write_tokens: 250,
+                    },
+                })
+            })
+        }
+
+        fn model_id(&self) -> Option<&str> {
+            Some("cached-1")
+        }
+    }
+
+    #[test]
+    fn a_model_call_records_its_cache_tokens_and_why_the_cache_missed() {
+        let spans = spans_of(|| {
+            let model = SpannedModel::wrap(Arc::new(Cached), "anthropic");
+            block_on(model.chat(&request())).unwrap();
+        });
+        let call = named(&spans, "chat cached-1");
+        assert_eq!(
+            attribute(call, "gen_ai.usage.cache_read.input_tokens"),
+            Some(Value::I64(600))
+        );
+        assert_eq!(
+            attribute(call, "gen_ai.usage.cache_creation.input_tokens"),
+            Some(Value::I64(250))
+        );
+        assert_eq!(
+            attribute(call, "lg.cache.miss_reason"),
+            Some(Value::from("messages_changed"))
+        );
+        // A call that says nothing of the cache records no reason.
+        let spans = spans_of(|| {
+            let model = SpannedModel::wrap(Arc::new(Fixed), "anthropic");
+            block_on(model.chat(&request())).unwrap();
+        });
+        assert_eq!(
+            attribute(named(&spans, "chat fixed-1"), "lg.cache.miss_reason"),
+            None
+        );
+    }
+
+    /// Serves `body` once as the answer of a Messages API call, from a
+    /// thread of its own. Returns the endpoint.
+    #[cfg(feature = "claude")]
+    fn serve_once(body: &serde_json::Value) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let text = body.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut bytes = Vec::new();
+            let mut chunk = [0_u8; 8192];
+            // Read the head, then the body of its length.
+            loop {
+                let Ok(n) = socket.read(&mut chunk) else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+                let Some(at) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&bytes[..at]).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if bytes.len() >= at + 4 + length {
+                    break;
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                text.len()
+            );
+            let _ = socket.write_all(reply.as_bytes());
+        });
+        endpoint
+    }
+
+    #[cfg(feature = "claude")]
+    #[test]
+    fn a_claude_call_records_why_the_cache_missed_on_its_span() {
+        let endpoint = serve_once(&serde_json::json!({
+            "type": "message",
+            "id": "msg_1",
+            "model": "claude-opus-5-5",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "hi"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 2,
+                      "cache_read_input_tokens": 300, "cache_creation_input_tokens": 40},
+            "diagnostics": {"cache_miss_reason":
+                {"type": "system_changed", "cache_missed_input_tokens": 340}},
+        }));
+        let spans = spans_of(|| {
+            let claude = littleguy_models::ClaudeModel::new("sk-test").endpoint(endpoint);
+            let model = SpannedModel::wrap(Arc::new(claude), "anthropic");
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(model.chat(&request())).unwrap();
+        });
+        let call = spans
+            .iter()
+            .find(|span| span.name.starts_with("chat claude-opus-5-5"))
+            .unwrap_or_else(|| panic!("no chat span in {spans:?}"));
+        assert_eq!(
+            attribute(call, "lg.cache.miss_reason"),
+            Some(Value::from("system_changed"))
+        );
+        assert_eq!(
+            attribute(call, "gen_ai.usage.cache_read.input_tokens"),
+            Some(Value::I64(300))
+        );
+    }
+
     #[test]
     fn a_failed_tool_call_is_an_error_span() {
         let spans = spans_of(|| {
             let tool = SpannedTool::wrap(Arc::new(Broken));
-            let ctx = ToolContext {
-                run_id: RunId::new("r-1"),
-                call_id: String::from("c-1"),
-                session_id: None,
-                step: 0,
-                workspace: None,
-            };
+            let ctx = ToolContext::new(RunId::new("r-1"), String::from("c-1"));
             let _ = block_on(tool.execute(serde_json::json!({}), &ctx));
         });
         let call = named(&spans, "execute_tool broken");

@@ -12,7 +12,8 @@
 //! evicts it. Both carry an embedding, so [`AletheiaStores::recall`] finds
 //! them by meaning, at every time, now or as of a past time. With the
 //! `semantic-reasoning` feature, [`AletheiaStores::connect`] finds what
-//! lies between topics.
+//! lies between topics. With the `explore` feature, the views of
+//! [`explore`] read the memory through more engines of AletheiaDB.
 //!
 //! The temporal vector index of AletheiaDB keeps the vectors as they were
 //! at each write (ADR 0047, amended). A recall as of a past time reads it,
@@ -41,12 +42,23 @@
 #[cfg(feature = "semantic-reasoning")]
 mod connect;
 mod edges;
+mod ends;
+#[cfg(feature = "entity-graph")]
+mod entities;
+#[cfg(feature = "explore")]
+pub mod explore;
 mod fill;
 mod graph;
 pub mod health;
 mod log;
 mod mirror;
+#[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
+mod paths;
+#[cfg(feature = "explore-copy")]
+pub mod projection;
+mod rebuild;
 mod recall;
+mod recount;
 pub mod reembed;
 mod research;
 
@@ -72,17 +84,21 @@ use littleguy_core::embed::Embedder;
 use serde_json::Value;
 
 #[cfg(feature = "semantic-reasoning")]
-pub use self::connect::{Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS};
+pub use self::connect::{
+    Connect, Connection, Found, Link, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS, Step,
+};
 use self::graph::{
-    CLEAR, DERIVED, EDGES, EDIT_KEY, EMBEDDING, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY, META,
-    Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
+    CLEAR, DERIVED, EDGES, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, LOG, LOG_ENTRY, LOG_KEY,
+    META, Reads, SCOPE, find_all, find_one, flag, int, join, patch, props, retract_all, text, uint,
     vector,
 };
-pub use self::graph::{FROM, NEXT, REPLACES};
+pub use self::graph::{CONTRADICTS, ENDS, FROM, NEXT, REPLACES};
 use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
-pub use self::recall::{NOTE_EXCERPT, Recall, RecallKind, Recalled};
-pub use self::research::Learned;
+use self::rebuild::Read;
+pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled, Via};
+pub use self::recount::{counters_agree, open_counted};
+pub use self::research::{Grade, Learned, Unchecked};
 pub use littleguy_core::recall_window::Window;
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.
@@ -99,6 +115,10 @@ const FULL_SNAPSHOT_EVERY: usize = 32;
 /// vector index. A reopen turns the index on again from it.
 const HISTORY_FILE: &str = "indexes/temporal_vector_indexes.dat";
 
+/// The property of the `Meta` node that keeps the digest of the memory
+/// rows that the move read (issue 130).
+const MOVED_DIGEST: &str = "moved_digest";
+
 /// How long one call to the database may take. An import of a large
 /// `memory.db` writes in one transaction.
 const CALL_TIMEOUT_MS: u64 = 120_000;
@@ -111,10 +131,10 @@ pub enum OpenError {
     Locked(PathBuf),
     /// The lock file does not open.
     #[error("the lock file of the memory directory does not open: {0}")]
-    Io(#[from] std::io::Error),
+    Io(std::io::Error),
     /// The database does not open.
     #[error("the memory directory does not open: {0}")]
-    Db(#[from] AletheiaDbError),
+    Db(AletheiaDbError),
     /// The directory holds vectors of other dimensions. [`open`](AletheiaStores::open)
     /// moves the directory to the new length on this error, so it reaches a
     /// caller only when the moved directory still holds the old length.
@@ -129,12 +149,26 @@ pub enum OpenError {
         configured: u32,
     },
     /// A store call failed while the store opened.
-    #[error("{0}")]
+    #[error(transparent)]
     Agent(#[from] AgentError),
     /// The move to an embedder of other dimensions stopped (ADR
     /// memory-moves-to-new-embeddings).
-    #[error("{0}")]
+    #[error(transparent)]
     Move(#[from] reembed::MoveError),
+}
+
+// The messages of `Io` and `Db` print the cause. So the cause is not the
+// `source` of the error, and a `{:#}` chain prints it once (issue 130).
+impl From<std::io::Error> for OpenError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<AletheiaDbError> for OpenError {
+    fn from(error: AletheiaDbError) -> Self {
+        Self::Db(error)
+    }
 }
 
 /// The memory and the episode log of littleguy in AletheiaDB.
@@ -149,7 +183,9 @@ pub struct AletheiaStores {
     /// How long the open of the engine took, in milliseconds.
     open_millis: u64,
     embedder: Arc<dyn Embedder>,
-    writer: tokio::sync::Mutex<()>,
+    /// The lock of each write. It also holds the episode log that the
+    /// store wrote last, for the next change of that log.
+    writer: tokio::sync::Mutex<Option<Written>>,
     /// The background fill of the vectors that wait.
     filler: fill::Filler,
     template: Mutex<Vec<MemoryBlock>>,
@@ -312,6 +348,9 @@ impl AletheiaStores {
         rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| OpenError::Locked(lock_path.clone()))?;
         let lock = Arc::new(lock);
+        // A killed daemon can leave the folders of its copies.
+        #[cfg(feature = "explore-copy")]
+        projection::sweep(dir)?;
         reembed::settle(dir, &embedder).await?;
         let path = dir.to_string_lossy().into_owned();
         match Self::start(
@@ -361,9 +400,20 @@ impl AletheiaStores {
             Err(error) if on_disk && error.kind() == DbErrorKind::FailedPrecondition => {
                 tracing::info!(%error, "the temporal vector index starts again with new settings");
                 forget_history(&path)?;
-                AletheiaDb::open(config).await?
+                AletheiaDb::open(config.clone()).await?
             }
             opened => opened?,
+        };
+        // A full replay of the log sometimes counts a version two times
+        // (issue #228). A store in memory never replays a log.
+        let db = if on_disk {
+            open_counted(db, |db| {
+                drop(db);
+                AletheiaDb::open(config.clone())
+            })
+            .await?
+        } else {
+            db
         };
         let open_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(open_millis, "the memory store opened");
@@ -401,6 +451,10 @@ impl AletheiaStores {
         history: usize,
         open_millis: u64,
     ) -> Result<Self, OpenError> {
+        // The fleet holds the lock of `dir`, so no other daemon uses its
+        // copies. A killed daemon can leave the folders of its copies.
+        #[cfg(feature = "explore-copy")]
+        projection::sweep(dir)?;
         Self::assemble(
             db,
             Some(dir.to_path_buf()),
@@ -464,13 +518,16 @@ impl AletheiaStores {
             opened_ms: now_ms(),
             open_millis,
             embedder,
-            writer: tokio::sync::Mutex::new(()),
+            writer: tokio::sync::Mutex::new(None),
             filler: fill::Filler::default(),
             template: Mutex::new(MemoryBlock::defaults()),
             history_from_ms: AtomicI64::new(NO_HISTORY),
             _lock: lock,
         };
         let embedded_ms = store.check_meta().await?;
+        #[cfg(feature = "entity-graph")]
+        entities::index(&store.db).await?;
+        store.mark_mentions(cfg!(feature = "entity-graph")).await?;
         if history > 0 {
             store.history_from_ms.store(embedded_ms, Ordering::Relaxed);
         }
@@ -482,6 +539,17 @@ impl AletheiaStores {
             );
         }
         Ok(store)
+    }
+
+    /// Records whether this build links the mentions of new episodes. A
+    /// build without the entity graph writes episodes with no mention. So it
+    /// sets the mention marker to 0, and the next build with the graph links
+    /// those episodes.
+    async fn mark_mentions(&self, links: bool) -> Result<(), AletheiaDbError> {
+        if !links {
+            self.db.write(|tx| set_marker(tx, 0)).await?;
+        }
+        Ok(())
     }
 
     /// The earliest time that a recall reads the temporal vector index for,
@@ -518,22 +586,22 @@ impl AletheiaStores {
         let Some(meta) = meta else {
             self.db
                 .write(move |tx| {
-                    tx.create_node(
-                        META,
-                        &props(
-                            META,
-                            "",
-                            vec![
-                                ("embedder", Value::from(name)),
-                                ("dimensions", Value::from(dims)),
-                                ("imported", Value::Bool(false)),
-                                ("embedded_ms", Value::from(0)),
-                                // A new directory holds no node to link.
-                                (EDGES, Value::from(edges::EDGES_VERSION)),
-                            ],
-                        ),
-                    )
-                    .map(drop)
+                    #[cfg_attr(
+                        not(feature = "entity-graph"),
+                        expect(unused_mut, reason = "only the entity graph adds a property")
+                    )]
+                    let mut fields = vec![
+                        ("embedder", Value::from(name)),
+                        ("dimensions", Value::from(dims)),
+                        ("imported", Value::Bool(false)),
+                        ("embedded_ms", Value::from(0)),
+                        // A new directory holds no node to link.
+                        (EDGES, Value::from(edges::EDGES_VERSION)),
+                    ];
+                    // Nor an episode to link to an entity.
+                    #[cfg(feature = "entity-graph")]
+                    fields.push((graph::ENTITIES, Value::from(entities::ENTITIES_VERSION)));
+                    tx.create_node(META, &props(META, "", fields)).map(drop)
                 })
                 .await?;
             return Ok(0);
@@ -605,19 +673,30 @@ impl AletheiaStores {
             &mut self.template.lock().unwrap_or_else(PoisonError::into_inner),
             false,
         );
+        let template = self.template();
         let _writer = self.writer.lock().await;
-        self.db
+        let unread = self
+            .db
             .write(move |tx| {
                 let at = now()?;
+                let mut unread = Vec::new();
                 for node in find_all(tx, SCOPE, "kind", SCOPE)? {
-                    let Some(stored) = text(&node, "blocks") else {
-                        continue;
+                    // The resize writes a rebuilt scope, so the repair
+                    // lasts. A scope that the rebuild cannot make does not
+                    // stop the resize of the others.
+                    let (mut blocks, rebuilt) = match rebuild::decode(tx, &node, &template)? {
+                        None => continue,
+                        Some(Read::Stored(blocks)) => (blocks, false),
+                        Some(Read::Rebuilt(blocks)) => (blocks, true),
+                        Some(Read::Broken(error)) => {
+                            let scope = text(&node, "scope").unwrap_or_default();
+                            unread.push((scope, node.id, error));
+                            continue;
+                        }
                     };
-                    let mut blocks: Vec<MemoryBlock> =
-                        serde_json::from_str(&stored).map_err(decode_in_tx)?;
                     let before = blocks.clone();
                     resize(&mut blocks, true);
-                    if blocks == before {
+                    if blocks == before && !rebuilt {
                         continue;
                     }
                     let encoded = serde_json::to_string(&blocks).map_err(decode_in_tx)?;
@@ -631,10 +710,21 @@ impl AletheiaStores {
                         at,
                     )?;
                 }
-                Ok(())
+                Ok(unread)
             })
             .await
-            .map_err(|e| agent(&e))
+            .map_err(|e| agent(&e))?;
+        let Some((scope, node, error)) = unread.first() else {
+            return Ok(());
+        };
+        let error = undecodable(format!(
+            "the blocks of scope {scope:?} (node {node}): {error}; {} scope(s) in all, the rest resized",
+            unread.len()
+        ));
+        // The write committed the readable scopes, so it counted as a
+        // success. Health still shows the scope that did not decode.
+        self.db.write_failed(error.to_string());
+        Err(error)
     }
 
     /// [`set_limits`](Self::set_limits) from code that cannot wait: a new
@@ -701,27 +791,27 @@ impl AletheiaStores {
         let _writer = self.writer.lock().await;
         let scope = scope.as_str().to_owned();
         let key_id = join(&[&scope, key.as_str()]);
+        let template = self.template();
         let (stored, before) = {
             let scope = scope.clone();
             let key_id = key_id.clone();
             self.db
                 .read(move |tx| {
                     let stored = find_one(tx, EDIT_KEY, "id", &key_id)?.map(|n| text(&n, "error"));
-                    Ok((stored, stored_blocks(tx, &scope)?))
+                    let before = scope_blocks(tx, &scope, &template)?;
+                    Ok((stored, before.unwrap_or(template)))
                 })
                 .await
                 .map_err(|e| agent(&e))?
         };
-        let before = match before {
-            Some(text) => serde_json::from_str(&text).map_err(undecodable)?,
-            None => self.template(),
-        };
         if let Some(stored) = stored {
-            // An edit fails only by the rules of `apply_op`, and each such
-            // error is a `Tool` error.
+            // An edit fails only by the rules of `apply_op`, so each stored
+            // error is a refusal. Engine 0.12 gives a refusal the kind
+            // `Refused` (autumn-harvest #3012). A row of an older build holds
+            // a refusal too, so it replays as `Refused` as well.
             return stored.map_or_else(
                 || current(&before, op),
-                |message| Err(AgentError::new(ErrorKind::Tool, message)),
+                |message| Err(AgentError::refused(message)),
             );
         }
         let mut after = before.clone();
@@ -789,18 +879,33 @@ impl AletheiaStores {
 
     /// Runs `change` on the log of `scope` and writes what changed, in one
     /// transaction. Each new episode is embedded first.
+    ///
+    /// The store is the only writer of its directory, and each write of a
+    /// log holds the lock. So the log that the last change wrote is the
+    /// stored log, and the next change of the same scope starts from it.
+    /// It does not read each entry and decode each episode again. A write
+    /// that fails forgets it, and the next change reads the store.
     async fn change_log<T: Send + 'static>(
         &self,
         scope: &MemoryScope,
         change: impl FnOnce(&mut EpisodeLog) -> T,
     ) -> Result<T, AgentError> {
-        let _writer = self.writer.lock().await;
+        let mut writer = self.writer.lock().await;
         let scope = scope.as_str().to_owned();
-        let old = self.read_log(&scope).await?;
-        let mut log = old.parts.log().map_err(undecodable)?;
+        let (old, mut log) = match writer.take() {
+            Some(written) if written.scope == scope => (written.stored, written.log),
+            _ => {
+                let old = self.read_log(&scope).await?;
+                let log = old.parts.log().map_err(undecodable)?;
+                (old, log)
+            }
+        };
         let value = change(&mut log);
         let new = Parts::of(&log).map_err(undecodable)?;
-        self.write_log(scope, old, new).await?;
+        if let Some(stored) = self.write_log(scope.clone(), old, new).await? {
+            *writer = Some(Written { scope, stored, log });
+        }
+        drop(writer);
         Ok(value)
     }
 
@@ -813,8 +918,15 @@ impl AletheiaStores {
             .map_err(|e| agent(&e))
     }
 
-    /// Writes the change from `old` to `new`.
-    async fn write_log(&self, scope: String, old: StoredLog, new: Parts) -> Result<(), AgentError> {
+    /// Writes the change from `old` to `new`. Returns the stored log after
+    /// the write, or `None` when the write cannot tell it (see
+    /// [`write_log`](fn@write_log)).
+    async fn write_log(
+        &self,
+        scope: String,
+        old: StoredLog,
+        new: Parts,
+    ) -> Result<Option<StoredLog>, AgentError> {
         let gone = align(&old.entries, &new.entries, |a, b| {
             a.episode_id == b.episode.id
         });
@@ -830,9 +942,40 @@ impl AletheiaStores {
     }
 }
 
-/// The blocks that `scope` stores, as JSON, or `None` for a new scope.
-fn stored_blocks(tx: &impl Reads, scope: &str) -> Result<Option<String>, AletheiaDbError> {
-    Ok(find_one(tx, SCOPE, "scope", scope)?.and_then(|node| text(&node, "blocks")))
+/// The blocks of `scope`, or `None` for a new scope. When they do not
+/// decode, the rebuild makes them from the live facts (ADR
+/// `a-scope-that-does-not-decode`).
+fn scope_blocks(
+    tx: &impl Reads,
+    scope: &str,
+    template: &[MemoryBlock],
+) -> Result<Option<Vec<MemoryBlock>>, AletheiaDbError> {
+    match rebuild::read_blocks(tx, scope, template)? {
+        None => Ok(None),
+        Some(Read::Stored(blocks) | Read::Rebuilt(blocks)) => Ok(Some(blocks)),
+        Some(Read::Broken(error)) => Err(decode_in_tx(format!(
+            "the blocks of scope {scope:?}: {error}"
+        ))),
+    }
+}
+
+/// Records the mention layout `version` in the `Meta` node (ADR
+/// `memory-is-an-entity-graph`). It writes nothing when the node records
+/// `version` already, or when there is no node.
+fn set_marker(tx: &mut WriteTx<'_>, version: i64) -> Result<(), AletheiaDbError> {
+    if let Some(meta) = find_one(tx, META, "kind", META)?
+        && int(&meta, graph::ENTITIES) != version
+    {
+        put_version(
+            tx,
+            META,
+            "",
+            Some(&meta),
+            vec![(graph::ENTITIES, Value::from(version))],
+            now()?,
+        )?;
+    }
+    Ok(())
 }
 
 /// Writes a new version of a node that changes often: the fields of `old`
@@ -867,9 +1010,7 @@ fn current(blocks: &[MemoryBlock], op: &MemoryOp) -> Result<MemoryBlock, AgentEr
         .iter()
         .find(|block| block.label == op.block())
         .cloned()
-        .ok_or_else(|| {
-            AgentError::new(ErrorKind::Tool, format!("no memory block {:?}", op.block()))
-        })
+        .ok_or_else(|| AgentError::refused(format!("no memory block {:?}", op.block())))
 }
 
 /// One memory entry, with its block and its flow labels.
@@ -929,7 +1070,9 @@ fn changes(before: &[MemoryBlock], after: &[MemoryBlock]) -> Changes {
 /// `live` key goes, so no later edit finds it as an entry of the block.
 ///
 /// When `undated` is true, each new fact gets `undated: true`. Its
-/// `added_ms` is then the latest possible add time (issue 129).
+/// `added_ms` is then the latest possible add time (issue 129). Such a fact
+/// comes from an import, which links no entity: the background pass links
+/// it later, so the import stays below the operation cap.
 fn write_facts(
     tx: &mut WriteTx<'_>,
     scope: &str,
@@ -955,6 +1098,9 @@ fn write_facts(
         }
     }
     let replaces = (replace && gone.len() == 1 && changes.added.len() == 1).then(|| gone[0]);
+    // The mentions of this write: it reads no edge that it made itself.
+    #[cfg(feature = "entity-graph")]
+    let mut made = entities::Made::default();
     let run = key.and_then(littleguy_core::run_key::run_of);
     // The engine appends the episode at the end of the op, so it is most
     // often not there yet. Then the episode write links the fact.
@@ -994,12 +1140,16 @@ fn write_facts(
         for episode in &episodes {
             edges::link(tx, fact, *episode, FROM)?;
         }
+        #[cfg(feature = "entity-graph")]
+        if !undated {
+            entities::link_fact(tx, scope, fact, &entry.text, &mut made)?;
+        }
     }
     Ok(())
 }
 
 /// One stored place in the log.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredEntry {
     node: u64,
     episode_id: String,
@@ -1007,14 +1157,14 @@ struct StoredEntry {
 }
 
 /// One stored string of the log: a key or a hash.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredItem {
     node: u64,
     value: String,
 }
 
 /// The stored log of one scope.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct StoredLog {
     log_node: Option<u64>,
     next: u64,
@@ -1024,6 +1174,15 @@ struct StoredLog {
     entries: Vec<StoredEntry>,
     keys: Vec<StoredItem>,
     derived: Vec<StoredItem>,
+}
+
+/// The episode log that the store wrote last. `stored` is what a read of
+/// the store gives, and `log` is the log that its parts make.
+#[derive(Debug)]
+struct Written {
+    scope: String,
+    stored: StoredLog,
+    log: EpisodeLog,
 }
 
 /// The nodes of `label` in `scope`, oldest place first.
@@ -1079,7 +1238,29 @@ fn read_log(tx: &impl Reads, scope: &str) -> Result<StoredLog, AletheiaDbError> 
     Ok(stored)
 }
 
-/// Writes the change from `old` to `new` in one transaction.
+/// The episode that the next new episode follows in the log of `scope`.
+fn chain_end(
+    tx: &WriteTx<'_>,
+    scope: &str,
+    old: &StoredLog,
+    cleared: bool,
+) -> Result<Option<u64>, AletheiaDbError> {
+    // A clear retracts the episodes, so the next one starts a new chain.
+    if cleared {
+        return Ok(None);
+    }
+    if let Some(last) = old.last.filter(|id| tx.get_node(*id).is_ok()) {
+        return Ok(Some(last));
+    }
+    // A log from before keeps no `last`, and an older build can keep a
+    // retracted one. A new edge to a retracted node fails the write.
+    edges::last_episode(tx, scope)
+}
+
+/// Writes the change from `old` to `new` in one transaction. Returns the
+/// stored log after the write, as [`read_log`] reads it. It is `None` when
+/// an entry points at an episode node that was there before: its body may
+/// not be the episode of `new`.
 fn write_log(
     tx: &mut WriteTx<'_>,
     scope: &str,
@@ -1087,7 +1268,7 @@ fn write_log(
     new: &Parts,
     vectors: &[Option<Vec<f32>>],
     cleared: bool,
-) -> Result<(), AletheiaDbError> {
+) -> Result<Option<StoredLog>, AletheiaDbError> {
     let at = now()?;
     let mut next = old.next;
     if cleared {
@@ -1102,6 +1283,7 @@ fn write_log(
         tx.retract_node(entry.node, at)?;
     }
     let kept = old.entries.len() - gone;
+    let mut entries = Vec::with_capacity(new.entries.len());
     for (stored, entry) in old.entries[gone..].iter().zip(&new.entries) {
         if stored.consolidated != entry.consolidated {
             tx.update_node(
@@ -1109,18 +1291,16 @@ fn write_log(
                 &patch(vec![("consolidated", Value::Bool(entry.consolidated))]),
             )?;
         }
+        entries.push(StoredEntry {
+            consolidated: entry.consolidated,
+            ..stored.clone()
+        });
     }
-    // A clear retracts the episodes, so the next one starts a new chain.
-    // A log from before keeps no `last`, so it reads the ids once.
-    let mut last = if cleared {
-        None
-    } else if let Some(last) = old.last.filter(|id| tx.get_node(*id).is_ok()) {
-        Some(last)
-    } else {
-        // A log from before keeps no `last`, and an older build can keep a
-        // retracted one. A new edge to a retracted node fails the write.
-        edges::last_episode(tx, scope)?
-    };
+    let mut exact = true;
+    let mut last = chain_end(tx, scope, old, cleared)?;
+    // The entities that a new episode can mention, read once per write.
+    #[cfg(feature = "entity-graph")]
+    let mut needles = entities::LogMentions::default();
     for (n, entry) in new.entries[kept..].iter().enumerate() {
         let (episode, created) = episode_node(tx, scope, &entry.episode, vectors.get(n))?;
         if created {
@@ -1128,9 +1308,13 @@ fn write_log(
                 edges::link(tx, last, episode, NEXT)?;
             }
             edges::link_run(tx, episode, &entry.episode.id)?;
+            #[cfg(feature = "entity-graph")]
+            entities::mention_new(tx, scope, &mut needles, episode, &entry.episode.text)?;
             last = Some(episode);
+        } else {
+            exact = false;
         }
-        tx.create_node(
+        let node = tx.create_node(
             LOG_ENTRY,
             &props(
                 LOG_ENTRY,
@@ -1143,32 +1327,32 @@ fn write_log(
                 ],
             ),
         )?;
+        entries.push(StoredEntry {
+            node,
+            episode_id: entry.episode.id.clone(),
+            consolidated: entry.consolidated,
+        });
         next += 1;
     }
     // The keys and the hashes.
-    for (label, property, stored, values) in [
-        (LOG_KEY, "key", &old.keys, &new.keys),
-        (DERIVED, "hash", &old.derived, &new.derived),
-    ] {
-        let gone = align(stored, values, |a, b| a.value == *b);
-        for item in &stored[..gone] {
-            tx.retract_node(item.node, at)?;
-        }
-        for value in &values[stored.len() - gone..] {
-            tx.create_node(
-                label,
-                &props(
-                    label,
-                    scope,
-                    vec![
-                        (property, Value::from(value.clone())),
-                        ("seq", Value::from(next)),
-                    ],
-                ),
-            )?;
-            next += 1;
-        }
-    }
+    let keys = write_items(
+        tx,
+        (LOG_KEY, "key"),
+        scope,
+        &old.keys,
+        &new.keys,
+        &mut next,
+        at,
+    )?;
+    let derived = write_items(
+        tx,
+        (DERIVED, "hash"),
+        scope,
+        &old.derived,
+        &new.derived,
+        &mut next,
+        at,
+    )?;
     // The scalars.
     let scalars = vec![
         ("generation", Value::from(new.generation)),
@@ -1177,8 +1361,54 @@ fn write_log(
         ("last", last.map_or(Value::Null, Value::from)),
     ];
     let node = old.log_node.map(|id| tx.get_node(id)).transpose()?;
-    put_version(tx, LOG, scope, node.as_ref(), scalars, at)?;
-    Ok(())
+    let log_node = put_version(tx, LOG, scope, node.as_ref(), scalars, at)?;
+    Ok(exact.then(|| StoredLog {
+        log_node: Some(log_node),
+        next,
+        last,
+        parts: new.clone(),
+        entries,
+        keys,
+        derived,
+    }))
+}
+
+/// Writes the change of one list of strings of the log, the keys or the
+/// hashes, from `stored` to `values`. Each `(label, property)` node holds
+/// one string. Returns the stored list after the write.
+fn write_items(
+    tx: &mut WriteTx<'_>,
+    (label, property): (&str, &str),
+    scope: &str,
+    stored: &[StoredItem],
+    values: &[String],
+    next: &mut u64,
+    at: AletheiaTime,
+) -> Result<Vec<StoredItem>, AletheiaDbError> {
+    let gone = align(stored, values, |a, b| a.value == *b);
+    for item in &stored[..gone] {
+        tx.retract_node(item.node, at)?;
+    }
+    let mut items = stored[gone..].to_vec();
+    for value in &values[stored.len() - gone..] {
+        let node = tx.create_node(
+            label,
+            &props(
+                label,
+                scope,
+                vec![
+                    (property, Value::from(value.clone())),
+                    ("seq", Value::from(*next)),
+                ],
+            ),
+        )?;
+        items.push(StoredItem {
+            node,
+            value: value.clone(),
+        });
+        *next += 1;
+    }
+    Ok(items)
 }
 
 /// The node of `episode` in `scope`: the one that exists, or a new one.
@@ -1214,15 +1444,11 @@ impl MemoryStore for AletheiaStores {
     ) -> BoxFuture<'a, Result<Vec<MemoryBlock>, AgentError>> {
         Box::pin(async move {
             let scope = scope.as_str().to_owned();
-            let stored = self
-                .db
-                .read(move |tx| stored_blocks(tx, &scope))
+            let template = self.template();
+            self.db
+                .read(move |tx| Ok(scope_blocks(tx, &scope, &template)?.unwrap_or(template)))
                 .await
-                .map_err(|e| agent(&e))?;
-            stored.map_or_else(
-                || Ok(self.template()),
-                |text| serde_json::from_str(&text).map_err(undecodable),
-            )
+                .map_err(|e| agent(&e))
         })
     }
 
@@ -1250,6 +1476,24 @@ impl MemoryStore for AletheiaStores {
             let _writer = self.writer.lock().await;
             let scope = scope.as_str().to_owned();
             let layout = self.end_edges(FACT, &scope).await?;
+            // The names of a cleared memory go with it: the entities, their
+            // mentions and their merges.
+            self.end_edges(ENTITY, &scope).await?;
+            // The entities go in writes of their own, so the entity graph
+            // does not make the last write of a clear larger.
+            let names = scope.clone();
+            let entities = self
+                .db
+                .read(move |tx| tx.find(ENTITY, "scope", &Value::from(names)))
+                .await
+                .map_err(|e| agent(&e))?;
+            for chunk in entities.chunks(edges::EDGES_PER_WRITE) {
+                let chunk = chunk.to_vec();
+                self.db
+                    .write(move |tx| edges::retract(tx, &chunk, now()?))
+                    .await
+                    .map_err(|e| agent(&e))?;
+            }
             self.db
                 .write(move |tx| {
                     let at = now()?;
@@ -1299,7 +1543,9 @@ impl EpisodeStore for AletheiaStores {
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<Cleared, AgentError>> {
         Box::pin(async move {
-            let _writer = self.writer.lock().await;
+            // The clear writes the log itself, so the next change reads it.
+            let mut writer = self.writer.lock().await;
+            *writer = None;
             let name = scope.as_str().to_owned();
             let last = {
                 let name = name.clone();
@@ -1333,6 +1579,7 @@ impl EpisodeStore for AletheiaStores {
                 })
                 .await
                 .map_err(|e| agent(&e))?;
+            drop(writer);
             Ok(cleared)
         })
     }
@@ -1393,7 +1640,9 @@ impl AletheiaStores {
         if self.imported().await? {
             return Ok(false);
         }
-        let writer = self.writer.lock().await;
+        let mut writer = self.writer.lock().await;
+        // The import writes the logs itself, so the next change reads them.
+        *writer = None;
         let mut logs = Vec::new();
         for (scope, log) in &rows.logs {
             logs.push((scope.clone(), Parts::of(log).map_err(undecodable)?));
@@ -1460,6 +1709,10 @@ impl AletheiaStores {
                 for (scope, parts) in &logs {
                     write_log(tx, scope, &StoredLog::default(), parts, &[], false)?;
                 }
+                // The import writes no entity, so its episodes mention none.
+                // The next background pass links them.
+                #[cfg(feature = "entity-graph")]
+                set_marker(tx, 0)?;
                 for (scope, key, encoded) in &clears {
                     tx.create_node(
                         CLEAR,
@@ -1482,6 +1735,41 @@ impl AletheiaStores {
             .map_err(|e| agent(&e))?;
         drop(writer);
         Ok(true)
+    }
+
+    /// The digest of the memory rows that the move read, or `None` when
+    /// the store keeps none (issue 130).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub async fn moved_digest(&self) -> Result<Option<String>, AgentError> {
+        self.db
+            .read(|tx| {
+                let meta = find_one(tx, META, "kind", META)?;
+                Ok(meta.and_then(|meta| text(&meta, MOVED_DIGEST)))
+            })
+            .await
+            .map_err(|e| agent(&e))
+    }
+
+    /// Keeps `digest` as the digest of the memory rows that the move read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub async fn set_moved_digest(&self, digest: &str) -> Result<(), AgentError> {
+        let _writer = self.writer.lock().await;
+        let digest = Value::from(digest);
+        self.db
+            .write(move |tx| {
+                if let Some(meta) = find_one(tx, META, "kind", META)? {
+                    tx.update_node(meta.id, &patch(vec![(MOVED_DIGEST, digest)]))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| agent(&e))
     }
 
     /// Records that the directory needs no move, for a start that finds no
@@ -1507,6 +1795,11 @@ impl AletheiaStores {
 #[cfg(test)]
 mod edges_tests;
 #[cfg(test)]
+mod ends_tests;
+#[cfg(test)]
+#[cfg(feature = "entity-graph")]
+mod entities_tests;
+#[cfg(test)]
 mod health_tests;
 #[cfg(test)]
 mod history_tests;
@@ -1515,6 +1808,8 @@ mod import_tests;
 /// The snapshots that the tests keep.
 #[cfg(test)]
 const TEST_HISTORY: usize = 64;
+#[cfg(test)]
+mod rebuild_tests;
 #[cfg(test)]
 mod reembed_tests;
 #[cfg(test)]

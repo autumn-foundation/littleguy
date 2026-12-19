@@ -98,6 +98,7 @@ pub fn tool(zone: TimeZone) -> std::sync::Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .shared()
 }
 
@@ -174,13 +175,10 @@ mod tests {
         assert_eq!(tool.name(), "now");
         assert_eq!(tool.effect(), ToolEffect::ReadOnly);
         let before = Timestamp::now();
-        let ctx = autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("r"),
-            call_id: String::from("c"),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("r"),
+            String::from("c"),
+        );
         let out = tool.execute(serde_json::json!({}), &ctx).await.unwrap();
         let utc: Timestamp = out["utc"].as_str().unwrap().parse().unwrap();
         assert!(utc >= before - jiff::SignedDuration::from_secs(1));

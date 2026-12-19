@@ -10,12 +10,24 @@ use std::process::ExitCode;
 
 use smop::prelude::*;
 
+mod ablation;
+mod chains;
+mod clones;
 mod container;
+mod deps;
+mod drift;
 mod features;
+mod labels;
+mod mirror;
 mod onramp;
 mod profile;
+mod proof_table;
+mod release;
+mod reruns;
 mod roadmap;
+mod runner;
 mod sql;
+mod store_seam;
 mod verus;
 
 /// Repository automation for littleguy.
@@ -33,15 +45,23 @@ enum Command {
     Fmt,
     /// Run clippy on every target with warnings denied.
     Clippy,
+    /// Prepare a CI runner host. Each step uses sudo and runs only in CI.
+    #[command(subcommand)]
+    Runner(Runner),
     /// Run every test of the workspace.
     Test,
     /// Measure line coverage and fail under the bound.
     Coverage(CoverageArgs),
     /// Verify the Verus proofs in `formal/verus`.
     Verus,
+    /// Check that each Verus mirror body matches the Rust kernel that it
+    /// mirrors. `cargo xtask verus` proves the mirror; this checks that the
+    /// mirror is the kernel. Then check that `formal/verus/README.md` lists
+    /// each proof.
+    Mirror,
     /// Run clippy on each crate with no features, each feature alone and
     /// all features, then its tests with no features.
-    Features,
+    Features(FeaturesArgs),
     /// Check that `docs/features.md` matches the manifests.
     FeatureDocs(FeatureDocsArgs),
     /// Check that `docs/config/lg-config.schema.json` matches the config
@@ -50,15 +70,26 @@ enum Command {
     /// Build the image of `compose.yaml` and check that its container can
     /// run code. Needs docker. CI does not run it.
     Container,
-    /// Run fmt, the feature docs check, the roadmap check, clippy and
-    /// test, in that order. The pre-push gate.
+    /// Run fmt and every repository check, then clippy and test. The
+    /// pre-push gate.
     Ci,
     /// Check the roadmap entries and the ADR names, then print the roadmap
     /// table from `docs/roadmap/`.
     Roadmap,
+    /// Check that each `LG_` environment variable that the docs name is in
+    /// the code. A page that names a dropped variable fails.
+    Drift,
+    /// Check that no list of `README.md` repeats a bullet label.
+    Labels,
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
+    /// Build the release `lg-acp` for this machine into `dist/`, with its
+    /// SHA-256. The release workflow runs it on Linux, macOS and Windows.
+    DistAcp,
+    /// Publish `dist/` as a GitHub release: a push to `main` replaces the
+    /// `edge` prerelease, and a `v*` tag makes its release. CI only.
+    Release,
     /// Follow the README `Try it` block and the `lg.toml.example` header
     /// in a fresh home, and log each step. CI does not run it.
     Onramp(onramp::OnrampArgs),
@@ -67,6 +98,23 @@ enum Command {
     /// run it.
     #[command(subcommand)]
     Profile(Profile),
+    /// Compare the base config with one variant per `--set` on Harbor
+    /// tasks, and write a table per key to `docs/harness-ablations/`. The
+    /// owner pays for it, so it stops at the cost estimate until `--yes`.
+    /// CI does not run it.
+    HarnessAblation(ablation::AblationArgs),
+    /// Print the dependency ledger of `Cargo.lock`: the packages, their
+    /// sources, and each crate locked at more than one version. A change
+    /// to the graph states it before and after.
+    Deps,
+    /// Build the test binaries once and run each of them N times, in order
+    /// or shuffled, and report each test that failed with its rate and the
+    /// place of each panic. It never retries. CI does not run it.
+    Reruns(reruns::RerunsArgs),
+    /// Report the runs of tokens that repeat across the Rust sources,
+    /// ranked by duplicated mass. A refactor that merges copies cites it.
+    /// CI does not run it.
+    Clones(clones::ClonesArgs),
 }
 
 /// The runs of `cargo xtask profile`.
@@ -79,6 +127,23 @@ enum Profile {
     /// Run `lg serve` with no valgrind, fill a long history, and report
     /// the SQL counters of the owner reads of it.
     Sql(sql::SqlArgs),
+}
+
+/// The steps of `cargo xtask runner`.
+#[derive(Debug, Subcommand)]
+enum Runner {
+    /// Let an unprivileged process make a user namespace, for the private
+    /// files of the sandbox (ADR 0064).
+    AllowUserns,
+}
+
+/// Arguments of `cargo xtask features`.
+#[derive(Debug, Args)]
+struct FeaturesArgs {
+    /// Run only part K of N of the jobs, such as `2/3`. CI runs each part
+    /// in a job of its own. With no shard, every job runs.
+    #[arg(long, default_value = "1/1")]
+    shard: features::Shard,
 }
 
 /// Arguments of `cargo xtask feature-docs` and `cargo xtask config-schema`.
@@ -199,7 +264,18 @@ const fn dist_args() -> [&'static str; 11] {
 /// it runs it (zerg ADR 0009).
 fn dist() -> Result<()> {
     let root = repo_root();
-    cargo(&dist_args())?;
+    // The binary names its commit on each span, so the index of an owner
+    // finds the code that ran (zerg ADR `runtime-in-the-index`).
+    let revision = sh::cmd("git")
+        .args(["rev-parse", "HEAD"])
+        .dir(&root)
+        .output()?;
+    sh::cargo()
+        .args(dist_args())
+        .dir(&root)
+        .env("LG_GIT_REVISION", revision.trim())
+        .echo()
+        .run()?;
     let out = root.join("dist");
     fs::create_dir_all(&out)?;
     let name = dist_name();
@@ -214,6 +290,79 @@ fn dist() -> Result<()> {
     fs::write_string(out.join(format!("{name}.sha256")), sum)?;
     std::fs::copy(root.join(CONFIG_SCHEMA), out.join("lg-config.schema.json"))
         .with_context(|| format!("copying {CONFIG_SCHEMA}"))?;
+    Ok(())
+}
+
+/// The name of the release `lg-acp` for `target`, with `.exe` on Windows.
+fn acp_name(target: &str) -> String {
+    let exe = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    format!("lg-acp-{target}{exe}")
+}
+
+/// The target triple of the toolchain on this machine.
+fn host_target() -> Result<String> {
+    let version = sh::cmd("rustc").arg("-vV").output()?;
+    version
+        .lines()
+        .find_map(|line| line.strip_prefix("host: "))
+        .map(|host| host.trim().to_owned())
+        .context("rustc -vV names no host")
+}
+
+/// The SHA-256 line of `bytes` named `name`, as `sha256sum` writes it.
+fn sha256_line(bytes: &[u8], name: &str) -> String {
+    use sha2::Digest as _;
+    use std::fmt::Write as _;
+    let digest = sha2::Sha256::digest(bytes);
+    let mut line = String::with_capacity(digest.len() * 2 + name.len() + 3);
+    for byte in digest {
+        let _ = write!(line, "{byte:02x}");
+    }
+    let _ = writeln!(line, "  {name}");
+    line
+}
+
+/// Builds the release `lg-acp` for this machine into `dist/`, with its
+/// SHA-256 beside it. The bridge runs where the editor runs, so each
+/// runner of the release workflow builds its own (ADR
+/// `the-assistant-in-an-editor`).
+fn dist_acp() -> Result<()> {
+    let root = repo_root();
+    cargo(&[
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "littleguy-acp",
+        "--features",
+        "zerg",
+        "--bin",
+        "lg-acp",
+    ])?;
+    let target = host_target()?;
+    let exe = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let built = root
+        .join("target")
+        .join("release")
+        .join(format!("lg-acp{exe}"));
+    let out = root.join("dist");
+    fs::create_dir_all(&out)?;
+    let name = acp_name(&target);
+    std::fs::copy(&built, out.join(&name))
+        .with_context(|| format!("copying {}", built.display()))?;
+    let bytes = std::fs::read(out.join(&name))?;
+    fs::write_string(
+        out.join(format!("{name}.sha256")),
+        sha256_line(&bytes, &name),
+    )?;
     Ok(())
 }
 
@@ -249,23 +398,44 @@ fn run(command: &Command) -> Result<()> {
     match command {
         Command::Fmt => fmt(),
         Command::Clippy => clippy(),
+        Command::Runner(Runner::AllowUserns) => runner::allow_userns(),
         Command::Test => test(),
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
-        Command::Features => features::check(&repo_root()),
+        Command::Mirror => {
+            // Run both checks, so that one failure does not hide the other.
+            let bodies = mirror::check(&repo_root());
+            let table = proof_table::check(&repo_root());
+            bodies.and(table)
+        }
+        Command::Features(args) => features::check(&repo_root(), args.shard),
         Command::FeatureDocs(args) => features::docs(&repo_root(), args.write),
         Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
+        Command::DistAcp => dist_acp(),
+        Command::Release => release::publish(&repo_root()),
         Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),
         Command::Roadmap => roadmap::print(&repo_root()),
+        Command::Deps => deps::print(&repo_root()),
+        Command::Drift => drift::check(&repo_root()),
+        Command::Labels => labels::check(&repo_root()),
+        Command::HarnessAblation(args) => ablation::run(args),
+        Command::Reruns(args) => reruns::run(&repo_root(), args),
+        Command::Clones(args) => clones::run(&repo_root(), args),
         Command::Onramp(args) => onramp::run(&repo_root(), args),
         Command::Ci => {
             fmt()?;
             features::docs(&repo_root(), false)?;
             roadmap::check(&repo_root())?;
+            drift::check(&repo_root())?;
+            labels::check(&repo_root())?;
+            mirror::check(&repo_root())?;
+            proof_table::check(&repo_root())?;
+            store_seam::check(&repo_root())?;
+            chains::check(&repo_root())?;
             clippy()?;
             test()
         }
@@ -312,12 +482,29 @@ mod tests {
     }
 
     #[test]
+    fn the_editor_bridge_ships_for_each_machine() {
+        assert_eq!(
+            acp_name("x86_64-pc-windows-msvc"),
+            "lg-acp-x86_64-pc-windows-msvc.exe"
+        );
+        assert_eq!(
+            acp_name("aarch64-apple-darwin"),
+            "lg-acp-aarch64-apple-darwin"
+        );
+        assert_eq!(
+            sha256_line(b"abc", "lg-acp"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  lg-acp\n"
+        );
+    }
+
+    #[test]
     fn the_cli_parses_every_command() {
         for name in [
             "fmt",
             "clippy",
             "test",
             "verus",
+            "mirror",
             "ci",
             "coverage",
             "features",
@@ -325,7 +512,10 @@ mod tests {
             "config-schema",
             "container",
             "roadmap",
+            "drift",
+            "labels",
             "onramp",
+            "dist-acp",
         ] {
             assert!(Cli::try_parse_from(["xtask", name]).is_ok(), "{name}");
         }
@@ -352,6 +542,7 @@ mod tests {
                 "--messages",
                 "3",
             ],
+            &["xtask", "runner", "allow-userns"],
         ] {
             assert!(Cli::try_parse_from(words).is_ok(), "{words:?}");
         }

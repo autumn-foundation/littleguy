@@ -8,6 +8,8 @@ Amended 2026-11-26: `overlay_active` names the head of its move.
 Amended 2026-11-30: on a fleet, the store lives in the tenant database.
 Amended 2026-12-08: a rollback undoes the last move only, and an owner
 error does not say "the kind".
+Amended 2026-12-15: the section `[fleet]` is `[durability]`
+([ADR durability](durability.md)). The text below keeps the old name.
 
 ## Context
 

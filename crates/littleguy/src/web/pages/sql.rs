@@ -154,6 +154,11 @@ fn slow_list(list: &[Slow]) -> Markup {
                                             SlowKind::Statement(sql) => code { (sql) },
                                             SlowKind::Call => "a call held the connection",
                                             SlowKind::Wait => "a call waited for the connection",
+                                            SlowKind::Busy => "the engine met a busy runtime file, so its drive ran again",
+                                            SlowKind::Checkpoint => "a ship of the replicator checkpointed the WAL",
+                                        }
+                                        @if !slow.paused.is_zero() {
+                                            " (the process paused for " (millis(slow.paused)) " of it)"
                                         }
                                     }
                                     td { code { (slow.site.as_deref().unwrap_or("-")) } }

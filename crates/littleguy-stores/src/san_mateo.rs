@@ -31,7 +31,10 @@ mod tests;
 /// The tables that a move copies, parents first. The move leaves out the
 /// leases of the old process and the migration log, which the new store
 /// writes itself.
-pub const TABLES: [&str; 10] = [
+///
+/// The used assertions move too. Without them, an assertion that the old
+/// file saw could work again on the new store until it expires.
+pub const TABLES: [&str; 14] = [
     "sm_integrations",
     "sm_connections",
     "sm_connect_sessions",
@@ -42,10 +45,17 @@ pub const TABLES: [&str; 10] = [
     "sm_environment_states",
     "sm_grants",
     "sm_grant_calls",
+    "sm_mcp_auth_requests",
+    "sm_mcp_refresh_families",
+    "sm_mcp_refresh_tokens",
+    "sm_assertion_uses",
 ];
 
 /// The tables of the schema that a move does not copy.
-pub const NOT_MOVED: [&str; 2] = ["sm_leases", "sm_schema_migrations"];
+///
+/// Triggers on `sm_connections` fill `sm_connection_routes`, so the copy of
+/// each connection writes its routes. A copy of the routes would repeat them.
+pub const NOT_MOVED: [&str; 3] = ["sm_leases", "sm_schema_migrations", "sm_connection_routes"];
 
 /// Opens one connection to the store file.
 type Connect = dyn Fn() -> rusqlite::Result<Connection> + Send + Sync;

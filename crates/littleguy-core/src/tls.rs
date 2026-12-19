@@ -14,7 +14,8 @@
 //! Its ML-KEM is audited and FIPS-validated. The two repositories so
 //! install the same provider, with the same group order.
 
-use std::sync::Arc;
+use std::fmt::Display;
+use std::sync::{Arc, Once};
 
 use rustls::NamedGroup;
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
@@ -83,6 +84,57 @@ pub fn prefers_post_quantum(provider: &Arc<CryptoProvider>) -> bool {
         .is_some_and(|group| POST_QUANTUM_GROUPS.contains(&group.name()))
 }
 
+/// A client TLS config on the Mozilla roots that `webpki-roots` bundles,
+/// with [`crypto_provider`].
+///
+/// A machine with no CA bundle, such as a task image without
+/// `ca-certificates`, gives the platform verifier no roots (issue #378).
+/// Each client then falls back to this config.
+///
+/// # Errors
+///
+/// Returns the error of rustls when the provider offers no safe protocol
+/// version.
+pub fn bundled_roots() -> Result<rustls::ClientConfig, rustls::Error> {
+    let roots = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    Ok(
+        rustls::ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    )
+}
+
+/// Builds a client on the roots of the system, or on [`bundled_roots`]
+/// when that build fails.
+///
+/// `build` gets `None` for the roots of the system, and the bundled config
+/// for the second try. The first fallback of a process logs one warning.
+///
+/// # Errors
+///
+/// Returns both errors when neither build works.
+pub fn with_roots<T, E: Display>(
+    build: impl Fn(Option<rustls::ClientConfig>) -> Result<T, E>,
+) -> Result<T, String> {
+    static WARNED: Once = Once::new();
+    let system = match build(None) {
+        Ok(client) => return Ok(client),
+        Err(error) => error.to_string(),
+    };
+    WARNED.call_once(|| {
+        tracing::warn!(
+            error = %system,
+            "the system gave no CA roots, so TLS uses the Mozilla roots built into lg; \
+             install ca-certificates to use the roots of the system"
+        );
+    });
+    let bundled = bundled_roots().map_err(|error| format!("{system}; bundled roots: {error}"))?;
+    build(Some(bundled)).map_err(|error| format!("{system}; bundled roots: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -92,7 +144,10 @@ mod tests {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use rustls::{ClientConnection, NamedGroup, RootCertStore, ServerConnection};
 
-    use super::{KX_GROUPS, crypto_provider, install_default, prefers_post_quantum};
+    use super::{
+        KX_GROUPS, bundled_roots, crypto_provider, install_default, prefers_post_quantum,
+        with_roots,
+    };
 
     type Fallible<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -240,6 +295,40 @@ mod tests {
             offenders.is_empty(),
             "classical ring provider in {offenders:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_client_that_builds_on_the_system_roots_takes_no_bundle() -> Fallible<()> {
+        let built =
+            with_roots(|tls| tls.map_or(Ok("system"), |_| Err("the bundle was tried".to_owned())))?;
+        assert_eq!(built, "system");
+        Ok(())
+    }
+
+    #[test]
+    fn a_machine_with_no_roots_falls_back_to_the_bundle() -> Fallible<()> {
+        let built = with_roots(|tls| tls.ok_or("No CA certificates were loaded from the system"))?;
+        assert!(prefers_post_quantum(built.crypto_provider()));
+        Ok(())
+    }
+
+    #[test]
+    fn both_errors_come_back_when_neither_build_works() {
+        let Err(error) = with_roots(|tls| -> Result<(), String> {
+            Err(if tls.is_some() { "second" } else { "first" }.to_owned())
+        }) else {
+            panic!("a failed build gave a client");
+        };
+        assert!(error.contains("first"), "{error}");
+        assert!(error.contains("bundled roots: second"), "{error}");
+    }
+
+    #[test]
+    fn the_bundle_holds_the_mozilla_roots() -> Fallible<()> {
+        let config = bundled_roots()?;
+        assert!(prefers_post_quantum(config.crypto_provider()));
+        assert!(webpki_roots::TLS_SERVER_ROOTS.len() > 100);
         Ok(())
     }
 }

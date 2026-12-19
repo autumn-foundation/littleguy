@@ -1,0 +1,45 @@
+[package]
+name = "littleguy-acp"
+description = "The Agent Client Protocol bridge of littleguy: an editor such as Zed talks to a running assistant"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The bridge runs where the editor runs: Linux, macOS or Windows. So it
+# holds no engine, store or model, and no Unix socket (ADR
+# `the-assistant-in-an-editor`).
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["io-util", "io-std", "macros", "rt", "sync", "time"] }
+tracing = { workspace = true }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["http2", "rustls-no-provider"] }
+rustls = { version = "0.23.46", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+
+[features]
+# The `lg-acp` binary: the bridge reaches an agent on a Sprite through
+# zerg over HTTPS, so it runs on Linux, macOS or Windows (zerg ADR
+# `an-editor-reaches-an-agent`). `lg acp` needs none of it.
+zerg = ["dep:reqwest", "dep:rustls", "tokio/rt-multi-thread"]
+
+# `session/load`: a thread of the editor reopens after a restart of the
+# editor or of `lg serve`, while its conversation goes on (ADR
+# `an-editor-thread-outlives-a-restart`). `lg acp` turns it on with the
+# feature `acp-load` of `littleguy`.
+load = []
+
+[[bin]]
+name = "lg-acp"
+path = "src/bin/lg-acp.rs"
+required-features = ["zerg"]
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+tokio = { version = "1", features = ["io-util", "io-std", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+
+[lints]
+workspace = true

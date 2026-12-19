@@ -114,8 +114,8 @@ works while `lg serve` is still starting. The daemon logs each batch.
   move answers few. So `lg serve` holds the Sprite task `lg-start` on
   `/.sprite/api.sock` until its daemons serve, refreshed each minute with
   an expiry of five minutes ([ADR 0051](0051-littleguy-on-a-sprite.md)).
-  The move then ends with no one awake to poke the Sprite. M5.5 still
-  holds a task for each run.
+  The move then ends with no one awake to poke the Sprite. M5.5 holds
+  the task `lg-runs` for each run after the start.
 - A second `lg serve` on one database fails before it binds, with the
   lock in its message.
 - The move depends on the folder layout of AletheiaDB 0.3. The tests open

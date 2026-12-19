@@ -29,7 +29,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use autumn_web::app::AppBuilder;
 use autumn_web::config::{AutumnConfig, ConfigError, ConfigLoader};
 use autumn_web::config::{LogConfig, TelemetryConfig};
+use autumn_web::reexports::axum;
 use autumn_web::telemetry::{TelemetryGuard, TelemetryInitError, TelemetryProvider};
+use axum::extract::State;
+use axum::middleware::Next;
 use std::net::SocketAddr;
 
 use littleguy_core::Config;
@@ -245,6 +248,39 @@ pub fn base_url(bind: SocketAddr) -> String {
     format!("http://{bind}")
 }
 
+/// Checks that the address of `plan` binds, before the daemon opens its
+/// files and its socket. autumn-web stops the process on a failed bind and
+/// gives no hint. This error names the config key to change (issue 130).
+///
+/// # Errors
+///
+/// Returns an error when the address does not bind, as when another
+/// process holds it.
+pub fn check_port(plan: &Plan) -> anyhow::Result<()> {
+    let key = if plan.hooks {
+        "[hooks] bind"
+    } else {
+        "[ui] bind"
+    };
+    let bind = plan.bind;
+    // The listener closes at once. autumn-web binds the address again.
+    std::net::TcpListener::bind(bind)
+        .map(drop)
+        .map_err(|error| {
+            let why = if error.kind() == std::io::ErrorKind::AddrInUse {
+                format!(
+                    "another process holds the web address {bind}. Another lg serve on another \
+                 database can hold it. Stop that process, or set {key} to a free address"
+                )
+            } else {
+                format!(
+                    "the web address {bind} does not bind. Set {key} to an address of this host"
+                )
+            };
+            anyhow::Error::new(error).context(why)
+        })
+}
+
 /// The autumn-web settings of the app at `plan`.
 ///
 /// Every mutating request needs the CSRF token, except a hook. A hook
@@ -278,6 +314,98 @@ pub fn settings(plan: &Plan) -> AutumnConfig {
     config.session.secure = false;
     config.session.same_site = String::from("Strict");
     config
+}
+
+/// The first segment of the actuator of autumn-web. It counts each call
+/// of each route, so it shows when the owner's channels, wakes and ticks
+/// arrive. autumn-web mounts it on every app, with no switch to turn it
+/// off.
+const ACTUATOR: &str = "/actuator";
+
+/// The probes of autumn-web. Each one answers `{"status":"ok"}` and
+/// nothing else, so a public bind serves them (ADR 0015).
+pub const PROBES: [&str; 4] = ["/health", "/live", "/ready", "/startup"];
+
+/// The paths that the app of a plan answers (ADR 0015).
+///
+/// A public bind answers a hook and a probe only. Each hook checks a
+/// bearer token or a signature, so a caller with neither gets nothing. A
+/// loopback bind answers the pages, the hooks and the probes, and never the
+/// actuator: another user of the machine reaches a loopback address too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Edge {
+    /// Whether the app serves the hooks and no pages.
+    hooks_only: bool,
+}
+
+impl Edge {
+    /// The edge of the app of `plan`.
+    #[must_use]
+    pub const fn of(plan: &Plan) -> Self {
+        Self {
+            hooks_only: plan.hooks && !plan.pages,
+        }
+    }
+
+    /// Whether the app answers a request for `path`.
+    #[must_use]
+    pub fn admits(self, path: &str) -> bool {
+        if self.hooks_only {
+            return path.starts_with("/hooks/") || PROBES.contains(&path);
+        }
+        let segment = path.split('/').find(|part| !part.is_empty());
+        !segment.is_some_and(is_actuator)
+    }
+}
+
+/// Whether the path segment `part` names the actuator, in any case and
+/// with any percent escapes.
+fn is_actuator(part: &str) -> bool {
+    let decoded = percent_decoded(part);
+    decoded.eq_ignore_ascii_case(&ACTUATOR[1..])
+}
+
+/// `text` with each `%XX` escape decoded. A broken escape stays as it is.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escape = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        if let Some(byte) = escape {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Answers 404 for each path that `edge` does not admit, before any route
+/// of lg or of autumn-web sees the request.
+async fn guard_edge(
+    State(edge): State<Edge>,
+    request: axum::extract::Request,
+    next: Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if edge.admits(request.uri().path()) {
+        next.run(request).await
+    } else {
+        axum::http::StatusCode::NOT_FOUND.into_response()
+    }
+}
+
+/// The layer that keeps the app of `plan` to its [`Edge`]. Each app of lg
+/// takes it: `lg serve` and the tests alike.
+#[must_use]
+pub fn edge(plan: &Plan) -> impl autumn_web::app::IntoAppLayer + Clone {
+    axum::middleware::from_fn_with_state(Edge::of(plan), guard_edge)
 }
 
 /// A config loader that gives one fixed config. lg reads `lg.toml`, never
@@ -411,6 +539,7 @@ pub fn app_starting(starting: Starting, plan: &Plan) -> AppBuilder {
         .with_config_loader(Fixed(settings(plan)))
         .with_telemetry_provider(Quiet)
         .routes(routes(plan))
+        .layer(edge(plan))
         .state_initializer(move |state| state.insert_extension(starting));
     with_assets(app, plan)
 }

@@ -48,13 +48,7 @@ impl GoogleApi for FakeGoogle {
 }
 
 fn ctx() -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: String::from("call-1"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("run-1"), String::from("call-1"))
 }
 
 fn tools(fake: &Arc<FakeGoogle>) -> Vec<Arc<dyn Tool>> {

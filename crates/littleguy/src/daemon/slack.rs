@@ -33,7 +33,11 @@ pub(super) fn start(
         }
         SlackLink::Events { api, .. } => {
             chats.set_slack(api.clone());
-            tasks.push(tokio::spawn(catch_up(api, chats, jobs.clone())));
+            tasks.push(crate::sprite_task::spawn(catch_up(
+                api,
+                chats,
+                jobs.clone(),
+            )));
         }
     }
 }
@@ -46,6 +50,8 @@ async fn slack_loop(
     jobs: mpsc::Sender<Sent>,
 ) {
     while let Some(event) = events.recv().await {
+        // Each event holds the Sprite until its reply goes out.
+        let _busy = littleguy_core::sprite_hold::busy_soon();
         match event {
             SlackEvent::Message(message) => deliver(&chats, &jobs, Service::Slack, message).await,
             SlackEvent::Press(press) => answer_slack_press(&api, &jobs, press).await,

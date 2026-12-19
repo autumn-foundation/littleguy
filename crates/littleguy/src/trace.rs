@@ -15,7 +15,10 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::reversibility::{
+    Classified, CompensationStatus, Executed, Reconciled, UndoToken,
+};
+use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext};
 
 /// How many runs the traces keep. A tick is read within a second of its
 /// end, so a few are plenty.
@@ -96,6 +99,17 @@ impl Traces {
         self.with(run_id, |run| run.tools.push(name.to_owned()));
     }
 
+    /// The tool calls of `run_id` so far, in order. A run that the traces
+    /// no longer keep has none.
+    #[cfg(feature = "skills")]
+    pub fn tools_of(&self, run_id: &str) -> Vec<String> {
+        self.runs()
+            .iter()
+            .find(|run| run.run_id == run_id)
+            .map(|run| run.tools.clone())
+            .unwrap_or_default()
+    }
+
     /// What the newest run that no person started did, if one ran since the
     /// last call. Every such run leaves the traces, so a tick is told once.
     pub fn take_unprompted(&self) -> Option<TickTrace> {
@@ -143,17 +157,7 @@ impl Traced {
 }
 
 impl Tool for Traced {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn description(&self) -> &str {
-        self.inner.description()
-    }
-
-    fn input_schema(&self) -> serde_json::Value {
-        self.inner.input_schema()
-    }
+    crate::tools::forward_tool!();
 
     fn execute<'a>(
         &'a self,
@@ -164,20 +168,32 @@ impl Tool for Traced {
         self.inner.execute(input, ctx)
     }
 
-    fn effect(&self) -> ToolEffect {
-        self.inner.effect()
+    fn execute_effect<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        self.traces.called(ctx.run_id.as_str(), self.inner.name());
+        self.inner.execute_effect(input, ctx)
     }
 
-    fn labels(&self) -> &[String] {
-        self.inner.labels()
+    fn reconcile<'a>(
+        &'a self,
+        input: serde_json::Value,
+        capture: Option<&'a Classified>,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+        self.traces.called(ctx.run_id.as_str(), self.inner.name());
+        self.inner.reconcile(input, capture, ctx)
     }
 
-    fn interruptible(&self) -> bool {
-        self.inner.interruptible()
-    }
-
-    fn uses_workspace(&self) -> bool {
-        self.inner.uses_workspace()
+    fn compensate<'a>(
+        &'a self,
+        token: &'a UndoToken,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        self.traces.called(ctx.run_id.as_str(), self.inner.name());
+        self.inner.compensate(token, ctx)
     }
 }
 

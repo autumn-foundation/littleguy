@@ -1,11 +1,11 @@
 //! The look-ahead kernel (ADR `the-owner-looks-ahead`): what wakes the
 //! assistant next, and whether a heartbeat will spend a model call.
 //!
-//! The assistant wakes on its own for three reasons: a wake that it booked
-//! with `wake_me`, a slot of the morning brief and the heartbeat. A goal
-//! check comes due between them, and the next heartbeat runs it. Each lives
-//! in its own store or config section. The owner sees them on one list
-//! here, the soonest first.
+//! The assistant wakes on its own for four reasons: a wake that it booked
+//! with `wake`, a slot of the morning brief, the nightly memory pass and
+//! the heartbeat. A goal check comes due between them. The next heartbeat
+//! runs it. Each lives in its own store or config
+//! section. The owner sees them on one list here, the soonest first.
 //!
 //! The heartbeat precheck skips a tick with no model call when no goal is
 //! due and no idea waits for research. So the list also says, for the next
@@ -35,13 +35,15 @@ pub const MAX_ENTRIES: usize = 50;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
-    /// A wake that the assistant booked with `wake_me`.
+    /// A wake that the assistant booked with `wake`.
     Booked,
     /// The time when the check of an active goal comes due. It wakes
     /// nothing itself: the next heartbeat at or after it runs the check.
     Goal,
     /// A slot of the morning brief.
     Brief,
+    /// A run of the nightly memory pass (`[memory] consolidate`).
+    Memory,
     /// A heartbeat tick.
     Heartbeat,
 }
@@ -54,6 +56,7 @@ impl Reason {
             Self::Booked => "booked",
             Self::Goal => "goal",
             Self::Brief => "brief",
+            Self::Memory => "memory",
             Self::Heartbeat => "heartbeat",
         }
     }
@@ -65,6 +68,7 @@ impl Reason {
             Self::Booked => "booked wake",
             Self::Goal => "goal due",
             Self::Brief => "morning brief",
+            Self::Memory => "memory pass",
             Self::Heartbeat => "heartbeat",
         }
     }
@@ -282,6 +286,17 @@ mod tests {
         assert_eq!(entry(0, Reason::Booked, Some(1)).forecast(), None);
     }
 
+    /// Issue 237: the nightly memory pass is on the list, so the list
+    /// explains each time of the engine timer.
+    #[test]
+    fn the_memory_pass_has_a_name_and_no_forecast() {
+        assert_eq!(Reason::Memory.as_str(), "memory");
+        assert_eq!(Reason::Memory.label(), "memory pass");
+        assert_eq!(entry(0, Reason::Memory, None).forecast(), None);
+        let json = serde_json::to_value(entry(5, Reason::Memory, None)).unwrap();
+        assert_eq!(json["reason"], "memory");
+    }
+
     #[test]
     fn the_window_never_passes_seven_days() {
         assert_eq!(horizon_ms(1), 3_600_000);
@@ -300,11 +315,17 @@ mod tests {
     proptest! {
         #[test]
         fn the_plan_is_sorted_bounded_and_loses_nothing_it_has_room_for(
-            raw in proptest::collection::vec((-1_000i64..1_000, 0u8..4, proptest::option::of(0i64..5)), 0..40),
+            raw in proptest::collection::vec((-1_000i64..1_000, 0u8..5, proptest::option::of(0i64..5)), 0..40),
             horizon in -10i64..1_200,
             max in 0usize..60,
         ) {
-            let reasons = [Reason::Booked, Reason::Goal, Reason::Brief, Reason::Heartbeat];
+            let reasons = [
+                Reason::Booked,
+                Reason::Goal,
+                Reason::Brief,
+                Reason::Memory,
+                Reason::Heartbeat,
+            ];
             let entries: Vec<Entry> = raw
                 .iter()
                 .map(|(at, reason, id)| entry(*at, reasons[usize::from(*reason)], *id))

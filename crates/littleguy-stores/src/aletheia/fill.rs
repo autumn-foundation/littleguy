@@ -18,7 +18,7 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaDbError, NodeView};
 use serde_json::Value;
 
-use super::graph::{EMBEDDING, find_all, patch, vector};
+use super::graph::{EMBEDDING, Reads, find_all, patch, vector};
 use super::reembed::{EMBEDDED, Settings, input};
 use super::{AletheiaStores, agent, now_ms};
 use crate::memory_health::Fill;
@@ -29,6 +29,32 @@ pub(super) fn waits(node: &NodeView, dims: usize) -> bool {
         .get(EMBEDDING)
         .and_then(Value::as_array)
         .is_none_or(|values| values.len() != dims)
+}
+
+/// The nodes of `tx` that the fill embeds: each node with a text and no
+/// vector of `dims` values. The move counts them too (issue #241).
+pub(super) fn waiting_in(tx: &impl Reads, dims: usize) -> Result<Vec<Waiting>, AletheiaDbError> {
+    let mut out = Vec::new();
+    for label in EMBEDDED {
+        for node in find_all(tx, label, "kind", label)? {
+            if waits(&node, dims)
+                && let Some(text) = input(label, &node)
+            {
+                out.push((node.id, label, text));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The refusals of single texts in a row that stop a pass of the fill.
+pub const MAX_REFUSED_IN_A_ROW: u32 = 3;
+
+/// True when an error of `kind` can come from one text of a batch, as an
+/// HTTP 400 for a text over the input limit of the model. A retry of the
+/// same batch fails again, so the pass splits the batch instead.
+const fn refuses_the_text(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::Provider)
 }
 
 /// One node that waits: its id, its label and the text to embed.
@@ -65,6 +91,13 @@ impl AletheiaStores {
     /// `settings.tries` times for one batch. A rate limit also halves the
     /// batch. The nodes that stay wait for the next pass.
     ///
+    /// A provider can refuse one text, as a text over its input limit. The
+    /// pass then halves the batch until it finds that text, skips it and
+    /// goes on, so one text never blocks the rest. The skipped text waits
+    /// for the next pass. [`MAX_REFUSED_IN_A_ROW`] refusals of single texts
+    /// in a row stop the pass: the provider then refuses each text, as with
+    /// a wrong model or URL.
+    ///
     /// # Errors
     ///
     /// Returns an error when the store cannot read or write, or the
@@ -90,6 +123,8 @@ impl AletheiaStores {
             fill.running = total > 0;
             fill.waiting = total;
             fill.done = 0;
+            fill.skipped = 0;
+            fill.skip_error = None;
         });
         if queue.is_empty() {
             return Ok(0);
@@ -99,6 +134,8 @@ impl AletheiaStores {
         let mut size = settings.batch.max(1);
         let mut tries = 0_u32;
         let mut wait = settings.first_wait;
+        let mut refused_in_a_row = 0_u32;
+        let mut skipped = 0_u64;
         while !queue.is_empty() {
             let take = size.min(queue.len());
             let texts: Vec<String> = queue[..take].iter().map(|(_, _, t)| t.clone()).collect();
@@ -109,10 +146,14 @@ impl AletheiaStores {
                     done += self.store_batch(batch, dims).await?;
                     let left = queue.len() as u64;
                     self.filler.update(|fill| {
-                        fill.done = total - left;
+                        fill.done = total - left - skipped;
                     });
                     tries = 0;
                     wait = settings.first_wait;
+                    refused_in_a_row = 0;
+                    // A batch that a refusal or a rate limit split grows
+                    // back, one doubling for each call that passes.
+                    size = size.saturating_mul(2).min(settings.batch.max(1));
                 }
                 Ok(_) => {
                     return Err(AgentError::new(
@@ -132,6 +173,22 @@ impl AletheiaStores {
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(settings.max_wait);
                 }
+                Err(error) if refuses_the_text(error.kind()) && take > 1 => {
+                    size = (take / 2).max(1);
+                }
+                Err(error)
+                    if refuses_the_text(error.kind())
+                        && refused_in_a_row + 1 < MAX_REFUSED_IN_A_ROW =>
+                {
+                    refused_in_a_row += 1;
+                    skipped += 1;
+                    let (id, label, _) = queue.remove(0);
+                    tracing::warn!(%error, id, label, "the embedder refused one text; it waits for the next pass");
+                    self.filler.update(|fill| {
+                        fill.skipped += 1;
+                        fill.skip_error = Some(error.to_string());
+                    });
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -142,19 +199,7 @@ impl AletheiaStores {
     /// The nodes that wait for a vector of `dims` values and have a text.
     async fn waiting(&self, dims: usize) -> Result<Vec<Waiting>, AgentError> {
         self.db
-            .read(move |tx| {
-                let mut out = Vec::new();
-                for label in EMBEDDED {
-                    for node in find_all(tx, label, "kind", label)? {
-                        if waits(&node, dims)
-                            && let Some(text) = input(label, &node)
-                        {
-                            out.push((node.id, label, text));
-                        }
-                    }
-                }
-                Ok(out)
-            })
+            .read(move |tx| waiting_in(tx, dims))
             .await
             .map_err(|e| agent(&e))
     }

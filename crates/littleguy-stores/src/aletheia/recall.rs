@@ -25,6 +25,9 @@
 //!   of embedder (ADR 0047, amended).
 //!
 //! A node that both searches find counts once, with the higher score.
+//!
+//! A hit with a score of zero or less shares no meaning with the query.
+//! A recall keeps it out, and so does a seed of `connect` ([`alike`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -141,6 +144,9 @@ pub struct Recall {
     /// The time to search: every time (the ended nodes too), now, or the
     /// memory as it was at a past time.
     pub window: Window,
+    /// Whether the recall follows the entities of its best facts (ADR
+    /// `memory-is-an-entity-graph`). The conflict check turns it off.
+    pub expand: bool,
 }
 
 /// One hit of a recall.
@@ -168,6 +174,36 @@ pub struct Recalled {
     /// `memory.db` writes an undated fact: it was added at or before
     /// `at_ms`.
     pub undated: bool,
+    /// The quote and the support grade of a finding (ADR
+    /// `a-finding-quotes-its-source`). `None` for every other kind.
+    pub grounding: Option<Grounding>,
+    /// How the graph reached the hit. `None` for a hit of the vectors.
+    pub via: Option<Via>,
+}
+
+/// How the entity graph reached a hit of a recall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Via {
+    /// The name of the entity that links the hit to its seed.
+    pub entity: String,
+    /// The text of the seed: the fact of the vectors that named the entity.
+    pub seed: String,
+    /// Whether the hit is an outside fact.
+    pub outside: bool,
+}
+
+/// How a finding is grounded in its source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grounding {
+    /// The verbatim quote of the source, when the row had one.
+    pub quote: Option<String>,
+    /// The grade of the judge: `full`, `partial`, `none`, `contradicted`
+    /// or `unchecked`. `None` before the support pass reads it.
+    pub support: Option<String>,
+    /// What the quote leaves out, for a `partial` grade.
+    pub missing: Option<String>,
+    /// Whether another finding of the same sweep contradicts it.
+    pub disputed: bool,
 }
 
 impl AletheiaStores {
@@ -222,9 +258,10 @@ impl AletheiaStores {
                 .semantic_search(&search)
                 .await
                 .map_err(|e| agent(&e))?;
-            let mut exhausted = hits.len() < want;
+            let mut exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
             let mut found: Vec<(u64, Recalled)> = hits
                 .into_iter()
+                .filter(|hit| alike(hit.score))
                 .filter_map(|hit| {
                     keep(&hit.node, hit.score, window, recall, &kinds)
                         .map(|kept| (hit.node.id, kept))
@@ -239,6 +276,10 @@ impl AletheiaStores {
             }
             let mut found = closest_versions(found);
             if found.len() >= limit || exhausted || want >= MAX_SEARCH {
+                #[cfg(feature = "entity-graph")]
+                if recall.expand {
+                    found = self.expand(found, recall, &kinds, limit).await?;
+                }
                 found.truncate(limit);
                 return Ok(found.into_iter().map(|(_, hit)| hit).collect());
             }
@@ -272,9 +313,10 @@ impl AletheiaStores {
             }
             Err(error) => return Err(agent(&error)),
         };
-        let exhausted = hits.len() < want;
+        let exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
         let kept: Vec<(u64, Recalled)> = hits
             .into_iter()
+            .filter(|hit| alike(hit.score))
             .filter_map(|hit| {
                 keep(&hit.node, hit.score, Window::Then(then), recall, kinds)
                     .map(|kept| (hit.node.id, kept))
@@ -309,7 +351,7 @@ impl AletheiaStores {
     /// The node ids and hits of the `limit` current nodes closest to
     /// `embedding` that fit the scopes of `recall` and one of `kinds`.
     /// It searches now, so it ignores `recall.window`.
-    #[cfg(feature = "semantic-reasoning")]
+    #[cfg(any(feature = "semantic-reasoning", feature = "explore"))]
     pub(super) async fn nearest(
         &self,
         embedding: &[f32],
@@ -333,9 +375,10 @@ impl AletheiaStores {
                 .semantic_search(&search)
                 .await
                 .map_err(|e| agent(&e))?;
-            let exhausted = hits.len() < want;
+            let exhausted = hits.len() < want || hits.iter().any(|hit| !alike(hit.score));
             let found: Vec<(u64, Recalled)> = hits
                 .into_iter()
+                .filter(|hit| alike(hit.score))
                 .filter_map(|hit| {
                     keep(&hit.node, hit.score, Window::Now, recall, kinds).map(|r| (hit.node.id, r))
                 })
@@ -347,6 +390,15 @@ impl AletheiaStores {
             want = (want * 2).min(MAX_SEARCH);
         }
     }
+}
+
+/// Whether a hit of `score` shares meaning with the query. A score of
+/// zero or less shares none. For example, the hashing embedder gives zero
+/// to two texts with no common word. A recall keeps such a hit out, so the
+/// model does not get an unrelated fact (issue 130). The index gives the
+/// closest nodes first, so such a hit also ends the search.
+const fn alike(score: f32) -> bool {
+    score > 0.0
 }
 
 /// The most nodes that one search asks the index for.
@@ -387,6 +439,18 @@ fn closest_versions(mut hits: Vec<(u64, Recalled)>) -> Vec<(u64, Recalled)> {
     hits
 }
 
+/// The scope of `recall` that holds the nodes of `kind`.
+pub(super) const fn scope_of(kind: RecallKind, recall: &Recall) -> &MemoryScope {
+    match kind {
+        RecallKind::Fact => &recall.facts,
+        RecallKind::Episode => &recall.episodes,
+        RecallKind::Note => &recall.notes,
+        RecallKind::Idea | RecallKind::Goal => &recall.plans,
+        RecallKind::Skill | RecallKind::Script => &recall.skills,
+        RecallKind::Finding | RecallKind::Page => &recall.research,
+    }
+}
+
 /// The hit that `node` gives `recall` in `window`, or `None` when its
 /// scope, its kind or its time does not fit. The scopes come from
 /// `recall`, the time from `window` only.
@@ -398,14 +462,7 @@ pub(super) fn keep(
     kinds: &[RecallKind],
 ) -> Option<Recalled> {
     let kind = RecallKind::of(&node.label)?;
-    let wanted = match kind {
-        RecallKind::Fact => &recall.facts,
-        RecallKind::Episode => &recall.episodes,
-        RecallKind::Note => &recall.notes,
-        RecallKind::Idea | RecallKind::Goal => &recall.plans,
-        RecallKind::Skill | RecallKind::Script => &recall.skills,
-        RecallKind::Finding | RecallKind::Page => &recall.research,
-    };
+    let wanted = scope_of(kind, recall);
     if !kinds.contains(&kind) || text(node, "scope").as_deref() != Some(wanted.as_str()) {
         return None;
     }
@@ -424,6 +481,13 @@ pub(super) fn keep(
         at_ms,
         current: ended.is_none(),
         undated,
+        grounding: (kind == RecallKind::Finding).then(|| Grounding {
+            quote: text(node, "quote"),
+            support: text(node, "support"),
+            missing: text(node, "missing"),
+            disputed: flag(node, "disputed"),
+        }),
+        via: None,
     })
 }
 
@@ -447,6 +511,16 @@ fn excerpt(kind: RecallKind, text: String) -> String {
 mod tests {
     use super::*;
 
+    /// Issue 130: only a score above zero shares meaning.
+    #[test]
+    fn only_a_score_above_zero_is_alike() {
+        assert!(alike(f32::MIN_POSITIVE));
+        assert!(alike(1.0));
+        for score in [0.0, -0.0, -0.5, f32::NAN, f32::NEG_INFINITY] {
+            assert!(!alike(score), "{score}");
+        }
+    }
+
     fn hit(text: &str, score: f32, current: bool) -> Recalled {
         Recalled {
             kind: RecallKind::Fact,
@@ -457,6 +531,8 @@ mod tests {
             at_ms: 0,
             current,
             undated: false,
+            grounding: None,
+            via: None,
         }
     }
 

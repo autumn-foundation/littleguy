@@ -10,20 +10,31 @@
 //!   the Chat Completions API. Feature `openai`.
 //! - `OpenAiEmbedder` embeds texts over the embeddings API of the same
 //!   servers, for the memory search (ADR 0047). Feature `openai`.
+//! - `JevGate` asks the Jev decision model which context fits a message
+//!   (ADR `a-gate-picks-the-context`). Feature `jev`.
 
 #[cfg(feature = "batch")]
 pub mod batch;
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+pub mod chatgpt_plan;
 #[cfg(feature = "claude")]
 pub mod claude;
 #[cfg(feature = "openai")]
 pub mod embeddings;
-#[cfg(any(feature = "claude", feature = "openai"))]
+#[cfg(any(feature = "claude", feature = "openai", feature = "jev"))]
 mod http;
+#[cfg(feature = "jev")]
+pub mod jev;
 pub mod offline;
 #[cfg(feature = "openai")]
 pub mod openai;
+pub mod prefix;
+pub mod price;
+#[cfg(any(feature = "claude", feature = "openai"))]
+mod recent;
 #[cfg(feature = "claude")]
 mod turn_store;
+pub mod windows;
 
 #[cfg(feature = "batch")]
 pub use batch::{BatchModel, Pace};
@@ -31,6 +42,9 @@ pub use batch::{BatchModel, Pace};
 pub use claude::ClaudeModel;
 #[cfg(feature = "openai")]
 pub use embeddings::OpenAiEmbedder;
+#[cfg(feature = "jev")]
+pub use jev::JevGate;
 pub use offline::OfflineModel;
 #[cfg(feature = "openai")]
-pub use openai::{OpenAiModel, Provider, Reasoning};
+pub use openai::{CacheMarks, OpenAiModel, Provider, Reasoning};
+pub use prefix::CacheTtl;

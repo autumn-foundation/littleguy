@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use autumn_harvest_agent::{AgentError, RunId, Tool, ToolContext, ToolEffect};
 use littleguy_stores::SqliteStores;
-use littleguy_stores::patches::PatchStatus;
+use littleguy_stores::patches::{PatchFor, PatchStatus};
 use serde_json::{Value, json};
 
 use super::edit::Edit;
@@ -39,13 +39,7 @@ fn rig() -> Rig {
 }
 
 fn ctx(call: &str) -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("r"),
-        call_id: call.to_owned(),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("r"), call.to_owned())
 }
 
 impl Rig {
@@ -100,6 +94,24 @@ async fn a_retried_propose_patch_adds_one_patch() {
     let first = propose_at(&rig, "c1", 0).await;
     assert_eq!(propose_at(&rig, "c1", 0).await, first, "a retry");
     assert_ne!(propose_at(&rig, "c1", 1).await, first, "a later round");
+}
+
+// A restart can start a call again after its patch landed and `main`
+// moved on (issue #474). The retry answers with the stored patch, not a
+// new preparation that no longer applies.
+#[tokio::test]
+async fn a_retried_propose_patch_answers_with_its_stored_patch_after_main_moves() {
+    let rig = rig();
+    let first = rig.call("propose_patch", fix(), "c1").await.unwrap();
+    {
+        let mut repo = rig.github.repo();
+        let moved = repo.commit(&[("src/lib.rs", "fn a() {}\nfn c() {}\n")], Some(&rig.main));
+        repo.branches.insert(String::from("main"), moved);
+    }
+    let again = rig.call("propose_patch", fix(), "c1").await.unwrap();
+    assert_eq!(again, first);
+    assert_eq!(again["base"], rig.main.as_str());
+    assert_eq!(again["files"], json!(["src/lib.rs"]));
 }
 
 #[tokio::test]
@@ -454,4 +466,41 @@ async fn the_owner_lists_and_declines_a_patch() {
         .unwrap();
     assert_eq!(read["status"], "declined");
     assert_eq!(read["reason"], "not yet");
+}
+
+// Issue 141: the tool refuses a field of the wrong type. It does not drop
+// it. Before, a patch that served idea "24" served nothing.
+#[tokio::test]
+async fn a_link_of_the_wrong_type_is_refused() {
+    let rig = rig();
+    for (n, (field, value)) in [
+        ("idea", json!("24")),
+        ("goal", json!(2.5)),
+        ("revises", json!("1")),
+        ("base", json!(123)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = fix();
+        input[field] = value.clone();
+        let error = rig
+            .call("propose_patch", input, &format!("bad{n}"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains(&format!("`{field}`")),
+            "{field}={value}: {error}"
+        );
+    }
+    assert_eq!(rig.patches.stores.patches().unwrap().len(), 0);
+    let mut input = fix();
+    input["goal"] = Value::Null;
+    input["revises"] = Value::Null;
+    input["base"] = Value::Null;
+    let id = rig.propose(input, "null").await;
+    let stored = rig.patches.stores.patch(id).unwrap().unwrap().new;
+    assert_eq!(stored.revises, None);
+    assert_eq!(stored.serves, Some(PatchFor::Idea(24)));
+    assert_eq!(stored.base, rig.main, "a null base is the head of main");
 }

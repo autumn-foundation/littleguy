@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 
 use self::edit::{Change, Edit};
 use self::github::{Github, is_sha};
+use crate::tool_input::{optional_text, optional_whole};
 
 /// The prefix of each branch that a patch pushes.
 pub const BRANCH_PREFIX: &str = "littleguy/";
@@ -579,17 +580,19 @@ fn pr_body(patch: &Patch) -> String {
 /// The proposal in the input of `propose_patch`.
 fn proposal_of(input: &Value) -> Result<Proposal, AgentError> {
     let text = |name: &str| {
-        input[name]
-            .as_str()
+        littleguy_core::tool_args::text(input, name)
             .map(str::to_owned)
-            .ok_or_else(|| refuse(format!("`{name}` must be text")))
+            .map_err(refuse)
     };
     let edits: Vec<Edit> = serde_json::from_value(input["edits"].clone()).map_err(|e| {
         refuse(format!(
             "`edits` is a list of {{path, old, new}}, {{path, create}} or {{path, delete: true}}: {e}"
         ))
     })?;
-    let serves = match (input["goal"].as_i64(), input["idea"].as_i64()) {
+    let serves = match (
+        optional_whole(input, "goal")?,
+        optional_whole(input, "idea")?,
+    ) {
         (Some(_), Some(_)) => return Err(refuse("name a goal or an idea, not both")),
         (Some(goal), None) => Some(PatchFor::Goal(goal)),
         (None, Some(idea)) => Some(PatchFor::Idea(idea)),
@@ -598,9 +601,9 @@ fn proposal_of(input: &Value) -> Result<Proposal, AgentError> {
     Ok(Proposal {
         title: text("title")?,
         body: text("body")?,
-        base: input["base"].as_str().map(str::to_owned),
+        base: optional_text(input, "base")?.map(str::to_owned),
         edits,
-        revises: input["revises"].as_i64(),
+        revises: optional_whole(input, "revises")?,
         serves,
     })
 }
@@ -663,25 +666,47 @@ fn propose_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
         move |input, ctx| {
             let patches = Arc::clone(&shared);
             async move {
+                let key = call_key(&ctx);
+                // A retried call answers with the patch that it stored,
+                // before a new preparation against a branch that moved.
+                if let Some(stored) = patches.stores.patch_by_key(&key)? {
+                    return Ok(proposed(stored.id, &stored.new, &files_of(&stored.new.edits)));
+                }
                 let proposal = proposal_of(&input)?;
                 let prepared = patches.prepare(proposal).await.map_err(refuse)?;
-                let id = patches
-                    .stores
-                    .add_patch(&call_key(&ctx), &prepared.patch, now_ms())?;
-                Ok(json!({
-                    "patch": id,
-                    "status": "waits for the owner",
-                    "base": prepared.patch.base,
-                    "files": prepared.changes.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
-                    "diff": prepared.patch.diff,
-                }))
+                let id = patches.stores.add_patch(&key, &prepared.patch, now_ms())?;
+                let files: Vec<&str> = prepared.changes.iter().map(|c| c.path.as_str()).collect();
+                Ok(proposed(id, &prepared.patch, &files))
             }
         },
     )
     .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
     // The diff quotes the files of the repository.
     .label(labels::UNTRUSTED_INPUT)
     .shared()
+}
+
+/// The answer of `propose_patch` for the patch `id`, which changes
+/// `files`.
+fn proposed(id: i64, patch: &NewPatch, files: &impl serde::Serialize) -> Value {
+    json!({
+        "patch": id,
+        "status": "waits for the owner",
+        "base": patch.base,
+        "files": files,
+        "diff": patch.diff,
+    })
+}
+
+/// The paths that the stored `edits` change, in order and once each, as
+/// [`edit::apply`] gives its changes.
+fn files_of(edits: &str) -> Vec<String> {
+    let edits: Vec<Edit> = serde_json::from_str(edits).unwrap_or_default();
+    let paths: std::collections::BTreeSet<&str> = edits.iter().map(Edit::path).collect();
+    paths.into_iter().map(str::to_owned).collect()
 }
 
 /// `read_patch`: one patch whole.
@@ -711,6 +736,7 @@ fn read_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -745,6 +771,9 @@ fn list_patches(patches: &Arc<Patches>) -> Arc<dyn Tool> {
     )
     // It ends the patches whose PR ended, in the assistant's own store.
     .effect(ToolEffect::Internal)
+    // A list only brings the status of each patch level with its PR, so
+    // a repeat changes nothing more (issue #474).
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }

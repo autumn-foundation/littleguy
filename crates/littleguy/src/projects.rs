@@ -9,19 +9,33 @@
 //! deletes a branch or pushes another one, and zerg refuses such a push as
 //! well.
 //!
-//! A tick may use a project only when the owner set `ticks = true` on it
-//! ([`crate::ticks::ProjectTicks`]). `run_code` in a project waits for the read-write
-//! folders of the engine sandbox (autumn-harvest issue #2952).
+//! A tick may change a project only when the owner set `unattended = true`
+//! on it ([`crate::ticks::ProjectTicks`]).
+//!
+//! A project with `sprite = true` keeps its work tree on a project Sprite
+//! of its own, which zerg holds ([`sprite`], ADR
+//! `a-project-runs-on-its-own-sprite`). Then `lg` keeps only its git
+//! folder. The kernel [`littleguy_core::project_sprite::route`] picks where
+//! each call runs.
 
 pub mod files;
+#[cfg(feature = "mutants")]
+pub mod gate;
 pub mod git;
+pub mod issues;
+#[cfg(feature = "project-sprite")]
+pub mod sprite;
+#[cfg(feature = "project-sprite")]
+pub mod zerg;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
-use littleguy_core::config::is_name;
+pub use littleguy_core::branch_topic::{MAX_TOPIC, is_topic};
+use littleguy_core::project_sprite::Route;
+use littleguy_core::ref_clash::refs_clash;
 use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiCall, ProviderApi};
 use serde_json::{Value, json};
@@ -29,11 +43,32 @@ use serde_json::{Value, json};
 use self::git::Git;
 use crate::patches::edit::{self, Edit};
 
-/// The longest topic of a branch.
-pub const MAX_TOPIC: usize = 64;
-
 /// The most characters of a diff that a tool returns.
 const MAX_DIFF_CHARS: usize = 60_000;
+
+/// The most file names that `propose_branch` returns.
+const MAX_LISTED_FILES: usize = 200;
+
+/// The most characters of a file name that a tool returns.
+const MAX_NAME_CHARS: usize = 300;
+
+/// The most pages of 100 check runs that `project_checks` reads.
+const MAX_CHECK_PAGES: usize = 10;
+
+/// The most failed check runs whose annotations and log `project_checks`
+/// reads.
+const MAX_FAILED_CHECKS: usize = 8;
+
+/// The most annotations of one failed check run that `project_checks`
+/// returns.
+const MAX_ANNOTATIONS: usize = 20;
+
+/// The most characters of the tail of one job log that `project_checks`
+/// returns. zerg already cuts a log to its last 64 KiB.
+const MAX_LOG_CHARS: usize = 12_000;
+
+/// The most characters of one annotation or check summary.
+const MAX_NOTE_CHARS: usize = 2_000;
 
 /// The folder of the checkouts, shared with the daemon. The daemon learns
 /// the folder of its config file after it builds the tools, so the tools
@@ -83,6 +118,16 @@ pub struct Projects {
     pub api: Arc<dyn ProviderApi>,
     /// The values of the house keys. A branch that holds one is refused.
     pub secrets: Arc<Vec<String>>,
+    /// The mutant gate of a branch that changes tests, when it is on.
+    #[cfg(feature = "mutants")]
+    gate: Option<gate::Gate>,
+    /// The client of the project Sprites, when a project has one.
+    #[cfg(feature = "project-sprite")]
+    zerg: Option<Arc<zerg::Zerg>>,
+    /// The runs of the ops of a person. A write of another run needs the
+    /// switch of its project. `None` takes each run as watched: the tick
+    /// rule is then off, and the engine keeps each tick read-only.
+    attended: Option<Arc<crate::ticks::Attended>>,
 }
 
 impl std::fmt::Debug for Projects {
@@ -111,19 +156,6 @@ pub fn agent_of_token(token: &str) -> Option<String> {
     .then(|| agent.to_owned())
 }
 
-/// Whether `topic` names a branch topic: parts split by `/`, each a name.
-#[must_use]
-pub fn is_topic(topic: &str) -> bool {
-    (1..=MAX_TOPIC).contains(&topic.len())
-        && topic.split('/').all(|part| {
-            is_name(part)
-                && !std::path::Path::new(part)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
-        })
-        && !topic.contains("..")
-}
-
 impl Projects {
     /// The tools of `config` with the token of the agent. `None` when the
     /// token names no agent.
@@ -136,6 +168,17 @@ impl Projects {
         secrets: Vec<String>,
     ) -> Option<Self> {
         let agent = agent_of_token(&token)?;
+        #[cfg(feature = "project-sprite")]
+        let zerg = config
+            .any_sprite()
+            .then(|| match zerg::Zerg::new(&config.git_url, token.clone()) {
+                Ok(zerg) => Some(Arc::new(zerg)),
+                Err(error) => {
+                    tracing::warn!(%error, "no project Sprite answers: the client of zerg did not start");
+                    None
+                }
+            })
+            .flatten();
         Some(Self {
             config,
             dir,
@@ -143,7 +186,127 @@ impl Projects {
             token,
             api,
             secrets: Arc::new(secrets),
+            #[cfg(feature = "mutants")]
+            gate: None,
+            #[cfg(feature = "project-sprite")]
+            zerg,
+            attended: None,
         })
+    }
+
+    /// The tools, with `zerg` as the client of the project Sprites.
+    #[cfg(all(test, feature = "project-sprite"))]
+    #[must_use]
+    pub fn with_zerg(mut self, zerg: zerg::Zerg) -> Self {
+        self.zerg = Some(Arc::new(zerg));
+        self
+    }
+
+    /// The tools, with the runs of the ops of a person. A project write of
+    /// another run then needs the switch of its project.
+    #[must_use]
+    pub fn with_attended(mut self, attended: Arc<crate::ticks::Attended>) -> Self {
+        self.attended = Some(attended);
+        self
+    }
+
+    /// Whether a person watches the run `run`.
+    fn watched(&self, run: &str) -> bool {
+        self.attended
+            .as_ref()
+            .is_none_or(|attended| attended.named(run))
+    }
+
+    /// Where a call of a project tool on `project` runs (ADR
+    /// `a-project-runs-on-its-own-sprite`). `run` is the run of a write,
+    /// or `None` for a read. A tool with `sprite_only` exists only on a
+    /// project Sprite.
+    fn route(
+        &self,
+        project: &Project,
+        run: Option<&str>,
+        sprite_only: bool,
+    ) -> Result<Route, AgentError> {
+        let sprites: Vec<bool> = self.config.projects.iter().map(|p| p.sprite).collect();
+        let on: Vec<bool> = self.config.projects.iter().map(|p| p.unattended).collect();
+        let place = self
+            .config
+            .projects
+            .iter()
+            .position(|p| p.name == project.name)
+            .unwrap_or(usize::MAX);
+        let attended = run.is_none_or(|run| self.watched(run));
+        match littleguy_core::project_sprite::route(
+            &sprites,
+            &on,
+            place,
+            attended,
+            run.is_some(),
+            sprite_only,
+        ) {
+            Route::Refuse if !attended && !project.unattended => Err(refuse(format!(
+                "{} is off for runs that no person watches. The owner turns it on with \
+                 `unattended = true` on the project",
+                project.name
+            ))),
+            Route::Refuse if sprite_only && !project.sprite => Err(refuse(format!(
+                "{} has no project Sprite, so this works only in a project with \
+                 `sprite = true`. The owner sets it up on the Projects page of zerg",
+                project.name
+            ))),
+            Route::Refuse => Err(refuse(format!("`{}` is not a project", project.name))),
+            route => Ok(route),
+        }
+    }
+
+    /// Checks that a call on `project` of the run in `ctx` goes to its
+    /// project Sprite. `writes` marks a project write.
+    #[cfg(feature = "project-sprite")]
+    fn sprite_route(
+        &self,
+        project: &Project,
+        ctx: &autumn_harvest_agent::ToolContext,
+        writes: bool,
+    ) -> Result<(), AgentError> {
+        let run = writes.then(|| ctx.run_id.as_str());
+        match self.route(project, run, true)? {
+            Route::Sprite(_) => Ok(()),
+            Route::Local | Route::Refuse => {
+                Err(refuse(format!("{} has no project Sprite", project.name)))
+            }
+        }
+    }
+
+    /// Whether a call on `project` goes to its project Sprite. `run` is the
+    /// run of a write, or `None` for a read.
+    fn on_sprite(&self, project: &Project, run: Option<&str>) -> Result<bool, AgentError> {
+        match self.route(project, run, false)? {
+            Route::Sprite(_) => Ok(cfg!(feature = "project-sprite")),
+            Route::Local | Route::Refuse => Ok(false),
+        }
+    }
+
+    /// `text` with the value of each house key hidden.
+    #[cfg(feature = "mutants")]
+    #[must_use]
+    pub fn redact_text(&self, text: &str) -> String {
+        redact(self, text)
+    }
+
+    /// The tools with `config` in place of their own.
+    #[cfg(all(test, feature = "mutants"))]
+    #[must_use]
+    pub fn with_config(mut self, config: ProjectsConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    /// The tools with the mutant gate (ADR `a-test-proves-its-kills`).
+    #[cfg(feature = "mutants")]
+    #[must_use]
+    pub fn with_gate(mut self, gate: gate::Gate) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     /// The project named `name`.
@@ -165,8 +328,15 @@ impl Projects {
     /// The git of `project`.
     fn git(&self, project: &Project) -> Git {
         let dir = self.dir.get();
+        // A project Sprite holds the work tree. Each git call runs in an
+        // empty folder, which no file of the project reaches.
+        let work_tree = if project.sprite {
+            dir.join(".sprite").join(&project.name)
+        } else {
+            dir.join(&project.name)
+        };
         Git::new(
-            dir.join(&project.name),
+            work_tree,
             dir.join(".git").join(&project.name),
             format!(
                 "{}/{}/{}.git",
@@ -198,75 +368,126 @@ impl Projects {
     }
 }
 
-/// Whether the staged change from `fork`, or `message`, holds the value of
-/// a house key, in a file name or in a file. It reads each staged file
-/// whole, as bytes, so no cut or redaction of display output hides a key.
-/// A deleted file has no blob.
-async fn holds_secret_staged(
+/// One file that a tree changes from the fork point.
+struct Change {
+    /// The path, as git prints it.
+    path: Vec<u8>,
+    /// The id of the new blob. A deleted file has none.
+    blob: Option<String>,
+    /// Whether the new entry is a submodule: a commit, not a blob.
+    submodule: bool,
+}
+
+/// The files that `tree` changes from `fork`. It reads the whole stdout of
+/// git, with no cut, so each check sees every file.
+async fn tree_changes(git: &Git, fork: &str, tree: &str) -> Result<Vec<Change>, AgentError> {
+    let raw = git
+        .bytes(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            // A `.gitmodules` in the tree must not hide a submodule.
+            "--ignore-submodules=none",
+            fork,
+            tree,
+        ])
+        .await
+        .map_err(refuse)?;
+    let mut parts = raw.split(|b| *b == 0).filter(|part| !part.is_empty());
+    let mut changes = Vec::new();
+    while let Some(meta) = parts.next() {
+        let bad = || refuse("git diff-tree printed an unknown line");
+        // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
+        let meta = std::str::from_utf8(meta).map_err(|_| bad())?;
+        let fields: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let [_, new_mode, _, new_id, status] = fields.as_slice() else {
+            return Err(bad());
+        };
+        let path = parts.next().ok_or_else(bad)?.to_vec();
+        let blob = (!status.starts_with('D')).then(|| (*new_id).to_owned());
+        changes.push(Change {
+            path,
+            blob,
+            submodule: *new_mode == "160000",
+        });
+    }
+    Ok(changes)
+}
+
+/// Whether `changes`, or `message`, hold the value of a house key, in a
+/// file name or in a file. The scan reads each blob whole, by its id, so
+/// no cut, no redaction and no odd file name hides a key.
+async fn tree_holds_secret(
     projects: &Projects,
     git: &Git,
-    fork: &str,
+    changes: &[Change],
     message: &str,
 ) -> Result<bool, AgentError> {
     if projects.holds_secret(&[message]) {
         return Ok(true);
     }
     // The names count too: a key in a file name is in the tree.
-    let all = git
-        .bytes(&[
-            "diff",
-            "--cached",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            fork,
-        ])
-        .await
-        .map_err(refuse)?;
-    if projects.bytes_hold_secret(&all) {
+    if changes
+        .iter()
+        .any(|change| projects.bytes_hold_secret(&change.path))
+    {
         return Ok(true);
     }
-    let names = git
-        .bytes(&[
-            "diff",
-            "--cached",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "--diff-filter=d",
-            fork,
-        ])
-        .await
-        .map_err(refuse)?;
-    for name in names.split(|b| *b == 0).filter(|n| !n.is_empty()) {
-        let name = String::from_utf8_lossy(name);
-        let blob = git
-            .bytes(&["cat-file", "blob", &format!(":{name}")])
+    for blob in changes.iter().filter_map(|change| change.blob.as_deref()) {
+        let bytes = git
+            .bytes(&["cat-file", "blob", blob])
             .await
             .map_err(refuse)?;
-        if projects.bytes_hold_secret(&blob) {
+        if projects.bytes_hold_secret(&bytes) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-/// The text field `name` of `input`.
-fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
-    input[name]
-        .as_str()
-        .ok_or_else(|| refuse(format!("`{name}` is a string")))
+/// The description `text` of a project tool. With a project Sprite, it
+/// also says where the tool runs there.
+fn told(projects: &Projects, text: &str) -> String {
+    #[cfg(feature = "project-sprite")]
+    if projects.config.any_sprite() {
+        return format!("{text} {}", sprite::WHERE);
+    }
+    let _ = projects;
+    text.to_owned()
 }
 
-/// The topic of `input`, checked.
+/// The text field `name` of `input`.
+fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
+    littleguy_core::tool_args::text(input, name).map_err(refuse)
+}
+
+/// The refusal of `topic`, which is not a topic.
+fn not_a_topic(topic: &str) -> AgentError {
+    refuse(format!(
+        "`{topic}` is not a topic. Use only ASCII letters, digits, `-`, `_`, `.` and `/`, \
+         {MAX_TOPIC} characters at most. Do not put a `.` or `/` first, last or next to a \
+         `.` or `/`. No part between `/` can end with `.lock`, in any case."
+    ))
+}
+
+/// The topic of `input`, checked, when it has one.
 fn topic_of(input: &Value) -> Result<Option<&str>, AgentError> {
     match input.get("topic").and_then(Value::as_str) {
         None => Ok(None),
         Some(topic) if is_topic(topic) => Ok(Some(topic)),
-        Some(topic) => Err(refuse(format!(
-            "`{topic}` is not a topic: parts of letters, digits, `-`, `_` and `.`, split by `/`, \
-             {MAX_TOPIC} characters at most"
-        ))),
+        Some(topic) => Err(not_a_topic(topic)),
+    }
+}
+
+/// The topic of `input`, checked, for a tool that needs one. A missing
+/// topic says so.
+fn needed_topic(input: &Value) -> Result<&str, AgentError> {
+    let topic = text(input, "topic")?;
+    if is_topic(topic) {
+        Ok(topic)
+    } else {
+        Err(not_a_topic(topic))
     }
 }
 
@@ -278,6 +499,10 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
+/// What the state of a project Sprite says in place of its changed files.
+const SPRITE_CHANGES_NOTE: &str = "the changes live on the project Sprite: call project_status \
+     with this project to list them";
+
 /// The state of one project: whether it is checked out, its head, and the
 /// files that changed.
 async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentError> {
@@ -287,7 +512,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
             "project": project.name,
             "repo": project.repo,
             "base": project.base,
-            "ticks": project.ticks,
+            "unattended": project.unattended,
             "checked_out": false,
         }));
     }
@@ -295,14 +520,25 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
         .ok(&["rev-parse", "--verify", "-q", "HEAD"], false)
         .await
         .unwrap_or_default();
-    let status = git
-        .ok(
+    // The work tree of a project Sprite is not here. `project_status`
+    // asks zerg for its changes.
+    let status = if project.sprite {
+        String::new()
+    } else {
+        git.ok(
             &["status", "--porcelain=v1", "--untracked-files=all"],
             false,
         )
         .await
-        .map_err(refuse)?;
-    let changed: Vec<&str> = status.lines().collect();
+        .map_err(refuse)?
+    };
+    // The changes of a project Sprite are unknown here, never empty: only
+    // `project_status` with `project` asks zerg for them.
+    let changed = if project.sprite {
+        Value::Null
+    } else {
+        json!(status.lines().collect::<Vec<&str>>())
+    };
     let base_ref = format!("refs/remotes/origin/{}", project.base);
     let ahead = git
         .ok(
@@ -322,17 +558,22 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
         )
         .await
         .unwrap_or_default();
-    Ok(json!({
+    let mut found = json!({
         "project": project.name,
         "repo": project.repo,
         "base": project.base,
-        "ticks": project.ticks,
+        "unattended": project.unattended,
+        "sprite": project.sprite,
         "checked_out": true,
         "head": head.trim(),
         "commits_past_base": ahead.trim().parse::<u64>().unwrap_or(0),
         "changed": changed,
         "branches": pushed.lines().collect::<Vec<_>>(),
-    }))
+    });
+    if project.sprite {
+        found["changed_note"] = json!(SPRITE_CHANGES_NOTE);
+    }
+    Ok(found)
 }
 
 /// `project_status`: every project, or one with its diff.
@@ -340,8 +581,9 @@ fn project_status(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
     FnTool::new(
         "project_status",
-        "List the projects you code in, or show one: whether it is checked out, its head, the \
-         files you changed and their diff, and the branches you pushed. Name `project` for one.",
+        told(projects, "List the projects you code in, or show one: whether it is checked out, its head, the \
+         files you changed and their diff, the branches you pushed, and the mutant gate of each \
+         branch with its survivors. Name `project` for one."),
         json!({
             "type": "object",
             "properties": {
@@ -361,17 +603,36 @@ fn project_status(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 let project = projects.project(name)?;
                 let mut found = state(&projects, project).await?;
                 let git = projects.git(project);
-                if git.exists() {
+                #[cfg(feature = "project-sprite")]
+                if git.exists() && projects.on_sprite(project, None)? {
+                    match sprite::changed(&projects, project, &git).await {
+                        Ok((changed, diff)) => {
+                            found["changed"] = json!(changed);
+                            found["diff"] = json!(cut(&diff, MAX_DIFF_CHARS));
+                            if let Some(fields) = found.as_object_mut() {
+                                fields.remove("changed_note");
+                            }
+                        }
+                        // The head and the branches still come from here.
+                        Err(error) => found["note"] = json!(error.message()),
+                    }
+                }
+                if git.exists() && !project.sprite {
                     // `add -N` would change the index, so the diff of new
                     // files waits for the branch.
                     let diff = git.ok(&["diff", "HEAD"], false).await.unwrap_or_default();
                     found["diff"] = json!(cut(&diff, MAX_DIFF_CHARS));
+                }
+                #[cfg(feature = "mutants")]
+                if let Some(runs) = projects.gate_status(project) {
+                    found["mutant_gate"] = runs;
                 }
                 Ok(found)
             }
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     // The diff and the names quote the repository.
     .label(labels::UNTRUSTED_INPUT)
     .shared()
@@ -381,12 +642,12 @@ fn project_status(projects: &Arc<Projects>) -> Arc<dyn Tool> {
 /// its base or to a branch of the agent.
 fn project_sync(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
-    FnTool::new(
+    FnTool::with_context(
         "project_sync",
-        "Clone a project, or fetch the newest commits of its base branch, through zerg. A clean \
+        told(projects, "Clone a project, or fetch the newest commits of its base branch, through zerg. A clean \
          checkout then moves to the head of the base. Name `topic` to go on with a branch that \
          you pushed before (`lg/<you>/<topic>`). A checkout with changes keeps them and only \
-         fetches, unless you set `discard` to throw them away.",
+         fetches, unless you set `discard` to throw them away."),
         json!({
             "type": "object",
             "properties": {
@@ -396,13 +657,14 @@ fn project_sync(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             },
             "required": ["project"],
         }),
-        move |input| {
+        move |input, ctx| {
             let projects = Arc::clone(&shared);
             async move {
                 let project = projects.project(text(&input, "project")?)?.clone();
+                let sprite = projects.on_sprite(&project, Some(ctx.run_id.as_str()))?;
                 let topic = topic_of(&input)?;
                 let discard = input["discard"].as_bool().unwrap_or(false);
-                sync(&projects, &project, topic, discard).await
+                sync(&projects, &project, topic, discard, sprite).await
             }
         },
     )
@@ -417,6 +679,7 @@ async fn sync(
     project: &Project,
     topic: Option<&str>,
     discard: bool,
+    sprite: bool,
 ) -> Result<Value, AgentError> {
     let git = projects.git(project);
     std::fs::create_dir_all(&git.work_tree).map_err(|e| refuse(e.to_string()))?;
@@ -448,18 +711,35 @@ async fn sync(
             }
         }
     }
+    #[cfg(feature = "project-sprite")]
+    if sprite {
+        let moved = sprite::sync(projects, project, &git, &target, discard).await?;
+        return Ok(moved_to(
+            state(projects, project).await?,
+            moved.map(|_| target),
+            note,
+        ));
+    }
+    #[cfg(not(feature = "project-sprite"))]
+    let _ = sprite;
     let status = git
         .ok(
             &["status", "--porcelain=v1", "--untracked-files=all"],
             false,
         )
-        .await
-        .unwrap_or_default();
+        .await;
     let has_head = git
         .ok(&["rev-parse", "--verify", "-q", "HEAD"], false)
         .await
         .is_ok();
-    let moved = if status.trim().is_empty() || discard || !has_head {
+    // A status that git cannot read is not a clean checkout: the move
+    // below would delete the changes.
+    let clean = match status {
+        Ok(status) => status.trim().is_empty(),
+        Err(_) if discard || !has_head => false,
+        Err(e) => return Err(refuse(format!("{e}. The checkout stays as it is"))),
+    };
+    let moved = if clean || discard || !has_head {
         git.ok(&["checkout", "-q", "--force", "--detach", &target], false)
             .await
             .map_err(refuse)?;
@@ -474,8 +754,18 @@ async fn sync(
     } else {
         false
     };
-    let mut found = state(projects, project).await?;
-    found["moved_to"] = if moved { json!(target) } else { Value::Null };
+    Ok(moved_to(
+        state(projects, project).await?,
+        moved.then_some(target),
+        note,
+    ))
+}
+
+/// The answer of a sync: `found`, with where the checkout moved, or a note
+/// that it stayed.
+fn moved_to(mut found: Value, target: Option<String>, note: Option<String>) -> Value {
+    let moved = target.is_some();
+    found["moved_to"] = target.map_or(Value::Null, Value::String);
     if !moved {
         found["note"] = json!(
             "the checkout has changes, so it stayed where it was. Propose a branch, or sync \
@@ -484,7 +774,7 @@ async fn sync(
     } else if let Some(note) = note {
         found["note"] = json!(note);
     }
-    Ok(found)
+    found
 }
 
 /// `project_read`: a file or a folder of a checkout.
@@ -492,11 +782,11 @@ fn project_read(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
     FnTool::new(
         "project_read",
-        format!(
+        told(projects, &format!(
             "Read a file of a project checkout, or list a folder. `path` is relative to the \
              checkout; leave it empty for the top. A file returns up to {} KiB from `offset`.",
             files::MAX_READ_BYTES / 1024
-        ),
+        )),
         json!({
             "type": "object",
             "properties": {
@@ -519,6 +809,10 @@ fn project_read(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 }
                 let path = input["path"].as_str().unwrap_or_default().trim_matches('/');
                 let offset = input["offset"].as_u64().unwrap_or(0);
+                #[cfg(feature = "project-sprite")]
+                if projects.on_sprite(project, None)? {
+                    return sprite::read(&projects, project, path, offset).await;
+                }
                 match files::read(&git.work_tree, path, offset).map_err(refuse)? {
                     files::Read::File { text, size, more } => {
                         Ok(json!({"path": path, "size": size, "offset": offset, "more": more, "text": text}))
@@ -531,6 +825,7 @@ fn project_read(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -547,12 +842,12 @@ fn edits_of(input: &Value) -> Result<Vec<Edit>, AgentError> {
 /// `project_edit`: exact edits of the files of a checkout.
 fn project_edit(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
-    FnTool::new(
+    FnTool::with_context(
         "project_edit",
-        "Change files of a project checkout. Each edit is an exact replacement {path, old, new}, \
+        told(projects, "Change files of a project checkout. Each edit is an exact replacement {path, old, new}, \
          where `old` occurs exactly once in the file, or a new file {path, create}, or {path, \
          delete: true}. The edits apply in order, all or none. No edit writes under .github/ \
-         or .git. Returns the diff.",
+         or .git. Returns the diff."),
         json!({
             "type": "object",
             "properties": {
@@ -574,10 +869,11 @@ fn project_edit(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             },
             "required": ["project", "edits"],
         }),
-        move |input| {
+        move |input, ctx| {
             let projects = Arc::clone(&shared);
             async move {
                 let project = projects.project(text(&input, "project")?)?;
+                let sprite = projects.on_sprite(project, Some(ctx.run_id.as_str()))?;
                 let git = projects.git(project);
                 if !git.exists() {
                     return Err(refuse(format!(
@@ -587,6 +883,16 @@ fn project_edit(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 }
                 let edits = edits_of(&input)?;
                 edit::check(&edits).map_err(|e| refuse(e.to_string()))?;
+                #[cfg(feature = "project-sprite")]
+                if sprite {
+                    let changes = sprite::edit(&projects, project, &edits).await?;
+                    return Ok(json!({
+                        "files": changes.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
+                        "diff": cut(&edit::diff(&changes), MAX_DIFF_CHARS),
+                    }));
+                }
+                #[cfg(not(feature = "project-sprite"))]
+                let _ = sprite;
                 let base = files::base_files(&git.work_tree, edits.iter().map(Edit::path))
                     .map_err(refuse)?;
                 let changes = edit::apply(&base, &edits).map_err(|e| refuse(e.to_string()))?;
@@ -607,11 +913,12 @@ fn project_edit(projects: &Arc<Projects>) -> Arc<dyn Tool> {
 /// agent.
 fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
-    FnTool::new(
+    FnTool::with_context(
         "propose_branch",
-        "Commit every change of a project checkout and push it through zerg to your branch \
+        told(projects, "Commit every change of a project checkout and push it through zerg to your branch \
          `lg/<you>/<topic>`. Push the same topic again to add commits. Nothing merges; open a \
-         draft PR with open_pr. A branch never changes .github/, and never holds a secret.",
+         draft PR with open_pr. A branch never changes .github/, and never holds a secret. \
+         You cannot have the topic `a` and the topic `a/b` at the same time."),
         json!({
             "type": "object",
             "properties": {
@@ -621,12 +928,13 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             },
             "required": ["project", "topic", "message"],
         }),
-        move |input| {
+        move |input, ctx| {
             let projects = Arc::clone(&shared);
             async move {
                 let project = projects.project(text(&input, "project")?)?.clone();
-                let topic = topic_of(&input)?.ok_or_else(|| refuse("`topic` is a string"))?;
-                let message = text(&input, "message")?.trim().to_owned();
+                let sprite = projects.on_sprite(&project, Some(ctx.run_id.as_str()))?;
+                let topic = needed_topic(&input)?;
+                let message = clean_message(text(&input, "message")?);
                 if message.is_empty() {
                     return Err(refuse("`message` is the commit message"));
                 }
@@ -634,7 +942,7 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 if projects.holds_secret(&[topic]) {
                     return Err(refuse("the topic holds the value of a house key"));
                 }
-                push_branch(&projects, &project, topic, &message).await
+                push_branch(&projects, &project, topic, &message, sprite).await
             }
         },
     )
@@ -649,6 +957,7 @@ async fn push_branch(
     project: &Project,
     topic: &str,
     message: &str,
+    sprite: bool,
 ) -> Result<Value, AgentError> {
     let git = projects.git(project);
     if !git.exists() {
@@ -657,92 +966,348 @@ async fn push_branch(
             project.name
         )));
     }
+    let branch = projects.branch(topic);
+    // Check before the commit, so that a refused topic leaves the
+    // checkout as it was.
+    refuse_clash(projects, &git, topic, &branch).await?;
     let base_ref = format!("refs/remotes/origin/{}", project.base);
-    git.ok(&["add", "-A"], false).await.map_err(refuse)?;
-    let fork = git
-        .ok(&["merge-base", "HEAD", &base_ref], false)
+    // The index of a project Sprite tree lives to the end of the push.
+    let (git, _index) = if sprite {
+        sprite_tree(projects, project, git).await?
+    } else {
+        git.ok(&["add", "-A"], false).await.map_err(refuse)?;
+        (git, None)
+    };
+    let Checked {
+        head,
+        fork,
+        tree,
+        changes,
+    } = match check_tree(projects, &git, &base_ref, message).await {
+        Ok(checked) => checked,
+        Err(e) => {
+            // The changes stay in the checkout, but not in the index.
+            git.run(&["reset", "-q"], false).await.ok();
+            return Err(e);
+        }
+    };
+    let (commit, committed) = commit_and_push(&git, &branch, &head, &tree, message).await?;
+    let stat = git
+        .ok(&["diff", "--stat", &fork, &commit], false)
         .await
-        .map_err(refuse)?;
-    let fork = fork.trim();
-    // The index against the fork point: the earlier commits and the new
-    // changes together.
-    let names = git
-        .ok(
-            &[
-                "diff",
-                "--cached",
-                "--no-renames",
-                "--name-only",
-                "-z",
-                fork,
-            ],
-            false,
-        )
-        .await
-        .map_err(refuse)?;
-    let names: Vec<&str> = names.split('\0').filter(|n| !n.is_empty()).collect();
-    if names.is_empty() {
-        return Err(refuse(format!(
-            "the checkout does not differ from {}, so there is nothing to push",
-            project.base
-        )));
-    }
-    if let Some(bad) = names
+        .unwrap_or_default();
+    let listed: Vec<String> = changes
         .iter()
-        .find(|name| !littleguy_core::patch_path::is_patch_path(name))
+        .take(MAX_LISTED_FILES)
+        .map(|change| shown_name(projects, &change.path))
+        .collect();
+    let mut answer = json!({
+        "branch": branch,
+        "commit": commit,
+        "files": listed,
+        "files_total": changes.len(),
+        "files_cut": changes.len() > MAX_LISTED_FILES,
+        "stat": cut(&stat, MAX_DIFF_CHARS),
+        "next": "open a draft PR with open_pr, or push more commits to the same topic",
+    });
+    if !committed {
+        answer["note"] = json!(
+            "the checkout has no new change, so the push sent HEAD as it is and did not use \
+             `message`"
+        );
+    }
+    #[cfg(feature = "mutants")]
     {
-        git.run(&["reset", "-q"], false).await.ok();
-        return Err(refuse(format!(
-            "the branch would change `{bad}`. A branch never changes .github/ or .git. Restore it \
-             with project_edit, or sync with `discard`"
-        )));
+        let changed: Vec<&str> = changes
+            .iter()
+            .filter_map(|change| std::str::from_utf8(&change.path).ok())
+            .collect();
+        if let Some(gate) = projects
+            .queue_gate(project, &branch, &commit, &fork, &changed)
+            .await
+        {
+            answer["mutant_gate"] = gate;
+            answer["next"] = json!(
+                "wait for the mutant gate (project_status), then open a draft PR with open_pr"
+            );
+        }
     }
-    if holds_secret_staged(projects, &git, fork, message).await? {
-        git.run(&["reset", "-q"], false).await.ok();
-        return Err(refuse(
-            "the branch holds the value of a house key. Take it out before you push",
-        ));
+    Ok(answer)
+}
+
+/// The index file of a project Sprite tree.
+#[cfg(feature = "project-sprite")]
+type SpriteIndex = git::TempIndex;
+
+/// A build without project Sprites never builds a Sprite tree, so it never
+/// holds an index file.
+#[cfg(not(feature = "project-sprite"))]
+type SpriteIndex = std::convert::Infallible;
+
+/// The git of `project` with the tree of its project Sprite in an index
+/// of its own, and that index file, which goes when it is dropped.
+#[cfg(feature = "project-sprite")]
+async fn sprite_tree(
+    projects: &Projects,
+    project: &Project,
+    git: Git,
+) -> Result<(Git, Option<SpriteIndex>), AgentError> {
+    let built = sprite::build(projects, project, &git).await?;
+    Ok((built.git, Some(built.index)))
+}
+
+/// The tree of a project Sprite. This build has no project Sprite.
+#[cfg(not(feature = "project-sprite"))]
+#[expect(
+    clippy::unused_async,
+    reason = "the function matches the one of a build with project Sprites"
+)]
+async fn sprite_tree(
+    _projects: &Projects,
+    project: &Project,
+    _git: Git,
+) -> Result<(Git, Option<SpriteIndex>), AgentError> {
+    Err(refuse(format!(
+        "{} has no project Sprite in this build",
+        project.name
+    )))
+}
+
+/// `message` as `git commit` keeps it: no space at the end of a line, no
+/// blank line first or last, and no two blank lines next to each other.
+fn clean_message(message: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in message.lines().map(str::trim_end) {
+        if !line.is_empty() || lines.last().is_some_and(|last| !last.is_empty()) {
+            lines.push(line);
+        }
     }
-    let staged = !git
-        .run(&["diff", "--cached", "--quiet"], false)
+    while lines.last().is_some_and(|last| last.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Commits the checked `tree` on `old` with `message` and pushes the
+/// result to `branch`. When `tree` is the tree of `old`, it pushes `old`
+/// as it is. It returns the pushed commit, and whether it made a new
+/// commit.
+///
+/// The commit holds the checked tree, and the push sends that commit, so
+/// a change to the checkout after the check reaches neither. HEAD moves
+/// to the new commit only after the push succeeds (issue 214). So a
+/// failed push adds no commit to HEAD, and the next call uses its own
+/// message.
+async fn commit_and_push(
+    git: &Git,
+    branch: &str,
+    old: &str,
+    tree: &str,
+    message: &str,
+) -> Result<(String, bool), AgentError> {
+    let old_tree = git
+        .ok(&["log", "-1", "--format=%T", old], false)
         .await
-        .map_err(refuse)?
-        .ok;
-    if staged {
-        git.ok(&["commit", "-q", "--no-verify", "-m", message], false)
+        .map_err(refuse)?;
+    let staged = old_tree.trim() != tree;
+    let head = if staged {
+        let head = git
+            .ok(&["commit-tree", tree, "-p", old, "-m", message], false)
             .await
             .map_err(refuse)?;
+        head.trim().to_owned()
+    } else {
+        old.to_owned()
+    };
+    let spec = format!("+{head}:refs/heads/{branch}");
+    if let Err(why) = git
+        .ok(&["push", "-q", "--no-verify", &git.url, &spec], true)
+        .await
+    {
+        git.run(&["reset", "-q"], false).await.ok();
+        // A push that timed out can still land, so the text does not say
+        // that the remote is unchanged.
+        return Err(refuse(format!(
+            "{why}\nThe push did not succeed, so HEAD did not move. The changes stay in the \
+             checkout. A push to the same topic replaces the branch"
+        )));
     }
-    let branch = projects.branch(topic);
-    let head = git
-        .ok(&["rev-parse", "HEAD"], false)
-        .await
-        .map_err(refuse)?;
-    let spec = format!("+HEAD:refs/heads/{branch}");
-    git.ok(&["push", "-q", "--no-verify", &git.url, &spec], true)
-        .await
-        .map_err(refuse)?;
+    drop_stale_clashes(git, branch).await;
     git.ok(
         &[
             "update-ref",
             &format!("refs/remotes/origin/{branch}"),
-            head.trim(),
+            &head,
         ],
         false,
     )
     .await
     .map_err(refuse)?;
-    let stat = git
-        .ok(&["diff", "--stat", fork, "HEAD"], false)
+    if staged {
+        // The old value guards against a move of HEAD during the push.
+        git.ok(
+            &["update-ref", "-m", "propose_branch", "HEAD", &head, old],
+            false,
+        )
         .await
-        .unwrap_or_default();
-    Ok(json!({
-        "branch": branch,
-        "commit": head.trim(),
-        "files": names,
-        "stat": cut(&stat, MAX_DIFF_CHARS),
-        "next": "open a draft PR with open_pr, or push more commits to the same topic",
-    }))
+        .map_err(|why| {
+            refuse(format!(
+                "{branch} holds {head} now, but HEAD moved during the push, so it stays: {why}"
+            ))
+        })?;
+    }
+    Ok((head, staged))
+}
+
+/// Refuses `topic` when a branch of the remote clashes with its branch.
+async fn refuse_clash(
+    projects: &Projects,
+    git: &Git,
+    topic: &str,
+    branch: &str,
+) -> Result<(), AgentError> {
+    let Some(other) = clashing_branch(git, branch).await? else {
+        return Ok(());
+    };
+    // Another topic cannot help when the branch is not one of the agent.
+    let next = if other.starts_with(&projects.branch("")) {
+        "Choose another topic"
+    } else {
+        "The branch is not yours, so ask the owner to delete it"
+    };
+    // The name comes from the remote, so it is outside text.
+    let other = cut(&redact(projects, &other), MAX_NOTE_CHARS);
+    Err(refuse(format!(
+        "the topic `{topic}` clashes with the branch `{other}`. Git cannot keep `{branch}` and \
+         `{other}` at the same time, because the shorter name would also be a folder of the \
+         longer name. {next}"
+    )))
+}
+
+/// A branch of the remote that clashes with `branch`, if one exists.
+/// The patterns limit the output to the names that can clash. The kernel
+/// makes the decision.
+async fn clashing_branch(git: &Git, branch: &str) -> Result<Option<String>, AgentError> {
+    let mut patterns: Vec<String> = branch
+        .match_indices('/')
+        .map(|(at, _)| format!("refs/heads/{}", &branch[..at]))
+        .collect();
+    patterns.push(format!("refs/heads/{branch}/*"));
+    let mut args = vec!["ls-remote", "--heads", git.url.as_str()];
+    args.extend(patterns.iter().map(String::as_str));
+    let heads = git.ok(&args, true).await.map_err(refuse)?;
+    Ok(heads
+        .lines()
+        .filter_map(|line| line.split_once('\t')?.1.strip_prefix("refs/heads/"))
+        .find(|name| refs_clash(name, branch))
+        .map(str::to_owned))
+}
+
+/// Removes each local tracking ref that clashes with `branch`. Call it
+/// after a push of `branch` that the remote accepted. Then the remote has
+/// no branch that clashes. Thus each such ref is old. For example, GitHub
+/// deleted its branch after a merge. A failure here does not stop the
+/// tool, because the push is done. The `update-ref` after it reports a
+/// ref that stays.
+async fn drop_stale_clashes(git: &Git, branch: &str) {
+    let Ok(refs) = git
+        .ok(
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/remotes/origin/",
+            ],
+            false,
+        )
+        .await
+    else {
+        return;
+    };
+    for name in refs.lines() {
+        if name
+            .strip_prefix("refs/remotes/origin/")
+            .is_some_and(|tracked| refs_clash(tracked, branch))
+        {
+            git.run(&["update-ref", "-d", name], false).await.ok();
+        }
+    }
+}
+
+/// A tree that may be pushed.
+struct Checked {
+    /// The commit that the checkout is on.
+    head: String,
+    /// The fork point of `head` and the base.
+    fork: String,
+    /// The tree of the index.
+    tree: String,
+    /// The files that `tree` changes from `fork`.
+    changes: Vec<Change>,
+}
+
+/// Writes the index as a tree and checks it against the fork point with
+/// `base_ref`: the earlier commits and the new changes together. It
+/// returns the checked tree, or why the tree may not be pushed.
+async fn check_tree(
+    projects: &Projects,
+    git: &Git,
+    base_ref: &str,
+    message: &str,
+) -> Result<Checked, AgentError> {
+    let head = git
+        .ok(&["rev-parse", "HEAD"], false)
+        .await
+        .map_err(refuse)?;
+    let head = head.trim().to_owned();
+    let fork = git
+        .ok(&["merge-base", &head, base_ref], false)
+        .await
+        .map_err(refuse)?;
+    let fork = fork.trim().to_owned();
+    let tree = git.ok(&["write-tree"], false).await.map_err(refuse)?;
+    let tree = tree.trim().to_owned();
+    let changes = tree_changes(git, &fork, &tree).await?;
+    let base = base_ref.trim_start_matches("refs/remotes/origin/");
+    if changes.is_empty() {
+        return Err(refuse(format!(
+            "the checkout does not differ from {base}, so there is nothing to push"
+        )));
+    }
+    if let Some(bad) = changes
+        .iter()
+        .find(|change| !littleguy_core::patch_path::is_patch_path_bytes(&change.path))
+    {
+        // The shell mode has no project_edit: the model restores the file
+        // with run_code there.
+        let tool = if projects.config.tools == littleguy_core::ProjectTools::Typed {
+            "project_edit"
+        } else {
+            "run_code"
+        };
+        return Err(refuse(format!(
+            "the branch would change `{}`. A branch never changes .github/ or .git. Restore it \
+             with {tool}, or sync with `discard`",
+            shown_name(projects, &bad.path)
+        )));
+    }
+    if let Some(sub) = changes.iter().find(|change| change.submodule) {
+        return Err(refuse(format!(
+            "the branch would add the submodule `{}`. A branch never holds a submodule. Remove \
+             it, or sync with `discard`",
+            shown_name(projects, &sub.path)
+        )));
+    }
+    if tree_holds_secret(projects, git, &changes, message).await? {
+        return Err(refuse(
+            "the branch holds the value of a house key. Take it out before you push",
+        ));
+    }
+    Ok(Checked {
+        head,
+        fork,
+        tree,
+        changes,
+    })
 }
 
 /// `open_pr`: a draft PR from a branch of the agent.
@@ -767,7 +1332,7 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             let projects = Arc::clone(&shared);
             async move {
                 let project = projects.project(text(&input, "project")?)?.clone();
-                let topic = topic_of(&input)?.ok_or_else(|| refuse("`topic` is a string"))?;
+                let topic = needed_topic(&input)?;
                 let title = text(&input, "title")?.trim();
                 if title.is_empty() || title.contains('\n') {
                     return Err(refuse("`title` is one line of text"));
@@ -785,7 +1350,7 @@ fn open_pr(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     .shared()
 }
 
-/// Opens the draft PR of `topic`.
+/// Opens the draft PR of `topic`, unless the mutant gate holds it.
 async fn draft_pr(
     projects: &Projects,
     project: &Project,
@@ -795,24 +1360,56 @@ async fn draft_pr(
 ) -> Result<Value, AgentError> {
     let git = projects.git(project);
     let branch = projects.branch(topic);
-    let pushed = git.exists()
-        && git
-            .ok(
-                &[
-                    "rev-parse",
-                    "--verify",
-                    "-q",
-                    &format!("refs/remotes/origin/{branch}"),
-                ],
-                false,
-            )
-            .await
-            .is_ok();
-    if !pushed {
+    let head = if git.exists() {
+        git.ok(
+            &[
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/remotes/origin/{branch}"),
+            ],
+            false,
+        )
+        .await
+        .ok()
+    } else {
+        None
+    };
+    let Some(head) = head else {
         return Err(refuse(format!(
             "{branch} was not pushed. Push it with propose_branch first"
         )));
+    };
+    #[cfg(feature = "mutants")]
+    {
+        match projects.pr_gate_of(project, &branch, head.trim()).await? {
+            gate::PrGate::Refuse(why) => Err(refuse(redact(projects, &why))),
+            gate::PrGate::Open(None) => post_pr(projects, project, &branch, title, body).await,
+            gate::PrGate::Open(Some((id, verdict))) => {
+                let body = format!("{body}\n\n{}", redact(projects, &verdict));
+                let opened = post_pr(projects, project, &branch, title, &body).await?;
+                if let Some(url) = opened["url"].as_str() {
+                    projects.gate_opened(id, url);
+                }
+                Ok(opened)
+            }
+        }
     }
+    #[cfg(not(feature = "mutants"))]
+    {
+        let _ = head;
+        post_pr(projects, project, &branch, title, body).await
+    }
+}
+
+/// Sends `POST /pulls` for a draft PR of `branch` into the base.
+async fn post_pr(
+    projects: &Projects,
+    project: &Project,
+    branch: &str,
+    title: &str,
+    body: &str,
+) -> Result<Value, AgentError> {
     let request = json!({
         "title": title,
         "body": body,
@@ -864,22 +1461,323 @@ async fn draft_pr(
     }))
 }
 
+/// `project_checks`: the CI of a branch of the agent, read through zerg
+/// (ADR `ci-wakes-its-agent`).
+fn project_checks(projects: &Arc<Projects>) -> Arc<dyn Tool> {
+    let shared = Arc::clone(projects);
+    FnTool::new(
+        "project_checks",
+        "Read the CI of a branch that you pushed (`lg/<you>/<topic>`): each check run of its \
+         head, and for each failed one its error annotations and the tail of its GitHub Actions \
+         job log. Use it when CI is red, then fix the branch with project_sync on the same topic, \
+         your edits, and propose_branch on the same topic. The PR updates itself.",
+        json!({
+            "type": "object",
+            "properties": {
+                "project": {"type": "string"},
+                "topic": {"type": "string", "description": "The topic of the branch."},
+            },
+            "required": ["project", "topic"],
+        }),
+        move |input| {
+            let projects = Arc::clone(&shared);
+            async move {
+                let project = projects.project(text(&input, "project")?)?.clone();
+                let topic = needed_topic(&input)?;
+                checks(&projects, &project, topic).await
+            }
+        },
+    )
+    .effect(ToolEffect::ReadOnly)
+    .idempotent()
+    // Check names, annotations and logs quote the repository and its CI.
+    .label(labels::UNTRUSTED_INPUT)
+    .shared()
+}
+
+/// The head SHA of `branch` on the remote, read with `git ls-remote`.
+async fn remote_head(git: &Git, branch: &str) -> Result<String, AgentError> {
+    if !git.work_tree.is_dir() {
+        return Err(refuse(
+            "the project is not checked out. Run project_sync with the topic first",
+        ));
+    }
+    let listed = git
+        .ok(
+            &["ls-remote", &git.url, &format!("refs/heads/{branch}")],
+            true,
+        )
+        .await
+        .map_err(refuse)?;
+    listed
+        .split_whitespace()
+        .next()
+        .filter(|sha| sha.len() >= 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            refuse(format!(
+                "{branch} was not pushed. Push it with propose_branch first"
+            ))
+        })
+}
+
+/// One GET of the GitHub API of `project` through zerg.
+async fn github_get(
+    projects: &Projects,
+    project: &Project,
+    path: String,
+    params: &[(&str, &str)],
+) -> Result<(u16, Vec<u8>), AgentError> {
+    let answer = projects
+        .api
+        .send(ApiCall {
+            integration: project.integration.clone(),
+            method: String::from("GET"),
+            path,
+            params: params
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            headers: vec![(
+                String::from("accept"),
+                String::from("application/vnd.github+json"),
+            )],
+            body: Vec::new(),
+        })
+        .await?;
+    Ok((answer.status, answer.body))
+}
+
+/// `text` with the value of each house key taken out.
+fn redact(projects: &Projects, text: &str) -> String {
+    hide(text, projects.secrets.iter().map(String::as_str))
+}
+
+/// `text` with each part that a value of `values` covers changed to
+/// `<secret>`. It marks each match first, so values that overlap leave no
+/// part of either.
+fn hide<'a>(text: &str, values: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hidden = vec![false; text.len()];
+    for value in values.into_iter().filter(|value| !value.is_empty()) {
+        let mut from = 0;
+        while let Some(found) = text[from..].find(value) {
+            let at = from + found;
+            hidden[at..at + value.len()].fill(true);
+            // The next search starts one character on, so a match that
+            // overlaps this one is found too.
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_mark = false;
+    for (at, ch) in text.char_indices() {
+        if hidden[at] {
+            if !in_mark {
+                out.push_str("<secret>");
+            }
+            in_mark = true;
+        } else {
+            out.push(ch);
+            in_mark = false;
+        }
+    }
+    out
+}
+
+/// The file name `name` as text for the model: no house key, no token,
+/// and at most [`MAX_NAME_CHARS`] characters and a `…`.
+fn shown_name(projects: &Projects, name: &[u8]) -> String {
+    let values = projects
+        .secrets
+        .iter()
+        .map(String::as_str)
+        .chain([projects.token.as_str()]);
+    let name = hide(&String::from_utf8_lossy(name), values);
+    match name.char_indices().nth(MAX_NAME_CHARS) {
+        Some((at, _)) => format!("{}…", &name[..at]),
+        None => name,
+    }
+}
+
+/// The last `max` characters of `text`, with a note when it was cut.
+fn tail(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().skip(count - max).collect();
+    format!("[the first {} characters are cut]\n{kept}", count - max)
+}
+
+/// The CI of the branch of `topic`.
+async fn checks(projects: &Projects, project: &Project, topic: &str) -> Result<Value, AgentError> {
+    let git = projects.git(project);
+    let branch = projects.branch(topic);
+    let sha = remote_head(&git, &branch).await?;
+    let (runs, complete) = check_runs(projects, project, &sha, &branch).await?;
+    let mut out = Vec::new();
+    let mut failed = 0_usize;
+    let (mut red, mut running) = (false, false);
+    for run in &runs {
+        let conclusion = run["conclusion"].as_str();
+        let fail = matches!(
+            conclusion,
+            Some("failure" | "timed_out" | "action_required" | "startup_failure" | "cancelled")
+        );
+        red |= fail;
+        // GitHub ends a check that ran for 14 days as `stale`. It never
+        // passed, so the head is not green.
+        running |= matches!(conclusion, None | Some("stale"));
+        let mut entry = json!({
+            "name": redact(projects, run["name"].as_str().unwrap_or("check")),
+            "status": run["status"],
+            "conclusion": run["conclusion"],
+            "app": run.pointer("/app/slug"),
+        });
+        if fail && failed < MAX_FAILED_CHECKS {
+            failed += 1;
+            if let Some(title) = run.pointer("/output/title").and_then(Value::as_str) {
+                entry["title"] = json!(cut(&redact(projects, title), MAX_NOTE_CHARS));
+            }
+            if let Some(summary) = run.pointer("/output/summary").and_then(Value::as_str) {
+                entry["summary"] = json!(cut(&redact(projects, summary), MAX_NOTE_CHARS));
+            }
+            if let Some(id) = run["id"].as_u64() {
+                entry["annotations"] = json!(annotations(projects, project, id).await);
+                // An Actions check run has the id of its job.
+                if run.pointer("/app/slug").and_then(Value::as_str) == Some("github-actions") {
+                    entry["log_tail"] = json!(job_log(projects, project, id).await);
+                }
+            }
+        }
+        out.push(entry);
+    }
+    // A head with more runs than zerg read may hide a failure, so it is
+    // never green.
+    let state = if red {
+        "red"
+    } else if !complete {
+        "incomplete"
+    } else if running || runs.is_empty() {
+        "running"
+    } else {
+        "green"
+    };
+    Ok(json!({
+        "project": project.name,
+        "branch": branch,
+        "sha": sha,
+        "state": state,
+        "checks": out,
+    }))
+}
+
+/// The check runs of `sha`, page by page, and whether they are all of
+/// them. zerg reads at most [`MAX_CHECK_PAGES`] pages of 100.
+async fn check_runs(
+    projects: &Projects,
+    project: &Project,
+    sha: &str,
+    branch: &str,
+) -> Result<(Vec<Value>, bool), AgentError> {
+    let path = format!("/repos/{}/commits/{sha}/check-runs", project.repo);
+    let mut runs = Vec::new();
+    for page in 1..=MAX_CHECK_PAGES {
+        let page_text = page.to_string();
+        let (status, body) = github_get(
+            projects,
+            project,
+            path.clone(),
+            &[
+                ("filter", "latest"),
+                ("per_page", "100"),
+                ("page", &page_text),
+            ],
+        )
+        .await?;
+        let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            let why = doc["message"].as_str().unwrap_or("no message");
+            return Err(refuse(format!(
+                "the checks of {branch} were not read (status {status}): {why}"
+            )));
+        }
+        let listed = doc["check_runs"].as_array().cloned().unwrap_or_default();
+        let empty = listed.is_empty();
+        runs.extend(listed);
+        let total = doc["total_count"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(runs.len());
+        if empty || runs.len() >= total {
+            return Ok((runs, true));
+        }
+    }
+    Ok((runs, false))
+}
+
+/// The error and warning annotations of the check run `id`, each as
+/// `path:line: message`. An empty list when zerg cannot read them.
+async fn annotations(projects: &Projects, project: &Project, id: u64) -> Vec<String> {
+    let path = format!("/repos/{}/check-runs/{id}/annotations", project.repo);
+    let Ok((200..=299, body)) = github_get(projects, project, path, &[("per_page", "50")]).await
+    else {
+        return Vec::new();
+    };
+    let notes: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    notes
+        .as_array()
+        .map(|notes| {
+            notes
+                .iter()
+                .filter(|n| matches!(n["annotation_level"].as_str(), Some("failure" | "warning")))
+                .take(MAX_ANNOTATIONS)
+                .map(|n| {
+                    let line = format!(
+                        "{}:{}: {}",
+                        n["path"].as_str().unwrap_or("?"),
+                        n["start_line"].as_u64().unwrap_or(0),
+                        n["message"].as_str().unwrap_or("")
+                    );
+                    cut(&redact(projects, &line), MAX_NOTE_CHARS)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The tail of the log of the Actions job `id`, or why it is missing.
+async fn job_log(projects: &Projects, project: &Project, id: u64) -> String {
+    let path = format!("/repos/{}/actions/jobs/{id}/logs", project.repo);
+    match github_get(projects, project, path, &[]).await {
+        Ok((200..=299, body)) => tail(
+            &redact(projects, &String::from_utf8_lossy(&body)),
+            MAX_LOG_CHARS,
+        ),
+        Ok((status, _)) => format!("[the log was not read: status {status}]"),
+        Err(error) => format!("[the log was not read: {error}]"),
+    }
+}
+
 /// `project_drop`: remove a checkout and its git folder.
 fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
     let shared = Arc::clone(projects);
-    FnTool::new(
+    FnTool::with_context(
         "project_drop",
         "Remove the checkout of a project from this machine, with its changes that you did not \
-         push. The project stays in the config, and project_sync clones it again.",
+         push. The project stays in the config, and project_sync clones it again. For a project \
+         with a project Sprite, it removes only the git folder here: the project Sprite and its \
+         files stay until the owner removes it on the Projects page of zerg.",
         json!({
             "type": "object",
             "properties": {"project": {"type": "string"}},
             "required": ["project"],
         }),
-        move |input| {
+        move |input, ctx| {
             let projects = Arc::clone(&shared);
             async move {
                 let project = projects.project(text(&input, "project")?)?;
+                let sprite = projects.on_sprite(project, Some(ctx.run_id.as_str()))?;
                 let git = projects.git(project);
                 for folder in [&git.work_tree, &git.meta_dir] {
                     match std::fs::remove_dir_all(folder) {
@@ -888,7 +1786,15 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                         Err(error) => return Err(refuse(error.to_string())),
                     }
                 }
-                Ok(json!({"project": project.name, "dropped": true}))
+                let mut answer = json!({"project": project.name, "dropped": true});
+                if sprite {
+                    answer["note"] = json!(
+                        "only the git folder here went. The project Sprite keeps its files, \
+                         including each change that you did not push, until the owner removes \
+                         it on the Projects page of zerg. project_sync fetches again"
+                    );
+                }
+                Ok(answer)
             }
         },
     )
@@ -897,18 +1803,33 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
 }
 
 /// The project tools.
+///
+/// `[projects] tools = "shell"` leaves out `project_read` and
+/// `project_edit`: the model works on the files with `run_code` (ADR
+/// `the-harness-fits-the-model`). Git, the branch, the PR and the issue
+/// tools stay, because they go through the proxy of zerg.
 #[must_use]
 pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
-    vec![
-        project_status(projects),
-        project_sync(projects),
-        project_read(projects),
-        project_edit(projects),
+    let typed = projects.config.tools == littleguy_core::ProjectTools::Typed;
+    let mut out = vec![project_status(projects), project_sync(projects)];
+    if typed {
+        out.push(project_read(projects));
+        out.push(project_edit(projects));
+    }
+    out.extend([
         propose_branch(projects),
         open_pr(projects),
+        project_checks(projects),
         project_drop(projects),
-    ]
+        issues::read_issues(projects),
+        issues::issues(projects),
+    ]);
+    #[cfg(feature = "project-sprite")]
+    if projects.config.any_sprite() {
+        out.extend(sprite::tools(projects));
+    }
+    out
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

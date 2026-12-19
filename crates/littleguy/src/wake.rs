@@ -27,7 +27,7 @@
 //!   Its tick asks the precheck too. It runs only while its pass is
 //!   pending ([`PendingPass`]), so one pass costs one model call at most.
 //! - **A follow-up** wakes at the next wake that the assistant booked with
-//!   `wake_me` (ADR 0023). Its prompt is fixed: the text of the wake stays
+//!   `wake` (ADR 0023). Its prompt is fixed: the text of the wake stays
 //!   in the store, where `list_plans` shows it.
 //!
 //! When a one-shot wake ran and nothing else is planned, the plan turns the
@@ -90,29 +90,31 @@ pub const FOLLOWUP_KEY: &str = "followup:";
 /// The instruction of a follow-up tick. It is fixed: the text that the
 /// model wrote stays in the store, so it never becomes a user message.
 #[cfg(feature = "followups")]
-pub const FOLLOWUP_PROMPT: &str = "A wake that you booked with wake_me is due. Call \
+pub const FOLLOWUP_PROMPT: &str = "A wake that you booked with wake is due. Call \
      list_plans: each wake with `due` true says what to look at. Look, and note what you \
-     found on the goal or idea it concerns. Book another wake only if you must look again. \
+     found on the goal or idea it concerns with plan. Book another wake only if you must look again. \
      Reply with exactly HEARTBEAT_OK unless the owner should know something now.";
 
 /// What a reflection tick does with the facts that its prompt lists. The
 /// prompt says what the pass did first ([`crate::reflection`]).
 #[cfg(all(feature = "reflection", feature = "skills"))]
 pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning or \
-     researching that is not an idea yet, file one with add_idea. Add what you now know \
-     to a related open idea with research_idea. Do not file an idea that exists. Propose \
-     a goal only when an idea is clearly worth doing. When what you now know answers an \
-     open idea that needs no goal, conclude it with conclude_idea. If you found a way of \
+     researching that is not an idea yet, file one with plan action add_idea. Add what \
+     you now know to a related open idea with action research_idea. Do not file an idea \
+     that exists. Propose a goal only when an idea is clearly worth doing. When what you \
+     now know answers an open idea that needs no goal, conclude it with action \
+     conclude_idea. If you found a way of \
      doing something that you will need again, draft a skill with propose_skill. Reply \
      with exactly HEARTBEAT_OK unless the owner should know something now.";
 
 /// What a reflection tick does, in a build without skills.
 #[cfg(all(feature = "reflection", not(feature = "skills")))]
 pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning or \
-     researching that is not an idea yet, file one with add_idea. Add what you now know \
-     to a related open idea with research_idea. Do not file an idea that exists. Propose \
-     a goal only when an idea is clearly worth doing. When what you now know answers an \
-     open idea that needs no goal, conclude it with conclude_idea. Reply with exactly \
+     researching that is not an idea yet, file one with plan action add_idea. Add what \
+     you now know to a related open idea with action research_idea. Do not file an idea \
+     that exists. Propose a goal only when an idea is clearly worth doing. When what you \
+     now know answers an open idea that needs no goal, conclude it with action \
+     conclude_idea. Reply with exactly \
      HEARTBEAT_OK unless the owner should know something now.";
 
 /// The prefix of the op key that arms one brief slot.
@@ -331,8 +333,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The name in the tick log.
-    #[cfg(feature = "self-debug")]
+    /// The name in the tick log and in the next wake kind of a hook
+    /// answer (ADR `the-next-wake-names-its-kind`).
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -384,6 +386,10 @@ struct Armed {
     at: Timestamp,
     kind: Kind,
     ticks: u64,
+    /// Whether the plan held a booked wake at the arm. Only then does the
+    /// tick end the booked wakes up to its time.
+    #[cfg(feature = "followups")]
+    booked: bool,
 }
 
 /// The daily window with no heartbeat, as two cron times.
@@ -471,6 +477,11 @@ pub struct Wake {
     #[cfg(feature = "followups")]
     followup: Option<Timestamp>,
     armed: Option<Armed>,
+    /// Whether a change to the booked wakes replaced the armed wake. The
+    /// next call to [`arm`](Self::arm) arms again. It stops the timer when
+    /// the plan holds nothing else.
+    #[cfg(feature = "followups")]
+    replaced: bool,
     /// Whether a brief is armed now. The brief delivery reads it, so a
     /// heartbeat answer never goes out as a brief.
     brief_armed: Arc<AtomicBool>,
@@ -565,6 +576,8 @@ impl Wake {
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
+            #[cfg(feature = "followups")]
+            replaced: false,
             brief_armed,
             #[cfg(feature = "clock")]
             zone: Some(jiff::tz::TimeZone::UTC),
@@ -594,6 +607,8 @@ impl Wake {
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
+            #[cfg(feature = "followups")]
+            replaced: false,
             brief_armed,
             #[cfg(feature = "clock")]
             zone: Some(jiff::tz::TimeZone::UTC),
@@ -679,21 +694,45 @@ impl Wake {
         }
         self.followup = next;
         let replace = self.armed.is_some_and(|armed| {
-            armed.at > now && (armed.kind == Kind::Followup || next.is_some_and(|at| at < armed.at))
+            // A reflection comes at the soonest time, so no wake comes
+            // before it. Its arm stays.
+            #[cfg(feature = "reflection")]
+            let reflection = armed.kind == Kind::Reflection;
+            #[cfg(not(feature = "reflection"))]
+            let reflection = false;
+            armed.at > now
+                && !reflection
+                && (armed.kind == Kind::Followup || next.is_some_and(|at| at < armed.at))
         });
-        if replace {
-            self.armed = None;
-        }
+        // The armed wake stays until the next call to `arm`. That call
+        // stops the timer when the plan holds nothing else.
+        self.replaced |= replace;
     }
 
-    /// The time of the armed wake, when its tick ran: it passed, and the
-    /// tick count moved since the arm.
+    /// The armed wake, unless a change to the booked wakes replaced it.
+    const fn waiting(&self) -> Option<Armed> {
+        #[cfg(feature = "followups")]
+        if self.replaced {
+            return None;
+        }
+        self.armed
+    }
+
+    /// The time and the kind of the armed wake, when its tick ran: it
+    /// passed, and the tick count moved since the arm. The flag is true
+    /// when the plan held a booked wake at the arm.
     #[cfg(any(feature = "followups", feature = "self-debug"))]
     #[must_use]
-    pub fn ran(&self, now: Timestamp, ticks: u64) -> Option<(Timestamp, Kind)> {
+    pub fn ran(&self, now: Timestamp, ticks: u64) -> Option<(Timestamp, Kind, bool)> {
         self.armed
             .filter(|armed| armed.at <= now && ticks > armed.ticks)
-            .map(|armed| (armed.at, armed.kind))
+            .map(|armed| {
+                #[cfg(feature = "followups")]
+                let booked = armed.booked;
+                #[cfg(not(feature = "followups"))]
+                let booked = false;
+                (armed.at, armed.kind, booked)
+            })
     }
 
     /// The pass whose reflection is planned but not armed yet, and its
@@ -730,8 +769,8 @@ impl Wake {
     }
 
     /// The wake that the engine timer aims at, once armed. The look-ahead
-    /// list reads it (ADR `the-owner-looks-ahead`).
-    #[cfg(any(test, all(feature = "ahead", feature = "heartbeat")))]
+    /// list reads it (ADR `the-owner-looks-ahead`), and so does the kind
+    /// of the next wake in a hook answer.
     #[must_use]
     pub fn armed_at(&self) -> Option<(Timestamp, Kind)> {
         self.armed.map(|armed| (armed.at, armed.kind))
@@ -755,7 +794,7 @@ impl Wake {
     ///
     /// A brief slot wins a tie with a heartbeat.
     pub fn arm(&mut self, now: Timestamp, ticks: u64) -> Option<Arm> {
-        if let Some(armed) = self.armed {
+        if let Some(armed) = self.waiting() {
             let ran = ticks > armed.ticks;
             if now < armed.at || (!ran && now < armed.at + GRACE) {
                 return self.rezoned(armed, now);
@@ -790,11 +829,22 @@ impl Wake {
             .into_iter()
             .flatten()
             .reduce(|first, other| if other.0 < first.0 { other } else { first });
+        #[cfg(feature = "followups")]
+        {
+            self.replaced = false;
+        }
         let Some((at, kind)) = next else {
-            // A wake ran, and nothing else is planned: stop the timer once.
+            // A wake ran or the owner cancelled it, and the plan holds
+            // nothing else: stop the timer once.
             return self.armed.take().map(|_| off(now));
         };
-        self.armed = Some(Armed { at, kind, ticks });
+        self.armed = Some(Armed {
+            at,
+            kind,
+            ticks,
+            #[cfg(feature = "followups")]
+            booked: self.followup.is_some(),
+        });
         self.brief_armed
             .store(kind == Kind::Brief, Ordering::SeqCst);
         Some(self.build(kind, at, now))
@@ -918,10 +968,7 @@ impl Due {
         let Some(plans) = &self.plans else {
             return true;
         };
-        let due = plans.due_goals(now_ms).map(|due| !due.is_empty());
-        let ideas = || plans.plans().is_ok_and(|plans| !plans.ideas.is_empty());
-        // A store that fails runs the tick, which then says why.
-        due.unwrap_or(true) || (self.research && ideas())
+        plans.heartbeat_has_work(now_ms, self.research)
     }
 }
 
@@ -952,13 +999,58 @@ impl Precheck for Due {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use littleguy_core::QuietHours;
     use littleguy_core::config::{
         DEFAULT_BRIEF_PROMPT, DEFAULT_BRIEF_SCHEDULE, DEFAULT_HEARTBEAT_PROMPT, HeartbeatDelivery,
     };
 
     use super::*;
+
+    /// The tools that one tool per family replaced (ADR
+    /// `one-tool-per-family`). The goal and idea tools live on as actions
+    /// of `plan`, so their names may still show.
+    pub const RETIRED_TOOLS: [&str; 10] = [
+        "wake_me",
+        "cancel_wake",
+        "read_skill_draft",
+        "recent_runs",
+        "failed_attempts",
+        "recent_wakes",
+        "web_fetch_stats",
+        "write_note",
+        "delete_note",
+        "list_notes",
+    ];
+
+    #[test]
+    fn no_prompt_names_a_retired_tool_or_a_bare_plan_action() {
+        let prompts = [DEFAULT_HEARTBEAT_PROMPT, DEFAULT_BRIEF_PROMPT];
+        #[cfg(feature = "followups")]
+        let prompts = [prompts.as_slice(), &[FOLLOWUP_PROMPT]].concat();
+        #[cfg(feature = "reflection")]
+        let prompts = [prompts.as_slice(), &[REFLECT_PROMPT]].concat();
+        for prompt in prompts {
+            for retired in RETIRED_TOOLS {
+                assert!(!prompt.contains(retired), "{retired} in {prompt}");
+            }
+            // An action of `plan` is named as one, so the model calls `plan`.
+            for action in [
+                "add_idea",
+                "research_idea",
+                "conclude_idea",
+                "goal_progress",
+            ] {
+                for (at, _) in prompt.match_indices(action) {
+                    let before = &prompt[..at];
+                    assert!(
+                        before.ends_with("plan action ") || before.ends_with("action "),
+                        "{action} is not named as an action of plan in {prompt}"
+                    );
+                }
+            }
+        }
+    }
 
     fn brief(schedule: &str, timezone: &str) -> BriefConfig {
         BriefConfig {
@@ -1488,12 +1580,66 @@ mod tests {
         assert_eq!(wake.ran(after, 0), None, "the tick has not run");
         assert_eq!(
             wake.ran(after, 1),
-            Some((at("2026-11-14T12:20:00Z"), Kind::Followup))
+            Some((at("2026-11-14T12:20:00Z"), Kind::Followup, true))
         );
         // The daemon marks it done; no wake is left, so the beat is next.
         wake.set_followup(None, after);
         let arm = wake.arm(after, 1).unwrap();
         assert_eq!(base(&arm.key), "heartbeat:2026-11-14T13:20:30+00:00");
+    }
+
+    /// Issue 237: a booked wake that the owner cancels, with nothing else in
+    /// the plan, stops the timer. Before, the timer still fired at its time.
+    #[cfg(feature = "followups")]
+    #[test]
+    fn a_dropped_wake_with_nothing_else_planned_stops_the_timer() {
+        let now = at("2026-11-14T12:00:00Z");
+        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        wake.set_followup(Some(at("2026-11-14T12:20:00Z")), now);
+        assert!(wake.arm(now, 0).unwrap().key.starts_with(FOLLOWUP_KEY));
+        let later = at("2026-11-14T12:05:00Z");
+        wake.set_followup(None, later);
+        let arm = wake.arm(later, 0).unwrap();
+        assert!(arm.key.starts_with(OFF_KEY), "{}", arm.key);
+        assert_eq!(wake.armed_at(), None);
+        assert_eq!(wake.arm(later, 0), None, "the timer stops once");
+    }
+
+    /// A tick ends the booked wakes only when the plan held one at its arm.
+    /// So a reload that changes `[tools] plans` during the tick ends no
+    /// wake that did not run, and a wake that ran ends.
+    #[cfg(all(feature = "followups", feature = "heartbeat"))]
+    #[test]
+    fn a_tick_ends_booked_wakes_only_when_its_arm_held_one() {
+        let now = at("2026-11-14T12:00:00Z");
+        let mut wake = plan(None, Some(&beat(60, None)), now);
+        wake.arm(now, 0).unwrap();
+        let after = at("2026-11-14T13:00:30Z");
+        // Plans came on during the beat: a wake is due, but it did not run.
+        wake.set_followup(Some(at("2026-11-14T12:50:00Z")), after);
+        assert_eq!(
+            wake.ran(after, 1),
+            Some((at("2026-11-14T13:00:00Z"), Kind::Heartbeat, false))
+        );
+    }
+
+    /// A sooner booked wake does not replace an armed reflection. The
+    /// reflection comes at the soonest time, and the wake comes next.
+    #[cfg(all(feature = "followups", feature = "reflection"))]
+    #[test]
+    fn a_due_wake_keeps_the_armed_reflection() {
+        let now = at("2026-11-14T12:00:00Z");
+        let pending = PendingPass::default();
+        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        wake.reflect("pass-1", "Reflect.", &pending);
+        let first = wake.arm(now, 0).unwrap();
+        assert!(first.key.starts_with(REFLECT_KEY), "{}", first.key);
+        wake.set_followup(Some(at("2026-11-14T11:00:00Z")), now);
+        assert_eq!(wake.arm(now, 0), None, "the reflection stays armed");
+        assert_eq!(
+            wake.armed_at().map(|(_, kind)| kind),
+            Some(Kind::Reflection)
+        );
     }
 
     #[cfg(feature = "followups")]

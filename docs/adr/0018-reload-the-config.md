@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 2026-11-11. ADR 0035 makes a profile change reach the next message.
+Accepted, 2026-11-11. ADR 0035 makes a profile change reach the next
+message. Amended, 2026-12-17: the profile sections apply now, through the
+engine profile reload.
 
 ## Context
 
@@ -18,25 +20,34 @@ server, a socket, a backend or a database file. Those cannot change
 without a restart.
 
 autumn-harvest reads the agent profile once per run and records it in the
-history. A run on SQLite never ends, so a new `system`, `window` or `tools`
-never reaches the running assistant. This is true after a restart too,
-because the run resumes from its history. autumn-harvest #2658 asks the
-engine for a way to read the profile again.
+history. Replay keeps that read, also after a restart. So a new `system`,
+`window` or `tools` does not reach a run that started before the change.
+autumn-harvest 0.12 adds `Control::ReloadProfile`. The engine reads the
+profile again and ends the run, so the next run uses the new profile.
 
 ## Decision
 
 - **A pure kernel decides.** `littleguy_core::reload::merge` compares the
-  running config with the new file. It returns the config to run and three
-  lists of section names, in file order.
+  running config with the new file. It returns the config to run and two
+  lists of section names, in file order: applied and restart.
 - **Live sections apply now.** `discord`, `slack`, `camel`, `memory`,
-  `brief`, `approvals`, `flow` and `refine`. The daemon builds the harness,
+  `brief`, `heartbeat`, `skills`, `projects`, `permissions`, `approvals`,
+  `flow`, `refine`, `council` and `runs`. The daemon builds the harness,
   the routing table, the schedules and the approver again, and registers
   the harness under the same names.
-- **Profile sections are stored, and the reload names them.** `system`,
-  `window` and `tools` go into the running config. The running assistant
-  keeps the profile of its run until autumn-harvest #2658 lands.
-- **Restart sections keep their old value.** `owner`, `san_mateo`,
-  `google`, `sandbox`, `mcp`, `ui`, `hooks` and `fleet`. The reload names
+- **Profile sections are live sections.** `system`, `user`, `window`,
+  `max_steps`, `max_request_bytes`, `clock`, `mask_tool_results_over`,
+  `steady_window`, `compaction` and `tools` go into `Merge::applied`.
+  After each reload that applies a section, the daemon sends
+  `Control::ReloadProfile` to the assistant before the next op (ADR
+  0035). Any applied section can change the harness, so each reload that
+  applies a section sends the op. The op does not change a pause.
+  The daemon sends the op itself, with its own idempotency key. The
+  engine helper `sqlite::reload_profiles` makes its key from the
+  millisecond, so it can drop a second reload in the same millisecond.
+- **Restart sections keep their old value.** `owner`, `model`,
+  `san_mateo`, `google`, `sandbox`, `scripts`, `jobs`, `mcp`, `ui`,
+  `hooks`, `chat_relay`, `durability` and `telemetry`. The reload names
   each one that changed, so the owner knows to restart.
 - **Camel routes change in place.** The camel context adds a route after
   its start. A reload stops and removes each route that is gone or
@@ -57,14 +68,19 @@ flowchart LR
     Jobs --> Merge[reload::merge]
     Merge -->|live| Build[harness, routing, schedules, approver]
     Merge -->|camel| Camel[stop, remove, add, start routes]
-    Merge -->|profile| Stored[stored: waits on #2658]
+    Build -->|before the next op| Reload[Control::ReloadProfile]
     Merge -->|restart| Kept[old value kept]
 ```
 
 ## Consequences
 
 - A new route, sender, schedule or flow rule applies within 2 s of a save.
-- A changed system prompt does not reach the assistant until the engine
-  reads the profile again. The reload says so.
+- A changed system prompt reaches the next message. `lg reload` names it
+  with the other applied sections.
+- A reload that applies only a live section, such as `camel`, also sends
+  one profile reload. That costs one op with no model call.
+- A change on the host that a restart section reads also waits. The
+  reload names a new toolchain as `sandbox.toolchains` (ADR
+  `sandbox-toolchains`).
 - A route that changes stops and starts again, so an exchange in flight
   on it can end early.

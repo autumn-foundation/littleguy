@@ -33,6 +33,9 @@ struct Scripted {
     stop_after: usize,
     /// The first call waits for this, when it is set.
     gate: Option<Arc<tokio::sync::Notify>>,
+    /// A call with a text that holds this fails with `Provider`, as a
+    /// provider refuses a text that it cannot embed.
+    poison: Option<&'static str>,
 }
 
 impl Scripted {
@@ -45,6 +48,7 @@ impl Scripted {
             kind: ErrorKind::Authentication,
             stop_after: usize::MAX,
             gate: None,
+            poison: None,
         }
     }
 
@@ -68,6 +72,12 @@ impl Embedder for Scripted {
         self.sizes.lock().unwrap().push(texts.len());
         if call < self.fail || call >= self.stop_after {
             let error = AgentError::new(self.kind, "scripted failure");
+            return Box::pin(std::future::ready(Err(error)));
+        }
+        if let Some(poison) = self.poison
+            && texts.iter().any(|text| text.contains(poison))
+        {
+            let error = AgentError::new(ErrorKind::Provider, "the endpoint answered 400");
             return Box::pin(std::future::ready(Err(error)));
         }
         if call == 0
@@ -199,6 +209,7 @@ async fn a_new_length_moves_every_fact_and_keeps_a_backup() {
     // counts too: its node stays, with its valid time ended.
     assert_eq!(journal.total, 12);
     assert_eq!(journal.done, 12);
+    assert_eq!(journal.waiting, Some(12));
     assert!(!reembed::next_path(&path).exists());
 
     // Twelve nodes in batches of four.
@@ -319,6 +330,54 @@ async fn a_rate_limit_that_never_ends_stops_the_pass_and_keeps_serving() {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_text_that_the_provider_refuses_waits_and_the_rest_fill() {
+    let root = tempfile::tempdir().unwrap();
+    let (path, _) = seeded(root.path()).await;
+    moved(&path).await;
+    let mut picky = Scripted::new();
+    picky.poison = Some("fact 3 about");
+    let picky = Arc::new(picky);
+    let store = AletheiaStores::open(&path, picky.clone(), 0).await.unwrap();
+    // Eleven of the twelve fill. The pass splits the batch down to the one
+    // text that the provider refuses, and that text waits.
+    assert_eq!(store.fill(&quick(8)).await.unwrap(), 11);
+    let fill = store.health().await.unwrap().embedding;
+    assert_eq!((fill.waiting, fill.done, fill.skipped), (12, 11, 1));
+    assert_eq!(fill.last_error, None);
+    assert!(
+        fill.skip_error
+            .as_deref()
+            .is_some_and(|error| error.contains("400"))
+    );
+    // The next pass tries the refused text again, and only it.
+    assert_eq!(store.fill(&quick(8)).await.unwrap(), 0);
+    let fill = store.health().await.unwrap().embedding;
+    assert_eq!((fill.waiting, fill.skipped), (1, 1));
+}
+
+#[tokio::test]
+async fn a_provider_that_refuses_every_text_stops_the_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let (path, _) = seeded(root.path()).await;
+    moved(&path).await;
+    let mut refuses = Scripted::new();
+    refuses.fail = usize::MAX;
+    refuses.kind = ErrorKind::Provider;
+    let refuses = Arc::new(refuses);
+    let store = AletheiaStores::open(&path, refuses.clone(), 0)
+        .await
+        .unwrap();
+    // A wrong model or URL refuses each text. The pass stops after a few
+    // single texts fail in a row, so the health shows the error and the
+    // pass does not call the provider once for each node.
+    let error = store.fill(&quick(8)).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Provider);
+    assert!(refuses.calls() < 12, "{} calls", refuses.calls());
+    let fill = store.health().await.unwrap().embedding;
+    assert!(fill.last_error.is_some());
 }
 
 #[tokio::test]
@@ -483,9 +542,43 @@ async fn a_node_with_no_text_drops_its_stale_vector() {
     assert_eq!(entries(&store).await, facts);
     let journal = reembed::status(&path).unwrap().unwrap();
     assert_eq!(journal.total, 13);
-    // The node with no text has nothing to embed, so the fill skips it.
+    // The node with no text has nothing to embed, so the fill skips it,
+    // and it does not wait.
+    assert_eq!(journal.waiting, Some(12));
     assert_eq!(store.fill(&quick(4)).await.unwrap(), 12);
     assert_eq!(embedder.calls(), 3);
+}
+
+/// Issue #241: a node with no vector waits for the fill too, so the
+/// journal counts it. Such nodes stay when an embedder returns vectors of
+/// another length.
+#[tokio::test]
+async fn a_node_with_no_vector_counts_as_waiting() {
+    let root = tempfile::tempdir().unwrap();
+    let (path, facts) = seeded(root.path()).await;
+    {
+        let store = AletheiaStores::open(&path, old(), 0).await.unwrap();
+        store
+            .db
+            .write(|tx| {
+                for node in find_all(tx, FACT, "kind", FACT)?.iter().take(4) {
+                    tx.update_node(node.id, &patch(vec![(EMBEDDING, Value::Null)]))?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let embedder = Arc::new(Scripted::new());
+    let store = AletheiaStores::open(&path, embedder.clone(), 0)
+        .await
+        .unwrap();
+    assert_eq!(entries(&store).await, facts);
+    let journal = reembed::status(&path).unwrap().unwrap();
+    // Eight nodes held an old vector. Twelve wait, as the fill finds.
+    assert_eq!((journal.total, journal.done), (8, 8));
+    assert_eq!(journal.waiting, Some(12));
+    assert_eq!(store.fill(&quick(4)).await.unwrap(), 12);
 }
 
 /// Issue 129: a fact that the move from `memory.db` wrote keeps its
@@ -511,4 +604,27 @@ async fn a_move_keeps_the_mark_of_an_undated_fact() {
     let hits = store.recall(&past).await.unwrap();
     assert_eq!(hits.len(), 1, "found as of a time long before the move");
     assert!(hits[0].undated);
+}
+
+/// Issue 130: a reopen and a move to new embeddings keep the digest of
+/// the move from `memory.db`.
+#[tokio::test]
+async fn a_reopen_and_a_move_keep_the_digest_of_the_move() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(DIRECTORY);
+    let store = AletheiaStores::open(&path, old(), 0).await.unwrap();
+    store
+        .apply(&scope(), add("I prefer green tea"), &EditKey::new("k1"))
+        .await
+        .unwrap();
+    store.set_moved_digest("abc").await.unwrap();
+    drop(store);
+    let store = AletheiaStores::open(&path, old(), 0).await.unwrap();
+    assert_eq!(store.moved_digest().await.unwrap().as_deref(), Some("abc"));
+    drop(store);
+    let store = AletheiaStores::open(&path, Arc::new(Scripted::new()), 0)
+        .await
+        .unwrap();
+    assert_eq!(reembed::status(&path).unwrap().unwrap().phase, Phase::Done);
+    assert_eq!(store.moved_digest().await.unwrap().as_deref(), Some("abc"));
 }

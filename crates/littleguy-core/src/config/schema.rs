@@ -10,6 +10,11 @@
 //! reads. A test parses a config with every default written out, and one
 //! with none, and checks that the two configs are equal. A wrong default
 //! fails that test.
+//!
+//! When the parse bounds a number key, its raw field sets the same bound
+//! with `schemars(range)`. A test writes each bound into a config. The
+//! parse must take the bound and refuse one step past it. So a form never
+//! offers a number that `lg` refuses (issue 171).
 
 use autumn_harvest_agent::ToolEffect;
 use schemars::{Schema, SchemaGenerator, json_schema};
@@ -36,7 +41,7 @@ pub(super) fn tool_effect(_: &mut SchemaGenerator) -> Schema {
         .iter()
         .map(|effect| effect.as_str())
         .collect();
-    json_schema!({ "type": ["string", "null"], "enum": names })
+    json_schema!({ "type": "string", "enum": names })
 }
 
 /// A default value: the key path from the root, and its value.
@@ -54,11 +59,18 @@ fn defaults() -> Vec<KeyValue> {
     let mut all: Vec<KeyValue> = vec![
         (&["system"], json!(DEFAULT_SYSTEM)),
         (&["window"], json!(DEFAULT_WINDOW)),
+        (&["compaction", "enabled"], json!(compaction.enabled)),
         (&["compaction", "at_percent"], json!(compaction.at_percent)),
+        (
+            &["compaction", "soft_percent"],
+            json!(crate::config::DEFAULT_SOFT_PERCENT),
+        ),
         (
             &["compaction", "notes_bytes"],
             json!(compaction.notes_bytes),
         ),
+        (&["plan", "enabled"], json!(true)),
+        (&["plan", "ops"], json!("all")),
         (&["research", "concurrency"], json!(1)),
         (&["discord", "pairing"], json!(true)),
         (&["slack", "pairing"], json!(true)),
@@ -90,10 +102,10 @@ fn defaults() -> Vec<KeyValue> {
         (&["tools", "runs"], json!(tools.runs)),
         (&["tools", "plans"], json!(tools.plans)),
         (&["tools", "fetch_max_chars"], json!(tools.fetch_max_chars)),
-        (&["tools", "tick_writes"], json!(tools.tick_writes)),
-        (&["tools", "tick_calls"], json!(tools.tick_calls)),
+        (&["tools", "catalog_keep"], json!(tools.catalog_keep)),
         (&["sandbox", "network"], json!(false)),
         (&["sandbox", "approve"], json!(SandboxApprove::default())),
+        (&["jobs", "running"], json!(super::DEFAULT_JOBS_RUNNING)),
         (
             &["approvals", "timeout_secs"],
             json!(DEFAULT_APPROVAL_TIMEOUT_SECS),
@@ -102,7 +114,7 @@ fn defaults() -> Vec<KeyValue> {
         (&["flow", "recheck"], json!(FlowRecheck::default())),
         (
             &["mcp", "server", "effect"],
-            json!(ToolEffect::External.as_str()),
+            json!(super::external_effect().as_str()),
         ),
         (
             &["mcp", "server", "timeout_secs"],
@@ -117,16 +129,44 @@ fn defaults() -> Vec<KeyValue> {
         (&["council", "members"], json!(DEFAULT_COUNCIL_MEMBERS)),
         (&["council", "tainted"], json!([])),
         (&["council", "split"], json!(CouncilSplit::default())),
+        (&["gate", "backend"], json!("jev")),
+        (&["gate", "url"], json!(super::gate::DEFAULT_JEV_URL)),
+        (&["gate", "model"], json!(super::gate::DEFAULT_JEV_MODEL)),
+        (
+            &["gate", "key_env"],
+            json!(super::gate::DEFAULT_JEV_KEY_ENV),
+        ),
+        (&["gate", "kinds"], json!(["skills", "tools"])),
+        (
+            &["gate", "threshold"],
+            json!(f64::from(super::gate::DEFAULT_THRESHOLD) / 1000.0),
+        ),
+        (&["gate", "max"], json!(super::gate::DEFAULT_MAX)),
+        (&["gate", "at_least"], json!(0)),
+        (
+            &["gate", "timeout_ms"],
+            json!(super::gate::DEFAULT_TIMEOUT_MS),
+        ),
     ];
     all.extend(host_defaults());
     all
 }
 
 /// The defaults of the sections that place the host: the pages, the hooks,
-/// durability and the camel routes.
+/// durability, the build sweep and the camel routes.
 fn host_defaults() -> Vec<KeyValue> {
     vec![
         (&["runs", "keep_days"], json!(DEFAULT_KEEP_DAYS)),
+        (&["disk", "sweep"], json!(true)),
+        (&["disk", "stale_days"], json!(super::DEFAULT_STALE_DAYS)),
+        (
+            &["disk", "low_free_percent"],
+            json!(super::DEFAULT_LOW_FREE_PERCENT),
+        ),
+        (
+            &["disk", "goal_free_percent"],
+            json!(super::DEFAULT_GOAL_FREE_PERCENT),
+        ),
         (&["ui", "bind"], json!(DEFAULT_UI_BIND)),
         (&["hooks", "bind"], json!(DEFAULT_HOOKS_BIND)),
         (&["hooks", "token_env"], json!(DEFAULT_HOOKS_TOKEN_ENV)),
@@ -174,9 +214,21 @@ fn host_defaults() -> Vec<KeyValue> {
 /// The allowed values of a key that the parse reads as a string.
 fn choices() -> Vec<KeyValue> {
     vec![
-        (&["sandbox", "backend"], json!(["process", "firecracker"])),
+        (
+            &["sandbox", "backend"],
+            json!(["process", "firecracker", "host"]),
+        ),
         (&["heartbeat", "deliver"], json!(["web"])),
     ]
+}
+
+/// The bounds of each value of a map, from the parse. A derive cannot
+/// bound the value of a map.
+fn map_bounds() -> Vec<KeyValue> {
+    vec![(
+        &["permissions", "caps"],
+        json!({ "minimum": 1, "maximum": crate::tick_calls::MAX_TICK_CALLS }),
+    )]
 }
 
 /// The JSON Schema of `lg.toml`, with the defaults of the parse.
@@ -192,6 +244,14 @@ pub fn config_schema() -> Value {
     }
     for (path, value) in choices() {
         set(&mut schema, path, "enum", value);
+    }
+    for (path, bounds) in map_bounds() {
+        let values = key_mut(&mut schema, path)
+            .and_then(|key| key.get_mut("additionalProperties"))
+            .and_then(Value::as_object_mut);
+        if let (Some(values), Value::Object(bounds)) = (values, bounds) {
+            values.extend(bounds);
+        }
     }
     schema
 }

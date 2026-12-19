@@ -17,7 +17,7 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use littleguy_stores::aletheia::{
-    AletheiaStores, Connect, Connection, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS, Recall, Window,
+    AletheiaStores, Connect, Connection, Found, Link, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS,
 };
 use serde_json::{Value, json};
 
@@ -55,18 +55,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Connect, AgentError> 
             .ok_or_else(|| refuse("`limit` must be a whole number from 1"))?,
     };
     Ok(Connect {
-        scopes: Recall {
-            facts: scope.clone(),
-            episodes: MemoryScope::new(format!("{}:episodes", scope.as_str())),
-            notes: MemoryScope::new(format!("{}:notes", scope.as_str())),
-            plans: MemoryScope::new(format!("{}:plans", scope.as_str())),
-            skills: MemoryScope::new(format!("{}:skills", scope.as_str())),
-            research: MemoryScope::new(format!("{}:research", scope.as_str())),
-            query: String::new(),
-            limit: 1,
-            kinds: Vec::new(),
-            window: Window::Now,
-        },
+        scopes: crate::recall::scopes(scope),
         topics,
         limit,
     })
@@ -81,12 +70,36 @@ pub fn reply(found: &Connection) -> Value {
         .map(|seed| seed.as_ref().map_or(Value::Null, crate::recall::row))
         .collect();
     let bridges: Vec<Value> = found.bridges.iter().map(crate::recall::row).collect();
-    json!({
+    let mut reply = json!({
         "seeds": seeds,
         "bridges": bridges,
         "coherence": round(found.coherence),
         "novelty": round(found.novelty),
-    })
+    });
+    // The paths of the entity graph (ADR `memory-is-an-entity-graph`). A
+    // build without it shows none.
+    if !found.paths.is_empty() {
+        reply["paths"] = found.paths.iter().map(path).collect();
+    }
+    reply
+}
+
+/// One pair of topics and its outcome, as the reply shows it.
+fn path(link: &Link) -> Value {
+    let mut row = json!({"from": link.from, "to": link.to});
+    match &link.found {
+        Found::Path(steps) => {
+            row["outcome"] = json!("path");
+            row["steps"] = steps.iter().map(|step| json!(step.to_string())).collect();
+        }
+        Found::NoPath => row["outcome"] = json!("no_path"),
+        Found::NoEntity => row["outcome"] = json!("no_entity"),
+        Found::SameEntity(name) => {
+            row["outcome"] = json!("same_entity");
+            row["entity"] = json!(name);
+        }
+    }
+    row
 }
 
 fn round(score: f32) -> f64 {
@@ -108,7 +121,11 @@ pub fn tool(
         "Find what links several things you know. Give two or more topics. Each topic finds its \
          closest current fact, episode, note, idea, goal, skill, script, finding or page, the seed, and the tool returns \
          what sits between the seeds in meaning. A high novelty means nothing you know links \
-         them yet. Use it to join threads of your memory, or before you file an idea. A fact \
+         them yet. `paths` gives the shortest chain of facts between each pair of topics, as \
+         `a -relation-> b` steps (`a <-relation- b` when the fact reads the other way, \
+         `a -same as-> b` for two names that the owner merged), or `no_path`, `no_entity` or \
+         `same_entity`. Use it to join threads of your \
+         memory, or before you file an idea. A fact \
          with \"undated\": true came from your old memory store: you learned it at or \
          before its \"at\" time.",
         json!({
@@ -140,6 +157,7 @@ pub fn tool(
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -167,6 +185,68 @@ mod tests {
         );
         let three = parse(&json!({"topics": ["a", "b"], "limit": 3}), &scope()).unwrap();
         assert_eq!(three.limit, 3);
+    }
+
+    /// ADR `memory-is-an-entity-graph`: the reply shows each pair of
+    /// topics with its outcome, and a path as its steps.
+    #[test]
+    fn a_reply_shows_each_path_as_its_steps() {
+        use littleguy_stores::aletheia::{Found, Link, Step};
+        let found = Connection {
+            seeds: vec![None, None, None],
+            bridges: Vec::new(),
+            coherence: 0.0,
+            novelty: 1.0,
+            paths: vec![
+                Link {
+                    from: String::from("zerg"),
+                    to: String::from("AletheiaDB"),
+                    found: Found::Path(vec![
+                        Step {
+                            from: String::from("zerg"),
+                            relation: String::from("depends on"),
+                            to: String::from("littleguy"),
+                            forward: true,
+                        },
+                        Step {
+                            from: String::from("littleguy"),
+                            relation: String::from("runs on"),
+                            to: String::from("AletheiaDB"),
+                            forward: true,
+                        },
+                    ]),
+                },
+                Link {
+                    from: String::from("zerg"),
+                    to: String::from("tea"),
+                    found: Found::NoPath,
+                },
+                Link {
+                    from: String::from("zerg"),
+                    to: String::from("qwxyz"),
+                    found: Found::NoEntity,
+                },
+                Link {
+                    from: String::from("Mark"),
+                    to: String::from("the owner"),
+                    found: Found::SameEntity(String::from("Mark")),
+                },
+            ],
+        };
+        assert_eq!(
+            reply(&found)["paths"],
+            json!([
+                {
+                    "from": "zerg",
+                    "to": "AletheiaDB",
+                    "outcome": "path",
+                    "steps": ["zerg -depends on-> littleguy", "littleguy -runs on-> AletheiaDB"],
+                },
+                {"from": "zerg", "to": "tea", "outcome": "no_path"},
+                {"from": "zerg", "to": "qwxyz", "outcome": "no_entity"},
+                {"from": "Mark", "to": "the owner", "outcome": "same_entity", "entity": "Mark"},
+            ])
+        );
     }
 
     #[test]

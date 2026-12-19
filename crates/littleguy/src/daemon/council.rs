@@ -28,8 +28,7 @@ use serde_json::{Value, json};
 
 use super::Daemon;
 
-/// The author of a skill that the council accepted.
-const COUNCIL_AUTHOR: &str = "council";
+use super::skills::COUNCIL_AUTHOR;
 
 /// What each member reads first.
 const COUNCIL_SYSTEM: &str = "You sit on a council that decides the proposals of an AI \
@@ -92,14 +91,20 @@ fn outcome(votes: &[Vote], split: CouncilSplit) -> Outcome {
 }
 
 /// The kinds that `council` decides, given whether this daemon has a skills
-/// folder and saved scripts.
-pub(super) fn kinds(council: &CouncilConfig, skills: bool, scripts: bool) -> CouncilKinds {
+/// folder and saved scripts, and whether it vets script drafts.
+pub(super) fn kinds(
+    council: &CouncilConfig,
+    skills: bool,
+    scripts: bool,
+    vetted: bool,
+) -> CouncilKinds {
     CouncilKinds {
         goals: council.accept.contains(&CouncilAccepts::Goals),
         skills: council.accept.contains(&CouncilAccepts::Skills) && skills,
         scripts: council.accept.contains(&CouncilAccepts::Scripts) && scripts,
         tainted_goals: council.accept.contains(&CouncilAccepts::Goals)
             && council.tainted.contains(&CouncilAccepts::Goals),
+        vetted_scripts: vetted,
     }
 }
 
@@ -129,7 +134,10 @@ fn brief(charter: &str, open: &str, proposal: &Proposal) -> String {
 
 /// The open goals and the skills of the agent, one per line.
 fn open_work(stores: &SqliteStores, skills: &[(String, String)]) -> String {
-    let goals = stores.plans().map(|plans| plans.goals).unwrap_or_default();
+    let goals = stores
+        .current_plans()
+        .map(|plans| plans.goals)
+        .unwrap_or_default();
     let mut lines: Vec<String> = goals
         .iter()
         .filter(|goal| goal.status.as_str() == "active")
@@ -214,9 +222,14 @@ async fn ask_member(model: &dyn AgentModel, brief: &str, member: u32) -> Vote {
 
 /// Whether the run of `state` read outside text. `tracked` says whether
 /// the run records labels at all: without flow rules it records none, so
-/// nothing says that it is clean.
-fn tainted(state: Option<&AgentState>, tracked: bool) -> bool {
-    !tracked || state.is_none_or(|state| state.flow_labels.contains(labels::UNTRUSTED_INPUT))
+/// nothing says that it is clean. `marked` is the mark of outside text
+/// that the daemon keeps itself (`guard::Untrusted`). Outside text can come
+/// in a user turn, such as a file of a camel stream route (ADR 0054). Such
+/// a turn adds no label in the engine, so the labels alone miss it.
+fn tainted(state: Option<&AgentState>, tracked: bool, marked: bool) -> bool {
+    marked
+        || !tracked
+        || state.is_none_or(|state| state.flow_labels.contains(labels::UNTRUSTED_INPUT))
 }
 
 /// Whether the council marks read the state of the run. Without a
@@ -258,7 +271,7 @@ impl Daemon {
         };
         // With the Rule of Two off there are no flow rules, so no taint.
         let tracked = self.kit.config.flow.rule_of_two;
-        let tainted = tainted(state, tracked);
+        let tainted = tainted(state, tracked, self.kit.untrusted.seen());
         let marked = stores.mark_proposals(started.as_millisecond(), tainted)?;
         if marked > 0 && !tracked {
             tracing::warn!(
@@ -285,7 +298,12 @@ impl Daemon {
             return Ok(());
         };
         let dir = self.skills_dir();
-        let kinds = kinds(&council, dir.is_some(), self.has_scripts());
+        let kinds = kinds(
+            &council,
+            dir.is_some(),
+            self.has_scripts(),
+            self.vets_scripts(),
+        );
         let Some(proposal) = stores.next_for_council(kinds)? else {
             return Ok(());
         };
@@ -373,19 +391,23 @@ impl Daemon {
             }
             (ProposalKind::Skill, Outcome::Accepted) => {
                 if let (Some(dir), Some(draft)) = (dir, stores.skill_draft(proposal.id)?) {
-                    crate::skills::write(
-                        dir,
-                        &draft.name,
-                        &draft.description,
-                        &draft.body,
-                        COUNCIL_AUTHOR,
-                    )?;
-                    stores.close_skill_draft(proposal.id, true)?;
-                    self.sync_skills().await;
+                    // The skill keeps its evals for a later re-run (ADR
+                    // `a-skill-proves-its-gain`), and a merge retires its
+                    // sources.
+                    if let Some(reason) =
+                        super::skills::write_draft(dir, stores, &draft, COUNCIL_AUTHOR)?
+                    {
+                        // A stale merge is closed, not declined: its
+                        // cluster may merge again as it is now.
+                        tracing::info!(skill = %draft.name, reason, "the council found a stale merge");
+                        stores.close_skill_draft(proposal.id, false)?;
+                    } else {
+                        self.sync_skills().await;
+                    }
                 }
             }
             (ProposalKind::Skill, Outcome::Declined) => {
-                stores.close_skill_draft(proposal.id, false)?;
+                super::skills::decline_draft(stores, proposal.id)?;
             }
             (ProposalKind::Script, Outcome::Accepted) => {
                 return Ok(self.accept_script(stores, proposal.id));
@@ -402,7 +424,9 @@ impl Daemon {
     /// Accepts the script draft `id` as the owner's accept does, with the
     /// digest of the text that the council read. A draft revised since
     /// lost its mark, so the council never accepts text it did not read.
-    /// A refusal leaves the draft to the owner.
+    /// The digest covers the script that the draft revises as it is now.
+    /// The tick holds the loop. So no owner write lands between the vote
+    /// and the accept. A refusal leaves the draft to the owner.
     #[cfg(feature = "scripts")]
     fn accept_script(&self, stores: &SqliteStores, id: i64) -> Outcome {
         let Some(scripts) = self.kit.scripts.as_deref() else {
@@ -416,7 +440,14 @@ impl Daemon {
                 return Outcome::Escalated;
             }
         };
-        match scripts.accept(id, &crate::scripts::digest(&draft)) {
+        let digest = match scripts.draft_digest(&draft) {
+            Ok(digest) => digest,
+            Err(error) => {
+                tracing::warn!(id, %error, "the council could not read the script that a draft revises");
+                return Outcome::Escalated;
+            }
+        };
+        match scripts.accept(id, &digest) {
             Ok(name) => {
                 tracing::info!(script = %name, "the council accepted a script");
                 Outcome::Accepted
@@ -454,6 +485,13 @@ impl Daemon {
     pub(super) const fn has_scripts(&self) -> bool {
         false
     }
+
+    /// Whether the eval task vets the script drafts (ADR
+    /// `a-skill-is-vetted-for-its-use`). The vet lives in the skills
+    /// build.
+    pub(super) const fn vets_scripts(&self) -> bool {
+        cfg!(feature = "skills") && self.kit.config.skills.vet.on && self.has_scripts()
+    }
 }
 
 #[cfg(test)]
@@ -475,10 +513,14 @@ mod tests {
                     // With a council and a store but no Rule of Two, the
                     // marks run, and each state gives the taint of none.
                     if council && stores && !tracked {
-                        assert!(tainted(None, tracked));
-                        assert!(tainted(Some(&clean), tracked));
-                        assert!(tainted(Some(&untrusted), tracked));
+                        assert!(tainted(None, tracked, false));
+                        assert!(tainted(Some(&clean), tracked, false));
+                        assert!(tainted(Some(&untrusted), tracked, false));
                     }
+                    // The mark of the daemon taints a run whose labels
+                    // are clean: a user turn from outside adds no label.
+                    assert!(tainted(Some(&clean), tracked, true));
+                    assert_eq!(tainted(Some(&clean), tracked, false), !tracked);
                 }
             }
         }

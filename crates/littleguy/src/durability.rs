@@ -40,7 +40,7 @@ mod ownership;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use autumn_web::config::{DatabaseFleetConfig, ReplicationConfig, ReplicationS3Config};
@@ -52,11 +52,12 @@ use autumn_web::replication::restore::restore;
 use autumn_web::replication::segment::{epochs_prefix, parse_epoch_marker_key};
 use autumn_web::replication::{
     DestinationError, ReplicaDestination, ReplicationSettings, ReplicationStatus, Replicator,
-    RestoreError,
+    RestoreError, TickReport,
 };
 use autumn_web::sharding::ShardLease;
 use autumn_web::time::{ClockSource, SystemClock};
 use littleguy_core::slot_watch::{SlotWatch, watch_slot};
+use littleguy_core::sprite_hold::lapse_holds;
 use littleguy_core::tenant_name::is_tenant_name;
 use littleguy_core::{DurabilityConfig, OwnerName, Replica};
 use tokio_util::sync::CancellationToken;
@@ -93,6 +94,69 @@ const RUNTIME_ENGINE: &str = "harvest";
 
 /// How often the fence watch reads the epoch of the tenant.
 const FENCE_POLL: Duration = Duration::from_secs(5);
+
+/// A gap between two polls of a lapse that is longer than this is a pause
+/// of the Sprite. One poll waits [`FENCE_POLL`] and one renewal of at most
+/// twenty seconds, so an awake host never leaves a gap this long.
+const WAKE_GAP: Duration = Duration::from_secs(60);
+
+/// The hold of the Sprite while a lapsed lease renews (M5.5).
+///
+/// A Sprite pauses about thirty seconds after it goes idle. A renewal
+/// that fails on a dead connection then never gets its next try, and the
+/// lease stays lapsed through each wake. The hold keeps the Sprite running
+/// while the watch renews. It counts only the time that the host is awake,
+/// and lets go at the cap of `lapse_holds`, so a zerg that does not answer
+/// does not bill a Sprite that does nothing. Each wake gets a hold of its
+/// own.
+#[derive(Debug)]
+struct LapseHold {
+    /// The time of the last poll.
+    last: Instant,
+    /// The awake time of the lapse since the last wake.
+    held: Duration,
+    /// The guard, until the cap.
+    guard: Option<crate::sprite_task::Busy>,
+}
+
+impl LapseHold {
+    /// Starts the hold of a lapse at `now`.
+    fn start(now: Instant) -> Self {
+        Self {
+            last: now,
+            held: Duration::ZERO,
+            guard: Some(crate::sprite_task::busy()),
+        }
+    }
+
+    /// Counts the time since the last poll at `now`. A pause starts the
+    /// count again. Returns whether the hold just let go at its cap.
+    fn poll(&mut self, now: Instant) -> bool {
+        let gap = now.saturating_duration_since(self.last);
+        self.last = now;
+        self.held = if gap > WAKE_GAP {
+            Duration::ZERO
+        } else {
+            self.held.saturating_add(gap)
+        };
+        let ms = u64::try_from(self.held.as_millis()).unwrap_or(u64::MAX);
+        if lapse_holds(ms) {
+            if self.guard.is_none() {
+                self.guard = Some(crate::sprite_task::busy());
+            }
+            false
+        } else {
+            self.guard.take().is_some()
+        }
+    }
+}
+
+/// Whether a pass of the epoch watch holds the Sprite. A lapse past its
+/// cap holds nothing, so an outage of zerg does not keep an idle Sprite
+/// running through the renewal of each pass. The next wake holds again.
+fn pass_holds(lapse: Option<&LapseHold>) -> bool {
+    lapse.is_none_or(|lapse| lapse.guard.is_some())
+}
 
 /// The pause of a runtime shipper between two checks of its stop flag.
 const STOP_POLL: Duration = Duration::from_millis(100);
@@ -491,11 +555,8 @@ impl Durability {
             .context("preparing the tenant database")?
             .with_context(|| format!("preparing {}", path.display()))?;
         tracing::info!(path = %path.display(), "the tenant database is open");
-        let epoch = self
-            .databases
-            .ownership()
-            .and_then(|ownership| ownership.epoch_for(key.routing_slot()))
-            .map(autumn_web::lock::FencingToken::get);
+        // The lease can lapse during preparation. Keep the epoch we opened under.
+        let epoch = database.epoch().map(autumn_web::lock::FencingToken::get);
         let runtime = runtime_of(&path);
         let (root, file, replica) = (
             runtime_root(&self.prefix, &key),
@@ -623,9 +684,10 @@ impl Durability {
         // generation ships before the slots go. The tenant then gets a
         // whole window of its own.
         #[cfg(feature = "aletheia")]
-        if let Some(memory) = self.memory.get_mut().take() {
-            memory.close(FINAL_FLUSH).await;
-        }
+        let memory = match self.memory.get_mut().take() {
+            Some(memory) => Some(memory.close(FINAL_FLUSH).await),
+            None => None,
+        };
         let deadline = std::time::Instant::now() + FINAL_FLUSH;
         self.replication.set_shutdown_deadline_in(FINAL_FLUSH);
         // The lease goes first, or the close waits for it.
@@ -649,8 +711,17 @@ impl Durability {
         if let Some(ownership) = self.ownership.take() {
             ownership.stop.cancel();
             let _ = ownership.task.await;
-            if self.fence.reason().is_none() && self.databases.release_ownership().await {
-                tracing::info!("the host released its slots");
+            if self.fence.reason().is_none() {
+                // Each fleet that shares the claim votes once (autumn-web
+                // #3826). The memory votes first. The tenant fleet casts
+                // the last vote, and the slots go only when both are ready.
+                #[cfg(feature = "aletheia")]
+                if let Some(memory) = &memory {
+                    memory.release_ownership().await;
+                }
+                if self.databases.release_ownership().await {
+                    tracing::info!("the host released its slots");
+                }
             }
         }
     }
@@ -716,9 +787,13 @@ async fn watch_epoch(
 ) {
     let mut every = tokio::time::interval(FENCE_POLL);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut lapsed = false;
+    // A lapse holds the Sprite running while the watch renews.
+    let mut lapse: Option<LapseHold> = None;
     loop {
         every.tick().await;
+        // A renewal that a pause freezes looks like a lapse at the wake.
+        // A lapse past its cap does not hold.
+        let _pass = pass_holds(lapse.as_ref()).then(littleguy_core::sprite_hold::busy_soon);
         let Some(ownership) = fleet.ownership().cloned() else {
             return;
         };
@@ -733,15 +808,22 @@ async fn watch_epoch(
             .map(|(_, epoch)| epoch.get());
         match watch_slot(live, held, opened) {
             SlotWatch::Serving => {
-                if reopen_closed(&fleet, &key, &open).await && lapsed {
+                if reopen_closed(&fleet, &key, &open).await && lapse.is_some() {
                     tracing::info!(tenant = %key, "the host renewed its lapsed lease and serves on");
                 }
-                lapsed = false;
+                lapse = None;
             }
             SlotWatch::Lapsed => {
-                if !lapsed {
-                    tracing::warn!(tenant = %key, "the local lease of the tenant ran out; the host renews it now");
-                    lapsed = true;
+                match lapse.as_mut() {
+                    None => {
+                        tracing::warn!(tenant = %key, "the local lease of the tenant ran out; the host renews it now");
+                        lapse = Some(LapseHold::start(Instant::now()));
+                    }
+                    Some(renewing) => {
+                        if renewing.poll(Instant::now()) {
+                            tracing::warn!(tenant = %key, "zerg has not renewed the lease in two minutes; the Sprite may pause, and the next wake tries again");
+                        }
+                    }
                 }
                 let report = ownership.refresh().await;
                 if let Some((_, error)) = report.failed.first() {
@@ -783,6 +865,62 @@ async fn reopen_closed(fleet: &DatabaseFleet, key: &FleetDbKey, open: &Mutex<Ope
     }
 }
 
+/// What a ship that checkpointed did, for the log and the slow page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShipKind {
+    /// The ship folded the WAL into the file and truncated it.
+    Checkpoint,
+    /// The ship checkpointed, then uploaded a new base snapshot.
+    Snapshot,
+}
+
+/// What `report` did to the runtime file, when it checkpointed.
+const fn ship_kind(report: &TickReport) -> Option<ShipKind> {
+    if report.snapshot_taken {
+        Some(ShipKind::Snapshot)
+    } else if report.checkpointed {
+        Some(ShipKind::Checkpoint)
+    } else {
+        None
+    }
+}
+
+/// Records a ship of the runtime that took `took`, when it checkpointed
+/// (ADR `a-busy-runtime-drives-again`).
+///
+/// A checkpoint holds the write lock of the runtime file. The engine waits
+/// 5 s for that lock, and its drive fails after that. The replicator does
+/// not time its checkpoint alone, so the time of the whole ship stands in
+/// for it. It is an upper bound: the upload of a ship holds no lock. Each
+/// such ship goes in the log. One that the profiler counts as slow goes on
+/// the slow page too, beside the busy drives of the engine.
+fn note_ship(owner: &OwnerName, report: &TickReport, took: Duration) {
+    let Some(kind) = ship_kind(report) else {
+        return;
+    };
+    let what = match kind {
+        ShipKind::Checkpoint => "checkpoint",
+        ShipKind::Snapshot => "checkpoint and snapshot",
+    };
+    tracing::info!(
+        %owner,
+        ship = what,
+        took_ms = took.as_millis(),
+        bytes = report.bytes,
+        pending_bytes = report.pending_bytes,
+        "the runtime ship checkpointed the WAL"
+    );
+    let profiler = littleguy_stores::sql_profile::global();
+    if took >= profiler.slow() {
+        profiler.note(
+            littleguy_stores::sql_profile::DbName::Runtime,
+            littleguy_stores::sql_profile::SlowKind::Checkpoint,
+            took,
+            Some(format!("replicator {what}")),
+        );
+    }
+}
+
 /// Ships one runtime every `interval` until `stop`, then ships what is
 /// left. A newer epoch at the replica raises `fence`.
 fn ship_runtime_loop(
@@ -793,9 +931,14 @@ fn ship_runtime_loop(
     owner: &OwnerName,
 ) {
     while !stop.load(Ordering::Acquire) {
-        if let Err(error) = replicator.tick() {
-            tracing::warn!(%owner, %error, "the runtime did not ship");
+        // A pause in the middle of a ship cuts its upload (issue #289).
+        let shipping = littleguy_core::sprite_hold::busy_soon();
+        let started = Instant::now();
+        match replicator.tick() {
+            Ok(report) => note_ship(owner, &report, started.elapsed()),
+            Err(error) => tracing::warn!(%owner, %error, "the runtime did not ship"),
         }
+        drop(shipping);
         if let Some(newest) = replicator.fenced_by() {
             fence.raise(format!(
                 "epoch {newest} took the runtime replica of {owner}"
@@ -810,10 +953,16 @@ fn ship_runtime_loop(
     }
     // The final ship: one segment a tick, until the WAL is caught up.
     let deadline = std::time::Instant::now() + FINAL_FLUSH;
+    let _shipping = littleguy_core::sprite_hold::busy_soon();
     loop {
+        let started = Instant::now();
         match replicator.tick() {
-            Ok(report) if report.segments == 0 && report.pending_bytes == 0 => return,
-            Ok(_) => {}
+            Ok(report) => {
+                note_ship(owner, &report, started.elapsed());
+                if report.segments == 0 && report.pending_bytes == 0 {
+                    return;
+                }
+            }
             Err(error) => tracing::warn!(%owner, %error, "the last runtime frames did not ship"),
         }
         if replicator.fenced_by().is_some() || std::time::Instant::now() >= deadline {

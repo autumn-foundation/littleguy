@@ -58,3 +58,7 @@ that serves the owner's words from one that does not.
 - A reviewer that approves a harmful call lets it run. Code in a run still
   cannot act as the owner (ADR 0032), and `network = false` keeps it from
   sending data out.
+
+Amended 2026-12-10: the brief writes the owner's words before the call,
+so a provider that caches a prefix by itself matches them across reviews
+(ADR `requests-stick-to-a-warm-cache`).

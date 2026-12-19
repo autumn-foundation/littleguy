@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use autumn_harvest_agent::{
-    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ErrorKind,
+    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ErrorKind, TokenUsage,
 };
 use littleguy_core::batch_wait::{self, BatchBook, Booked, Next, Outcome, Status};
 use serde_json::{Value, json};
@@ -42,7 +42,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use crate::http::{error_kind, read_body};
-use crate::openai::{OpenAiModel, Provider, parse_response};
+use crate::openai::{OpenAiModel, Provider};
 
 /// The endpoint of each batched request.
 const ENDPOINT: &str = "/v1/chat/completions";
@@ -524,9 +524,9 @@ impl BatchModel {
                 self.failed(batch_id, &failure);
                 (Status::Failed, None)
             }
-            Polled::Done(answer) => {
+            Polled::Done(body) => {
                 self.forget_refusal();
-                (Status::Done, Some(answer))
+                (Status::Done, Some(self.live.finish(&body)))
             }
         }
     }
@@ -566,11 +566,16 @@ impl BatchModel {
     /// Sends a batch of one request. Returns its id, or why it did not go.
     async fn submit(&self, body: &Value, key: &str) -> Result<String, Refusal> {
         let batch = self.batch_body(body, key);
-        let response = self
+        // A submit is not repeatable: a lost answer can hide a batch that
+        // OpenRouter made, and a second send would pay for it twice.
+        let call = self
             .live
             .call(reqwest::Method::POST, &self.live.url("batches"))
-            .json(&batch)
-            .send()
+            .map_err(|e| Refusal::passing(format!("the batch did not go out: {e}")))?
+            .json(&batch);
+        let response = self
+            .live
+            .dispatch(call, false)
             .await
             .map_err(|e| Refusal::passing(format!("the batch did not go out: {e}")))?;
         let status = response.status().as_u16();
@@ -626,10 +631,10 @@ impl BatchModel {
 
     /// The JSON at `url`.
     async fn get(&self, url: &str) -> Result<Value, AgentError> {
+        let call = self.live.call(reqwest::Method::GET, url)?;
         let response = self
             .live
-            .call(reqwest::Method::GET, url)
-            .send()
+            .dispatch(call, true)
             .await
             .map_err(|e| AgentError::new(ErrorKind::Transport, format!("poll failed: {e}")))?;
         let status = response.status().as_u16();
@@ -696,8 +701,9 @@ enum Polled {
     Pending,
     /// The batch failed, or its request failed.
     Failed(Failure),
-    /// The answer of the request, or why it does not parse.
-    Done(Result<ChatResponse, AgentError>),
+    /// The response body of the request. It holds the answer and the cost
+    /// that OpenRouter reports.
+    Done(Value),
 }
 
 /// Why a batch or its request failed.
@@ -860,7 +866,7 @@ fn read_results(results: &Value, key: &str) -> Polled {
         let text = format!("the upstream vendor failed: {}", error_text(&body["error"]));
         return Polled::Failed(Failure::of_request(text, body["error"]["code"].as_u64()));
     }
-    Polled::Done(parse_response(body))
+    Polled::Done(body.clone())
 }
 
 /// The wall clock in epoch milliseconds.
@@ -898,11 +904,18 @@ impl AgentModel for BatchModel {
     fn model_id(&self) -> Option<&str> {
         Some(&self.id)
     }
+
+    /// The cost that OpenRouter reported for the call with `usage`, by
+    /// batch or live. Both keep it in the live model.
+    fn cost_usd_micros(&self, usage: &TokenUsage) -> Option<u64> {
+        self.live.cost_usd_micros(usage)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::openai::parse_response;
     use autumn_harvest_agent::ChatMessage;
 
     #[test]
@@ -918,10 +931,10 @@ mod tests {
                 }}, "error": null},
             ],
         });
-        let Polled::Done(Ok(answer)) = read_batch(&batch, &key) else {
+        let Polled::Done(body) = read_batch(&batch, &key) else {
             panic!("no answer");
         };
-        assert_eq!(answer.usage.input_tokens, 3);
+        assert_eq!(parse_response(&body).unwrap().usage.input_tokens, 3);
     }
 
     #[test]

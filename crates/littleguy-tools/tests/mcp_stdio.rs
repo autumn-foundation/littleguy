@@ -64,13 +64,10 @@ async fn call(tools: &McpTools, name: &str, input: serde_json::Value) -> Result<
         .iter()
         .find(|t| t.name() == name)
         .ok_or_else(|| format!("no tool {name}"))?;
-    let ctx = autumn_harvest_agent::ToolContext {
-        run_id: autumn_harvest_agent::RunId::new("run-1"),
-        call_id: String::from("call-1"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    };
+    let ctx = autumn_harvest_agent::ToolContext::new(
+        autumn_harvest_agent::RunId::new("run-1"),
+        String::from("call-1"),
+    );
     let out = tool.execute(input, &ctx).await.map_err(|e| e.to_string())?;
     out.as_str()
         .map(str::to_owned)
@@ -90,13 +87,13 @@ async fn a_child_server_gives_its_tools_and_only_the_named_variables() -> Outcom
     check(
         names
             == [
-                "kid__echo",
-                "kid__fail",
-                "kid__env",
-                "kid__structured",
-                "kid__picture",
                 "kid__count",
+                "kid__echo",
+                "kid__env",
+                "kid__fail",
                 "kid__has_space",
+                "kid__picture",
+                "kid__structured",
             ],
         "the tool names differ",
     )?;

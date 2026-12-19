@@ -37,7 +37,7 @@ pub(super) fn add(text: &str) -> MemoryOp {
     }
 }
 
-fn replace(old: &str, text: &str) -> MemoryOp {
+pub(super) fn replace(old: &str, text: &str) -> MemoryOp {
     MemoryOp::Replace {
         block: String::from("memory"),
         old: String::from(old),
@@ -83,6 +83,7 @@ pub(super) fn recall(query: &str, kinds: Vec<RecallKind>) -> Recall {
         limit: 5,
         kinds,
         window: Window::Ever,
+        expand: true,
     }
 }
 
@@ -372,6 +373,76 @@ async fn a_recall_with_no_time_finds_a_removed_fact() {
     assert_eq!(hits[0].text, "my allergy is penicillin");
     assert_eq!(hits[0].block.as_deref(), Some("memory"));
     assert!(!hits[0].current, "the remove ended it");
+}
+
+/// Issue 130: a recall does not fill its limit with hits that share no
+/// meaning with the query.
+#[tokio::test]
+async fn a_recall_keeps_out_a_hit_with_no_likeness() {
+    let unlike = "the car is blue";
+    let hashing = HashingEmbedder::new(64);
+    let likeness = littleguy_core::embed::cosine(&hashing.vector("tea"), &hashing.vector(unlike));
+    assert!(
+        likeness.abs() < f32::EPSILON,
+        "the setup needs no shared slot"
+    );
+    let store = store().await;
+    for (n, text) in ["Mark drinks green tea", unlike].into_iter().enumerate() {
+        store
+            .apply(&scope(), add(text), &EditKey::new(format!("k{n}")))
+            .await
+            .unwrap();
+    }
+    let hits = store
+        .recall(&recall("tea", vec![RecallKind::Fact]))
+        .await
+        .unwrap();
+    let texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
+    assert_eq!(texts, vec!["Mark drinks green tea"]);
+    assert!(hits.iter().all(|hit| hit.score > 0.0), "{hits:?}");
+    // A query that shares no slot with any fact finds nothing.
+    for text in ["Mark drinks green tea", unlike] {
+        let likeness =
+            littleguy_core::embed::cosine(&hashing.vector("zebra"), &hashing.vector(text));
+        assert!(likeness <= 0.0, "the setup needs no likeness to {text}");
+    }
+    let none = store
+        .recall(&recall("zebra", vec![RecallKind::Fact]))
+        .await
+        .unwrap();
+    assert_eq!(none, Vec::new());
+}
+
+/// Issue 130: a hit of another scope does not end the search. The search
+/// asks for more until it finds the fact of the own scope.
+#[tokio::test]
+async fn a_recall_searches_past_the_hits_of_another_scope() {
+    let store = store().await;
+    let other = MemoryScope::new("agent:assistant/ana");
+    for n in 0..40 {
+        store
+            .apply(
+                &other,
+                add(&format!("tea tea {n}")),
+                &EditKey::new(format!("a{n}")),
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .apply(
+            &scope(),
+            add("Mark once had tea in a long and quiet morning"),
+            &EditKey::new("m"),
+        )
+        .await
+        .unwrap();
+    let hits = store
+        .recall(&recall("tea", vec![RecallKind::Fact]))
+        .await
+        .unwrap();
+    let texts: Vec<&str> = hits.iter().map(|hit| hit.text.as_str()).collect();
+    assert_eq!(texts, vec!["Mark once had tea in a long and quiet morning"]);
 }
 
 /// A search for now keeps the removed fact out.
@@ -734,6 +805,93 @@ async fn the_rows_of_memory_db_move_in_once() {
     assert_eq!(hits.len(), 2);
 }
 
+/// Issue 130: the digest sees each memory row, and no other row.
+#[tokio::test]
+async fn the_digest_of_memory_db_follows_its_memory_rows_only() {
+    use crate::tests::now as ready;
+    let sqlite = crate::SqliteStores::open_in_memory().unwrap();
+    let empty = sqlite.memory_digest().unwrap();
+    assert_eq!(empty, crate::EMPTY_MEMORY_DIGEST);
+    sqlite.mark_sent("brief:1").unwrap();
+    assert_eq!(
+        sqlite.memory_digest().unwrap(),
+        empty,
+        "a row of another table does not count"
+    );
+    ready(sqlite.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    let tea = sqlite.memory_digest().unwrap();
+    assert_ne!(tea, empty);
+    assert_eq!(sqlite.memory_digest().unwrap(), tea, "the digest is stable");
+    ready(sqlite.append(
+        &log_scope(),
+        &EditKey::new("a1"),
+        episode("e1", "tea talk"),
+        10,
+    ))
+    .unwrap();
+    let logged = sqlite.memory_digest().unwrap();
+    assert_ne!(logged, tea);
+    ready(EpisodeStore::clear(
+        &sqlite,
+        &log_scope(),
+        &EditKey::new("c1"),
+    ))
+    .unwrap();
+    assert_ne!(sqlite.memory_digest().unwrap(), logged);
+
+    // Another file with the same rows has the same digest.
+    let other = crate::SqliteStores::open_in_memory().unwrap();
+    ready(other.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    assert_eq!(other.memory_digest().unwrap(), tea);
+}
+
+/// Issue 130: a new block size changes no digest. Each start and reload
+/// sets the sizes in `memory.db`, also on AletheiaDB.
+#[test]
+fn a_new_block_size_changes_no_digest() {
+    use crate::tests::now as ready;
+    let sqlite = crate::SqliteStores::open_in_memory().unwrap();
+    ready(sqlite.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    let before = sqlite.memory_digest().unwrap();
+    sqlite
+        .set_limits(&[("memory", 12_345), ("user", 999)])
+        .unwrap();
+    assert_eq!(sqlite.memory_digest().unwrap(), before);
+}
+
+/// Issue 130: the digest does not depend on the order of the writes, and
+/// a failed edit counts.
+#[test]
+fn the_digest_follows_the_rows_and_not_their_order() {
+    use crate::tests::now as ready;
+    let other = MemoryScope::new("agent:assistant/ana");
+    let first = crate::SqliteStores::open_in_memory().unwrap();
+    ready(first.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    ready(first.apply(&other, add("cake"), &EditKey::new("k2"))).unwrap();
+    let second = crate::SqliteStores::open_in_memory().unwrap();
+    ready(second.apply(&other, add("cake"), &EditKey::new("k2"))).unwrap();
+    ready(second.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    let digest = first.memory_digest().unwrap();
+    assert_eq!(second.memory_digest().unwrap(), digest);
+    ready(first.apply(&scope(), remove("pie"), &EditKey::new("k3"))).unwrap_err();
+    assert_ne!(
+        first.memory_digest().unwrap(),
+        digest,
+        "a failed edit counts"
+    );
+}
+
+/// Issue 130: the store keeps the last digest that it gets.
+#[tokio::test]
+async fn the_store_keeps_the_digest_of_the_move() {
+    let store = store().await;
+    assert_eq!(store.moved_digest().await.unwrap(), None);
+    store.set_moved_digest("abc").await.unwrap();
+    assert_eq!(store.moved_digest().await.unwrap().as_deref(), Some("abc"));
+    store.set_moved_digest("def").await.unwrap();
+    assert_eq!(store.moved_digest().await.unwrap().as_deref(), Some("def"));
+}
+
 #[tokio::test]
 async fn a_start_with_no_memory_db_records_the_move() {
     let store = store().await;
@@ -943,6 +1101,110 @@ proptest! {
     }
 }
 
+/// The log that the store keeps from its last write, checked against a
+/// fresh read of the store. `None` when it keeps none.
+async fn written_matches_the_store(store: &AletheiaStores) -> Option<String> {
+    let writer = store.writer.lock().await;
+    let written = writer.as_ref()?;
+    let scope = written.scope.clone();
+    let read = store.read_log(&scope).await.unwrap();
+    assert_eq!(
+        written.stored, read,
+        "the kept log of {scope} is the stored log"
+    );
+    assert_eq!(
+        Parts::of(&written.log).unwrap(),
+        read.parts,
+        "the kept episode log of {scope} makes the stored parts"
+    );
+    drop(writer);
+    Some(scope)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// The log that a change keeps for the next change is always the log
+    /// that a read of the store gives, across two scopes, evictions, marks,
+    /// clears and episodes that come back.
+    #[test]
+    fn the_kept_log_is_the_stored_log(
+        steps in prop::collection::vec((log_step(), any::<bool>()), 1..30),
+    ) {
+        runtime().block_on(async {
+            let ours = store().await;
+            let engine = InMemoryEpisodeStore::default();
+            for (step, other) in steps {
+                let here = if other { MemoryScope::new("other") } else { scope() };
+                match step {
+                    LogStep::Append { key, id, max } => {
+                        let key = EditKey::new(format!("a{key}"));
+                        let item = episode(&format!("e{id}"), &format!("answer {id}"));
+                        let a = ours.append(&here, &key, item.clone(), max).await.unwrap();
+                        let b = engine.append(&here, &key, item, max).await.unwrap();
+                        prop_assert_eq!(a, b);
+                    }
+                    LogStep::Mark { key, generation, ids, dropped, fact } => {
+                        let mark = PassMark {
+                            key: EditKey::new(format!("p{key}")),
+                            generation,
+                            episodes: ids.iter().map(|id| format!("e{id}")).collect(),
+                            dropped,
+                            facts: vec![format!("fact {fact}")],
+                        };
+                        let a = ours.mark(&here, mark.clone()).await.unwrap();
+                        let b = engine.mark(&here, mark).await.unwrap();
+                        prop_assert_eq!(a, b);
+                    }
+                    LogStep::Clear { key } => {
+                        let key = EditKey::new(format!("c{key}"));
+                        let a = EpisodeStore::clear(&ours, &here, &key).await.unwrap();
+                        let b = EpisodeStore::clear(&engine, &here, &key).await.unwrap();
+                        prop_assert_eq!(a, b);
+                    }
+                }
+                written_matches_the_store(&ours).await;
+                for each in [scope(), MemoryScope::new("other")] {
+                    prop_assert_eq!(
+                        EpisodeStore::load(&ours, &each).await.unwrap(),
+                        EpisodeStore::load(&engine, &each).await.unwrap()
+                    );
+                }
+            }
+            Ok(())
+        })?;
+    }
+}
+
+#[tokio::test]
+async fn an_append_keeps_the_log_for_the_next_append() {
+    let store = store().await;
+    for n in 0..3 {
+        store
+            .append(
+                &scope(),
+                &EditKey::new(format!("a{n}")),
+                episode(&format!("e{n}"), "op"),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            written_matches_the_store(&store).await.as_deref(),
+            Some(scope().as_str()),
+            "append {n} keeps its log"
+        );
+    }
+    EpisodeStore::clear(&store, &scope(), &EditKey::new("c1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        written_matches_the_store(&store).await,
+        None,
+        "a clear forgets the kept log"
+    );
+}
+
 #[tokio::test]
 async fn a_long_log_never_fills_the_versions_of_a_node() {
     // AletheiaDB keeps at most 1 000 versions of one node, so the log node
@@ -961,4 +1223,108 @@ async fn a_long_log_never_fills_the_versions_of_a_node() {
     }
     let log = EpisodeStore::load(&store, &scope()).await.unwrap();
     assert_eq!(log.len(), 50);
+}
+
+/// The messages of `error` and each source below it, as `{:#}` of an
+/// `anyhow::Error` joins them.
+fn chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut next = error.source();
+    while let Some(cause) = next {
+        text = format!("{text}: {cause}");
+        next = cause.source();
+    }
+    text
+}
+
+/// Issue 130: an open error prints its cause once in a chain.
+#[test]
+fn an_open_error_prints_its_cause_once() {
+    use autumn_harvest_agent::ErrorKind;
+    let decode = super::OpenError::from(AgentError::new(ErrorKind::Decode, "eight dimensions"));
+    assert_eq!(chain(&decode), "[Decode] eight dimensions");
+    let io = super::OpenError::from(std::io::Error::other("disk full"));
+    assert_eq!(
+        chain(&io),
+        "the lock file of the memory directory does not open: disk full"
+    );
+    let moved = super::OpenError::from(super::reembed::MoveError::from(std::io::Error::other(
+        "disk full",
+    )));
+    assert_eq!(chain(&moved), "the memory move failed on disk: disk full");
+    let journal = super::reembed::MoveError::from(serde_json::from_str::<u8>("x").unwrap_err());
+    assert_eq!(chain(&journal), journal.to_string());
+    let db = super::reembed::MoveError::from(AletheiaDbError::InvalidInput("bad".into()));
+    assert_eq!(chain(&db), db.to_string());
+    let store = crate::StoreError::from(rusqlite::Error::InvalidQuery);
+    assert_eq!(chain(&store), store.to_string());
+    assert!(store.to_string().starts_with("the memory store failed: "));
+}
+
+/// ADR `memory-is-an-entity-graph`: a build without the entity graph
+/// writes episodes with no mention. So its open resets the mention marker,
+/// and the next build with the graph links those episodes.
+#[cfg(not(feature = "entity-graph"))]
+#[tokio::test]
+async fn a_build_without_the_entity_graph_resets_the_mention_marker() {
+    use graph::{ENTITIES, META, find_one, int};
+
+    async fn marker(store: &AletheiaStores) -> i64 {
+        store
+            .db
+            .read(|tx| Ok(find_one(tx, META, "kind", META)?.map_or(-1, |m| int(&m, ENTITIES))))
+            .await
+            .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    {
+        let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+            .await
+            .unwrap();
+        // A build with the entity graph recorded the mention layout.
+        store
+            .db
+            .write(|tx| {
+                let meta = find_one(tx, META, "kind", META)?.unwrap();
+                put_version(
+                    tx,
+                    META,
+                    "",
+                    Some(&meta),
+                    vec![(ENTITIES, Value::from(1))],
+                    now()?,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(marker(&store).await, 1);
+    }
+    let store = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap();
+    assert_eq!(marker(&store).await, 0);
+}
+
+/// ADR `memory-is-an-entity-graph`: a store that links no mention resets
+/// the mention marker. A store that links them keeps it.
+#[tokio::test]
+async fn a_store_that_links_no_mentions_resets_the_marker() {
+    use graph::{ENTITIES, META, find_one, int};
+
+    async fn marker(store: &AletheiaStores) -> i64 {
+        store
+            .db
+            .read(|tx| Ok(find_one(tx, META, "kind", META)?.map_or(-1, |m| int(&m, ENTITIES))))
+            .await
+            .unwrap()
+    }
+
+    let store = store().await;
+    store.db.write(|tx| set_marker(tx, 1)).await.unwrap();
+    store.mark_mentions(true).await.unwrap();
+    assert_eq!(marker(&store).await, 1);
+    store.mark_mentions(false).await.unwrap();
+    assert_eq!(marker(&store).await, 0);
 }

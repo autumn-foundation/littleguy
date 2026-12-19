@@ -12,7 +12,9 @@ moves into the tenant database
 ([ADR 0052](0052-san-mateo-in-the-tenant-database.md)). Amended
 2026-12-08: the section and the feature are `durability`
 ([ADR durability](durability.md)). The files and the replica keys keep
-their names.
+their names. Amended 2026-12-15: the calls of the stores on the tenant
+file no longer wait for each other
+([ADR sql-profiling](sql-profiling.md)).
 
 ## Context
 
@@ -64,6 +66,8 @@ overlay log can now follow the rules.
   it before the call returns. The connection of the replicator holds the
   WAL open, so no close of the stores is the last one. A test proves that
   the WAL keeps its frames over 1,200 writes.
+  The calls do not wait for each other (amended 2026-12-15). The locks
+  of the file keep them apart, and each read takes one snapshot.
 - **The first start moves `memory.db`.** When the tenant database holds no
   row of the stores, the daemon copies each table of `memory.db` into it in
   one transaction. The old file then takes the name `memory.db.imported`,

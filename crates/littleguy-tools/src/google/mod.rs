@@ -575,6 +575,15 @@ impl Tool for GoogleTool {
         }
     }
 
+    /// A search or a read changes nothing, so a repeat changes nothing
+    /// (issue #474). A draft, an event or a mail can land twice.
+    fn idempotent(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::MailSearch | Kind::MailRead | Kind::CalendarEvents
+        )
+    }
+
     fn labels(&self) -> &[String] {
         &self.labels
     }

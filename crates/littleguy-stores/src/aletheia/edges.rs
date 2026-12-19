@@ -34,7 +34,7 @@ use autumn_plugin_aletheiadb::{AletheiaDbError, AletheiaTime, NodeView, ReadTx, 
 use serde_json::{Map, Value};
 
 use super::graph::{
-    EDGES, EPISODE, FACT, FROM, GOAL, IDEA, META, NEXT, NOTE, REPLACES, Reads, SCRIPT, SKILL,
+    EDGES, EPISODE, FACT, FROM, GOAL, IDEA, META, NEXT, NOTE, REPLACES, Reads, SCRIPT, SKILL, TOOL,
     find_one, int, text,
 };
 use super::{AletheiaStores, agent, now, now_ms, put_version};
@@ -48,7 +48,7 @@ const EDGES_ENDED: &str = "edges_ended_ms";
 pub const EDGES_VERSION: i64 = 1;
 
 /// The labels whose new version records the old one in `replaces`.
-pub const VERSIONED: [&str; 6] = [FACT, NOTE, IDEA, GOAL, SKILL, SCRIPT];
+pub const VERSIONED: [&str; 7] = [FACT, NOTE, IDEA, GOAL, SKILL, SCRIPT, TOOL];
 
 /// The most edges that one write of the backfill or of a clear holds. A
 /// transaction holds at most 50 000 operations.
@@ -94,7 +94,7 @@ pub fn retract(tx: &mut WriteTx<'_>, ids: &[u64], at: AletheiaTime) -> Result<()
 /// edge version an id that a retract holds already. Then its counters of
 /// the edge versions disagree. A node version after the retract moves the
 /// next id past it.
-fn touch_meta(tx: &mut WriteTx<'_>) -> Result<(), AletheiaDbError> {
+pub(super) fn touch_meta(tx: &mut WriteTx<'_>) -> Result<(), AletheiaDbError> {
     if let Some(meta) = find_one(tx, META, "kind", META)? {
         put_meta(tx, &meta, vec![(EDGES_ENDED, Value::from(now_ms()))])?;
     }
@@ -136,10 +136,10 @@ pub fn last_episode(tx: &impl Reads, scope: &str) -> Result<Option<u64>, Alethei
 
 /// One read of the backfill: it reads the nodes of one page and adds what
 /// it finds.
-type PageRead<T> = fn(&ReadTx<'_>, &[u64], &mut Vec<T>) -> Result<(), AletheiaDbError>;
+pub(super) type PageRead<T> = fn(&ReadTx<'_>, &[u64], &mut Vec<T>) -> Result<(), AletheiaDbError>;
 
 /// Runs `read` on each page of `ids`, one read transaction per page.
-async fn paged<T: Send + 'static>(
+pub(super) async fn paged<T: Send + 'static>(
     store: &AletheiaStores,
     ids: &[u64],
     read: PageRead<T>,

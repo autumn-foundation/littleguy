@@ -3,8 +3,13 @@
 //! `sweep` runs in the engine, and `web_fetch` returns its window to one
 //! op. Neither keeps what it read. So after each op the daemon reads the
 //! transcript: each answered row of a `sweep` call and the first window of
-//! each `web_fetch` call. [`AletheiaStores::keep_research`] keys each one by
-//! its tool call id, so handing the whole window over again writes nothing.
+//! each `web_fetch` call. The key of each item holds its tool call id and a
+//! digest of its content ([`AletheiaStores::keep_research`]). So when the
+//! daemon gives the window again, the store writes nothing.
+//!
+//! A provider can use one call id again (issue #149). So each call gets the
+//! result of its own round ([`crate::tool_pairs`]), not the last result of
+//! its id.
 //!
 //! A sweep result has one paragraph for each answered item, and each one
 //! starts with `<label>: `. An answer can hold a blank line. So a paragraph
@@ -15,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use autumn_harvest_agent::memory::MemoryScope;
-use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart, SWEEP_TOOL, SweepToolResult};
+use autumn_harvest_agent::{ChatMessage, SWEEP_TOOL, SweepToolResult};
 use littleguy_stores::aletheia::{AletheiaStores, Learned};
 use serde_json::Value;
 
@@ -34,42 +39,15 @@ pub fn research_scope(owner: &str) -> MemoryScope {
 /// Each finding and page in `transcript`, in call order.
 #[must_use]
 pub fn learned(transcript: &[ChatMessage]) -> Vec<Learned> {
-    let results: HashMap<&str, &str> = transcript
-        .iter()
-        .flat_map(|message| &message.content)
-        .filter_map(|part| match part {
-            ContentPart::ToolResult {
-                tool_call_id,
-                content,
-            } => Some((tool_call_id.as_str(), content.as_str())),
-            _ => None,
-        })
-        .collect();
     let mut found = Vec::new();
-    for message in transcript
-        .iter()
-        .filter(|message| message.role == ChatRole::Assistant)
-    {
-        for part in &message.content {
-            let ContentPart::ToolCall {
-                id,
-                name,
-                arguments,
-            } = part
-            else {
-                continue;
-            };
-            let Some(result) = results
-                .get(id.as_str())
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            else {
-                continue;
-            };
-            match name.as_str() {
-                FETCH_TOOL => found.extend(page(id, arguments, &result)),
-                SWEEP_TOOL => found.extend(findings(id, arguments, result)),
-                _ => {}
-            }
+    for call in crate::tool_pairs::Pairs::of(transcript).calls() {
+        let Some(Ok(result)) = call.result.map(serde_json::from_str::<Value>) else {
+            continue;
+        };
+        match call.name {
+            FETCH_TOOL => found.extend(page(call.id, call.arguments, &result)),
+            SWEEP_TOOL => found.extend(findings(call.id, call.arguments, result)),
+            _ => {}
         }
     }
     found
@@ -120,7 +98,9 @@ fn findings(call: &str, arguments: &Value, result: Value) -> Vec<Learned> {
             label: label.to_owned(),
             source: sources.get(label).copied().unwrap_or_default().to_owned(),
             instruction: instruction.to_owned(),
+            quote: littleguy_core::quote::split(&answer).quote,
             answer,
+            sweep: result.text.clone(),
         })
         .collect()
 }
@@ -150,25 +130,43 @@ fn answers<'a>(text: &str, labels: &[&'a str]) -> Vec<(&'a str, String)> {
 }
 
 /// Keeps the research of `transcript` in `stores`, in the background. A
-/// failure only logs: the next op hands the window over again.
-pub fn keep(stores: &Arc<AletheiaStores>, owner: &str, transcript: &[ChatMessage]) {
+/// failure only logs: the next op hands the window over again. With
+/// `judge`, the support pass then grades each new finding (ADR
+/// `a-finding-quotes-its-source`), in the same task, so it reads what the
+/// keep wrote.
+pub fn keep(
+    stores: &Arc<AletheiaStores>,
+    owner: &str,
+    transcript: &[ChatMessage],
+    judge: Option<Arc<dyn autumn_harvest_agent::AgentModel>>,
+) {
     let found = learned(transcript);
     if found.is_empty() {
         return;
     }
     let stores = Arc::clone(stores);
     let scope = research_scope(owner);
-    tokio::spawn(async move {
+    crate::sprite_task::spawn(async move {
         match stores.keep_research(&scope, found).await {
             Ok(0) => {}
             Ok(count) => tracing::debug!(count, "kept research from the transcript"),
-            Err(error) => tracing::warn!(%error, "the research waits for the next op"),
+            Err(error) => {
+                tracing::warn!(%error, "the research waits for the next op");
+                return;
+            }
         }
+        #[cfg(feature = "research")]
+        if let Some(judge) = judge {
+            crate::support::pass(&stores, &scope, judge.as_ref()).await;
+        }
+        #[cfg(not(feature = "research"))]
+        drop(judge);
     });
 }
 
 #[cfg(test)]
 mod tests {
+    use autumn_harvest_agent::{ChatRole, ContentPart};
     use serde_json::json;
 
     use super::*;
@@ -216,6 +214,7 @@ mod tests {
 
     #[test]
     fn a_sweep_gives_one_finding_per_answered_row() {
+        const TEXT: &str = "cove: Noon.\n\nIt floods on spring tides.\n\nbay: Two in the afternoon.\n\npier: A guess.";
         let transcript = vec![
             call(
                 "s1",
@@ -231,10 +230,7 @@ mod tests {
             ),
             result(
                 "s1",
-                &sweep_result(
-                    "cove: Noon.\n\nIt floods on spring tides.\n\nbay: Two in the afternoon.\n\npier: A guess.",
-                    &[("cove", true), ("bay", true), ("pier", false)],
-                ),
+                &sweep_result(TEXT, &[("cove", true), ("bay", true), ("pier", false)]),
             ),
         ];
         let found = learned(&transcript);
@@ -247,6 +243,8 @@ mod tests {
                     source: "https://tides.example/cove".into(),
                     instruction: "When is high tide?".into(),
                     answer: "Noon.\n\nIt floods on spring tides.".into(),
+                    quote: None,
+                    sweep: TEXT.into(),
                 },
                 Learned::Finding {
                     call: "s1".into(),
@@ -254,9 +252,40 @@ mod tests {
                     source: "https://tides.example/bay".into(),
                     instruction: "When is high tide?".into(),
                     answer: "Two in the afternoon.".into(),
+                    quote: None,
+                    sweep: TEXT.into(),
                 },
             ]
         );
+    }
+
+    /// ADR `a-finding-quotes-its-source`: a row with `> ` lines keeps its
+    /// quote apart.
+    #[test]
+    fn a_finding_keeps_the_quote_of_its_row() {
+        let transcript = vec![
+            call(
+                "s1",
+                SWEEP_TOOL,
+                json!({
+                    "instruction": "When is high tide?",
+                    "items": [{"label": "cove", "source": "https://tides.example/cove"}]
+                }),
+            ),
+            result(
+                "s1",
+                &sweep_result(
+                    "cove: Noon.\n> High tide at the cove is at noon.",
+                    &[("cove", true)],
+                ),
+            ),
+        ];
+        let found = learned(&transcript);
+        let [Learned::Finding { quote, answer, .. }] = found.as_slice() else {
+            panic!("one finding: {found:?}");
+        };
+        assert_eq!(quote.as_deref(), Some("High tide at the cove is at noon."));
+        assert!(answer.starts_with("Noon."));
     }
 
     #[test]
@@ -297,6 +326,164 @@ mod tests {
             result("s1", &json!("not a sweep result")),
         ];
         assert_eq!(learned(&transcript), Vec::new());
+    }
+
+    /// A sweep call over one item, with the result that answers it.
+    fn one_sweep(id: &str, label: &str, source: &str, answer: &str) -> [ChatMessage; 2] {
+        [
+            call(
+                id,
+                SWEEP_TOOL,
+                json!({
+                    "instruction": format!("What about {label}?"),
+                    "items": [{"label": label, "source": source}],
+                }),
+            ),
+            result(
+                id,
+                &sweep_result(&format!("{label}: {answer}"), &[(label, true)]),
+            ),
+        ]
+    }
+
+    // Issue #149: a provider can use a call id again in a later round. Each
+    // call gets the result that follows it, not the last result of its id.
+    #[test]
+    fn a_reused_call_id_in_a_later_round_keeps_both_sweeps() {
+        let transcript: Vec<ChatMessage> = one_sweep("call_0", "tide", "the cove", "Noon.")
+            .into_iter()
+            .chain(one_sweep("call_0", "dentist", "Rua Augusta", "Silva."))
+            .collect();
+        let found = learned(&transcript);
+        let rows: Vec<(&str, &str, &str)> = found
+            .iter()
+            .map(|item| match item {
+                Learned::Finding {
+                    label,
+                    source,
+                    answer,
+                    ..
+                } => (label.as_str(), source.as_str(), answer.as_str()),
+                Learned::Page { .. } => panic!("no page: {found:?}"),
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("tide", "the cove", "Noon."),
+                ("dentist", "Rua Augusta", "Silva."),
+            ]
+        );
+    }
+
+    // Two calls of one round can share an id. The engine answers them in
+    // call order, so each result answers the oldest open call of its id.
+    #[test]
+    fn two_calls_of_one_round_with_one_id_keep_their_own_results() {
+        let [first_call, first_result] = one_sweep("call_0", "a", "one", "First.");
+        let [second_call, second_result] = one_sweep("call_0", "b", "two", "Second.");
+        let mut round = first_call;
+        round.content.extend(second_call.content);
+        let mut results = first_result;
+        results.content.extend(second_result.content);
+        let found = learned(&[round, results]);
+        let labels: Vec<&str> = found
+            .iter()
+            .filter_map(|item| match item {
+                Learned::Finding { label, .. } => Some(label.as_str()),
+                Learned::Page { .. } => None,
+            })
+            .collect();
+        assert_eq!(labels, ["a", "b"]);
+    }
+
+    // The engine answers each round before the next one. So a call that got
+    // no result stays without one, and a later call with its id gets its
+    // own result.
+    #[test]
+    fn a_call_with_no_result_takes_no_later_result() {
+        let [lost, _] = one_sweep("call_0", "tide", "the cove", "Noon.");
+        let later = one_sweep("call_0", "dentist", "Rua Augusta", "Silva.");
+        let transcript: Vec<ChatMessage> = std::iter::once(lost).chain(later).collect();
+        let found = learned(&transcript);
+        let [Learned::Finding { label, source, .. }] = found.as_slice() else {
+            panic!("one finding: {found:?}");
+        };
+        assert_eq!(
+            (label.as_str(), source.as_str()),
+            ("dentist", "Rua Augusta")
+        );
+    }
+
+    // Issue #149: two fetches with one call id give two pages.
+    #[test]
+    fn a_reused_call_id_keeps_both_pages() {
+        let fetch = |url: &str, text: &str| {
+            [
+                call("call_0", FETCH_TOOL, json!({"url": url})),
+                result("call_0", &json!({"url": url, "offset": 0, "text": text})),
+            ]
+        };
+        let transcript: Vec<ChatMessage> = fetch("https://a.example/", "Tides.")
+            .into_iter()
+            .chain(fetch("https://b.example/", "Teeth."))
+            .collect();
+        let urls: Vec<String> = learned(&transcript)
+            .into_iter()
+            .filter_map(|item| match item {
+                Learned::Page { url, text, .. } => Some(format!("{url} {text}")),
+                Learned::Finding { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            urls,
+            ["https://a.example/ Tides.", "https://b.example/ Teeth."]
+        );
+    }
+
+    // A result with no open call before it answers nothing.
+    #[test]
+    fn a_result_before_its_call_answers_nothing() {
+        let [call, result] = one_sweep("call_0", "a", "one", "First.");
+        assert_eq!(learned(&[result, call]), Vec::new());
+    }
+
+    proptest::proptest! {
+        /// In each round the assistant calls tools with ids from a small
+        /// pool, and the results follow in call order. Each call gets its
+        /// own result, so each sweep keeps its own row.
+        #[test]
+        fn each_call_keeps_its_own_result(
+            rounds in proptest::collection::vec(
+                proptest::collection::vec(0_u8..3, 1..4),
+                1..6,
+            ),
+        ) {
+            let mut transcript = Vec::new();
+            let mut expected = Vec::new();
+            for round in &rounds {
+                let mut calls = Vec::new();
+                let mut results = Vec::new();
+                for id in round {
+                    let label = format!("row{}", expected.len());
+                    let [call, result] =
+                        one_sweep(&format!("call_{id}"), &label, "src", &label);
+                    calls.extend(call.content);
+                    results.extend(result.content);
+                    expected.push(label);
+                }
+                transcript.push(ChatMessage { role: ChatRole::Assistant, content: calls });
+                transcript.push(ChatMessage { role: ChatRole::Tool, content: results });
+            }
+            let answers: Vec<String> = learned(&transcript)
+                .into_iter()
+                .filter_map(|item| match item {
+                    Learned::Finding { label, answer, .. } if label == answer => Some(label),
+                    _ => None,
+                })
+                .collect();
+            proptest::prop_assert_eq!(answers, expected);
+        }
     }
 
     #[test]

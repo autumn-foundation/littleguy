@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/littleguy",
+    "crates/littleguy-acp",
     "crates/littleguy-channels",
     "crates/littleguy-core",
     "crates/littleguy-models",
@@ -18,14 +19,15 @@ license = "Apache-2.0"
 repository = "https://github.com/autumn-foundation/littleguy"
 
 [workspace.dependencies]
+littleguy-acp = { version = "0.1.0", path = "crates/littleguy-acp" }
 littleguy-channels = { version = "0.1.0", path = "crates/littleguy-channels", default-features = false }
 littleguy-core = { version = "0.1.0", path = "crates/littleguy-core" }
 littleguy-models = { version = "0.1.0", path = "crates/littleguy-models", default-features = false }
 littleguy-stores = { version = "0.1.0", path = "crates/littleguy-stores" }
 littleguy-tools = { version = "0.1.0", path = "crates/littleguy-tools", default-features = false }
-autumn-harvest-agent = { version = "0.11.0", features = ["sqlite"] }
-autumn-harvest-sqlite = "0.11.0"
-autumn-plugin-aletheiadb = { version = "0.4.1", default-features = false }
+autumn-harvest-agent = { version = "0.12.0", features = ["sqlite"] }
+autumn-harvest-sqlite = "0.12.0"
+autumn-plugin-aletheiadb = { version = "0.5.0", default-features = false }
 anyhow = "1"
 clap = { version = "4.6", features = ["derive", "env"] }
 proptest = "1"
@@ -33,7 +35,7 @@ proptest = "1"
 gungraun = "0.20.1"
 rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "sync", "time", "signal"] }

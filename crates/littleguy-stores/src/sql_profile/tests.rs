@@ -1,6 +1,6 @@
 use std::panic::Location;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 
@@ -129,6 +129,57 @@ fn a_slow_statement_and_call_are_kept_with_their_site() {
             .iter()
             .any(|slow| slow.kind == SlowKind::Wait)
     );
+}
+
+#[test]
+fn a_noted_event_goes_on_the_slow_list_whatever_the_threshold() {
+    // The threshold is far above the event: the caller decided it is slow.
+    let (profiler, _conn) = profiled(Duration::from_secs(3_600));
+    let took = Duration::from_millis(5_004);
+    profiler.note(
+        DbName::Runtime,
+        SlowKind::Busy,
+        took,
+        Some(String::from("drive 1, WAL 4096 bytes")),
+    );
+    profiler.note(DbName::Runtime, SlowKind::Checkpoint, took, None);
+    let slow = profiler.snapshot().slow_list;
+    assert_eq!(slow.len(), 2);
+    // The newest comes first.
+    assert_eq!(slow[0].kind, SlowKind::Checkpoint);
+    assert_eq!(slow[0].site, None);
+    assert_eq!(slow[1].kind, SlowKind::Busy);
+    assert_eq!(slow[1].db, DbName::Runtime);
+    assert_eq!(slow[1].took, took);
+    assert_eq!(slow[1].site.as_deref(), Some("drive 1, WAL 4096 bytes"));
+}
+
+/// The count of busy drives only grows. A reset of the page and a full
+/// slow list do not change it, so a reader in a busy process can trust it.
+#[test]
+fn the_busy_count_survives_a_reset_and_a_full_slow_list() {
+    let profiler = Profiler::new(Duration::ZERO);
+    assert_eq!(profiler.busy_drives(), 0);
+    profiler.note(
+        DbName::Runtime,
+        SlowKind::Busy,
+        Duration::from_secs(5),
+        None,
+    );
+    profiler.note(DbName::Runtime, SlowKind::Checkpoint, Duration::ZERO, None);
+    assert_eq!(profiler.busy_drives(), 1, "only a busy note counts");
+    profiler.reset();
+    for _ in 0..=RECENT_SLOW {
+        profiler.note(DbName::Runtime, SlowKind::Call, Duration::ZERO, None);
+    }
+    assert!(
+        profiler
+            .snapshot()
+            .slow_list
+            .iter()
+            .all(|slow| slow.kind != SlowKind::Busy)
+    );
+    assert_eq!(profiler.busy_drives(), 1);
 }
 
 #[test]
@@ -350,4 +401,118 @@ fn two_statements_with_one_text_keep_their_own_counters() {
         }
     });
     assert_eq!(steps(&profiler), 2 * a + 2 * b);
+}
+
+mod pauses {
+    use std::time::{Duration, Instant};
+
+    use super::super::pause::{LATE, TICK, Watch};
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn steady_notes_record_no_pause() {
+        let t0 = Instant::now();
+        let mut watch = Watch::new(t0);
+        for n in 1..=20 {
+            watch.note(t0 + secs(n));
+        }
+        assert_eq!(watch.paused_within(t0, t0 + secs(20)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_late_note_records_the_pause_inside_a_call() {
+        let t0 = Instant::now();
+        let mut watch = Watch::new(t0);
+        // The process stops after the note at t0 and runs again at 600 s.
+        watch.note(t0 + secs(600));
+        // A call from 0.5 s to 600.2 s spent all but about a second paused.
+        let start = t0 + Duration::from_millis(500);
+        let end = t0 + Duration::from_millis(600_200);
+        assert_eq!(
+            watch.paused_within(start, end),
+            secs(600).saturating_sub(TICK)
+        );
+        // A call after the resume saw no pause.
+        assert_eq!(
+            watch.paused_within(t0 + secs(601), t0 + secs(602)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn a_call_that_ends_before_the_watch_wakes_sees_the_pause() {
+        let t0 = Instant::now();
+        let watch = Watch::new(t0);
+        // No note since t0, and the call ends 1,800 s later.
+        let paused = watch.paused_within(t0, t0 + secs(1_800));
+        assert_eq!(paused, secs(1_800).saturating_sub(TICK));
+    }
+
+    #[test]
+    fn a_short_delay_is_not_a_pause() {
+        let t0 = Instant::now();
+        let mut watch = Watch::new(t0);
+        watch.note(t0 + TICK + LATE);
+        assert_eq!(watch.paused_within(t0, t0 + TICK + LATE), Duration::ZERO);
+    }
+}
+
+#[test]
+fn a_slow_call_says_how_much_of_it_was_a_pause() {
+    let (profiler, _conn) = profiled(Duration::from_millis(50));
+    // The watch last noted the time 700 s ago, so the process stood still.
+    profiler.set_watch(pause::Watch::new(
+        Instant::now()
+            .checked_sub(Duration::from_secs(700))
+            .unwrap(),
+    ));
+    profiler.call(
+        DbName::OAuth,
+        here(),
+        Duration::ZERO,
+        Duration::from_secs(650),
+    );
+    let slow = profiler.snapshot().slow_list;
+    let call = slow
+        .iter()
+        .find(|slow| slow.kind == SlowKind::Call)
+        .unwrap();
+    assert!(call.paused > Duration::from_secs(640), "{call:?}");
+}
+
+#[test]
+fn a_fast_call_reports_no_pause() {
+    let (profiler, _conn) = profiled(Duration::ZERO);
+    profiler.call(
+        DbName::OAuth,
+        here(),
+        Duration::ZERO,
+        Duration::from_millis(1),
+    );
+    let slow = profiler.snapshot().slow_list;
+    assert!(slow.iter().all(|slow| slow.paused.is_zero()), "{slow:?}");
+}
+
+#[test]
+#[should_panic(expected = "held the connection for 11000 ms")]
+fn a_call_that_holds_the_connection_past_the_limit_fails_a_test() {
+    check_hold(
+        DbName::Stores,
+        here(),
+        HOLD_LIMIT + Duration::from_secs(1),
+        Duration::ZERO,
+    );
+}
+
+#[test]
+fn a_hold_that_was_mostly_a_pause_passes() {
+    check_hold(
+        DbName::Stores,
+        here(),
+        Duration::from_secs(600),
+        Duration::from_secs(599),
+    );
 }

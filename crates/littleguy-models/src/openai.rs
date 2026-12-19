@@ -15,6 +15,22 @@
 //! Server-Sent Events. It passes each text delta to the caller. It joins
 //! the chunks into the body that a plain request returns, and maps that
 //! body with the same code.
+//!
+//! OpenAI and most OpenRouter vendors cache a prompt prefix by themselves.
+//! Claude and Qwen on OpenRouter cache only at a `cache_control` mark. So
+//! [`cache_marks`] gives those routes a mark after the frozen prefix of the
+//! system prompt, and Claude a top-level mark for the conversation too
+//! (ADR `a-frozen-prefix-for-the-cache`). A one-shot request gets no
+//! top-level mark (ADR `the-conversation-is-cached-across-messages`).
+//!
+//! A live request carries a key that routes it to the machine that holds
+//! its cache: `session_id` on OpenRouter, and `prompt_cache_key` at the URL
+//! of OpenAI (ADR `requests-stick-to-a-warm-cache`). A batch carries none.
+//!
+//! OpenRouter reports what each call cost in `usage.cost`. The model keeps
+//! that cost by the token counts of the call, so the cost ledger of the
+//! engine records it (ADR `openrouter-reports-its-cost`). A server that
+//! reports no cost, such as OpenAI, leaves the call unpriced.
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
@@ -22,7 +38,14 @@ use autumn_harvest_agent::{
 };
 use serde_json::{Value, json};
 
-use crate::http::{MAX_BODY_BYTES, SseFrames, client, error_kind, read_body};
+use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
+use crate::prefix::{CacheTtl, system_blocks};
+use crate::price::{UsageKey, usage_key};
+use crate::recent::Recent;
+
+mod sticky;
+
+pub use sticky::{cache_key, route_field};
 
 /// The base URL of the OpenAI API.
 pub const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -89,8 +112,17 @@ pub struct OpenAiModel {
     reasoning: Option<Reasoning>,
     /// The provider and the model, so a response cache keeps them apart.
     id: String,
-    client: reqwest::Client,
+    client: Http,
+    /// How long a route that takes a `ttl` keeps Tier 0 in its cache.
+    ttl: CacheTtl,
+    /// The cost that the server reported for each recent call, by its
+    /// token counts. Clones share it.
+    costs: Recent<UsageKey, u64>,
 }
+
+/// The most calls whose cost the model keeps. The engine asks for the
+/// cost right after the call, so a few suffice.
+const KEPT_COSTS: usize = 256;
 
 /// The key stays out of every log line.
 impl std::fmt::Debug for OpenAiModel {
@@ -128,7 +160,9 @@ impl OpenAiModel {
             id: ledger_id(provider, &model),
             model,
             reasoning: None,
-            client: client(),
+            client: Http::new(),
+            ttl: CacheTtl::default(),
+            costs: Recent::new(KEPT_COSTS),
         }
     }
 
@@ -140,11 +174,40 @@ impl OpenAiModel {
         self
     }
 
+    /// Keep Tier 0 in the cache for `ttl` in place of one hour, on a
+    /// route that takes a `ttl`. Only Claude on OpenRouter does.
+    #[must_use]
+    pub const fn prefix_ttl(mut self, ttl: CacheTtl) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
     /// The JSON body of `request` for this model.
     pub(crate) fn body(&self, request: &ChatRequest) -> Value {
-        let mut body = request_body(request, &self.model, self.provider);
+        let mut body = request_body(request, &self.model, self.provider, self.ttl);
         with_reasoning(&mut body, self.provider, self.reasoning);
         body
+    }
+
+    /// The JSON body of a live call of `request`: [`Self::body`] and the
+    /// key that routes it to a warm cache.
+    ///
+    /// The key goes in a live call only. A batch runs where the provider
+    /// likes, and the batch book keys each request by its body (ADR
+    /// `requests-stick-to-a-warm-cache`).
+    fn live_body(&self, request: &ChatRequest) -> Value {
+        let mut body = self.body(request);
+        if let Some(field) = route_field(self.provider, &self.base_url)
+            && let Some(key) = cache_key(&self.model, request)
+        {
+            body[field] = json!(key);
+        }
+        body
+    }
+
+    /// The JSON body of a streamed live call of `request`.
+    fn stream_body(&self, request: &ChatRequest) -> Value {
+        streaming_body(self.live_body(request))
     }
 
     /// Send each request under `base_url` in place of the provider default.
@@ -167,13 +230,32 @@ impl OpenAiModel {
 
     /// A request builder for `method` at `url`, with the key and the name
     /// of the app.
+    ///
+    /// # Errors
+    ///
+    /// The `Config` error of an HTTP client that did not build.
     #[cfg(feature = "batch")]
-    pub(crate) fn call(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
-        let mut call = self.client.request(method, url).bearer_auth(&self.api_key);
+    pub(crate) fn call(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+    ) -> Result<reqwest::RequestBuilder, AgentError> {
+        let mut call = self.client.request(method, url)?.bearer_auth(&self.api_key);
         if self.provider == Provider::OpenRouter {
             call = call.header("X-Title", APP_TITLE);
         }
-        call
+        Ok(call)
+    }
+
+    /// Sends `call`. A call that breaks before any answer goes once more
+    /// on a fresh connection, when `repeatable`.
+    #[cfg(feature = "batch")]
+    pub(crate) async fn dispatch(
+        &self,
+        call: reqwest::RequestBuilder,
+        repeatable: bool,
+    ) -> reqwest::Result<reqwest::Response> {
+        self.client.send(call, repeatable).await
     }
 
     /// The name of the model.
@@ -186,6 +268,29 @@ impl OpenAiModel {
     #[cfg(feature = "batch")]
     pub(crate) const fn provider(&self) -> Provider {
         self.provider
+    }
+
+    /// The answer in the response `body`. The cost that `body` reports
+    /// stays under the token counts of the answer, for
+    /// [`AgentModel::cost_usd_micros`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`parse_response`].
+    pub(crate) fn finish(&self, body: &Value) -> Result<ChatResponse, AgentError> {
+        let response = parse_response(body)?;
+        self.keep_cost(&response.usage, reported_cost(&body["usage"]));
+        Ok(response)
+    }
+
+    /// Keeps `cost` for the call with `usage`. With no cost, an earlier
+    /// call with the same counts keeps no price: the newest call wins.
+    pub(crate) fn keep_cost(&self, usage: &TokenUsage, cost: Option<u64>) {
+        let key = usage_key(usage);
+        match cost {
+            Some(cost) => self.costs.put(key, cost),
+            None => self.costs.forget(&key),
+        }
     }
 }
 
@@ -204,12 +309,17 @@ pub fn base_name(name: String) -> String {
 impl OpenAiModel {
     /// Send `body` and return the response, or the API error.
     async fn send(&self, body: &Value) -> Result<reqwest::Response, AgentError> {
-        let mut call = self.client.post(self.endpoint()).bearer_auth(&self.api_key);
+        let mut call = self
+            .client
+            .post(&self.endpoint())?
+            .bearer_auth(&self.api_key);
         if self.provider == Provider::OpenRouter {
             call = call.header("X-Title", APP_TITLE);
         }
+        // A completion changes nothing on the server, and the engine sends a
+        // failed one again anyway. So a broken call goes once more at once.
         let response =
-            call.json(body).send().await.map_err(|e| {
+            self.client.send(call.json(body), true).await.map_err(|e| {
                 AgentError::new(ErrorKind::Transport, format!("request failed: {e}"))
             })?;
         let status = response.status().as_u16();
@@ -218,11 +328,8 @@ impl OpenAiModel {
         }
         // The body names the error. It holds no secret: the key is a header.
         let text = read_body(response).await?;
-        let detail: String = text.chars().take(500).collect();
-        Err(AgentError::new(
-            error_kind(status),
-            format!("HTTP {status}: {detail}"),
-        ))
+        // A request over the window ends the op as `window_full`.
+        Err(crate::windows::refusal(status, &text, error_kind(status)))
     }
 }
 
@@ -232,11 +339,11 @@ impl AgentModel for OpenAiModel {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = self.body(request);
+            let body = self.live_body(request);
             let text = read_body(self.send(&body).await?).await?;
             let body: Value = serde_json::from_str(&text)
                 .map_err(|e| AgentError::new(ErrorKind::Decode, format!("not JSON: {e}")))?;
-            parse_response(&body)
+            self.finish(&body)
         })
     }
 
@@ -246,7 +353,7 @@ impl AgentModel for OpenAiModel {
         on_delta: &'a (dyn Fn(&str) + Send + Sync),
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let body = streaming_body(self.body(request));
+            let body = self.stream_body(request);
             let mut response = self.send(&body).await?;
             let mut stream = StreamAssembler::default();
             let mut frames = SseFrames::default();
@@ -270,13 +377,54 @@ impl AgentModel for OpenAiModel {
             for data in frames.end() {
                 stream.event(&data, on_delta)?;
             }
-            parse_response(&stream.finish()?)
+            self.finish(&stream.finish()?)
         })
     }
 
     fn model_id(&self) -> Option<&str> {
         Some(&self.id)
     }
+
+    /// The cost that the server reported for the call with `usage`. A
+    /// call with no reported cost, or one the model no longer keeps, has
+    /// no price.
+    fn cost_usd_micros(&self, usage: &TokenUsage) -> Option<u64> {
+        self.costs.get(&usage_key(usage))
+    }
+}
+
+/// The cost of a call in millionths of a US dollar, from the `usage` of
+/// its response, or `None` when the response names no cost.
+///
+/// OpenRouter puts the charge of the call in `usage.cost`, in US dollars.
+/// With a key of the owner at the vendor (`is_byok`), that charge is only
+/// the fee of OpenRouter, and the vendor bills
+/// `cost_details.upstream_inference_cost` on top. Such a call with no
+/// upstream cost has no price, so the sum stays a floor.
+#[must_use]
+pub fn reported_cost(usage: &Value) -> Option<u64> {
+    let charged = usd_micros(&usage["cost"])?;
+    if usage["is_byok"].as_bool() != Some(true) {
+        return Some(charged);
+    }
+    let upstream = usd_micros(&usage["cost_details"]["upstream_inference_cost"])?;
+    Some(charged.saturating_add(upstream))
+}
+
+/// `value`, a count of US dollars, in millionths of a dollar, rounded to
+/// the nearest. A value that is not a finite number of zero or more is
+/// `None`.
+fn usd_micros(value: &Value) -> Option<u64> {
+    let usd = value
+        .as_f64()
+        .filter(|usd| usd.is_finite() && *usd >= 0.0)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the value is finite and not negative, and a float cast saturates at u64::MAX"
+    )]
+    let micros = (usd * 1_000_000.0).round() as u64;
+    Some(micros)
 }
 
 /// The id of `model` of `provider`, in the characters that the engine cost
@@ -416,13 +564,90 @@ pub fn with_reasoning(body: &mut Value, provider: Provider, effort: Option<Reaso
     }
 }
 
-/// The JSON body of one request.
+/// The cache marks that a route needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheMarks {
+    /// The vendor caches a prefix by itself, so the request carries no mark.
+    None,
+    /// A mark after the frozen prefix of the system prompt.
+    Prefix,
+    /// The prefix mark, and a top-level mark that caches the conversation.
+    PrefixAndConversation,
+}
+
+/// The cache marks of `model` on `provider`.
+///
+/// OpenRouter documents that Anthropic and Alibaba (Qwen) cache only at a
+/// `cache_control` mark, and that only Anthropic of the two takes a
+/// top-level mark. Every other vendor gets no mark, because OpenRouter does
+/// not document what it does with one there. A server that copies the
+/// OpenAI API gets none either, whatever its model is called. A leading `~`
+/// is an OpenRouter alias of the latest model of a vendor.
 #[must_use]
-pub fn request_body(request: &ChatRequest, model: &str, provider: Provider) -> Value {
+pub fn cache_marks(provider: Provider, model: &str) -> CacheMarks {
+    if provider != Provider::OpenRouter {
+        return CacheMarks::None;
+    }
+    let vendor = model
+        .trim_start_matches('~')
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    if vendor.eq_ignore_ascii_case("anthropic") {
+        CacheMarks::PrefixAndConversation
+    } else if vendor.eq_ignore_ascii_case("qwen") {
+        CacheMarks::Prefix
+    } else {
+        CacheMarks::None
+    }
+}
+
+/// Join the leading system messages into one, with the frozen prefix in a
+/// block that carries a cache mark and the memory snapshot in a block after
+/// it. A system message after the first other message stays as it is.
+fn mark_the_prefix(messages: &mut Vec<Value>, ttl: CacheTtl) {
+    let leading = messages
+        .iter()
+        .take_while(|message| message["role"] == "system")
+        .count();
+    let texts: Vec<&str> = messages[..leading]
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .collect();
+    if let Some(blocks) = system_blocks(&texts, ttl) {
+        let system = json!({"role": "system", "content": blocks});
+        messages.splice(..leading, [system]);
+    }
+}
+
+/// The JSON body of one request. A route that caches the conversation
+/// keeps Tier 0 for `ttl`.
+///
+/// OpenRouter documents the one-hour `ttl` for Anthropic only. So Qwen
+/// keeps the five-minute default, whatever `ttl` says.
+#[must_use]
+pub fn request_body(
+    request: &ChatRequest,
+    model: &str,
+    provider: Provider,
+    ttl: CacheTtl,
+) -> Value {
+    let mut messages = wire_messages(request);
+    let marks = cache_marks(provider, model);
+    match marks {
+        CacheMarks::None => {}
+        CacheMarks::Prefix => mark_the_prefix(&mut messages, CacheTtl::FiveMinutes),
+        CacheMarks::PrefixAndConversation => mark_the_prefix(&mut messages, ttl),
+    }
     let mut body = json!({
         "model": model,
-        "messages": wire_messages(request),
+        "messages": messages,
     });
+    // A one-shot request gets no conversation mark: nothing reads it
+    // (ADR `the-conversation-is-cached-across-messages`).
+    if marks == CacheMarks::PrefixAndConversation && crate::prefix::extendable(request) {
+        body["cache_control"] = CacheTtl::FiveMinutes.mark();
+    }
     if let Some(cap) = request.max_tokens {
         body[provider.cap_field()] = json!(cap);
     }
@@ -512,7 +737,14 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
         content.push(ContentPart::Text(text.to_owned()));
     }
     for call in message["tool_calls"].as_array().into_iter().flatten() {
-        content.push(tool_call(call)?);
+        match tool_call(call) {
+            Ok(part) => content.push(part),
+            // A turn cut at the cap can end inside a call. The engine runs
+            // no call of a capped turn, so the cut call goes, as in the
+            // engine adapter.
+            Err(_) if stop_reason == StopReason::MaxTokens => {}
+            Err(e) => return Err(e),
+        }
     }
     let count = |value: &Value| u32::try_from(value.as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
     let usage = &body["usage"];
@@ -522,6 +754,9 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
         count(&usage["completion_tokens"]),
     );
     tokens.cache_read_tokens = count(&usage["prompt_tokens_details"]["cached_tokens"]);
+    // OpenRouter counts the prompt tokens that a call wrote to the cache of
+    // a provider that caches at a mark, such as Anthropic.
+    tokens.cache_write_tokens = count(&usage["prompt_tokens_details"]["cache_write_tokens"]);
     Ok(ChatResponse {
         content,
         stop_reason,
@@ -537,16 +772,25 @@ fn tool_call(call: &Value) -> Result<ContentPart, AgentError> {
     let name = call["function"]["name"]
         .as_str()
         .ok_or_else(|| missing("name"))?;
-    let raw = call["function"]["arguments"].as_str().unwrap_or("");
-    let arguments = if raw.trim().is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(raw).map_err(|e| {
+    // The API sends the arguments as JSON text. Some providers send an
+    // object. Each other form is an error: a call never runs with `{}` in
+    // place of arguments that it could not read.
+    let arguments = match &call["function"]["arguments"] {
+        Value::Null => json!({}),
+        Value::String(raw) if raw.trim().is_empty() => json!({}),
+        Value::String(raw) => serde_json::from_str(raw).map_err(|e| {
             AgentError::new(
                 ErrorKind::Decode,
                 format!("the arguments of {name} are not JSON: {e}"),
             )
-        })?
+        })?,
+        object @ Value::Object(_) => object.clone(),
+        _ => {
+            return Err(AgentError::new(
+                ErrorKind::Decode,
+                format!("the arguments of {name} are not a JSON object"),
+            ));
+        }
     };
     Ok(ContentPart::ToolCall {
         id: id.to_owned(),
@@ -660,8 +904,12 @@ impl StreamAssembler {
         if let Some(name) = function["name"].as_str() {
             parts.name.push_str(name);
         }
-        if let Some(arguments) = function["arguments"].as_str() {
-            parts.arguments.push_str(arguments);
+        // A piece is JSON text. A provider that sends an object sends it
+        // whole, so its text joins the call as one piece.
+        match &function["arguments"] {
+            Value::String(arguments) => parts.arguments.push_str(arguments),
+            object @ Value::Object(_) => parts.arguments.push_str(&object.to_string()),
+            _ => {}
         }
         Ok(())
     }
@@ -709,6 +957,39 @@ mod tests {
     use autumn_harvest_agent::{ChatMessage, ToolDefinition};
 
     use super::*;
+
+    #[test]
+    fn the_reported_cost_is_in_millionths_of_a_dollar() {
+        // What OpenRouter sent for a short call of `google/gemini-4-neon`.
+        let usage = json!({"prompt_tokens": 36, "completion_tokens": 5, "cost": 0.000_183,
+            "is_byok": false, "cost_details": {"upstream_inference_cost": 0.000_183}});
+        assert_eq!(reported_cost(&usage), Some(183));
+        assert_eq!(reported_cost(&json!({"cost": 0})), Some(0));
+        assert_eq!(
+            reported_cost(&json!({"cost": 12.345_678_9})),
+            Some(12_345_679)
+        );
+        assert_eq!(reported_cost(&json!({"cost": 1e30})), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_missing_or_odd_cost_has_no_price() {
+        assert_eq!(reported_cost(&json!({"prompt_tokens": 3})), None);
+        assert_eq!(reported_cost(&Value::Null), None);
+        assert_eq!(reported_cost(&json!({"cost": -0.5})), None);
+        assert_eq!(reported_cost(&json!({"cost": "0.5"})), None);
+    }
+
+    #[test]
+    fn a_byok_call_adds_the_upstream_cost_or_has_no_price() {
+        let byok = json!({"cost": 0.000_1, "is_byok": true,
+            "cost_details": {"upstream_inference_cost": 0.002}});
+        assert_eq!(reported_cost(&byok), Some(2_100));
+        assert_eq!(
+            reported_cost(&json!({"cost": 0.000_1, "is_byok": true})),
+            None
+        );
+    }
 
     #[test]
     fn a_batch_name_calls_the_base_model() {
@@ -772,9 +1053,186 @@ mod tests {
         }
     }
 
+    /// `request` with an owner profile and an engine prompt that ends in a
+    /// memory snapshot.
+    fn with_memory() -> ChatRequest {
+        let mut request = request();
+        request.messages[0] = ChatMessage::text(
+            ChatRole::System,
+            "You are littleguy.\n\n## Memory\nYour own notes, as they were.",
+        );
+        request
+            .messages
+            .insert(0, ChatMessage::text(ChatRole::System, "Owner: Mark."));
+        request
+    }
+
+    #[test]
+    fn claude_and_qwen_on_openrouter_get_cache_marks_and_others_none() {
+        let cases = [
+            (
+                Provider::OpenRouter,
+                "anthropic/claude-opus-5-5",
+                CacheMarks::PrefixAndConversation,
+            ),
+            (
+                Provider::OpenRouter,
+                "~anthropic/claude-opus-latest",
+                CacheMarks::PrefixAndConversation,
+            ),
+            (
+                Provider::OpenRouter,
+                "Anthropic/claude-sonnet-5-5",
+                CacheMarks::PrefixAndConversation,
+            ),
+            (Provider::OpenRouter, "qwen/qwen3-max", CacheMarks::Prefix),
+            (
+                Provider::OpenRouter,
+                "google/gemini-4-neon",
+                CacheMarks::None,
+            ),
+            (Provider::OpenRouter, "openai/gpt-5.5", CacheMarks::None),
+            (Provider::OpenRouter, "anthropicish/model", CacheMarks::None),
+            (Provider::OpenRouter, "", CacheMarks::None),
+            (
+                Provider::OpenAi,
+                "anthropic/claude-opus-5-5",
+                CacheMarks::None,
+            ),
+            (Provider::OpenAi, "gpt-5.5", CacheMarks::None),
+        ];
+        for (provider, model, marks) in cases {
+            assert_eq!(cache_marks(provider, model), marks, "{provider:?} {model}");
+        }
+    }
+
+    #[test]
+    fn claude_on_openrouter_marks_the_frozen_prefix_and_the_conversation() {
+        let body = request_body(
+            &with_memory(),
+            "anthropic/claude-opus-5-5",
+            Provider::OpenRouter,
+            CacheTtl::OneHour,
+        );
+        assert_eq!(body["cache_control"]["type"], "ephemeral");
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5, "the two system messages are one");
+        assert_eq!(messages[0]["role"], "system");
+        let blocks = messages[0]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["text"], "Owner: Mark.\n\nYou are littleguy.");
+        assert_eq!(
+            blocks[0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert!(
+            blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("## Memory\n")
+        );
+        assert!(blocks[1].get("cache_control").is_none());
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[1]["content"], "Read the file.");
+    }
+
+    #[test]
+    fn qwen_on_openrouter_marks_only_the_frozen_prefix() {
+        let body = request_body(
+            &with_memory(),
+            "qwen/qwen3-max",
+            Provider::OpenRouter,
+            CacheTtl::OneHour,
+        );
+        assert!(body.get("cache_control").is_none());
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(
+            blocks[0]["cache_control"],
+            json!({"type": "ephemeral"}),
+            "OpenRouter documents the hour for Anthropic only"
+        );
+    }
+
+    #[test]
+    fn claude_on_openrouter_keeps_a_five_minute_ttl_when_asked() {
+        let body = request_body(
+            &with_memory(),
+            "anthropic/claude-opus-5-5",
+            Provider::OpenRouter,
+            CacheTtl::FiveMinutes,
+        );
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+    }
+
+    #[test]
+    fn claude_on_openrouter_marks_no_conversation_that_nothing_extends() {
+        let one_shot = ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "Review the plan."),
+                ChatMessage::text(ChatRole::User, "The plan."),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        };
+        let claude = "anthropic/claude-opus-5-5";
+        let body = request_body(&one_shot, claude, Provider::OpenRouter, CacheTtl::OneHour);
+        assert!(
+            body.get("cache_control").is_none(),
+            "a write that nothing reads costs 1.25 times the input"
+        );
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"}),
+            "Tier 0 keeps its mark"
+        );
+        // A draw shares its prefix with its sibling draws.
+        let drawn = ChatRequest {
+            draw: Some(autumn_harvest_agent::DrawId::new(1)),
+            ..one_shot
+        };
+        let body = request_body(&drawn, claude, Provider::OpenRouter, CacheTtl::OneHour);
+        assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+    }
+
+    #[test]
+    fn a_vendor_that_caches_by_itself_gets_the_plain_request() {
+        for (model, provider) in [
+            ("google/gemini-4-neon", Provider::OpenRouter),
+            ("anthropic/claude-opus-5-5", Provider::OpenAi),
+        ] {
+            let body = request_body(&with_memory(), model, provider, CacheTtl::OneHour);
+            assert!(body.get("cache_control").is_none());
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 6, "{model}: the system messages stay apart");
+            assert_eq!(messages[0]["content"], "Owner: Mark.");
+        }
+    }
+
+    #[test]
+    fn a_later_system_message_and_an_empty_prompt_stay_as_they_are() {
+        let mut request = request();
+        request.messages[0] = ChatMessage::text(ChatRole::System, "");
+        request
+            .messages
+            .push(ChatMessage::text(ChatRole::System, "A later note."));
+        let body = request_body(
+            &request,
+            "anthropic/claude-opus-5-5",
+            Provider::OpenRouter,
+            CacheTtl::OneHour,
+        );
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[0]["content"], "", "an empty prompt has no block");
+        assert_eq!(messages.last().unwrap()["content"], "A later note.");
+    }
+
     #[test]
     fn the_request_maps_roles_calls_results_and_tools() {
-        let body = request_body(&request(), "gpt-x", Provider::OpenAi);
+        let body = request_body(&request(), "gpt-x", Provider::OpenAi, CacheTtl::OneHour);
         assert_eq!(body["model"], "gpt-x");
         assert_eq!(body["max_completion_tokens"], 512);
         assert!(body.get("max_tokens").is_none());
@@ -800,7 +1258,7 @@ mod tests {
     #[test]
     fn the_reasoning_effort_goes_in_the_field_of_each_provider() {
         let openrouter = |effort| {
-            let mut body = request_body(&request(), "x/y", Provider::OpenRouter);
+            let mut body = request_body(&request(), "x/y", Provider::OpenRouter, CacheTtl::OneHour);
             with_reasoning(&mut body, Provider::OpenRouter, effort);
             body
         };
@@ -817,7 +1275,7 @@ mod tests {
             openrouter(None).get("reasoning").is_none(),
             "no setting sends nothing"
         );
-        let mut openai = request_body(&request(), "gpt-x", Provider::OpenAi);
+        let mut openai = request_body(&request(), "gpt-x", Provider::OpenAi, CacheTtl::OneHour);
         with_reasoning(&mut openai, Provider::OpenAi, Some(Reasoning::Minimal));
         assert_eq!(openai["reasoning_effort"], "minimal");
         assert!(openai.get("reasoning").is_none());
@@ -836,7 +1294,7 @@ mod tests {
 
     #[test]
     fn openrouter_takes_max_tokens_and_a_bare_request_sends_no_settings() {
-        let body = request_body(&request(), "x/y", Provider::OpenRouter);
+        let body = request_body(&request(), "x/y", Provider::OpenRouter, CacheTtl::OneHour);
         assert_eq!(body["max_tokens"], 512);
         assert!(body.get("max_completion_tokens").is_none());
         let bare = ChatRequest {
@@ -846,7 +1304,7 @@ mod tests {
             temperature: None,
             draw: None,
         };
-        let body = request_body(&bare, "x/y", Provider::OpenRouter);
+        let body = request_body(&bare, "x/y", Provider::OpenRouter, CacheTtl::OneHour);
         assert!(body.get("max_tokens").is_none());
         assert!(body.get("temperature").is_none());
         assert!(body.get("tools").is_none());
@@ -867,6 +1325,38 @@ mod tests {
         let plain = assistant_message(&[ContentPart::Text("Hi.".into())]);
         assert_eq!(plain["content"], "Hi.");
         assert!(plain.get("tool_calls").is_none());
+    }
+
+    /// Arguments that nest past the depth limit of `serde_json` through its
+    /// private `RawValue` key (RUSTSEC-2026-0650). This is the payload of
+    /// the advisory.
+    fn raw_value_bomb(layers: usize) -> String {
+        let mut nested = "1".to_owned();
+        for _ in 0..layers {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        nested
+    }
+
+    #[test]
+    fn tool_call_arguments_that_nest_through_raw_value_do_not_overflow_the_stack() {
+        // The model writes the arguments, and outside text can steer it.
+        // A stack overflow aborts the daemon, so the parse must fail
+        // instead. The test thread has the 2 MiB stack of the advisory.
+        let call = json!({
+            "id": "call_1",
+            "function": {"name": "read_file", "arguments": raw_value_bomb(400)},
+        });
+        let parsed = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || tool_call(&call).is_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(parsed, "the arguments nest too deep to be JSON");
     }
 
     #[test]
@@ -910,6 +1400,20 @@ mod tests {
         assert_eq!(response.usage.input_tokens, 30);
         assert_eq!(response.usage.output_tokens, 7);
         assert_eq!(response.usage.cache_read_tokens, 20);
+        assert_eq!(response.usage.cache_write_tokens, 0);
+    }
+
+    #[test]
+    fn openrouter_cache_writes_are_read_from_the_prompt_details() {
+        let body = json!({
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 3_000, "completion_tokens": 5,
+                      "prompt_tokens_details": {"cached_tokens": 1_000, "cache_write_tokens": 1_800}},
+        });
+        let usage = parse_response(&body).unwrap().usage;
+        assert_eq!(usage.input_tokens, 3_000);
+        assert_eq!(usage.cache_read_tokens, 1_000);
+        assert_eq!(usage.cache_write_tokens, 1_800);
     }
 
     #[test]
@@ -929,6 +1433,84 @@ mod tests {
         );
         let filtered = parse_response(&with("content_filter")).unwrap_err();
         assert_eq!(filtered.kind(), ErrorKind::Provider);
+    }
+
+    // Regression: a provider that sends the arguments as an object, not as
+    // JSON text, got its call run with `{}`. The engine adapter keeps the
+    // object, and so does this one.
+    #[test]
+    fn arguments_as_an_object_are_kept() {
+        let body = json!({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"id": "a", "function": {"name": "run_code",
+                                     "arguments": {"runtime": "python3", "code": "print(1)"}}},
+            {"id": "b", "function": {"name": "now", "arguments": null}},
+        ]}}]});
+        let response = parse_response(&body).unwrap();
+        assert_eq!(
+            response.content,
+            vec![
+                ContentPart::ToolCall {
+                    id: "a".into(),
+                    name: "run_code".into(),
+                    arguments: json!({"runtime": "python3", "code": "print(1)"}),
+                },
+                ContentPart::ToolCall {
+                    id: "b".into(),
+                    name: "now".into(),
+                    arguments: json!({}),
+                },
+            ]
+        );
+        let odd = json!({"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            {"id": "a", "function": {"name": "t", "arguments": 7}},
+        ]}}]});
+        assert_eq!(parse_response(&odd).unwrap_err().kind(), ErrorKind::Decode);
+    }
+
+    // Regression: a turn cut at the cap inside a call failed as a `Decode`
+    // error. Now the cut call goes, as in the engine adapter, and the
+    // engine ends the turn as capped.
+    #[test]
+    fn a_capped_turn_drops_a_cut_call() {
+        let body = json!({"choices": [{"finish_reason": "length", "message": {
+        "content": "Running it.",
+        "tool_calls": [
+            {"id": "a", "function": {"name": "now", "arguments": "{}"}},
+            {"id": "b", "function": {"name": "run_code", "arguments": "{\"code\": \"pri"}},
+        ]}}]});
+        let response = parse_response(&body).unwrap();
+        assert_eq!(response.stop_reason, StopReason::MaxTokens);
+        assert_eq!(
+            response.content,
+            vec![
+                ContentPart::Text("Running it.".into()),
+                ContentPart::ToolCall {
+                    id: "a".into(),
+                    name: "now".into(),
+                    arguments: json!({}),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_streamed_object_argument_is_kept() {
+        let piece = json!({"index": 0, "id": "c", "type": "function",
+            "function": {"name": "run_code", "arguments": {"runtime": "bash", "code": "ls"}}});
+        let chunks = [
+            delta(&json!({"tool_calls": [piece]}), None),
+            delta(&json!({}), Some("tool_calls")),
+        ];
+        let (body, _) = streamed_in(&chunks, 7).unwrap();
+        let response = parse_response(&body).unwrap();
+        assert_eq!(
+            response.content,
+            vec![ContentPart::ToolCall {
+                id: "c".into(),
+                name: "run_code".into(),
+                arguments: json!({"runtime": "bash", "code": "ls"}),
+            }]
+        );
     }
 
     #[test]
@@ -1130,7 +1712,12 @@ mod tests {
 
     #[test]
     fn a_streamed_request_asks_for_the_usage() {
-        let body = streaming_body(request_body(&request(), "m", Provider::OpenRouter));
+        let body = streaming_body(request_body(
+            &request(),
+            "m",
+            Provider::OpenRouter,
+            CacheTtl::OneHour,
+        ));
         assert_eq!(body["stream"], true);
         assert_eq!(body["stream_options"]["include_usage"], true);
     }

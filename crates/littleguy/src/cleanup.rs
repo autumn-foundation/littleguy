@@ -1,7 +1,8 @@
 //! A full memory block makes room (ADR `memory-makes-room`).
 //!
 //! - [`due`] names each block that needs room: a pass refused a fact for
-//!   it, it is 90% full, or it takes too much of the context.
+//!   it, it is 90% full, it holds more than the size that the owner set,
+//!   or it takes too much of the context.
 //! - [`section`] tells the assistant how to make room.
 //! - [`Recorded`] records each entry that leaves a block before the edit
 //!   applies, so no fact leaves without a record.
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::AgentError;
 use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore};
 use autumn_harvest_agent::model::BoxFuture;
-use littleguy_core::memory_room;
+use littleguy_core::{memory_copies, memory_room};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::memory_left::Left;
 
@@ -27,6 +28,8 @@ pub enum Why {
     Refused,
     /// The block holds 90% of its size or more.
     Full,
+    /// The block holds more than a smaller size that the owner set.
+    Over,
     /// The block holds more than a tenth of the context of the model.
     Context,
 }
@@ -38,7 +41,8 @@ pub struct Due {
     pub label: String,
     /// The characters that its entries use.
     pub used: u64,
-    /// Its size, in characters.
+    /// Its size, in characters: the size that the owner set, when it is
+    /// smaller than the stored size.
     pub limit: u64,
     /// Why it needs room.
     pub why: Why,
@@ -56,9 +60,15 @@ fn refused_block(reason: &str) -> Option<&str> {
 
 /// Each block of `blocks` that needs room. `refusals` are the reasons of
 /// the facts that passes refused. `context` is the context of the model in
-/// characters, or 0 when it is not known.
+/// characters, or 0 when it is not known. `sizes` are the sizes that the
+/// owner set, by label.
 #[must_use]
-pub fn due(blocks: &[MemoryBlock], refusals: &[String], context: u64) -> Vec<Due> {
+pub fn due(
+    blocks: &[MemoryBlock],
+    refusals: &[String],
+    context: u64,
+    sizes: &[(&str, usize)],
+) -> Vec<Due> {
     let refused: BTreeSet<&str> = refusals
         .iter()
         .filter_map(|reason| refused_block(reason))
@@ -67,12 +77,15 @@ pub fn due(blocks: &[MemoryBlock], refusals: &[String], context: u64) -> Vec<Due
         .iter()
         .filter_map(|block| {
             let used = block.used_chars() as u64;
-            let limit = block.limit_chars as u64;
+            let (stored, size) = (block.limit_chars as u64, configured(sizes, &block.label));
+            let limit = memory_room::owner_limit(stored, size);
             // A block that holds nothing cannot make room.
             let why = if used == 0 {
                 return None;
             } else if refused.contains(block.label.as_str()) {
                 Why::Refused
+            } else if used > limit {
+                Why::Over
             } else if memory_room::needs_room(used, limit, 0) {
                 Why::Full
             } else if memory_room::needs_room(used, limit, context) {
@@ -85,22 +98,52 @@ pub fn due(blocks: &[MemoryBlock], refusals: &[String], context: u64) -> Vec<Due
                 used,
                 limit,
                 why,
-                target: memory_room::room_target(limit, context),
+                target: memory_room::owner_target(stored, size, context),
             })
         })
         .collect()
 }
 
-/// The key of one clean-up of `due` in `blocks`, after the passes
-/// `refused_by` refused a fact. The same state gives the same key.
+/// The size that `sizes` names for `label`, or 0 when it names none.
+fn configured(sizes: &[(&str, usize)], label: &str) -> u64 {
+    sizes
+        .iter()
+        .find(|(name, _)| *name == label)
+        .map_or(0, |(_, size)| *size as u64)
+}
+
+/// Whether a block of `blocks` is larger than the size that `sizes` names
+/// for it, and holds less than its stored size. A resize then makes it
+/// smaller, and keeps each entry.
 #[must_use]
-pub fn key(due: &[Due], blocks: &[MemoryBlock], refused_by: &[String]) -> String {
+pub fn can_shrink(blocks: &[MemoryBlock], sizes: &[(&str, usize)]) -> bool {
+    blocks.iter().any(|block| {
+        let size = configured(sizes, &block.label);
+        let stored = block.limit_chars as u64;
+        size > 0 && size < stored && (block.used_chars() as u64) < stored
+    })
+}
+
+/// The key of one clean-up of `due` in `blocks`, after the passes
+/// `refused_by` refused a fact. The same state gives the same key. A new
+/// size in `sizes` is a new state. A later resize of the store is not.
+#[must_use]
+pub fn key(
+    due: &[Due],
+    blocks: &[MemoryBlock],
+    refused_by: &[String],
+    sizes: &[(&str, usize)],
+) -> String {
     let mut state = String::new();
     for block in blocks
         .iter()
         .filter(|block| due.iter().any(|due| due.label == block.label))
     {
         let _ = writeln!(state, "{:?}", (&block.label, &block.entries));
+        let size = configured(sizes, &block.label);
+        if size > 0 {
+            let _ = writeln!(state, "{size}");
+        }
     }
     for pass in refused_by {
         let _ = writeln!(state, "{pass:?}");
@@ -116,7 +159,7 @@ pub fn labelled(blocks: &[MemoryBlock]) -> bool {
 }
 
 /// What the assistant does to make room in `due`. `notes` says whether it
-/// has `write_note`, and `labelled` whether an entry has flow labels (see
+/// has the `note` tool, and `labelled` whether an entry has flow labels (see
 /// [`labelled`]). With `alone`, the section ends with the reply line of a
 /// tick.
 #[must_use]
@@ -130,6 +173,7 @@ pub fn section(due: &[Due], notes: bool, labelled: bool, alone: bool) -> String 
         let why = match block.why {
             Why::Refused => "A pass refused a fact because the block is full.",
             Why::Full => "It is nearly full.",
+            Why::Over => "The owner set a smaller size.",
             Why::Context => "It takes too much of the context of the model.",
         };
         let _ = writeln!(
@@ -141,9 +185,10 @@ pub fn section(due: &[Due], notes: bool, labelled: bool, alone: bool) -> String 
     }
     text.push_str(
         "Make room with the memory tool:\n\
-         1. Merge entries that say the same thing. Replace one entry with the merged text, \
-         then remove the others.\n\
-         2. Shorten each long entry to one line.\n",
+         1. Shorten each long entry to one line.\n\
+         2. Merge entries that say the same thing. Replace one entry with the merged text, \
+         then remove the others. If the block refuses the merged text, remove the others \
+         first.\n",
     );
     if labelled {
         text.push_str(
@@ -152,8 +197,8 @@ pub fn section(due: &[Due], notes: bool, labelled: bool, alone: bool) -> String 
         );
     } else if notes {
         text.push_str(
-            "3. Move detail that you do not need in each message into a note with \
-             write_note. Keep one line in the block that names the note.\n",
+            "3. Move detail that you do not need in each message into a note with the \
+             note tool. Keep one line in the block that names the note.\n",
         );
     }
     text.push_str(
@@ -183,15 +228,16 @@ impl Recorded {
         Self { inner, log }
     }
 
-    /// The entry that `op` would take out of its block, from the blocks as
-    /// they are now. `None` for an add or an edit that fails.
+    /// The entry that `op` takes out of its block, and its count of copies
+    /// before the edit. `None` for an add, an edit that fails, or an edit
+    /// that takes out no entry.
     async fn leaving(
         &self,
         scope: &MemoryScope,
         op: &MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-    ) -> Result<Option<Left>, AgentError> {
+    ) -> Result<Option<(Left, usize)>, AgentError> {
         let replaced_by = match op {
             MemoryOp::Add { .. } => return Ok(None),
             MemoryOp::Replace { text, .. } => Some(text.trim().to_owned()),
@@ -207,14 +253,13 @@ impl Recorded {
         let Some(before) = blocks.iter().find(|block| block.label == op.block()) else {
             return Ok(None);
         };
-        let Some(entry) = before
-            .entries
-            .iter()
-            .find(|entry| !after.entries.contains(entry))
+        // A twin that leaves gets a record too. Its text stays in the block.
+        let Some(entry) = memory_copies::taken(&before.entries, &after.entries)
+            .and_then(|at| before.entries.get(at))
         else {
             return Ok(None);
         };
-        Ok(Some(Left {
+        let left = Left {
             scope: scope.as_str().to_owned(),
             block: before.label.clone(),
             entry: entry.clone(),
@@ -226,17 +271,22 @@ impl Recorded {
             replaced_by,
             key: key.as_str().to_owned(),
             at_ms: jiff::Timestamp::now().as_millisecond(),
-        }))
+        };
+        Ok(Some((left, memory_copies::copies(&before.entries, entry))))
     }
 
-    /// Whether the block of `left` holds its entry now.
-    async fn holds(&self, scope: &MemoryScope, left: &Left) -> Result<bool, AgentError> {
-        Ok(self
-            .inner
-            .load(scope)
-            .await?
-            .iter()
-            .any(|block| block.label == left.block && block.entries.contains(&left.entry)))
+    /// Whether the block of `left` now holds `copies_before` copies of its
+    /// entry, or more. Then the edit took no copy out.
+    async fn holds(
+        &self,
+        scope: &MemoryScope,
+        left: &Left,
+        copies_before: usize,
+    ) -> Result<bool, AgentError> {
+        Ok(self.inner.load(scope).await?.iter().any(|block| {
+            block.label == left.block
+                && memory_copies::copies(&block.entries, &left.entry) >= copies_before
+        }))
     }
 
     /// Records the entry that `op` takes out, applies `op`, and forgets a
@@ -252,16 +302,17 @@ impl Recorded {
         // The record comes first. A crash after it leaves a record of an
         // entry that is still in the block, never an entry with no record.
         let fresh = match &left {
-            Some(left) => self.log.record_left(left)?,
+            Some((left, _)) => self.log.record_left(left)?,
             None => false,
         };
         let applied = self.inner.apply_labelled(scope, op, key, labels).await;
         // A failed edit takes nothing out, so its record goes, also the
-        // record of an earlier attempt. A new record of an entry that is
-        // still in the block goes too: a replay took nothing out.
+        // record of an earlier attempt. A new record also goes when the
+        // block holds at least as many copies of its entry as before. Then
+        // a replay took nothing out.
         let false_record = match (&applied, &left) {
             (Err(_), _) => true,
-            (Ok(_), Some(left)) if fresh => self.holds(scope, left).await?,
+            (Ok(_), Some((left, before))) if fresh => self.holds(scope, left, *before).await?,
             (Ok(_), _) => false,
         };
         if false_record {
@@ -312,19 +363,22 @@ impl MemoryStore for Recorded {
 }
 
 /// The context of the model in characters, for `config`: the request cap,
-/// or less when `[model] name` names a model with a known window.
+/// or less when the window of the model is known. `window` is the window
+/// that the daemon found at start. Without one, `[model] name` may name a
+/// model of the table.
 #[must_use]
-pub fn context_of(config: &littleguy_core::Config) -> u64 {
+pub fn context_of(config: &littleguy_core::Config, window: Option<crate::window::Window>) -> u64 {
+    let window = window.map(|window| window.tokens).or_else(|| {
+        config
+            .model
+            .name
+            .as_deref()
+            .and_then(memory_room::window_tokens)
+    });
     let cap = config
-        .max_request_bytes
+        .request_cap(window)
         .unwrap_or(littleguy_core::compaction::DEFAULT_REQUEST_CAP);
-    let window = config
-        .model
-        .name
-        .as_deref()
-        .and_then(memory_room::window_tokens)
-        .unwrap_or(0);
-    memory_room::context_chars(window, cap)
+    memory_room::context_chars(window.unwrap_or(0), cap)
 }
 
 #[cfg(test)]
@@ -355,7 +409,7 @@ mod tests {
             block("user", 100, &["y"]),
         ];
         assert_eq!(
-            due(&blocks, &[], 0),
+            due(&blocks, &[], 0, &[]),
             vec![Due {
                 label: String::from("memory"),
                 used: 90,
@@ -369,7 +423,7 @@ mod tests {
     #[test]
     fn a_refused_fact_makes_its_block_due_below_ninety_percent() {
         let blocks = [block("memory", 100, &["short"]), block("user", 100, &["y"])];
-        let found = due(&blocks, &[refusal("memory")], 0);
+        let found = due(&blocks, &[refusal("memory")], 0, &[]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].label, "memory");
         assert_eq!(found[0].why, Why::Refused);
@@ -379,18 +433,74 @@ mod tests {
     fn a_refusal_of_an_empty_block_makes_no_clean_up() {
         // No clean-up can make room in a block that holds nothing.
         let blocks = [block("memory", 10, &[])];
-        assert_eq!(due(&blocks, &[refusal("memory")], 0), Vec::new());
+        assert_eq!(due(&blocks, &[refusal("memory")], 0, &[]), Vec::new());
     }
 
     #[test]
     fn a_block_past_a_tenth_of_the_context_is_due() {
         let blocks = [block("memory", 1_000, &["x".repeat(101).as_str()])];
-        let found = due(&blocks, &[], 1_000);
+        let found = due(&blocks, &[], 1_000, &[]);
         assert_eq!(found[0].why, Why::Context);
         // A clean-up aims under a tenth of the context, not 70% of the size.
         assert_eq!(found[0].target, 70);
         assert!(!memory_room::needs_room(found[0].target, 1_000, 1_000));
-        assert_eq!(due(&blocks, &[], 0), Vec::new(), "no context known");
+        assert_eq!(due(&blocks, &[], 0, &[]), Vec::new(), "no context known");
+    }
+
+    #[test]
+    fn a_block_over_the_owner_size_is_due_and_aims_under_it() {
+        // A resize never removes an entry, so the store keeps the old size.
+        let blocks = [
+            block("memory", 156, &["x".repeat(100).as_str()]),
+            block("user", 100, &["y"]),
+        ];
+        assert_eq!(due(&blocks, &[], 0, &[]), Vec::new(), "64% of the old size");
+        assert_eq!(
+            due(&blocks, &[], 0, &[("memory", 80), ("user", 100)]),
+            vec![Due {
+                label: String::from("memory"),
+                used: 100,
+                limit: 80,
+                why: Why::Over,
+                target: 56,
+            }]
+        );
+        // A block at 90% of the owner size is full, not over it.
+        let near = [block("memory", 156, &["x".repeat(90).as_str()])];
+        assert_eq!(due(&near, &[], 0, &[("memory", 100)])[0].why, Why::Full);
+        // A larger owner size waits for the store to resize.
+        assert_eq!(due(&blocks, &[], 0, &[("memory", 1_000)]), Vec::new());
+        // A block at the owner size is full, not over it.
+        let at = [block("memory", 156, &["x".repeat(100).as_str()])];
+        assert_eq!(due(&at, &[], 0, &[("memory", 100)])[0].why, Why::Full);
+        // A refusal names the reason, and the owner size still binds.
+        let refused = due(&blocks, &[refusal("memory")], 0, &[("memory", 80)]);
+        assert_eq!(
+            (refused[0].why, refused[0].limit, refused[0].target),
+            (Why::Refused, 80, 56)
+        );
+        // The `user` block takes its own size.
+        let user = [block("user", 156, &["x".repeat(100).as_str()])];
+        let found = due(&user, &[], 0, &[("memory", 1_000), ("user", 80)]);
+        assert_eq!((found[0].label.as_str(), found[0].why), ("user", Why::Over));
+    }
+
+    #[test]
+    fn only_a_block_over_the_owner_size_with_room_can_shrink() {
+        let sizes = [("memory", 80)];
+        let freed = [block("memory", 156, &["x".repeat(50).as_str()])];
+        assert!(can_shrink(&freed, &sizes));
+        let full = [block("memory", 156, &["x".repeat(156).as_str()])];
+        assert!(!can_shrink(&full, &sizes), "a resize frees nothing");
+        let fits = [block("memory", 80, &["x".repeat(50).as_str()])];
+        assert!(!can_shrink(&fits, &sizes), "it has the owner size");
+        assert!(!can_shrink(&freed, &[]), "no size known");
+        assert!(!can_shrink(&freed, &[("user", 10)]), "another block");
+        // A block between the two sizes shrinks to its entries, once.
+        let between = [block("memory", 156, &["x".repeat(120).as_str()])];
+        assert!(can_shrink(&between, &sizes));
+        let resized = [block("memory", 120, &["x".repeat(120).as_str()])];
+        assert!(!can_shrink(&resized, &sizes), "no write on each look");
     }
 
     #[test]
@@ -408,13 +518,21 @@ mod tests {
     #[test]
     fn the_key_changes_with_the_entries_and_the_refusing_passes() {
         let blocks = [block("memory", 10, &["123456789"])];
-        let found = due(&blocks, &[], 0);
-        let first = key(&found, &blocks, &[]);
+        let found = due(&blocks, &[], 0, &[]);
+        let first = key(&found, &blocks, &[], &[]);
         assert!(first.starts_with(KEY));
-        assert_eq!(first, key(&found, &blocks, &[]), "the same state");
+        assert_eq!(first, key(&found, &blocks, &[], &[]), "the same state");
         let other = [block("memory", 10, &["987654321"])];
-        assert_ne!(first, key(&found, &other, &[]));
-        assert_ne!(first, key(&found, &blocks, &[String::from("pass-2")]));
+        assert_ne!(first, key(&found, &other, &[], &[]));
+        assert_ne!(first, key(&found, &blocks, &[String::from("pass-2")], &[]));
+        // A new size from the owner is a new state.
+        let sized = [("memory", 8)];
+        let smaller = key(&due(&blocks, &[], 0, &sized), &blocks, &[], &sized);
+        assert_ne!(first, smaller);
+        // A store that resizes later changes no key.
+        let resized = [block("memory", 9, &["123456789"])];
+        let later = key(&due(&resized, &[], 0, &sized), &resized, &[], &sized);
+        assert_eq!(smaller, later);
     }
 
     #[test]
@@ -434,15 +552,42 @@ mod tests {
             ),
             "{text}"
         );
-        assert!(text.contains("Merge entries that say the same thing."));
-        assert!(text.contains("Shorten each long entry to one line."));
-        assert!(text.contains("write_note"));
+        let shorten = text.find("1. Shorten each long entry to one line.");
+        let merge = text.find("2. Merge entries that say the same thing.");
+        assert!(
+            shorten.is_some() && shorten < merge,
+            "a short entry frees room for a merge: {text}"
+        );
+        assert!(
+            text.contains("If the block refuses the merged text, remove the others first."),
+            "{text}"
+        );
+        assert!(text.contains("note tool"));
         assert!(text.contains("The owner sees each entry that leaves a block."));
         assert!(text.ends_with("unless the owner should know something now."));
         let inside = section(&found, true, false, false);
         assert!(
             !inside.contains("HEARTBEAT_OK"),
             "the reflection has its own reply line"
+        );
+    }
+
+    #[test]
+    fn the_section_names_a_smaller_owner_size() {
+        let found = [Due {
+            label: String::from("memory"),
+            used: 156,
+            limit: 100,
+            why: Why::Over,
+            target: 70,
+        }];
+        let text = section(&found, false, false, true);
+        assert!(
+            text.contains(
+                "- Block \"memory\" holds 156 of 100 characters (156%). The owner set a \
+                 smaller size. Bring it to 70 characters or less.\n"
+            ),
+            "{text}"
         );
     }
 
@@ -456,9 +601,9 @@ mod tests {
             target: 70,
         }];
         let text = section(&found, true, true, true);
-        assert!(!text.contains("write_note"), "{text}");
+        assert!(!text.contains("note tool"), "{text}");
         assert!(text.contains("A note keeps no flow labels"));
-        assert!(!section(&found, false, false, true).contains("write_note"));
+        assert!(!section(&found, false, false, true).contains("note tool"));
     }
 
     fn recorded() -> (Recorded, Arc<SqliteStores>) {
@@ -670,57 +815,179 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_record_holds_each_entry_that_left_the_block() {
-        // A property in small: after any edits, each entry that was once in
-        // the block is still there or has a record.
+    async fn an_edit_of_a_twin_records_the_entry_that_left() {
+        // Issue 229: a twin stays in the block, but one copy leaves.
         let (store, log) = recorded();
         let scope = MemoryScope::new("s");
+        let replace = |old: &str, text: &str| MemoryOp::Replace {
+            block: String::from("memory"),
+            old: old.to_owned(),
+            text: text.to_owned(),
+        };
+        let ops = [
+            add("tea a"),
+            add("tea b"),
+            replace("tea a", "tea b"),
+            replace("tea b", "tea c"),
+            replace("tea c", "tea b"),
+            remove("tea b"),
+        ];
+        for (n, op) in ops.into_iter().enumerate() {
+            store
+                .apply(&scope, op, &EditKey::new(format!("k{n}")))
+                .await
+                .unwrap();
+        }
+        let kept: Vec<(String, Option<String>, String)> = log
+            .memory_left(10)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .map(|left| (left.entry, left.replaced_by, left.key))
+            .collect();
+        let row = |entry: &str, by: Option<&str>, key: &str| {
+            (entry.to_owned(), by.map(str::to_owned), key.to_owned())
+        };
+        assert_eq!(
+            kept,
+            vec![
+                row("tea a", Some("tea b"), "k2"),
+                row("tea b", Some("tea c"), "k3"),
+                row("tea c", Some("tea b"), "k4"),
+                row("tea b", None, "k5"),
+            ]
+        );
+        assert_eq!(
+            store.load(&scope).await.unwrap()[0].entries,
+            vec![String::from("tea b")]
+        );
+
+        // A replay of the twin remove changes nothing, and adds no record.
+        store
+            .apply(&scope, remove("tea b"), &EditKey::new("k5"))
+            .await
+            .unwrap();
+        assert_eq!(log.memory_left(10).unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_replay_of_a_twin_remove_keeps_no_record() {
+        // The record of the first run is gone, so the replay records it
+        // again. The store changes nothing, so that record goes too.
+        let (store, log) = recorded();
+        let scope = MemoryScope::new("s");
+        for (key, text) in [("k1", "tea a"), ("k2", "tea b")] {
+            store
+                .apply(&scope, add(text), &EditKey::new(key))
+                .await
+                .unwrap();
+        }
+        let twin = MemoryOp::Replace {
+            block: String::from("memory"),
+            old: String::from("tea a"),
+            text: String::from("tea b"),
+        };
+        store
+            .apply(&scope, twin, &EditKey::new("k3"))
+            .await
+            .unwrap();
+        store
+            .apply(&scope, remove("tea b"), &EditKey::new("k4"))
+            .await
+            .unwrap();
+        assert!(log.forget_left("s", "k4").unwrap());
+        store
+            .apply(&scope, remove("tea b"), &EditKey::new("k4"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load(&scope).await.unwrap()[0].entries,
+            vec![String::from("tea b")]
+        );
+        let keys: Vec<String> = log
+            .memory_left(10)
+            .unwrap()
+            .into_iter()
+            .map(|left| left.key)
+            .collect();
+        assert_eq!(keys, vec![String::from("k3")]);
+    }
+
+    #[tokio::test]
+    async fn the_record_holds_each_entry_that_left_the_block() {
+        // A property in small: after any edits, each copy that went into
+        // the block is still there or has a record. A twin counts too.
+        let (store, log) = recorded();
+        let scope = MemoryScope::new("s");
+        let replace = |old: &str, text: &str| MemoryOp::Replace {
+            block: String::from("memory"),
+            old: old.to_owned(),
+            text: text.to_owned(),
+        };
         let ops = [
             add("a1"),
             add("b2"),
             add("c3"),
             remove("b2"),
-            MemoryOp::Replace {
-                block: String::from("memory"),
-                old: String::from("a1"),
-                text: String::from("a1 and c3"),
-            },
+            replace("a1", "a1 and c3"),
+            remove("a1 and c3"),
+            add("a1"),
+            replace("a1", "c3"),
             remove("c3"),
+            replace("c3", "d4"),
+            remove("d4"),
         ];
-        let mut seen = BTreeSet::new();
+        let mut went_in: Vec<String> = Vec::new();
         for (n, op) in ops.into_iter().enumerate() {
-            if let MemoryOp::Add { text, .. } | MemoryOp::Replace { text, .. } = &op {
-                seen.insert(text.clone());
-            }
-            let _ = store
+            let text = match &op {
+                MemoryOp::Add { text, .. } | MemoryOp::Replace { text, .. } => Some(text.clone()),
+                MemoryOp::Remove { .. } => None,
+            };
+            store
                 .apply(&scope, op, &EditKey::new(format!("k{n}")))
-                .await;
+                .await
+                .unwrap();
+            went_in.extend(text);
         }
         let now = store.load(&scope).await.unwrap()[0].entries.clone();
         let left: Vec<String> = log
-            .memory_left(10)
+            .memory_left(20)
             .unwrap()
             .into_iter()
             .map(|left| left.entry)
             .collect();
-        for entry in seen {
+        for entry in &went_in {
+            let kept = memory_copies::copies(&now, entry) + memory_copies::copies(&left, entry);
             assert!(
-                now.contains(&entry) || left.contains(&entry),
-                "{entry} left with no record"
+                kept >= memory_copies::copies(&went_in, entry),
+                "a copy of {entry} left with no record"
             );
         }
+        assert_eq!(now, Vec::<String>::new());
     }
 
     #[test]
     fn the_context_follows_the_cap_and_the_model() {
         let mut config = littleguy_core::Config::parse("owner = \"mark\"").unwrap();
         assert_eq!(
-            context_of(&config),
+            context_of(&config, None),
             littleguy_core::compaction::DEFAULT_REQUEST_CAP
         );
         config.model.name = Some(String::from("claude-sonnet-4-5"));
-        assert_eq!(context_of(&config), 800_000);
-        config.max_request_bytes = Some(600_000);
-        assert_eq!(context_of(&config), 600_000);
+        // The cap follows the window at three bytes a token, under the four
+        // characters a token of the window.
+        assert_eq!(context_of(&config, None), 600_000);
+        config.max_request_bytes = Some(500_000);
+        assert_eq!(context_of(&config, None), 500_000);
+        config.max_request_bytes = None;
+        let found = crate::window::Window {
+            tokens: 64_000,
+            source: crate::window::Source::OpenRouter,
+        };
+        assert_eq!(
+            context_of(&config, Some(found)),
+            192_000,
+            "the found window wins"
+        );
     }
 }

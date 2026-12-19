@@ -53,7 +53,15 @@ pub(super) async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
         .unwrap();
     stores.mark_sent("brief:1").unwrap();
     stores
-        .record_approval("c", "run_code", &json!({"a": 1}), "ask")
+        .record_notice(&littleguy_stores::Notice {
+            key: "k",
+            execution: "e1",
+            signal: "tool_approval:0:0:c",
+            tool: "run_code",
+            arguments: &json!({"a": 1}),
+            truncated: false,
+            reason: "ask",
+        })
         .unwrap();
 }
 
@@ -985,30 +993,90 @@ pub(super) async fn wait_serving(fleet: &Durability, epoch: u64) {
         .expect("the tenant serves again");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
-    let dir = tempfile::tempdir().unwrap();
-    let replica = dir.path().join("replica");
-    let volume = dir.path().join("volume");
-    let table = Arc::new(Table::default());
-    let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+/// The log lines of a test runtime, so a failure can say why.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
 
-    // The Sprite sleeps: no renewal lands, and the local lease runs out.
-    // zerg still holds the slot for this host.
-    table.set_offline(true);
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(fleet.fence().reason(), None);
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
 
-    // The Sprite wakes. The host renews under its own epoch, opens its
-    // tenant again, and never stops.
-    table.set_offline(false);
-    wait_serving(&fleet, 1).await;
-    assert_eq!(fleet.fence().reason(), None);
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(fleet.fence().reason(), None);
-    fleet.close().await;
-    // A host that served on releases its slots at close.
-    assert!(table.live().is_empty(), "{:?}", table.live());
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// A runtime of several threads whose every thread logs to `captured`,
+/// and the log for the thread that calls `block_on`. The engine says only
+/// in its log why a close lets a lease lapse instead of a release.
+fn logged_runtime(captured: &Captured) -> (tokio::runtime::Runtime, tracing::Dispatch) {
+    let writer = captured.clone();
+    let dispatch = tracing::Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let threads = dispatch.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            // The guard lives as long as the thread of the runtime.
+            std::mem::forget(tracing::dispatcher::set_default(&threads));
+        })
+        .build()
+        .unwrap();
+    (runtime, dispatch)
+}
+
+#[test]
+fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
+    let captured = Captured::default();
+    let (runtime, dispatch) = logged_runtime(&captured);
+    // The close runs on this thread, so its log goes to `captured` too.
+    let _logged = tracing::dispatcher::set_default(&dispatch);
+    let live = runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let replica = dir.path().join("replica");
+        let volume = dir.path().join("volume");
+        let table = Arc::new(Table::default());
+        let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+
+        // The Sprite sleeps: no renewal lands, and the local lease runs out.
+        // zerg still holds the slot for this host.
+        table.set_offline(true);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(fleet.fence().reason(), None);
+
+        // The Sprite wakes. The host renews under its own epoch, opens its
+        // tenant again, and never stops.
+        table.set_offline(false);
+        wait_serving(&fleet, 1).await;
+        assert_eq!(fleet.fence().reason(), None);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(fleet.fence().reason(), None);
+        fleet.close().await;
+        table.live()
+    });
+    drop(runtime);
+    // A host that served on releases its slots at close. The log says why
+    // a close let the lease lapse instead. The engine skips the release
+    // when it cannot take the volume lock alone at that moment. A child
+    // that another test forks holds the lock file until it execs, so a
+    // busy test run hits this. That skip is no lapse of this host.
+    let log = captured.text();
+    let busy_volume = log.contains("another process on this volume serves; not released");
+    assert!(live.is_empty() || busy_volume, "{live:?}\n{log}");
+    assert!(!log.contains("the ranges lapse instead"), "{log}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1140,4 +1208,151 @@ async fn the_oauth_connections_come_back_from_the_replica() {
     }
     back.stop().await;
     fleet.close().await;
+}
+
+#[tokio::test]
+async fn a_lapse_holds_the_sprite_until_its_cap() {
+    let start = Instant::now();
+    let mut hold = LapseHold::start(start);
+    assert!(hold.guard.is_some(), "a lapse holds at once");
+    let mut now = start;
+    // Polls each five seconds, until two minutes of awake time pass.
+    for _ in 0..23 {
+        now += FENCE_POLL;
+        assert!(!hold.poll(now), "the hold stays under its cap");
+        assert!(hold.guard.is_some());
+    }
+    now += FENCE_POLL;
+    assert!(hold.poll(now), "the hold lets go at its cap");
+    assert!(hold.guard.is_none());
+    now += FENCE_POLL;
+    assert!(!hold.poll(now), "the hold lets go once");
+    assert!(hold.guard.is_none());
+}
+
+#[tokio::test]
+async fn a_pass_of_the_watch_holds_only_under_the_lapse_cap() {
+    assert!(pass_holds(None), "a serving host holds each pass");
+    let start = Instant::now();
+    let mut hold = LapseHold::start(start);
+    assert!(pass_holds(Some(&hold)), "a lapse under its cap holds");
+    let mut now = start;
+    for _ in 0..30 {
+        now += FENCE_POLL;
+        hold.poll(now);
+    }
+    assert!(
+        !pass_holds(Some(&hold)),
+        "a lapse past its cap holds no pass, so zerg down lets the Sprite pause"
+    );
+    now += Duration::from_secs(600);
+    hold.poll(now);
+    assert!(pass_holds(Some(&hold)), "the next wake holds again");
+}
+
+#[tokio::test]
+async fn a_pause_gives_the_next_wake_a_hold_of_its_own() {
+    let start = Instant::now();
+    let mut hold = LapseHold::start(start);
+    let mut now = start;
+    for _ in 0..30 {
+        now += FENCE_POLL;
+        hold.poll(now);
+    }
+    assert!(hold.guard.is_none(), "the cap passed");
+    // The Sprite pauses for ten minutes, and a hook wakes it.
+    now += Duration::from_secs(600);
+    assert!(!hold.poll(now));
+    assert!(hold.guard.is_some(), "the wake holds again");
+}
+
+#[tokio::test]
+async fn a_slow_renewal_counts_as_awake_time() {
+    let start = Instant::now();
+    let mut hold = LapseHold::start(start);
+    // Each poll waits five seconds and a renewal that times out after twenty.
+    let mut now = start;
+    let mut let_go = false;
+    for _ in 0..5 {
+        now += FENCE_POLL + Duration::from_secs(20);
+        let_go |= hold.poll(now);
+    }
+    assert!(let_go, "five slow polls pass the cap of two minutes");
+}
+
+/// A ship that checkpointed names what it did. A ship that only uploaded
+/// frames held no lock of the file, so it names nothing.
+#[test]
+fn a_ship_names_its_checkpoint_or_snapshot() {
+    let mut report = TickReport::default();
+    assert_eq!(ship_kind(&report), None);
+    report.segments = 1;
+    assert_eq!(ship_kind(&report), None);
+    report.checkpointed = true;
+    assert_eq!(ship_kind(&report), Some(ShipKind::Checkpoint));
+    report.snapshot_taken = true;
+    assert_eq!(ship_kind(&report), Some(ShipKind::Snapshot));
+}
+
+/// A slow ship that checkpointed goes on the slow page, so a busy drive of
+/// the engine can be set beside it.
+#[test]
+fn a_slow_checkpoint_goes_on_the_slow_page() {
+    use littleguy_stores::sql_profile::{DbName, SlowKind, global};
+    let owner = OwnerName::new("mark").unwrap();
+    let report = TickReport {
+        checkpointed: true,
+        ..TickReport::default()
+    };
+    let took = global().slow() + Duration::from_secs(7);
+    note_ship(&owner, &report, took);
+    // The profiler serves the whole test process, so count only this ship.
+    let ours = || {
+        global()
+            .snapshot()
+            .slow_list
+            .iter()
+            .filter(|slow| {
+                slow.kind == SlowKind::Checkpoint
+                    && slow.db == DbName::Runtime
+                    && slow.took == took
+                    && slow.site.as_deref() == Some("replicator checkpoint")
+            })
+            .count()
+    };
+    assert_eq!(ours(), 1);
+    // A ship that did not checkpoint adds nothing.
+    note_ship(&owner, &TickReport::default(), took);
+    assert_eq!(ours(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn startup_keeps_the_opening_epoch_when_the_lease_lapses() {
+    // Stall the single runtime thread after store preparation so no renewal
+    // can run before startup records the epoch. The test lease lasts 3s.
+    static STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    struct Stall;
+    impl std::io::Write for Stall {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(bytes).contains("the tenant database is open") {
+                std::thread::sleep(Duration::from_secs(4));
+                STALLED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = tracing_subscriber::fmt().with_writer(|| Stall).finish();
+    let _guard = tracing::subscriber::set_default(log);
+    let dir = tempfile::tempdir().unwrap();
+    let volume = dir.path().join("volume");
+    let replica = dir.path().join("replica");
+    let table = Arc::new(Table::default());
+    let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+    let epoch = fleet.tenant().unwrap().epoch;
+    assert!(STALLED.load(std::sync::atomic::Ordering::Relaxed));
+    fleet.close().await;
+    assert_eq!(epoch, Some(1));
 }

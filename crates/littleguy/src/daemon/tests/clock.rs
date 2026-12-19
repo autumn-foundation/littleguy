@@ -19,13 +19,11 @@ impl AgentModel for Seen {
         Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
     > {
         use autumn_harvest_agent::{ChatResponse, ContentPart, StopReason, TokenUsage};
-        let last = request
-            .messages
+        let last = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
             .map(message_text)
             .unwrap_or_default();
-        let raw = request
-            .messages
+        let raw = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
             .and_then(|message| {
                 message.content.iter().find_map(|part| match part {
@@ -127,17 +125,17 @@ async fn a_reload_turns_the_clock_off_and_on() {
         false,
     )
     .unwrap()
-    .with_config_file(file.clone());
+    .with_config_file(file.clone(), None);
     daemon.handle_request(UID, request("t-1", "one")).await;
     assert_eq!(model.texts.lock().unwrap().last().unwrap(), "one");
 
     // The switch alone is a change, so the reload applies it.
     std::fs::write(&file, "owner = \"mark\"\nclock = true").unwrap();
     let answer = daemon.handle_request(UID, Request::Reload).await;
-    let Response::Reloaded { profile, .. } = answer else {
+    let Response::Reloaded { applied, .. } = answer else {
         panic!("no reload: {answer:?}");
     };
-    assert_eq!(profile, ["clock"]);
+    assert_eq!(applied, ["clock"]);
     daemon.handle_request(UID, request("t-2", "two")).await;
     assert!(
         model

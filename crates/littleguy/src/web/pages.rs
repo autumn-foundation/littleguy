@@ -26,9 +26,22 @@ use super::{Owner, Web};
 #[cfg(feature = "ahead")]
 mod ahead;
 mod answer;
+#[cfg(feature = "brief-wait")]
+mod brief_wait;
+#[cfg(feature = "diary")]
+mod diary;
+#[cfg(feature = "history-find")]
+mod find;
 #[cfg(feature = "lately")]
 mod lately;
+mod metaskill;
+#[cfg(feature = "reversibility")]
+mod reversibility;
+#[cfg(feature = "rhythm")]
+mod rhythm;
 mod scripts;
+#[cfg(feature = "shelf")]
+mod shelf;
 mod sql;
 mod unread;
 use crate::client::render;
@@ -87,6 +100,9 @@ pub fn routes() -> Vec<autumn_web::Route> {
         past,
         decide_plan,
         decide_skill,
+        accept_flagged_skill,
+        accept_flagged_script,
+        metaskill::set_metaskill,
         add_skill,
         decide_patch,
         accept_script,
@@ -119,13 +135,24 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .into_iter()
     .chain(ahead_routes())
     .chain(lately_routes())
+    .chain(diary_routes())
+    .chain(rhythm_routes())
+    .chain(brief_wait_routes())
+    .chain(shelf_routes())
+    .chain(reversibility_routes())
     .collect()
 }
 
 /// The route of the Ahead page (ADR `the-owner-looks-ahead`).
 #[cfg(feature = "ahead")]
 fn ahead_routes() -> Vec<autumn_web::Route> {
-    routes![ahead::ahead_page]
+    let page = routes![ahead::ahead_page];
+    #[cfg(feature = "ahead-ics")]
+    let page = page
+        .into_iter()
+        .chain(routes![ahead::ahead_calendar])
+        .collect();
+    page
 }
 
 /// No Ahead page in a build without the look-ahead list.
@@ -143,6 +170,68 @@ fn lately_routes() -> Vec<autumn_web::Route> {
 /// No Lately page in a build without the look-back list.
 #[cfg(not(feature = "lately"))]
 const fn lately_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Diary page (ADR `the-owner-reads-the-diary`).
+#[cfg(feature = "diary")]
+fn diary_routes() -> Vec<autumn_web::Route> {
+    routes![diary::diary_page]
+}
+
+/// No Diary page in a build without the diary.
+#[cfg(not(feature = "diary"))]
+const fn diary_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Rhythm page (ADR `the-owner-sees-when-they-write`).
+#[cfg(feature = "rhythm")]
+fn rhythm_routes() -> Vec<autumn_web::Route> {
+    routes![rhythm::rhythm_page]
+}
+
+/// No Rhythm page in a build without the rhythm.
+#[cfg(not(feature = "rhythm"))]
+const fn rhythm_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Brief wait page (ADR `the-brief-meets-the-owner`).
+#[cfg(feature = "brief-wait")]
+fn brief_wait_routes() -> Vec<autumn_web::Route> {
+    routes![brief_wait::brief_wait_page]
+}
+
+/// No Brief wait page in a build without the brief wait.
+#[cfg(not(feature = "brief-wait"))]
+const fn brief_wait_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Shelf page (ADR
+/// `the-owner-sees-which-skills-earn-their-place`).
+#[cfg(feature = "shelf")]
+fn shelf_routes() -> Vec<autumn_web::Route> {
+    routes![shelf::shelf_page]
+}
+
+/// No Shelf page in a build without the shelf.
+#[cfg(not(feature = "shelf"))]
+const fn shelf_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Reversibility page (ADR
+/// `write-reversibility-in-shadow`).
+#[cfg(feature = "reversibility")]
+fn reversibility_routes() -> Vec<autumn_web::Route> {
+    routes![reversibility::reversibility_page]
+}
+
+/// No Reversibility page in a build without reversibility.
+#[cfg(not(feature = "reversibility"))]
+const fn reversibility_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -272,6 +361,17 @@ fn turn(turn: &Turn) -> Markup {
     }
 }
 
+/// One kept news turn that left the window before the owner looked. It
+/// shows at the end of the thread, so the owner sees it.
+pub(super) fn earlier_turn(text: &str) -> Markup {
+    html! {
+        div.earlier {
+            p.unprompted { "littleguy, on its own, earlier" }
+            (answer_turn(text, true))
+        }
+    }
+}
+
 /// The style of an answer: markdown in a chat bubble.
 fn answer_markdown(markdown: Markstream) -> Markup {
     let markdown = markdown.mode(Mode::Chat).class("markstream body");
@@ -306,13 +406,14 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let history = ask(&web, Request::History).await;
+    // One read gives the thread and the kept news that left its window.
+    let thread = ask(&web, Request::Thread).await;
     // The owner sees the thread now, so its news is no longer new.
-    let mark = match &history {
-        Answer::History { turns } => crate::unread::mark_of(turns),
-        _ => crate::unread::mark_of(&[]),
+    let (mark, read) = match &thread {
+        Answer::Thread { turns, kept, .. } => (crate::unread::mark_of(turns), *kept),
+        _ => (crate::unread::mark_of(&[]), 0),
     };
-    let seen = matches!(history, Answer::History { .. }) && unread::see(&web, &mark).await;
+    let seen = matches!(thread, Answer::Thread { .. }) && unread::see(&web, &mark, read).await;
     let count = if seen { 0 } else { unread::count(&web).await };
     let pending = pending(&web).await;
     let body = html! {
@@ -320,9 +421,12 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
         main.chat {
             div #scroller {
                 div #thread aria-live="polite" {
-                    @match &history {
-                        Answer::History { turns } if turns.is_empty() => p.empty { "Say hi to littleguy." },
-                        Answer::History { turns } => (thread_turns(turns, None)),
+                    @match &thread {
+                        Answer::Thread { turns, earlier, .. } if turns.is_empty() && earlier.is_empty() => p.empty { "Say hi to littleguy." },
+                        Answer::Thread { turns, earlier, .. } => {
+                            (thread_turns(turns, None))
+                            @for row in earlier { (earlier_turn(&row.text)) }
+                        }
                         other => (note(other)),
                     }
                 }
@@ -331,9 +435,14 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                     span.dot {} span.dot {} span.dot {}
                     span.label { "littleguy is thinking…" }
                 }
-                (unread::poller(&mark, 0, false))
+                (unread::poller(&mark, read, 0, false))
             }
             div.composer-wrap {
+                // A send that fails says why here, and the text goes back
+                // in the box. htmx swaps no failed answer, so the chat
+                // script fills it. It stays empty, and so in place, for
+                // the alert to read out its text.
+                p #send-error.error role="alert" {}
                 // The chat script shows the dots and locks the button until
                 // the answer settles.
                 form #composer hx-post="/chat" hx-target="#thread" hx-swap="beforeend" {
@@ -476,6 +585,56 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                     }
                 }
             }
+            @if cfg!(feature = "diary") {
+                section {
+                    h2 { "Diary" }
+                    p {
+                        a href="/diary" { "What each day cost" }
+                        ": the model calls and their cost for each day, beside the ticks \
+                         that ran on their own."
+                    }
+                }
+            }
+            @if cfg!(feature = "rhythm") {
+                section {
+                    h2 { "Rhythm" }
+                    p {
+                        a href="/rhythm" { "When you write" }
+                        ": your turns by weekday and hour, and the quiet hours that the \
+                         heartbeat could keep."
+                    }
+                }
+            }
+            @if cfg!(feature = "shelf") {
+                section {
+                    h2 { "Shelf" }
+                    p {
+                        a href="/shelf" { "Which skills earn their place" }
+                        ": each kept skill beside the conversations that read it, and \
+                         what the idle ones cost each prompt."
+                    }
+                }
+            }
+            @if cfg!(feature = "reversibility") {
+                section {
+                    h2 { "Reversibility" }
+                    p {
+                        a href="/reversibility" { "What enforce would stop" }
+                        ": each tool call by its class, and the calls that a stricter gate \
+                         would have asked or denied, counted in shadow."
+                    }
+                }
+            }
+            @if cfg!(feature = "brief-wait") {
+                section {
+                    h2 { "Brief wait" }
+                    p {
+                        a href="/brief-wait" { "How long the brief waits" }
+                        ": each morning, the brief beside your first turn, and the time \
+                         that has it ready just before you."
+                    }
+                }
+            }
             section {
                 h2 { "SQL" }
                 p {
@@ -571,7 +730,7 @@ fn note_url(name: &str) -> String {
 }
 
 /// The URL of the skills tab with the skill `name` open.
-fn skill_url(name: &str) -> String {
+pub(super) fn skill_url(name: &str) -> String {
     let mut url = String::from("/workspace?tab=skills&name=");
     url.extend(form_urlencoded::byte_serialize(name.as_bytes()));
     url
@@ -607,8 +766,17 @@ fn tabs(current: Tab, counts: &Counts, oob: bool) -> Markup {
         Answer::Plans { goals, .. } => goals.iter().filter(|g| g.status == "proposed").count(),
         _ => 0,
     };
+    // A draft whose evals still run does not wait for the owner yet.
     let drafts = match skills {
-        Answer::Skills { drafts, .. } => drafts.len(),
+        Answer::Skills { drafts, .. } => drafts
+            .iter()
+            .filter(|draft| {
+                !draft
+                    .evals
+                    .as_ref()
+                    .is_some_and(|run| matches!(run.state.as_str(), "queued" | "running"))
+            })
+            .count(),
         _ => 0,
     };
     let patches = match &counts.patches {
@@ -741,20 +909,49 @@ async fn files_view(web: &Owner, path: Option<&str>) -> Markup {
     }
 }
 
+/// The query of the History page.
+#[derive(Debug, Deserialize)]
+struct HistoryQuery {
+    /// The words to find (ADR `the-owner-finds-a-past-conversation`). A
+    /// repeated `find` is no error: the first value that is not blank
+    /// counts (issue #287). The find only reads, so the page can ignore the
+    /// other values.
+    #[serde(default)]
+    find: Vec<String>,
+}
+
 /// The past conversations of the web and the CLI, newest first (ADR
 /// 0039). The page says how long they stay, so a short list never looks
-/// like lost history.
+/// like lost history. With `find`, it lists the turns that hold the words
+/// instead.
 #[get("/history")]
-async fn history(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
+async fn history(
+    State(state): State<AppState>,
+    session: Session,
+    csrf: CsrfToken,
+    Query(query): Query<HistoryQuery>,
+) -> Response {
     let web = match signed(&state, &session, false).await {
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let listing = ask(&web, Request::Conversations).await;
+    let words = query
+        .find
+        .into_iter()
+        .find(|words| !words.trim().is_empty());
     let count = unread::count(&web).await;
+    if let Some(found) = found_past(&web, words.as_deref()).await {
+        let body = html! {
+            (bar(csrf.token(), "/history", count))
+            main.history { (found) }
+        };
+        return page(&unread::titled("History", count), Some(csrf.token()), &body).into_response();
+    }
+    let listing = ask(&web, Request::Conversations).await;
     let body = html! {
         (bar(csrf.token(), "/history", count))
         main.history {
+            (find_box(None))
             @match &listing {
                 Answer::Conversations { entries, keep_days, partial } => {
                     p.note.keep { (crate::client::keep_line(*keep_days)) }
@@ -787,6 +984,37 @@ async fn history(State(state): State<AppState>, session: Session, csrf: CsrfToke
         }
     };
     page(&unread::titled("History", count), Some(csrf.token()), &body).into_response()
+}
+
+/// The find box with the turns that hold `words`. `None` with no words,
+/// so the page lists the conversations.
+#[cfg(feature = "history-find")]
+async fn found_past(web: &Owner, words: Option<&str>) -> Option<Markup> {
+    let words = words?;
+    let found = find::found(web, words).await;
+    Some(html! { (find::find_box(Some(words))) (found) })
+}
+
+/// A build without the find lists the conversations for any query.
+#[cfg(not(feature = "history-find"))]
+#[expect(
+    clippy::unused_async,
+    reason = "the build with the find asks the daemon, which waits"
+)]
+async fn found_past(_web: &Owner, _words: Option<&str>) -> Option<Markup> {
+    None
+}
+
+/// The find box of the History page, in a build with the find.
+#[cfg(feature = "history-find")]
+fn find_box(words: Option<&str>) -> Markup {
+    find::find_box(words)
+}
+
+/// No find box in a build without the find.
+#[cfg(not(feature = "history-find"))]
+fn find_box(_words: Option<&str>) -> Markup {
+    html! {}
 }
 
 /// The first text of a conversation as its title: one line, cut for the
@@ -973,7 +1201,9 @@ fn idea_doc(idea: &crate::protocol::IdeaEntry, answered: bool) -> Markup {
 }
 
 /// The notes tab: the notes by name, and the note `name`, or the first.
-/// The owner reads them here; littleguy writes them.
+/// The owner reads them here; littleguy writes them. Each name shows its
+/// hidden characters as marks, in its own `bdi`. So a name from before
+/// issue 141 cannot change the order of the text around it.
 fn notes_view(notes: &Answer, name: Option<&str>) -> Markup {
     html! {
         div #plan-view.split {
@@ -992,7 +1222,7 @@ fn notes_view(notes: &Answer, name: Option<&str>) -> Markup {
                                     a href=(url) aria-current=[current.then_some("page")]
                                         hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                                         hx-swap="outerHTML" hx-push-url="true" {
-                                        span.path { (note.name) }
+                                        span.path { bdi { (marked(&note.name)) } }
                                         span.size { (note.text.chars().count()) " chars" }
                                     }
                                 }
@@ -1002,7 +1232,7 @@ fn notes_view(notes: &Answer, name: Option<&str>) -> Markup {
                     section #file {
                         @match open {
                             Some(note) => article.doc {
-                                header { h2 { (note.name) } }
+                                header { h2 { bdi { (marked(&note.name)) } } }
                                 p.meta { "changed " (when(note.updated_ms)) }
                                 (markdown(&note.text))
                             },
@@ -1184,13 +1414,157 @@ async fn decide_plan(
 /// One skill, a draft or a file that does not load, as a document.
 enum SkillItem<'a> {
     Draft(&'a crate::protocol::SkillDraftEntry),
-    Skill(&'a crate::protocol::SkillEntry),
+    Skill(&'a crate::protocol::SkillEntry, SkillEvals<'a>),
     Invalid(&'a crate::protocol::InvalidSkill),
+    /// The log of the gate (ADR `a-skill-proves-its-gain`).
+    Log(
+        &'a crate::protocol::EvalGate,
+        &'a [crate::protocol::EvalRunEntry],
+    ),
+    /// The clusters and the categories over their cap (ADR
+    /// `skills-consolidate-before-accept`).
+    Consolidation(&'a crate::protocol::SkillConsolidation),
+    /// The risky paths through the kept library (ADR
+    /// `a-skill-is-vetted-for-its-use`).
+    Chains(&'a [crate::protocol::ChainEntry]),
+    /// The guide that a task skill is written from (ADR
+    /// `a-metaskill-writes-the-skill`).
+    Metaskill(&'a crate::protocol::MetaskillEntry),
+}
+
+/// What the evals say of an accepted skill: whether it keeps evals, and
+/// its newest re-run.
+#[derive(Clone, Copy)]
+struct SkillEvals<'a> {
+    kept: bool,
+    last: Option<&'a crate::protocol::EvalRunEntry>,
+    /// The gate, whose model the validation names. `None` shows no
+    /// validation.
+    gate: Option<&'a crate::protocol::EvalGate>,
+}
+
+impl<'a> SkillEvals<'a> {
+    /// What the evals say of `skill`: whether `kept` names it, its newest
+    /// run among `runs`, and the gate.
+    fn of(
+        skill: &crate::protocol::SkillEntry,
+        kept: &[String],
+        runs: &'a [crate::protocol::EvalRunEntry],
+        gate: Option<&'a crate::protocol::EvalGate>,
+    ) -> Self {
+        Self {
+            kept: kept.contains(&skill.name),
+            last: runs
+                .iter()
+                .find(|run| run.subject == "skill" && run.name == skill.name),
+            gate,
+        }
+    }
+}
+
+/// The id that opens the log of the gate. No draft has id 0.
+const GATE_LOG_ID: i64 = 0;
+
+/// The id that opens the consolidation. No draft has a negative id.
+const CONSOLIDATION_ID: i64 = -1;
+
+/// The id that opens the chains of the kept library.
+const CHAINS_ID: i64 = -2;
+
+/// The state of an eval run, in words.
+fn eval_state_words(state: &str) -> &'static str {
+    match state {
+        "queued" => "waits to measure",
+        "running" => "measuring",
+        "gain" => "gain",
+        "no_gain" => "no gain",
+        "off" => "not measured: the evals are off",
+        "flagged" => "flagged by the vet",
+        "superseded" => "superseded",
+        _ => "unmeasured",
+    }
+}
+
+/// A score from 0 to 1000 as a share, such as `0.83`.
+fn share(score: Option<u32>) -> String {
+    score.map_or_else(
+        || String::from("–"),
+        |score| format!("{:.2}", f64::from(score) / 1000.0),
+    )
+}
+
+/// One row of trials as dots, with the mean, the lowest and the highest.
+fn trial_row(label: &str, trials: &[crate::protocol::TrialEntry]) -> Markup {
+    let scores: Vec<u32> = trials.iter().map(|trial| trial.score).collect();
+    let n = u64::try_from(scores.len()).unwrap_or(u64::MAX);
+    let mean = (n > 0).then(|| littleguy_core::skill_gate::sum_from(&scores, 0) / n);
+    let mean = mean.map(|mean| u32::try_from(mean).unwrap_or(u32::MAX));
+    html! {
+        div.trial-row {
+            span.arm { (label) }
+            span.trials {
+                @for trial in trials {
+                    @let kind = match trial.score { 1000 => "full", 0 => "zero", _ => "part" };
+                    span class={"trial " (kind)}
+                        title={ "score " (share(Some(trial.score))) ", exit " (trial.status)
+                            @if let Some(rounds) = trial.rounds { ", " (rounds) " rounds" }
+                            ", " (trial.ms / 1000) " s" } {}
+                }
+            }
+            span.spread {
+                "mean " (share(mean))
+                " · low " (share(scores.iter().min().copied()))
+                " · high " (share(scores.iter().max().copied()))
+            }
+        }
+    }
+}
+
+/// The evals of one run: the verdict, then each case with its trials.
+fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
+    let done: usize = run
+        .cases
+        .iter()
+        .map(|case| case.with.len() + case.without.len())
+        .sum();
+    let asked = usize::try_from(run.trials).unwrap_or(0) * 2 * run.evals.len();
+    html! {
+        section.evals {
+            p.meta {
+                span class={"tag verdict-" (run.state)} { (eval_state_words(&run.state)) }
+                @if run.state == "running" || run.state == "queued" { " · " (done) " of " (asked) " trials" }
+                @if run.with_mean.is_some() {
+                    " · with " (share(run.with_mean)) " · without " (share(run.without_mean))
+                }
+                " · margin " (share(Some(run.margin)))
+                " · " (run.reason)
+                @if let Some(note) = &run.note { " · " (note) }
+            }
+            @for (index, case) in run.evals.iter().enumerate() {
+                div.eval-case {
+                    p { strong { "Case " (index + 1) ": " } (case.task) }
+                    p.meta {
+                        @for check in &case.checks {
+                            @match check {
+                                littleguy_core::skill_gate::Check::Contains(text) => span.check { "contains “" (text) "”" },
+                                littleguy_core::skill_gate::Check::Absent(text) => span.check { "absent “" (text) "”" },
+                            }
+                            " "
+                        }
+                    }
+                    @if let Some(trials) = run.cases.get(index) {
+                        (trial_row("with", &trials.with))
+                        (trial_row("without", &trials.without))
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A button that sends the owner's skill `action` on `target`, and swaps
 /// the open view with the answer.
-fn skill_button(action: &str, target: &str, label: &str) -> Markup {
+pub(super) fn skill_button(action: &str, target: &str, label: &str) -> Markup {
     let mut url = format!("/skills/{action}/");
     url.extend(form_urlencoded::byte_serialize(target.as_bytes()));
     html! {
@@ -1201,27 +1575,8 @@ fn skill_button(action: &str, target: &str, label: &str) -> Markup {
 /// The document of one skill item.
 fn skill_doc(item: &SkillItem<'_>) -> Markup {
     match item {
-        SkillItem::Draft(draft) => html! {
-            article.doc {
-                header {
-                    h2 { (draft.name) }
-                    div.actions {
-                        (skill_button("accept", &draft.id.to_string(), "Accept"))
-                        (skill_button("decline", &draft.id.to_string(), "Decline"))
-                    }
-                }
-                p.meta {
-                    span.tag { "waiting for you" }
-                    " · drafted by littleguy " (when(draft.created_ms))
-                    @if draft.revises { " · " strong { "replaces the active skill" } }
-                }
-                h3 { "Description" }
-                p { (draft.description) }
-                h3 { "SKILL.md" }
-                (markdown(&draft.body))
-            }
-        },
-        SkillItem::Skill(skill) => html! {
+        SkillItem::Draft(draft) => draft_doc(draft),
+        SkillItem::Skill(skill, evals) => html! {
             article.doc {
                 header {
                     h2 { (skill.name) }
@@ -1229,16 +1584,33 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
                         @let edit = format!("{}&new=1", skill_url(&skill.name));
                         a.button href=(edit) hx-get=(edit) hx-select="#plan-view"
                             hx-target="#plan-view" hx-swap="outerHTML" hx-push-url="true" { "Edit" }
+                        @if evals.kept { (skill_button("rerun", &skill.name, "Run evals again")) }
                         (skill_button("retire", &skill.name, "Retire"))
                     }
+                }
+                @if let Some(run) = evals.last {
+                    @if run.state == "no_gain" {
+                        p.error { "No longer gains (" (run.reason) "). The skill stays: retire it if you agree." }
+                    }
+                    h3 { "Evals" }
+                    (eval_panel(run))
                 }
                 p.meta {
                     span.tag.active { "active" }
                     @if let Some(author) = &skill.author { " · by " (author) }
                     " · " code { (skill.path) }
                 }
+                @if let Some(gate) = evals.gate {
+                    @let (note, holds) = crate::protocol::SkillValidation::note(skill.validated.as_ref(), gate.model.as_deref());
+                    @if holds { p.validated { "Validated: " (note) } }
+                    @else { p.error.validated { "Validation: " (note) } }
+                }
                 h3 { "Description" }
                 p { (skill.description) }
+                @if let Some(vet) = &skill.vet {
+                    h3 { "Vet" }
+                    (vet_panel(None, vet))
+                }
                 h3 { "SKILL.md" }
                 (markdown(&skill.body))
             }
@@ -1250,7 +1622,491 @@ fn skill_doc(item: &SkillItem<'_>) -> Markup {
                 p.error { (file.reason) }
             }
         },
+        SkillItem::Log(gate, runs) => eval_log_doc(gate, runs),
+        SkillItem::Consolidation(found) => consolidation_doc(found),
+        SkillItem::Chains(chains) => chains_doc(chains),
+        SkillItem::Metaskill(found) => metaskill::doc(found),
     }
+}
+
+/// The document of the chains: each path of kept items that starts at a
+/// secret read or a download and ends at a send out or a run. A chain
+/// never blocks a kept item. It asks the owner to read the path.
+pub(super) fn chains_doc(chains: &[crate::protocol::ChainEntry]) -> Markup {
+    html! {
+        article.doc {
+            header { h2 { "Chains" } }
+            p {
+                "Each item passed its vet alone, but these paths join them: a secret read or a download "
+                "that reaches a send out or a run. Read each path. Retire an item when a path should not exist."
+            }
+            ol.chains {
+                @for chain in chains {
+                    li {
+                        @for (at, step) in chain.steps.iter().enumerate() {
+                            @if at > 0 { " → " }
+                            span.tag { (step.subject) } " " strong { (step.name) }
+                            " " code { (step.ops.join(", ")) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The document of the consolidation: each cluster with its links, the
+/// categories over their cap, and the skills with no record.
+pub(super) fn consolidation_doc(found: &crate::protocol::SkillConsolidation) -> Markup {
+    html! {
+        article.doc {
+            header { h2 { "Consolidation" } }
+            p.meta {
+                @if found.on { span.tag.active { "on" } } @else { span.tag { "off" } }
+                " · link at " (found.cluster_at) " of 1000 · merge at " (found.cluster_min)
+                " members · " (found.per_category) " skills per category"
+            }
+            p {
+                "Skills that call the same tools in the same order confuse the choice of a skill. "
+                "A cluster links each pair whose overlap is at or above the link."
+            }
+            @if found.clusters.is_empty() { p.note { "No two skills overlap enough to cluster." } }
+            @for cluster in &found.clusters {
+                section.cluster {
+                    h3 {
+                        @for (at, member) in cluster.members.iter().enumerate() {
+                            @if at > 0 { ", " }
+                            (member.name)
+                            @if !member.kept { " (draft)" }
+                        }
+                    }
+                    (merge_state(cluster))
+                    table.cluster-links {
+                        thead { tr { th { "Skill" } th { "Skill" } th { "Overlap" } } }
+                        tbody {
+                            @for link in &cluster.links {
+                                tr { td { (link.a) } td { (link.b) } td { (link.score) } }
+                            }
+                        }
+                    }
+                }
+            }
+            @if !found.merges.is_empty() {
+                h3 { "Merges that wait" }
+                @for merge in &found.merges { (merge_matrix(merge)) }
+            }
+            @if !found.over_cap.is_empty() {
+                h3 { "Over the cap" }
+                ul {
+                    @for count in &found.over_cap {
+                        li { (count.category) ": " (count.kept) " kept skills, over " (found.per_category) }
+                    }
+                }
+            }
+            @if !found.unrecorded.is_empty() {
+                h3 { "No record yet" }
+                p.note { "These skills have no record of their steps, so no cluster counts them." }
+                ul { @for name in &found.unrecorded { li { (name) } } }
+            }
+        }
+    }
+}
+
+/// Where the merge of `cluster` stands, with Keep apart while it is due.
+fn merge_state(cluster: &crate::protocol::SkillCluster) -> Markup {
+    use crate::protocol::MergeState;
+    html! {
+        @match cluster.merge {
+            MergeState::Short => {}
+            MergeState::Due => p {
+                span.tag.active { "merge due" }
+                " littleguy drafts the merge at its next turn. "
+                (skill_button("keep-merge-apart", &cluster.digest, "Keep apart"))
+            },
+            MergeState::Waiting => p { span.tag { "merge drafted" } " It waits below." },
+            MergeState::Declined => p {
+                span.tag { "kept apart" }
+                " No merge is proposed until one of these skills changes."
+            },
+        }
+    }
+}
+
+/// The review of a waiting merge: one row per source, its record beside
+/// the merged one, and the trials of the merged skill on its cases. A row
+/// whose trials fell below its kept mean shows red.
+fn merge_matrix(merge: &crate::protocol::PendingMerge) -> Markup {
+    let id = merge.draft.to_string();
+    let score = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+    html! {
+        section.merge {
+            h4 {
+                a href=(format!("{}&id={id}", Tab::Skills.url(None))) { (merge.name) }
+                " · evals " (merge.evals)
+            }
+            table.merge-matrix {
+                thead {
+                    tr {
+                        th { "Source" } th { "Trigger" } th { "Boundary" } th { "Sections" }
+                        th { "Kept mean" } th { "Cases" } th { "Merged mean" } th { "Merged low" }
+                    }
+                }
+                tbody {
+                    @for row in &merge.rows {
+                        tr.regressed[row.regressed] {
+                            td { (row.name) } td { (row.trigger) } td { (row.boundary) }
+                            td { (row.sections.join(", ")) }
+                            td { (score(row.kept_mean)) } td { (row.cases) }
+                            td { (score(row.merged_mean)) } td { (score(row.merged_low)) }
+                        }
+                    }
+                    tr.merged {
+                        td { (merge.name) } td { (merge.trigger) } td { (merge.boundary) }
+                        td colspan="5" { "the merged skill" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The document of the skill draft `draft`, with its evals.
+pub(super) fn draft_doc(draft: &crate::protocol::SkillDraftEntry) -> Markup {
+    let state = draft
+        .evals
+        .as_ref()
+        .map_or("unmeasured", |run| run.state.as_str());
+    let id = draft.id.to_string();
+    html! {
+        article.doc {
+            header {
+                h2 { (draft.name) }
+                div.actions {
+                    @match state {
+                        "gain" | "off" => (skill_button("accept", &id, "Accept")),
+                        "queued" | "running" | "flagged" => {}
+                        _ => (skill_button("accept-anyway", &id, "Accept anyway")),
+                    }
+                    @if state == "unmeasured" && draft.evals.is_some() {
+                        (skill_button("rerun-draft", &id, "Run evals again"))
+                    }
+                    @if !draft.variant_of.is_empty() && !draft.proposed_name.is_empty() {
+                        (skill_button("keep-apart", &id, &format!("Keep as a new skill, {}", draft.proposed_name)))
+                    }
+                    (skill_button("decline", &id, "Decline"))
+                }
+            }
+            p.meta {
+                @match state {
+                    "queued" | "running" => span.tag { "measuring" },
+                    "flagged" => span.tag.flagged { "flagged by the vet" },
+                    _ => span.tag { "waiting for you" },
+                }
+                " · drafted by littleguy " (when(draft.created_ms))
+                @if draft.revises { " · " strong { "replaces the active skill" } }
+            }
+            @if !draft.variant_of.is_empty() {
+                (variant_panel(draft))
+            }
+            h3 { "Description" }
+            p { (draft.description) }
+            @if let Ok(record) = serde_json::from_str::<littleguy_core::skill_overlap::Record>(&draft.record) {
+                h3 { "What it does" }
+                (record_panel(&record))
+            }
+            h3 { "Before this skill" }
+            @if draft.null_hypothesis.is_empty() { p.note { "No null hypothesis." } }
+            @else { p { (draft.null_hypothesis) } }
+            @if let Some(vet) = &draft.vet {
+                h3 { "Vet" }
+                (vet_panel(Some(&format!("/skills/accept-flags/{}", draft.id)), vet))
+            }
+            h3 { "Evals" }
+            @match &draft.evals {
+                Some(run) => (eval_panel(run)),
+                None => p.note { "No evals ran." },
+            }
+            h3 { "SKILL.md" }
+            (markdown(&draft.body))
+        }
+    }
+}
+
+/// The vet of a skill or a script (ADR `a-skill-is-vetted-for-its-use`):
+/// each sensitive operation with the answer of the model. For a flagged
+/// draft, `accept` is the URL of the tap that accepts it with each flag
+/// named. A kept text has none: the vet never refuses it.
+pub(super) fn vet_panel(accept: Option<&str>, vet: &crate::protocol::VetEntry) -> Markup {
+    let words = match vet.verdict.as_str() {
+        "clear" => "clear: nothing sensitive, or only what its use needs",
+        "note" => "note: each operation is justified by its use, and some are medium",
+        _ => "flag: an operation is high, unjustified or unanswered",
+    };
+    html! {
+        section.vet {
+            p {
+                span class={"tag vet-" (vet.verdict)} { (words) }
+                @if !vet.model.is_empty() { " · by " (vet.model) }
+                " · " (when(vet.at_ms))
+            }
+            @if let Some(note) = &vet.note { p.note { (note) } }
+            @if !vet.ops.is_empty() {
+                table.vet-ops {
+                    thead { tr { th { "Operation" } th { "Line" } th { "Text" } th { "Severity" } th { "Why the use needs it" } } }
+                    tbody {
+                        @for op in &vet.ops {
+                            tr class={ @if op.flags { "flags" } } {
+                                td { (op.kind) @if op.added { " (added by the vet)" } }
+                                td { (op.line) }
+                                td { code { (op.matched) } }
+                                td { (op.severity.as_deref().unwrap_or("no answer")) }
+                                td {
+                                    @if op.justification.is_empty() { em { "none" } } @else { (op.justification) }
+                                    @if !op.specific && !op.justification.is_empty() { " " em { "(fits any use)" } }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if let (true, Some(accept)) = (vet.verdict == "flag", accept) {
+                form hx-post=(accept) hx-target="#plan-view" hx-swap="outerHTML" {
+                    input type="hidden" name="flags" value=(vet.flags.join(","));
+                    label.check {
+                        input type="checkbox" name="confirm" required;
+                        span { "I read each flag: " (vet.flags.join(", ")) ". Accept the draft all the same." }
+                    }
+                    div.actions { button type="submit" { "Accept with these flags" } }
+                }
+            }
+        }
+    }
+}
+
+/// A variant of a kept skill: which skill it revises, and how it differs
+/// by section (ADR `skills-consolidate-before-accept`).
+fn variant_panel(draft: &crate::protocol::SkillDraftEntry) -> Markup {
+    html! {
+        section.variant {
+            p {
+                "This draft does what the skill " strong { (draft.variant_of) } " does, so it waits as a revision of it."
+                @if !draft.proposed_name.is_empty() {
+                    " The assistant named it " code { (draft.proposed_name) } ". Keep it apart only when it is a different skill."
+                }
+            }
+            @if draft.variant_diff.is_empty() {
+                p.note { "The skill it revises is not in the folder now." }
+            } @else {
+                table.section-diff {
+                    thead { tr { th { "Section" } th { "Change" } th { "Now" } th { "Draft" } } }
+                    tbody {
+                        @for change in &draft.variant_diff {
+                            tr class={"change-" (change.change)} {
+                                td { @if change.heading.is_empty() { em { "(top)" } } @else { (change.heading) } }
+                                td { span.tag { (change.change) } }
+                                td { @if change.change != "same" { pre { (change.old) } } }
+                                td { @if change.change == "same" { "unchanged" } @else { pre { (change.new) } } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The record of a skill: when it applies, its steps and their tools, its
+/// check and its boundary.
+fn record_panel(record: &littleguy_core::skill_overlap::Record) -> Markup {
+    html! {
+        dl.record {
+            dt { "Applies when" } dd { (record.trigger) }
+            dt { "Steps" }
+            dd {
+                ol {
+                    @for step in &record.steps {
+                        li {
+                            (step.verb)
+                            @if !step.tools.is_empty() {
+                                " · " @for (at, tool) in step.tools.iter().enumerate() {
+                                    @if at > 0 { ", " } code { (tool) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dt { "Check" } dd { (record.check) }
+            dt { "Not for" } dd { (record.boundary) }
+        }
+    }
+}
+
+/// The log of the eval gate: how it stands and its newest runs.
+pub(super) fn eval_log_doc(
+    gate: &crate::protocol::EvalGate,
+    runs: &[crate::protocol::EvalRunEntry],
+) -> Markup {
+    html! {
+        article.doc {
+            header {
+                h2 { "Evals" }
+                div.actions { (skill_button("rerun", "all", "Run every skill's evals again")) }
+            }
+            p.meta {
+                @if gate.on { span.tag.active { "on" } } @else { span.tag { "off" } }
+                " · " (gate.trials) " trials per arm · margin " (share(Some(gate.margin)))
+                " · " (gate.trials_today) " of " (gate.daily_trials) " trials today"
+            }
+            p {
+                "The gate found no gain in " strong { (gate.fired) } " of " (gate.finished)
+                " measured drafts. A draft must do at least as well with its skill as without it, "
+                "with no trial past the margin."
+            }
+            @if !gate.vet_labels.is_empty() {
+                h3 { "Vet" }
+                p.note {
+                    "Two rates, kept apart: a flag that you accept all the same is a false positive, "
+                    "and a passed draft that you decline is a possible miss."
+                }
+                table.vet-labels {
+                    thead { tr { th { "Prompt" } th { "Flags you cleared" } th { "Passed drafts you declined" } } }
+                    tbody {
+                        @for labels in &gate.vet_labels {
+                            tr {
+                                td { code { (labels.prompt) } }
+                                td { (labels.cleared) " of " (labels.flags) }
+                                td { (labels.declined) " of " (labels.passed) }
+                            }
+                        }
+                    }
+                }
+            }
+            @if runs.is_empty() { p.note { "No evals ran yet." } }
+            @else {
+                table.eval-log {
+                    thead { tr { th { "Skill" } th { "Why" } th { "Verdict" } th { "With" } th { "Without" } th {} } }
+                    tbody {
+                        @for run in runs {
+                            tr {
+                                td { (run.name) @if run.subject == "skill" { " (skill)" } }
+                                td { (run.reason) }
+                                td { span class={"tag verdict-" (run.state)} { (eval_state_words(&run.state)) } }
+                                td { (share(run.with_mean)) }
+                                td { (share(run.without_mean)) }
+                                td {
+                                    @if let (Some(draft), "no_gain", Some("no_gain")) = (run.draft, run.state.as_str(), run.draft_status.as_deref()) {
+                                        (skill_button("accept-anyway", &draft.to_string(), "Accept anyway"))
+                                        @if let Some(name) = &run.keeps_apart_as {
+                                            " " (skill_button("keep-apart", &draft.to_string(), &format!("Keep as a new skill, {name}")))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The label of `item` in the list of the skills tab.
+fn skill_label(item: &SkillItem<'_>) -> Markup {
+    html! {
+            @match item {
+                SkillItem::Draft(draft) => {
+                    span.path { (draft.name) }
+                    @match draft.evals.as_ref().map(|run| run.state.as_str()) {
+                        Some("queued" | "running") => span.size { "measuring" },
+                        _ => span.dot title="waiting for you" {},
+                    }
+                }
+                SkillItem::Skill(skill, evals) => {
+                    span.path { (skill.name) }
+                    @if evals.last.is_some_and(|run| run.state == "no_gain") {
+                        span.size { "no longer gains" }
+                    }
+                }
+                SkillItem::Log(gate, _) => {
+                    span.path { "Evals" }
+                    span.size { (gate.fired) " no gain" }
+                }
+                SkillItem::Consolidation(found) => {
+                    span.path { "Consolidation" }
+                    span.size { (found.clusters.len()) " clusters" }
+                }
+                SkillItem::Chains(chains) => {
+                    span.path { "Chains" }
+                    span.size { (chains.len()) " paths" }
+                }
+                SkillItem::Metaskill(found) => (metaskill::label(found)),
+                SkillItem::Invalid(file) => {
+                    span.path { (file.path) }
+                    span.size { "does not load" }
+                }
+            }
+    }
+}
+
+/// The items of the skills tab, in the order of its list.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each part of the listing is one argument"
+)]
+fn skill_items<'a>(
+    skills: &'a [crate::protocol::SkillEntry],
+    invalid: &'a [crate::protocol::InvalidSkill],
+    drafts: &'a [crate::protocol::SkillDraftEntry],
+    gate: Option<&'a crate::protocol::EvalGate>,
+    eval_runs: &'a [crate::protocol::EvalRunEntry],
+    kept_evals: &'a [String],
+    consolidation: Option<&'a crate::protocol::SkillConsolidation>,
+    chains: &'a [crate::protocol::ChainEntry],
+    found: Option<&'a crate::protocol::MetaskillEntry>,
+) -> Vec<(String, SkillItem<'a>)> {
+    drafts
+        .iter()
+        .map(|draft| {
+            (
+                format!("{}&id={}", Tab::Skills.url(None), draft.id),
+                SkillItem::Draft(draft),
+            )
+        })
+        .chain(skills.iter().map(move |skill| {
+            let evals = SkillEvals::of(skill, kept_evals, eval_runs, gate);
+            (skill_url(&skill.name), SkillItem::Skill(skill, evals))
+        }))
+        .chain(
+            invalid
+                .iter()
+                .map(|file| (skill_url(&file.path), SkillItem::Invalid(file))),
+        )
+        .chain(gate.iter().map(|gate| {
+            (
+                format!("{}&id={GATE_LOG_ID}", Tab::Skills.url(None)),
+                SkillItem::Log(gate, eval_runs),
+            )
+        }))
+        .chain(consolidation.iter().map(|found| {
+            (
+                format!("{}&id={CONSOLIDATION_ID}", Tab::Skills.url(None)),
+                SkillItem::Consolidation(found),
+            )
+        }))
+        .chain((!chains.is_empty()).then(|| {
+            (
+                format!("{}&id={CHAINS_ID}", Tab::Skills.url(None)),
+                SkillItem::Chains(chains),
+            )
+        }))
+        .chain(found.map(|found| {
+            (
+                format!("{}&id={}", Tab::Skills.url(None), metaskill::METASKILL_ID),
+                SkillItem::Metaskill(found),
+            )
+        }))
+        .collect()
 }
 
 /// The skills tab: drafts that wait first, then the skills, then the files
@@ -1267,6 +2123,12 @@ fn skills_view(
         skills,
         invalid,
         drafts,
+        gate,
+        eval_runs,
+        kept_evals,
+        consolidation,
+        chains,
+        metaskill,
     } = skills
     else {
         return html! {
@@ -1275,28 +2137,24 @@ fn skills_view(
             }
         };
     };
-    let items: Vec<(String, SkillItem<'_>)> = drafts
-        .iter()
-        .map(|draft| {
-            (
-                format!("{}&id={}", Tab::Skills.url(None), draft.id),
-                SkillItem::Draft(draft),
-            )
-        })
-        .chain(
-            skills
-                .iter()
-                .map(|skill| (skill_url(&skill.name), SkillItem::Skill(skill))),
-        )
-        .chain(
-            invalid
-                .iter()
-                .map(|file| (skill_url(&file.path), SkillItem::Invalid(file))),
-        )
-        .collect();
+    let items = skill_items(
+        skills,
+        invalid,
+        drafts,
+        gate.as_deref(),
+        eval_runs,
+        kept_evals,
+        consolidation.as_deref(),
+        chains,
+        metaskill.as_deref(),
+    );
     let chosen = |item: &SkillItem<'_>| match item {
         SkillItem::Draft(draft) => id == Some(draft.id),
-        SkillItem::Skill(skill) => name == Some(skill.name.as_str()),
+        SkillItem::Log(..) => id == Some(GATE_LOG_ID),
+        SkillItem::Consolidation(..) => id == Some(CONSOLIDATION_ID),
+        SkillItem::Chains(..) => id == Some(CHAINS_ID),
+        SkillItem::Metaskill(..) => id == Some(metaskill::METASKILL_ID),
+        SkillItem::Skill(skill, _) => name == Some(skill.name.as_str()),
         // A file that does not load opens by its path. A skill name holds
         // no `/`, so a path never opens a skill.
         SkillItem::Invalid(file) => name == Some(file.path.as_str()),
@@ -1310,7 +2168,7 @@ fn skills_view(
     html! {
         div #plan-view.split {
             nav.files aria-label="Skills" {
-                @if items.is_empty() {
+                @if items.iter().all(|(_, item)| matches!(item, SkillItem::Log(..) | SkillItem::Consolidation(..) | SkillItem::Chains(..) | SkillItem::Metaskill(..))) {
                     p.note { "No skills yet. Add one, put a SKILL.md in the skills folder, or let littleguy draft one." }
                 }
                 ul {
@@ -1327,17 +2185,7 @@ fn skills_view(
                             a href=(url) aria-current=[current]
                                 hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                                 hx-swap="outerHTML" hx-push-url="true" {
-                                @match item {
-                                    SkillItem::Draft(draft) => {
-                                        span.path { (draft.name) }
-                                        span.dot title="waiting for you" {}
-                                    }
-                                    SkillItem::Skill(skill) => span.path { (skill.name) },
-                                    SkillItem::Invalid(file) => {
-                                        span.path { (file.path) }
-                                        span.size { "does not load" }
-                                    }
-                                }
+                                (skill_label(item))
                             }
                         }
                     }
@@ -1472,31 +2320,139 @@ async fn decide_skill(
     };
     let draft = target.parse::<i64>();
     let request = match (action.as_str(), draft) {
-        ("accept", Ok(draft)) => Request::AcceptSkill { draft },
+        ("accept", Ok(draft)) => Request::AcceptSkill {
+            draft,
+            anyway: false,
+            clear_flags: Vec::new(),
+        },
+        ("accept-anyway", Ok(draft)) => Request::AcceptSkill {
+            draft,
+            anyway: true,
+            clear_flags: Vec::new(),
+        },
         ("decline", Ok(draft)) => Request::DeclineSkill { draft },
+        ("keep-apart", Ok(draft)) => Request::KeepSkillApart { draft },
+        ("keep-merge-apart", _) => Request::DeclineSkillMerge {
+            digest: target.clone(),
+        },
+        ("rerun-draft", Ok(draft)) => Request::RerunDraftEvals {
+            draft,
+            reason: String::from("owner"),
+        },
+        ("rerun", _) => Request::RerunSkillEvals {
+            skill: (target != "all").then(|| target.clone()),
+            reason: String::from("owner"),
+        },
         ("retire", _) => Request::RetireSkill {
             name: target.clone(),
         },
+        (
+            metaskill::ACCEPT_EDIT | metaskill::ACCEPT_EDIT_ANYWAY | metaskill::DECLINE_EDIT,
+            Ok(id),
+        ) => Request::DecideMetaskillEdit {
+            id,
+            accept: action != metaskill::DECLINE_EDIT,
+            anyway: action == metaskill::ACCEPT_EDIT_ANYWAY,
+        },
+        (metaskill::COMPARE_MODES, _) => Request::CompareSkillModes,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
+    skill_decided(&web, request).await
+}
+
+/// The tap of the owner on a flagged draft (ADR
+/// `a-skill-is-vetted-for-its-use`): the flags that the page showed, and
+/// the box that says the owner read each one.
+#[derive(Debug, Default, Deserialize)]
+struct FlagsForm {
+    /// The labels of the flags, joined by commas.
+    flags: String,
+    /// A checked box sends a value. An unchecked box sends nothing.
+    confirm: Option<String>,
+}
+
+impl FlagsForm {
+    /// The flags that the owner clears. An unticked box names no flag, so
+    /// the daemon refuses and says why.
+    fn cleared(&self) -> Vec<String> {
+        if self.confirm.is_none() {
+            return Vec::new();
+        }
+        self.flags
+            .split(',')
+            .map(str::trim)
+            .filter(|flag| !flag.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Accepts a flagged draft with a tap that names each flag. Answers with
+/// the skills tab.
+#[post("/skills/accept-flags/{draft}")]
+async fn accept_flagged_skill(
+    State(state): State<AppState>,
+    session: Session,
+    Path(draft): Path<i64>,
+    Form(form): Form<FlagsForm>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let request = Request::AcceptSkill {
+        draft,
+        anyway: false,
+        clear_flags: form.cleared(),
+    };
+    skill_decided(&web, request).await
+}
+
+/// Sends the owner's decision `request` on a skill, and answers with the
+/// skills tab, the tabs out of band, and the reason of a refusal.
+async fn skill_decided(web: &Owner, request: Request) -> Response {
     // An accepted draft opens as the skill it became.
-    let accepted = match (&request, ask(&web, Request::Skills).await) {
-        (Request::AcceptSkill { draft }, Answer::Skills { drafts, .. }) => drafts
+    let accepted = match (&request, ask(web, Request::Skills).await) {
+        (
+            Request::AcceptSkill { draft, .. },
+            Answer::Skills {
+                drafts, eval_runs, ..
+            },
+        ) => drafts
             .into_iter()
             .find(|entry| entry.id == *draft)
-            .map(|entry| entry.name),
+            .map(|entry| entry.name)
+            .or_else(|| {
+                eval_runs
+                    .into_iter()
+                    .find(|run| run.draft == Some(*draft))
+                    .map(|run| run.name)
+            }),
+        (
+            Request::RerunSkillEvals {
+                skill: Some(name), ..
+            },
+            _,
+        ) => Some(name.clone()),
         _ => None,
     };
-    let answer = ask(&web, request).await;
+    // A decided edit of the metaskill, or a comparison of the modes, keeps
+    // the metaskill open.
+    let open = matches!(
+        request,
+        Request::DecideMetaskillEdit { .. } | Request::CompareSkillModes
+    )
+    .then_some(metaskill::METASKILL_ID);
+    let answer = ask(web, request).await;
     let (skills, notice) = if matches!(answer, Answer::Skills { .. }) {
         (answer, None)
     } else {
-        (ask(&web, Request::Skills).await, Some(note(&answer)))
+        (ask(web, Request::Skills).await, Some(note(&answer)))
     };
-    let view = skills_view(&skills, None, accepted.as_deref(), notice, None);
+    let view = skills_view(&skills, open, accepted.as_deref(), notice, None);
     let counts = Counts {
         skills,
-        ..Counts::of(&web).await
+        ..Counts::of(web).await
     };
     html! { (view) (tabs(Tab::Skills, &counts, true)) }.into_response()
 }
@@ -1633,7 +2589,34 @@ async fn accept_script(
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let answer = ask(&web, Request::AcceptScript { id, digest }).await;
+    let request = Request::AcceptScript {
+        id,
+        digest,
+        clear_flags: Vec::new(),
+    };
+    let answer = ask(&web, request).await;
+    script_answer(&web, &answer, Some(id), None).await
+}
+
+/// Accepts a flagged script draft with a tap that names each flag (ADR
+/// `a-skill-is-vetted-for-its-use`). Answers as an accept does.
+#[post("/scripts/accept-flags/{id}/{digest}")]
+async fn accept_flagged_script(
+    State(state): State<AppState>,
+    session: Session,
+    Path((id, digest)): Path<(i64, String)>,
+    Form(form): Form<FlagsForm>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let request = Request::AcceptScript {
+        id,
+        digest,
+        clear_flags: form.cleared(),
+    };
+    let answer = ask(&web, request).await;
     script_answer(&web, &answer, Some(id), None).await
 }
 
@@ -1765,12 +2748,22 @@ async fn new_conversation(State(state): State<AppState>, session: Session) -> Re
     };
     match ask(&web, Request::NewConversation).await {
         // The poller of the page names turns that are gone, so it starts
-        // over with the empty thread.
-        Answer::Cleared => html! {
-            p.empty { "Say hi to littleguy." }
-            (unread::poller(&crate::protocol::SeenMark::default(), 0, true))
+        // over with the empty thread. News that the owner did not see
+        // waits, and shows at once.
+        Answer::Cleared => {
+            let (earlier, kept) = match ask(&web, Request::Thread).await {
+                Answer::Thread { earlier, kept, .. } => (earlier, kept),
+                _ => (Vec::new(), 0),
+            };
+            html! {
+                @if earlier.is_empty() {
+                    p.empty { "Say hi to littleguy." }
+                }
+                @for row in &earlier { (earlier_turn(&row.text)) }
+                (unread::poller(&crate::protocol::SeenMark::default(), kept, 0, true))
+            }
+            .into_response()
         }
-        .into_response(),
         other => note(&other).into_response(),
     }
 }
@@ -2250,6 +3243,30 @@ async fn act(state: &AppState, session: &Session, request: Request, section: Sec
 mod tests {
     use super::*;
     use crate::protocol::PastCall;
+
+    /// Issue 141: a note name shows its hidden characters as marks, in
+    /// its own `bdi`, also for a name that an older store holds.
+    #[test]
+    fn a_note_name_shows_its_marks_in_a_bdi() {
+        let notes = Answer::Notes {
+            notes: vec![crate::protocol::NoteEntry {
+                name: String::from("\u{202e}txt.live"),
+                text: String::from("x"),
+                updated_ms: 0,
+            }],
+        };
+        let html = notes_view(&notes, None).into_string();
+        assert!(!html.contains('\u{202e}'), "{html}");
+        assert_eq!(
+            html.matches("<bdi><span class=\"hidden-char\"").count(),
+            2,
+            "{html}"
+        );
+        assert!(
+            html.contains("&lt;U+202E&gt;</span>txt.live</bdi>"),
+            "{html}"
+        );
+    }
 
     /// Issue 119: the History page marks each code point of a tool call
     /// that does not show, such as the code of `propose_script`.

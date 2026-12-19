@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-autumn-plugin-discord = { version = "0.3", optional = true }
+autumn-plugin-discord = { version = "0.5", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"], optional = true }
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "form", "rustls-no-provider"] }
 littleguy-core = { workspace = true, optional = true }

@@ -232,6 +232,24 @@ impl SqliteStores {
         })?
     }
 
+    /// The patch that the call `key` added, if any. A retried call answers
+    /// with it (issue #474).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn patch_by_key(&self, key: &str) -> Result<Option<Patch>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!("SELECT {COLUMNS} FROM patches WHERE key = ?1"),
+                    params![key],
+                    patch_of,
+                )
+                .optional()?)
+        })
+    }
+
     /// The patch `id`, in any status.
     ///
     /// # Errors

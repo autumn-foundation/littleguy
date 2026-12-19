@@ -14,7 +14,14 @@
 //! a heartbeat tick, may call each one. The texts can hold what a research
 //! read, so `list_plans` carries the `untrusted_input` label.
 //!
-//! `wake_me` books a wake: a look at something again at a later time
+//! Each tool in the request costs room on every model call, so one tool
+//! holds each family of changes, with an `action` (ADR
+//! `one-tool-per-family`). `plan` files, researches and concludes ideas,
+//! and proposes and works on goals. `list_plans` lists them all, and with
+//! a `draft` it reads one skill draft in full. Reads and changes stay in
+//! two tools: a run that may only read keeps `list_plans`.
+//!
+//! `wake` books a wake: a look at something again at a later time
 //! (ADR 0023). The daemon aims the engine timer at the next one.
 //!
 //! `propose_skill` drafts a skill: a `SKILL.md` that the owner accepts or
@@ -23,24 +30,14 @@
 
 use std::sync::Arc;
 #[cfg(feature = "followups")]
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use autumn_harvest_agent::Tool;
-#[cfg(any(
-    feature = "plans",
-    feature = "followups",
-    feature = "skills",
-    feature = "self-debug"
-))]
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::flow::labels;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::{AgentError, ErrorKind};
-#[cfg(any(
-    feature = "plans",
-    feature = "followups",
-    feature = "skills",
-    feature = "self-debug"
-))]
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::{FnTool, ToolEffect};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use jiff::Timestamp;
@@ -49,13 +46,11 @@ use littleguy_core::call_key;
 use littleguy_stores::SqliteStores;
 #[cfg(feature = "plans")]
 use littleguy_stores::plans::{Goal, Idea, Note};
-#[cfg(any(
-    feature = "plans",
-    feature = "followups",
-    feature = "skills",
-    feature = "self-debug"
-))]
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use serde_json::{Value, json};
+
+#[cfg(feature = "plans")]
+use crate::tool_input::{flag, optional_whole};
 
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 fn now_ms() -> i64 {
@@ -63,7 +58,7 @@ fn now_ms() -> i64 {
 }
 
 /// An epoch millisecond as RFC 3339, in UTC.
-#[cfg(any(feature = "plans", feature = "followups", feature = "self-debug"))]
+#[cfg(any(feature = "plans", feature = "followups"))]
 fn time(ms: Option<i64>) -> Value {
     ms.and_then(crate::stamp::from_millis)
         .map_or(Value::Null, |at| json!(crate::stamp::rfc3339(at)))
@@ -76,9 +71,7 @@ fn refuse(message: impl Into<String>) -> AgentError {
 
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
-    input[name]
-        .as_str()
-        .ok_or_else(|| refuse(format!("`{name}` must be text")))
+    littleguy_core::tool_args::text(input, name).map_err(refuse)
 }
 
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
@@ -122,29 +115,108 @@ fn idea_json(idea: &Idea) -> Value {
     })
 }
 
-/// The skills folder, which the daemon sets at each sync of the skills. The
-/// skill tools read it at each call, so a reload or a default folder that
-/// comes after the tools reaches them.
+/// The tool calls of a run so far, by run id (ADR 0028). It is empty in a
+/// build without the traces.
 #[cfg(feature = "skills")]
-#[derive(Debug, Clone, Default)]
-pub struct SkillsDir(Arc<std::sync::RwLock<Option<std::path::PathBuf>>>);
+pub type RunTools = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
+/// What the skill tools read at each call: the skills folder, which the
+/// daemon sets at each sync of the skills, the consolidation of the config
+/// that runs, and the tool calls of a run. A reload or a default folder
+/// that comes after the tools reaches them.
+#[cfg(feature = "skills")]
+#[derive(Clone, Default)]
+pub struct SkillsDir {
+    dir: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
+    consolidate: Arc<std::sync::RwLock<littleguy_core::config::SkillConsolidateConfig>>,
+    run_tools: Arc<std::sync::RwLock<Option<RunTools>>>,
+    mode: Arc<std::sync::RwLock<littleguy_core::config::SkillMode>>,
+}
+
+#[cfg(feature = "skills")]
+impl std::fmt::Debug for SkillsDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SkillsDir")
+            .field("dir", &self.get())
+            .field("consolidate", &self.consolidate())
+            .finish_non_exhaustive()
+    }
+}
 
 #[cfg(feature = "skills")]
 impl SkillsDir {
     /// Sets the folder.
     pub fn set(&self, dir: Option<std::path::PathBuf>) {
         *self
-            .0
+            .dir
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
     }
 
     /// The folder now.
     pub(crate) fn get(&self) -> Option<std::path::PathBuf> {
-        self.0
+        self.dir
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Sets the consolidation of the config that runs.
+    pub fn set_consolidate(&self, consolidate: littleguy_core::config::SkillConsolidateConfig) {
+        *self
+            .consolidate
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = consolidate;
+    }
+
+    /// Sets the skills mode of the config that runs (ADR
+    /// `a-metaskill-writes-the-skill`).
+    pub fn set_mode(&self, mode: littleguy_core::config::SkillMode) {
+        *self
+            .mode
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+    }
+
+    /// The skills mode now.
+    pub(crate) fn mode(&self) -> littleguy_core::config::SkillMode {
+        *self
+            .mode
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The consolidation now.
+    pub(crate) fn consolidate(&self) -> littleguy_core::config::SkillConsolidateConfig {
+        *self
+            .consolidate
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets where the tool calls of a run come from. The traces of a run
+    /// exist only with `self-debug`.
+    #[cfg(feature = "self-debug")]
+    pub fn set_run_tools(&self, run_tools: RunTools) {
+        *self
+            .run_tools
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run_tools);
+    }
+
+    /// The tool calls of `run_id` so far, without the skill tools.
+    pub(crate) fn run_tools(&self, run_id: &str) -> Vec<String> {
+        let source = self
+            .run_tools
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        source.map_or_else(Vec::new, |tools| {
+            tools(run_id)
+                .into_iter()
+                .filter(|tool| tool != "propose_skill" && tool != "list_plans")
+                .collect()
+        })
     }
 }
 
@@ -154,9 +226,6 @@ impl SkillsDir {
 pub struct WakeLinks {
     /// Set when a wake is booked or cancelled. The daemon then plans again.
     pub changed: Arc<AtomicBool>,
-    /// When a person last wrote, in epoch milliseconds. A chain of wakes
-    /// counts from there.
-    pub last_person_ms: Arc<AtomicI64>,
 }
 
 #[cfg(feature = "followups")]
@@ -165,12 +234,15 @@ impl Default for WakeLinks {
     fn default() -> Self {
         Self {
             changed: Arc::new(AtomicBool::new(true)),
-            last_person_ms: Arc::default(),
         }
     }
 }
 
-/// The longest wait that `wake_me` takes, in minutes.
+/// The longest time between two checks of a goal, in minutes.
+#[cfg(feature = "plans")]
+const MAX_CHECK_MINUTES: i64 = littleguy_stores::plans::MAX_CHECK_EVERY_SECS / 60;
+
+/// The longest wait that `wake` books, in minutes.
 #[cfg(feature = "followups")]
 const MAX_WAKE_MINUTES: i64 = littleguy_stores::wakes::MAX_AHEAD_MS / 60_000;
 
@@ -203,12 +275,18 @@ fn list_plans_description() -> String {
             " An active goal is yours to work on; a goal with `due` true needs a check now. \
              A proposed goal waits for the owner to accept it. An idea is something to plan \
              and research. `ideas` holds the open ones; `answered_ideas` names the newest \
-             that you concluded with conclude_idea, so you do not file them again.",
+             that you concluded, so you do not file them again. Change them with plan.",
         );
     }
     if cfg!(feature = "followups") {
         text.push_str(
-            " A wake with `due` true is one you booked with wake_me, and its time has come.",
+            " A wake with `due` true is one you booked with wake, and its time has come.",
+        );
+    }
+    if cfg!(feature = "skills") {
+        text.push_str(
+            " With `draft`, it reads that one skill draft in full in place of the list: read a \
+             draft before you revise it, since a revision replaces its whole text.",
         );
     }
     text
@@ -229,22 +307,15 @@ pub fn tools(
         #[cfg(feature = "skills")]
         skills,
     )));
-    // The goal and idea tools come right after `list_plans`.
+    // The goal and idea tool comes right after `list_plans`.
     #[cfg(feature = "plans")]
-    let tools = tools.chain(goal_tools(stores));
-    #[cfg(feature = "self-debug")]
-    let tools = tools.chain(std::iter::once(recent_wakes(stores)));
+    let tools = tools.chain(std::iter::once(plan_tool(stores)));
     #[cfg(feature = "skills")]
-    let tools = tools.chain([read_skill_draft(stores), propose_skill(stores, skills)]);
+    let tools = tools.chain(std::iter::once(propose_skill(stores, skills)));
     #[cfg(feature = "followups")]
-    let tools = tools.chain(wake_tools(stores, wakes));
+    let tools = tools.chain(std::iter::once(wake_tool(stores, wakes)));
     // A build with none of the tool groups has no tools here.
-    #[cfg(not(any(
-        feature = "plans",
-        feature = "followups",
-        feature = "skills",
-        feature = "self-debug"
-    )))]
+    #[cfg(not(any(feature = "plans", feature = "followups", feature = "skills")))]
     let _ = stores;
     tools.collect()
 }
@@ -258,15 +329,27 @@ fn list_plans(
     let list = Arc::clone(stores);
     #[cfg(feature = "skills")]
     let shelf = skills.clone();
+    #[cfg(feature = "skills")]
+    let schema = json!({"type": "object", "properties": {
+        "draft": {"type": "integer", "description": "The id of a skill draft to read in full."},
+    }});
+    #[cfg(not(feature = "skills"))]
+    let schema = json!({"type": "object", "properties": {}});
     FnTool::new(
         "list_plans",
         list_plans_description(),
-        json!({"type": "object", "properties": {}}),
-        move |_input| {
+        schema,
+        move |input| {
             let stores = Arc::clone(&list);
             #[cfg(feature = "skills")]
             let shelf = shelf.clone();
             async move {
+                #[cfg(feature = "skills")]
+                if !input["draft"].is_null() {
+                    return read_skill_draft(&stores, id(&input, "draft")?);
+                }
+                #[cfg(not(feature = "skills"))]
+                let _ = input;
                 #[cfg(any(feature = "plans", feature = "followups"))]
                 let now = now_ms();
                 let listing = json!({});
@@ -288,9 +371,11 @@ fn list_plans(
                                 "id": draft.id,
                                 "name": draft.name,
                                 "description": draft.description,
+                                "evals": eval_state(&stores, draft.id),
                             })
                         })
                         .collect();
+                    listing["merges_due"] = merges_due(&stores, &shelf)?;
                     listing
                 };
                 #[cfg(feature = "followups")]
@@ -334,49 +419,523 @@ fn list_plans(
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
 
-/// `read_skill_draft`: the whole text of one waiting draft.
+/// The clusters of kept skills whose merge is due, for `list_plans` (ADR
+/// `skills-consolidate-before-accept`). A folder that does not read has
+/// none.
+#[cfg(feature = "skills")]
+fn merges_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentError> {
+    let Some(shelf_now) = shelf.get().and_then(|dir| crate::skills::load(&dir).ok()) else {
+        return Ok(json!([]));
+    };
+    let kept: Vec<(String, Option<String>)> = shelf_now
+        .skills
+        .into_iter()
+        .map(|skill| (skill.name, skill.category))
+        .collect();
+    let standing = crate::skill_merge::standing(stores, &kept, shelf.consolidate())?;
+    Ok(standing
+        .clusters
+        .iter()
+        .filter(|cluster| cluster.merge == crate::protocol::MergeState::Due)
+        .map(|cluster| {
+            let skills: Vec<&str> = cluster
+                .members
+                .iter()
+                .filter(|member| member.kept)
+                .map(|member| member.name.as_str())
+                .collect();
+            json!({
+                "skills": skills,
+                "how": "These kept skills do the same thing. Read each with load_skill, then \
+                        draft one skill that does what each does, with propose_skill and \
+                        its `merge`.",
+            })
+        })
+        .collect())
+}
+
+/// One waiting draft in full, for `list_plans` with a `draft`.
 ///
 /// `list_plans` lists each draft without its body, since a body can be long
 /// and the listing is read every tick. A revision replaces the whole
-/// draft, so this tool lets the assistant read a draft before it revises it.
+/// draft, so the assistant reads a draft before it revises it.
 /// `load_skill` reads the skills folder only, and a draft has no file there.
 #[cfg(feature = "skills")]
-fn read_skill_draft(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
-    let read = Arc::clone(stores);
-    FnTool::new(
-        "read_skill_draft",
-        "Read one waiting skill draft in full: its name, description and body. list_plans \
-         lists the drafts and their ids. Read a draft before you revise it, since a \
-         revision replaces its whole text.",
-        object(
-            &json!({"id": {"type": "integer", "description": "The id of the draft, from list_plans."}}),
-            &["id"],
-        ),
-        move |input| {
-            let stores = Arc::clone(&read);
-            async move {
-                let draft = id(&input, "id")?;
-                let found = stores.skill_draft(draft)?.ok_or_else(|| {
-                    refuse(format!(
-                        "no skill draft {draft} waits. list_plans lists the waiting drafts"
-                    ))
-                })?;
-                Ok(json!({
-                    "skill_draft": found.id,
-                    "name": found.name,
-                    "description": found.description,
-                    "body": found.body,
-                }))
-            }
+fn read_skill_draft(stores: &SqliteStores, draft: i64) -> Result<Value, AgentError> {
+    let found = stores.skill_draft(draft)?.ok_or_else(|| {
+        refuse(format!(
+            "no skill draft {draft} waits. list_plans with no draft lists the waiting drafts"
+        ))
+    })?;
+    let evals: Value = serde_json::from_str(&found.evals).unwrap_or(Value::Null);
+    Ok(json!({
+        "skill_draft": found.id,
+        "name": found.name,
+        "description": found.description,
+        "body": found.body,
+        "scope": found.scope,
+        "null_hypothesis": found.null_hypothesis,
+        "evals": evals,
+        "measured": eval_state(stores, found.id),
+    }))
+}
+
+/// Where the evals of the draft `draft` stand, in words (ADR
+/// `a-skill-proves-its-gain`). A store that does not read says nothing.
+#[cfg(feature = "skills")]
+fn eval_state(stores: &SqliteStores, draft: i64) -> Value {
+    let Ok(Some(run)) = stores.draft_eval_run(draft) else {
+        return Value::Null;
+    };
+    let mean = |m: Option<u32>| m.map_or(Value::Null, |m| json!(f64::from(m) / 1000.0));
+    json!({
+        "state": run.state,
+        "with_mean": mean(run.with_mean),
+        "without_mean": mean(run.without_mean),
+        "note": run.note,
+    })
+}
+
+/// The JSON Schema of the eval cases of a skill draft.
+#[cfg(feature = "skills")]
+pub fn evals_schema() -> Value {
+    json!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": littleguy_core::skill_gate::MAX_CASES,
+        "description": "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string"},
+                "checks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": littleguy_core::skill_gate::MAX_CHECKS,
+                    "items": {
+                        "type": "object",
+                        "description": "Exactly one key: contains or absent. Text matches in any case. An absent text must not be part of a contains text of the same case: no answer passes both, so the case is refused.",
+                        "properties": {
+                            "contains": {"type": "string"},
+                            "absent": {"type": "string"},
+                        },
+                    },
+                },
+            },
+            "required": ["task", "checks"],
         },
-    )
-    .effect(ToolEffect::ReadOnly)
-    .label(labels::UNTRUSTED_INPUT)
-    .shared()
+    })
+}
+
+/// The JSON Schema of the `record` of a draft (ADR
+/// `skills-consolidate-before-accept`).
+#[cfg(feature = "skills")]
+fn record_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "What the skill does, beside its text: the gate compares skills by it.",
+        "properties": {
+            "trigger": {"type": "string", "description": "When the skill applies, in one sentence."},
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": littleguy_core::skill_overlap::MAX_STEPS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "verb": {"type": "string", "description": "What the step does."},
+                        "tools": {
+                            "type": "array",
+                            "maxItems": littleguy_core::skill_overlap::MAX_STEP_TOOLS,
+                            "items": {"type": "string"},
+                            "description": "The tools that the step calls, by name. None for a step that only thinks.",
+                        },
+                    },
+                    "required": ["verb"],
+                },
+            },
+            "check": {"type": "string", "description": "How you know that it worked."},
+            "boundary": {"type": "string", "description": "When not to use the skill."},
+        },
+        "required": ["trigger", "steps", "check", "boundary"],
+    })
+}
+
+/// The record of a draft, checked. A record that does not parse or does
+/// not hold refuses the draft.
+#[cfg(feature = "skills")]
+fn parsed_record(record: &Value) -> Result<littleguy_core::skill_overlap::Record, AgentError> {
+    let record: littleguy_core::skill_overlap::Record = serde_json::from_value(record.clone())
+        .map_err(|error| {
+            refuse(format!(
+                "`record` must be {{\"trigger\", \"steps\": [{{\"verb\", \"tools\"}}], \
+                 \"check\", \"boundary\"}}: {error}"
+            ))
+        })?;
+    littleguy_core::skill_overlap::refusal(&record).map_or(Ok(record), |reason| Err(refuse(reason)))
+}
+
+/// The kept skills and the waiting drafts that have a record. A kept
+/// record counts only while its skill is in the folder.
+#[cfg(feature = "skills")]
+fn rivals(
+    stores: &SqliteStores,
+    dir: Option<&std::path::Path>,
+) -> Result<Vec<crate::skill_consolidate::Rival>, AgentError> {
+    let present: Vec<String> = active_skills(dir)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    crate::skill_consolidate::rivals(stores, &present)
+}
+
+/// The eval cases of `evals`, checked and encoded for the store. A case
+/// that does not parse or does not hold refuses the draft.
+#[cfg(feature = "skills")]
+pub fn parsed_evals(hypothesis: &str, evals: &Value) -> Result<String, AgentError> {
+    let cases: Vec<littleguy_core::skill_gate::EvalCase> = serde_json::from_value(evals.clone())
+        .map_err(|error| {
+            refuse(format!(
+                "`evals` must be a list of {{\"task\", \"checks\"}}, each check \
+                 {{\"contains\": text}} or {{\"absent\": text}}: {error}"
+            ))
+        })?;
+    if let Some(reason) = littleguy_core::skill_gate::refusal(hypothesis, &cases) {
+        return Err(refuse(reason));
+    }
+    serde_json::to_string(&cases)
+        .map_err(|error| refuse(format!("the evals do not encode: {error}")))
+}
+
+/// Refuses `name` when it is close to the name of a skill or a waiting
+/// draft that the agent did not name in `checked`.
+#[cfg(feature = "skills")]
+fn near_name(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    name: &str,
+    checked: &Value,
+) -> Result<(), AgentError> {
+    let checked: Vec<&str> = checked
+        .as_array()
+        .map(|names| names.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let drafts = stores.skill_drafts()?;
+    let others = active_skills(shelf.get().as_deref()).into_iter().chain(
+        drafts
+            .into_iter()
+            .map(|draft| (draft.name, draft.description)),
+    );
+    for (other, about) in others {
+        if other != name && crate::skills::near(name, &other) && !checked.contains(&other.as_str())
+        {
+            return Err(refuse(format!(
+                "`{name}` is close to `{other}` ({about}). To revise it, draft with \
+                 the name `{other}`. If yours is a different skill, call again with \
+                 not_a_duplicate_of: [\"{other}\"]"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a draft does what a kept skill or a waiting draft does. A draft
+/// that does what a waiting draft does is refused: the agent revises that
+/// draft.
+#[cfg(feature = "skills")]
+fn distinct(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    name: &str,
+    record: &littleguy_core::skill_overlap::Record,
+    trace: &[String],
+) -> Result<crate::skill_consolidate::Distinct, AgentError> {
+    let rivals = rivals(stores, shelf.get().as_deref())?;
+    let distinct =
+        crate::skill_consolidate::check(name, record, trace, &rivals, shelf.consolidate());
+    if let crate::skill_consolidate::Distinct::VariantOfDraft { of, score } = &distinct {
+        return Err(refuse(format!(
+            "this draft does what the waiting draft `{of}` does (overlap {score} of 1000). \
+             Read it with list_plans and its `draft` id, then revise it with the name `{of}`"
+        )));
+    }
+    Ok(distinct)
+}
+
+/// The schema of the `merge` of `propose_skill`.
+#[cfg(feature = "skills")]
+fn merge_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Only to merge the kept skills of one cluster that list_plans lists in `merges_due`.",
+        "properties": {
+            "sources": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Every kept skill of the cluster.",
+            },
+            "sections": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "heading": {"type": "string", "description": "A heading path of your body, such as `Deploy / Check`."},
+                        "from": {"type": "array", "items": {"type": "string"}, "description": "The sources whose sections it replaces."},
+                    },
+                    "required": ["heading", "from"],
+                },
+            },
+        },
+        "required": ["sources", "sections"],
+    })
+}
+
+/// The `merge` of a `propose_skill` call, if it has one.
+#[cfg(feature = "skills")]
+fn merge_ask(merge: &Value) -> Result<Option<crate::skill_merge::MergeAsk>, AgentError> {
+    if merge.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(merge.clone())
+        .map(Some)
+        .map_err(|error| {
+            refuse(format!(
+                "`merge` must be {{\"sources\": [names], \"sections\": [{{\"heading\", \"from\"}}]}}: {error}"
+            ))
+        })
+}
+
+/// The names of `not_a_duplicate_of`, and the sources of a merge: a
+/// merged skill may take a name close to the skills that it absorbs.
+#[cfg(feature = "skills")]
+fn checked_names(input: &Value, merge: Option<&crate::skill_merge::MergeAsk>) -> Value {
+    let mut checked: Vec<Value> = input["not_a_duplicate_of"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(merge) = merge {
+        checked.extend(merge.sources.iter().cloned().map(Value::String));
+    }
+    Value::Array(checked)
+}
+
+/// The parts of a draft of `propose_skill`.
+#[cfg(feature = "skills")]
+struct Drafted<'a> {
+    key: String,
+    name: &'a str,
+    description: &'a str,
+    body: &'a str,
+    hypothesis: &'a str,
+    evals: &'a str,
+    record: &'a littleguy_core::skill_overlap::Record,
+    trace: &'a [String],
+    scope: &'static str,
+}
+
+/// The scope of a draft from `input`: a rule for every task, or the steps
+/// of a kind of task (ADR `a-metaskill-writes-the-skill`). In `metaskill`
+/// mode a procedure is refused, since the metaskill writes the steps of
+/// each task.
+#[cfg(feature = "skills")]
+fn parsed_scope(
+    input: &Value,
+    mode: littleguy_core::config::SkillMode,
+) -> Result<&'static str, AgentError> {
+    use littleguy_stores::skill_drafts::{INVARIANT, PROCEDURE};
+    let scope = match input["scope"].as_str().map(str::trim) {
+        Some(INVARIANT) => INVARIANT,
+        Some(PROCEDURE) => PROCEDURE,
+        _ => {
+            return Err(refuse(format!(
+                "`scope` must be {INVARIANT:?}, a rule that holds for every task, or \
+                 {PROCEDURE:?}, the steps of a kind of task"
+            )));
+        }
+    };
+    if scope == PROCEDURE && mode == littleguy_core::config::SkillMode::Metaskill {
+        return Err(refuse(format!(
+            "this agent writes the steps of each task from its metaskill, so it keeps no \
+             procedure skill. Propose a change to how task skills are written with \
+             {}, or draft a rule that holds for every task with scope {INVARIANT:?}",
+            crate::metaskill::edit::TOOL
+        )));
+    }
+    Ok(scope)
+}
+
+/// Encodes `value` as JSON, or refuses with what did not encode.
+#[cfg(feature = "skills")]
+fn encoded(what: &str, value: &impl serde::Serialize) -> Result<String, AgentError> {
+    serde_json::to_string(value)
+        .map_err(|error| refuse(format!("the {what} does not encode: {error}")))
+}
+
+/// Stores `drafted` after the distinctness gate: as a skill of its own, or
+/// as a revision of the kept skill that it does what it does.
+#[cfg(feature = "skills")]
+fn propose_one(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    drafted: &Drafted<'_>,
+) -> Result<Value, AgentError> {
+    let name = drafted.name;
+    let distinct = distinct(stores, shelf, name, drafted.record, drafted.trace)?;
+    let variant_of = match &distinct {
+        crate::skill_consolidate::Distinct::VariantOfKept { of, .. } => of.as_str(),
+        _ => "",
+    };
+    let stored_name = if variant_of.is_empty() {
+        name
+    } else {
+        variant_of
+    };
+    let id = stores.add_shaped_skill_draft(
+        &drafted.key,
+        stored_name,
+        drafted.description,
+        drafted.body,
+        littleguy_stores::skill_drafts::DraftEvals {
+            null_hypothesis: drafted.hypothesis,
+            evals: drafted.evals,
+        },
+        littleguy_stores::skill_drafts::DraftShape {
+            record: &encoded("record", drafted.record)?,
+            trace: &encoded("trace", &drafted.trace)?,
+            variant_of,
+            proposed_name: if variant_of.is_empty() { "" } else { name },
+            merge_of: "",
+            scope: drafted.scope,
+        },
+        now_ms(),
+    )?;
+    Ok(draft_answer(id, distinct))
+}
+
+/// Stores the merge `drafted` of the kept skills that `merge` names (ADR
+/// `skills-consolidate-before-accept`). The distinctness gate does not
+/// run: a merge does what its sources do.
+#[cfg(feature = "skills")]
+fn propose_merge(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    drafted: &Drafted<'_>,
+    merge: &crate::skill_merge::MergeAsk,
+) -> Result<Value, AgentError> {
+    let dir = shelf
+        .get()
+        .ok_or_else(|| refuse("the agent has no skills folder, so it has nothing to merge"))?;
+    let kept: Vec<(String, Option<String>)> = crate::skills::load(&dir)
+        .map_err(|error| refuse(format!("the skills folder does not read: {error:#}")))?
+        .skills
+        .into_iter()
+        .map(|skill| (skill.name, skill.category))
+        .collect();
+    let standing = crate::skill_merge::standing(stores, &kept, shelf.consolidate())?;
+    let context = crate::skill_merge::context(
+        stores,
+        kept.into_iter().map(|(name, _)| name).collect(),
+        standing,
+    )?;
+    let own: Vec<littleguy_core::skill_gate::EvalCase> =
+        serde_json::from_str(drafted.evals).unwrap_or_default();
+    let (cases, merge_of) =
+        crate::skill_merge::plan(merge, drafted.name, drafted.body, &own, &context)
+            .map_err(refuse)?;
+    let cases_json = encoded("evals", &cases)?;
+    let id = stores.add_shaped_skill_draft(
+        &drafted.key,
+        drafted.name,
+        drafted.description,
+        drafted.body,
+        littleguy_stores::skill_drafts::DraftEvals {
+            null_hypothesis: drafted.hypothesis,
+            evals: &cases_json,
+        },
+        littleguy_stores::skill_drafts::DraftShape {
+            record: &encoded("record", drafted.record)?,
+            trace: &encoded("trace", &drafted.trace)?,
+            variant_of: "",
+            proposed_name: "",
+            merge_of: &encoded("merge", &merge_of)?,
+            scope: drafted.scope,
+        },
+        now_ms(),
+    )?;
+    let sources: Vec<&str> = merge_of
+        .sources
+        .iter()
+        .map(|source| source.name.as_str())
+        .collect();
+    Ok(merge_answer(id, &sources, cases.len()))
+}
+
+/// The answer of `propose_skill` for the merge draft `id`.
+#[cfg(feature = "skills")]
+fn merge_answer(id: i64, sources: &[&str], cases: usize) -> Value {
+    json!({
+        "skill_draft": id,
+        "merges": sources,
+        "status": format!(
+            "the harness measures the merge on {cases} cases, the kept cases of its \
+             sources first. No trial on a case of a source may fall more than the margin \
+             below that source's own mean. The owner sees each source beside the merge; \
+             an accept retires the sources"
+        ),
+    })
+}
+
+/// The answer of `propose_skill` to a retried call, from the draft that
+/// the first call stored.
+#[cfg(feature = "skills")]
+fn stored_answer(stored: &littleguy_stores::skill_drafts::SkillDraft) -> Value {
+    if let Some(merge) = crate::skill_merge::of(stored) {
+        let sources: Vec<&str> = merge
+            .sources
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect();
+        return merge_answer(stored.id, &sources, merge.case_sources.len());
+    }
+    if stored.variant_of.is_empty() {
+        return json!({
+            "skill_draft": stored.id,
+            "status": "the harness measures it with and without the skill; the owner sees it with the result",
+        });
+    }
+    json!({
+        "skill_draft": stored.id,
+        "variant_of": stored.variant_of,
+        "status": format!(
+            "this draft does what the kept skill `{0}` does, so it waits as a revision of `{0}`",
+            stored.variant_of
+        ),
+    })
+}
+
+/// The answer of `propose_skill` for the stored draft `id`.
+#[cfg(feature = "skills")]
+fn draft_answer(id: i64, distinct: crate::skill_consolidate::Distinct) -> Value {
+    match distinct {
+        crate::skill_consolidate::Distinct::VariantOfKept { of, score } => json!({
+            "skill_draft": id,
+            "variant_of": of,
+            "status": format!(
+                "this draft does what the kept skill `{of}` does (overlap {score} of 1000), so \
+                 it waits as a revision of `{of}`. The owner sees it beside `{of}` and may keep \
+                 it apart. Next time, revise `{of}` by its name"
+            ),
+        }),
+        _ => json!({
+            "skill_draft": id,
+            "status": "the harness measures it with and without the skill; the owner sees it with the result",
+        }),
+    }
 }
 
 /// `propose_skill`: a draft that the owner accepts or declines.
@@ -392,8 +951,25 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          shorter. It does nothing until the owner accepts it on the Skills tab; tell them \
          you drafted it. Check list_plans first: a draft with the name of a skill or of a \
          waiting draft revises it, and replaces its whole text. Read a waiting draft with \
-         read_skill_draft before you revise it. A name close to another one is refused, so \
-         revise that one, or name it in not_a_duplicate_of when yours is a different skill.",
+         list_plans and its `draft` id before you revise it. A name close to another one is refused, so \
+         revise that one, or name it in not_a_duplicate_of when yours is a different skill. \
+         Self-written skills often make an agent worse, so each draft must show its gain: \
+         say in null_hypothesis what you did before and what concretely changes, and give \
+         1 to 5 evals, each a task with checks on its answer. The harness runs each task \
+         at least 5 times with the skill and 5 times without it, read-only, and the owner \
+         sees the draft only when it does at least as well. Write tasks whose answer shows \
+         the difference. Give its `record`: the trigger, the steps with the tools each one \
+         calls, the check and the boundary. A draft whose steps do what a kept skill does \
+         becomes a revision of that skill, and one that does what a waiting draft does is \
+         refused: revise that draft. When list_plans lists `merges_due`, merge those kept \
+         skills into one: give `merge` with every source and, for each heading of your \
+         body, the sources whose sections it replaces. Keep what each source does and its \
+         boundary. The merge is measured on the kept evals of its sources too, and no trial \
+         may fall below a source's own mean; an accept retires the sources. To use a script, \
+         put the line `<!-- lg:script <name> -->` in the body: littleguy writes the section \
+         of the script after it, with its arguments and exit codes, and keeps it current. \
+         Never write inside that section. Give its `scope`: `invariant` for a rule that \
+         holds for every task, `procedure` for the steps of a kind of task.",
         object(
             &json!({
                 "name": {"type": "string", "description": "lowercase-with-dashes, for example triage-inbox."},
@@ -404,49 +980,88 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                     "items": {"type": "string"},
                     "description": "Names of skills or drafts with a close name that you checked, and that are different skills.",
                 },
+                "null_hypothesis": {
+                    "type": "string",
+                    "description": "What you did before this skill existed, and what concretely changes with it.",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": [littleguy_stores::skill_drafts::INVARIANT, littleguy_stores::skill_drafts::PROCEDURE],
+                    "description": "invariant: a rule that holds for every task, such as never pushing to main. procedure: the steps of a kind of task.",
+                },
+                "evals": evals_schema(),
+                "record": record_schema(),
+                "merge": merge_schema(),
             }),
-            &["name", "description", "body"],
+            &["name", "description", "body", "scope", "null_hypothesis", "evals", "record"],
         ),
         move |input, ctx| {
             let stores = Arc::clone(&draft);
             let shelf = shelf.clone();
             async move {
                 let name = text(&input, "name")?.trim();
-                let checked: Vec<&str> = input["not_a_duplicate_of"]
-                    .as_array()
-                    .map(|names| names.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                let drafts = stores.skill_drafts()?;
-                let others = active_skills(shelf.get().as_deref()).into_iter().chain(
-                    drafts
-                        .into_iter()
-                        .map(|draft| (draft.name, draft.description)),
-                );
-                for (other, about) in others {
-                    if other != name
-                        && crate::skills::near(name, &other)
-                        && !checked.contains(&other.as_str())
-                    {
-                        return Err(refuse(format!(
-                            "`{name}` is close to `{other}` ({about}). To revise it, draft with \
-                             the name `{other}`. If yours is a different skill, call again with \
-                             not_a_duplicate_of: [\"{other}\"]"
-                        )));
-                    }
+                let merge = merge_ask(&input["merge"])?;
+                near_name(&stores, &shelf, name, &checked_names(&input, merge.as_ref()))?;
+                // A retried call answers with the draft that it stored,
+                // before any check that depends on the drafts that wait now.
+                if let Some(stored) = stores.skill_draft_by_key(&call_key(&ctx))? {
+                    return Ok(stored_answer(&stored));
                 }
-                let id = stores.add_skill_draft(
-                    &call_key(&ctx),
+                let scope = parsed_scope(&input, shelf.mode())?;
+                let hypothesis = text(&input, "null_hypothesis")?;
+                let evals = parsed_evals(hypothesis, &input["evals"])?;
+                let record = parsed_record(&input["record"])?;
+                let trace = crate::skill_consolidate::plain_trace(
+                    shelf.run_tools(ctx.run_id.as_str()),
+                );
+                let body = script_sections(&stores, text(&input, "body")?)?;
+                let drafted = Drafted {
+                    key: call_key(&ctx),
                     name,
-                    text(&input, "description")?,
-                    text(&input, "body")?,
-                    now_ms(),
-                )?;
-                Ok(json!({"skill_draft": id, "status": "waits for the owner"}))
+                    description: text(&input, "description")?,
+                    body: &body,
+                    hypothesis,
+                    evals: &evals,
+                    record: &record,
+                    trace: &trace,
+                    scope,
+                };
+                merge.map_or_else(
+                    || propose_one(&stores, &shelf, &drafted),
+                    |merge| propose_merge(&stores, &shelf, &drafted, &merge),
+                )
             }
         },
     )
     .effect(ToolEffect::Internal)
+    // Not idempotent: a later draft of the same name takes over the row
+    // and its key. A call that a restart starts again would then miss its
+    // key and write over the later draft, so the engine refuses it.
     .shared()
+}
+
+/// `body` with the `## Script <name>` section of each script that it
+/// marks, as littleguy writes it (ADR `skills-consolidate-before-accept`).
+/// A section edited by hand is refused. A build with no scripts keeps the
+/// body as it is.
+#[cfg(all(feature = "skills", feature = "scripts"))]
+fn script_sections(stores: &SqliteStores, body: &str) -> Result<String, AgentError> {
+    if let Some(reason) = crate::script_docs::refusal(stores, body) {
+        return Err(refuse(reason));
+    }
+    Ok(crate::script_docs::fill(body, &|name| {
+        crate::script_docs::doc_of(stores, name)
+    }))
+}
+
+/// A build with no scripts keeps the body as it is.
+#[cfg(all(feature = "skills", not(feature = "scripts")))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the build with scripts refuses a hand edit"
+)]
+fn script_sections(_stores: &SqliteStores, body: &str) -> Result<String, AgentError> {
+    Ok(body.to_owned())
 }
 
 /// The name and description of each skill that loads from `dir`. A folder
@@ -464,257 +1079,185 @@ fn active_skills(dir: Option<&std::path::Path>) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// `recent_wakes`: the tick log, newest first.
-#[cfg(feature = "self-debug")]
-fn recent_wakes(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
-    let ticks = Arc::clone(stores);
-    FnTool::new(
-        "recent_wakes",
-        "List the newest times that you woke on your own, newest first: heartbeats, briefs, \
-         reflections and the wakes you booked. Each says when it was due, when it ended, \
-         and how it went: skipped by the precheck with no model call, or the tools it called \
-         and the start of its answer. Your run log cannot show these, because every op runs \
-         inside one long run.",
-        json!({
-            "type": "object",
-            "properties": {
-                "limit": {"type": "integer", "minimum": 1, "description": "The most rows. Default 20."},
-            },
-        }),
-        move |input| {
-            let stores = Arc::clone(&ticks);
+/// `wake`: books a wake, or cancels one.
+#[cfg(feature = "followups")]
+fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
+    let shared = (Arc::clone(stores), wakes.clone());
+    FnTool::with_context(
+        "wake",
+        "Book a wake, or cancel one. action=book: you wake on your own `in_minutes` later \
+         and look at something again, for example a deploy, a reply or a page. Say what to \
+         look at in `about`. The wake shows in list_plans, and it runs read-only, as a \
+         heartbeat does. action=cancel: cancel the wake `wake` that you no longer need. \
+         A due wake does not cancel.",
+        object(
+            &json!({
+                "action": {"type": "string", "enum": ["book", "cancel"]},
+                "in_minutes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_WAKE_MINUTES,
+                    "description": "For book: how long to wait.",
+                },
+                "about": {"type": "string", "description": "For book: what to look at, and why."},
+                "wake": {"type": "integer", "description": "For cancel: the id of the wake."},
+            }),
+            &["action"],
+        ),
+        move |input, ctx| {
+            let (stores, links) = shared.clone();
             async move {
-                let limit = input["limit"]
-                    .as_u64()
-                    .and_then(|limit| u32::try_from(limit).ok())
-                    .unwrap_or(20)
-                    .max(1);
-                let rows = stores.recent_ticks(limit)?;
-                Ok(json!({"ticks": rows.iter().map(|tick| json!({
-                    "kind": tick.kind,
-                    "due": time(Some(tick.due_ms)),
-                    "ended": time(Some(tick.seen_ms)),
-                    "outcome": tick.outcome,
-                })).collect::<Vec<_>>()}))
+                match text(&input, "action")? {
+                    "book" => {
+                        let key = call_key(&ctx);
+                        // A retried call answers with the wake that it
+                        // booked. A new clock would give a later time.
+                        if let Some((id, at)) = stores.wake_by_key(&key)? {
+                            return Ok(json!({"wake": id, "at": time(Some(at))}));
+                        }
+                        let minutes = input["in_minutes"]
+                            .as_i64()
+                            .ok_or_else(|| refuse("`in_minutes` must be a whole number"))?;
+                        let now = now_ms();
+                        let at = now.saturating_add(minutes.saturating_mul(60_000));
+                        let id = stores.add_wake(&key, at, text(&input, "about")?, now)?;
+                        links.changed.store(true, Ordering::SeqCst);
+                        Ok(json!({"wake": id, "at": time(Some(at))}))
+                    }
+                    "cancel" => {
+                        let wake = id(&input, "wake")?;
+                        let cancelled = stores.cancel_wake(wake, now_ms())?;
+                        links.changed.store(true, Ordering::SeqCst);
+                        Ok(json!({"wake": wake, "cancelled": cancelled}))
+                    }
+                    other => Err(unknown_action(other, &["book", "cancel"])),
+                }
             }
         },
     )
-    .effect(ToolEffect::ReadOnly)
-    // A tick answer can repeat what a page said (ADR 0028).
-    .label(labels::UNTRUSTED_INPUT)
+    .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
     .shared()
 }
 
-/// The tools that book and cancel a wake.
-#[cfg(feature = "followups")]
-fn wake_tools(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Vec<Arc<dyn Tool>> {
-    let book = (Arc::clone(stores), wakes.clone());
-    let cancel = (Arc::clone(stores), wakes.clone());
-    vec![
-        FnTool::with_context(
-            "wake_me",
-            "Book a wake: you wake on your own later and look at something again, for example \
-             a deploy, a reply or a page. Say what to look at. The wake shows in list_plans. \
-             It runs read-only, as a heartbeat does.",
-            object(
-                &json!({
-                    "in_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_WAKE_MINUTES},
-                    "about": {"type": "string", "description": "What to look at, and why."},
-                }),
-                &["in_minutes", "about"],
-            ),
-            move |input, ctx| {
-                let (stores, links) = book.clone();
-                async move {
-                    let minutes = input["in_minutes"]
-                        .as_i64()
-                        .ok_or_else(|| refuse("`in_minutes` must be a whole number"))?;
-                    let now = now_ms();
-                    let at = now.saturating_add(minutes.saturating_mul(60_000));
-                    let id = stores.add_wake(
-                        &call_key(&ctx),
-                        at,
-                        text(&input, "about")?,
-                        now,
-                        links.last_person_ms.load(Ordering::SeqCst),
-                    )?;
-                    links.changed.store(true, Ordering::SeqCst);
-                    Ok(json!({"wake": id, "at": time(Some(at))}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::new(
-            "cancel_wake",
-            "Cancel a wake that you booked and no longer need.",
-            object(&json!({"wake": {"type": "integer"}}), &["wake"]),
-            move |input| {
-                let (stores, links) = cancel.clone();
-                async move {
-                    let wake = id(&input, "wake")?;
-                    let cancelled = stores.cancel_wake(wake)?;
-                    links.changed.store(true, Ordering::SeqCst);
-                    Ok(json!({"wake": wake, "cancelled": cancelled}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-    ]
+/// The refusal of an `action` that a tool does not have.
+#[cfg(any(feature = "plans", feature = "followups"))]
+fn unknown_action(action: &str, known: &[&str]) -> AgentError {
+    refuse(format!(
+        "there is no action `{action}`. Use one of: {}",
+        known.join(", ")
+    ))
 }
 
-/// The tools that file and research ideas, and propose and work on goals.
+/// The actions of `plan`. Each one keeps the name of the tool that it
+/// replaced, so a prompt that names one still reads (ADR
+/// `one-tool-per-family`).
 #[cfg(feature = "plans")]
-#[expect(
-    clippy::too_many_lines,
-    reason = "five tools, each a schema and a short body, read best in one list"
-)]
-fn goal_tools(stores: &Arc<SqliteStores>) -> Vec<Arc<dyn Tool>> {
-    let file = Arc::clone(stores);
-    let research = Arc::clone(stores);
-    let conclude = Arc::clone(stores);
-    let propose = Arc::clone(stores);
-    let progress = Arc::clone(stores);
-    vec![
-        FnTool::with_context(
-            "add_idea",
-            "File an idea: something worth planning or researching that might become a goal. \
-             File one when the owner mentions something worth exploring, or when you notice \
-             one yourself.",
-            object(
-                &json!({
-                    "title": {"type": "string", "description": "A short name."},
-                    "body": {"type": "string", "description": "What the idea is, and why it might matter."},
-                }),
-                &["title", "body"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&file);
-                async move {
-                    let id = stores.add_idea(
-                        &call_key(&ctx),
-                        text(&input, "title")?,
-                        text(&input, "body")?,
-                        now_ms(),
-                    )?;
-                    Ok(json!({"idea": id}))
+pub const PLAN_ACTIONS: [&str; 5] = [
+    "add_idea",
+    "research_idea",
+    "conclude_idea",
+    "propose_goal",
+    "goal_progress",
+];
+
+/// `plan`: files, researches and concludes ideas, and proposes and works on
+/// goals. Each call does one `action`.
+#[cfg(feature = "plans")]
+fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
+    let shared = Arc::clone(stores);
+    FnTool::with_context(
+        "plan",
+        "Change your ideas and goals. One action per call:\n\
+         - add_idea (title, body): file an idea, something worth planning or researching \
+         that might become a goal. File one when the owner mentions something worth \
+         exploring, or when you notice one yourself.\n\
+         - research_idea (idea, note): add a research note to an open idea: what you found, \
+         what is still unknown, and what it would take.\n\
+         - conclude_idea (idea, note): conclude an open idea that your research answered \
+         and that needs no goal. The note says the answer. You cannot conclude an idea \
+         while a goal from it waits for the owner. The idea leaves the open list \
+         of list_plans; the owner sees it under Answered on the Workspace page and can \
+         reopen it. To act on an idea, propose a goal instead.\n\
+         - propose_goal (title, why, check_every_minutes, from_idea): propose a goal, a \
+         thing to do. It does nothing until the owner accepts it on the Workspace page; \
+         tell them you proposed it. Name the idea it comes from, if any. Ask for checks \
+         when the goal means watching something over time.\n\
+         - goal_progress (goal, note, finished): note progress on an active goal, or a \
+         check that found nothing new. A goal with checks is due again one interval \
+         later. Set `finished` when the goal is done.",
+        object(
+            &json!({
+                "action": {"type": "string", "enum": PLAN_ACTIONS},
+                "title": {"type": "string", "description": "add_idea, propose_goal: a short name."},
+                "body": {"type": "string", "description": "add_idea: what the idea is, and why it might matter."},
+                "idea": {"type": "integer", "description": "research_idea, conclude_idea: the id of the idea."},
+                "note": {"type": "string", "description": "research_idea, conclude_idea, goal_progress: the note. For conclude_idea, the answer, and why the idea needs no more work."},
+                "why": {"type": "string", "description": "propose_goal: why it matters, and what done looks like."},
+                "check_every_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_CHECK_MINUTES, "description": "propose_goal: how often to check on it, from one minute to one year, if at all."},
+                "from_idea": {"type": "integer", "description": "propose_goal: the idea that it comes from."},
+                "goal": {"type": "integer", "description": "goal_progress: the id of the goal."},
+                "finished": {"type": "boolean", "description": "goal_progress: the goal is done."},
+            }),
+            &["action"],
+        ),
+        move |input, ctx| {
+            let stores = Arc::clone(&shared);
+            async move {
+                let key = call_key(&ctx);
+                let now = now_ms();
+                match text(&input, "action")? {
+                    "add_idea" => {
+                        let id = stores.add_idea(
+                            &key,
+                            text(&input, "title")?,
+                            text(&input, "body")?,
+                            now,
+                        )?;
+                        Ok(json!({"idea": id}))
+                    }
+                    "research_idea" => {
+                        let idea = id(&input, "idea")?;
+                        stores.research_idea(&key, idea, text(&input, "note")?, now)?;
+                        Ok(json!({"idea": idea, "noted": true}))
+                    }
+                    "conclude_idea" => {
+                        let idea = id(&input, "idea")?;
+                        stores.conclude_idea(&key, idea, text(&input, "note")?, now)?;
+                        Ok(json!({"idea": idea, "status": "answered"}))
+                    }
+                    "propose_goal" => {
+                        let every = optional_whole(&input, "check_every_minutes")?
+                            .map(|minutes| minutes.saturating_mul(60));
+                        let idea = optional_whole(&input, "from_idea")?;
+                        let goal = stores.propose_goal(
+                            &key,
+                            text(&input, "title")?,
+                            text(&input, "why")?,
+                            every,
+                            idea,
+                            now,
+                        )?;
+                        Ok(json!({"goal": goal, "status": "proposed"}))
+                    }
+                    "goal_progress" => {
+                        let goal = id(&input, "goal")?;
+                        let finished = flag(&input, "finished")?;
+                        stores.goal_progress(&key, goal, text(&input, "note")?, finished, now)?;
+                        Ok(json!({"goal": goal, "finished": finished}))
+                    }
+                    other => Err(unknown_action(other, &PLAN_ACTIONS)),
                 }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::with_context(
-            "research_idea",
-            "Add a research note to an open idea: what you found, what is still unknown, and \
-             what it would take.",
-            object(
-                &json!({
-                    "idea": {"type": "integer"},
-                    "note": {"type": "string"},
-                }),
-                &["idea", "note"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&research);
-                async move {
-                    let idea = id(&input, "idea")?;
-                    stores.research_idea(&call_key(&ctx), idea, text(&input, "note")?, now_ms())?;
-                    Ok(json!({"idea": idea, "noted": true}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::with_context(
-            "conclude_idea",
-            "Conclude an open idea that your research answered and that needs no goal. The \
-             note says the answer. The idea leaves the open list of list_plans; the owner sees \
-             it under Answered on the Workspace page and can reopen it. To act on an idea, \
-             propose a goal instead.",
-            object(
-                &json!({
-                    "idea": {"type": "integer"},
-                    "note": {"type": "string", "description": "The answer, and why the idea needs no more work."},
-                }),
-                &["idea", "note"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&conclude);
-                async move {
-                    let idea = id(&input, "idea")?;
-                    stores.conclude_idea(&call_key(&ctx), idea, text(&input, "note")?, now_ms())?;
-                    Ok(json!({"idea": idea, "status": "answered"}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::with_context(
-            "propose_goal",
-            "Propose a goal: a thing to do. It does nothing until the owner accepts it on the \
-             Workspace page; tell them you proposed it. Name the idea it comes from, if any. \
-             Ask for checks when the goal means watching something over time.",
-            object(
-                &json!({
-                    "title": {"type": "string", "description": "A short name."},
-                    "why": {"type": "string", "description": "Why it matters, and what done looks like."},
-                    "check_every_minutes": {"type": "integer", "minimum": 1, "description": "How often to check on it, if at all."},
-                    "from_idea": {"type": "integer"},
-                }),
-                &["title", "why"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&propose);
-                async move {
-                    let every = input["check_every_minutes"]
-                        .as_i64()
-                        .map(|minutes| minutes.saturating_mul(60));
-                    let goal = stores.propose_goal(
-                        &call_key(&ctx),
-                        text(&input, "title")?,
-                        text(&input, "why")?,
-                        every,
-                        input["from_idea"].as_i64(),
-                        now_ms(),
-                    )?;
-                    Ok(json!({"goal": goal, "status": "proposed"}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-        FnTool::with_context(
-            "goal_progress",
-            "Note progress on an active goal, or a check that found nothing new. A goal with \
-             checks is due again one interval later. Set `finished` when the goal is done.",
-            object(
-                &json!({
-                    "goal": {"type": "integer"},
-                    "note": {"type": "string"},
-                    "finished": {"type": "boolean"},
-                }),
-                &["goal", "note"],
-            ),
-            move |input, ctx| {
-                let stores = Arc::clone(&progress);
-                async move {
-                    let goal = id(&input, "goal")?;
-                    let finished = input["finished"].as_bool().unwrap_or(false);
-                    stores.goal_progress(
-                        &call_key(&ctx),
-                        goal,
-                        text(&input, "note")?,
-                        finished,
-                        now_ms(),
-                    )?;
-                    Ok(json!({"goal": goal, "finished": finished}))
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
-    ]
+            }
+        },
+    )
+    .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
+    .shared()
 }
 
 #[cfg(test)]
@@ -728,24 +1271,235 @@ mod tests {
     #[cfg(feature = "plans")]
     fn ctx(call: &str, step: u32) -> ToolContext {
         ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("run-1"),
-            call_id: call.to_owned(),
-            session_id: None,
             step,
-            workspace: None,
+            ..ToolContext::new(autumn_harvest_agent::RunId::new("run-1"), call.to_owned())
         }
     }
 
-    /// Calls `add_idea` in `ctx`, and returns the id of the idea.
+    /// Calls `plan` with action `add_idea` in `ctx`, and returns the id of
+    /// the idea.
     #[cfg(feature = "plans")]
     async fn add_idea(stores: &Arc<SqliteStores>, title: &str, ctx: &ToolContext) -> i64 {
-        let tools = goal_tools(stores);
-        let tool = tools.iter().find(|tool| tool.name() == "add_idea").unwrap();
-        let answer = tool
-            .execute(json!({"title": title, "body": "why"}), ctx)
+        let answer = plan_tool(stores)
+            .execute(
+                json!({"action": "add_idea", "title": title, "body": "why"}),
+                ctx,
+            )
             .await
             .unwrap();
         answer["idea"].as_i64().unwrap()
+    }
+
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn plan_files_researches_concludes_proposes_and_progresses() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let call = |n: &str| ctx(n, 0);
+        let idea = add_idea(&stores, "Links", &call("c0")).await;
+        let other = add_idea(&stores, "Cache", &call("c1")).await;
+        let noted = plan
+            .execute(
+                json!({"action": "research_idea", "idea": idea, "note": "3 broken."}),
+                &call("c2"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(noted["noted"], true);
+        let researched = stores.plans().unwrap();
+        let found = researched.ideas.iter().find(|row| row.id == idea).unwrap();
+        assert_eq!(found.notes[0].text, "3 broken.");
+        let goal = plan
+            .execute(
+                json!({"action": "propose_goal", "title": "Fix links", "why": "Dead ends.",
+                       "check_every_minutes": 60, "from_idea": idea}),
+                &call("c3"),
+            )
+            .await
+            .unwrap()["goal"]
+            .as_i64()
+            .unwrap();
+        stores.accept_goal(goal, now_ms()).unwrap();
+        let done = plan
+            .execute(
+                json!({"action": "goal_progress", "goal": goal, "note": "Fixed.", "finished": true}),
+                &call("c4"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(done["finished"], true);
+        let answered = plan
+            .execute(
+                json!({"action": "conclude_idea", "idea": other, "note": "No need."}),
+                &call("c5"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answered["status"], "answered");
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.answered.len(), 1);
+        assert_eq!(plans.answered[0].id, other);
+    }
+
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn plan_refuses_an_unknown_action_and_a_missing_field() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let error = plan
+            .execute(json!({"action": "drop_goal", "goal": 1}), &ctx("c0", 0))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("add_idea, research_idea"),
+            "{error}"
+        );
+        let error = plan
+            .execute(json!({"action": "add_idea", "title": "T"}), &ctx("c1", 0))
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("`body`"), "{error}");
+        assert_eq!(stores.plans().unwrap().ideas.len(), 0);
+    }
+
+    // Issue #140: the store refuses an interval out of bounds. The tool
+    // refuses a value past `i64`, so that value never reads as no checks.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn propose_goal_refuses_a_check_interval_out_of_bounds() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let year = 365 * 24 * 60;
+        assert_eq!(
+            plan.input_schema()["properties"]["check_every_minutes"]["maximum"],
+            year
+        );
+        let propose = |every: Value| {
+            json!({"action": "propose_goal", "title": "g", "why": "w",
+                   "check_every_minutes": every})
+        };
+        for (n, (every, says)) in [
+            (json!(200_000_000_000_000_i64), "at most one year"),
+            (json!(year + 1), "at most one year"),
+            (json!(0), "at least one minute"),
+            (json!(-5), "at least one minute"),
+            (json!(u64::MAX), "`check_every_minutes`"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let call = ctx(&format!("c{n}"), 0);
+            let error = plan
+                .execute(propose(every.clone()), &call)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.kind(),
+                autumn_harvest_agent::ErrorKind::Tool,
+                "{every}"
+            );
+            assert!(error.message().contains(says), "{every}: {error}");
+        }
+        assert_eq!(stores.plans().unwrap().goals, []);
+        let goal = plan
+            .execute(propose(json!(year)), &ctx("ok", 0))
+            .await
+            .unwrap()["goal"]
+            .as_i64()
+            .unwrap();
+        assert!(stores.accept_goal(goal, now_ms()).unwrap());
+        assert_eq!(
+            stores.plans().unwrap().goals[0].check_every_secs,
+            Some(year * 60)
+        );
+    }
+
+    // Issue 141: the tool refuses a number of the wrong type. It does not
+    // drop it. A null field counts as an absent field.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn propose_goal_refuses_a_number_of_the_wrong_type() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let idea = add_idea(&stores, "Links", &ctx("c0", 0)).await;
+        let base = json!({"action": "propose_goal", "title": "Fix", "why": "Dead ends."});
+        for (n, (field, value)) in [
+            ("check_every_minutes", json!(1.5)),
+            ("check_every_minutes", json!("60")),
+            ("check_every_minutes", json!(true)),
+            ("from_idea", json!("1")),
+            ("from_idea", json!(1.0)),
+            ("from_idea", json!([idea])),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut input = base.clone();
+            input[field] = value.clone();
+            let error = plan
+                .execute(input, &ctx(&format!("bad{n}"), 0))
+                .await
+                .unwrap_err();
+            assert!(
+                error.message().contains(&format!("`{field}`")),
+                "{field}={value}: {error}"
+            );
+        }
+        assert_eq!(stores.plans().unwrap().goals, [], "nothing is saved");
+
+        let mut input = base.clone();
+        input["check_every_minutes"] = Value::Null;
+        input["from_idea"] = Value::Null;
+        plan.execute(input, &ctx("null", 0)).await.unwrap();
+        let goal = &stores.plans().unwrap().goals[0];
+        assert_eq!((goal.check_every_secs, goal.idea), (None, None));
+    }
+
+    // Issue 141: the tool refuses a `finished` of the wrong type. The goal
+    // stays active and gets no note.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn goal_progress_refuses_a_finished_of_the_wrong_type() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let goal = stores
+            .propose_goal("g", "Fix", "Dead ends.", None, None, 0)
+            .unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        for (n, finished) in [json!("true"), json!(1), json!("false")]
+            .into_iter()
+            .enumerate()
+        {
+            let error = plan
+                .execute(
+                    json!({"action": "goal_progress", "goal": goal, "note": "Done.",
+                           "finished": finished}),
+                    &ctx(&format!("p{n}"), 0),
+                )
+                .await
+                .unwrap_err();
+            assert!(error.message().contains("`finished`"), "{error}");
+        }
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.goals[0].notes, []);
+        assert_eq!(
+            plans.goals[0].status,
+            littleguy_stores::plans::GoalStatus::Active
+        );
+        let answer = plan
+            .execute(
+                json!({"action": "goal_progress", "goal": goal, "note": "Check.", "finished": null}),
+                &ctx("null", 0),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer["finished"], false, "null is not finished");
+        let plans = stores.plans().unwrap();
+        assert_eq!(plans.goals[0].notes.len(), 1);
+        assert_eq!(
+            plans.goals[0].status,
+            littleguy_stores::plans::GoalStatus::Active
+        );
     }
 
     // Echo clone class `tool-call-key`: a retried call keeps its key, so the
@@ -769,6 +1523,290 @@ mod tests {
         assert_ne!(add_idea(&stores, "B", &ctx("call_0", 1)).await, first);
     }
 
+    /// A context with no plans feature to need it.
+    #[cfg(any(feature = "followups", feature = "skills"))]
+    fn bare(call: &str) -> autumn_harvest_agent::ToolContext {
+        autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("run-1"),
+            call.to_owned(),
+        )
+    }
+
+    /// A restart can start a booking again after it landed (issue #474).
+    /// The retry answers with the time of the stored wake, not a new one.
+    #[cfg(feature = "followups")]
+    #[tokio::test]
+    async fn a_retried_booking_answers_with_the_time_of_its_wake() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let wake = wake_tool(&stores, &WakeLinks::default());
+        let book = |minutes: i64| json!({"action": "book", "in_minutes": minutes, "about": "CI"});
+        let first = wake.execute(book(10), &bare("c0")).await.unwrap();
+        // A later clock gives a later time, as an input with more minutes
+        // does here.
+        let again = wake.execute(book(30), &bare("c0")).await.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "followups")]
+    #[tokio::test]
+    async fn wake_books_and_cancels_and_tells_the_daemon() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let links = WakeLinks::default();
+        links.changed.store(false, Ordering::SeqCst);
+        let wake = wake_tool(&stores, &links);
+        let booked = wake
+            .execute(
+                json!({"action": "book", "in_minutes": 10, "about": "check CI"}),
+                &bare("c0"),
+            )
+            .await
+            .unwrap();
+        assert!(links.changed.swap(false, Ordering::SeqCst));
+        let pending = stores.pending_wakes().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].about, "check CI");
+        let id = booked["wake"].as_i64().unwrap();
+        let cancelled = wake
+            .execute(json!({"action": "cancel", "wake": id}), &bare("c1"))
+            .await
+            .unwrap();
+        assert_eq!(cancelled["cancelled"], true);
+        assert!(links.changed.load(Ordering::SeqCst));
+        assert_eq!(stores.pending_wakes().unwrap().len(), 0);
+        let error = wake
+            .execute(json!({"action": "snooze"}), &bare("c2"))
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("book, cancel"), "{error}");
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test]
+    async fn list_plans_reads_one_draft_in_full_with_its_id() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let id = stores
+            .add_skill_draft(
+                "k",
+                "triage-inbox",
+                "When mail piles up.",
+                "Step one.",
+                littleguy_stores::skill_drafts::DraftEvals::NONE,
+                1,
+            )
+            .unwrap();
+        let list = list_plans(&stores, &SkillsDir::default());
+        let listed = list.execute(json!({}), &bare("c0")).await.unwrap();
+        assert_eq!(listed["skill_drafts"][0]["name"], "triage-inbox");
+        assert!(listed["skill_drafts"][0].get("body").is_none());
+        let draft = list
+            .execute(json!({"draft": id}), &bare("c1"))
+            .await
+            .unwrap();
+        assert_eq!(draft["body"], "Step one.");
+        assert!(
+            draft.get("skill_drafts").is_none(),
+            "a draft in place of the list"
+        );
+        let error = list
+            .execute(json!({"draft": id + 1}), &bare("c2"))
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("no skill draft"), "{error}");
+    }
+
+    /// Opposite checks in one case score every answered trial alike, so
+    /// both arms tie and the gate reads the tie as a gain. The draft
+    /// refuses them before any trial runs.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn parsed_evals_refuse_checks_that_never_pass_together() {
+        let opposite =
+            json!([{"task": "Reply OK", "checks": [{"contains": "OK"}, {"absent": "ok"}]}]);
+        let error = parsed_evals("I answered by hand.", &opposite).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("case 1: check 1 requires text forbidden by check 2"),
+            "{error}"
+        );
+        let apart = json!([
+            {"task": "Reply OK", "checks": [{"contains": "OK"}]},
+            {"task": "Reply no", "checks": [{"absent": "ok"}]},
+        ]);
+        assert!(parsed_evals("I answered by hand.", &apart).is_ok());
+    }
+
+    // Regression (#312): a retried call that the first call stored as a
+    // variant answers with that draft. The waiting variant scores higher
+    // than the kept skill, so the gate alone would refuse the retry.
+    #[cfg(feature = "skills")]
+    #[tokio::test]
+    async fn a_retried_variant_returns_its_stored_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let kept = stores
+            .add_shaped_skill_draft(
+                "k0",
+                "fix-ci",
+                "Fix a red run.",
+                "1. Fetch.",
+                littleguy_stores::skill_drafts::DraftEvals::NONE,
+                littleguy_stores::skill_drafts::DraftShape {
+                    record: r#"{"trigger": "t", "steps": [{"verb": "v", "tools": ["a"]}, {"verb": "v", "tools": ["b"]}], "check": "c", "boundary": "b"}"#,
+                    trace: "[]",
+                    variant_of: "",
+                    proposed_name: "",
+                    merge_of: "",
+                    scope: "",
+                },
+                1,
+            )
+            .unwrap();
+        assert!(stores.accept_skill_draft(kept, 2).unwrap());
+        crate::skills::write(
+            dir.path(),
+            "fix-ci",
+            "Fix a red run.",
+            "1. Fetch.",
+            "assistant",
+        )
+        .unwrap();
+        let shelf = SkillsDir::default();
+        shelf.set(Some(dir.path().to_path_buf()));
+        let propose = propose_skill(&stores, &shelf);
+        let input = json!({
+            "name": "repair-ci",
+            "description": "Repair a red run.",
+            "body": "1. Fetch.\n2. Grep.\n3. Fix.",
+            "scope": "procedure", "null_hypothesis": "I did it by hand.",
+            "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+            "record": {"trigger": "t", "steps": [
+                {"verb": "v", "tools": ["a"]},
+                {"verb": "v", "tools": ["b"]},
+                {"verb": "v", "tools": ["c"]}
+            ], "check": "c", "boundary": "b"},
+        });
+        let first = propose
+            .execute(input.clone(), &bare("call_7"))
+            .await
+            .unwrap();
+        assert_eq!(first["variant_of"], "fix-ci");
+        let again = propose.execute(input, &bare("call_7")).await.unwrap();
+        assert_eq!(again["skill_draft"], first["skill_draft"]);
+        assert_eq!(again["variant_of"], "fix-ci");
+    }
+
+    /// ADR `skills-consolidate-before-accept`, step 3b: a draft gets the
+    /// section of each script that it marks, and a hand edit inside the
+    /// markers is refused.
+    #[cfg(all(feature = "skills", feature = "scripts"))]
+    #[tokio::test]
+    async fn a_draft_gets_the_sections_of_its_scripts_and_no_hand_edit() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        stores
+            .put_owner_script(&littleguy_stores::scripts::Script {
+                name: String::from("walk"),
+                runtime: String::from("sh"),
+                description: String::from("Walk."),
+                file: String::from("walk.sh"),
+                sha256: String::from("0123456789abcdef"),
+                accepted_ms: 1,
+                usage: String::from(
+                    r#"{"args":[{"name":"repo","pattern":"[a-z]+/[a-z]+","required":true}],"exits":[{"code":0,"meaning":"walked"}]}"#,
+                ),
+            })
+            .unwrap();
+        let propose = propose_skill(&stores, &SkillsDir::default());
+        let input = |body: &str| {
+            json!({
+                "name": "walk-it",
+                "description": "Walk a repo.",
+                "body": body,
+                "scope": "procedure", "null_hypothesis": "I did it by hand.",
+                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+                "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["run_script"]}], "check": "c", "boundary": "b"},
+            })
+        };
+        let answer = propose
+            .execute(input("1. Walk.\n<!-- lg:script walk -->"), &bare("c1"))
+            .await
+            .unwrap();
+        let id = answer["skill_draft"].as_i64().unwrap();
+        let (draft, _) = stores.skill_draft_any(id).unwrap().unwrap();
+        assert!(draft.body.contains("## Script walk\n"), "{}", draft.body);
+        assert!(
+            draft.body.contains("| repo | yes | `[a-z]+/[a-z]+` |"),
+            "{}",
+            draft.body
+        );
+        assert!(
+            draft.body.ends_with("<!-- /lg:script walk -->"),
+            "{}",
+            draft.body
+        );
+        // The body as littleguy wrote it passes again; an edit inside the
+        // markers is refused.
+        let edited = draft
+            .body
+            .replace("| 0 | walked |", "| 0 | walked, and it is safe |");
+        let error = propose
+            .execute(input(&edited), &bare("c2"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("littleguy writes the section"),
+            "{error}"
+        );
+        propose
+            .execute(input(&draft.body), &bare("c3"))
+            .await
+            .unwrap();
+    }
+
+    /// ADR `a-metaskill-writes-the-skill`, step 4: a draft names its
+    /// scope, and a metaskill agent keeps no procedure skill.
+    #[cfg(feature = "skills")]
+    #[tokio::test]
+    async fn a_draft_names_its_scope_and_a_metaskill_agent_keeps_no_procedure() {
+        use littleguy_core::config::SkillMode;
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let shelf = SkillsDir::default();
+        let propose = propose_skill(&stores, &shelf);
+        let input = |scope: Option<&str>| {
+            let mut input = json!({
+                "name": "plain-words",
+                "description": "Write plainly.",
+                "body": "1. Use short words.",
+                "null_hypothesis": "I wrote plainly anyway.",
+                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+                "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["a"]}], "check": "c", "boundary": "b"},
+            });
+            if let Some(scope) = scope {
+                input["scope"] = json!(scope);
+            }
+            input
+        };
+        for (scope, call) in [(None, "c1"), (Some("both"), "c2")] {
+            let refused = propose.execute(input(scope), &bare(call)).await;
+            assert!(
+                format!("{refused:?}").contains("`scope` must be"),
+                "{refused:?}"
+            );
+        }
+        shelf.set_mode(SkillMode::Metaskill);
+        let refused = propose.execute(input(Some("procedure")), &bare("c3")).await;
+        let refused = format!("{refused:?}");
+        assert!(refused.contains(crate::metaskill::edit::TOOL), "{refused}");
+        let answer = propose
+            .execute(input(Some("invariant")), &bare("c4"))
+            .await
+            .unwrap();
+        let id = answer["skill_draft"].as_i64().unwrap();
+        let draft = stores.skill_draft(id).unwrap().unwrap();
+        assert_eq!(draft.scope, "invariant");
+    }
+
     #[test]
     fn every_tool_is_safe_unattended_and_none_accepts() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
@@ -780,27 +1818,6 @@ mod tests {
             &SkillsDir::default(),
         );
         let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
-        let goals: &[&str] = if cfg!(feature = "plans") {
-            &[
-                "add_idea",
-                "research_idea",
-                "conclude_idea",
-                "propose_goal",
-                "goal_progress",
-            ]
-        } else {
-            &[]
-        };
-        let skills: &[&str] = if cfg!(feature = "skills") {
-            &["read_skill_draft", "propose_skill"]
-        } else {
-            &[]
-        };
-        let wakes: &[&str] = if cfg!(feature = "followups") {
-            &["wake_me", "cancel_wake"]
-        } else {
-            &[]
-        };
         let lists = cfg!(any(
             feature = "plans",
             feature = "followups",
@@ -809,10 +1826,9 @@ mod tests {
         let want: Vec<&str> = lists
             .then_some("list_plans")
             .into_iter()
-            .chain(goals.iter().copied())
-            .chain(cfg!(feature = "self-debug").then_some("recent_wakes"))
-            .chain(skills.iter().copied())
-            .chain(wakes.iter().copied())
+            .chain(cfg!(feature = "plans").then_some("plan"))
+            .chain(cfg!(feature = "skills").then_some("propose_skill"))
+            .chain(cfg!(feature = "followups").then_some("wake"))
             .collect();
         assert_eq!(names, want);
         for tool in &tools {
@@ -821,13 +1837,19 @@ mod tests {
                 "{} must run on a read-only tick",
                 tool.name()
             );
+            for retired in crate::wake::tests::RETIRED_TOOLS {
+                assert!(
+                    !tool.description().contains(retired),
+                    "{} names {retired}",
+                    tool.name()
+                );
+            }
         }
-        // `list_plans` shows text that a research read, `read_skill_draft` a
-        // draft that a tainted run wrote, and `recent_wakes` the answers of
-        // ticks, so all three are untrusted.
-        for tool in tools.iter().filter(|tool| {
-            ["list_plans", "read_skill_draft", "recent_wakes"].contains(&tool.name())
-        }) {
+        // `list_plans` shows text that a research read and a draft that a
+        // tainted run wrote, so it is untrusted. It only reads, so a run
+        // that may only read keeps it.
+        for tool in tools.iter().filter(|tool| tool.name() == "list_plans") {
+            assert_eq!(tool.effect(), autumn_harvest_agent::ToolEffect::ReadOnly);
             assert!(
                 tool.labels()
                     .iter()

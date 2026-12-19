@@ -58,6 +58,16 @@ pub struct Health {
     /// The fill of the vectors that wait, in the background.
     #[serde(default)]
     pub embedding: Fill,
+    /// How the held memory writes of the last 30 days went (ADR
+    /// `outside-text-is-held-apart`). zerg reads the share kept.
+    #[serde(default)]
+    pub held: crate::held::HeldStats,
+    /// The entities of the memory (ADR `memory-is-an-entity-graph`).
+    #[serde(default)]
+    pub entities: u64,
+    /// The facts that link entities: the `SUBJECT` edges.
+    #[serde(default)]
+    pub relations: u64,
 }
 
 /// The fill of the vectors that wait (ADR
@@ -76,6 +86,13 @@ pub struct Fill {
     /// Why the last pass stopped, when it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// The texts that the embedder refused in the last pass. Each one
+    /// waits, and the next pass tries it again.
+    #[serde(default)]
+    pub skipped: u64,
+    /// Why the embedder refused the last text that the pass skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_error: Option<String>,
 }
 
 /// The current nodes of one label.
@@ -99,6 +116,13 @@ pub struct Versions {
     /// The versions stored as a change to the one before. More deltas
     /// per anchor is better compression.
     pub deltas: u64,
+    /// True when the engine counted a replayed version two times, and the
+    /// recount at open did not repair it (issue #228). The anchors and
+    /// the deltas then do not add up to the versions. A debug build of
+    /// the engine reads none of these counts, so each is 0. Every other
+    /// count of the health stays correct. An older lg sends no field.
+    #[serde(default)]
+    pub miscounted: bool,
 }
 
 /// The temporal vector index.
@@ -188,6 +212,12 @@ pub struct Sample {
     pub versions: u64,
     /// The bytes of the directory.
     pub bytes: u64,
+    /// The entities of the memory.
+    #[serde(default)]
+    pub entities: u64,
+    /// The facts that link entities.
+    #[serde(default)]
+    pub relations: u64,
 }
 
 impl Health {
@@ -204,6 +234,8 @@ impl Health {
                 .node_versions
                 .saturating_add(self.versions.edge_versions),
             bytes: self.disk.bytes,
+            entities: self.entities,
+            relations: self.relations,
         }
     }
 }
@@ -278,8 +310,9 @@ impl SqliteStores {
     pub fn record_memory_sample(&self, sample: &Sample) -> Result<(), AgentError> {
         self.write(|tx| {
             tx.execute(
-                "INSERT INTO memory_samples (at_ms, nodes, edges, vectors, versions, bytes) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO memory_samples \
+                 (at_ms, nodes, edges, vectors, versions, bytes, entities, relations) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     sample.at_ms,
                     stored(sample.nodes),
@@ -287,6 +320,8 @@ impl SqliteStores {
                     stored(sample.vectors),
                     stored(sample.versions),
                     stored(sample.bytes),
+                    stored(sample.entities),
+                    stored(sample.relations),
                 ],
             )?;
             tx.execute(
@@ -323,8 +358,8 @@ impl SqliteStores {
     pub fn memory_samples(&self, limit: u32) -> Result<Vec<Sample>, AgentError> {
         self.read(|conn| {
             let mut statement = conn.prepare(
-                "SELECT at_ms, nodes, edges, vectors, versions, bytes FROM memory_samples \
-                 ORDER BY id DESC LIMIT ?1",
+                "SELECT at_ms, nodes, edges, vectors, versions, bytes, entities, relations \
+                 FROM memory_samples ORDER BY id DESC LIMIT ?1",
             )?;
             let rows = statement.query_map(params![limit], |row| {
                 Ok(Sample {
@@ -334,6 +369,8 @@ impl SqliteStores {
                     vectors: loaded(row.get(3)?),
                     versions: loaded(row.get(4)?),
                     bytes: loaded(row.get(5)?),
+                    entities: loaded(row.get(6)?),
+                    relations: loaded(row.get(7)?),
                 })
             })?;
             let mut samples = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -355,6 +392,8 @@ mod tests {
             vectors: nodes,
             versions: 2,
             bytes: 4_096,
+            entities: nodes / 2,
+            relations: nodes / 3,
         }
     }
 
@@ -416,6 +455,8 @@ mod tests {
                 bytes: 99,
                 ..Disk::default()
             },
+            entities: 4,
+            relations: 3,
             ..Health::default()
         };
         assert_eq!(
@@ -427,6 +468,8 @@ mod tests {
                 vectors: 6,
                 versions: 13,
                 bytes: 99,
+                entities: 4,
+                relations: 3,
             }
         );
     }

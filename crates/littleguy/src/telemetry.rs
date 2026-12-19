@@ -13,16 +13,21 @@
 //!   parent of the request span. So a chat or a wake is one trace, from
 //!   zerg through the daemon, the engine and each model and tool call.
 //! - [`SpannedModel`]: one model call, with the `gen_ai` attributes of the
-//!   OpenTelemetry semantic conventions.
+//!   OpenTelemetry semantic conventions. It records the cache reads and
+//!   writes of the call, and `lg.cache.miss_reason` when the model says why
+//!   the prompt cache missed (ADR `the-cache-is-measured-and-priced`).
 //! - [`SpannedTool`]: one tool call. An MCP call sends the context on in
 //!   its `_meta` (`littleguy_core::trace_context`).
 
 use std::sync::Arc;
 use std::time::Instant;
 
+use autumn_harvest_agent::reversibility::{
+    Classified, CompensationStatus, Executed, Reconciled, UndoToken,
+};
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, StopReason, TokenUsage, Tool,
-    ToolContext, ToolEffect,
+    ToolContext,
 };
 use tracing::Instrument as _;
 use tracing::field::Empty;
@@ -74,7 +79,10 @@ impl SpannedModel {
             gen_ai.request.model = model,
             gen_ai.usage.input_tokens = Empty,
             gen_ai.usage.output_tokens = Empty,
+            gen_ai.usage.cache_read.input_tokens = Empty,
+            gen_ai.usage.cache_creation.input_tokens = Empty,
             gen_ai.response.finish_reasons = Empty,
+            lg.cache.miss_reason = Empty,
             error.type = Empty,
         )
     }
@@ -96,6 +104,14 @@ impl SpannedModel {
                 span.record(
                     "gen_ai.usage.output_tokens",
                     i64::from(response.usage.output_tokens),
+                );
+                span.record(
+                    "gen_ai.usage.cache_read.input_tokens",
+                    i64::from(response.usage.cache_read_tokens),
+                );
+                span.record(
+                    "gen_ai.usage.cache_creation.input_tokens",
+                    i64::from(response.usage.cache_write_tokens),
                 );
                 span.record(
                     "gen_ai.response.finish_reasons",
@@ -180,24 +196,13 @@ impl SpannedTool {
     }
 }
 
-impl Tool for SpannedTool {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn description(&self) -> &str {
-        self.inner.description()
-    }
-
-    fn input_schema(&self) -> serde_json::Value {
-        self.inner.input_schema()
-    }
-
-    fn execute<'a>(
+impl SpannedTool {
+    /// `run`, inside a span of one call of the inner tool, with its metrics.
+    fn observed<'a, T: Send + 'a>(
         &'a self,
-        input: serde_json::Value,
         ctx: &'a ToolContext,
-    ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+        run: BoxFuture<'a, Result<T, AgentError>>,
+    ) -> BoxFuture<'a, Result<T, AgentError>> {
         let name = self.inner.name();
         let span = tracing::info_span!(
             "gen_ai.execute_tool",
@@ -212,7 +217,7 @@ impl Tool for SpannedTool {
         let started = Instant::now();
         Box::pin(
             async move {
-                let answer = self.inner.execute(input, ctx).await;
+                let answer = run.await;
                 let error = answer
                     .as_ref()
                     .err()
@@ -228,21 +233,42 @@ impl Tool for SpannedTool {
             .instrument(span),
         )
     }
+}
 
-    fn effect(&self) -> ToolEffect {
-        self.inner.effect()
+impl Tool for SpannedTool {
+    crate::tools::forward_tool!();
+
+    fn execute<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+        self.observed(ctx, self.inner.execute(input, ctx))
     }
 
-    fn labels(&self) -> &[String] {
-        self.inner.labels()
+    fn execute_effect<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        self.observed(ctx, self.inner.execute_effect(input, ctx))
     }
 
-    fn interruptible(&self) -> bool {
-        self.inner.interruptible()
+    fn reconcile<'a>(
+        &'a self,
+        input: serde_json::Value,
+        capture: Option<&'a Classified>,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+        self.observed(ctx, self.inner.reconcile(input, capture, ctx))
     }
 
-    fn uses_workspace(&self) -> bool {
-        self.inner.uses_workspace()
+    fn compensate<'a>(
+        &'a self,
+        token: &'a UndoToken,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        self.observed(ctx, self.inner.compensate(token, ctx))
     }
 }
 

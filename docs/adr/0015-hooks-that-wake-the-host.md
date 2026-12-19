@@ -5,7 +5,9 @@
 Accepted, 2026-11-10. Amended 2026-12-01:
 [ADR 0051](0051-littleguy-on-a-sprite.md) corrects the Sprite facts below. The
 idle window is about 30 s today, a task can hold a Sprite running, and the
-URL needs `--url-auth public`.
+URL needs `--url-auth public`. Amended 2026-12-18: the health routes are
+the bare probes only. A layer keeps the actuator of autumn-web off every
+bind, and keeps a public bind to the hooks and the probes.
 
 ## Context
 
@@ -33,6 +35,13 @@ follow-ups and morning brief are timers inside the runtime.
 - **The pages serve only on a loopback address.** On a public bind the app
   serves the hooks and the health routes, not the pages, and the daemon
   makes no sign-in links, so `lg ui` refuses.
+- **The health routes are the bare probes.** `/health`, `/live`, `/ready`
+  and `/startup` answer `{"status":"ok"}` and nothing else. autumn-web
+  also mounts its actuator on every app, and its metrics count each call
+  of each route, so they show when the owner's channels, wakes and ticks
+  arrive. The layer `web::edge` answers 404 for the actuator on every bind,
+  and for every path but a hook or a probe on a public bind. Another user
+  of the machine reaches a loopback bind too.
 - **`POST /hooks/tick` runs one tick of the daemon** and answers once the
   runs block. The request stays open while a due timer runs the model, so
   the host does not pause in the middle of a run. A cron outside, or an

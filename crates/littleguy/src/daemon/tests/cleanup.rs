@@ -14,6 +14,8 @@ use autumn_harvest_agent::{
     AgentError, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, StopReason, TokenUsage,
 };
 
+use littleguy_core::conflict::without_date;
+
 use super::*;
 
 /// The size of the `memory` block in this test.
@@ -120,15 +122,27 @@ async fn block(stores: &SqliteStores) -> autumn_harvest_agent::memory::MemoryBlo
     named(stores, "memory").await
 }
 
-/// The block `label` of the assistant.
+/// The block `label` of the assistant, with the date of each entry left
+/// out (ADR `a-fact-ends-what-it-makes-false`).
 async fn named(stores: &SqliteStores, label: &str) -> autumn_harvest_agent::memory::MemoryBlock {
     let scope = MemoryScope::new("agent:assistant/mark");
-    MemoryStore::load(stores, &scope)
+    let mut block = MemoryStore::load(stores, &scope)
         .await
         .unwrap()
         .into_iter()
         .find(|block| block.label == label)
-        .unwrap()
+        .unwrap();
+    block.entries = block
+        .entries
+        .iter()
+        .map(|entry| without_date(entry))
+        .collect();
+    block.labels = block
+        .labels
+        .into_iter()
+        .map(|(entry, labels)| (without_date(&entry), labels))
+        .collect();
+    block
 }
 
 /// Adds [`CAT`] and [`DOG`] to the block `label`, with no flow labels.
@@ -263,7 +277,8 @@ async fn a_full_block_and_a_refused_pass_lead_to_a_clean_up_that_frees_room() {
     let left = stores.memory_left(10).unwrap();
     assert_eq!(left.len(), 2, "{left:?}");
     let cat = left.iter().find(|left| left.entry == CAT).unwrap();
-    assert_eq!(cat.replaced_by.as_deref(), Some(PETS));
+    let replaced_by = cat.replaced_by.as_deref().map(without_date);
+    assert_eq!(replaced_by.as_deref(), Some(PETS));
     assert_eq!(cat.labels, vec![String::from(MAIL)]);
     let dog = left.iter().find(|left| left.entry == DOG).unwrap();
     assert_eq!(dog.replaced_by, None);
@@ -329,7 +344,7 @@ async fn a_block_at_ninety_percent_makes_room_with_no_pass() {
     tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
     let prompt = model.prompt.lock().unwrap().clone();
     assert!(prompt.contains("(91%). It is nearly full."), "{prompt}");
-    assert!(prompt.contains("write_note"), "no label: detail may move");
+    assert!(prompt.contains("note tool"), "no label: detail may move");
     assert!(prompt.contains("HEARTBEAT_OK"));
     assert_eq!(block(&stores).await.entries, vec![String::from(PETS)]);
     assert_eq!(stores.memory_left(10).unwrap().len(), 2);
@@ -541,4 +556,170 @@ async fn a_restart_after_the_clean_up_plans_no_second_one() {
         daemon.tick().await.unwrap();
     }
     assert_eq!(model.tidies.load(Ordering::SeqCst), 1, "no second clean-up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_smaller_size_from_the_owner_brings_the_block_under_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy::default());
+    let mut sized = config();
+    sized.memory.memory_chars = SIZE;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "memory").await;
+
+    // The owner sets a size below what the block holds. The store keeps
+    // each entry, so the block keeps a larger size for now.
+    let mut smaller = sized.clone();
+    smaller.memory.memory_chars = 100;
+    daemon.reload(smaller).unwrap();
+    assert_eq!(block(&stores).await.limit_chars, 156);
+
+    daemon.tick().await.unwrap();
+    assert_eq!(armed(&daemon), Some(utc("2026-11-14T12:01:00Z")));
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
+    let prompt = model.prompt.lock().unwrap().clone();
+    assert!(
+        prompt.contains(
+            "- Block \"memory\" holds 156 of 100 characters (156%). The owner set a smaller \
+             size. Bring it to 70 characters or less."
+        ),
+        "{prompt}"
+    );
+    assert_eq!(block(&stores).await.entries, vec![String::from(PETS)]);
+    assert_eq!(stores.memory_left(10).unwrap().len(), 2);
+
+    // A look after the clean-up shrinks the block to the size of the owner.
+    clock.set("2026-11-14T12:02:30Z");
+    daemon.tick().await.unwrap();
+    assert_eq!(block(&stores).await.limit_chars, 100);
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 3, "no second clean-up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_smaller_size_after_an_idle_clean_up_asks_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy {
+        idle: true,
+        ..Tidy::default()
+    });
+    let mut sized = config();
+    sized.memory.memory_chars = 170;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "memory").await;
+    daemon.tick().await.unwrap();
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 1).await;
+
+    // The block is the same, but the owner sets a smaller size.
+    let mut smaller = sized.clone();
+    smaller.memory.memory_chars = 160;
+    daemon.reload(smaller).unwrap();
+    for minute in 2..7 {
+        clock.set(&format!("2026-11-14T12:0{minute}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 2, "one more clean-up");
+    let prompt = model.prompt.lock().unwrap().clone();
+    assert!(prompt.contains("holds 156 of 160 characters"), "{prompt}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_size_below_the_entries_after_an_idle_clean_up_asks_again() {
+    // Issue 229: the owner shrinks the block below what it holds, as with
+    // `memory_chars` 300 to 100 at 277 used.
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy {
+        idle: true,
+        ..Tidy::default()
+    });
+    let mut sized = config();
+    sized.memory.memory_chars = 170;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "memory").await;
+    daemon.tick().await.unwrap();
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 1).await;
+
+    let mut smaller = sized.clone();
+    smaller.memory.memory_chars = 100;
+    daemon.reload(smaller).unwrap();
+    assert_eq!(block(&stores).await.limit_chars, 156, "no entry drops");
+    for minute in 2..7 {
+        clock.set(&format!("2026-11-14T12:0{minute}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 2, "one more clean-up");
+    let prompt = model.prompt.lock().unwrap().clone();
+    assert!(
+        prompt.contains("holds 156 of 100 characters (156%). The owner set a smaller size."),
+        "{prompt}"
+    );
+
+    // The second clean-up also frees nothing. No third one follows.
+    for minute in 7..13 {
+        clock.set(&format!("2026-11-14T12:{minute:02}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 2, "no third clean-up");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_tick_survives_a_reload_while_it_waits() {
+    // Issue 229: a reflection and a clean-up share one tick, and a reload
+    // comes before the tick runs.
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy {
+        block: "user",
+        ..Tidy::default()
+    });
+    let mut sized = config();
+    sized.memory.user_chars = 170;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "user").await;
+    daemon.tick().await.unwrap();
+    daemon
+        .handle_request(UID, request("r-1", "I like tea"))
+        .await;
+    pass(&mut daemon).await;
+    daemon.passes_seen = None;
+    daemon.notice_passes().await.unwrap();
+    daemon.arm_wake().await.unwrap();
+    daemon.rt.run_until_idle().await.unwrap();
+
+    let mut briefed = sized.clone();
+    briefed.brief = Some(littleguy_core::BriefConfig {
+        schedule: String::from("0 7 * * *"),
+        timezone: String::from("UTC"),
+        prompt: String::from("the day ahead"),
+        to: None,
+    });
+    // The reload keeps the shared plan. The next arm books it again.
+    daemon.reload(briefed).unwrap();
+    let (_, planned) = daemon
+        .wake
+        .as_ref()
+        .and_then(Wake::pending_reflection)
+        .unwrap();
+    assert!(planned.contains(crate::wake::REFLECT_PROMPT), "{planned}");
+    assert!(planned.contains("Your memory needs room."), "{planned}");
+    daemon.tick().await.unwrap();
+
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
+    let prompt = model.prompt.lock().unwrap().clone();
+    assert!(prompt.contains(crate::wake::REFLECT_PROMPT), "{prompt}");
+    assert_eq!(
+        named(&stores, "user").await.entries,
+        vec![String::from(PETS)]
+    );
+    for minute in 2..5 {
+        clock.set(&format!("2026-11-14T12:0{minute}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 3, "one clean-up");
 }

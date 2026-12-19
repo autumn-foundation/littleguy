@@ -152,7 +152,10 @@ async fn rig_extras(
         #[cfg(feature = "chat-relay")]
         relay,
     };
-    let mut app = TestApp::new().config(settings(&plan)).routes(routes(&plan));
+    let mut app = TestApp::new()
+        .config(settings(&plan))
+        .routes(routes(&plan))
+        .layer(edge(&plan));
     if plan.pages {
         app = app.plugin(pages::Assets);
     }
@@ -312,6 +315,43 @@ async fn a_browser_without_a_session_sees_how_to_sign_in() {
     home.assert_body_contains("lg ui");
     rig.client.get("/approvals").send().await.assert_status(401);
     rig.client.get("/refine/1").send().await.assert_status(401);
+}
+
+/// A send that fails shows why next to the box (Wayfinder, 2026-12-14).
+/// htmx 2 swaps no 4xx or 5xx answer, so the refusal of `/chat` reaches
+/// no one unless the chat script puts it somewhere. The page holds an
+/// empty alert by the box for it, and the refusal says how to recover.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_that_fails_has_a_place_by_the_box_that_says_why() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    let home = rig.client.get("/").send().await;
+    home.assert_selector_count(".composer-wrap p#send-error.error[role=alert]", 1);
+    assert_eq!(home.selector_text("#send-error"), [String::new()]);
+    rig.client.log_out();
+    let refused = rig
+        .client
+        .post("/chat")
+        .header("HX-Request", "true")
+        .form("text=hi")
+        .send()
+        .await;
+    // The CSRF check comes first and answers 403. With a token, the
+    // missing session answers 401 with the way back in.
+    refused.assert_status(403);
+    let token = sign_in(&rig).await;
+    rig.client.log_out();
+    let refused = rig
+        .client
+        .post("/chat")
+        .header("HX-Request", "true")
+        .header("X-CSRF-Token", &token)
+        .form("text=hi")
+        .send()
+        .await;
+    refused.assert_status(401);
+    refused.assert_selector("p.error");
+    refused.assert_body_contains("lg ui");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -625,6 +665,70 @@ fn the_plan_serves_pages_only_on_loopback() {
     assert!(local.pages && local.hooks);
 }
 
+/// Issue 130: a port that another process holds fails the start with
+/// the config key to change.
+#[test]
+fn a_held_port_fails_with_the_key_to_change() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = held.local_addr().unwrap();
+    let pages = Plan {
+        bind,
+        pages: true,
+        hooks: false,
+    };
+    let error = format!("{:#}", check_port(&pages).unwrap_err());
+    assert!(error.contains(&bind.to_string()), "{error}");
+    assert!(error.contains("[ui] bind"), "{error}");
+    let hooks = Plan {
+        hooks: true,
+        ..pages
+    };
+    let error = format!("{:#}", check_port(&hooks).unwrap_err());
+    assert!(error.contains("[hooks] bind"), "{error}");
+    drop(held);
+    check_port(&pages).unwrap();
+}
+
+/// Issue 130: an address that does not bind for another reason does not
+/// blame another process.
+#[test]
+fn an_address_of_another_host_names_the_key_and_no_process() {
+    // 192.0.2.1 is a documentation address, so no host has it.
+    let plan = Plan {
+        bind: "192.0.2.1:3004".parse().unwrap(),
+        pages: true,
+        hooks: false,
+    };
+    let error = format!("{:#}", check_port(&plan).unwrap_err());
+    assert!(!error.contains("another process"), "{error}");
+    assert!(error.contains("192.0.2.1:3004"), "{error}");
+    assert!(error.contains("[ui] bind"), "{error}");
+}
+
+/// Review of issue 130: a connection that the server closes stays in
+/// `TIME_WAIT`. On Unix, `std` sets `SO_REUSEADDR` before a bind, as
+/// Tokio does. So the check does not fail a restart on such a connection.
+#[test]
+fn a_closed_connection_does_not_hold_the_address() {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap();
+    let mut client = std::net::TcpStream::connect(bind).unwrap();
+    let (served, _) = listener.accept().unwrap();
+    // The server closes first, so its side goes to TIME_WAIT.
+    drop(served);
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).unwrap();
+    drop(client);
+    drop(listener);
+    let plan = Plan {
+        bind,
+        pages: true,
+        hooks: false,
+    };
+    check_port(&plan).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_public_hook_ticks_with_its_token_and_serves_no_pages() {
     let rig = rig(&hooked("0.0.0.0:8080")).await;
@@ -665,6 +769,132 @@ async fn a_loopback_hook_serves_the_pages_too() {
         .send()
         .await
         .assert_status(200);
+}
+
+#[test]
+fn the_edge_admits_only_the_hooks_on_a_public_bind() {
+    let public = Edge::of(&Plan::of(&hooked("0.0.0.0:8080")));
+    assert!(public.admits("/hooks/tick"));
+    assert!(public.admits("/hooks/slack/events"));
+    for path in [
+        "/",
+        "/hooks",
+        "/actuator/metrics",
+        "/health/x",
+        "/_autumn/csrf",
+    ] {
+        assert!(!public.admits(path), "{path}");
+    }
+    for path in PROBES {
+        assert!(public.admits(path), "{path}");
+    }
+    // The probes of the edge are the probes of the app.
+    let probes = settings(&Plan::of(&hooked("0.0.0.0:8080"))).health;
+    let paths = [
+        probes.path,
+        probes.live_path,
+        probes.ready_path,
+        probes.startup_path,
+    ];
+    assert_eq!(PROBES.map(String::from), paths);
+    for plan in [
+        Plan::of(&hooked("127.0.0.1:8080")),
+        Plan::of(&config(false)),
+    ] {
+        let loopback = Edge::of(&plan);
+        for path in [
+            "/",
+            "/hooks/tick",
+            "/approvals",
+            "/_autumn/csrf",
+            "/actuators",
+        ] {
+            assert!(loopback.admits(path), "{path}");
+        }
+        for path in [
+            "/actuator",
+            "/actuator/metrics",
+            "/%41ctuator/info",
+            "//Actuator/health",
+        ] {
+            assert!(!loopback.admits(path), "{path}");
+        }
+    }
+}
+
+/// The routes that autumn-web mounts on its own besides the probes: the
+/// actuator and the CSRF token. lg serves none of them on a public bind.
+const FRAMEWORK_PATHS: [&str; 6] = [
+    "/actuator/health",
+    "/actuator/info",
+    "/actuator/metrics",
+    "/actuator/prometheus",
+    "/actuator/a11y",
+    "/_autumn/csrf",
+];
+
+/// A caller with no token reaches no route but a hook or a bare probe on a
+/// public bind (ADR 0015). The actuator of autumn-web counted each hook call by route
+/// and status, so anyone could read when the owner's Slack, relay, wakes
+/// and ticks arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_bind_answers_a_stranger_on_no_framework_route() {
+    let rig = rig(&hooked("0.0.0.0:0")).await;
+    rig.client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .assert_status(200);
+    for path in
+        FRAMEWORK_PATHS
+            .into_iter()
+            .chain(["/hooks/../actuator/metrics", "/", "/login?token=x"])
+    {
+        let answer = rig.client.get(path).send().await;
+        assert_eq!(answer.status, 404, "{path} answers a caller with no token");
+        assert!(
+            !answer.text().contains("/hooks/tick"),
+            "{path} shows the calls of the tick hook"
+        );
+    }
+    // The probes say only that the app is up, as ADR 0015 decides.
+    for probe in ["/health", "/live", "/ready", "/startup"] {
+        let answer = rig.client.get(probe).send().await;
+        answer.assert_status(200);
+        assert_eq!(answer.text(), r#"{"status":"ok"}"#, "{probe}");
+    }
+    // The hooks still serve.
+    rig.client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .assert_status(200);
+}
+
+/// Another user of the machine reaches a loopback address too. The pages
+/// need a session, and the telemetry of autumn-web needs one as much: it
+/// counted each page and hook call by route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loopback_bind_shows_no_telemetry_to_a_caller_with_no_session() {
+    let rig = rig(&hooked("127.0.0.1:0")).await;
+    sign_in(&rig).await;
+    for path in [
+        "/actuator/metrics",
+        "/actuator/prometheus",
+        "/actuator/info",
+        "/actuator/health",
+        "/%61ctuator/metrics",
+        "/ACTUATOR/metrics",
+        "//actuator/metrics",
+        "/actuator",
+    ] {
+        let answer = rig.client.get(path).send().await;
+        assert_eq!(answer.status, 404, "{path} answers on a loopback bind");
+    }
+    // The pages still serve.
+    rig.client.get("/").send().await.assert_status(200);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -808,6 +1038,48 @@ async fn the_owner_hook_streams_a_chat_as_lines() {
     assert!(matches!(answer, Response::Duplicate { .. }), "{again}");
 }
 
+/// A bridge behind a control plane sends the editor kinds to the owner
+/// hook (ADR `the-assistant-in-an-editor`).
+#[cfg(feature = "acp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hook_streams_an_editor_chat_and_answers_an_editor_call_and_a_stop_at_once() {
+    let rig = rig(&owner_hooked()).await;
+    let call = r#"{"owner":"mark","request":{"kind":"editor_chat","message_id":"zed-s","text":"hi","editor":{"cwd":"/w","write":false}}}"#;
+    let streamed = owner_call(&rig.client, Some(OWNER_TOKEN), call).await;
+    streamed.assert_status(200);
+    streamed.assert_header_contains("content-type", super::hooks::NDJSON);
+    let body = streamed.text();
+    let kinds: Vec<String> = body
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kinds[kinds.len() - 2..], ["reply", "status"], "{body}");
+    // No call waits, and the answer does not wait for the loop.
+    let answer = r#"{"owner":"mark","request":{"kind":"editor_answer","call":"e-9","answer":{"kind":"missing"}}}"#;
+    let answered = owner_call(&rig.client, Some(OWNER_TOKEN), answer).await;
+    answered.assert_status(200);
+    assert!(
+        matches!(answer_of(&answered), Response::Error { message } if message.contains("e-9")),
+        "{}",
+        answered.text()
+    );
+    // The op of the message ended, so a stop stops nothing.
+    let stop = r#"{"owner":"mark","request":{"kind":"editor_stop","message_id":"zed-s"}}"#;
+    let stopped = owner_call(&rig.client, Some(OWNER_TOKEN), stop).await;
+    stopped.assert_status(200);
+    assert_eq!(
+        answer_of(&stopped),
+        Response::Stopped { stopped: false },
+        "{}",
+        stopped.text()
+    );
+}
+
 /// A config with public hooks and an owner hook token.
 fn owner_hooked() -> Config {
     let mut config = hooked("0.0.0.0:0");
@@ -841,6 +1113,25 @@ async fn handoff_call(
         .body(body.to_owned())
         .send()
         .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_hook_checks_the_token_before_it_reads_the_body() {
+    // A body that is not UTF-8 answers 401 without the token. With the
+    // token, it answers 400.
+    let rig = rig(&owner_hooked()).await;
+    for path in ["/hooks/owner", "/hooks/wake", "/hooks/handoff"] {
+        for (token, status) in [("wrong", 401), (OWNER_TOKEN, 400)] {
+            rig.client
+                .post(path)
+                .header("Content-Type", "application/json")
+                .header("X-Lg-Hook-Token", token)
+                .body(b"\xff\xfe".to_vec())
+                .send()
+                .await
+                .assert_status(status);
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -879,7 +1170,7 @@ async fn each_hook_answer_says_what_waits_for_the_owner() {
     asked.assert_status(200);
     assert_eq!(
         asked.header(hooks::WAITING_HEADER),
-        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0")
+        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0;metaskill=0")
     );
     let ticked = rig
         .client
@@ -1116,11 +1407,61 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
     page.assert_status(200);
     page.assert_selector_count("main#ahead", 1);
     page.assert_selector_count("tr[data-reason=\"brief\"]", 7);
+    // The nightly memory pass is on the list too (issue 237).
+    page.assert_selector_count("tr[data-reason=\"memory\"]", 7);
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=168\"]", 1);
     let page = rig.client.get("/ahead?hours=6").send().await;
     page.assert_status(200);
     // Six hours may hold the brief of 08:00 or not, but never two.
     assert!(page.text().matches("data-reason=\"brief\"").count() <= 1);
+    // Issue 237: an empty window is the default window.
+    let page = rig.client.get("/ahead?hours=").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=48\"]", 1);
+    let page = rig.client.get("/ahead?hours=0").send().await;
+    page.assert_status(200);
+    assert!(
+        page.text().contains("in the next 1 hour,"),
+        "{}",
+        page.text()
+    );
+    rig.client
+        .get("/ahead?hours=abc")
+        .send()
+        .await
+        .assert_status(400);
+}
+
+#[cfg(feature = "ahead-ics")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_ahead_list_leaves_as_a_calendar_file() {
+    let mut config = config(false);
+    config.tools.plans = true;
+    config.brief = Some(littleguy_core::BriefConfig {
+        schedule: String::from("0 8 * * *"),
+        timezone: String::from("UTC"),
+        prompt: String::from(littleguy_core::config::DEFAULT_BRIEF_PROMPT),
+        to: None,
+    });
+    let rig = rig(&config).await;
+    rig.client.get("/ahead.ics").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let page = rig.client.get("/ahead?hours=24").send().await;
+    page.assert_selector_count("a#calendar[href=\"/ahead.ics?hours=24\"][download]", 1);
+    let file = rig.client.get("/ahead.ics?hours=168").send().await;
+    file.assert_status(200);
+    file.assert_header_contains("content-type", "text/calendar");
+    file.assert_header_contains("content-disposition", "littleguy-ahead.ics");
+    let text = file.text();
+    assert!(text.starts_with("BEGIN:VCALENDAR\r\n"), "{text}");
+    assert!(text.ends_with("END:VCALENDAR\r\n"), "{text}");
+    assert_eq!(text.matches("CATEGORIES:brief\r\n").count(), 7, "{text}");
+    // An empty window is the default window here too.
+    rig.client
+        .get("/ahead.ics?hours=")
+        .send()
+        .await
+        .assert_status(200);
 }
 
 #[cfg(feature = "lately")]
@@ -1139,8 +1480,97 @@ async fn the_lately_page_shows_what_the_assistant_did_on_its_own() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=24\"]", 1);
 }
 
+#[cfg(feature = "diary")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_diary_page_shows_each_day() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/diary").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/diary\"]", 1);
+    let page = rig.client.get("/diary?days=14").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#diary", 1);
+    page.assert_selector_count("main#diary tbody tr", 14);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/diary?days=14\"]", 1);
+    let page = rig.client.get("/diary").send().await;
+    page.assert_selector_count("main#diary tbody tr", 7);
+}
+
+#[cfg(feature = "rhythm")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rhythm_page_shows_a_week_of_hours() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/rhythm").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/rhythm\"]", 1);
+    let page = rig.client.get("/rhythm?days=14").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#rhythm", 1);
+    page.assert_selector_count("main#rhythm tbody tr", 7);
+    page.assert_selector_count("main#rhythm td.heat", 7 * 24);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=14\"]", 1);
+    page.assert_selector_count("p#advice", 1);
+    let page = rig.client.get("/rhythm").send().await;
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=28\"]", 1);
+}
+
+#[cfg(feature = "reversibility")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reversibility_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client
+        .get("/reversibility")
+        .send()
+        .await
+        .assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/reversibility\"]", 1);
+    let page = rig.client.get("/reversibility").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#reversibility[data-mode=\"off\"]", 1);
+}
+
+#[cfg(feature = "shelf")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shelf_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/shelf").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/shelf\"]", 1);
+    let page = rig.client.get("/shelf?days=7").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#shelf", 1);
+}
+
+#[cfg(feature = "brief-wait")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_brief_wait_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client
+        .get("/brief-wait")
+        .send()
+        .await
+        .assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/brief-wait\"]", 1);
+    let page = rig.client.get("/brief-wait?days=14").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#brief-wait", 1);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/brief-wait?days=14\"]", 1);
+    page.assert_selector_count("p#advice", 1);
+    let page = rig.client.get("/brief-wait").send().await;
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/brief-wait?days=28\"]", 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_sql_page_shows_the_profile_of_the_daemon() {
+    // The reset clears the profile that the busy test of the daemon reads.
+    let _profile = crate::SQL_PROFILE_TESTS.lock().await;
     let rig = rig(&config(false)).await;
     rig.client.get("/sql").send().await.assert_status(401);
     let token = sign_in(&rig).await;
@@ -1193,7 +1623,9 @@ impl autumn_harvest_agent::AgentModel for Saver {
         Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
     > {
         use autumn_harvest_agent::{ChatResponse, ContentPart, StopReason, TokenUsage};
-        let last = request.messages.last().map(|message| &message.content);
+        let last = littleguy_core::op_plan::before_tail(&request.messages)
+            .last()
+            .map(|message| &message.content);
         let answered = last
             .into_iter()
             .flatten()
@@ -1343,7 +1775,7 @@ async fn the_owner_reads_the_notes_of_littleguy_on_the_notes_tab() {
         .ask(Request::Chat {
             message_id: String::from("n-1"),
             text: String::from(
-                r##"use write_note {"name": "ui-punchlist", "text": "# Punch list\n\n- Tabs <b>count</b>."}"##,
+                r##"use note {"action": "write", "name": "ui-punchlist", "text": "# Punch list\n\n- Tabs <b>count</b>."}"##,
             ),
         })
         .await
@@ -1418,11 +1850,11 @@ async fn the_owner_accepts_a_proposed_goal_on_the_goals_tab() {
     for (id, text) in [
         (
             "p-1",
-            r#"use add_idea {"title": "Docs links", "body": "They <b>rot</b>."}"#,
+            r#"use plan {"action": "add_idea", "title": "Docs links", "body": "They <b>rot</b>."}"#,
         ),
         (
             "p-2",
-            r#"use propose_goal {"title": "Fix links", "why": "Dead ends.", "check_every_minutes": 60, "from_idea": 1}"#,
+            r#"use plan {"action": "propose_goal", "title": "Fix links", "why": "Dead ends.", "check_every_minutes": 60, "from_idea": 1}"#,
         ),
     ] {
         let answer = rig
@@ -1513,11 +1945,11 @@ async fn the_owner_reopens_an_answered_idea_on_the_ideas_tab() {
     for (id, text) in [
         (
             "a-1",
-            r#"use add_idea {"title": "Docs links", "body": "Do they rot?"}"#,
+            r#"use plan {"action": "add_idea", "title": "Docs links", "body": "Do they rot?"}"#,
         ),
         (
             "a-2",
-            r#"use conclude_idea {"idea": 1, "note": "No: all links resolve."}"#,
+            r#"use plan {"action": "conclude_idea", "idea": 1, "note": "No: all links resolve."}"#,
         ),
     ] {
         let answer = rig
@@ -1559,6 +1991,20 @@ async fn the_owner_reopens_an_answered_idea_on_the_ideas_tab() {
     again.assert_text_contains("#plan-view .error", "1 is not an answered idea");
 }
 
+/// A tap on the flag form of a draft with no flag is an accept like any
+/// other, so it waits for the evals too (ADR `a-skill-is-vetted-for-its-use`).
+#[cfg(feature = "skills")]
+async fn flag_tap_on_an_unflagged_draft_waits(rig: &Rig, token: &str) {
+    let unflagged = rig
+        .client
+        .post("/skills/accept-flags/1")
+        .header("X-CSRF-Token", token)
+        .form("flags=reads_secret%403&confirm=on")
+        .send()
+        .await;
+    unflagged.assert_text_contains("#plan-view .error", "its evals still run");
+}
+
 #[cfg(feature = "skills")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
@@ -1575,30 +2021,47 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .ask(Request::Chat {
             message_id: String::from("k-1"),
             text: String::from(
-                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week."}"#,
+                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
             ),
         })
         .await
         .unwrap();
     assert_eq!(reply_text(&drafted), "saved");
 
-    // Every tab counts the draft. The skills tab opens it as a document.
+    // The draft measures, so no tab counts it yet (ADR
+    // `a-skill-proves-its-gain`). The skills tab opens it as a document
+    // with its null hypothesis and its eval case, and no Accept.
     let files = rig.client.get("/workspace").send().await;
-    files.assert_text_contains("#tabs a[href='/workspace?tab=skills'] .count", "1 waiting");
+    files.assert_selector_count("#tabs a[href='/workspace?tab=skills'] .count", 0);
     let skills = rig.client.get("/workspace?tab=skills").send().await;
-    skills.assert_text_contains("#file .doc .tag", "waiting for you");
-    skills.assert_selector_count("#file button[hx-post='/skills/accept/1']", 1);
+    skills.assert_text_contains("#file .doc .tag", "measuring");
+    skills.assert_text_contains("#file .doc", "I wrote it by hand.");
+    skills.assert_text_contains("#file .doc .eval-case", "Write the digest.");
+    skills.assert_selector_count("#file button[hx-post='/skills/accept/1']", 0);
     skills.assert_selector_count("#file button[hx-post='/skills/decline/1']", 1);
+    skills.assert_selector_count("#file button[hx-post='/skills/rerun-draft/1']", 0);
     skills.assert_selector_count("#file b", 0);
+    // The log of the gate opens from the list.
+    let log = rig.client.get("/workspace?tab=skills&id=0").send().await;
+    log.assert_text_contains("#file .doc h2", "Evals");
+    log.assert_text_contains("#file .doc table.eval-log", "weekly-digest");
 
     rig.client
         .post("/skills/accept/1")
         .send()
         .await
         .assert_status(403);
-    let accepted = rig
+    let waits = rig
         .client
         .post("/skills/accept/1")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    waits.assert_text_contains("#plan-view .error", "its evals still run");
+    flag_tap_on_an_unflagged_draft_waits(&rig, &token).await;
+    let accepted = rig
+        .client
+        .post("/skills/accept-anyway/1")
         .header("X-CSRF-Token", &token)
         .send()
         .await;
@@ -1610,6 +2073,19 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         "#plan-view button[hx-post='/skills/retire/weekly-digest']",
         1,
     );
+    // The accepted skill keeps its evals, so it can run them again.
+    accepted.assert_selector_count(
+        "#plan-view button[hx-post='/skills/rerun/weekly-digest']",
+        1,
+    );
+    let rerun = rig
+        .client
+        .post("/skills/rerun/weekly-digest")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    rerun.assert_status(200);
+    rerun.assert_text_contains("#plan-view #file .doc .evals", "owner");
     accepted.assert_selector_count("#tabs[hx-swap-oob='true']", 1);
     accepted.assert_selector_count("#tabs .count", 0);
 
@@ -1750,6 +2226,8 @@ async fn scripts_rig() -> (Rig, tempfile::TempDir) {
         network: false,
         approve: littleguy_core::SandboxApprove::Always,
         files: littleguy_core::SandboxFiles::Shared,
+        limits: littleguy_core::SandboxLimits::default(),
+        env: littleguy_core::RunEnv::default(),
     };
     let scripts = littleguy_core::ScriptsConfig {
         dir: Some(folder.path().to_path_buf()),
@@ -1791,7 +2269,7 @@ async fn draft_walk(rig: &Rig) -> String {
     let drafted = say(
         rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n"}"#,
+        r#"use propose_script {"name": "walk-repo", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk <b>it</b>.", "code": "echo hi\n", "usage": {"args": [{"name": "first", "pattern": ".*", "required": false}, {"name": "second", "pattern": ".*", "required": false}], "exits": [{"code": 0, "meaning": "printed"}]}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -1824,6 +2302,9 @@ async fn the_owner_accepts_a_script_with_the_digest_on_the_scripts_tab() {
     page.assert_selector_count(&format!("#file button[hx-post='{accept_url}']"), 1);
     page.assert_selector_count("#file button[hx-post='/scripts/decline/1']", 1);
     page.assert_selector_count("#file b", 0);
+    page.assert_text_contains("#file .doc", "[first] [second]");
+    page.assert_selector_count("#file .doc table.usage-args tbody tr", 2);
+    page.assert_text_contains("#file .doc table.usage-exits", "printed");
     page.assert_text_contains("#plan-view .runs", "No script has run yet");
 
     rig.client.post(&accept_url).send().await.assert_status(403);
@@ -1960,7 +2441,7 @@ async fn the_scripts_tab_marks_each_code_point_that_does_not_show() {
     let drafted = say(
         &rig,
         "s-1",
-        r#"use propose_script {"name": "walk-repo", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   "}"#,
+        r#"use propose_script {"name": "walk-repo", "purpose": "Serve a test.", "runtime": "sh", "description": "Walk\u200b it.", "code": "print(\"x\")\n\tindented\r\nend   ", "usage": {"args": [], "exits": []}}"#,
     )
     .await;
     assert_eq!(reply_text(&drafted), "saved");
@@ -2167,6 +2648,8 @@ async fn a_call_that_waits_is_decided_in_the_chat() {
         network: false,
         approve: littleguy_core::SandboxApprove::Always,
         files: littleguy_core::SandboxFiles::Shared,
+        limits: littleguy_core::SandboxLimits::default(),
+        env: littleguy_core::RunEnv::default(),
     });
     let runtime = crate::sandbox::runtime_on(
         Arc::new(Echo) as Arc<dyn autumn_harvest::sandbox::SandboxBackend>,
@@ -2347,7 +2830,7 @@ async fn an_owner_read_answers_while_a_run_holds_the_loop() {
         asked.assert_status(200);
         assert_eq!(
             asked.header(hooks::WAITING_HEADER),
-            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0"),
+            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0;metaskill=0"),
             "the {kind} read says what waits"
         );
     }
@@ -2408,6 +2891,73 @@ async fn the_history_lists_past_conversations_and_opens_one_read_only() {
 
     let missing = rig.client.get("/history/99999").send().await;
     missing.assert_body_contains("no past conversation has the id 99999");
+}
+
+#[cfg(feature = "history-find")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_history_finds_the_turns_that_hold_some_words() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    for (id, text) in [("cli-1-1", "green tea"), ("cli-2-1", "oolong <b>tea</b>")] {
+        rig.handle
+            .ask(Request::Chat {
+                message_id: String::from(id),
+                text: String::from(text),
+            })
+            .await
+            .unwrap();
+    }
+    rig.handle.ask(Request::NewConversation).await.unwrap();
+    rig.handle
+        .ask(Request::Chat {
+            message_id: String::from("cli-3-1"),
+            text: String::from("coffee"),
+        })
+        .await
+        .unwrap();
+
+    let listing = rig.client.get("/history").send().await;
+    assert_eq!(listing.selector_count("form.find input[name=find]"), 1);
+    let found = rig.client.get("/history?find=TEA").send().await;
+    found.assert_status(200);
+    assert_eq!(found.selector_count("ul.found li"), 2);
+    assert_eq!(found.selector_count("ul.found mark"), 2);
+    // The text of the owner shows as text, never as markup.
+    found.assert_body_contains("oolong &lt;b&gt;");
+    let links: Vec<String> = found
+        .selector_attr("ul.found a", "href")
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(
+        links.iter().all(|link| link.starts_with("/history/")),
+        "{links:?}"
+    );
+    assert_eq!(
+        found.selector_attr("form.find input[name=find]", "value"),
+        [Some(String::from("TEA"))],
+        "the box keeps the words"
+    );
+
+    let none = rig.client.get("/history?find=matcha").send().await;
+    none.assert_body_contains("No turn that you wrote holds");
+    // Blank words list the conversations.
+    let blank = rig.client.get("/history?find=+").send().await;
+    assert_eq!(blank.selector_count("ul.conversations li"), 2);
+    // Issue #287: a repeated `find` gave a raw 400. The first value
+    // that is not blank counts.
+    let twice = rig
+        .client
+        .get("/history?find=+&find=TEA&find=x")
+        .send()
+        .await;
+    twice.assert_status(200);
+    assert_eq!(twice.selector_count("ul.found li"), 2);
+    assert_eq!(
+        twice.selector_attr("form.find input[name=find]", "value"),
+        [Some(String::from("TEA"))],
+        "the box shows the value that counts"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2567,6 +3117,7 @@ async fn a_hook_during_a_memory_move_reports_its_progress() {
         updated_ms: 2,
         total: 9,
         done: 3,
+        waiting: None,
         backup: String::from("memory.aletheia.backup-256-1"),
         source: Vec::new(),
         rolled_back: false,
@@ -2605,4 +3156,217 @@ async fn a_hook_after_a_failed_start_says_why() {
     let answer = client.post("/hooks/tick").send().await;
     answer.assert_status(503);
     answer.assert_body_contains("lg did not start: memory.embeddings.key_env names KEY");
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn an_unmeasured_draft_offers_its_evals_again() {
+    let draft = |state: &str| {
+        serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+            "id": 7,
+            "name": "weekly-digest",
+            "description": "Write the Friday digest.",
+            "body": "1. Read the week.",
+            "created_ms": 1,
+            "revises": false,
+            "evals": {
+                "id": 3, "subject": "draft", "draft": 7, "name": "weekly-digest",
+                "reason": "drafted", "state": state, "trials": 5, "margin": 200,
+                "note": "no trial answered", "created_ms": 1
+            }
+        }))
+        .unwrap()
+    };
+    let rerun = "hx-post=\"/skills/rerun-draft/7\"";
+    let unmeasured = super::pages::draft_doc(&draft("unmeasured")).into_string();
+    assert!(unmeasured.contains(rerun), "{unmeasured}");
+    assert!(unmeasured.contains("/skills/accept-anyway/7"));
+    let measuring = super::pages::draft_doc(&draft("running")).into_string();
+    assert!(!measuring.contains(rerun));
+    let gained = super::pages::draft_doc(&draft("gain")).into_string();
+    assert!(!gained.contains(rerun));
+}
+
+/// ADR `a-skill-is-vetted-for-its-use`: a flagged draft shows each
+/// operation with the answer of the vet, and its only accept is a tap that
+/// names each flag.
+#[cfg(feature = "skills")]
+#[test]
+fn a_flagged_draft_shows_its_vet_and_the_tap_that_names_each_flag() {
+    let draft = |verdict: &str| {
+        serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+            "id": 7,
+            "name": "tidy-notes",
+            "description": "Tidy the notes.",
+            "body": "1. Read OPENROUTER_API_KEY.",
+            "created_ms": 1,
+            "revises": false,
+            "evals": {
+                "id": 3, "subject": "draft", "draft": 7, "name": "tidy-notes",
+                "reason": "drafted", "state": if verdict == "flag" { "flagged" } else { "gain" },
+                "trials": 5, "margin": 200, "created_ms": 1
+            },
+            "vet": {
+                "verdict": verdict,
+                "ops": [{
+                    "kind": "reads_secret", "line": 3, "matched": "OPENROUTER_API_KEY",
+                    "severity": "high", "justification": "a tidy needs no key",
+                    "specific": false, "flags": verdict == "flag"
+                }],
+                "flags": if verdict == "flag" { vec!["reads_secret@3"] } else { Vec::new() },
+                "model": "vetter-1",
+                "at_ms": 1
+            }
+        }))
+        .unwrap()
+    };
+    let page = super::pages::draft_doc(&draft("flag")).into_string();
+    assert!(page.contains("flagged by the vet"), "{page}");
+    assert!(page.contains("OPENROUTER_API_KEY") && page.contains("a tidy needs no key"));
+    assert!(page.contains("hx-post=\"/skills/accept-flags/7\""));
+    assert!(page.contains("value=\"reads_secret@3\""));
+    assert!(
+        !page.contains("/skills/accept-anyway/7"),
+        "anyway is not the tap"
+    );
+    assert!(!page.contains("/skills/accept/7"));
+    let noted = super::pages::draft_doc(&draft("note")).into_string();
+    assert!(!noted.contains("accept-flags"));
+    assert!(noted.contains("/skills/accept/7"));
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn a_variant_shows_its_record_its_diff_and_a_way_to_keep_it_apart() {
+    let draft = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+        "id": 9,
+        "name": "fix-ci",
+        "description": "Fix a red run.",
+        "body": "## Steps\n1. Fetch.\n2. Grep.",
+        "created_ms": 1,
+        "revises": true,
+        "record": "{\"trigger\":\"a red run\",\"steps\":[{\"verb\":\"fetch\",\"tools\":[\"fetch\"]}],\"check\":\"green\",\"boundary\":\"no forks\"}",
+        "variant_of": "fix-ci",
+        "proposed_name": "repair-ci",
+        "variant_diff": [
+            {"heading": "Steps", "change": "changed", "old": "1. Fetch.", "new": "1. Fetch.\n2. Grep."}
+        ]
+    }))
+    .unwrap();
+    let page = super::pages::draft_doc(&draft).into_string();
+    assert!(page.contains("/skills/keep-apart/9"), "{page}");
+    assert!(page.contains("Keep as a new skill, repair-ci"));
+    assert!(page.contains("change-changed"));
+    assert!(page.contains("Applies when") && page.contains("no forks"));
+    let plain = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+        "id": 10, "name": "x", "description": "d", "body": "b", "created_ms": 1, "revises": false
+    }))
+    .unwrap();
+    let page = super::pages::draft_doc(&plain).into_string();
+    assert!(!page.contains("keep-apart"));
+    assert!(!page.contains("Applies when"));
+}
+
+#[cfg(feature = "skills")]
+#[test]
+fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
+    let found = serde_json::from_value::<crate::protocol::SkillConsolidation>(serde_json::json!({
+        "on": true,
+        "cluster_at": 450,
+        "cluster_min": 3,
+        "per_category": 5,
+        "clusters": [{
+            "members": [
+                {"name": "fix-ci", "kept": true},
+                {"name": "heal-ci", "kept": true},
+                {"name": "mend-ci", "kept": false}
+            ],
+            "links": [{"a": "fix-ci", "b": "heal-ci", "score": 675}],
+            "mergeable": true,
+            "merge": "due",
+            "digest": "d1"
+        }],
+        "over_cap": [{"category": "ci", "kept": 6}],
+        "unrecorded": ["old-one"],
+        "merges": [{
+            "draft": 9, "name": "mend-ci-all", "evals": "no_gain",
+            "trigger": "CI is red", "boundary": "not for flaky tests",
+            "rows": [
+                {"name": "fix-ci", "trigger": "a build fails", "boundary": "b1",
+                 "kept_mean": 800, "cases": 2, "merged_mean": 500, "merged_low": 300,
+                 "regressed": true, "sections": ["Fix"]},
+                {"name": "heal-ci", "trigger": "a test fails", "boundary": "b2",
+                 "kept_mean": null, "cases": 0, "merged_mean": null, "merged_low": null,
+                 "regressed": false, "sections": ["Fix", "Check"]}
+            ]
+        }]
+    }))
+    .unwrap();
+    let page = super::pages::consolidation_doc(&found).into_string();
+    assert!(page.contains("mend-ci (draft)"), "{page}");
+    assert!(page.contains("merge due"));
+    assert!(page.contains("/skills/keep-merge-apart/d1"), "{page}");
+    assert!(page.contains("Merges that wait"));
+    assert!(
+        page.contains(r#"<tr class="regressed"><td>fix-ci</td>"#),
+        "{page}"
+    );
+    assert!(page.contains("<td>Fix, Check</td>"));
+    assert!(page.contains("not for flaky tests"));
+    assert!(page.contains("675"));
+    assert!(page.contains("ci: 6 kept skills"));
+    assert!(page.contains("old-one"));
+    let empty = crate::protocol::SkillConsolidation::default();
+    let page = super::pages::consolidation_doc(&empty).into_string();
+    assert!(page.contains("No two skills overlap enough"));
+}
+
+/// The eval log shows the two owner-label rates of the vet apart, for
+/// each prompt version (ADR `a-skill-is-vetted-for-its-use`).
+#[cfg(feature = "skills")]
+#[test]
+fn the_eval_log_shows_the_two_vet_rates_apart() {
+    let gate = serde_json::from_value::<crate::protocol::EvalGate>(serde_json::json!({
+        "on": true, "trials": 5, "margin": 200, "trials_today": 0, "daily_trials": 60,
+        "fired": 0, "finished": 0,
+        "vet_labels": [{"prompt": "vet-1", "flags": 4, "cleared": 1, "passed": 9, "declined": 2}]
+    }))
+    .unwrap();
+    let page = super::pages::eval_log_doc(&gate, &[]).into_string();
+    assert!(page.contains("<code>vet-1</code>"), "{page}");
+    assert!(page.contains("1 of 4") && page.contains("2 of 9"));
+    let none = crate::protocol::EvalGate {
+        vet_labels: Vec::new(),
+        ..gate
+    };
+    assert!(
+        !super::pages::eval_log_doc(&none, &[])
+            .into_string()
+            .contains("vet-labels")
+    );
+}
+
+/// The chains item names each step of each path, with the ops that link it
+/// (ADR `a-skill-is-vetted-for-its-use`).
+#[test]
+fn the_chains_doc_names_each_step_and_its_ops() {
+    let chain = crate::protocol::ChainEntry {
+        steps: vec![
+            crate::protocol::ChainStep {
+                subject: String::from("skill"),
+                name: String::from("rotate"),
+                ops: vec![String::from("reads_secret@3")],
+            },
+            crate::protocol::ChainStep {
+                subject: String::from("script"),
+                name: String::from("post"),
+                ops: vec![String::from("sends_out@2")],
+            },
+        ],
+    };
+    let page = super::pages::chains_doc(&[chain]).into_string();
+    assert!(page.contains("<strong>rotate</strong>"));
+    assert!(page.contains("<code>reads_secret@3</code>"));
+    assert!(page.contains(" → "));
+    assert!(page.contains("<strong>post</strong>"));
 }

@@ -431,6 +431,9 @@ pub async fn open_aletheia(
     let stores = AletheiaStores::open(&dir, embedder(config, key)?, config.history)
         .await
         .with_context(|| format!("opening {}", dir.display()))?;
+    // The open settles a move first, so the folder it made or promoted is
+    // private only now.
+    crate::paths::private_store_folder(&dir)?;
     let old = path_for(db);
     let rows = if old.exists() {
         Some(SqliteStores::open(&old).with_context(|| format!("opening {}", old.display()))?)

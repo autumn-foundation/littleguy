@@ -250,25 +250,25 @@ pub fn private_folder(dir: &Path) -> Result<()> {
 }
 
 /// Keeps the folder `dir`, which only littleguy makes and fills, to the
-/// owner: mode 0700. A new folder starts with that mode. A folder that an
-/// older daemon left open to others loses the bits of the group and of
-/// other users.
+/// owner: mode 0700. Its parent is made private, as the folder of the
+/// database is. A missing `dir` stays missing: its store makes it, and a
+/// move of the store may need it gone until the move settles. So call
+/// this before the store opens, for the parent, and after, for `dir`. A
+/// folder open to others loses the bits of the group and of other users.
 ///
 /// # Errors
 ///
-/// Returns an error when the folder cannot be made or its mode cannot be
+/// Returns an error when the parent cannot be made or a mode cannot be
 /// set.
 #[cfg(feature = "aletheia")]
 pub fn private_store_folder(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    // The folder of the database holds it, and that folder is private when
-    // the daemon makes it.
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         private_folder(parent)?;
     }
-    private_folder(dir)?;
-    let meta =
-        std::fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
     let mode = meta.permissions().mode();
     if meta.is_dir() && mode & 0o077 != 0 {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & 0o700))
@@ -367,8 +367,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let data = root.path().join("data");
         let store = data.join("memory.aletheia");
+        // The store makes its folder, so a missing one stays missing.
         private_store_folder(&store).unwrap();
-        assert_eq!((mode_of(&data), mode_of(&store)), (0o700, 0o700));
+        assert_eq!(mode_of(&data), 0o700);
+        assert!(!store.exists());
+        std::fs::create_dir(&store).unwrap();
         set_mode(&store, 0o755);
         private_store_folder(&store).unwrap();
         assert_eq!(mode_of(&store), 0o700);

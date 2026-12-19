@@ -115,7 +115,7 @@ async fn an_op_in_shadow_counts_each_call_and_what_enforce_would_do() {
         .await;
     let looped = daemon.handle_request(UID, Request::Reversibility).await;
     let Response::Reversibility { mode, counters } = looped.clone() else {
-        panic!("no counters: {looped:?}");
+        panic!("the read gives no counters");
     };
     assert_eq!(mode, "shadow");
     let counters = counters.expect("the counters of two ops");

@@ -59,6 +59,9 @@ pub struct View {
     pub(super) refine: Option<Arc<crate::refine::Refine>>,
     #[cfg(feature = "skills")]
     pub(super) skills_dir: Option<PathBuf>,
+    /// Why the last sync of the skills folder failed, or `None`.
+    #[cfg(feature = "skills")]
+    pub(super) skills_sync_failure: Option<String>,
     /// The vet model, for a dry run of the vet beside the loop.
     #[cfg(feature = "skills")]
     pub(super) vet: Arc<dyn autumn_harvest_agent::AgentModel>,
@@ -549,7 +552,10 @@ impl View {
         let scripts = Some(super::scripts::listing_of(self.scripts.as_deref())?);
         #[cfg(not(feature = "scripts"))]
         let scripts: Option<Response> = None;
-        Ok(super::skills::with_chains(listed, scripts.as_ref()))
+        Ok(super::skills::with_sync_failure(
+            super::skills::with_chains(listed, scripts.as_ref()),
+            self.skills_sync_failure.clone(),
+        ))
     }
 
     /// The unread count, a seen mark and the chat thread (ADR 0052, ADR

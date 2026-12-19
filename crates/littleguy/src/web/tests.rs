@@ -1387,6 +1387,23 @@ async fn the_rhythm_page_shows_a_week_of_hours() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=28\"]", 1);
 }
 
+#[cfg(feature = "reversibility")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reversibility_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client
+        .get("/reversibility")
+        .send()
+        .await
+        .assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/reversibility\"]", 1);
+    let page = rig.client.get("/reversibility").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#reversibility[data-mode=\"off\"]", 1);
+}
+
 #[cfg(feature = "shelf")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shelf_page_answers_the_owner() {

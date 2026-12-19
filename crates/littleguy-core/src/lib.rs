@@ -61,6 +61,7 @@ pub mod ref_clash;
 pub mod reload;
 pub mod request_size;
 pub mod resend;
+pub mod reversibility;
 pub mod rhythm;
 pub mod route;
 pub mod run_key;
@@ -94,11 +95,11 @@ pub use config::{
     MemoryBackend, MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider,
     ModelReasoning, MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig,
     PlanOps, Project, ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension,
-    RemoteSanMateo, Replica, ResearchConfig, RunEnv, RunLimits, RunsConfig, S3Replica,
-    SanMateoConfig, SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles,
-    SandboxLimits, ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites,
-    Toolchain, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal,
-    san_mateo_integration, slack_sender,
+    RemoteSanMateo, Replica, ResearchConfig, ReversibilityConfig, ReversibilityMode, RunEnv,
+    RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
+    SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig,
+    SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig,
+    chat_user, discord_sender, env_name_refusal, san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};

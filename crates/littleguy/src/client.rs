@@ -483,6 +483,9 @@ pub fn render(response: &Response) -> (String, bool) {
             render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
             true,
         ),
+        Response::Reversibility { mode, counters } => {
+            (render_reversibility(mode, counters.as_deref()), true)
+        }
         Response::Shelf {
             now_ms,
             days,
@@ -1205,6 +1208,61 @@ fn render_rhythm(
     lines.push(advice.text());
     if let Some(snippet) = advice.snippet() {
         lines.push(snippet);
+    }
+    lines.join("\n")
+}
+
+/// The reversibility counters (ADR `write-reversibility-in-shadow`): the
+/// mode, the share of the calls that `enforce` would have stopped, then
+/// each cell and rule that would have stopped one.
+fn render_reversibility(
+    mode: &str,
+    counters: Option<&autumn_harvest_agent::reversibility::RevCounters>,
+) -> String {
+    use littleguy_core::reversibility::{Tally, cell_name};
+
+    let mut lines = vec![format!("reversibility: {mode}")];
+    let Some(counters) = counters else {
+        lines.push(String::from(if mode == "off" {
+            "no counters: set [reversibility] mode = \"shadow\" to count what enforce would do"
+        } else {
+            "no counters yet: they start with the first op in shadow"
+        }));
+        return lines.join("\n");
+    };
+    let tally = Tally::of(counters);
+    lines.push(tally.headline());
+    if tally.calls > 0 {
+        lines.push(format!(
+            "{} calls ran while a person watched, over {} ops in shadow",
+            tally.attended, tally.shadow_starts
+        ));
+    }
+    for (cell, count) in &tally.would_ask {
+        lines.push(format!("  would ask   {:<24} {count}", cell_name(*cell)));
+    }
+    for (cell, count) in &tally.would_deny {
+        lines.push(format!("  would deny  {:<24} {count}", cell_name(*cell)));
+    }
+    if tally.pivot_asks > 0 {
+        lines.push(format!("  pivot asks  {:<24} {}", "", tally.pivot_asks));
+    }
+    if tally.other_rules > 0 {
+        lines.push(format!("  other rules {:<24} {}", "", tally.other_rules));
+    }
+    if tally.units > 0 || tally.violations > 0 {
+        lines.push(format!(
+            "units {}, violations {}",
+            tally.units, tally.violations
+        ));
+    }
+    if !tally.unknown.is_empty() {
+        let causes: Vec<String> = tally
+            .unknown
+            .iter()
+            .map(|(cause, count)| format!("{cause} {count}"))
+            .collect();
+        lines.push(format!("unknown outcomes: {}", causes.join(", ")));
     }
     lines.join("\n")
 }
@@ -1938,6 +1996,47 @@ mod tests {
              Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
              the tick log keeps its newest rows only, so older ticks are gone"
         );
+    }
+
+    #[test]
+    fn the_reversibility_counters_show_the_share_and_each_cell() {
+        use autumn_harvest_agent::reversibility::RevCounters;
+
+        assert_eq!(
+            render_reversibility("off", None),
+            "reversibility: off\n\
+             no counters: set [reversibility] mode = \"shadow\" to count what enforce would do"
+        );
+        assert!(
+            render_reversibility("shadow", None)
+                .ends_with("they start with the first op in shadow")
+        );
+
+        let mut counters = RevCounters::default();
+        counters.calls.declared.write_irreversible = 3;
+        counters.calls.harness_verified.internal_clean = 5;
+        counters.attended_calls.declared.write_irreversible = 3;
+        counters.would_ask.write_irreversible = 3;
+        counters.pivot_asks = 1;
+        counters.units = 2;
+        counters.unknown.rerun = 1;
+        counters.shadow_starts = 2;
+        let text = render_reversibility("shadow", Some(&counters));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "reversibility: shadow");
+        assert_eq!(
+            lines[1],
+            "4 of 8 calls would have stopped under enforce (50.0%)"
+        );
+        assert_eq!(
+            lines[2],
+            "3 calls ran while a person watched, over 2 ops in shadow"
+        );
+        assert!(lines[3].starts_with("  would ask   write, irreversible"));
+        assert!(lines[3].ends_with(" 3"));
+        assert!(lines[4].starts_with("  pivot asks"));
+        assert_eq!(lines[5], "units 2, violations 0");
+        assert_eq!(lines[6], "unknown outcomes: rerun 1");
     }
 
     #[test]

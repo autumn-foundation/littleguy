@@ -2340,6 +2340,14 @@ The socket has mode 0600. The daemon also reads the peer credentials of each
 connection. Only the user who runs the daemon reaches the assistant from the
 socket, and only that user may pair, list or unpair.
 
+The files keep the same rule. A data folder that `lg serve` makes has mode
+0700. The databases (`lg.db`, `memory.db`, `san-mateo.db`, each with its
+`-wal` and `-shm`) have mode 0600, and the memory folder `memory.aletheia`
+has mode 0700. A start takes these modes back from a file that an older
+daemon left open to other users. A folder that the owner made keeps its
+mode, so keep `workspace/` and other files of yours there private
+yourself.
+
 A request is one JSON line of at most 64 KiB (65536 bytes), with its
 newline. The daemon refuses a longer line with an `error`, and closes the
 connection before it reads the rest. A client that gets a write error

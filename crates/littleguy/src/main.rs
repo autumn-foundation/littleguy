@@ -2353,6 +2353,10 @@ fn config_snapshot(
     let copy = std::path::absolute(db.with_extension("evals-config.toml"))
         .context("finding the folder of the database")?;
     std::fs::write(&copy, &text).with_context(|| format!("writing {}", copy.display()))?;
+    // The config can hold the system prompt, so its copy is private, as
+    // `lg.env.toml` is (ADR 0056).
+    std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .with_context(|| format!("setting the mode of {}", copy.display()))?;
     Ok(Some(Snapshot {
         file: copy,
         started: text,

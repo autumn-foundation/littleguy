@@ -1259,12 +1259,13 @@ fn open_runtime(
         );
     }
     let runtime = runtime.unwrap_or_else(|| db.to_path_buf());
+    // Only the owner reads the turns, as on the socket.
     for file in [db, runtime.as_path()] {
         if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            crate::paths::private_folder(parent)?;
         }
     }
+    crate::paths::private_database(&runtime)?;
     // A durable runtime ships, so its replicator is its one checkpointer
     // (ADR 0053).
     let rt = if replicated {
@@ -3993,8 +3994,7 @@ fn cli_inbound(uid: u32, message_id: String, text: String) -> Result<Inbound> {
 /// Returns an error when another daemon answers on `path`, or the bind fails.
 pub async fn bind(path: &Path) -> Result<UnixListener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        crate::paths::private_folder(parent)?;
     }
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
@@ -12224,6 +12224,7 @@ mod tests {
     mod openrouter;
     #[cfg(feature = "patches")]
     mod patches;
+    mod private_files;
     #[cfg(feature = "camel")]
     mod replies;
     mod reruns;

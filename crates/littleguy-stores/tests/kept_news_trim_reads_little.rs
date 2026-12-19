@@ -35,10 +35,21 @@ fn the_trim_of_the_kept_news_reads_little() -> Result<(), Box<dyn std::error::Er
             drop: Vec::new(),
         })?;
     }
+    // Only a settle that adds a row at the cap trims
+    // (`kept_news_settle_skips_the_trim`).
     global().reset();
     stores.settle_news(None, |_, kept| {
         assert_eq!(kept.len(), 500, "the store holds the cap");
-        NewsPlan::default()
+        NewsPlan {
+            keep: vec![(
+                SeenMark {
+                    turns: 500,
+                    tail: vec![500],
+                },
+                String::from("News 500."),
+            )],
+            drop: Vec::new(),
+        }
     })?;
     let trim: Vec<_> = global()
         .snapshot()
@@ -52,10 +63,6 @@ fn the_trim_of_the_kept_news_reads_little() -> Result<(), Box<dyn std::error::Er
         steps <= MAX_TRIM_VM_STEPS,
         "the trim of {MAX_KEPT} rows took {steps} VM steps"
     );
-    assert_eq!(
-        stores.kept_news()?.len(),
-        500,
-        "the trim drops no row at the cap"
-    );
+    assert_eq!(stores.kept_news()?.len(), 500, "the trim keeps the cap");
     Ok(())
 }

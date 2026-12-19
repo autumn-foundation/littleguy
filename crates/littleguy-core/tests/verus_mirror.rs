@@ -554,3 +554,11 @@ fn the_mutant_gate_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/mutant_gate.rs",
     )
 }
+
+#[test]
+fn the_news_trim_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-stores/src/seen.rs",
+        "formal/verus/src/news_trim.rs",
+    )
+}

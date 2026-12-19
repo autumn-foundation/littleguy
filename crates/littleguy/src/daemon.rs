@@ -7750,7 +7750,7 @@ mod tests {
         let failure = sync_failure.expect("the listing shows the failure");
         assert!(
             failure.starts_with("the skills did not reach the assistant"),
-            "{failure}"
+            "the failure names the sync"
         );
         // One skill alone fits, so the next sync works.
         std::fs::remove_dir_all(shelf.join("two")).unwrap();
@@ -7762,7 +7762,7 @@ mod tests {
         else {
             panic!("no listing");
         };
-        assert_eq!(sync_failure, None, "a sync that works clears it");
+        assert!(sync_failure.is_none(), "a sync that works clears it");
     }
 
     #[cfg(feature = "skills")]

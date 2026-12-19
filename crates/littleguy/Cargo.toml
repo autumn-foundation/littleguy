@@ -70,7 +70,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_13 = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -270,6 +270,11 @@ brief-wait = ["rhythm"]
 # (ADR `the-owner-sees-which-skills-earn-their-place`). It changes
 # nothing. Needs `gate`, which writes the log.
 shelf = ["gate"]
+# `[reversibility] mode = "shadow"`: the engine records the class of each
+# tool call of the assistant and counts what the gate of `enforce` would
+# ask and deny, and `lg reversibility` and the Reversibility page show the
+# counts (ADR `write-reversibility-in-shadow`). No decision changes.
+reversibility = []
 # The memory blocks and the episode log in AletheiaDB, and `recall`: the
 # assistant finds an old fact or episode by meaning, at every time, now
 # or as of a past time (ADR 0047). `[memory.embeddings]` also needs

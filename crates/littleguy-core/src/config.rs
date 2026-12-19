@@ -321,6 +321,7 @@ mod owner;
 mod permissions;
 mod plan;
 mod projects;
+mod reversibility;
 mod run_env;
 mod schema;
 mod secret_vars;
@@ -344,6 +345,7 @@ pub use projects::{
     DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools,
     ProjectsConfig, is_project_name,
 };
+pub use reversibility::{ReversibilityConfig, ReversibilityMode};
 pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
 pub use schema::{SCHEMA_FILE, config_schema};
 pub use telemetry::{
@@ -619,6 +621,9 @@ pub enum ConfigError {
     /// The disk section is not valid.
     #[error("the disk section is not valid: {0}")]
     Disk(String),
+    /// The reversibility section is not valid.
+    #[error("the reversibility section is not valid: {0}")]
+    Reversibility(String),
     /// The approvals section is not valid.
     #[error("the approvals section is not valid: {0}")]
     Approvals(String),
@@ -4083,6 +4088,9 @@ struct Raw {
     /// The build sweep and the disk report. With no section, the sweep
     /// runs with the defaults.
     disk: Option<disk::RawDisk>,
+    /// The class of each tool call, recorded in shadow (ADR
+    /// `write-reversibility-in-shadow`). With no section, it is off.
+    reversibility: Option<reversibility::RawReversibility>,
     /// Who decides a call that waits.
     #[serde(default)]
     approvals: RawApprovals,
@@ -4819,6 +4827,9 @@ pub struct Config {
     /// `old-builds-leave-the-disk`). With none, the sweep takes the
     /// defaults.
     pub disk: Option<DiskConfig>,
+    /// The reversibility mode of the assistant, when the config has the
+    /// section (ADR `write-reversibility-in-shadow`). With none, it is off.
+    pub reversibility: Option<ReversibilityConfig>,
     /// Who decides a call that waits.
     pub approvals: ApprovalsConfig,
     /// The flow rules.
@@ -5009,6 +5020,7 @@ impl Config {
             scripts: None,
             jobs: None,
             disk: None,
+            reversibility: None,
             approvals: ApprovalsConfig::default(),
             flow: FlowConfig::default(),
             mcp: Vec::new(),
@@ -5051,6 +5063,10 @@ impl Config {
     /// - `default_owner` is `None` ([`ConfigError::NoOwner`]);
     /// - `default_owner` is not a valid owner name ([`ConfigError::BadUser`]);
     /// - the text has `[durability]` ([`ConfigError::Durability`]).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one field per section of the config, and each field calls one check"
+    )]
     pub fn parse_with_owner(text: &str, default_owner: Option<&str>) -> Result<Self, ConfigError> {
         let raw: Raw = toml::from_str(text)?;
         let (window, max_steps) = loop_bounds(&raw)?;
@@ -5135,6 +5151,10 @@ impl Config {
             scripts: scripts_section,
             jobs: jobs_section,
             disk: raw.disk.map(disk::disk).transpose()?,
+            reversibility: raw
+                .reversibility
+                .map(reversibility::reversibility)
+                .transpose()?,
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),

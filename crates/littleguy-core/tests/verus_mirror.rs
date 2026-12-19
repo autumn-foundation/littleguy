@@ -500,6 +500,14 @@ fn the_folder_path_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_shadow_load_proof_covers_the_shipped_share() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/reversibility.rs",
+        "formal/verus/src/shadow_load.rs",
+    )
+}
+
+#[test]
 fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/shelf.rs",

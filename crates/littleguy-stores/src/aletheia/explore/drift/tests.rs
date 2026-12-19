@@ -120,8 +120,14 @@ async fn a_topic_that_changed_its_facts_jumps_once_with_its_new_facts() {
 #[tokio::test]
 async fn a_topic_that_holds_the_same_facts_does_not_move() {
     let store = store().await;
+    let start = now_ms();
     facts(&store, &SOIL).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Every fact must fall in the first of three buckets, or a later bucket
+    // holds more facts and its centre moves. The first bucket spans a third
+    // of the time from the first fact to now. So the wait is at least twice
+    // the time that the writes took: a slow runner writes slowly too.
+    let took = u64::try_from(now_ms() - start).unwrap();
+    tokio::time::sleep(Duration::from_millis(100.max(2 * took + 50))).await;
     let found = store.drift(&query(now_ms(), 3)).await.unwrap();
     assert!(!found.insufficient, "{found:?}");
     assert!(found.net.unwrap().abs() < 1e-4, "{found:?}");

@@ -214,9 +214,13 @@ pub struct HeldStats {
     pub dropped: u32,
     /// The edits that nobody answered.
     pub expired: u32,
-    /// The edits that a newer edit of the same entry replaced.
+    /// The edits that a newer edit of the same entry replaced. A daemon
+    /// from before this count leaves it out, so it reads as 0.
+    #[serde(default)]
     pub superseded: u32,
-    /// The edits whose entry was gone when the owner kept them.
+    /// The edits whose entry was gone when the owner kept them. A daemon
+    /// from before this count leaves it out, so it reads as 0.
+    #[serde(default)]
     pub stale: u32,
 }
 

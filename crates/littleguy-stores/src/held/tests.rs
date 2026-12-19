@@ -189,3 +189,20 @@ fn an_old_file_gains_the_attempt_of_its_held_edits() {
     assert!(stores.save_held_attempt(1, Some(7)).unwrap());
     assert_eq!(stores.held_entry(1).unwrap().unwrap().attempt, Some(7));
 }
+
+#[test]
+fn stats_from_an_older_daemon_read_with_no_new_counts() {
+    let older = r#"{"waiting":1,"kept":2,"dropped":3,"expired":4}"#;
+    let stats: HeldStats = serde_json::from_str(older).unwrap();
+    assert_eq!(
+        stats,
+        HeldStats {
+            waiting: 1,
+            kept: 2,
+            dropped: 3,
+            expired: 4,
+            superseded: 0,
+            stale: 0,
+        }
+    );
+}

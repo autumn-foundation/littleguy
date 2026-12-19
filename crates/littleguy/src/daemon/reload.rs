@@ -251,6 +251,14 @@ pub(super) struct Assembled {
     pub(super) refine: Option<Arc<crate::refine::Refine>>,
 }
 
+/// Whether `run_log` opens the memory store: for the tick log and the
+/// fetch counts with memory or plans on, and for the verdicts of projects
+/// (ADR `no-change-is-a-pass`), which keep them even with both off.
+#[cfg(feature = "self-debug")]
+fn run_log_opens_store(config: &Config) -> bool {
+    config.memory.enabled || config.tools.plans || config.projects.is_some()
+}
+
 impl Kit {
     /// The search of the owner's `recall` request (ADR 0061): the store
     /// and the refresh of the tool. `None` while memory is off, or before
@@ -565,16 +573,18 @@ impl Kit {
         }
         // The run log reads the runtime database. Its views of the tick log
         // and the fetch counts read the memory store (ADRs 0025 and 0063),
-        // which a daemon with memory and plans off does not open.
+        // which a daemon with memory and plans off does not open. Projects
+        // open it for their verdicts (ADR `no-change-is-a-pass`), so the
+        // view of the verdicts opens it too.
         #[cfg(feature = "self-debug")]
         if config.tools.runs {
-            let memory = if config.memory.enabled || config.tools.plans {
+            let verdicts = config.projects.is_some();
+            let memory = if run_log_opens_store(config) {
                 Some(self.stores()?)
             } else {
                 None
             };
             let fetches = config.tools.web_fetch && config.memory.enabled;
-            let verdicts = config.projects.is_some();
             tools = tools.with(crate::runlog::tools(
                 &self.runtime,
                 memory.as_ref(),

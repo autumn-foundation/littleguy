@@ -50,22 +50,28 @@ pub struct Waiting {
     /// Memory edits from outside text (ADR `outside-text-is-held-apart`).
     /// The council never decides one.
     pub memory: u32,
+    /// Edits of the metaskill whose run ended (ADR
+    /// `a-metaskill-writes-the-skill`). The council never decides one.
+    pub metaskill: u32,
 }
 
 impl Waiting {
     /// The counts as a header value:
-    /// `approvals=1;goals=0;skills=2;scripts=0;patches=0;prompts=0;memory=0`.
+    /// `approvals=1;goals=0;skills=2;scripts=0;patches=0;prompts=0;memory=0;metaskill=0`.
+    /// An older zerg skips a name that it does not know.
     #[must_use]
     pub fn header(&self) -> String {
         format!(
-            "approvals={};goals={};skills={};scripts={};patches={};prompts={};memory={}",
+            "approvals={};goals={};skills={};scripts={};patches={};prompts={};memory={};\
+             metaskill={}",
             self.approvals,
             self.goals,
             self.skills,
             self.scripts,
             self.patches,
             self.prompts,
-            self.memory
+            self.memory,
+            self.metaskill
         )
     }
 
@@ -79,6 +85,7 @@ impl Waiting {
             + self.patches
             + self.prompts
             + self.memory
+            + self.metaskill
     }
 }
 
@@ -120,6 +127,21 @@ fn skill_drafts(conn: &rusqlite::Connection, council: bool) -> rusqlite::Result<
          AND NOT (?1 AND COALESCE(state, '') IN ('gain', 'off') \
                   AND (item IS NULL OR (tainted = 0 AND decided = 0)))",
         params![council],
+        |row| row.get(0),
+    )
+}
+
+/// The edits of the metaskill that wait for the owner: a draft or a no
+/// gain whose newest run ended. An edit whose run still runs waits for
+/// nobody yet.
+fn metaskill_edits(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM metaskill_edits e \
+         WHERE e.status IN ('draft', 'no_gain') \
+         AND NOT EXISTS (SELECT 1 FROM skill_eval_runs r \
+           WHERE r.subject = 'metaskill' AND r.name = 'metaskill:' || e.id \
+           AND r.state IN ('queued', 'running'))",
+        [],
         |row| row.get(0),
     )
 }
@@ -204,6 +226,7 @@ impl SqliteStores {
                 patches,
                 prompts: prompt_alert(conn)?,
                 memory,
+                metaskill: metaskill_edits(conn)?,
             })
         })
     }
@@ -223,12 +246,55 @@ mod tests {
             patches: 3,
             prompts: 1,
             memory: 4,
+            metaskill: 2,
         };
         assert_eq!(
             waiting.header(),
-            "approvals=1;goals=0;skills=2;scripts=0;patches=3;prompts=1;memory=4"
+            "approvals=1;goals=0;skills=2;scripts=0;patches=3;prompts=1;memory=4;metaskill=2"
         );
-        assert_eq!(waiting.total(), 11);
+        assert_eq!(waiting.total(), 13);
+    }
+
+    /// An edit of the metaskill waits for the owner once its run ends,
+    /// also with no gain, and until a decision (ADR
+    /// `a-metaskill-writes-the-skill`).
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_metaskill_edit_waits_for_the_owner_once_its_run_ends() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let edit = crate::metaskill_edits::NewEdit {
+            key: "k1",
+            section: "Check the result",
+            body: "Run each check twice.",
+            text: "# Metaskill\n",
+            base: "m1",
+            null_hypothesis: "Checks ran once.",
+            evals: "[]",
+            run_evals: "[]",
+            at_ms: 10,
+        };
+        let id = stores.add_metaskill_edit(&edit).unwrap();
+        let all = CouncilKinds {
+            goals: true,
+            skills: true,
+            scripts: true,
+            tainted_goals: true,
+            vetted_scripts: true,
+        };
+        assert_eq!(stores.waiting(all).unwrap().metaskill, 0, "queued");
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 50).unwrap());
+        assert_eq!(stores.waiting(all).unwrap().metaskill, 0, "running");
+        let ending = crate::skill_evals::Ending {
+            state: "no_gain",
+            with_mean: Some(400),
+            without_mean: Some(400),
+            note: None,
+        };
+        assert!(stores.finish_eval_run(run.id, ending, 20).unwrap());
+        assert_eq!(stores.waiting(all).unwrap().metaskill, 1);
+        assert!(stores.decide_metaskill_edit(id, false, 30).unwrap());
+        assert_eq!(stores.waiting(all).unwrap().metaskill, 0);
     }
 
     /// A held memory edit waits for the owner, and the council never

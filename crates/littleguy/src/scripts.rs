@@ -360,13 +360,22 @@ impl Scripts {
             ));
         }
         let file = self.file_name(&draft.name, &draft.runtime);
+        let current = self.current(&draft.name)?;
         let fail = |error: std::io::Error| folder_failure(&dir, &error);
         std::fs::create_dir_all(&dir).map_err(fail)?;
-        retire_files(&dir, &draft.name).map_err(fail)?;
+        if current.as_ref().is_some_and(|script| script.file == file) {
+            retire_file_copy(&dir, &file).map_err(fail)?;
+        }
         let path = dir.join(&file);
         let staged = dir.join(format!(".{file}.new"));
         std::fs::write(&staged, draft.code.as_bytes()).map_err(fail)?;
+        // The rename replaces a file of the name, so the pinned bytes go from
+        // one pair to the other and are never missing in between.
         std::fs::rename(&staged, &path).map_err(fail)?;
+        // A file of another extension of the name goes after the rename, not
+        // before: a failure here leaves a file that no row names, where a
+        // failure before it left a row that no file holds.
+        retire_files(&dir, &draft.name, Some(&file)).map_err(fail)?;
         let script = Script {
             name: draft.name.clone(),
             runtime: draft.runtime.clone(),
@@ -431,7 +440,7 @@ impl Scripts {
             return Err(format!("no accepted script is named {name}"));
         }
         if is_script_name(name) {
-            retire_files(&dir, name).map_err(|error| folder_failure(&dir, &error))?;
+            retire_files(&dir, name, None).map_err(|error| folder_failure(&dir, &error))?;
         }
         tracing::info!(script = %name, "the owner retired a script");
         self.refresh_docs(name);
@@ -520,11 +529,14 @@ impl Scripts {
         let file = self.file_name(name, runtime);
         let fail = |error: std::io::Error| folder_failure(&dir, &error);
         std::fs::create_dir_all(&dir).map_err(fail)?;
-        retire_files(&dir, name).map_err(fail)?;
+        if current.as_ref().is_some_and(|script| script.file == file) {
+            retire_file_copy(&dir, &file).map_err(fail)?;
+        }
         let path = dir.join(&file);
         let staged = dir.join(format!(".{file}.new"));
         std::fs::write(&staged, script.code.as_bytes()).map_err(fail)?;
         std::fs::rename(&staged, &path).map_err(fail)?;
+        retire_files(&dir, name, Some(&file)).map_err(fail)?;
         let row = Script {
             name: name.to_owned(),
             runtime: runtime.to_owned(),
@@ -953,7 +965,8 @@ fn folder_failure(dir: &Path, error: &std::io::Error) -> String {
 
 /// Moves each file of the script `name` in `dir` to the retired folder,
 /// with a time in its name. A file of the name is `name` or `name.<ext>`.
-fn retire_files(dir: &Path, name: &str) -> std::io::Result<()> {
+/// The file `keep`, which was just written, stays.
+fn retire_files(dir: &Path, name: &str, keep: Option<&str>) -> std::io::Result<()> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Ok(());
     };
@@ -962,6 +975,9 @@ fn retire_files(dir: &Path, name: &str) -> std::io::Result<()> {
         let entry = entry?;
         let file = entry.file_name();
         let Some(file) = file.to_str() else { continue };
+        if keep == Some(file) {
+            continue;
+        }
         let of_name = file == name
             || file
                 .strip_prefix(name)
@@ -981,6 +997,24 @@ fn retire_files(dir: &Path, name: &str) -> std::io::Result<()> {
         std::fs::rename(entry.path(), target)?;
     }
     Ok(())
+}
+
+/// Copies `file` in `dir` to the retired folder, with a time in its name.
+fn retire_file_copy(dir: &Path, file: &str) -> std::io::Result<()> {
+    let path = dir.join(file);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let retired = dir.join(RETIRED);
+    std::fs::create_dir_all(&retired)?;
+    let stamp = Timestamp::now().strftime("%Y%m%dT%H%M%S%3f").to_string();
+    let base = format!("{stamp}-{file}");
+    let target = std::iter::once(base.clone())
+        .chain((2..=u32::MAX).map(|n| format!("{n}-{base}")))
+        .map(|name| retired.join(name))
+        .find(|target| !target.exists())
+        .unwrap_or_else(|| retired.join(base));
+    std::fs::copy(path, target).map(|_| ())
 }
 
 /// The text field `field` of `input`.
@@ -1276,3 +1310,53 @@ fn run_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
 pub mod testing;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod retire_tests {
+    use super::retire_files;
+
+    /// A fresh folder under the system temp folder.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lg-retire-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_file_that_was_just_written_stays() {
+        // A rename replaces the file of the name, so the retire that follows
+        // it must not carry that file away.
+        let dir = scratch("keep");
+        std::fs::write(dir.join("walk.py"), "new").unwrap();
+        std::fs::write(dir.join("walk.ts"), "old").unwrap();
+        retire_files(&dir, "walk", Some("walk.py")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("walk.py")).unwrap(),
+            "new",
+            "the file that was just written stays"
+        );
+        assert!(!dir.join("walk.ts").exists(), "the other file retires");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_retire_moves_every_file_of_the_name() {
+        let dir = scratch("all");
+        std::fs::write(dir.join("walk.py"), "x").unwrap();
+        retire_files(&dir, "walk", None).unwrap();
+        assert!(!dir.join("walk.py").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_of_another_name_stays() {
+        let dir = scratch("other");
+        std::fs::write(dir.join("walk.py"), "x").unwrap();
+        std::fs::write(dir.join("walk-repo.py"), "y").unwrap();
+        retire_files(&dir, "walk", None).unwrap();
+        assert!(!dir.join("walk.py").exists());
+        assert!(dir.join("walk-repo.py").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

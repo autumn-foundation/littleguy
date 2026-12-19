@@ -318,10 +318,7 @@ pub fn planned(request: &ChatRequest, ops: PlanOps, budget: u64) -> Option<ChatR
         messages.push(block);
         changed = true;
     }
-    changed.then(|| ChatRequest {
-        messages,
-        ..request.clone()
-    })
+    changed.then(|| crate::request_parts::with_messages(request, messages))
 }
 
 /// `model` with the plan of each op at the tail of its requests.

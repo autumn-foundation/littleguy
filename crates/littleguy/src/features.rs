@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 72] = [
+pub const ALL: [Feature; 74] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -51,6 +51,10 @@ pub const ALL: [Feature; 72] = [
     Feature {
         name: "batch",
         on: cfg!(feature = "batch"),
+    },
+    Feature {
+        name: "tick-model",
+        on: cfg!(feature = "tick-model"),
     },
     Feature {
         name: "web",
@@ -99,6 +103,10 @@ pub const ALL: [Feature; 72] = [
     Feature {
         name: "shelf",
         on: cfg!(feature = "shelf"),
+    },
+    Feature {
+        name: "reversibility",
+        on: cfg!(feature = "reversibility"),
     },
     Feature {
         name: "aletheia",
@@ -416,6 +424,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[model] reviewer_name",
             "auto-approve",
         ),
+        (
+            config.model.tick_name.is_some(),
+            "[model] tick_name",
+            "tick-model",
+        ),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
@@ -431,6 +444,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "op-plan",
         ),
         (config.research.is_some(), "[research]", "research"),
+        (
+            config.reversibility.is_some(),
+            "[reversibility]",
+            "reversibility",
+        ),
     ]
     .into_iter()
     .chain(context_needs(config))
@@ -624,6 +642,11 @@ mod tests {
             "[model] reviewer_name",
             "auto-approve",
         ),
+        (
+            "owner = \"mark\"\n[model]\ntick_name = \"vendor/cheap\"",
+            "[model] tick_name",
+            "tick-model",
+        ),
         ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),
         (
             "owner = \"mark\"\n[skills]\ndir = \"/tmp/skills\"",
@@ -683,6 +706,11 @@ mod tests {
             "owner = \"mark\"\n[gate]\nbackend = \"words\"",
             "[gate]",
             "gate",
+        ),
+        (
+            "owner = \"mark\"\n[reversibility]\nmode = \"shadow\"",
+            "[reversibility]",
+            "reversibility",
         ),
     ];
 

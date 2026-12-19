@@ -1383,13 +1383,13 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[cfg(feature = "aletheia")]
     fn hashing(dimensions: u32) -> Arc<dyn littleguy_core::embed::Embedder> {
         Arc::new(littleguy_core::embed::HashingEmbedder::new(dimensions))
     }
 
     /// The entries of the `memory` block of `mark` in `stores`.
-    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[cfg(feature = "aletheia")]
     async fn mark_entries(stores: &dyn autumn_harvest_agent::memory::MemoryStore) -> Vec<String> {
         let scope = autumn_harvest_agent::memory::MemoryScope::new("agent:assistant/mark");
         stores
@@ -1402,7 +1402,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[cfg(feature = "aletheia")]
     async fn add_fact(stores: &dyn autumn_harvest_agent::memory::MemoryStore, fact: &str) {
         use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope};
         let add = MemoryOp::Add {
@@ -1806,5 +1806,49 @@ mod tests {
         assert!(!reembed::next_path(&old).exists());
         drop(stores);
         durability.close().await;
+    }
+
+    /// A move to new embeddings that stopped after the retire and before
+    /// the promote finishes at the next start. The private mode of the
+    /// memory folder must not make the folder before the move settles.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_finishes_a_move_that_stopped_before_its_promote() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use littleguy_stores::aletheia::{AletheiaStores, reembed};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let old = littleguy_stores::aletheia::path_for(&db);
+        {
+            let stores = AletheiaStores::open(&old, hashing(16), 0).await.unwrap();
+            stores.mark_imported().await.unwrap();
+            add_fact(&stores, "Mark drinks tea").await;
+        }
+        // A move to the embedder of the default config.
+        drop(
+            open_aletheia(&db, &MemoryConfig::default(), |_| None)
+                .await
+                .unwrap(),
+        );
+        // A crash after the retire and before the promote.
+        let mut journal = reembed::status(&old).unwrap().unwrap();
+        journal.phase = littleguy_core::reembed::Phase::Ready;
+        std::fs::write(
+            reembed::journal_path(&old),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(&old, reembed::next_path(&old)).unwrap();
+        let stores = open_aletheia(&db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert!(!reembed::next_path(&old).exists());
+        let mode = std::fs::metadata(&old).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the promoted folder is private");
     }
 }

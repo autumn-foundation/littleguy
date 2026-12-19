@@ -88,11 +88,15 @@ fn an_unanswered_edit_expires_after_thirty_days() {
 fn the_stats_count_each_state() {
     let stores = SqliteStores::open_in_memory().unwrap();
     for n in 0..4 {
-        stores.hold(&held(&format!("k{n}"), add("x"), 10)).unwrap();
+        stores
+            .hold(&held(&format!("k{n}"), add(&format!("x{n}")), 10))
+            .unwrap();
     }
     stores.decide_held(1, HeldState::Kept, 11).unwrap();
     stores.decide_held(2, HeldState::Kept, 11).unwrap();
     stores.decide_held(3, HeldState::Dropped, 11).unwrap();
+    // The same add again takes the place of the one that waits.
+    stores.hold(&held("k4", add("x3"), 10)).unwrap();
     let stats = stores.held_stats(0).unwrap();
     assert_eq!(
         stats,
@@ -100,7 +104,9 @@ fn the_stats_count_each_state() {
             waiting: 1,
             kept: 2,
             dropped: 1,
-            expired: 0
+            expired: 0,
+            superseded: 1,
+            stale: 0,
         }
     );
     assert_eq!(stores.held_stats(11).unwrap(), HeldStats::default());

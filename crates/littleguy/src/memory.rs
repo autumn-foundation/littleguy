@@ -65,6 +65,7 @@ pub const IMPORTED_FILE: &str = "memory.db.imported";
 pub fn open(db: &Path, tenant: Option<&Path>) -> Result<Arc<SqliteStores>> {
     let Some(tenant) = tenant else {
         let path = path_for(db);
+        crate::paths::private_database(&path)?;
         return Ok(Arc::new(
             SqliteStores::open(&path).with_context(|| format!("opening {}", path.display()))?,
         ));
@@ -426,6 +427,7 @@ pub async fn open_aletheia(
 ) -> Result<Arc<littleguy_stores::aletheia::AletheiaStores>> {
     use littleguy_stores::aletheia::{self, AletheiaStores};
     let dir = aletheia::path_for(db);
+    crate::paths::private_store_folder(&dir)?;
     let stores = AletheiaStores::open(&dir, embedder(config, key)?, config.history)
         .await
         .with_context(|| format!("opening {}", dir.display()))?;

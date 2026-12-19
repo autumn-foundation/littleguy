@@ -1297,6 +1297,10 @@ pub struct Daemon {
     /// The skills folder at the last sync. `None` syncs at the next tick.
     #[cfg(feature = "skills")]
     skills_stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
+    /// Why the last sync did not reach the overlay, or `None`. The skills
+    /// listing shows it to the owner.
+    #[cfg(feature = "skills")]
+    skills_sync_failure: Option<String>,
     /// The link to the eval task of skill drafts (ADR
     /// `a-skill-proves-its-gain`). Only `lg serve` sets it.
     #[cfg(feature = "skills")]
@@ -1606,6 +1610,8 @@ impl Daemon {
             config_text: None,
             #[cfg(feature = "skills")]
             skills_stamp: None,
+            #[cfg(feature = "skills")]
+            skills_sync_failure: None,
             chats,
             clock: Arc::new(Timestamp::now),
             approvals: built.approvals,
@@ -1702,6 +1708,8 @@ impl Daemon {
             refine: self.refine.clone(),
             #[cfg(feature = "skills")]
             skills_dir: self.skills_dir(),
+            #[cfg(feature = "skills")]
+            skills_sync_failure: self.skills_sync_failure.clone(),
             #[cfg(feature = "skills")]
             vet: Arc::clone(&self.kit.vet),
             #[cfg(feature = "oauth")]
@@ -7709,6 +7717,52 @@ mod tests {
             panic!("no listing");
         };
         assert_eq!(listed, consolidation);
+    }
+
+    /// autumn-harvest issue #3163: a sync that fails shows in the skills
+    /// listing, not only in the log, and a later sync that works clears it.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_skill_sync_shows_in_the_listing_until_a_sync_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        let shelf = dir.path().join("skills");
+        let write = |name: &str| {
+            std::fs::create_dir_all(shelf.join(name)).unwrap();
+            let body = "Step.\n".repeat(5_000);
+            let text = crate::skills::render(name, "Sort the inbox.", &body, None);
+            std::fs::write(shelf.join(name).join("SKILL.md"), text).unwrap();
+        };
+        // Engine 0.12 refuses an overlay over 64 KiB, so the folder reads
+        // and the overlay put fails. Issue #3163 of autumn-harvest removes
+        // that cap, so the upgrade needs another refusal here.
+        for name in ["one", "two", "three"] {
+            write(name);
+        }
+        // The tick syncs, then the loop publishes the view of the reads.
+        daemon.sync_skills().await;
+        daemon.publish();
+        let Response::Skills { sync_failure, .. } =
+            daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let failure = sync_failure.expect("the listing shows the failure");
+        assert!(
+            failure.starts_with("the skills did not reach the assistant"),
+            "{failure}"
+        );
+        // One skill alone fits, so the next sync works.
+        std::fs::remove_dir_all(shelf.join("two")).unwrap();
+        std::fs::remove_dir_all(shelf.join("three")).unwrap();
+        daemon.sync_skills().await;
+        daemon.publish();
+        let Response::Skills { sync_failure, .. } =
+            daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        assert_eq!(sync_failure, None, "a sync that works clears it");
     }
 
     #[cfg(feature = "skills")]

@@ -539,13 +539,19 @@ pub fn render(response: &Response) -> (String, bool) {
             gate,
             chains,
             metaskill,
+            sync_failure,
             ..
         } => {
             let listed = render_skills(skills, invalid, drafts, gate.as_deref());
-            // Each risky path of the kept library comes after the skills,
-            // one per line (ADR `a-skill-is-vetted-for-its-use`). The
-            // metaskill line goes last.
-            let lines: Vec<String> = std::iter::once(listed)
+            // A failed sync goes first: the assistant runs on an older
+            // skill set until it clears. Each risky path of the kept
+            // library comes after the skills, one per line (ADR
+            // `a-skill-is-vetted-for-its-use`). The metaskill line goes
+            // last.
+            let lines: Vec<String> = sync_failure
+                .iter()
+                .map(|failure| format!("error: {failure}"))
+                .chain(std::iter::once(listed))
                 .filter(|listed| !listed.is_empty())
                 .chain(
                     chains
@@ -1775,6 +1781,32 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
+
+    /// autumn-harvest issue #3163: a failed skill sync leads the listing.
+    #[test]
+    fn a_failed_skill_sync_leads_the_skills_listing() {
+        let listing = |sync_failure: Option<String>| Response::Skills {
+            skills: Vec::new(),
+            invalid: Vec::new(),
+            drafts: Vec::new(),
+            gate: None,
+            eval_runs: Vec::new(),
+            kept_evals: Vec::new(),
+            consolidation: None,
+            chains: Vec::new(),
+            metaskill: None,
+            sync_failure,
+        };
+        let (text, _) = render(&listing(Some(
+            "the skills did not reach the assistant: x".into(),
+        )));
+        assert!(
+            text.starts_with("error: the skills did not reach the assistant: x"),
+            "{text}"
+        );
+        let (text, _) = render(&listing(None));
+        assert!(!text.contains("error:"), "{text}");
+    }
 
     #[test]
     fn a_reload_names_the_applied_and_the_waiting_sections() {

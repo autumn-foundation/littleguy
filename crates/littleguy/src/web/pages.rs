@@ -2129,6 +2129,7 @@ fn skills_view(
         consolidation,
         chains,
         metaskill,
+        sync_failure,
     } = skills
     else {
         return html! {
@@ -2192,6 +2193,7 @@ fn skills_view(
                 }
             }
             section #file {
+                @if let Some(failure) = sync_failure { p.error { (failure) } }
                 @if let Some(notice) = notice { (notice) }
                 @match (form, open.and_then(|index| items.get(index))) {
                     (Some(form), _) => (skill_form(form)),

@@ -322,6 +322,9 @@ Step 4 stores `validated_on` on the kept evals:
   of an ask that no draft answers yet. A merge draft that ends `no_gain`
   holds its ask: the owner decides on that draft, and no new draft is
   asked for.
-- At the accept, lg checks only that the sources of this agent are still
-  kept. The others live on other agents: zerg shows them, and offers to
+- A source may carry up to 15 kept cases, since a source that is itself
+  a merge keeps a merge's cases. Each case takes the case check.
+- At the accept, lg checks that each source of this agent is still kept
+  with the text that the ask carried, so a revision after the ask stops
+  the merge. The others live on other agents: zerg shows them, and offers to
   retire each one after the accept.

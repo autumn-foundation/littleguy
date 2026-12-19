@@ -136,8 +136,18 @@ fn source_refusal(source: &OutsideSource, present: &[String]) -> Option<String> 
     if let Some(reason) = littleguy_core::skill_overlap::refusal(&source.record) {
         return Some(format!("the record of `{name}`: {reason}"));
     }
-    if !source.cases.is_empty()
-        && let Some(reason) = skill_gate::refusal(&name, &source.cases)
+    // A source that is itself a merge keeps up to MAX_MERGE_CASES cases, so
+    // the count bound is the merge bound, and each case takes the case check.
+    if source.cases.len() > super::MAX_MERGE_CASES {
+        return Some(format!(
+            "`{name}` has more than {} cases",
+            super::MAX_MERGE_CASES
+        ));
+    }
+    if let Some(reason) = source
+        .cases
+        .iter()
+        .find_map(|case| skill_gate::refusal(&name, std::slice::from_ref(case)))
     {
         return Some(format!("the cases of `{name}`: {reason}"));
     }
@@ -316,6 +326,11 @@ pub fn plan(
                 here: source.here.then(|| source.name.clone()),
                 trigger: source.record.trigger.clone(),
                 boundary: source.record.boundary.clone(),
+                text: if source.here {
+                    crate::skill_evals::text_digest(&source.description, &source.body)
+                } else {
+                    String::new()
+                },
             })
             .collect(),
         case_sources,
@@ -323,6 +338,36 @@ pub fn plan(
         outside: Some(id),
     };
     Ok((cases, merge))
+}
+
+/// Why the merge across agents `merge` no longer fits the skills of this
+/// agent in `dir`, if it does not: a source here is gone, or its text
+/// changed since the ask.
+///
+/// # Errors
+///
+/// Returns an error when the folder does not read.
+pub fn changed_here(dir: &std::path::Path, merge: &MergeOf) -> anyhow::Result<Option<String>> {
+    let present = crate::skills::load(dir)?.skills;
+    for source in &merge.sources {
+        let Some(name) = source.here.as_deref() else {
+            continue;
+        };
+        let Some(skill) = present.iter().find(|skill| skill.name == name) else {
+            return Ok(Some(format!(
+                "`{name}`, a skill of this agent that this merge absorbs, is gone since the \
+                 merge was drafted. Decline it, and ask for a new merge"
+            )));
+        };
+        let now = crate::skill_evals::text_digest(&skill.description, &skill.body);
+        if !source.text.is_empty() && source.text != now {
+            return Ok(Some(format!(
+                "`{name}` changed since the merge was asked for. Decline it, and ask for \
+                 a new merge"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Closes the open ask whose digest is `digest` and that no draft

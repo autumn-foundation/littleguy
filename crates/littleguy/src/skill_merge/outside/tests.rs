@@ -96,6 +96,19 @@ fn each_source_passes_the_checks_of_a_skill_here() {
             .unwrap_or_default()
             .contains("the cases of `bo/fix-ci`")
     );
+    let mut merged = pair();
+    merged[1].cases = vec![case("m"); crate::skill_merge::MAX_MERGE_CASES];
+    assert_eq!(
+        refusal("k", &merged, &present()),
+        None,
+        "a source that is a merge keeps its merge cases"
+    );
+    merged[1].cases.push(case("m"));
+    assert!(
+        refusal("k", &merged, &present())
+            .unwrap_or_default()
+            .contains("more than 15 cases")
+    );
     let mut over = pair();
     over[1].kept_mean = Some(1001);
     assert!(
@@ -290,12 +303,25 @@ fn an_accept_retires_only_the_source_here_and_closes_the_ask() {
     for name in ["fix-ci", "deploy"] {
         crate::skills::write(dir.path(), name, "Do it.", "1. Do it.", "owner").unwrap();
     }
-    let id = take(&stores, &present(), true, "k", &pair())
+    let mut sources = pair();
+    // The ask carries the text of the source here as it stands.
+    sources[0].description = String::from("Do it.");
+    sources[0].body = String::from("1. Do it.");
+    let id = take(&stores, &present(), true, "k", &sources)
         .unwrap()
         .unwrap();
     let draft = draft_of(&stores, id, "ci");
     let found = stores.skill_draft(draft).unwrap().unwrap();
     let merge = crate::skill_merge::of(&found).unwrap();
+    crate::skills::write(dir.path(), "fix-ci", "Do it.", "1. Do it twice.", "owner").unwrap();
+    assert!(
+        crate::skill_merge::changed_since(&stores, dir.path(), &merge)
+            .unwrap()
+            .unwrap_or_default()
+            .contains("changed since the merge was asked for"),
+        "a revision of the source here after the ask stops the accept"
+    );
+    crate::skills::write(dir.path(), "fix-ci", "Do it.", "1. Do it.", "owner").unwrap();
     assert_eq!(
         crate::skill_merge::changed_since(&stores, dir.path(), &merge).unwrap(),
         None

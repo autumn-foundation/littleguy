@@ -7697,8 +7697,9 @@ mod tests {
         crate::protocol::OutsideSource {
             agent: agent.to_owned(),
             name: name.to_owned(),
-            description: String::from("Send a mail."),
-            body: String::from("1. Send it."),
+            // A source here carries its text as the agent keeps it.
+            description: String::from(if here { "Fix it." } else { "Send a mail." }),
+            body: String::from(if here { "1. Do it." } else { "1. Send it." }),
             record: serde_json::from_str(
                 r#"{"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}"#,
             )

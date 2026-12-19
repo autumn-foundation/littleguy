@@ -93,6 +93,11 @@ pub struct MergeSource {
     /// When not to use it, for a source of another agent.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub boundary: String,
+    /// The text digest of a source of this agent in a merge across agents,
+    /// as the ask sent it. An accept checks it, so a revision of the source
+    /// after the ask stops the merge.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 /// One section of a merged text.
@@ -302,6 +307,7 @@ pub fn plan(
                 here: None,
                 trigger: String::new(),
                 boundary: String::new(),
+                text: String::new(),
             })
             .collect(),
         case_sources,
@@ -443,32 +449,23 @@ pub fn of(draft: &SkillDraft) -> Option<MergeOf> {
 
 /// Why the merge `merge` no longer fits the skills of `dir`, if it does
 /// not: a source is gone, or its record changed since the merge was
-/// drafted. For a merge across agents, only the sources of this agent
-/// are checked here: zerg checks the others before it sends the accept. Its text and its evals then cover skills that no longer
-/// exist, so it must be drafted and measured again.
+/// drafted. Its text and its evals then cover skills that no longer
+/// exist, so it must be drafted and measured again. For a merge across
+/// agents, only the sources of this agent are checked, by their text: the
+/// others live on other agents, and zerg shows them.
 ///
 /// # Errors
 ///
 /// Returns an error when the folder or the store fails.
 pub fn changed_since(stores: &SqliteStores, dir: &Path, merge: &MergeOf) -> Result<Option<String>> {
+    if merge.outside.is_some() {
+        return outside::changed_here(dir, merge);
+    }
     let present: Vec<String> = crate::skills::load(dir)?
         .skills
         .into_iter()
         .map(|skill| skill.name)
         .collect();
-    if merge.outside.is_some() {
-        if let Some(gone) = merge
-            .local()
-            .into_iter()
-            .find(|name| !present.iter().any(|kept| kept == name))
-        {
-            return Ok(Some(format!(
-                "`{gone}`, a skill of this agent that this merge absorbs, is gone since \
-                 the merge was drafted. Decline it, and ask for a new merge"
-            )));
-        }
-        return Ok(None);
-    }
     let rivals = crate::skill_consolidate::rivals(stores, &present)?;
     if !stands(&rivals, merge) {
         return Ok(Some(String::from(

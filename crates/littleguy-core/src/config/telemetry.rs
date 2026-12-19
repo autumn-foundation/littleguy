@@ -37,7 +37,7 @@ pub(super) struct RawTelemetry {
     /// The percent of new traces to keep, from 0 to 100. A span with a
     /// parent follows the choice of its parent. The default is 100, and 0 is
     /// refused while traces go out, because a ratio of zero drops every one.
-    #[schemars(range(max = 100))]
+    #[schemars(range(min = 1, max = 100))]
     sample_percent: Option<u8>,
     /// Whether spans go out. The default is true.
     traces: Option<bool>,

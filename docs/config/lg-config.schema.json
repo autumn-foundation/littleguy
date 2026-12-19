@@ -2499,7 +2499,7 @@
           "description": "The percent of new traces to keep, from 0 to 100. A span with a\nparent follows the choice of its parent. The default is 100, and 0 is\nrefused while traces go out, because a ratio of zero drops every one.",
           "format": "uint8",
           "maximum": 100,
-          "minimum": 0,
+          "minimum": 1,
           "type": [
             "integer",
             "null"

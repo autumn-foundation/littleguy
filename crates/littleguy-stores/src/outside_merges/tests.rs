@@ -34,6 +34,10 @@ fn a_closed_ask_leaves_the_open_list_and_closes_once() {
     assert_eq!(stores.open_outside_merges().unwrap().len(), 0);
     let again = stores.add_outside_merge("k2", "[]", "d1", 20).unwrap();
     assert_ne!(again, id, "a declined ask does not stand for a new one");
+    assert!(stores.close_outside_merge(again, DECLINED).unwrap());
+    let same_key = stores.add_outside_merge("k1", "[]", "d1", 30).unwrap();
+    assert_ne!(same_key, id, "a closed ask frees its key");
+    assert_eq!(stores.open_outside_merges().unwrap().len(), 1);
 }
 
 #[test]

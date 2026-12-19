@@ -344,3 +344,40 @@ fn an_accept_retires_only_the_source_here_and_closes_the_ask() {
         "a source here that is gone stops the accept"
     );
 }
+
+#[test]
+fn a_decline_of_a_merge_that_showed_no_gain_closes_its_ask() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = take(&stores, &present(), true, "k", &pair())
+        .unwrap()
+        .unwrap();
+    let draft = draft_of(&stores, id, "ci");
+    let run = stores.next_eval_run().unwrap().unwrap();
+    assert!(stores.start_eval_run(run.id, 5, 100).unwrap());
+    let ending = littleguy_stores::skill_evals::Ending {
+        state: "no_gain",
+        with_mean: Some(10),
+        without_mean: Some(900),
+        note: Some("fell"),
+    };
+    assert!(stores.finish_eval_run(run.id, ending, 4).unwrap());
+    let open = asks(&stores).unwrap();
+    assert!(open[0].failed, "the gate closed the merge of the ask");
+    assert!(
+        !stores.close_skill_draft(draft, false).unwrap(),
+        "a plain decline takes only a draft that waits"
+    );
+    let (found, status) = stores.skill_draft_any(draft).unwrap().unwrap();
+    assert_eq!(status, "no_gain");
+    assert!(stores.decline_failed_merge(draft).unwrap());
+    assert!(
+        !stores.decline_failed_merge(draft).unwrap(),
+        "it closes once"
+    );
+    crate::skill_merge::note_decline(&stores, &found).unwrap();
+    assert_eq!(asks(&stores).unwrap(), [], "the decline closes the ask");
+    let again = take(&stores, &present(), true, "k", &pair())
+        .unwrap()
+        .unwrap();
+    assert_ne!(again, id, "the owner may ask for the merge again");
+}

@@ -58,8 +58,9 @@ const COLUMNS: &str = "id, key, sources, digest, state, created_ms";
 
 impl SqliteStores {
     /// Keeps the ask of the owner call `key` and returns its number. A
-    /// retry of the call returns the ask that the first one kept. An open
-    /// ask of the same `digest` stands for this one too.
+    /// retry of the call returns the open ask that the first one kept. An
+    /// open ask of the same `digest` stands for this one too. A closed ask
+    /// frees its key, so the owner may ask again after a decline.
     ///
     /// # Errors
     ///
@@ -74,8 +75,8 @@ impl SqliteStores {
         self.write(|tx| {
             let found: Option<i64> = tx
                 .query_row(
-                    "SELECT id FROM outside_merges WHERE key = ?1 \
-                     OR (digest = ?2 AND state = 'open') ORDER BY id LIMIT 1",
+                    "SELECT id FROM outside_merges WHERE (key = ?1 OR digest = ?2) \
+                     AND state = 'open' ORDER BY id LIMIT 1",
                     params![key, digest],
                     |row| row.get(0),
                 )
@@ -83,6 +84,11 @@ impl SqliteStores {
             if let Some(id) = found {
                 return Ok(id);
             }
+            tx.execute(
+                "UPDATE outside_merges SET key = key || ':' || id \
+                 WHERE key = ?1 AND state <> 'open'",
+                params![key],
+            )?;
             tx.execute(
                 "INSERT INTO outside_merges (key, sources, digest, state, created_ms) \
                  VALUES (?1, ?2, ?3, 'open', ?4)",

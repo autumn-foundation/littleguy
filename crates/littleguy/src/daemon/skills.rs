@@ -693,15 +693,17 @@ fn propose_outside(
     Ok(crate::skill_merge::outside::take(stores, &present, config.on, key, sources)?.err())
 }
 
-/// Declines the waiting draft `draft`. A declined merge keeps its cluster
-/// apart until it changes. Returns whether it waited.
+/// Declines the waiting draft `draft`, or a merge draft that the gate
+/// closed as `no_gain`. A declined merge keeps its cluster apart until it
+/// changes, and closes the owner's ask of a merge across agents. Returns
+/// whether it waited.
 ///
 /// # Errors
 ///
 /// Returns an error when the store fails.
 pub(super) fn decline_draft(stores: &littleguy_stores::SqliteStores, draft: i64) -> Result<bool> {
-    let found = stores.skill_draft(draft)?;
-    if !stores.close_skill_draft(draft, false)? {
+    let found = stores.skill_draft_any(draft)?.map(|(found, _)| found);
+    if !stores.close_skill_draft(draft, false)? && !stores.decline_failed_merge(draft)? {
         return Ok(false);
     }
     if let Some(found) = found {

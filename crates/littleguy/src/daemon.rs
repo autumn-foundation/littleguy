@@ -12147,6 +12147,7 @@ mod tests {
     mod openrouter;
     #[cfg(feature = "patches")]
     mod patches;
+    mod private_files;
     #[cfg(feature = "camel")]
     mod replies;
     mod reruns;

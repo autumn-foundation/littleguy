@@ -27,6 +27,7 @@ use std::fmt::Write as _;
 use std::str::FromStr;
 
 use autumn_harvest::{ExecutionId, WorkflowEvent};
+use autumn_harvest_agent::consolidate::{FactVerb, PassFact};
 use autumn_harvest_agent::episode::fact_hash;
 use autumn_harvest_agent::{ConsolidationReport, ConsolidationStop};
 use autumn_harvest_sqlite::{ExecutionOutcome, SqliteRuntime};
@@ -136,16 +137,7 @@ pub fn read_pass(rt: &SqliteRuntime, exec: &str) -> anyhow::Result<Pass> {
         });
     };
     let report: ConsolidationReport = serde_json::from_value(output.clone()).unwrap_or_default();
-    // Engine 0.11.0 has no field for a remove or a dropped edit. A pass of a
-    // later engine reports them, so the daemon reads them from the output.
-    let removed = output["facts_removed"].as_u64().unwrap_or(0);
-    let edit_drops: Vec<String> = output["edit_drops"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .collect();
+    let removed = report.facts_removed;
     let mut pass = Pass {
         exec: exec.to_owned(),
         episodes: report.episodes,
@@ -155,7 +147,7 @@ pub fn read_pass(rt: &SqliteRuntime, exec: &str) -> anyhow::Result<Pass> {
         refused: report.facts_refused,
         refusals: report.refusals,
         removed,
-        edit_drops,
+        edit_drops: report.edit_drops,
         stop: output["stop"].as_str().unwrap_or("unknown").to_owned(),
         ..Pass::default()
     };
@@ -177,7 +169,9 @@ pub fn read_pass(rt: &SqliteRuntime, exec: &str) -> anyhow::Result<Pass> {
             WorkflowEvent::ActivityScheduled { name, input, .. }
                 if name == WRITE_ACTIVITY && (report.facts_written > 0 || removed > 0) =>
             {
-                let (adds, edits) = sent(&input["facts"], &pass.edit_drops);
+                let facts: Vec<PassFact> =
+                    serde_json::from_value(input["facts"].clone()).unwrap_or_default();
+                let (adds, edits) = sent(&facts, &pass.edit_drops);
                 pass.facts.extend(adds);
                 pass.edits.extend(edits);
             }
@@ -192,21 +186,21 @@ pub fn read_pass(rt: &SqliteRuntime, exec: &str) -> anyhow::Result<Pass> {
 /// An add carries no verb. A replace or a remove carries its verb and its
 /// target. An edit gets the reason in `drops` that names its verb and the
 /// hash of its target.
-fn sent(facts: &serde_json::Value, drops: &[String]) -> (Vec<String>, Vec<Edit>) {
+fn sent(facts: &[PassFact], drops: &[String]) -> (Vec<String>, Vec<Edit>) {
     let mut adds = Vec::new();
     let mut edits = Vec::new();
-    for fact in facts.as_array().into_iter().flatten() {
-        let entry = fact["entry"].as_str().unwrap_or_default();
-        let verb = match fact["verb"].as_str() {
-            None | Some("add") => {
+    for fact in facts {
+        let entry = fact.entry.as_str();
+        let verb = match fact.verb {
+            FactVerb::Add => {
                 adds.push(entry.to_owned());
                 continue;
             }
-            Some("replace") => Verb::Replace,
-            Some("remove") => Verb::Remove,
-            Some(_) => continue,
+            FactVerb::Replace => Verb::Replace,
+            FactVerb::Remove => Verb::Remove,
+            _ => continue,
         };
-        let Some(target) = fact["target"].as_str() else {
+        let Some(target) = fact.target.as_deref() else {
             continue;
         };
         let prefix = format!("{} of fact {} dropped", verb.as_str(), fact_hash(target));
@@ -636,6 +630,11 @@ mod tests {
         );
     }
 
+    /// The facts of a write input, as the engine records them.
+    fn facts(input: &serde_json::Value) -> Vec<PassFact> {
+        serde_json::from_value(input.clone()).unwrap()
+    }
+
     fn edit(verb: Verb, target: &str, entry: &str) -> Edit {
         Edit {
             verb,
@@ -654,7 +653,7 @@ mod tests {
              "verb": "replace", "target": "mark likes tea"},
             {"entry": "", "sources": [], "verb": "remove", "target": "mark lives\nin Ohio"},
         ]);
-        let (adds, edits) = sent(&input, &[]);
+        let (adds, edits) = sent(&facts(&input), &[]);
         assert_eq!(adds, vec![String::from("mark likes tea")]);
         assert_eq!(
             edits,
@@ -683,7 +682,7 @@ mod tests {
                 fact_hash("kept")
             ),
         ];
-        let (_, edits) = sent(&input, &drops);
+        let (_, edits) = sent(&facts(&input), &drops);
         assert_eq!(
             edits[0].dropped.as_deref(),
             Some("the entry has the labels [secret] that the pass lacks")
@@ -698,7 +697,7 @@ mod tests {
             {"entry": "x", "sources": [], "verb": "unknown"},
             {"entry": "", "sources": [], "verb": "remove"},
         ]);
-        assert_eq!(sent(&input, &[]), (Vec::new(), Vec::new()));
+        assert_eq!(sent(&facts(&input), &[]), (Vec::new(), Vec::new()));
     }
 
     #[test]

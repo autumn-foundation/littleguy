@@ -102,6 +102,8 @@ pub mod task_skills;
 pub mod tick_calls;
 #[cfg(feature = "self-debug")]
 pub mod tick_log;
+#[cfg(feature = "verdicts")]
+pub mod verdicts;
 pub mod waiting;
 #[cfg(feature = "followups")]
 pub mod wakes;
@@ -111,7 +113,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 34;
+pub const SCHEMA_VERSION: i64 = 35;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -487,6 +489,20 @@ CREATE TABLE IF NOT EXISTS mutant_runs (
     opened_by  TEXT,
     tries      INTEGER NOT NULL DEFAULT 0
 );
+-- Version 35 (ADR `no-change-is-a-pass`): the no-change verdicts.
+CREATE TABLE IF NOT EXISTS verdicts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    project      TEXT NOT NULL,
+    subject_kind TEXT NOT NULL,
+    subject_id   TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    evidence     TEXT NOT NULL,
+    head         TEXT NOT NULL,
+    summary      TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    at_ms        INTEGER NOT NULL,
+    superseded   INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS mutant_gate_fired (
     project    TEXT PRIMARY KEY,
     fired      INTEGER NOT NULL DEFAULT 0
@@ -670,6 +686,8 @@ CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
 CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
 CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
 CREATE INDEX IF NOT EXISTS mutant_run_starts_at ON mutant_run_starts (started_ms);
+CREATE INDEX IF NOT EXISTS verdicts_run ON verdicts (run_id, project);
+CREATE INDEX IF NOT EXISTS verdicts_project ON verdicts (project, id);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
 -- Version 29 counts a wake chain by id, so this index serves no read.
 DROP INDEX IF EXISTS wakes_created;
@@ -719,7 +737,7 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
-const TABLES: [&str; 39] = [
+const TABLES: [&str; 40] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -759,6 +777,7 @@ const TABLES: [&str; 39] = [
     "held_entries",
     "fact_checks",
     "fact_ends",
+    "verdicts",
 ];
 
 /// Where the stores get a connection.

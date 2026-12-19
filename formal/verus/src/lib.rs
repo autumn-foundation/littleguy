@@ -41,6 +41,7 @@ pub mod latency;
 pub mod list_marker;
 pub mod memory_room;
 pub mod news_trim;
+pub mod no_change;
 pub mod note_name;
 pub mod op_plan;
 pub mod pairing;

@@ -639,6 +639,31 @@ mod tests {
         policy.with_projects(projects())
     }
 
+    /// `no_change_needed` keeps a verdict in the store of the daemon, so a
+    /// tick may call it in every project, on or off, while a project write
+    /// stays refused (ADR `no-change-is-a-pass`).
+    #[tokio::test]
+    async fn a_tick_may_conclude_no_change_in_a_project_that_is_off() {
+        let policy = with_projects(TickRuns::new(
+            Arc::new(AllowAll),
+            Arc::new(Attended::default()),
+            None,
+        ));
+        let verdict = tool("no_change_needed", ToolEffect::Internal, false);
+        for project in ["on", "off"] {
+            assert_eq!(
+                decide_in(&policy, &verdict, "r:s1", project).await,
+                ToolDecision::Allow,
+                "{project}"
+            );
+        }
+        let edit = tool("project_edit", ToolEffect::Write, false);
+        assert!(matches!(
+            decide_in(&policy, &edit, "r:s1", "off").await,
+            ToolDecision::Deny { .. }
+        ));
+    }
+
     #[tokio::test]
     async fn a_tick_works_only_in_a_project_that_the_owner_turned_on() {
         let attended = Arc::new(Attended::default());

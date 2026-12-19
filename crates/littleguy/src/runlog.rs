@@ -110,9 +110,10 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// The views of `run_log` that this daemon has: `runs` and `failures`
-/// always, `wakes` with the memory store, and `fetches` with the memory
-/// store and `web_fetch`.
-fn views(memory: Option<&Arc<SqliteStores>>, fetches: bool) -> Vec<&'static str> {
+/// always, `wakes` with the memory store, `fetches` with the memory store
+/// and `web_fetch`, and `verdicts` with the memory store and projects (ADR
+/// `no-change-is-a-pass`).
+fn views(memory: Option<&Arc<SqliteStores>>, fetches: bool, verdicts: bool) -> Vec<&'static str> {
     let mut views = vec!["runs", "failures"];
     if memory.is_some() {
         views.push("wakes");
@@ -121,6 +122,9 @@ fn views(memory: Option<&Arc<SqliteStores>>, fetches: bool) -> Vec<&'static str>
         }
         if cfg!(feature = "gate") {
             views.push("loads");
+        }
+        if verdicts && cfg!(feature = "projects") {
+            views.push("verdicts");
         }
     }
     views
@@ -165,17 +169,34 @@ fn run_log_description(views: &[&str]) -> String {
              owner asks whether a skill gets used.",
         );
     }
+    if views.contains(&"verdicts") {
+        text.push_str(
+            "\n- verdicts (limit): your newest no-change verdicts, newest first: the project, \
+             the subject, the reason, each handle of evidence and whether git checked it, \
+             and whether a later push of the same run took the verdict back (superseded).",
+        );
+    }
     text
 }
 
 /// The self-debug tools: `run_log` over the runtime database `db` and, when
 /// set, the memory store `memory`, and `model_usage`. `fetches` adds the
-/// view of the fetch log, which needs `memory`.
+/// view of the fetch log, and `verdicts` the view of the no-change
+/// verdicts. Both need `memory`.
 #[must_use]
-pub fn tools(db: &Path, memory: Option<&Arc<SqliteStores>>, fetches: bool) -> Vec<Arc<dyn Tool>> {
+pub fn tools(
+    db: &Path,
+    memory: Option<&Arc<SqliteStores>>,
+    fetches: bool,
+    verdicts: bool,
+) -> Vec<Arc<dyn Tool>> {
     let log = RunLog::new(db);
     vec![
-        run_log(log.clone(), memory.map(Arc::clone), views(memory, fetches)),
+        run_log(
+            log.clone(),
+            memory.map(Arc::clone),
+            views(memory, fetches, verdicts),
+        ),
         model_usage(log),
     ]
 }
@@ -196,7 +217,7 @@ fn run_log(
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": format!("runs, failures, wakes, loads: the most rows. Default {DEFAULT_ROWS}."),
+                        "description": format!("runs, failures, wakes, loads, verdicts: the most rows. Default {DEFAULT_ROWS}."),
                     },
                     "failed_only": {
                         "type": "boolean",
@@ -274,6 +295,8 @@ fn run_log(
                                 })).collect::<Vec<_>>(),
                             }))
                         }
+                        #[cfg(feature = "projects")]
+                        ("verdicts", Some(stores)) => verdicts_view(stores, limit).await,
                         _ => Err(refuse()),
                     }
                 }
@@ -283,6 +306,16 @@ fn run_log(
         .idempotent()
         .label(labels::UNTRUSTED_INPUT)
         .shared()
+}
+
+/// The `verdicts` view: the newest no-change verdicts, newest first.
+#[cfg(feature = "projects")]
+async fn verdicts_view(stores: Arc<SqliteStores>, limit: u32) -> Result<Value, AgentError> {
+    let rows = blocking(move || stores.verdicts(None, limit)).await?;
+    Ok(json!({"verdicts": rows
+        .iter()
+        .map(crate::projects::no_change::shown)
+        .collect::<Vec<_>>()}))
 }
 
 /// `model_usage` over `log`. It holds only numbers and names, so it carries
@@ -418,7 +451,7 @@ mod tests {
                 log.fetched("arxiv.org", None);
             });
         });
-        let tool = tools(Path::new("lg.db"), Some(&stores), true).remove(0);
+        let tool = tools(Path::new("lg.db"), Some(&stores), true, false).remove(0);
         assert_eq!(tool.effect(), ToolEffect::ReadOnly);
         let out = tool
             .execute(
@@ -435,6 +468,49 @@ mod tests {
         assert_eq!(out["thin_percent"], 25.0);
         assert_eq!(out["reasons"], json!([{"reason": "empty_root", "thin": 1}]));
         assert_eq!(out["hosts"], json!([{"host": "notion.site", "thin": 1}]));
+    }
+
+    /// The verdicts view lists the no-change verdicts with their evidence,
+    /// only when the daemon has projects (ADR `no-change-is-a-pass`).
+    #[cfg(feature = "projects")]
+    #[tokio::test]
+    async fn the_verdicts_view_lists_the_verdicts() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        stores
+            .add_verdict(&littleguy_stores::verdicts::NewVerdict {
+                project: "app",
+                subject_kind: "issue",
+                subject_id: "12",
+                reason: "already_fixed",
+                evidence: r#"[{"commit":"abc1234","checked":true}]"#,
+                head: "abc1234",
+                summary: "fixed\u{0}before",
+                run_id: "r:s1",
+                at_ms: 1_000,
+            })
+            .unwrap();
+        assert!(!views(Some(&stores), false, false).contains(&"verdicts"));
+        let tool = tools(Path::new("lg.db"), Some(&stores), false, true).remove(0);
+        assert!(tool.description().contains("- verdicts"));
+        let out = tool
+            .execute(
+                json!({"view": "verdicts"}),
+                &autumn_harvest_agent::ToolContext::new(
+                    autumn_harvest_agent::RunId::new("run-1"),
+                    String::from("call-1"),
+                ),
+            )
+            .await
+            .unwrap();
+        let rows = out["verdicts"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["subject"], "issue 12");
+        assert_eq!(rows[0]["evidence"][0]["checked"], true);
+        assert_eq!(
+            rows[0]["summary"], "fixed before",
+            "control text is taken out"
+        );
+        assert_eq!(rows[0]["superseded"], false);
     }
 
     #[test]
@@ -457,7 +533,7 @@ mod tests {
 
     #[test]
     fn the_tools_read_only_and_label_their_error_text() {
-        let tools = tools(Path::new("lg.db"), None, true);
+        let tools = tools(Path::new("lg.db"), None, true, false);
         let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
         assert_eq!(names, ["run_log", "model_usage"]);
         for tool in &tools {
@@ -484,22 +560,22 @@ mod tests {
         let with = |base: &[&'static str]| -> Vec<&'static str> {
             base.iter().copied().chain(loads.iter().copied()).collect()
         };
-        assert_eq!(views(None, true), ["runs", "failures"]);
+        assert_eq!(views(None, true, false), ["runs", "failures"]);
         assert_eq!(
-            views(Some(&stores), false),
+            views(Some(&stores), false, false),
             with(&["runs", "failures", "wakes"])
         );
         assert_eq!(
-            views(Some(&stores), true),
+            views(Some(&stores), true, false),
             with(&["runs", "failures", "wakes", "fetches"])
         );
-        let bare = tools(Path::new("lg.db"), None, true).remove(0);
+        let bare = tools(Path::new("lg.db"), None, true, false).remove(0);
         assert_eq!(
             bare.input_schema()["properties"]["view"]["enum"],
             json!(["runs", "failures"])
         );
         assert!(!bare.description().contains("fetches ("));
-        let full = tools(Path::new("lg.db"), Some(&stores), true).remove(0);
+        let full = tools(Path::new("lg.db"), Some(&stores), true, false).remove(0);
         assert!(full.description().contains("- wakes (limit)"));
         assert!(full.description().contains("- fetches (hours)"));
         assert_eq!(
@@ -528,7 +604,7 @@ mod tests {
             autumn_harvest_agent::RunId::new("run-1"),
             String::from("call-1"),
         );
-        let tool = tools(Path::new("lg.db"), Some(&stores), false).remove(0);
+        let tool = tools(Path::new("lg.db"), Some(&stores), false, false).remove(0);
         let out = tool.execute(json!({"view": "loads"}), &ctx).await.unwrap();
         assert_eq!(out["loads"][0]["name"], "triage-inbox");
         assert_eq!(out["loads"][0]["named_and_loaded"], 1);
@@ -541,7 +617,7 @@ mod tests {
             autumn_harvest_agent::RunId::new("run-1"),
             String::from("call-1"),
         );
-        let full = tools(Path::new("lg.db"), Some(&stores), false).remove(0);
+        let full = tools(Path::new("lg.db"), Some(&stores), false, false).remove(0);
         let wakes = full.execute(json!({"view": "wakes"}), &ctx).await.unwrap();
         assert_eq!(wakes["ticks"], json!([]));
         let error = full
@@ -549,7 +625,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message().contains("runs, failures, wakes"), "{error}");
-        let bare = tools(Path::new("lg.db"), None, false).remove(0);
+        let bare = tools(Path::new("lg.db"), None, false, false).remove(0);
         assert!(bare.execute(json!({"view": "wakes"}), &ctx).await.is_err());
         assert!(bare.execute(json!({}), &ctx).await.is_err());
     }

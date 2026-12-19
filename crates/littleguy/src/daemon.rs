@@ -1001,20 +1001,48 @@ fn ran_with(trace: &crate::trace::TickTrace) -> String {
     format!("ran; {tools}; {answer}")
 }
 
+/// The no-change verdicts that the tick of `trace` kept and did not take
+/// back, in the words of its row (ADR `no-change-is-a-pass`).
+#[cfg(feature = "self-debug")]
+fn tick_concluded(
+    stores: &SqliteStores,
+    trace: Option<&crate::trace::TickTrace>,
+) -> Option<String> {
+    #[cfg(feature = "projects")]
+    return trace.and_then(|trace| match stores.verdicts_of_run(&trace.run_id) {
+        Ok(verdicts) => crate::projects::no_change::concluded(&verdicts),
+        Err(error) => {
+            tracing::warn!(%error, "the verdicts of a tick did not read");
+            None
+        }
+    });
+    #[cfg(not(feature = "projects"))]
+    {
+        let _ = (stores, trace);
+        None
+    }
+}
+
 /// How a tick went, in a few words. `skipped` is the verdict of the
 /// heartbeat precheck, `finished` counts the booked wakes it ended, and
 /// `trace` says what it did: its tool calls and its answer (ADR 0028).
+/// `concluded` names the no-change verdicts of the tick, as a success (ADR
+/// `no-change-is-a-pass`).
 #[cfg(feature = "self-debug")]
 fn tick_outcome(
     skipped: Option<bool>,
     finished: usize,
     trace: Option<&crate::trace::TickTrace>,
+    concluded: Option<&str>,
 ) -> String {
-    let ran = if skipped == Some(true) {
+    let mut ran = if skipped == Some(true) {
         String::from("skipped by the precheck: no goal due and no idea open; no model call")
     } else {
         trace.map_or_else(|| String::from("ran"), ran_with)
     };
+    if let Some(concluded) = concluded {
+        ran = format!("{ran}; {concluded}");
+    }
     match finished {
         0 => ran,
         1 => format!("{ran}; ended 1 booked wake"),
@@ -3031,11 +3059,12 @@ impl Daemon {
                     }
                     trace
                 });
+                let concluded = tick_concluded(stores, trace.as_ref());
                 stores.record_tick(&littleguy_stores::tick_log::Tick {
                     kind: kind.label().to_owned(),
                     due_ms: due.as_millisecond(),
                     seen_ms: now.as_millisecond(),
-                    outcome: tick_outcome(skipped, finished, trace.as_ref()),
+                    outcome: tick_outcome(skipped, finished, trace.as_ref(), concluded.as_deref()),
                 })?;
             }
             // Only the tick log reads the kind and the count.
@@ -5631,6 +5660,32 @@ mod tests {
     use littleguy_models::OfflineModel;
 
     use super::*;
+
+    /// A tick that kept a no-change verdict says so in its row, as a
+    /// success (ADR `no-change-is-a-pass`).
+    #[cfg(feature = "self-debug")]
+    #[test]
+    fn a_tick_row_names_its_no_change_verdict() {
+        let trace = crate::trace::TickTrace {
+            run_id: String::from("r:s1"),
+            tools: vec![
+                String::from("read_issues"),
+                String::from("no_change_needed"),
+            ],
+            answer: String::from("HEARTBEAT_OK"),
+        };
+        let concluded = "concluded: no change needed (already_fixed) for issue 12 in app";
+        assert_eq!(
+            tick_outcome(None, 0, Some(&trace), Some(concluded)),
+            "ran; called read_issues, no_change_needed; nothing to tell (HEARTBEAT_OK); \
+             concluded: no change needed (already_fixed) for issue 12 in app"
+        );
+        assert_eq!(
+            tick_outcome(None, 1, Some(&trace), None),
+            "ran; called read_issues, no_change_needed; nothing to tell (HEARTBEAT_OK); \
+             ended 1 booked wake"
+        );
+    }
     use crate::protocol::MAX_REQUEST_BYTES;
 
     const UID: u32 = 1000;

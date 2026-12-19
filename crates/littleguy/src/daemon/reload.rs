@@ -574,10 +574,12 @@ impl Kit {
                 None
             };
             let fetches = config.tools.web_fetch && config.memory.enabled;
+            let verdicts = config.projects.is_some();
             tools = tools.with(crate::runlog::tools(
                 &self.runtime,
                 memory.as_ref(),
                 fetches,
+                verdicts,
             ));
         }
         // Notes are memory, and the file switch covers them too. A daemon
@@ -753,6 +755,15 @@ impl Kit {
         // of its project (the route kernel of each tool).
         let projects =
             projects.map(|projects| projects.with_attended(Arc::clone(&self.presence.attended)));
+        // `no_change_needed` keeps its verdicts in the store (ADR
+        // `no-change-is-a-pass`). Without the store, the tool is not offered.
+        let projects = projects.map(|projects| match self.stores() {
+            Ok(stores) => projects.with_verdicts(stores),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "no_change_needed is off");
+                projects
+            }
+        });
         #[cfg(feature = "mutants")]
         return self.with_mutant_gate(config, projects);
         #[cfg(not(feature = "mutants"))]

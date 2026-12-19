@@ -570,3 +570,11 @@ fn the_news_trim_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/news_trim.rs",
     )
 }
+
+#[test]
+fn the_tick_model_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/tick_model.rs",
+        "formal/verus/src/tick_model.rs",
+    )
+}

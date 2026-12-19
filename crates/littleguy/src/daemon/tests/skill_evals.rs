@@ -94,7 +94,8 @@ async fn the_owner_queues_reads_and_cancels_the_evals_of_a_lesson() {
                 (run.state, run.evals.len())
             })
             .collect::<Vec<_>>(),
-        other => panic!("not lesson evals: {other:?}"),
+        // Print no whole answer: a response type can carry OAuth data.
+        _ => panic!("the answer is not lesson evals"),
     };
     let queued = || (String::from("queued"), 1);
     let superseded = || (String::from("superseded"), 1);

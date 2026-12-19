@@ -7741,8 +7741,8 @@ mod tests {
                 outside_source("bo", "mail-out", false),
             ],
         };
-        let answer = daemon.handle_request(UID, ask.clone()).await;
-        assert!(matches!(answer, Response::Skills { .. }), "{answer:?}");
+        let answer = daemon.handle_request(UID, ask).await;
+        assert!(matches!(answer, Response::Skills { .. }), "the ask is kept");
         let refused = daemon
             .handle_request(
                 UID,

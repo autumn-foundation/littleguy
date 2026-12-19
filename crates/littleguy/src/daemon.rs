@@ -2098,6 +2098,7 @@ impl Daemon {
             | Request::DeclineSkill { .. }
             | Request::KeepSkillApart { .. }
             | Request::DeclineSkillMerge { .. }
+            | Request::ProposeMerge { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }
             | Request::VetKept { .. }
@@ -7688,6 +7689,116 @@ mod tests {
                 r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
             ),
         )
+    }
+
+    /// A source of `propose_merge`, of the agent `agent`.
+    #[cfg(feature = "skills")]
+    fn outside_source(agent: &str, name: &str, here: bool) -> crate::protocol::OutsideSource {
+        crate::protocol::OutsideSource {
+            agent: agent.to_owned(),
+            name: name.to_owned(),
+            description: String::from("Send a mail."),
+            body: String::from("1. Send it."),
+            record: serde_json::from_str(
+                r#"{"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}"#,
+            )
+            .unwrap(),
+            kept_mean: Some(700),
+            cases: vec![littleguy_core::skill_gate::EvalCase {
+                task: format!("Mail as {agent}."),
+                checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
+                    "sent",
+                ))],
+            }],
+            here,
+        }
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_merges_skills_across_agents_into_one_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let mail = skills
+            .iter()
+            .find(|skill| skill.name == "send-mail")
+            .unwrap();
+        assert_eq!(
+            mail.record.as_ref().map(|record| record.boundary.as_str()),
+            Some("b"),
+            "zerg reads the record of each kept skill"
+        );
+        let ask = Request::ProposeMerge {
+            key: String::from("cluster-1"),
+            sources: vec![
+                outside_source("ana", "send-mail", true),
+                outside_source("bo", "mail-out", false),
+            ],
+        };
+        let answer = daemon.handle_request(UID, ask.clone()).await;
+        assert!(matches!(answer, Response::Skills { .. }), "{answer:?}");
+        let refused = daemon
+            .handle_request(
+                UID,
+                Request::ProposeMerge {
+                    key: String::from("cluster-2"),
+                    sources: vec![outside_source("bo", "mail-out", false)],
+                },
+            )
+            .await;
+        assert!(matches!(refused, Response::Error { .. }), "one source");
+        daemon
+            .handle_request(
+                UID,
+                request(
+                    "om-1",
+                    r##"use propose_skill {"name": "mail", "description": "Send a mail.", "body": "# Mail\n\n## Send\n\nSend it.", "record": {"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}, "scope": "procedure", "null_hypothesis": "Two agents mail apart.", "evals": [{"task": "Mail it.", "checks": [{"contains": "sent"}]}], "merge": {"outside": 1, "sources": ["ana/send-mail", "bo/mail-out"], "sections": [{"heading": "Mail", "from": ["ana/send-mail"]}, {"heading": "Mail / Send", "from": ["ana/send-mail", "bo/mail-out"]}]}}"##,
+                ),
+            )
+            .await;
+        let found = consolidation_of(&mut daemon).await;
+        assert_eq!(found.merges.len(), 1, "the merge across agents waits");
+        assert_eq!(found.merges[0].outside, Some(1));
+        let rows: Vec<(Option<&str>, &str, Option<u32>)> = found.merges[0]
+            .rows
+            .iter()
+            .map(|row| (row.agent.as_deref(), row.boundary.as_str(), row.kept_mean))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("ana"), "no spam", Some(700)),
+                (Some("bo"), "no spam", Some(700))
+            ]
+        );
+        daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: found.merges[0].draft,
+                    anyway: true,
+                    clear_flags: Vec::new(),
+                },
+            )
+            .await;
+        let shelf = crate::skills::load(&dir.path().join("skills")).unwrap();
+        let mut names: Vec<&str> = shelf.skills.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["fix-ci", "heal-ci", "mail", "mend-ci"],
+            "only the source here retires"
+        );
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        assert_eq!(
+            stores.outside_merge(1).unwrap().unwrap().state,
+            littleguy_stores::outside_merges::ACCEPTED
+        );
     }
 
     #[cfg(feature = "skills")]

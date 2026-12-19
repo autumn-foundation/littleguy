@@ -1269,8 +1269,8 @@ impl Arms {
                 // A merge is measured against the folder that it would
                 // leave: its sources go, and the merged skill comes.
                 if let Some(merge) = crate::skill_merge::of(&found) {
-                    for source in &merge.sources {
-                        crate::skills::retire(&arms.with, &source.name)?;
+                    for source in merge.local() {
+                        crate::skills::retire(&arms.with, source)?;
                     }
                 }
                 crate::skills::write(

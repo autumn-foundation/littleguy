@@ -408,10 +408,10 @@ impl Daemon {
                     return refused(format!("{draft} is not a draft that waits"));
                 }
             }
-            Request::DeclineSkillMerge { digest } => {
+            request @ (Request::DeclineSkillMerge { .. } | Request::ProposeMerge { .. }) => {
                 let consolidate = self.kit.config.skills.consolidate;
                 if let Some(reason) =
-                    decline_merge(self.kit.stores.as_deref(), &dir, consolidate, &digest)?
+                    merge_request(self.kit.stores.as_deref(), &dir, consolidate, &request)?
                 {
                     return refused(reason);
                 }
@@ -614,6 +614,12 @@ fn decline_merge(
             "the consolidation needs the memory store",
         )));
     };
+    // An ask of the owner for a merge across agents that no draft answers
+    // yet closes the same way.
+    if crate::skill_merge::outside::decline(stores, digest)? {
+        tracing::info!("the owner kept the skills of a merge across agents apart");
+        return Ok(None);
+    }
     let kept: Vec<(String, Option<String>)> = skills::load(dir)?
         .skills
         .into_iter()
@@ -645,6 +651,46 @@ fn decline_merge(
     )?;
     tracing::info!(members = %members.join(","), "the owner kept a cluster of skills apart");
     Ok(None)
+}
+
+/// Handles a keep-apart of a cluster, or an ask for a merge across agents.
+/// The answer is why it refuses, or `None`.
+fn merge_request(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    config: littleguy_core::config::SkillConsolidateConfig,
+    request: &Request,
+) -> Result<Option<String>> {
+    match request {
+        Request::DeclineSkillMerge { digest } => decline_merge(stores, dir, config, digest),
+        Request::ProposeMerge { key, sources } => {
+            propose_outside(stores, dir, config, key, sources)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Keeps the ask `key` of the owner for a merge across agents (ADR
+/// `skills-consolidate-before-accept`). The answer is why it refuses, or
+/// `None`.
+fn propose_outside(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    config: littleguy_core::config::SkillConsolidateConfig,
+    key: &str,
+    sources: &[crate::protocol::OutsideSource],
+) -> Result<Option<String>> {
+    let Some(stores) = stores else {
+        return Ok(Some(String::from(
+            "the consolidation needs the memory store",
+        )));
+    };
+    let present: Vec<String> = skills::load(dir)?
+        .skills
+        .into_iter()
+        .map(|skill| skill.name)
+        .collect();
+    Ok(crate::skill_merge::outside::take(stores, &present, config.on, key, sources)?.err())
 }
 
 /// Declines the waiting draft `draft`. A declined merge keeps its cluster
@@ -922,22 +968,7 @@ fn listing(
         Some(stores) => Some(consolidation_of(&found, stores, config)?),
         None => None,
     };
-    let mut skills = Vec::with_capacity(found.skills.len());
-    for skill in found.skills {
-        let vet = match stores {
-            Some(stores) => kept_skill_vet(stores, &skill)?.map(vet_entry),
-            None => None,
-        };
-        skills.push(SkillEntry {
-            validated: validation_of(&kept_evals, &skill),
-            path: path(&skill.path),
-            name: skill.name,
-            description: skill.description,
-            body: skill.body,
-            author: skill.author,
-            vet,
-        });
-    }
+    let skills = skill_entries(found.skills, stores, &kept_evals)?;
     Ok(Response::Skills {
         consolidation,
         drafts: entries,
@@ -1436,6 +1467,89 @@ fn kept_skill_vet(
 /// The validation of the kept `skill` among `kept`, if a run showed its
 /// gain (ADR `skills-consolidate-before-accept`). The validation holds for
 /// the text that the run measured only.
+/// The entry of each kept skill of `found`, with its vet, its validation,
+/// and the record, cases and mean that a merge across agents reads.
+fn skill_entries(
+    found: Vec<skills::Skill>,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    kept_evals: &[littleguy_stores::skill_evals::KeptEvals],
+) -> Result<Vec<SkillEntry>> {
+    let kept_parts = match stores {
+        Some(stores) => kept_parts(stores)?,
+        None => KeptParts::default(),
+    };
+    let mut skills = Vec::with_capacity(found.len());
+    for skill in found {
+        let vet = match stores {
+            Some(stores) => kept_skill_vet(stores, &skill)?.map(vet_entry),
+            None => None,
+        };
+        skills.push(SkillEntry {
+            record: kept_parts.record(&skill.name),
+            kept_cases: kept_cases(kept_evals, &skill.name),
+            kept_mean: kept_parts.mean(&skill.name),
+            validated: validation_of(kept_evals, &skill),
+            path: skill.path.display().to_string(),
+            name: skill.name,
+            description: skill.description,
+            body: skill.body,
+            author: skill.author,
+            vet,
+        });
+    }
+    Ok(skills)
+}
+
+/// The kept records and kept means of the skills, by name.
+#[derive(Default)]
+struct KeptParts {
+    records: Vec<littleguy_stores::skill_drafts::KeptRecord>,
+    means: Vec<(String, u32)>,
+}
+
+impl KeptParts {
+    /// The record of `name`, if the store keeps one that reads.
+    fn record(&self, name: &str) -> Option<littleguy_core::skill_overlap::Record> {
+        self.records
+            .iter()
+            .find(|kept| kept.name == name)
+            .and_then(|kept| serde_json::from_str(&kept.record).ok())
+    }
+
+    /// The mean of the kept run of `name`, if a run measured it.
+    fn mean(&self, name: &str) -> Option<u32> {
+        self.means
+            .iter()
+            .find(|(kept, _)| kept == name)
+            .map(|(_, mean)| *mean)
+    }
+}
+
+/// The kept records and means, as the consolidation reads them, so zerg
+/// can score and merge skills across agents.
+fn kept_parts(stores: &littleguy_stores::SqliteStores) -> Result<KeptParts> {
+    Ok(KeptParts {
+        records: stores.skill_records()?,
+        means: stores
+            .kept_skill_runs()?
+            .into_iter()
+            .filter(|run| matches!(run.state.as_str(), "gain" | "no_gain"))
+            .filter_map(|run| Some((run.name, run.with_mean?)))
+            .collect(),
+    })
+}
+
+/// The kept eval cases of `name`.
+fn kept_cases(
+    kept: &[littleguy_stores::skill_evals::KeptEvals],
+    name: &str,
+) -> Vec<littleguy_core::skill_gate::EvalCase> {
+    kept.iter()
+        .find(|kept| kept.name == name)
+        .and_then(|kept| serde_json::from_str(&kept.evals).ok())
+        .unwrap_or_default()
+}
+
 fn validation_of(
     kept: &[littleguy_stores::skill_evals::KeptEvals],
     skill: &skills::Skill,

@@ -82,6 +82,7 @@ fn ask() -> MergeAsk {
                 from: vec![String::from("mend-ci")],
             },
         ],
+        outside: None,
     }
 }
 
@@ -104,6 +105,7 @@ fn context(found: crate::protocol::SkillConsolidation) -> MergeContext {
         kept_means: vec![(String::from("fix-ci"), 800)],
         waiting: Vec::new(),
         measuring: Vec::new(),
+        asks: Vec::new(),
     }
 }
 
@@ -214,7 +216,7 @@ fn each_source_keeps_its_first_case_before_the_own_cases() {
         ..MergeContext::default()
     };
     let own: Vec<EvalCase> = (0..5).map(|n| case(&format!("o{n}"))).collect();
-    let (cases, from) = super::cases_of(&sources, &own, &context);
+    let (cases, from) = super::cases_of(&super::kept_cases_of(&sources, &context), &own);
     assert_eq!(cases.len(), MAX_MERGE_CASES);
     for at in 0..sources.len() {
         assert!(from.contains(&Some(at)), "source {at} has no case");
@@ -310,14 +312,17 @@ fn merge_of() -> MergeOf {
             MergeSource {
                 name: String::from("fix-ci"),
                 kept_mean: Some(800),
+                ..MergeSource::default()
             },
             MergeSource {
                 name: String::from("heal-ci"),
                 kept_mean: None,
+                ..MergeSource::default()
             },
         ],
         case_sources: vec![Some(0), Some(1), None],
         sections: Vec::new(),
+        outside: None,
     }
 }
 
@@ -384,10 +389,12 @@ fn a_merge_that_found_no_gain_keeps_its_evidence_while_its_sources_stand() {
             .map(|name| MergeSource {
                 name: (*name).to_owned(),
                 kept_mean: None,
+                ..MergeSource::default()
             })
             .collect(),
         case_sources: vec![None],
         sections: Vec::new(),
+        outside: None,
     })
     .unwrap();
     let draft = stores

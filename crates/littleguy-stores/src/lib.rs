@@ -76,6 +76,8 @@ pub mod metaskill_edits;
 pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
+#[cfg(feature = "skills")]
+pub mod outside_merges;
 #[cfg(feature = "patches")]
 pub mod patches;
 #[cfg(feature = "plans")]
@@ -111,7 +113,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 34;
+pub const SCHEMA_VERSION: i64 = 35;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -333,6 +335,14 @@ CREATE TABLE IF NOT EXISTS skill_merge_declines (
     digest      TEXT PRIMARY KEY,
     members     TEXT NOT NULL,
     declined_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outside_merges (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    key        TEXT NOT NULL UNIQUE,
+    sources    TEXT NOT NULL,
+    digest     TEXT NOT NULL,
+    state      TEXT NOT NULL DEFAULT 'open',
+    created_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS skill_evals_meta (
     key   TEXT PRIMARY KEY,
@@ -719,7 +729,7 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
-const TABLES: [&str; 39] = [
+const TABLES: [&str; 40] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -738,6 +748,7 @@ const TABLES: [&str; 39] = [
     "skill_evals",
     "skill_records",
     "skill_merge_declines",
+    "outside_merges",
     "skill_vets",
     "vet_queue",
     "task_skills",

@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 70] = [
+pub const ALL: [Feature; 75] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -51,6 +51,10 @@ pub const ALL: [Feature; 70] = [
     Feature {
         name: "batch",
         on: cfg!(feature = "batch"),
+    },
+    Feature {
+        name: "tick-model",
+        on: cfg!(feature = "tick-model"),
     },
     Feature {
         name: "web",
@@ -101,6 +105,10 @@ pub const ALL: [Feature; 70] = [
         on: cfg!(feature = "shelf"),
     },
     Feature {
+        name: "reversibility",
+        on: cfg!(feature = "reversibility"),
+    },
+    Feature {
         name: "sources",
         on: cfg!(feature = "sources"),
     },
@@ -123,6 +131,10 @@ pub const ALL: [Feature; 70] = [
     Feature {
         name: "explore-copy",
         on: cfg!(feature = "explore-copy"),
+    },
+    Feature {
+        name: "explore-history",
+        on: cfg!(feature = "explore-history"),
     },
     Feature {
         name: "refine",
@@ -167,6 +179,10 @@ pub const ALL: [Feature; 70] = [
     Feature {
         name: "acp",
         on: cfg!(feature = "acp"),
+    },
+    Feature {
+        name: "acp-load",
+        on: cfg!(feature = "acp-load"),
     },
     Feature {
         name: "disk",
@@ -301,6 +317,10 @@ pub const ALL: [Feature; 70] = [
         on: cfg!(feature = "mutants"),
     },
     Feature {
+        name: "project-sprite",
+        on: cfg!(feature = "project-sprite"),
+    },
+    Feature {
         name: "durability",
         on: cfg!(feature = "durability"),
     },
@@ -367,6 +387,14 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[projects.mutants]",
             "mutants",
         ),
+        (
+            config
+                .projects
+                .as_ref()
+                .is_some_and(littleguy_core::ProjectsConfig::any_sprite),
+            "sprite = true in [[projects.project]]",
+            "project-sprite",
+        ),
         (config.editor.is_some(), "[editor]", "acp"),
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
@@ -400,6 +428,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[model] reviewer_name",
             "auto-approve",
         ),
+        (
+            config.model.tick_name.is_some(),
+            "[model] tick_name",
+            "tick-model",
+        ),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
@@ -415,6 +448,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "op-plan",
         ),
         (config.research.is_some(), "[research]", "research"),
+        (
+            config.reversibility.is_some(),
+            "[reversibility]",
+            "reversibility",
+        ),
     ]
     .into_iter()
     .chain(context_needs(config))
@@ -608,6 +646,11 @@ mod tests {
             "[model] reviewer_name",
             "auto-approve",
         ),
+        (
+            "owner = \"mark\"\n[model]\ntick_name = \"vendor/cheap\"",
+            "[model] tick_name",
+            "tick-model",
+        ),
         ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),
         (
             "owner = \"mark\"\n[skills]\ndir = \"/tmp/skills\"",
@@ -668,6 +711,11 @@ mod tests {
             "[gate]",
             "gate",
         ),
+        (
+            "owner = \"mark\"\n[reversibility]\nmode = \"shadow\"",
+            "[reversibility]",
+            "reversibility",
+        ),
     ];
 
     #[test]
@@ -703,6 +751,27 @@ mod tests {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("[projects.mutants]"), "{error}");
             assert!(error.contains("`mutants`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_project_sprite_needs_its_feature() {
+        if !has("projects") {
+            return;
+        }
+        let projects = "owner = \"mark\"\n[san_mateo]\nremote = { url = \"https://z.dev/sm\", \
+                        bearer_env = \"T\" }\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                        provider = \"github\"\n[projects]\n[[projects.project]]\nname = \"app\"\n\
+                        integration = \"github\"\nrepo = \"a/b\"\n";
+        // A project on the Sprite of the agent needs no more.
+        check(&parse(projects)).unwrap();
+        let result = check(&parse(&format!("{projects}sprite = true\n")));
+        if has("project-sprite") {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("sprite = true"), "{error}");
+            assert!(error.contains("`project-sprite`"), "{error}");
         }
     }
 

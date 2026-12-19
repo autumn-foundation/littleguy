@@ -199,6 +199,10 @@ impl Daemon for Socket {
 /// Returns an error when stdin fails.
 pub async fn serve(socket: PathBuf) -> std::io::Result<()> {
     let bridge = littleguy_acp::Bridge::new(Socket::new(socket));
+    // A thread of the editor reopens after a restart (ADR
+    // `an-editor-thread-outlives-a-restart`).
+    #[cfg(feature = "acp-load")]
+    let bridge = bridge.loading();
     littleguy_acp::rpc::serve(
         tokio::io::stdin(),
         tokio::io::stdout(),

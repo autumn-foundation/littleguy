@@ -34,6 +34,10 @@ use crate::wake::Wake;
 /// What a reload needs that the config does not hold, and the config that
 /// runs.
 pub(super) struct Kit {
+    /// The mirror of the catalog tools. It keeps the reconciles of the
+    /// loads in order (ADR `catalogs-search-by-meaning`).
+    #[cfg(all(feature = "catalog", feature = "aletheia"))]
+    pub(super) tool_mirror: crate::mirror::ToolMirror,
     /// The database path of the owner. Its folder holds the other files of
     /// the owner, such as `memory.db` and the workspace.
     pub(super) db: PathBuf,
@@ -115,6 +119,10 @@ pub(super) struct Kit {
     /// mutant gate read them.
     #[cfg(feature = "mutants")]
     pub(super) projects: Option<Arc<crate::projects::Projects>>,
+    /// The project tools of the last assembly, when a project has a
+    /// project Sprite. The guard gives them `run_code` with `project`.
+    #[cfg(feature = "project-sprite")]
+    pub(super) sprite_projects: Option<Arc<crate::projects::Projects>>,
     /// The link to the mutant runner (ADR `a-test-proves-its-kills`).
     #[cfg(feature = "mutants")]
     pub(super) mutants: crate::mutants::Link,
@@ -211,6 +219,10 @@ pub(super) struct Kit {
     /// Whether the conversation holds untrusted input, for `approve =
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,
+    /// The tools of the last assembly, as the harness got them. A test
+    /// reads what each one declares (issue #474).
+    #[cfg(test)]
+    pub(super) tools: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
     /// Who watches each run: the camel runs that may only read (ADR 0054),
     /// and the runs of the ops of a person (ADR
     /// `a-tick-writes-its-workspace`). It lives across reloads.
@@ -219,6 +231,14 @@ pub(super) struct Kit {
     /// so a reload keeps it.
     #[cfg(feature = "self-debug")]
     pub(super) boot: crate::config_view::Boot,
+}
+
+/// Whether `config` offers `discover_skills`. Skills reach the assistant
+/// only through the refine overlay, so the skill catalog needs a
+/// `[refine]` section (ADR `skills-behind-a-catalog`).
+#[cfg(feature = "skill-catalog")]
+fn skill_catalog_on(config: &Config) -> bool {
+    config.skills.catalog_on() && config.refine.is_some()
 }
 
 /// The parts of the daemon that a config shapes.
@@ -337,7 +357,13 @@ impl Kit {
             config.editor.is_some_and(|editor| editor.run),
         ));
         #[cfg(feature = "skill-catalog")]
-        let tools = tools.with(self.skill_catalog_tool(config));
+        let tools = {
+            #[cfg(feature = "aletheia")]
+            let meaning = self.skill_meaning(config)?;
+            #[cfg(not(feature = "aletheia"))]
+            let meaning = None;
+            tools.with(self.skill_catalog_tool(config, meaning))
+        };
         // The writer of task skills lists every other tool (ADR
         // `a-metaskill-writes-the-skill`).
         #[cfg(feature = "skills")]
@@ -360,10 +386,78 @@ impl Kit {
     /// `load_skill` only with a skill, and the skill lens shows
     /// `discover_skills` only beside it. So the first skill adds both tools
     /// once, and each later skill that is not core changes no tool.
+    /// With `meaning`, it ranks by the meaning too.
     #[cfg(feature = "skill-catalog")]
-    fn skill_catalog_tool(&self, config: &Config) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
-        (config.skills.catalog_on() && config.refine.is_some())
-            .then(|| crate::skill_catalog::tool(&self.skills_dir))
+    fn skill_catalog_tool(
+        &self,
+        config: &Config,
+        meaning: Option<crate::discover::ByMeaning>,
+    ) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
+        skill_catalog_on(config).then(|| crate::skill_catalog::tool(&self.skills_dir, meaning))
+    }
+
+    /// The meaning search of `discover_skills` over the mirror of the
+    /// skills, when memory is on and the AletheiaDB store is open (ADR
+    /// `catalogs-search-by-meaning`). Each search first brings the skills
+    /// of the mirror level with the folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the memory store does not open.
+    #[cfg(all(feature = "skill-catalog", feature = "aletheia"))]
+    fn skill_meaning(&mut self, config: &Config) -> Result<Option<crate::discover::ByMeaning>> {
+        let Some(aletheia) = self
+            .meaning_store(config)
+            .filter(|_| skill_catalog_on(config))
+        else {
+            return Ok(None);
+        };
+        let owner = config.owner.as_str();
+        let refresh = crate::mirror::KnowledgeMirror::new(&aletheia, &self.stores()?, owner)
+            .with_skills(&self.skills_dir)
+            .skills_only();
+        let search = crate::mirror::MirrorSearch::new(
+            &aletheia,
+            littleguy_stores::aletheia::Mirrored::Skill,
+            crate::mirror::skills_scope(owner),
+            Some(Arc::new(refresh)),
+        );
+        Ok(Some(crate::discover::ByMeaning::new(Arc::new(search))))
+    }
+
+    /// The AletheiaDB store of a discover search, when memory is on and
+    /// the store is open and up.
+    #[cfg(all(
+        any(feature = "catalog", feature = "skill-catalog"),
+        feature = "aletheia"
+    ))]
+    fn meaning_store(
+        &self,
+        config: &Config,
+    ) -> Option<Arc<littleguy_stores::aletheia::AletheiaStores>> {
+        self.aletheia
+            .clone()
+            .filter(|_| config.memory.enabled && self.memory_down.is_none())
+    }
+
+    /// Mirrors each catalog tool of `tools` in the background, and ranks
+    /// `discover_tools` by the meaning of the mirror (ADR
+    /// `catalogs-search-by-meaning`). Nothing changes with the catalog
+    /// off, or with memory off or down.
+    #[cfg(all(feature = "catalog", feature = "aletheia"))]
+    fn search_tools_by_meaning(&self, tools: &crate::tools::Tools, config: &Config) {
+        let (Some(catalog), Some(aletheia)) = (tools.catalog(), self.meaning_store(config)) else {
+            return;
+        };
+        let owner = config.owner.as_str();
+        self.tool_mirror.mirror(&aletheia, owner, &catalog);
+        let search = crate::mirror::MirrorSearch::new(
+            &aletheia,
+            littleguy_stores::aletheia::Mirrored::Tool,
+            crate::mirror::tools_scope(owner),
+            None,
+        );
+        catalog.search_by(crate::discover::ByMeaning::new(Arc::new(search)));
     }
 
     /// The writer of task skills with `[skills] mode = "metaskill"`,
@@ -607,6 +701,19 @@ impl Kit {
     /// The projects of `config`, when it has a `[projects]` section, San
     /// Mateo calls its remote, and the token of the remote names an agent.
     #[cfg(feature = "projects")]
+    fn projects_of(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
+        let projects = self.projects_built(config);
+        #[cfg(feature = "project-sprite")]
+        {
+            self.sprite_projects = projects
+                .clone()
+                .filter(|projects| projects.config.any_sprite());
+        }
+        projects
+    }
+
+    /// The project tools of `config`, as [`Self::projects_of`] keeps them.
+    #[cfg(feature = "projects")]
     #[cfg_attr(
         not(feature = "mutants"),
         expect(
@@ -614,7 +721,7 @@ impl Kit {
             reason = "a build with the mutant gate writes the kit"
         )
     )]
-    fn projects_of(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
+    fn projects_built(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
         #[cfg(feature = "mutants")]
         {
             self.projects = None;
@@ -642,6 +749,10 @@ impl Kit {
         if projects.is_none() {
             tracing::warn!("the project tools are off: the token of the remote names no agent");
         }
+        // A project write of a run that no person watches needs the switch
+        // of its project (the route kernel of each tool).
+        let projects =
+            projects.map(|projects| projects.with_attended(Arc::clone(&self.presence.attended)));
         #[cfg(feature = "mutants")]
         return self.with_mutant_gate(config, projects);
         #[cfg(not(feature = "mutants"))]
@@ -859,17 +970,15 @@ impl Kit {
         }
     }
 
-    /// The guard of `config`: the calls that wait, kept in `stores`.
+    /// The guard of `config`: the tools and rules that make a call wait.
     fn guard(
         &self,
         config: &Config,
-        stores: Arc<SqliteStores>,
         flow: autumn_harvest_agent::flow::FlowRules,
         sandbox: Option<crate::sandbox::Runtime>,
         always: crate::guard::Always,
     ) -> crate::guard::Guard {
         crate::guard::Guard {
-            stores,
             timeout: Duration::from_secs(config.approvals.timeout_secs),
             flow,
             sandbox,
@@ -880,6 +989,8 @@ impl Kit {
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
             preapproved: Arc::clone(self.untrusted.preapproved()),
+            #[cfg(feature = "project-sprite")]
+            projects: self.sprite_projects.clone(),
         }
     }
 
@@ -913,6 +1024,9 @@ impl Kit {
         // `tools-behind-a-catalog`). The summary joins the catalog too.
         #[cfg(feature = "catalog")]
         let tools = tools.catalogued(&config.tools);
+        // A discover call finds a catalog tool by its meaning too.
+        #[cfg(all(feature = "catalog", feature = "aletheia"))]
+        self.search_tools_by_meaning(&tools, config);
         // The mark counts a call of a tool that it does not know, so it
         // learns the final list, with the summary and the meta tools.
         self.untrusted.learn(tools.all());
@@ -945,8 +1059,16 @@ impl Kit {
         let flow = config.flow.rules();
         // A tool that can ask for a connect needs the request store, even
         // when no flow rule asks (ADR `a-call-waits-for-a-connect`).
-        let asks = crate::guard::Guard::asks(&flow, tools.all(), runtime.is_some() || always.any())
-            || can_ask_for_a_connect(config);
+        // A project Sprite gives `run_code`, which the guard builds.
+        #[cfg(feature = "project-sprite")]
+        let sprite_code = self.sprite_projects.is_some();
+        #[cfg(not(feature = "project-sprite"))]
+        let sprite_code = false;
+        let asks = crate::guard::Guard::asks(
+            &flow,
+            tools.all(),
+            runtime.is_some() || always.any() || sprite_code,
+        ) || can_ask_for_a_connect(config);
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;
@@ -955,7 +1077,7 @@ impl Kit {
             .models(Arc::clone(&self.model), stores.as_ref())?;
         models.window = self.window;
         self.set_limits(config, stores.as_ref())?;
-        let delivery = config
+        let brief = config
             .brief
             .as_ref()
             .zip(stores.as_ref())
@@ -968,12 +1090,15 @@ impl Kit {
                 ))
             });
         let approvals = stores.clone().filter(|_| asks);
+        // The engine sends a notice for each call that waits, and the
+        // delivery keeps it.
+        let delivery = crate::notices::Notices::new(brief, approvals.clone());
         let calls = stores
             .clone()
             .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
         let guard = approvals
-            .clone()
-            .map(|stores| self.guard(config, stores, flow, runtime, always));
+            .is_some()
+            .then(|| self.guard(config, flow, runtime, always));
         let approver = config.approvals.approver.clone();
         warn_unreachable(approver.as_ref(), &self.services);
         refuse_left_out(config)?;
@@ -1008,13 +1133,18 @@ impl Kit {
         // `a-gate-picks-the-context`).
         #[cfg(feature = "gate")]
         let armed = arm_gate(config, &tools, &self.keys);
+        // Each tool call gets a span (ADR `opentelemetry`).
+        let tools = tools.spanned();
+        #[cfg(test)]
+        {
+            self.tools = tools.all().to_vec();
+        }
         let assistant = harness(
             config,
             &models,
             memory,
             delivery,
-            // Each tool call gets a span (ADR `opentelemetry`).
-            tools.spanned(),
+            tools,
             guard,
             crate::guard::Holds {
                 runs: self.presence.clone(),
@@ -1368,9 +1498,14 @@ impl Daemon {
         crate::memory::schedule(&mut self.rt, &config.memory)?;
         sqlite::register(&mut self.rt, Arc::new(built.harness));
         // New code can block a run in a new place, so the next tick drives.
-        // A new assistant makes the kept list name the wrong run.
+        // A new assistant makes the kept list name the wrong run. A new
+        // schedule can move the wake, so the next check reads it again.
         self.quiet = None;
         self.listed = None;
+        *self
+            .woke
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.routing = table;
         self.config_allowed = config_allowed(&config);
         // A plan that did not change keeps its arm, so a wake that went out

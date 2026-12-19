@@ -382,45 +382,58 @@ proptest! {
 }
 
 mod approvals {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
-    use crate::approvals::MAX_APPROVALS;
+    use crate::approvals::{MAX_APPROVALS, Notice};
     use crate::{SqliteStores, Verdict};
 
     fn store() -> SqliteStores {
         SqliteStores::open_in_memory().unwrap()
     }
 
+    fn notice<'a>(key: &'a str, signal: &'a str, arguments: &'a Value) -> Notice<'a> {
+        Notice {
+            key,
+            execution: "e1",
+            signal,
+            tool: "run_code",
+            arguments,
+            truncated: false,
+            reason: "ask",
+        }
+    }
+
     #[test]
-    fn a_record_is_claimed_decided_and_closed_once() {
+    fn a_notice_is_claimed_decided_and_closed_once() {
         let stores = store();
         let args = json!({"runtime": "sh", "code": "echo hi"});
+        let signal = "tool_approval:1:0:call-1";
         let id = stores
-            .record_approval("call-1", "run_code", &args, "ask")
+            .record_notice(&notice("r:e:s1", signal, &args))
             .unwrap();
-        // Unclaimed records are not open.
-        assert_eq!(stores.open_approvals().unwrap().len(), 0);
-        // A decision needs a claim.
-        assert!(!stores.set_verdict(id, Verdict::Approved).unwrap());
+        // A notice opens the record, before the daemon sees the wait.
+        let open = stores.open_approvals().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].requester, None);
 
-        let claim = stores
-            .claim_approval("tool_approval:1:0:call-1", "call-1", Some("cli"))
+        let record = stores
+            .claim_wait(signal, "e1", Some("cli"))
             .unwrap()
             .unwrap();
-        assert!(claim.fresh);
-        assert_eq!(claim.record.id, id);
-        assert_eq!(claim.record.arguments, args);
-        assert_eq!(claim.record.requester.as_deref(), Some("cli"));
+        assert_eq!(record.id, id);
+        assert_eq!(record.arguments, args);
+        assert!(!record.truncated);
+        assert_eq!(record.signal.as_deref(), Some(signal));
+        assert_eq!(record.requester.as_deref(), Some("cli"));
 
-        // A second sight of the same wait finds the same record.
+        // A second sight of the same wait keeps the first requester.
         let again = stores
-            .claim_approval("tool_approval:1:0:call-1", "call-1", Some("other"))
+            .claim_wait(signal, "e1", Some("other"))
             .unwrap()
             .unwrap();
-        assert!(!again.fresh);
-        assert_eq!(again.record.requester.as_deref(), Some("cli"));
+        assert_eq!(again.requester.as_deref(), Some("cli"));
 
-        assert_eq!(stores.open_approvals().unwrap(), vec![again.record]);
+        assert_eq!(stores.open_approvals().unwrap(), vec![again]);
         assert!(stores.set_verdict(id, Verdict::Approved).unwrap());
         assert!(!stores.set_verdict(id, Verdict::Denied).unwrap());
         assert_eq!(
@@ -432,86 +445,142 @@ mod approvals {
         assert_eq!(stores.open_approvals().unwrap().len(), 0);
         assert!(stores.approval(id).unwrap().unwrap().closed);
         assert_eq!(stores.approval(id + 1).unwrap(), None);
+        assert_eq!(stores.claim_wait(signal, "e1", None).unwrap(), None);
     }
 
     #[test]
-    fn a_wait_claims_the_newest_record_of_its_call() {
+    fn a_retried_notice_keeps_one_record() {
+        // The engine retries the notice activity, so one wait can send its
+        // notice more than once.
         let stores = store();
+        let args = json!({"code": "a"});
+        let first = stores
+            .record_notice(&notice("r:e:s", "tool_approval:0:0:c", &args))
+            .unwrap();
+        let second = stores
+            .record_notice(&notice(
+                "r:e:s",
+                "tool_approval:0:0:c",
+                &json!({"code": "b"}),
+            ))
+            .unwrap();
+        assert_eq!(first, second);
+        let open = stores.open_approvals().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].arguments, args);
+    }
+
+    #[test]
+    fn a_wait_of_a_later_op_with_the_same_signal_gets_its_own_record() {
+        // Each op starts its rounds at 0. A provider that uses one call id
+        // again gives the wait of a later op the same signal name. The
+        // notice key holds the run, so the two waits stay apart.
+        let stores = store();
+        let signal = "tool_approval:0:0:call_0";
+        let old_args = json!({"code": "old"});
         let old = stores
-            .record_approval("call-1", "run_code", &json!({"code": "old"}), "ask")
+            .record_notice(&notice("1:s1:e:sig", signal, &old_args))
             .unwrap();
-        stores
-            .claim_approval("tool_approval:1:0:call-1", "call-1", None)
-            .unwrap()
-            .unwrap();
+        stores.claim_wait(signal, "e1", None).unwrap().unwrap();
         stores.close_approval(old).unwrap();
-        // The model used the same call id in a later round.
+        let new_args = json!({"code": "new"});
         let new = stores
-            .record_approval("call-1", "run_code", &json!({"code": "new"}), "ask")
+            .record_notice(&notice("1:s2:e:sig", signal, &new_args))
             .unwrap();
-        let claim = stores
-            .claim_approval("tool_approval:2:0:call-1", "call-1", None)
-            .unwrap()
+        assert_ne!(old, new);
+        let record = stores.claim_wait(signal, "e1", None).unwrap().unwrap();
+        assert_eq!(record.id, new);
+        assert_eq!(record.arguments["code"], "new");
+        assert_eq!(stores.open_approvals().unwrap(), vec![record]);
+        assert_eq!(stores.approval(old).unwrap().unwrap().signal, None);
+    }
+
+    #[test]
+    fn a_new_notice_takes_the_signal_from_a_stale_open_record() {
+        // A crash can leave a record open after its wait ended. A later
+        // wait on the same signal must not show the stale arguments. The
+        // stale record stays open, so the daemon still sends its answer.
+        let stores = store();
+        let signal = "tool_approval:0:0:c";
+        let stale = stores
+            .record_notice(&notice("a", signal, &json!({"code": "stale"})))
             .unwrap();
-        assert_eq!(claim.record.id, new);
-        assert_eq!(claim.record.arguments["code"], "new");
+        let fresh = stores
+            .record_notice(&notice("b", signal, &json!({"code": "fresh"})))
+            .unwrap();
+        let record = stores.claim_wait(signal, "e1", None).unwrap().unwrap();
+        assert_eq!(record.id, fresh);
+        let old = stores.approval(stale).unwrap().unwrap();
+        assert!(!old.closed);
+        assert_eq!(old.signal, None);
+        assert_eq!(stores.open_approvals().unwrap().len(), 1);
+        assert_eq!(stores.unclosed_approvals().unwrap().len(), 2);
+        // Nobody can decide a record with no wait.
+        assert!(!stores.set_verdict(stale, Verdict::Approved).unwrap());
+    }
+
+    #[test]
+    fn a_wait_finds_only_a_record_of_its_own_run() {
+        // Each op is its own run. A record of an earlier run must not stand
+        // in for a wait of a later run on the same signal.
+        let stores = store();
+        let signal = "tool_approval:0:0:call_1";
+        let id = stores
+            .record_notice(&notice("k", signal, &json!({"code": "a"})))
+            .unwrap();
+        assert_eq!(stores.claim_wait(signal, "e2", Some("cli")).unwrap(), None);
+        let record = stores.claim_wait(signal, "e1", None).unwrap().unwrap();
+        assert_eq!(record.id, id);
+        assert_eq!(record.execution.as_deref(), Some("e1"));
+        assert_eq!(record.requester, None, "the other run set no requester");
+    }
+
+    #[test]
+    fn cut_arguments_stay_marked() {
+        let stores = store();
+        let args = json!("{\"code\": \"ec");
+        let id = stores
+            .record_notice(&Notice {
+                truncated: true,
+                ..notice("k", "tool_approval:0:0:c", &args)
+            })
+            .unwrap();
+        let record = stores.approval(id).unwrap().unwrap();
+        assert!(record.truncated);
+        assert_eq!(record.arguments, args);
+    }
+
+    #[test]
+    fn a_wait_with_no_notice_finds_no_record() {
+        let stores = store();
         assert_eq!(
             stores
-                .claim_approval("tool_approval:3:0:other", "other", None)
+                .claim_wait("tool_approval:3:0:other", "e1", None)
                 .unwrap(),
             None
         );
     }
 
     #[test]
-    fn a_wait_of_a_later_op_with_the_same_signal_claims_its_own_record() {
-        // Each op starts its rounds at 0. A provider that uses one call
-        // id again gives the wait of a later op the same signal name.
-        let stores = store();
-        let signal = "tool_approval:0:0:call_0";
-        let old = stores
-            .record_approval("call_0", "run_code", &json!({"code": "old"}), "ask")
-            .unwrap();
-        stores
-            .claim_approval(signal, "call_0", None)
-            .unwrap()
-            .unwrap();
-        stores.close_approval(old).unwrap();
-        let new = stores
-            .record_approval("call_0", "run_code", &json!({"code": "new"}), "ask")
-            .unwrap();
-        let claim = stores
-            .claim_approval(signal, "call_0", None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(claim.record.id, new);
-        assert!(claim.fresh);
-        assert_eq!(claim.record.arguments["code"], "new");
-        assert_eq!(stores.open_approvals().unwrap(), vec![claim.record]);
-    }
-
-    #[test]
     fn old_closed_records_are_dropped() {
         let stores = store();
+        let args = json!({});
         let first = stores
-            .record_approval("c", "run_code", &json!({}), "ask")
-            .unwrap();
-        stores
-            .claim_approval("tool_approval:0:0:c", "c", None)
-            .unwrap()
+            .record_notice(&notice("first", "tool_approval:0:0:c", &args))
             .unwrap();
         // An open record stays, however old.
-        for _ in 0..MAX_APPROVALS {
-            stores
-                .record_approval("x", "run_code", &json!({}), "ask")
+        for n in 0..MAX_APPROVALS {
+            let id = stores
+                .record_notice(&notice(&format!("k{n}"), &format!("s{n}"), &args))
                 .unwrap();
+            stores.close_approval(id).unwrap();
         }
         assert!(stores.approval(first).unwrap().is_some());
         stores.close_approval(first).unwrap();
         stores
-            .record_approval("x", "run_code", &json!({}), "ask")
+            .record_notice(&notice("last", "s-last", &args))
             .unwrap();
-        // The closed record and the oldest unclaimed one are gone.
+        // The closed record and the oldest closed one after it are gone.
         assert!(stores.approval(first).unwrap().is_none());
         assert!(stores.approval(first + 1).unwrap().is_none());
         assert!(stores.approval(first + 2).unwrap().is_some());
@@ -529,9 +598,57 @@ mod approvals {
         }
         let stores = SqliteStores::open(&path).unwrap();
         let id = stores
-            .record_approval("c", "run_code", &json!({"a": 1}), "ask")
+            .record_notice(&notice("k", "s", &json!({"a": 1})))
             .unwrap();
         assert_eq!(stores.approval(id).unwrap().unwrap().tool, "run_code");
+    }
+
+    #[test]
+    fn a_version_33_file_drops_the_records_that_no_wait_claimed() {
+        // Up to version 33 the policy recorded each call before its wait,
+        // keyed by the call id. A record that no wait claimed has no
+        // signal, so nobody can decide it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE approvals (
+                    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                    call_id   TEXT NOT NULL,
+                    tool      TEXT NOT NULL,
+                    arguments TEXT NOT NULL,
+                    reason    TEXT NOT NULL,
+                    signal    TEXT UNIQUE,
+                    requester TEXT,
+                    verdict   TEXT,
+                    closed    INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO approvals (call_id, tool, arguments, reason, signal, requester)
+                    VALUES ('c1', 'run_code', '{\"a\":1}', 'ask', 'tool_approval:0:0:c1', 'cli');
+                INSERT INTO approvals (call_id, tool, arguments, reason)
+                    VALUES ('c2', 'run_code', '{}', 'ask');",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 33).unwrap();
+        }
+        let stores = SqliteStores::open(&path).unwrap();
+        let open = stores.open_approvals().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, 1);
+        assert_eq!(open[0].requester.as_deref(), Some("cli"));
+        assert!(stores.approval(2).unwrap().is_none());
+        // The claimed wait still resolves by its signal.
+        let record = stores
+            .claim_wait("tool_approval:0:0:c1", "any", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.arguments, json!({"a": 1}));
+        // A new notice saves with no call id.
+        let id = stores
+            .record_notice(&notice("k", "tool_approval:1:0:c3", &json!({})))
+            .unwrap();
+        assert!(id > 1);
     }
 }
 
@@ -649,7 +766,15 @@ mod shared {
             now(stores.apply(&scope(), add("Mark drinks tea"), &EditKey::new("k1"))).unwrap();
             stores.mark_sent("brief:1").unwrap();
             stores
-                .record_approval("c", "run_code", &json!({"a": 1}), "ask")
+                .record_notice(&crate::approvals::Notice {
+                    key: "k",
+                    execution: "e1",
+                    signal: "tool_approval:0:0:c",
+                    tool: "run_code",
+                    arguments: &json!({"a": 1}),
+                    truncated: false,
+                    reason: "ask",
+                })
                 .unwrap();
         }
         let path = dir.path().join("mark.db");

@@ -510,6 +510,11 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         days: Option<u32>,
     },
+    /// The reversibility counters of the assistant: each tool call that ran
+    /// in shadow, and what the gate of `enforce` would have asked or denied
+    /// (ADR `write-reversibility-in-shadow`). It changes nothing. Only the
+    /// owner may.
+    Reversibility,
     /// The pages that `web_fetch` read in the last `days` days, host by
     /// host, and whether the thin ones call for a browser (ADR
     /// `the-owner-sees-what-the-assistant-reads`). It changes nothing.
@@ -2489,6 +2494,15 @@ pub enum Response {
         /// The skills and their standing.
         shelf: littleguy_core::shelf::Shelf,
     },
+    /// The reversibility mode and counters of the assistant.
+    Reversibility {
+        /// The mode of the config: `off` or `shadow`.
+        mode: String,
+        /// The counters of this life of the assistant. `None` until the
+        /// first op in shadow ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counters: Option<Box<autumn_harvest_agent::reversibility::RevCounters>>,
+    },
     /// The pages that `web_fetch` read in a window, host by host.
     Sources {
         /// The time of the read, in epoch milliseconds.
@@ -3565,6 +3579,30 @@ mod tests {
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("more"), "a whole list leaves the flag out");
         assert!(!line.contains("live"), "a past conversation leaves it out");
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_reversibility_request_and_answer_round_trip() {
+        let request = Request::Reversibility;
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"reversibility"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Reversibility {
+            mode: String::from("off"),
+            counters: None,
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("counters"), "no counters leave them out");
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+        let mut counters = autumn_harvest_agent::reversibility::RevCounters::default();
+        counters.would_ask.write_irreversible = 2;
+        counters.shadow_starts = 1;
+        let answer = Response::Reversibility {
+            mode: String::from("shadow"),
+            counters: Some(Box::new(counters)),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

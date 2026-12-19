@@ -261,10 +261,8 @@ impl Steady {
     fn steadied(&self, request: &ChatRequest) -> Option<ChatRequest> {
         let at = self.plan(&request.messages).cut?;
         let messages = cut(&request.messages, at);
-        (messages != request.messages).then(|| ChatRequest {
-            messages,
-            ..request.clone()
-        })
+        (messages != request.messages)
+            .then(|| crate::request_parts::with_messages(request, messages))
     }
 }
 

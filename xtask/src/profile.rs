@@ -400,12 +400,21 @@ const TICK_FN: &str = "<lg::daemon::Daemon>::tick::{closure#0} ";
 const OP_FN: &str = "<lg::daemon::Daemon>::handle::{closure#0} ";
 
 /// The work of one op, each with its label: the two reads of the
-/// committed state, and the memory work. The read of the stored
-/// log runs on a blocking thread, so it is not inside the append. The
-/// append is async, and callgrind counts each poll as a call, so the
+/// committed state, the model stack and the memory work. The read of the
+/// stored log runs on a blocking thread, so it is not inside the append.
+/// The append is async, and callgrind counts each poll as a call, so the
 /// summary divides its cost by the ops.
-const PER_OP: [(&str, &str); 3] = [
+///
+/// The model stack is the chain of wrappers that the daemon puts around
+/// the model. The engine calls the outermost one, the fact pass of a
+/// default build. Its cost holds each rewrite of the request and the
+/// answer of the offline model at the end.
+const PER_OP: [(&str, &str); 4] = [
     ("state read", "<lg::daemon::Daemon>::op_state::{closure#0} "),
+    (
+        "model stack",
+        "<lg::facts::PassModel as autumn_harvest_agent::model::AgentModel>::chat_stream::{closure#0} ",
+    ),
     (
         "episode append",
         "<littleguy_stores::aletheia::AletheiaStores as autumn_harvest_agent::episode::EpisodeStore>::append::{closure#0} ",
@@ -415,6 +424,14 @@ const PER_OP: [(&str, &str); 3] = [
         "littleguy_stores::aletheia::read_log::<autumn_plugin_aletheiadb::tx::ReadTx> ",
     ),
 ];
+
+/// The work of one tick, each with its label: the read of the next wake
+/// of the runtime. An idle tick reads it to learn whether a wake fell
+/// due. The summary divides its cost by the ticks.
+const PER_TICK: [(&str, &str); 1] = [(
+    "wake read",
+    "<autumn_harvest_sqlite::runtime::SqliteRuntime>::next_wake_since ",
+)];
 
 /// The inclusive cost and the call count of the function `name` in a
 /// `callgrind_annotate --inclusive=yes --tree=caller` summary.
@@ -488,6 +505,11 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
                     "tick: {calls} calls, {} instructions each",
                     cost / calls
                 );
+                for (label, name) in PER_TICK {
+                    if let Some((cost, _)) = per_call(&tree, name) {
+                        let _ = writeln!(head, "{label}: {} instructions per tick", cost / calls);
+                    }
+                }
             }
             if let Some((cost, ops)) = per_call(&tree, OP_FN) {
                 let _ = writeln!(head, "op: {ops} calls, {} instructions each", cost / ops);

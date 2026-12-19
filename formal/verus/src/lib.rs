@@ -6,6 +6,7 @@
 
 use vstd::prelude::*;
 
+pub mod acp_load;
 pub mod addr;
 pub mod ahead;
 pub mod answer_retry;
@@ -39,6 +40,7 @@ pub mod lately;
 pub mod latency;
 pub mod list_marker;
 pub mod memory_room;
+pub mod news_trim;
 pub mod note_name;
 pub mod op_plan;
 pub mod pairing;
@@ -56,8 +58,10 @@ pub mod rhythm;
 pub mod route;
 pub mod run_key;
 pub mod scope_rebuild;
+pub mod shadow_load;
 pub mod shelf;
 pub mod script_name;
+pub mod project_sprite;
 pub mod prompt_gate;
 pub mod skill_chain;
 pub mod metaskill_gate;
@@ -69,6 +73,7 @@ pub mod sprite_hold;
 pub mod tag_end;
 pub mod tenant_name;
 pub mod tick_calls;
+pub mod tick_model;
 pub mod unread;
 pub mod vet_verdict;
 

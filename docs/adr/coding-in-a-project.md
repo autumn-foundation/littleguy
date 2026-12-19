@@ -8,8 +8,10 @@ they should be able to start pulling repos down, and start coding, but
 rust will be a problem, and that is super concentrated to MY usecase."
 Mark chose to build it, engine first. The project tools are built (see
 the amendment at the end). `run_code` in a project, `project_fetch` and
-the toolchains wait for the engine release with read-write folders
-(autumn-harvest issue #2952). zerg ADR `repos-through-zerg` is the other
+the toolchains needed the engine release with read-write folders
+(autumn-harvest issue #2952). Engine 0.12, which littleguy uses, has it.
+`run_code` in a project runs on its project Sprite (ADR
+`a-project-runs-on-its-own-sprite`). zerg ADR `repos-through-zerg` is the other
 half.
 
 ## Context

@@ -68,7 +68,8 @@ impl Merge {
 /// `chat_relay` builds the relay client and its hooks.
 /// `google` needs the San Mateo connections. `sandbox`, `scripts` and `jobs` start a backend,
 /// `mcp` starts the servers, `durability` opens the tenant database, and
-/// `telemetry` starts the exporters.
+/// `telemetry` starts the exporters. `reversibility` sets the ceiling of
+/// the worker, which the engine reads only at start.
 ///
 /// Two keys wait inside a live section: `[skills.vet] model` and
 /// `[research] judge`. Each one names a side model, and the daemon builds
@@ -114,7 +115,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     live!(approvals, flow);
     keep!(mcp);
     live!(refine, council, runs);
-    keep!(ui, hooks, chat_relay, durability, telemetry);
+    keep!(ui, hooks, chat_relay, durability, telemetry, reversibility);
     Merge {
         config: next,
         applied,
@@ -161,6 +162,7 @@ pub const RESTART_SECTIONS: &[&str] = &[
     "chat_relay",
     "durability",
     "telemetry",
+    "reversibility",
 ];
 
 /// The text of the config that runs after a reload.
@@ -436,6 +438,16 @@ mod tests {
         assert_eq!(merge.applied, ["skills"]);
         assert_eq!(merge.restart, [] as [&str; 0]);
         assert!(!merge.config.skills.vet.on);
+    }
+
+    #[test]
+    fn a_new_reversibility_mode_waits_for_a_restart() {
+        let current = parse("");
+        let next = parse("[reversibility]\nmode = \"shadow\"\n");
+        let merge = merge(&current, next);
+        assert_eq!(merge.applied, [] as [&str; 0]);
+        assert_eq!(merge.restart, ["reversibility"]);
+        assert_eq!(merge.config.reversibility, None);
     }
 
     #[test]

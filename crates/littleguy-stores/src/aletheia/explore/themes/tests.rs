@@ -115,7 +115,8 @@ async fn themes_never_shows_another_scope_or_an_ended_version() {
         )
         .await
         .unwrap();
-    // Another owner holds the same words and a topic of its own.
+    // A scope that the call does not ask holds the same words and a topic
+    // of its own.
     let ruth = MemoryScope::new("agent:assistant/ruth");
     facts_in(&store, &ruth, &BIKE).await;
     facts_in(&store, &ruth, &["Ruth sails a small boat on the lake"]).await;

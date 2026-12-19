@@ -6,9 +6,10 @@ Accepted, 2026-12-09. Mark, after a Coding agent measured its sandbox:
 "those limits are practically useless. We need the idea of background
 work. It starts a cargo build, and then waits for it to stop."
 
-It builds on [ADR: Coding in a project](coding-in-a-project.md). A job
-runs in a project once the engine release with read-write folders
-(autumn-harvest #2952) reaches littleguy.
+It builds on [ADR: Coding in a project](coding-in-a-project.md). Engine
+0.12, which littleguy uses, binds folders read-write (autumn-harvest
+#2952). `run_code` in a project runs on its project Sprite (ADR
+`a-project-runs-on-its-own-sprite`).
 
 ## Context
 
@@ -143,7 +144,8 @@ sequenceDiagram
 - An agent can run a build or a test suite for an hour, and stay
   responsive while it runs.
 - The owner bounds each job, and the number of jobs, in the config.
-- A build in a project needs the engine release with read-write folders.
-  Until then, a job works on the code and files that it is given and the
-  copied workspace.
+- A job works on the code and files that it is given and the copied
+  workspace. To build in a project, the model calls `run_code` with the
+  project, which runs on its project Sprite (ADR
+  `a-project-runs-on-its-own-sprite`).
 - A live output tail and jobs that survive a restart stay open.

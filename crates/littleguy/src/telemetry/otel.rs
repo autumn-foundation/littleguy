@@ -363,9 +363,9 @@ pub fn start(
 /// A blocking HTTP client for the exporters. They export from threads of
 /// their own, with no Tokio runtime. A blocking client must not build on a
 /// runtime thread, so it builds on a thread of its own.
-fn blocking_client() -> Result<reqwest_otlp::blocking::Client> {
+fn blocking_client() -> Result<reqwest_13::blocking::Client> {
     std::thread::spawn(|| {
-        reqwest_otlp::blocking::Client::builder()
+        reqwest_13::blocking::Client::builder()
             .timeout(EXPORT_TIMEOUT)
             .build()
     })

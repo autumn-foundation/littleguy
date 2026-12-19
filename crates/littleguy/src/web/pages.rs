@@ -35,6 +35,8 @@ mod find;
 #[cfg(feature = "lately")]
 mod lately;
 mod metaskill;
+#[cfg(feature = "reversibility")]
+mod reversibility;
 #[cfg(feature = "rhythm")]
 mod rhythm;
 mod scripts;
@@ -139,6 +141,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(rhythm_routes())
     .chain(brief_wait_routes())
     .chain(shelf_routes())
+    .chain(reversibility_routes())
     .chain(sources_routes())
     .collect()
 }
@@ -219,6 +222,19 @@ fn shelf_routes() -> Vec<autumn_web::Route> {
 /// No Shelf page in a build without the shelf.
 #[cfg(not(feature = "shelf"))]
 const fn shelf_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Reversibility page (ADR
+/// `write-reversibility-in-shadow`).
+#[cfg(feature = "reversibility")]
+fn reversibility_routes() -> Vec<autumn_web::Route> {
+    routes![reversibility::reversibility_page]
+}
+
+/// No Reversibility page in a build without reversibility.
+#[cfg(not(feature = "reversibility"))]
+const fn reversibility_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -622,6 +638,16 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
                         a href="/sources" { "What the assistant reads on the web" }
                         ": each host that web_fetch read, the pages that came back thin, \
                          and whether a browser would help."
+                    }
+                }
+            }
+            @if cfg!(feature = "reversibility") {
+                section {
+                    h2 { "Reversibility" }
+                    p {
+                        a href="/reversibility" { "What enforce would stop" }
+                        ": each tool call by its class, and the calls that a stricter gate \
+                         would have asked or denied, counted in shadow."
                     }
                 }
             }

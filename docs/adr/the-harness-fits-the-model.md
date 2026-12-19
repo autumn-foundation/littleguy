@@ -47,8 +47,8 @@ littleguy today:
 - An op has no plan of its own. Goals and ideas (ADR 0020) live across
   days. `save_progress` notes exist only at a context reset.
 - A project op has `project_read`, `project_edit` and the other project
-  tools, and `run_code` in the checkout once autumn-harvest issue #2952
-  ships. No setting hides the typed tools.
+  tools, and `run_code` in the checkout on a project Sprite (ADR
+  `a-project-runs-on-its-own-sprite`). No setting hides the typed tools.
 - `lg run` runs one Harbor task and writes an ATIF trajectory with the
   cost of each call (ADR `one-task-from-the-command-line`, ADR
   `a-trajectory-for-each-op`). So littleguy can run the paper's matched
@@ -76,8 +76,11 @@ littleguy today:
   default) or `shell`. `shell` hides `project_read` and `project_edit`
   and leaves `run_code` with the checkout as its work folder. Git, the
   branch and the PR tools stay, because they go through the proxy of
-  zerg. `shell` needs `run_code` in a project, so the config refuses it
-  until autumn-harvest issue #2952 is in the engine that littleguy uses.
+  zerg. `shell` needs `run_code` in each checkout. `run_code` reaches a
+  checkout only on a project Sprite, so the config takes `shell` only
+  when each project has `sprite = true`. Engine 0.12 binds folders
+  read-write (autumn-harvest #2952), but lg binds no local checkout into
+  `run_code`. Mark chose this on 2026-12-17.
 - **The defaults come from a measurement.** A new xtask command,
   `cargo xtask harness-ablation`, runs a matched comparison:
   - It takes a task set of Harbor, one model and two configs that differ

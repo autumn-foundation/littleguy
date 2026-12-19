@@ -38,16 +38,19 @@ fn passes(daemon: &Daemon) -> Vec<String> {
         .collect()
 }
 
-/// The time of the next slot of the nightly pass.
-fn next_slot(daemon: &Daemon) -> Timestamp {
-    daemon
+/// The time of the next slot of the nightly pass, and the jitter of its
+/// schedule. The engine fires a slot up to the jitter after it, at an
+/// offset that depends on the date of the slot.
+fn next_slot(daemon: &Daemon) -> (Timestamp, jiff::SignedDuration) {
+    let schedule = daemon
         .rt
         .list_schedules()
         .unwrap()
         .into_iter()
         .find(|schedule| schedule.workflow_name == CONSOLIDATE_ALL_WORKFLOW_NAME)
-        .and_then(|schedule| schedule.next_run_at)
-        .unwrap()
+        .unwrap();
+    let jitter = jiff::SignedDuration::try_from(schedule.jitter).unwrap();
+    (schedule.next_run_at.unwrap(), jitter)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -55,8 +58,9 @@ async fn a_tick_fires_the_nightly_pass_at_its_slot_and_not_before() {
     let dir = tempfile::tempdir().unwrap();
     let clock = HandClock::at("2026-11-14T12:00:00Z");
     let mut daemon = chatted(dir.path(), &clock).await;
-    let slot = next_slot(&daemon);
+    let (slot, jitter) = next_slot(&daemon);
 
+    // The jitter only delays a fire, so a tick before the slot fires none.
     clock.set(&(slot - jiff::SignedDuration::from_secs(1)).to_string());
     daemon.tick().await.unwrap();
     assert_eq!(
@@ -65,7 +69,8 @@ async fn a_tick_fires_the_nightly_pass_at_its_slot_and_not_before() {
         "no pass before the slot"
     );
 
-    clock.set(&(slot + jiff::SignedDuration::from_secs(1)).to_string());
+    // Past the slot and its whole jitter, the pass fires on any date.
+    clock.set(&(slot + jitter + jiff::SignedDuration::from_secs(1)).to_string());
     daemon.tick().await.unwrap();
     assert_eq!(passes(&daemon).len(), 1, "one pass at the slot");
 }
@@ -325,4 +330,103 @@ async fn a_reload_drops_the_kept_list() {
     let lists = daemon.idle_lists;
     assert!(matches!(daemon.poll_plan().unwrap(), Poll::Idle(Some(_))));
     assert_eq!(daemon.idle_lists, lists + 1, "the next check lists again");
+}
+
+/// How many times the daemon read the wake of the runtime.
+fn wake_reads(daemon: &Daemon) -> u64 {
+    daemon.wake_reads.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quiet_tick_reads_the_wake_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    // The first tick commits after its drive, so the second tick drives
+    // once more. The third tick reads the wake since that drive. From
+    // then on nothing commits.
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    let _ = daemon.next_wake_ms();
+    let reads = wake_reads(&daemon);
+    // Nothing commits and nothing falls due, so the wake is the wake of
+    // the last read, in the tick and in the view alike.
+    for second in 1..=3 {
+        clock.set(&format!("2026-11-14T12:00:0{second}Z"));
+        daemon.tick().await.unwrap();
+        let kept = daemon.next_wake_ms();
+        assert_eq!(
+            kept,
+            daemon.rt.next_wake_at().unwrap(),
+            "the kept wake is the wake"
+        );
+    }
+    assert_eq!(wake_reads(&daemon), reads, "a quiet tick reads no wake");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_of_another_connection_reads_the_wake_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    let reads = wake_reads(&daemon);
+    let other = rusqlite::Connection::open(dir.path().join("lg.db")).unwrap();
+    other
+        .execute_batch("CREATE TABLE elsewhere (n INTEGER); INSERT INTO elsewhere VALUES (1);")
+        .unwrap();
+    assert!(matches!(daemon.poll_plan().unwrap(), Poll::Idle(Some(_))));
+    assert_eq!(
+        wake_reads(&daemon),
+        reads + 1,
+        "a commit reads the wake again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_wake_that_falls_due_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    let wake = daemon.next_wake_ms().unwrap();
+    assert!(matches!(daemon.poll_plan().unwrap(), Poll::Idle(Some(_))));
+    // At the kept wake the check reads again, and finds the wake due.
+    let reads = wake_reads(&daemon);
+    clock.set(&Timestamp::from_millisecond(wake).unwrap().to_string());
+    assert_eq!(daemon.poll_plan().unwrap(), Poll::Needed);
+    assert_eq!(wake_reads(&daemon), reads + 1, "a due wake reads again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_drive_reads_the_wake_since_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let mut daemon = chatted(dir.path(), &clock).await;
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    daemon.tick().await.unwrap();
+    assert!(
+        daemon
+            .quiet
+            .as_ref()
+            .is_some_and(|quiet| quiet.woke.is_some()),
+        "a quiet tick keeps the wake since the drive"
+    );
+    // A message commits, so the next tick drives, and the wait of that
+    // drive keeps no wake of the drive before it.
+    daemon
+        .handle_request(UID, request("r-2", "and coffee"))
+        .await;
+    daemon.tick().await.unwrap();
+    assert!(
+        daemon
+            .quiet
+            .as_ref()
+            .is_none_or(|quiet| quiet.woke.is_none()),
+        "a drive drops the kept wake"
+    );
 }

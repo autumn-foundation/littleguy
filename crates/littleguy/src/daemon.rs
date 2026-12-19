@@ -45,7 +45,6 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument as _;
 
 use crate::approvals::Requester;
-use crate::brief::BriefDelivery;
 use crate::camel::Camel;
 use crate::chats::Chats;
 #[cfg(feature = "oauth")]
@@ -499,8 +498,9 @@ fn notes_of(
 
 /// The harness of the assistant. With `memory`, the assistant keeps notes
 /// and an episode log in that store. `db` is the database that the
-/// consolidation dispatcher reads. With `brief`, the delivery sends the
-/// answer of each heartbeat tick to the owner. The daemon arms each tick.
+/// consolidation dispatcher reads. `delivery` keeps the engine notice of
+/// each call that waits, and with a brief it sends the answer of each
+/// heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
 /// approval gate. Each run that `holds` holds may only read (ADR 0054),
@@ -519,7 +519,7 @@ pub fn harness(
     config: &Config,
     models: &crate::batch::Models,
     memory: Option<(crate::memory::Stores, &Path)>,
-    brief: Option<Arc<BriefDelivery>>,
+    delivery: crate::notices::Notices,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
     holds: crate::guard::Holds,
@@ -584,13 +584,14 @@ pub fn harness(
         notes.clone(),
     ))
     .tool_output_limit(usize::MAX);
-    // The unattended calls run on the batch model, when the owner turned
-    // it on (ADR `unhurried-turns-go-by-batch`). It reads the profile of
-    // the owner too.
-    if let Some(batch) = &models.batch {
+    // The unattended calls run on the batch model or the tick model, when
+    // the owner turns one on (ADR `unhurried-turns-go-by-batch`, ADR
+    // `a-tick-runs-on-a-cheaper-model`). Each reads the profile of the
+    // owner too.
+    for (name, model) in models.named() {
         harness = harness.model_named(
-            crate::batch::BATCH_MODEL,
-            keyed(stack(Arc::clone(batch)), config, stores, notes),
+            name,
+            keyed(stack(Arc::clone(model)), config, stores, notes.clone()),
         );
     }
     let unattended = models.unattended();
@@ -643,10 +644,50 @@ pub fn harness(
         harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
         profile = crate::memory::profile(profile, &config.memory, unattended);
     }
-    if let Some(delivery) = brief {
-        harness = harness.delivery(delivery);
+    if delivery.delivers_reports() {
         profile = profile.deliver();
     }
+    if !delivery.is_empty() {
+        harness = harness.delivery(Arc::new(delivery));
+    }
+    opted_in(harness, profile, config)
+}
+
+/// `harness` with the assistant of `profile`, in the reversibility mode of
+/// `config` (ADR `write-reversibility-in-shadow`). Under `shadow`, the
+/// profile opts in and the ceiling of the worker allows it, so the engine
+/// records the class of each call and counts what `enforce` would do. No
+/// decision changes. With no section or `off`, the profile stays as it
+/// was, so an op records no new patch marker.
+#[cfg(feature = "reversibility")]
+fn opted_in(harness: AgentHarness, mut profile: AgentProfile, config: &Config) -> AgentHarness {
+    use autumn_harvest_agent::reversibility::RevMode;
+    use littleguy_core::ReversibilityMode;
+
+    let mode = config
+        .reversibility
+        .map_or(ReversibilityMode::Off, |section| section.mode);
+    if mode == ReversibilityMode::Off {
+        return harness.agent(profile);
+    }
+    match harness.clone().reversibility_ceiling(RevMode::Shadow) {
+        Ok(raised) => {
+            profile.reversibility = Some(RevMode::Shadow);
+            raised.agent(profile)
+        }
+        // The engine refuses only a mode of a newer release, never
+        // `Shadow`. So this arm keeps the assistant as it was.
+        Err(error) => {
+            tracing::warn!(%error, "the engine refused the shadow ceiling, so reversibility is off");
+            harness.agent(profile)
+        }
+    }
+}
+
+/// A build without reversibility adds the assistant as it is. A config
+/// with the section fails the start ([`crate::features::check`]).
+#[cfg(not(feature = "reversibility"))]
+fn opted_in(harness: AgentHarness, profile: AgentProfile, _config: &Config) -> AgentHarness {
     harness.agent(profile)
 }
 
@@ -1167,6 +1208,11 @@ pub struct Extras {
     /// The plan of the batch model of the unattended calls, when `[model]
     /// batch` turns it on (ADR `unhurried-turns-go-by-batch`).
     pub batch: Option<crate::batch::Plan>,
+    /// The cheaper model of the unattended calls, from `[model]
+    /// tick_name`. `None` takes the model of the assistant (ADR
+    /// `a-tick-runs-on-a-cheaper-model`).
+    #[cfg(feature = "tick-model")]
+    pub tick: Option<Arc<dyn AgentModel>>,
     /// The secrets by variable name: the sealed house keys, then the
     /// environment (ADR 0040).
     pub keys: Arc<crate::house_keys::HouseKeys>,
@@ -1331,12 +1377,20 @@ pub struct Daemon {
     /// The runs that the last idle check listed. No commit means no run
     /// started or ended, so the next check reuses them.
     listed: Option<Listed>,
+    /// The last wake read of the runtime, while no connection committed
+    /// since and it has not fallen due (ADR
+    /// `a-quiet-tick-reads-its-wake-once`). A lock holds it, so the view,
+    /// which has a shared borrow, keeps it too.
+    woke: std::sync::Mutex<Option<KeptWake>>,
     /// How many idle ticks drove the assistant. A test seam.
     #[cfg(test)]
     idle_drives: u64,
     /// How many idle checks listed the runs. A test seam.
     #[cfg(test)]
     idle_lists: u64,
+    /// How many times the daemon read the wake of the runtime. A test seam.
+    #[cfg(test)]
+    wake_reads: std::sync::atomic::AtomicU64,
 }
 
 /// The wall clock of the daemon. Tests set one clock for the daemon and its
@@ -1419,10 +1473,16 @@ impl Daemon {
         extras: Extras,
     ) -> Result<Self> {
         let (runtime, mut rt) = open_runtime(db, extras.runtime.clone())?;
+        #[cfg(feature = "tick-model")]
+        let batching = crate::batch::Batching::new(extras.batch).with_tick(extras.tick);
+        #[cfg(not(feature = "tick-model"))]
+        let batching = crate::batch::Batching::new(extras.batch);
         let services = chat_services(discord, extras.slack);
         let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
         let mut kit = reload::Kit {
+            #[cfg(all(feature = "catalog", feature = "aletheia"))]
+            tool_mirror: crate::mirror::ToolMirror::default(),
             db: db.to_path_buf(),
             runtime,
             // A side model defaults to the model of the assistant.
@@ -1445,7 +1505,7 @@ impl Daemon {
             #[cfg(feature = "skills")]
             task_op: None,
             model,
-            batching: crate::batch::Batching::new(extras.batch),
+            batching,
             sandbox: extras.sandbox,
             toolchains: extras.toolchains,
             mcp: extras.mcp,
@@ -1464,6 +1524,8 @@ impl Daemon {
             projects_dir: crate::projects::Dir::default(),
             #[cfg(feature = "mutants")]
             projects: None,
+            #[cfg(feature = "project-sprite")]
+            sprite_projects: None,
             #[cfg(feature = "mutants")]
             mutants: crate::mutants::Link::default(),
             #[cfg(feature = "scripts")]
@@ -1513,6 +1575,8 @@ impl Daemon {
             #[cfg(feature = "gate")]
             gate_waiting: None,
             untrusted: Arc::default(),
+            #[cfg(test)]
+            tools: Vec::new(),
             presence: crate::ticks::Presence::default(),
             #[cfg(feature = "self-debug")]
             boot: crate::config_view::Boot::this_process().clone(),
@@ -1583,10 +1647,13 @@ impl Daemon {
             commits,
             quiet: None,
             listed: None,
+            woke: std::sync::Mutex::new(None),
             #[cfg(test)]
             idle_drives: 0,
             #[cfg(test)]
             idle_lists: 0,
+            #[cfg(test)]
+            wake_reads: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1969,6 +2036,7 @@ impl Daemon {
                 },
             )),
             Request::History => self.history().await,
+            Request::Reversibility => self.reversibility().await,
             Request::Unread => self.unread().await,
             Request::MarkSeen { mark, shown } => self.mark_seen(&mark, shown).await,
             Request::Thread => self.thread().await,
@@ -2591,6 +2659,32 @@ impl Daemon {
             let turns = state.map_or_else(Vec::new, |state| turns(&state.transcript));
             Ok(Response::History { turns })
         }
+    }
+
+    /// The reversibility counters of the assistant, read by the loop when
+    /// the snapshot cannot give the state (ADR
+    /// `write-reversibility-in-shadow`).
+    #[cfg(feature = "reversibility")]
+    fn reversibility(&self) -> impl Future<Output = Result<Response>> + Send + 'static {
+        // The query starts now, so the future holds no borrow of the daemon.
+        let query = self.state();
+        let config = self.kit.config.clone();
+        async move {
+            let state = query.await?;
+            Ok(reversibility::answer(&config, state.as_ref()))
+        }
+    }
+
+    /// Reversibility is off in a build without it.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reversibility reads the state of the assistant"
+    )]
+    fn reversibility(&self) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("reversibility", "reversibility"),
+        }))
     }
 
     /// How many turns that the assistant sent on its own came after the
@@ -3351,9 +3445,30 @@ impl Daemon {
     /// failed read logs and gives none, so a hook still answers.
     #[must_use]
     pub fn next_wake_ms(&self) -> Option<i64> {
-        self.rt.next_wake_at().unwrap_or_else(|error| {
+        self.next_wake(self.commit_count()).unwrap_or_else(|error| {
             tracing::warn!(error = %error, "the next wake could not be read");
             None
+        })
+    }
+
+    /// The time of the next wake of the runtime, in epoch milliseconds.
+    /// `count` is the commit count that the caller read before this call.
+    /// With no commit since the kept read and no kept wake due, the kept
+    /// wake answers (ADR `a-quiet-tick-reads-its-wake-once`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read its wakes.
+    fn next_wake(&self, count: Option<i64>) -> autumn_harvest_sqlite::SqliteResult<Option<i64>> {
+        let mut kept = self
+            .woke
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        KeptWake::or_read(&mut kept, count, &self.clock, || {
+            #[cfg(test)]
+            self.wake_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.rt.next_wake_at()
         })
     }
 
@@ -3523,7 +3638,7 @@ impl Daemon {
             return Ok(Poll::Needed);
         }
         let now = (self.clock)().as_millisecond();
-        if self.rt.next_wake_at()?.is_some_and(|at| at <= now) {
+        if self.next_wake(count)?.is_some_and(|at| at <= now) {
             return Ok(Poll::Needed);
         }
         Ok(Poll::Idle(listed.run))
@@ -3577,12 +3692,19 @@ impl Daemon {
             return Ok(None);
         };
         let before = self.commit_count();
-        if let (Some(quiet), Some(before)) = (&self.quiet, before) {
+        if let (Some(quiet), Some(before)) = (&mut self.quiet, before) {
             let now = (self.clock)().as_millisecond();
-            let due = self
-                .rt
-                .next_wake_since(quiet.started)?
-                .is_some_and(|at| at <= now);
+            // The wake since the drive keeps as the wake of the check does
+            // (ADR `a-quiet-tick-reads-its-wake-once`).
+            let (rt, started) = (&self.rt, quiet.started);
+            #[cfg(test)]
+            let reads = &self.wake_reads;
+            let due = KeptWake::or_read(&mut quiet.woke, Some(before), &self.clock, || {
+                #[cfg(test)]
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                rt.next_wake_since(started)
+            })?
+            .is_some_and(|at| at <= now);
             if littleguy_core::quiet::reuses(quiet.exec == exec, quiet.count, before, due) {
                 return Ok(Some(quiet.wait.state()));
             }
@@ -3604,6 +3726,7 @@ impl Daemon {
                 count: after,
                 started,
                 wait,
+                woke: None,
             });
         }
         Ok(state)
@@ -3611,7 +3734,7 @@ impl Daemon {
 
     /// The commit count of the runtime database, or `None` when it cannot
     /// be read. A tick without a count drives.
-    fn commit_count(&mut self) -> Option<i64> {
+    fn commit_count(&self) -> Option<i64> {
         self.commits
             .count()
             .inspect_err(|error| tracing::debug!(%error, "the commit count failed"))
@@ -3741,6 +3864,58 @@ struct Quiet {
     started: i64,
     /// The wait that the drive ended in.
     wait: Wait,
+    /// The wake since the start of the drive, as the last quiet tick read
+    /// it (ADR `a-quiet-tick-reads-its-wake-once`).
+    woke: Option<KeptWake>,
+}
+
+/// A wake read of the runtime, kept with the commit count before it and
+/// the time after it (ADR `a-quiet-tick-reads-its-wake-once`).
+///
+/// With no commit, the database is the same. A later read then only drops
+/// a backoff that ended, so a wake that has not fallen due stays the
+/// wake. The kept wake answers until a commit, until it falls due, or
+/// until the clock goes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeptWake {
+    /// The commit count before the read.
+    count: i64,
+    /// The time after the read, in epoch milliseconds.
+    read: i64,
+    /// The wake that the read gave, or `None` for no wake.
+    wake: Option<i64>,
+}
+
+impl KeptWake {
+    /// The wake in `kept` when the tick may answer with it, or else the
+    /// wake that `read` gives, which `kept` then keeps. `count` is the
+    /// commit count that the caller read before this call. A count that
+    /// failed keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `read`, and keeps nothing.
+    fn or_read<E>(
+        kept: &mut Option<Self>,
+        count: Option<i64>,
+        clock: &Clock,
+        read: impl FnOnce() -> Result<Option<i64>, E>,
+    ) -> Result<Option<i64>, E> {
+        let at = clock().as_millisecond();
+        if let Some(held) = *kept
+            && !littleguy_core::quiet::rereads(Some(held.count), count, held.read, held.wake, at)
+        {
+            return Ok(held.wake);
+        }
+        *kept = None;
+        let wake = read()?;
+        *kept = count.map(|count| Self {
+            count,
+            read: clock().as_millisecond(),
+            wake,
+        });
+        Ok(wake)
+    }
 }
 
 /// A wait that an idle tick may reuse: on a signal or on a timer.
@@ -5304,6 +5479,8 @@ mod refine;
 mod reload;
 #[cfg(feature = "camel")]
 mod replies;
+#[cfg(feature = "reversibility")]
+mod reversibility;
 #[cfg(feature = "auto-approve")]
 mod review;
 #[cfg(feature = "rhythm")]
@@ -12067,12 +12244,17 @@ mod tests {
     #[cfg(feature = "mutants")]
     mod mutants;
     mod one_shot;
+    #[cfg(feature = "openai")]
+    mod openrouter;
     #[cfg(feature = "patches")]
     mod patches;
     #[cfg(feature = "camel")]
     mod replies;
+    mod reruns;
     #[cfg(feature = "research")]
     mod research;
+    #[cfg(feature = "reversibility")]
+    mod reversibility;
     #[cfg(feature = "camel-san-mateo")]
     mod routes;
     #[cfg(feature = "sandbox")]
@@ -12084,6 +12266,12 @@ mod tests {
     mod stack;
     #[cfg(feature = "skills")]
     mod task_skills;
+    #[cfg(all(
+        feature = "tick-model",
+        feature = "heartbeat",
+        any(feature = "discord", feature = "sandbox")
+    ))]
+    mod tick_model;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
 }

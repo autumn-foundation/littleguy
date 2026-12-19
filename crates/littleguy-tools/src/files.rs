@@ -102,6 +102,7 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
             |input, ctx| async move { read(&input, &ctx) },
         )
         .effect(ToolEffect::ReadOnly)
+        .idempotent()
         .uses_workspace()
         .shared(),
         FnTool::with_context(
@@ -118,7 +119,12 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
         // tick that the owner lets write the workspace is not read-only, and
         // littleguy's tick rule allows this tool there because it uses the
         // workspace.
+        // A call changes only the workspace of its run, and the engine
+        // saves that workspace after the call ends. A call that a restart
+        // starts again starts from the last saved workspace, so it lands
+        // once (issue #474).
         .effect(ToolEffect::Write)
+        .idempotent()
         .uses_workspace()
         .shared(),
         FnTool::with_context(
@@ -128,6 +134,7 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
             |_input, ctx| async move { list(&ctx) },
         )
         .effect(ToolEffect::ReadOnly)
+        .idempotent()
         .uses_workspace()
         .shared(),
         FnTool::with_context(
@@ -138,7 +145,12 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
             path_schema(None),
             |input, ctx| async move { delete(&input, &ctx) },
         )
+        // A call changes only the workspace of its run, and the engine
+        // saves that workspace after the call ends. A call that a restart
+        // starts again starts from the last saved workspace, so it lands
+        // once (issue #474).
         .effect(ToolEffect::Write)
+        .idempotent()
         .uses_workspace()
         .shared(),
     ]

@@ -49,6 +49,7 @@ pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
 pub mod permissions;
+pub mod project_sprite;
 pub mod projection;
 pub mod prompt_gate;
 pub mod quiet;
@@ -60,6 +61,7 @@ pub mod ref_clash;
 pub mod reload;
 pub mod request_size;
 pub mod resend;
+pub mod reversibility;
 pub mod rhythm;
 pub mod route;
 pub mod run_key;
@@ -78,6 +80,7 @@ pub mod tag_end;
 pub mod task_skill;
 pub mod tenant_name;
 pub mod tick_calls;
+pub mod tick_model;
 #[cfg(feature = "pq-tls")]
 pub mod tls;
 pub mod tool_args;
@@ -94,11 +97,11 @@ pub use config::{
     MemoryBackend, MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider,
     ModelReasoning, MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig,
     PlanOps, Project, ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension,
-    RemoteSanMateo, Replica, ResearchConfig, RunEnv, RunLimits, RunsConfig, S3Replica,
-    SanMateoConfig, SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles,
-    SandboxLimits, ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites,
-    Toolchain, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal,
-    san_mateo_integration, slack_sender,
+    RemoteSanMateo, Replica, ResearchConfig, ReversibilityConfig, ReversibilityMode, RunEnv,
+    RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
+    SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig,
+    SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig,
+    chat_user, discord_sender, env_name_refusal, san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};

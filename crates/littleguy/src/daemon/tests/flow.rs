@@ -100,7 +100,14 @@ async fn a_call_that_completes_the_rule_of_two_waits_then_runs_once_approved() {
     assert_eq!(entries[0].tool, "mail__count");
     let stores = daemon.approvals.clone().unwrap();
     let record = stores.approval(id).unwrap().unwrap();
-    assert_eq!(record.reason, crate::guard::FLOW_REASON);
+    // The engine notice names the labels that the call completes.
+    assert!(
+        record
+            .reason
+            .starts_with("this call completes the flow labels"),
+        "{}",
+        record.reason
+    );
 
     let answer = daemon.handle_request(UID, Request::Approve { id }).await;
     assert_eq!(reply_text(&answer), "got: 1");

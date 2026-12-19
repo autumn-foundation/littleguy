@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+use autumn_plugin_aletheiadb::aletheiadb::db::SimilarityQuery;
 use autumn_plugin_aletheiadb::aletheiadb::{PropertyMapBuilder, PropertyValue, ReadOps};
 
 use super::super::tests::store;
@@ -74,7 +75,9 @@ fn a_copy_past_its_cap_is_refused_whole() {
         matches!(error, CopyError::TooBig { len: 11, cap: 10 }),
         "{error}"
     );
-    assert_eq!(error.agent().kind(), ErrorKind::Refused);
+    let refused = error.agent("ask for less");
+    assert_eq!(refused.kind(), ErrorKind::Refused);
+    assert!(refused.to_string().contains("ask for less"), "{refused}");
     assert!(build(None, rows(10), &[], 10, soon()).is_ok());
 }
 
@@ -83,7 +86,7 @@ fn a_copy_past_its_deadline_stops_between_chunks() {
     let late = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
     let error = build(None, rows(3), &[], 10, late).unwrap_err();
     assert!(matches!(error, CopyError::Late), "{error}");
-    assert_eq!(error.agent().kind(), ErrorKind::Tool);
+    assert_eq!(error.agent("ask for less").kind(), ErrorKind::Tool);
 }
 
 #[test]
@@ -135,7 +138,7 @@ async fn each_open_of_a_store_on_disk_sweeps_the_copies_left_behind() {
     // the call.
     let rows = rows(3);
     let held = store
-        .with_copy(rows, Vec::new(), 10, |copy| Ok(copy.nodes()))
+        .with_copy(rows, Vec::new(), 10, "less", |copy| Ok(copy.nodes()))
         .await
         .unwrap();
     assert_eq!(held, 3);
@@ -150,19 +153,50 @@ async fn a_panic_on_the_copy_is_an_error_and_lets_the_next_copy_run() {
             rows(2),
             Vec::new(),
             10,
+            "less",
             |_copy| -> Result<(), aletheiadb::Error> { panic!("the engine broke") },
         )
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Tool);
     let nodes = store
-        .with_copy(rows(2), Vec::new(), 10, |copy| Ok(copy.nodes()))
+        .with_copy(rows(2), Vec::new(), 10, "less", |copy| Ok(copy.nodes()))
         .await
         .unwrap();
     assert_eq!(nodes, 2);
     let error = store
-        .with_copy(rows(3), Vec::new(), 2, |copy| Ok(copy.nodes()))
+        .with_copy(rows(3), Vec::new(), 2, "less", |copy| Ok(copy.nodes()))
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Refused);
+}
+
+#[test]
+fn an_indexed_copy_finds_the_nearest_rows_by_their_vectors() {
+    let row = |id: u64, vector: Vec<f32>| Row {
+        id,
+        label: String::from("Fact"),
+        properties: PropertyMapBuilder::new()
+            .insert(EMBEDDING, PropertyValue::from(vector))
+            .build(),
+    };
+    let rows = vec![
+        row(10, vec![1.0, 0.0]),
+        row(20, vec![0.9, 0.1]),
+        row(30, vec![0.0, 1.0]),
+    ];
+    let copy = build_with(None, rows, &[], 10, soon(), Some(2)).unwrap();
+    let at = copy.copied(10).unwrap();
+    let near: Vec<u64> = copy
+        .db()
+        .similarity_search(SimilarityQuery::from_node(at).k(1))
+        .unwrap()
+        .into_iter()
+        .filter_map(|(id, _)| copy.real(id))
+        .collect();
+    assert_eq!(near, vec![20]);
+    // A copy with no index has no similarity search.
+    let plain = build(None, vec![row(10, vec![1.0, 0.0])], &[], 10, soon()).unwrap();
+    let query = SimilarityQuery::from_node(plain.copied(10).unwrap()).k(1);
+    assert!(plain.db().similarity_search(query).is_err());
 }

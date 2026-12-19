@@ -55,9 +55,10 @@ impl<K: Eq + Hash + Clone, V: Clone> Recent<K, V> {
             .cloned()
     }
 
-    /// Drop `key`, as a lost entry. A test uses it.
-    #[cfg(test)]
-    pub fn remove(&self, key: &K) {
+    /// Drop `key`, if the map keeps it. The OpenAI model and the tests
+    /// use it.
+    #[cfg(any(test, feature = "openai"))]
+    pub fn forget(&self, key: &K) {
         let mut entries = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         entries.map.remove(key);
         entries.order.retain(|kept| kept != key);

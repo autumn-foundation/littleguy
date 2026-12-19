@@ -368,6 +368,28 @@ impl View {
         })
     }
 
+    /// The reversibility counters of the assistant (ADR
+    /// `write-reversibility-in-shadow`). `None` when the snapshot cannot
+    /// give the state, so the loop reads it.
+    #[cfg(feature = "reversibility")]
+    fn reversibility(&self) -> Option<Result<Response>> {
+        let state = self.state()?;
+        Some(state.map(|state| super::reversibility::answer(&self.config, state.as_ref())))
+    }
+
+    /// Reversibility is off in a build without it.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with reversibility reads the state of the view, which the loop may have to read"
+    )]
+    fn reversibility(&self) -> Option<Result<Response>> {
+        Some(Ok(Response::Off {
+            message: crate::features::missing("reversibility", "reversibility"),
+        }))
+    }
+
     /// The pages that `web_fetch` read in the last `days` days (ADR
     /// `the-owner-sees-what-the-assistant-reads`).
     #[cfg(feature = "sources")]
@@ -393,13 +415,16 @@ impl View {
         })
     }
 
-    /// The look-ahead list, the look-back list, the shelf or the sources,
-    /// for a request of one of them. `None` for any other request.
+    /// The look-ahead list, the look-back list, the shelf, the
+    /// reversibility counters or the sources, for a request of one of
+    /// them. `None` for any other request, and for a state that the
+    /// snapshot cannot give.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             Request::Ahead { hours } => Some(self.ahead(*hours)),
             Request::Lately { hours } => Some(self.lately(*hours)),
             Request::Shelf { days } => Some(self.shelf(*days)),
+            Request::Reversibility => self.reversibility(),
             Request::Sources { days } => Some(self.sources(*days)),
             _ => None,
         }
@@ -480,6 +505,7 @@ impl View {
             Request::Ahead { .. }
             | Request::Lately { .. }
             | Request::Shelf { .. }
+            | Request::Reversibility
             | Request::Sources { .. } => {
                 return self.looks(request);
             }

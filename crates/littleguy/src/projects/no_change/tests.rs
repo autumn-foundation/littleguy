@@ -6,7 +6,9 @@ use std::sync::Arc;
 use littleguy_stores::SqliteStores;
 use serde_json::{Value, json};
 
-use super::{DESCRIPTION, concluded, lines_of};
+#[cfg(feature = "self-debug")]
+use super::concluded;
+use super::{DESCRIPTION, lines_of};
 use crate::projects::tests::{Rig, rig_with, sh_git};
 
 fn verdict_rig() -> (Rig, Arc<SqliteStores>) {
@@ -262,6 +264,7 @@ fn lines_count_a_last_line_with_no_feed() {
     assert_eq!(lines_of(b"a\nb"), 2);
 }
 
+#[cfg(feature = "self-debug")]
 #[test]
 fn the_tick_words_name_each_standing_verdict() {
     let verdict = |subject: &str, superseded: bool| littleguy_stores::verdicts::Verdict {

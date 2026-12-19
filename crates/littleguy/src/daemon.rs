@@ -1003,24 +1003,27 @@ fn ran_with(trace: &crate::trace::TickTrace) -> String {
 
 /// The no-change verdicts that the tick of `trace` kept and did not take
 /// back, in the words of its row (ADR `no-change-is-a-pass`).
-#[cfg(feature = "self-debug")]
+#[cfg(all(feature = "self-debug", feature = "projects"))]
 fn tick_concluded(
     stores: &SqliteStores,
     trace: Option<&crate::trace::TickTrace>,
 ) -> Option<String> {
-    #[cfg(feature = "projects")]
-    return trace.and_then(|trace| match stores.verdicts_of_run(&trace.run_id) {
+    trace.and_then(|trace| match stores.verdicts_of_run(&trace.run_id) {
         Ok(verdicts) => crate::projects::no_change::concluded(&verdicts),
         Err(error) => {
             tracing::warn!(%error, "the verdicts of a tick did not read");
             None
         }
-    });
-    #[cfg(not(feature = "projects"))]
-    {
-        let _ = (stores, trace);
-        None
-    }
+    })
+}
+
+/// A build with no projects keeps no verdicts.
+#[cfg(all(feature = "self-debug", not(feature = "projects")))]
+const fn tick_concluded(
+    _stores: &SqliteStores,
+    _trace: Option<&crate::trace::TickTrace>,
+) -> Option<String> {
+    None
 }
 
 /// How a tick went, in a few words. `skipped` is the verdict of the

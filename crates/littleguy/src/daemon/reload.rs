@@ -726,13 +726,6 @@ impl Kit {
 
     /// The project tools of `config`, as [`Self::projects_of`] keeps them.
     #[cfg(feature = "projects")]
-    #[cfg_attr(
-        not(feature = "mutants"),
-        expect(
-            clippy::needless_pass_by_ref_mut,
-            reason = "a build with the mutant gate writes the kit"
-        )
-    )]
     fn projects_built(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
         #[cfg(feature = "mutants")]
         {

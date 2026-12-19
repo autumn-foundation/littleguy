@@ -285,7 +285,9 @@ pub fn shown(verdict: &Verdict) -> Value {
 
 /// The tick log words for the verdicts of one run that stand, such as
 /// `concluded: no change needed (already_fixed) for issue 412 in app`.
-/// `None` when the run kept none, or took each one back.
+/// `None` when the run kept none, or took each one back. Only the tick log
+/// reads it.
+#[cfg(feature = "self-debug")]
 #[must_use]
 pub fn concluded(verdicts: &[Verdict]) -> Option<String> {
     let standing: Vec<String> = verdicts

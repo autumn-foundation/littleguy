@@ -123,6 +123,15 @@ mod recap;
 mod refine;
 #[cfg(feature = "reflection")]
 mod reflection;
+#[cfg(any(
+    feature = "catalog",
+    feature = "masking",
+    feature = "op-plan",
+    feature = "skill-catalog",
+    feature = "skills",
+    feature = "steady-window"
+))]
+mod request_parts;
 #[cfg(feature = "research")]
 mod research;
 #[cfg(feature = "self-debug")]

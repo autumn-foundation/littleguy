@@ -136,15 +136,13 @@ pub fn shown(request: &ChatRequest, keep: &BTreeSet<String>) -> Option<ChatReque
         .iter()
         .any(|tool| tool.name == LOAD_SKILL_TOOL)
     {
-        return Some(ChatRequest {
-            tools: request
-                .tools
-                .iter()
-                .filter(|tool| tool.name != DISCOVER_SKILLS)
-                .cloned()
-                .collect(),
-            ..request.clone()
-        });
+        let tools = request
+            .tools
+            .iter()
+            .filter(|tool| tool.name != DISCOVER_SKILLS)
+            .cloned()
+            .collect();
+        return Some(crate::request_parts::with_tools(request, tools));
     }
     let mut changed = false;
     let messages: Vec<ChatMessage> = request
@@ -173,10 +171,7 @@ pub fn shown(request: &ChatRequest, keep: &BTreeSet<String>) -> Option<ChatReque
             }
         })
         .collect();
-    changed.then(|| ChatRequest {
-        messages,
-        ..request.clone()
-    })
+    changed.then(|| crate::request_parts::with_messages(request, messages))
 }
 
 /// `model` behind the skill lens: each request lists only the skills of

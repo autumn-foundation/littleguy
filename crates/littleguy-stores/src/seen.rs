@@ -118,27 +118,56 @@ impl SqliteStores {
             let mark = read_mark(tx)?;
             let kept = kept_rows(tx)?;
             let plan = plan(mark.as_ref(), &kept);
-            let held = u64::try_from(kept.len()).unwrap_or(u64::MAX);
-            let added = u64::try_from(plan.keep.len()).unwrap_or(u64::MAX);
-            for id in plan.drop {
-                tx.execute(
-                    "DELETE FROM kept_news WHERE id = ?1",
-                    params![id.cast_signed()],
-                )?;
-            }
-            for (anchor, text) in plan.keep {
-                let tail = serde_json::to_string(&anchor.tail).map_err(Failure::Json)?;
-                tx.execute(
-                    "INSERT INTO kept_news (turns, tail, text) VALUES (?1, ?2, ?3)",
-                    params![anchor.turns.cast_signed(), tail, text],
-                )?;
-            }
-            if must_trim(held, added, MAX_KEPT.cast_unsigned()) {
-                tx.execute(TRIM, params![MAX_KEPT])?;
-            }
-            Ok(())
+            apply(tx, &kept, plan)
         })
     }
+
+    /// Applies the plan of the kept news in one write, as
+    /// [`SqliteStores::settle_news`] does with no mark. `plan` gets `key`,
+    /// the seen mark and the kept rows, and nothing else decides it.
+    ///
+    /// The store keeps the key of the last keyed settle that changed
+    /// nothing, and the version of the news that it read. When the key and
+    /// the version are the same again, the plan changes nothing again. So
+    /// the settle reads no row and runs no plan. The loop settles twice in
+    /// each op, and with no tick the thread is the same both times. The
+    /// read of up to 500 rows was most of the SQL of each message
+    /// (`docs/sql-profiles/kept-news-settle-once`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn settle_news_keyed<K: PartialEq + Send + 'static>(
+        &self,
+        key: K,
+        plan: impl FnOnce(&K, Option<&SeenMark>, &[KeptNews]) -> NewsPlan,
+    ) -> Result<(), AgentError> {
+        self.settle_news(None, |mark, kept| plan(&key, mark, kept))
+    }
+}
+
+/// Drops and adds the rows of `plan`, and trims the rows to the cap when
+/// the `kept` rows and the new rows can pass it.
+fn apply(tx: &Connection, kept: &[KeptNews], plan: NewsPlan) -> Result<(), Failure> {
+    let held = u64::try_from(kept.len()).unwrap_or(u64::MAX);
+    let added = u64::try_from(plan.keep.len()).unwrap_or(u64::MAX);
+    for id in plan.drop {
+        tx.execute(
+            "DELETE FROM kept_news WHERE id = ?1",
+            params![id.cast_signed()],
+        )?;
+    }
+    for (anchor, text) in plan.keep {
+        let tail = serde_json::to_string(&anchor.tail).map_err(Failure::Json)?;
+        tx.execute(
+            "INSERT INTO kept_news (turns, tail, text) VALUES (?1, ?2, ?3)",
+            params![anchor.turns.cast_signed(), tail, text],
+        )?;
+    }
+    if must_trim(held, added, MAX_KEPT.cast_unsigned()) {
+        tx.execute(TRIM, params![MAX_KEPT])?;
+    }
+    Ok(())
 }
 
 /// Keeps `mark` as the one seen mark.

@@ -89,6 +89,22 @@ impl Attended {
         self.first.store(on, Ordering::SeqCst);
     }
 
+    /// Whether `run_id`, or the run that started it, is named as the run
+    /// of an op of a person. It takes no run in the first mode: the tick
+    /// rule named the run before the call ran.
+    #[must_use]
+    #[cfg_attr(
+        not(feature = "projects"),
+        expect(dead_code, reason = "only the project tools ask it")
+    )]
+    pub fn named(&self, run_id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|id| starts(id, run_id))
+    }
+
     /// Whether `run_id`, or the run that started it, is the run of an op of
     /// a person. In the first mode, it names the run first.
     #[must_use]
@@ -328,6 +344,14 @@ impl TickRuns {
         let mut grants = self.grants.grants(tool.name());
         grants.contained = matches!(effect, ToolEffect::ReadOnly | ToolEffect::Internal);
         grants.project = match capability {
+            // A code call that names a project runs in that project (ADR
+            // `a-project-runs-on-its-own-sprite`), so it needs its switch.
+            Capability::Code if call.arguments.get("project").is_some() => {
+                // The grant of code outside a project does not reach the
+                // project Sprite of a project that is off.
+                grants.code = false;
+                self.projects.names_one_on(&call.arguments)
+            }
             Capability::Code => self.projects.any(),
             Capability::Project | Capability::PullRequest => {
                 self.projects.names_one_on(&call.arguments)
@@ -600,6 +624,7 @@ mod tests {
             repo: String::from("acme/app"),
             base: String::from("main"),
             unattended,
+            sprite: false,
         };
         ProjectTicks::of(&littleguy_core::ProjectsConfig {
             mutants: littleguy_core::MutantsConfig::default(),
@@ -628,6 +653,10 @@ mod tests {
             ("project_edit", ToolEffect::Write),
             ("propose_branch", ToolEffect::External),
             ("project_drop", ToolEffect::Write),
+            // The writes of a project Sprite, and code that names a
+            // project (ADR `a-project-runs-on-its-own-sprite`).
+            ("project_checkpoint", ToolEffect::Write),
+            ("project_restore", ToolEffect::Write),
         ] {
             let tool = tool(name, effect, false);
             assert_eq!(
@@ -651,6 +680,23 @@ mod tests {
             decide_in(&policy, &read, "r:s1", "off").await,
             ToolDecision::Allow
         );
+        let list = tool("project_checkpoints", ToolEffect::ReadOnly, false);
+        assert_eq!(
+            decide_in(&policy, &list, "r:s1", "off").await,
+            ToolDecision::Allow
+        );
+        // Code that names a project needs that project on. Code that names
+        // none needs only one project on.
+        let code = tool("run_code", ToolEffect::External, false);
+        assert_eq!(
+            decide_in(&policy, &code, "r:s1", "on").await,
+            ToolDecision::Allow
+        );
+        assert!(matches!(
+            decide_in(&policy, &code, "r:s1", "off").await,
+            ToolDecision::Deny { .. }
+        ));
+        assert_eq!(decide(&policy, &code, "r:s1").await, ToolDecision::Allow);
     }
 
     #[tokio::test]
@@ -752,17 +798,11 @@ mod tests {
         Arc<crate::guard::Preapproved>,
         Arc<crate::guard::Colleague>,
     ) {
-        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
         let preapproved = Arc::new(crate::guard::Preapproved::default());
         let colleague = Arc::new(crate::guard::Colleague::default());
-        let gate = crate::guard::ApprovalGate::new(
-            stores,
-            code,
-            crate::guard::Always::default(),
-            &autumn_harvest_agent::flow::FlowRules::new(),
-        )
-        .with_colleague(Arc::clone(&colleague))
-        .with_preapproved(Arc::clone(&preapproved));
+        let gate = crate::guard::ApprovalGate::new(code, crate::guard::Always::default())
+            .with_colleague(Arc::clone(&colleague))
+            .with_preapproved(Arc::clone(&preapproved));
         (gate, preapproved, colleague)
     }
 

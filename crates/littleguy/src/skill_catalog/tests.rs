@@ -35,7 +35,7 @@ fn keep(names: &[&str]) -> BTreeSet<String> {
 }
 
 fn discover_definition() -> ToolDefinition {
-    tool(&SkillsDir::default()).definition()
+    tool(&SkillsDir::default(), None).definition()
 }
 
 /// The engine tool `load_skill`, as a run with skills offers it.
@@ -373,7 +373,7 @@ fn shelf() -> (tempfile::TempDir, SkillsDir) {
 #[test]
 fn discover_skills_only_reads_and_has_a_fixed_definition() {
     let (_dir, skills) = shelf();
-    let found = tool(&skills);
+    let found = tool(&skills, None);
     assert_eq!(found.name(), DISCOVER_SKILLS);
     assert_eq!(found.effect(), ToolEffect::ReadOnly);
     assert_eq!(found.labels(), Vec::<String>::new());
@@ -385,7 +385,7 @@ fn discover_skills_only_reads_and_has_a_fixed_definition() {
 #[tokio::test]
 async fn discover_skills_finds_a_skill_by_its_words() {
     let (_dir, skills) = shelf();
-    let found = tool(&skills);
+    let found = tool(&skills, None);
     let out = found
         .execute(json!({"query": "inbox"}), &ctx())
         .await
@@ -400,7 +400,7 @@ async fn discover_skills_finds_a_skill_by_its_words() {
 #[tokio::test]
 async fn discover_skills_with_no_query_lists_all_in_name_order() {
     let (_dir, skills) = shelf();
-    let found = tool(&skills);
+    let found = tool(&skills, None);
     let all = found.execute(json!({}), &ctx()).await.unwrap();
     let names: Vec<&str> = all["skills"]
         .as_array()
@@ -422,7 +422,7 @@ async fn discover_skills_with_no_query_lists_all_in_name_order() {
 
 #[tokio::test]
 async fn discover_skills_with_no_folder_finds_nothing() {
-    let found = tool(&SkillsDir::default());
+    let found = tool(&SkillsDir::default(), None);
     let out = found.execute(json!({}), &ctx()).await.unwrap();
     assert_eq!(out["skills"], json!([]));
     assert_eq!(out["catalog"], 0);
@@ -431,7 +431,7 @@ async fn discover_skills_with_no_folder_finds_nothing() {
 
 #[tokio::test]
 async fn discover_skills_refuses_a_bad_input() {
-    let found = tool(&SkillsDir::default());
+    let found = tool(&SkillsDir::default(), None);
     for input in [
         json!({"query": 3}),
         json!({"limit": 0}),
@@ -476,7 +476,10 @@ async fn discover_skills_with_no_query_lists_a_full_shelf_whole() {
     }
     let skills = SkillsDir::default();
     skills.set(Some(dir.path().to_path_buf()));
-    let out = tool(&skills).execute(json!({}), &ctx()).await.unwrap();
+    let out = tool(&skills, None)
+        .execute(json!({}), &ctx())
+        .await
+        .unwrap();
     assert_eq!(skill_names(&out).len(), full);
     assert_eq!(out["more"], 0);
 }
@@ -484,7 +487,7 @@ async fn discover_skills_with_no_query_lists_a_full_shelf_whole() {
 #[tokio::test]
 async fn discover_skills_pages_with_an_offset() {
     let (_dir, skills) = shelf();
-    let found = tool(&skills);
+    let found = tool(&skills, None);
     let first = found.execute(json!({"limit": 2}), &ctx()).await.unwrap();
     assert_eq!(skill_names(&first), ["refund", "triage-inbox"]);
     assert_eq!(first["more"], 1);
@@ -506,7 +509,7 @@ async fn discover_skills_pages_with_an_offset() {
 
 #[test]
 fn discover_skills_says_what_one_call_lists() {
-    let found = tool(&SkillsDir::default());
+    let found = tool(&SkillsDir::default(), None);
     let about = found.description();
     assert!(about.contains(&format!("up to {MAX_LIMIT}")), "{about}");
     let schema = found.input_schema();

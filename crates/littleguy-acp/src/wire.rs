@@ -76,6 +76,10 @@ pub enum Request {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// The text turns of the conversation that goes on, for a load.
+    History,
+    /// The conversations, for the one that goes on now.
+    Conversations,
 }
 
 impl Request {
@@ -252,25 +256,83 @@ pub struct ApprovalEntry {
     pub text: String,
 }
 
+/// Who wrote one turn of the conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Speaker {
+    /// A person, on any channel.
+    Person,
+    /// The assistant.
+    Assistant,
+    /// The assistant on its own: the answer of a brief or a heartbeat.
+    Unprompted,
+    /// A speaker that a newer daemon names.
+    #[serde(other)]
+    Other,
+}
+
+/// One text turn of the conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Turn {
+    /// Who wrote it.
+    pub from: Speaker,
+    /// The text.
+    pub text: String,
+}
+
+/// One conversation of a listing. The bridge reads only its id and
+/// whether it goes on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationEntry {
+    /// The id of the conversation: the place of its first turn.
+    pub id: i64,
+    /// Whether it goes on now: no new conversation followed it.
+    pub live: bool,
+}
+
 /// The response kinds that the bridge reads.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Known {
-    Reply { text: String },
-    Duplicate { last_answer: Option<String> },
-    NoAnswer { reason: String },
+    Reply {
+        text: String,
+    },
+    Duplicate {
+        last_answer: Option<String>,
+    },
+    NoAnswer {
+        reason: String,
+    },
     Dropped,
-    Waiting { approval: i64 },
-    Busy { approval: i64 },
-    Approvals { entries: Vec<ApprovalEntry> },
+    Waiting {
+        approval: i64,
+    },
+    Busy {
+        approval: i64,
+    },
+    Approvals {
+        entries: Vec<ApprovalEntry>,
+    },
     Cleared,
     Answered,
-    Stopped { stopped: bool },
-    Error { message: String },
+    Stopped {
+        stopped: bool,
+    },
+    History {
+        turns: Vec<Turn>,
+    },
+    Conversations {
+        entries: Vec<ConversationEntry>,
+        #[serde(default)]
+        partial: bool,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// The kinds of [`Known`], as the wire spells them.
-const KNOWN: [&str; 11] = [
+const KNOWN: [&str; 13] = [
     "answered",
     "stopped",
     "reply",
@@ -281,6 +343,8 @@ const KNOWN: [&str; 11] = [
     "busy",
     "approvals",
     "cleared",
+    "history",
+    "conversations",
     "error",
 ];
 
@@ -328,6 +392,19 @@ pub enum Response {
         /// Whether the op of the message ran and now stops.
         stopped: bool,
     },
+    /// The text turns of the conversation, oldest first.
+    History {
+        /// The turns.
+        turns: Vec<Turn>,
+    },
+    /// The conversations, newest first.
+    Conversations {
+        /// The conversations.
+        entries: Vec<ConversationEntry>,
+        /// Whether a purge took the runs before the oldest that the file
+        /// keeps, so the first turns of the oldest conversation are gone.
+        partial: bool,
+    },
     /// The request failed.
     Error {
         /// What went wrong.
@@ -353,6 +430,8 @@ impl From<Known> for Response {
             Known::Cleared => Self::Cleared,
             Known::Answered => Self::Answered,
             Known::Stopped { stopped } => Self::Stopped { stopped },
+            Known::History { turns } => Self::History { turns },
+            Known::Conversations { entries, partial } => Self::Conversations { entries, partial },
             Known::Error { message } => Self::Error { message },
         }
     }

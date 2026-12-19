@@ -724,6 +724,12 @@ impl Tool for EditorTool {
         }
     }
 
+    /// A read of the editor changes nothing, so a repeat changes nothing
+    /// (issue #474). An edit and a command can land twice.
+    fn idempotent(&self) -> bool {
+        self.which == Which::Read
+    }
+
     fn labels(&self) -> &[String] {
         &self.labels
     }

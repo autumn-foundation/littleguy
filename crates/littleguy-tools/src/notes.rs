@@ -224,6 +224,7 @@ pub fn search_notes_tool() -> Arc<dyn Tool> {
         |input, ctx| async move { search(&input, &ctx) },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .uses_workspace()
     .shared()
 }

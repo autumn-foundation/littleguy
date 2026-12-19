@@ -248,6 +248,7 @@ pub fn tools(
             },
         )
         .effect(ToolEffect::ReadOnly)
+        .idempotent()
         .label(labels::UNTRUSTED_INPUT)
         .shared(),
     ]
@@ -269,6 +270,62 @@ mod tests {
         let said = write.description();
         assert!(!said.contains("read-only"), "{said}");
         assert!(said.contains("write_file"), "{said}");
+    }
+
+    /// One call of `name` with `arguments` through a harness of the note
+    /// tools, wrapped as the daemon wraps them, after `earlier_starts`
+    /// starts that a restart cut short.
+    async fn call_after_starts(
+        stores: &Arc<SqliteStores>,
+        name: &str,
+        arguments: serde_json::Value,
+        earlier_starts: u32,
+    ) -> autumn_harvest_agent::ToolOutcome {
+        let harness = autumn_harvest_agent::AgentHarness::new(Arc::new(
+            littleguy_models::OfflineModel::new(),
+        ))
+        .tools(
+            tools(stores, None)
+                .into_iter()
+                .map(crate::telemetry::SpannedTool::wrap),
+        );
+        let request = serde_json::from_value(json!({
+            "run_id": "run-1",
+            "step": 0,
+            "call": {"id": "c1", "name": name, "arguments": arguments},
+        }))
+        .unwrap();
+        harness
+            .tool_call_with_starts(
+                request,
+                tokio_util::sync::CancellationToken::new(),
+                None,
+                earlier_starts,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Issue #474: a restart starts a call that was in flight again. A read
+    /// answers, and a write that can land twice is refused as unknown.
+    #[tokio::test]
+    async fn a_read_that_a_restart_starts_again_answers_and_a_write_does_not_run() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        stores.write_note("drinks", "green tea", 1).unwrap();
+        let read = call_after_starts(&stores, "read_note", json!({"name": "drinks"}), 1).await;
+        assert!(!read.is_error, "{}", read.content);
+        assert!(read.content.contains("green tea"), "{}", read.content);
+        let change = json!({"action": "write", "name": "drinks", "text": "coffee"});
+        let wrote = call_after_starts(&stores, "note", change, 1).await;
+        assert!(wrote.is_error, "{}", wrote.content);
+        assert!(
+            wrote
+                .content
+                .contains(autumn_harvest_agent::reversibility::OUTCOME_UNKNOWN),
+            "{}",
+            wrote.content
+        );
+        assert_eq!(stores.note("drinks").unwrap().unwrap().text, "green tea");
     }
 
     #[tokio::test]

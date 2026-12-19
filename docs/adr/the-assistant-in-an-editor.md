@@ -276,7 +276,8 @@ the `editor_chat` and `editor_answer` requests, the editor tools and
   settings is enough for one owner.
 - **`session/load` and `session/list`.** A past conversation cannot go on
   (`lg history` reads only). Zed would show a session that it cannot
-  continue.
+  continue. The conversation that goes on now can go on, though: ADR
+  `an-editor-thread-outlives-a-restart` adds `session/load` for it.
 
 ## Alternatives
 

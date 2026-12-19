@@ -18,9 +18,19 @@
 //! before the list. The next check lists again unless the count is known
 //! and has not moved.
 //!
+//! The wake read of the runtime gives the earliest time at which a drive
+//! has due work. The tick reads it to learn whether a wake fell due, and
+//! the view of the loop shows it. With no commit, the database is the same,
+//! and a later read only drops a backoff that ended. So a wake that has not
+//! fallen due stays the wake until a commit. The tick keeps each wake read
+//! with the commit count before it and the time after it, and reads again
+//! only after a commit, at or past the kept wake, or when the clock went
+//! back (ADR `a-quiet-tick-reads-its-wake-once`).
+//!
 //! `formal/verus/src/quiet.rs` proves that a commit, a due wake, another run
 //! or an outcome that is not a wait always leads to a drive. It also proves
-//! that the tick keeps no outcome of a drive that saw a commit. Each body
+//! that the tick keeps no outcome of a drive that saw a commit, and that a
+//! kept wake answers only before it falls due and with no commit. Each body
 //! between the mirror markers matches the proof. `verus_mirror` fails when
 //! they drift.
 
@@ -73,6 +83,44 @@ pub const fn relists(kept: Option<i64>, now: Option<i64>) -> bool {
     // mirror-end relists
 }
 
+/// Whether the tick reads the wake again, or answers with the kept one.
+///
+/// - `kept`: the commit count read before the kept wake read, if the tick
+///   kept one and the count was known.
+/// - `now`: the commit count now, if the read worked.
+/// - `read`: the time after the kept read, in epoch milliseconds.
+/// - `wake`: the kept wake, in epoch milliseconds, or `None` for no wake.
+/// - `at`: the time now, in epoch milliseconds.
+///
+/// A commit since the kept read, a count that failed, no kept read, a
+/// kept wake at or before `at`, or a clock before `read` always leads to a
+/// new read. A kept answer is never a due wake.
+#[must_use]
+pub const fn rereads(
+    kept: Option<i64>,
+    now: Option<i64>,
+    read: i64,
+    wake: Option<i64>,
+    at: i64,
+) -> bool {
+    // mirror-begin rereads
+    match kept {
+        Some(kept) => match now {
+            Some(now) => {
+                kept != now
+                    || at < read
+                    || match wake {
+                        Some(wake) => wake <= at,
+                        None => false,
+                    }
+            }
+            None => true,
+        },
+        None => true,
+    }
+    // mirror-end rereads
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,7 +162,50 @@ mod tests {
         assert!(relists(None, None));
     }
 
+    #[test]
+    fn a_quiet_wake_that_is_not_due_is_kept() {
+        assert!(!rereads(Some(7), Some(7), 1_000, Some(5_000), 1_000));
+        assert!(!rereads(Some(7), Some(7), 1_000, Some(5_000), 4_999));
+        assert!(!rereads(Some(7), Some(7), 1_000, None, 9_000));
+    }
+
+    #[test]
+    fn a_due_wake_a_commit_or_a_clock_that_went_back_reads_again() {
+        assert!(rereads(Some(7), Some(7), 1_000, Some(5_000), 5_000));
+        assert!(rereads(Some(7), Some(8), 1_000, Some(5_000), 2_000));
+        assert!(rereads(Some(7), Some(7), 1_000, Some(5_000), 999));
+        assert!(rereads(None, Some(7), 1_000, None, 2_000));
+        assert!(rereads(Some(7), None, 1_000, None, 2_000));
+    }
+
     proptest! {
+        #[test]
+        fn a_kept_wake_is_never_due(
+            kept in any::<Option<i64>>(),
+            now in any::<Option<i64>>(),
+            read in any::<i64>(),
+            wake in any::<Option<i64>>(),
+            at in any::<i64>(),
+        ) {
+            if !rereads(kept, now, read, wake, at) {
+                prop_assert!(kept.is_some() && kept == now);
+                prop_assert!(read <= at);
+                prop_assert!(wake.is_none_or(|wake| at < wake));
+            }
+        }
+
+        #[test]
+        fn any_commit_reads_the_wake_again(
+            kept in any::<i64>(),
+            now in any::<i64>(),
+            read in any::<i64>(),
+            wake in any::<Option<i64>>(),
+            at in any::<i64>(),
+        ) {
+            prop_assume!(kept != now);
+            prop_assert!(rereads(Some(kept), Some(now), read, wake, at));
+        }
+
         #[test]
         fn any_commit_lists_again(kept in any::<i64>(), now in any::<i64>()) {
             prop_assume!(kept != now);

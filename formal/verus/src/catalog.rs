@@ -1,7 +1,9 @@
 //! The catalog kernel (ADR `tools-behind-a-catalog`): which tools the lens
 //! hides, and which calls it unwraps. The skill lens keeps only core skills
 //! in the skill listing (ADR `skills-behind-a-catalog`). A discover call
-//! pages its matches with no gap and no repeat.
+//! pages its matches with no gap and no repeat. A discover call joins the
+//! words and the meaning, and the fused score keeps each match and puts
+//! each named item first (ADR `catalogs-search-by-meaning`).
 //!
 //! Each function mirrors `littleguy-core/src/catalog.rs`. The bodies
 //! between the mirror markers must match the Rust source token for token.
@@ -89,6 +91,61 @@ pub fn page(total: usize, offset: usize, limit: usize) -> (r: (usize, usize))
     };
     (start, end)
     // mirror-end page
+}
+
+// mirror: crates/littleguy-core/src/catalog.rs fused
+pub fn fused(
+    total: u64,
+    in_words: bool,
+    word_at: u64,
+    in_meaning: bool,
+    meaning_at: u64,
+    named: bool,
+) -> (r: u64)
+    requires
+        // `fuse` caps the count at `MAX_FUSED`, so no sum overflows.
+        total <= 0xFFFF_FFFF,
+    ensures
+        // A match of the words or the meaning, or a named item, scores
+        // above zero, and so stays in the discover result. Any other item
+        // scores zero.
+        r > 0 <==> (in_words || in_meaning || named),
+        // A named item scores above each item that is not named. So a
+        // model that asks for a tool by its name gets it first.
+        named ==> r > 2 * total + 2,
+        !named ==> r <= 2 * total + 2,
+        // Inside the items, each list gives one less to each later place,
+        // so an item in both lists beats an item in one list at the same
+        // place.
+        (in_words && in_meaning && !named && word_at < total && meaning_at < total)
+            ==> r == 2 * total + 2 - word_at - meaning_at,
+        (in_words && !in_meaning && !named && word_at < total) ==> r == total + 1 - word_at,
+{
+    // mirror-begin fused
+    let words = if in_words {
+        if word_at < total {
+            total - word_at + 1
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let meaning = if in_meaning {
+        if meaning_at < total {
+            total - meaning_at + 1
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    if named {
+        words + meaning + 2 * total + 3
+    } else {
+        words + meaning
+    }
+    // mirror-end fused
 }
 
 // An unwrap that uses the verdict of `hides` never reaches a core tool or

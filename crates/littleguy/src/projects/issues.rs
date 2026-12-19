@@ -324,6 +324,7 @@ pub fn read_issues(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     // Anyone who can file an issue writes its title, body and comments.
     .label(labels::UNTRUSTED_INPUT)
     .shared()

@@ -150,6 +150,18 @@ fn hidden(
     out
 }
 
+/// Whether the current op of `messages` holds a tool message. The op
+/// starts after the last answer. Only a tool message crosses the soft
+/// mark, so without one [`soft_masked`] changes nothing. The check costs a
+/// walk of the roles, where the sizes cost an encode of the request.
+#[must_use]
+pub fn op_has_results(messages: &[ChatMessage]) -> bool {
+    let start = boundary(messages).map_or(0, |end| end + 1);
+    messages[start..]
+        .iter()
+        .any(|message| message.role == ChatRole::Tool)
+}
+
 /// `messages` with the large results of the current op hidden at each
 /// crossing of the soft mark, or `None` when no result changes.
 ///
@@ -162,6 +174,20 @@ fn hidden(
 /// smaller size. A crossing depends only on the messages up to it.
 #[must_use]
 pub fn soft_masked(
+    messages: &[ChatMessage],
+    over: usize,
+    extra: u64,
+    soft: Soft,
+) -> Option<Vec<ChatMessage>> {
+    if !op_has_results(messages) {
+        return None;
+    }
+    soft_walk(messages, over, extra, soft)
+}
+
+/// The walk of [`soft_masked`] over each message of the op. It encodes each
+/// message to count the size of the request.
+fn soft_walk(
     messages: &[ChatMessage],
     over: usize,
     extra: u64,
@@ -285,13 +311,14 @@ impl Masked {
     fn masked(&self, request: &ChatRequest) -> Option<ChatRequest> {
         let ended = masked(&request.messages, self.over);
         let base = ended.as_deref().unwrap_or(&request.messages);
+        // The bytes of the tools cost an encode of each schema. Only an op
+        // with a tool message can cross the mark, so only it pays them.
         let long = self
             .soft
+            .filter(|_| op_has_results(base))
             .and_then(|soft| soft_masked(base, self.over, bytes(&request.tools), soft));
-        long.or(ended).map(|messages| ChatRequest {
-            messages,
-            ..request.clone()
-        })
+        long.or(ended)
+            .map(|messages| crate::request_parts::with_messages(request, messages))
     }
 }
 
@@ -851,6 +878,24 @@ mod tests {
             // A placeholder is over `over` only when it is masked again.
             let again = masked(&out, over.max(200));
             proptest::prop_assert!(again.is_none());
+        }
+
+        /// The check of the roles gives the walk's answer: an op without
+        /// a tool message changes nothing, whatever the size of the rest.
+        #[test]
+        fn the_check_of_the_roles_gives_the_answer_of_the_walk(
+            window in proptest::collection::vec(any_message(), 0..16),
+            over in 0..30usize,
+            extra in proptest::prop_oneof![0..2_000u64, proptest::strategy::Just(u64::MAX)],
+            mark in 0..2_000u64,
+            recent in 0..400u64,
+        ) {
+            let soft = Soft { mark, recent };
+            let walked = soft_walk(&window, over, extra, soft);
+            if !op_has_results(&window) {
+                proptest::prop_assert!(walked.is_none());
+            }
+            proptest::prop_assert_eq!(soft_masked(&window, over, extra, soft), walked);
         }
 
         /// The soft mask keeps the shape of the window and never touches

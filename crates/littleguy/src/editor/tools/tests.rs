@@ -53,8 +53,10 @@ fn editor(
                 return seen;
             };
             if let Piece::EditorCall(call) = piece {
+                let shown = ToolContext::new(RunId::new("r"), "t-1");
                 assert_eq!(
-                    call.tool_call, "r:0:t-1",
+                    call.tool_call,
+                    littleguy_core::call_key(&shown),
                     "the editor call names the shown call"
                 );
                 seen.push(call.op);

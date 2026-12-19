@@ -183,7 +183,7 @@ fn ask(text: &str) -> ChatRequest {
 fn completion(text: &str) -> Value {
     json!({
         "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+        "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.000_05},
     })
 }
 
@@ -239,13 +239,14 @@ async fn a_finished_batch_answers_the_call() -> TestResult {
     ])
     .await?;
     let book = Arc::new(Book::default());
-    let answer = model(&base, Arc::clone(&book), Pace::shared())?
-        .chat(&ask("hello"))
-        .await?;
+    let batch = model(&base, Arc::clone(&book), Pace::shared())?;
+    let answer = batch.chat(&ask("hello")).await?;
     assert_eq!(
         answer.content,
         vec![autumn_harvest_agent::ContentPart::Text("batched hi".into())]
     );
+    // The row of the batch carries the cost that OpenRouter charged.
+    assert_eq!(batch.cost_usd_micros(&answer.usage), Some(50));
     assert_eq!(
         lines(&seen)?,
         ["POST batches", "GET batches/batch_1", "GET batches/batch_1"]
@@ -295,10 +296,11 @@ async fn a_hurried_call_sends_no_batch() -> TestResult {
     let (base, seen) = serve(vec![(200, completion("live"))]).await?;
     let pace = Pace::shared();
     let _held = pace.hold();
-    model(&base, Arc::new(Book::default()), pace)?
-        .chat(&ask("hi"))
-        .await?;
+    let batch = model(&base, Arc::new(Book::default()), pace)?;
+    let answer = batch.chat(&ask("hi")).await?;
     assert_eq!(lines(&seen)?, ["POST chat/completions"]);
+    // A call that goes live is priced too.
+    assert_eq!(batch.cost_usd_micros(&answer.usage), Some(50));
     Ok(())
 }
 

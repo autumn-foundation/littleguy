@@ -419,6 +419,7 @@ fn list_plans(
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -518,7 +519,7 @@ pub fn evals_schema() -> Value {
                     "maxItems": littleguy_core::skill_gate::MAX_CHECKS,
                     "items": {
                         "type": "object",
-                        "description": "Exactly one key: contains or absent. Text matches in any case.",
+                        "description": "Exactly one key: contains or absent. Text matches in any case. An absent text must not be part of a contains text of the same case: no answer passes both, so the case is refused.",
                         "properties": {
                             "contains": {"type": "string"},
                             "absent": {"type": "string"},
@@ -1033,6 +1034,9 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
         },
     )
     .effect(ToolEffect::Internal)
+    // Not idempotent: a later draft of the same name takes over the row
+    // and its key. A call that a restart starts again would then miss its
+    // key and write over the later draft, so the engine refuses it.
     .shared()
 }
 
@@ -1105,13 +1109,18 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
             async move {
                 match text(&input, "action")? {
                     "book" => {
+                        let key = call_key(&ctx);
+                        // A retried call answers with the wake that it
+                        // booked. A new clock would give a later time.
+                        if let Some((id, at)) = stores.wake_by_key(&key)? {
+                            return Ok(json!({"wake": id, "at": time(Some(at))}));
+                        }
                         let minutes = input["in_minutes"]
                             .as_i64()
                             .ok_or_else(|| refuse("`in_minutes` must be a whole number"))?;
                         let now = now_ms();
                         let at = now.saturating_add(minutes.saturating_mul(60_000));
-                        let id =
-                            stores.add_wake(&call_key(&ctx), at, text(&input, "about")?, now)?;
+                        let id = stores.add_wake(&key, at, text(&input, "about")?, now)?;
                         links.changed.store(true, Ordering::SeqCst);
                         Ok(json!({"wake": id, "at": time(Some(at))}))
                     }
@@ -1127,6 +1136,9 @@ fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
     .shared()
 }
 
@@ -1242,6 +1254,9 @@ fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
     .shared()
 }
 
@@ -1517,6 +1532,22 @@ mod tests {
         )
     }
 
+    /// A restart can start a booking again after it landed (issue #474).
+    /// The retry answers with the time of the stored wake, not a new one.
+    #[cfg(feature = "followups")]
+    #[tokio::test]
+    async fn a_retried_booking_answers_with_the_time_of_its_wake() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let wake = wake_tool(&stores, &WakeLinks::default());
+        let book = |minutes: i64| json!({"action": "book", "in_minutes": minutes, "about": "CI"});
+        let first = wake.execute(book(10), &bare("c0")).await.unwrap();
+        // A later clock gives a later time, as an input with more minutes
+        // does here.
+        let again = wake.execute(book(30), &bare("c0")).await.unwrap();
+        assert_eq!(again, first);
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+    }
+
     #[cfg(feature = "followups")]
     #[tokio::test]
     async fn wake_books_and_cancels_and_tells_the_daemon() {
@@ -1582,6 +1613,28 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.message().contains("no skill draft"), "{error}");
+    }
+
+    /// Opposite checks in one case score every answered trial alike, so
+    /// both arms tie and the gate reads the tie as a gain. The draft
+    /// refuses them before any trial runs.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn parsed_evals_refuse_checks_that_never_pass_together() {
+        let opposite =
+            json!([{"task": "Reply OK", "checks": [{"contains": "OK"}, {"absent": "ok"}]}]);
+        let error = parsed_evals("I answered by hand.", &opposite).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("case 1: check 1 requires text forbidden by check 2"),
+            "{error}"
+        );
+        let apart = json!([
+            {"task": "Reply OK", "checks": [{"contains": "OK"}]},
+            {"task": "Reply no", "checks": [{"absent": "ok"}]},
+        ]);
+        assert!(parsed_evals("I answered by hand.", &apart).is_ok());
     }
 
     // Regression (#312): a retried call that the first call stored as a

@@ -8,6 +8,17 @@ search and other tools of AletheiaDB in littleguy. Roadmap entry
 [ADR 0049](0049-connect-by-meaning.md), [ADR 0050](0050-more-than-memory-in-aletheiadb.md)
 and [ADR: memory is an entity graph](memory-is-an-entity-graph.md).
 
+Amended 2026-12-18 by [ADR: drift of a topic](drift-of-a-topic.md): a
+view may count ended facts inside a centre or a count, though never
+show one as a row.
+
+Amended 2026-12-17: the first text said that many owners share one
+database. That is wrong. Since ADR `durability`, one `lg serve` serves
+one owner, and each littleguy has its own database. The scopes of the
+store are the kinds of one owner: facts, episodes, notes, plans, skills
+and research. The reasons below now say what crowds an answer: ended
+versions and other kinds.
+
 ## Context
 
 littleguy reads its memory in AletheiaDB with two tools. `recall` finds
@@ -21,9 +32,11 @@ A survey read the source of each one and asked four questions:
 
 1. Does it only read? A memory write goes through the engine rules
    (ADR 0047), so an engine that writes a node or an edge does not fit.
-2. Can its answer stay in the scopes of the caller? Many owners share one
-   database. An engine that returns the nearest nodes of the whole index
-   returns the nodes of other scopes, and fills its `k` places with them.
+2. Can its answer hold only what the call asks for? The database holds
+   the memory of one owner (ADR `durability`), but it keeps every ended
+   version as a node, beside the nodes of each other kind: episodes,
+   notes, plans, skills, research and entities. An engine that returns
+   the nearest nodes of the whole index fills its `k` places with them.
 3. Does it say something on the graph of littleguy? The graph is sparse.
    A node never changes its embedding: a new version is a new node, and
    an older version gets `ended_ms` and stays in the store.
@@ -34,7 +47,7 @@ Most engines fail one question:
 | Engines | Why not |
 |---|---|
 | Luna, Chimera, Alchemy, Cartographer, the merge of Highlander, Drift alarm | They write nodes or edges. |
-| Fishing, Chameleon, Mosaic, ConceptAlgebra, Wormhole, the detector of Highlander, Ariadne, Dissonance, Polygraph, Tremor, Sybil, Wildfire, `list_changes`, AQL | They read the whole index or graph with a fixed `k` and no filter, so another scope fills the answer. |
+| Fishing, Chameleon, Mosaic, ConceptAlgebra, Wormhole, the detector of Highlander, Ariadne, Dissonance, Polygraph, Tremor, Sybil, Wildfire, `list_changes`, AQL | They read the whole index or graph with a fixed `k` and no filter, so ended versions and nodes of other kinds fill the answer. |
 | Prophet, Oracle, Synergy, Telepathy, Voyager, Serendipity, Spectre, Tapestry, the navigator, Gravity, Synapse | They need a dense graph of one edge kind, or a random walk with no seed. |
 | Omen, Dreamer, Echo, Aura, Chronos, Kairos, Sherlock, Mnemosyne, the temporal diff and narrative, Fossil, Thermos, Ripple | They read the change of a property or an embedding over time. A node of littleguy never changes either. |
 | Hindsight, Counterfactual, Belief revision, Contradiction genealogy | They simulate writes, or read retractions that littleguy does not make. |
@@ -114,9 +127,9 @@ outside text. So they are one family with one effect and one label.
      the 50 newest current facts with no topic.
   2. Each candidate asks `find_similar_with_predicate` for its 5 nearest
      current facts, or fewer when the scope holds fewer other facts. A
-     search for more than there are would read the whole shared index. The predicate keeps a `Fact` of the facts scope with
+     search for more than there are would read the whole index. The predicate keeps a `Fact` of the facts scope with
      no `ended_ms` and leaves out the candidate. The filter runs inside
-     the index, so another scope never takes a place.
+     the index, so an ended version or another kind never takes a place.
   3. A pair is kept when its score reaches the threshold. Each pair
      shows once, by node id. Two versions of one entry are never a pair:
      only one version is current.
@@ -206,7 +219,7 @@ offer the view. With `backend = "sqlite"` the tool is not offered.
 
 Idea 1 breaks the tool budget. Idea 2 makes two tools with many
 arguments that the model must learn apart. Idea 4 fills the answer of a
-small scope with other scopes. Idea 5 drops the engine the owner asked
+small pool with ended versions and other kinds. Idea 5 drops the engine the owner asked
 for, for 60 lines. Idea 6 writes, and the owner did not ask for a write.
 
 ### Reverse brainstorm

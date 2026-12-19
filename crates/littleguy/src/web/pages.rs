@@ -35,6 +35,8 @@ mod find;
 #[cfg(feature = "lately")]
 mod lately;
 mod metaskill;
+#[cfg(feature = "reversibility")]
+mod reversibility;
 #[cfg(feature = "rhythm")]
 mod rhythm;
 mod scripts;
@@ -140,6 +142,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(brief_wait_routes())
     .chain(shelf_routes())
     .chain(sources_routes())
+    .chain(reversibility_routes())
     .collect()
 }
 
@@ -232,6 +235,19 @@ fn sources_routes() -> Vec<autumn_web::Route> {
 /// No Sources page in a build without the sources.
 #[cfg(not(feature = "sources"))]
 const fn sources_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Reversibility page (ADR
+/// `write-reversibility-in-shadow`).
+#[cfg(feature = "reversibility")]
+fn reversibility_routes() -> Vec<autumn_web::Route> {
+    routes![reversibility::reversibility_page]
+}
+
+/// No Reversibility page in a build without reversibility.
+#[cfg(not(feature = "reversibility"))]
+const fn reversibility_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -547,6 +563,100 @@ async fn thread(
     }
 }
 
+/// A page of the manage list that a feature adds: a heading, a link and
+/// what the page shows.
+struct Look {
+    on: bool,
+    title: &'static str,
+    href: &'static str,
+    link: &'static str,
+    rest: &'static str,
+}
+
+/// The pages of the manage list that a feature adds, in the order of the
+/// list. A page of a feature that the build lacks is left out.
+const LOOKS: &[Look] = &[
+    Look {
+        on: cfg!(feature = "ahead"),
+        title: "Ahead",
+        href: "/ahead",
+        link: "What wakes littleguy next",
+        rest: ": the booked wakes, the goal checks, the brief and the heartbeat.",
+    },
+    Look {
+        on: cfg!(feature = "lately"),
+        title: "Lately",
+        href: "/lately",
+        link: "What littleguy did on its own",
+        rest: ": each tick of the heartbeat, the brief and the booked wakes, and \
+               which ones spent a model call.",
+    },
+    Look {
+        on: cfg!(feature = "diary"),
+        title: "Diary",
+        href: "/diary",
+        link: "What each day cost",
+        rest: ": the model calls and their cost for each day, beside the ticks \
+               that ran on their own.",
+    },
+    Look {
+        on: cfg!(feature = "rhythm"),
+        title: "Rhythm",
+        href: "/rhythm",
+        link: "When you write",
+        rest: ": your turns by weekday and hour, and the quiet hours that the \
+               heartbeat could keep.",
+    },
+    Look {
+        on: cfg!(feature = "shelf"),
+        title: "Shelf",
+        href: "/shelf",
+        link: "Which skills earn their place",
+        rest: ": each kept skill beside the conversations that read it, and \
+               what the idle ones cost each prompt.",
+    },
+    Look {
+        on: cfg!(feature = "sources"),
+        title: "Sources",
+        href: "/sources",
+        link: "What the assistant reads on the web",
+        rest: ": each host that web_fetch read, the pages that came back thin, \
+               and whether a browser would help.",
+    },
+    Look {
+        on: cfg!(feature = "reversibility"),
+        title: "Reversibility",
+        href: "/reversibility",
+        link: "What enforce would stop",
+        rest: ": each tool call by its class, and the calls that a stricter gate \
+               would have asked or denied, counted in shadow.",
+    },
+    Look {
+        on: cfg!(feature = "brief-wait"),
+        title: "Brief wait",
+        href: "/brief-wait",
+        link: "How long the brief waits",
+        rest: ": each morning, the brief beside your first turn, and the time \
+               that has it ready just before you.",
+    },
+];
+
+/// The sections of the manage list for each page in [`LOOKS`] that the
+/// build has.
+fn looks() -> Markup {
+    html! {
+        @for look in LOOKS.iter().filter(|look| look.on) {
+            section {
+                h2 { (look.title) }
+                p {
+                    a href=(look.href) { (look.link) }
+                    (look.rest)
+                }
+            }
+        }
+    }
+}
+
 /// The page of approvals, pairing, refine and connections.
 #[get("/manage")]
 async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
@@ -566,75 +676,7 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
             (pairs)
             (overlays)
             (connections)
-            @if cfg!(feature = "ahead") {
-                section {
-                    h2 { "Ahead" }
-                    p {
-                        a href="/ahead" { "What wakes littleguy next" }
-                        ": the booked wakes, the goal checks, the brief and the heartbeat."
-                    }
-                }
-            }
-            @if cfg!(feature = "lately") {
-                section {
-                    h2 { "Lately" }
-                    p {
-                        a href="/lately" { "What littleguy did on its own" }
-                        ": each tick of the heartbeat, the brief and the booked wakes, and \
-                         which ones spent a model call."
-                    }
-                }
-            }
-            @if cfg!(feature = "diary") {
-                section {
-                    h2 { "Diary" }
-                    p {
-                        a href="/diary" { "What each day cost" }
-                        ": the model calls and their cost for each day, beside the ticks \
-                         that ran on their own."
-                    }
-                }
-            }
-            @if cfg!(feature = "rhythm") {
-                section {
-                    h2 { "Rhythm" }
-                    p {
-                        a href="/rhythm" { "When you write" }
-                        ": your turns by weekday and hour, and the quiet hours that the \
-                         heartbeat could keep."
-                    }
-                }
-            }
-            @if cfg!(feature = "shelf") {
-                section {
-                    h2 { "Shelf" }
-                    p {
-                        a href="/shelf" { "Which skills earn their place" }
-                        ": each kept skill beside the conversations that read it, and \
-                         what the idle ones cost each prompt."
-                    }
-                }
-            }
-            @if cfg!(feature = "sources") {
-                section {
-                    h2 { "Sources" }
-                    p {
-                        a href="/sources" { "What the assistant reads on the web" }
-                        ": each host that web_fetch read, the pages that came back thin, \
-                         and whether a browser would help."
-                    }
-                }
-            }
-            @if cfg!(feature = "brief-wait") {
-                section {
-                    h2 { "Brief wait" }
-                    p {
-                        a href="/brief-wait" { "How long the brief waits" }
-                        ": each morning, the brief beside your first turn, and the time \
-                         that has it ready just before you."
-                    }
-                }
-            }
+            (looks())
             section {
                 h2 { "SQL" }
                 p {

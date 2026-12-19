@@ -5,15 +5,10 @@
 //! with `approve = "untrusted"` while the conversation holds untrusted input
 //! ([`Untrusted`], ADR 0033 and ADR 0036). A flow
 //! rule asks when a call would complete a dangerous label set, such as the
-//! Rule of Two. The engine decides both, and names the wait. It does not
-//! show the call. So [`ApprovalGate`] records each call that may wait,
-//! with its arguments, in `memory.db`. The daemon claims the record when
-//! the wait starts and shows it to the approver (`crate::approvals`).
-//!
-//! The gate runs before the flow check of the engine, and it cannot see the
-//! labels that the run holds. So it records each call whose labels a flow
-//! rule names. A record whose call never waits is never claimed, and the
-//! store drops it later.
+//! Rule of Two. The engine decides both. It sends one notice for each wait,
+//! with the call and its arguments. The daemon keeps the notice as a record
+//! and shows it to the approver (`crate::notices`, `crate::approvals`).
+//! [`ApprovalGate`] only decides. It writes no record.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +21,6 @@ use autumn_harvest_agent::{
     ToolCall, ToolDecision, ToolEffect, ToolPolicy, ToolRules,
 };
 use littleguy_core::colleague::Verdict;
-use littleguy_stores::SqliteStores;
 
 use crate::sandbox::{ASK_REASON, Runtime, is_code};
 
@@ -293,16 +287,9 @@ pub enum Code {
     Never,
 }
 
-/// The reason of a call that a flow rule may hold, for the approver.
-pub const FLOW_REASON: &str = "a flow rule holds this call: the conversation would hold \
-     untrusted input, private data and a write or an outside effect together";
-
-/// The tools and rules that make a call wait, and the store that keeps
-/// each call that waits.
+/// The tools and rules that make a call wait.
 #[derive(Debug)]
 pub struct Guard {
-    /// The store of the calls that wait.
-    pub stores: Arc<SqliteStores>,
     /// How long a call waits for a decision.
     pub timeout: Duration,
     /// The flow rules.
@@ -326,6 +313,11 @@ pub struct Guard {
     pub colleague: Arc<Colleague>,
     /// The code calls that an unattended grant approved ahead of time.
     pub preapproved: Arc<Preapproved>,
+    /// The project tools, when a project has a project Sprite. `run_code`
+    /// with such a `project` then runs there, unasked (ADR
+    /// `a-project-runs-on-its-own-sprite`).
+    #[cfg(feature = "project-sprite")]
+    pub projects: Option<Arc<crate::projects::Projects>>,
 }
 
 /// The integration tools that are on. Each one has calls that always wait
@@ -373,6 +365,22 @@ impl Guard {
             })
     }
 
+    /// The `run_code` tool: the tool of `[sandbox]`, which a project
+    /// Sprite wraps when a project has one.
+    fn code_tool(&self) -> Option<Arc<dyn Tool>> {
+        let local = crate::sandbox::tool(
+            crate::sandbox::share(self.sandbox.as_ref()),
+            self.host.as_deref(),
+        );
+        #[cfg(feature = "project-sprite")]
+        if let Some(projects) = &self.projects {
+            return Some(
+                crate::projects::sprite::SpriteCode::new(local, Arc::clone(projects)).shared(),
+            );
+        }
+        local
+    }
+
     /// Gives the harness the `run_code` tool and the flow rules, and the
     /// profile the wait. Returns the gate, for the harness policy.
     #[must_use]
@@ -381,16 +389,31 @@ impl Guard {
         mut harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile, Arc<dyn ToolPolicy>) {
+        let code_tool = self.code_tool();
         let code = match (self.sandbox.is_some(), self.untrusted) {
             (false, _) => Code::Off,
             (true, _) if self.code_unasked => Code::Never,
             (true, None) => Code::Always,
             (true, Some(seen)) => Code::Untrusted(seen),
         };
-        harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref());
-        let gate = ApprovalGate::new(self.stores, code, self.always, &self.flow)
+        #[cfg(feature = "project-sprite")]
+        let sprites: BTreeSet<String> = self
+            .projects
+            .iter()
+            .flat_map(|projects| &projects.config.projects)
+            .filter(|project| project.sprite)
+            .map(|project| project.name.clone())
+            .collect();
+        #[cfg(not(feature = "project-sprite"))]
+        let sprites = BTreeSet::new();
+        harness = match code_tool {
+            Some(tool) => harness.tool(tool),
+            None => harness,
+        };
+        let gate = ApprovalGate::new(code, self.always)
             .with_colleague(self.colleague)
-            .with_preapproved(self.preapproved);
+            .with_preapproved(self.preapproved)
+            .with_sprites(sprites);
         if !self.flow.is_empty() {
             harness = harness.flow_rules(self.flow);
         }
@@ -610,44 +633,54 @@ impl ToolPolicy for ReadOnlyRuns {
 }
 
 /// Asks a person before each `run_code` call, each mail send, each invite
-/// and each `api_send`, and records each call that may wait. After a
-/// message from a colleague, it asks before each call that does more than
-/// read.
+/// and each `api_send`. After a message from a colleague, it asks before
+/// each call that does more than read.
 ///
 /// Every other tool runs without a question from the gate. A flow rule may
-/// still hold it. A call that cannot be recorded is denied, so no call
-/// waits that the approver cannot read.
+/// still hold it. The engine sends a notice for each call that waits, and
+/// the daemon keeps it (`crate::notices`).
 #[derive(Debug)]
 pub struct ApprovalGate {
-    stores: Arc<SqliteStores>,
     code: Code,
     always: Always,
-    watched: BTreeSet<String>,
     colleague: Arc<Colleague>,
     preapproved: Arc<Preapproved>,
+    /// The projects with a project Sprite. `run_code` there runs unasked.
+    sprites: BTreeSet<String>,
 }
 
 impl ApprovalGate {
-    /// A gate that records in `stores`. `code` says when a `run_code` call
-    /// waits. With `always.google`, each mail send and each invite
-    /// waits, and with `always.api` each `api_send`. Each call with a label
-    /// of a rule in `flow` is recorded.
+    /// A gate. `code` says when a `run_code` call waits. With
+    /// `always.google`, each mail send and each invite waits, and with
+    /// `always.api` each `api_send`.
     #[must_use]
-    pub fn new(stores: Arc<SqliteStores>, code: Code, always: Always, flow: &FlowRules) -> Self {
-        let watched = flow
-            .rules()
-            .iter()
-            .filter(|rule| *rule.rule() == Rule::Ask)
-            .flat_map(|rule| rule.labels().iter().cloned())
-            .collect();
+    pub fn new(code: Code, always: Always) -> Self {
         Self {
-            stores,
             code,
             always,
-            watched,
             colleague: Arc::default(),
             preapproved: Arc::default(),
+            sprites: BTreeSet::new(),
         }
+    }
+
+    /// The gate, with the projects that have a project Sprite. A code call
+    /// that names one runs there with no wait: the project Sprite holds
+    /// nothing of the agent, and its network reaches the package
+    /// registries only (ADR `a-project-runs-on-its-own-sprite`). The
+    /// colleague mark and the flow rules still hold.
+    #[must_use]
+    pub fn with_sprites(mut self, sprites: BTreeSet<String>) -> Self {
+        self.sprites = sprites;
+        self
+    }
+
+    /// Whether `call` names a project with a project Sprite.
+    fn on_sprite(&self, call: &ToolCall) -> bool {
+        call.arguments
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| self.sprites.contains(name))
     }
 
     /// The gate, with the code calls that the tick rule approves ahead of
@@ -667,7 +700,7 @@ impl ApprovalGate {
 
     /// Why `call` of the run `run` always waits for a person, or `None`.
     fn ask_reason(&self, run: &str, call: &ToolCall) -> Option<&'static str> {
-        if is_code(&call.name) && !self.preapproved.holds(run, &call.id) {
+        if is_code(&call.name) && !self.preapproved.holds(run, &call.id) && !self.on_sprite(call) {
             match &self.code {
                 Code::Off | Code::Never => {}
                 Code::Always => return Some(ASK_REASON),
@@ -694,34 +727,6 @@ impl ApprovalGate {
         None
     }
 
-    /// Whether a flow rule may hold a call to `tool`.
-    fn watches(&self, tool: Option<&dyn Tool>) -> bool {
-        tool.is_some_and(|tool| {
-            self.watched.contains(effect_label(tool.effect()))
-                || tool
-                    .labels()
-                    .iter()
-                    .any(|label| self.watched.contains(label))
-        })
-    }
-
-    /// Records `call` with `reason`. Returns `false` when the store fails.
-    fn record(&self, call: &ToolCall, reason: &str) -> bool {
-        match self
-            .stores
-            .record_approval(&call.id, &call.name, &call.arguments, reason)
-        {
-            Ok(id) => {
-                tracing::debug!(approval = id, tool = %call.name, "a call that may wait is recorded");
-                true
-            }
-            Err(error) => {
-                tracing::error!(%error, "a call that may wait was not recorded");
-                false
-            }
-        }
-    }
-
     /// The decision on `call` outside a run: no approval ahead of time
     /// holds for it.
     #[cfg(test)]
@@ -730,14 +735,9 @@ impl ApprovalGate {
         self.decide_in("", call, tool)
     }
 
-    /// The decision on `call` of the run `run`. The policy runs inside the
-    /// model-turn activity, and replay reads its answer. So a call is
-    /// recorded once for each attempt of that activity.
+    /// The decision on `call` of the run `run`.
     #[must_use]
     pub fn decide_in(&self, run: &str, call: &ToolCall, tool: Option<&dyn Tool>) -> ToolDecision {
-        let refused = || ToolDecision::Deny {
-            reason: String::from("the call could not be recorded for approval, so it did not run"),
-        };
         // A call that brings outside text marks the conversation, before it
         // runs, so a later run_code call in the same op waits.
         if let Code::Untrusted(seen) = &self.code
@@ -746,23 +746,14 @@ impl ApprovalGate {
             seen.see();
         }
         if let Some(reason) = self.ask_reason(run, call) {
-            if !self.record(call, reason) {
-                return refused();
-            }
             return ToolDecision::RequireApproval {
                 reason: String::from(reason),
             };
         }
         if self.colleague.verdict(tool, true) == Verdict::Ask {
-            if !self.record(call, COLLEAGUE_REASON) {
-                return refused();
-            }
             return ToolDecision::RequireApproval {
                 reason: String::from(COLLEAGUE_REASON),
             };
-        }
-        if self.watches(tool) && !self.record(call, FLOW_REASON) {
-            return refused();
         }
         ToolDecision::Allow
     }
@@ -1064,8 +1055,6 @@ mod tests {
 
     #[test]
     fn local_code_runs_unasked_even_after_outside_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
         let web = tool("web", ToolEffect::ReadOnly, &[UNTRUSTED_INPUT]);
         let read = ToolCall {
             id: String::from("c-1"),
@@ -1078,12 +1067,7 @@ mod tests {
             arguments: json!({"runtime": "sh", "code": "echo hi"}),
         };
         let seen = Arc::new(Untrusted::default());
-        let untrusted = ApprovalGate::new(
-            Arc::clone(&stores),
-            Code::Untrusted(Arc::clone(&seen)),
-            Always::default(),
-            &FlowRules::new(),
-        );
+        let untrusted = ApprovalGate::new(Code::Untrusted(Arc::clone(&seen)), Always::default());
         assert_eq!(
             untrusted.decide_call(&read, Some(web.as_ref())),
             ToolDecision::Allow
@@ -1092,7 +1076,7 @@ mod tests {
             untrusted.decide_call(&code, None),
             ToolDecision::RequireApproval { .. }
         ));
-        let local = ApprovalGate::new(stores, Code::Never, Always::default(), &FlowRules::new());
+        let local = ApprovalGate::new(Code::Never, Always::default());
         assert_eq!(
             local.decide_call(&read, Some(web.as_ref())),
             ToolDecision::Allow
@@ -1102,44 +1086,57 @@ mod tests {
 
     #[test]
     fn a_job_waits_where_run_code_waits() {
-        let dir = tempfile::tempdir().unwrap();
-        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
         let job = ToolCall {
             id: String::from("c-1"),
             name: String::from(crate::sandbox::JOB_TOOL),
             arguments: json!({"runtime": "sh", "code": "cargo build"}),
         };
-        let always = ApprovalGate::new(
-            Arc::clone(&stores),
-            Code::Always,
-            Always::default(),
-            &FlowRules::new(),
-        );
+        let always = ApprovalGate::new(Code::Always, Always::default());
         assert_eq!(
             always.decide_call(&job, None),
             ToolDecision::RequireApproval {
                 reason: String::from(ASK_REASON)
             }
         );
-        let local = ApprovalGate::new(stores, Code::Never, Always::default(), &FlowRules::new());
+        let local = ApprovalGate::new(Code::Never, Always::default());
         assert_eq!(local.decide_call(&job, None), ToolDecision::Allow);
     }
 
     #[test]
-    fn the_gate_watches_the_labels_of_ask_rules() {
-        let dir = tempfile::tempdir().unwrap();
-        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
-        let gate = ApprovalGate::new(
-            Arc::clone(&stores),
-            Code::Off,
-            Always::default(),
-            &FlowRules::rule_of_two(),
+    fn code_on_a_project_sprite_runs_unasked_but_keeps_the_colleague_rule() {
+        let call = |arguments: serde_json::Value| ToolCall {
+            id: String::from("c-1"),
+            name: String::from(crate::sandbox::TOOL),
+            arguments,
+        };
+        let colleague = Arc::new(Colleague::default());
+        let gate = ApprovalGate::new(Code::Always, Always::default())
+            .with_colleague(Arc::clone(&colleague))
+            .with_sprites(BTreeSet::from([String::from("app")]));
+        let boxed = call(json!({"project": "app", "runtime": "sh", "code": "cargo test"}));
+        assert_eq!(gate.decide_call(&boxed, None), ToolDecision::Allow);
+        // Code here, or in a project with no project Sprite, still asks.
+        let asks = ToolDecision::RequireApproval {
+            reason: String::from(ASK_REASON),
+        };
+        let here = call(json!({"runtime": "sh", "code": "ls"}));
+        assert_eq!(gate.decide_call(&here, None), asks);
+        let local = call(json!({"project": "local", "runtime": "sh", "code": "ls"}));
+        assert_eq!(gate.decide_call(&local, None), asks);
+        // After a colleague writes, the owner approves it.
+        colleague.see();
+        assert_eq!(
+            gate.decide_call(&boxed, None),
+            ToolDecision::RequireApproval {
+                reason: String::from(COLLEAGUE_REASON)
+            }
         );
+    }
+
+    #[test]
+    fn the_gate_leaves_flow_rules_to_the_engine() {
+        let gate = ApprovalGate::new(Code::Off, Always::default());
         let web = tool("web", ToolEffect::ReadOnly, &[UNTRUSTED_INPUT]);
-        let note = tool("note", ToolEffect::Internal, &[]);
-        assert!(gate.watches(Some(web.as_ref())));
-        assert!(!gate.watches(Some(note.as_ref())));
-        assert!(!gate.watches(None));
         let call = ToolCall {
             id: String::from("c-1"),
             name: String::from("web"),
@@ -1165,14 +1162,12 @@ mod tests {
         };
         assert_eq!(gate.decide_call(&send, None), ToolDecision::Allow);
         let mailing = ApprovalGate::new(
-            stores,
             Code::Off,
             Always {
                 google: true,
                 api: false,
                 routes: false,
             },
-            &FlowRules::new(),
         );
         #[cfg(feature = "google")]
         assert_eq!(
@@ -1230,13 +1225,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
         let colleague = Arc::new(Colleague::default());
-        let gate = ApprovalGate::new(
-            Arc::clone(&stores),
-            Code::Off,
-            Always::default(),
-            &FlowRules::new(),
-        )
-        .with_colleague(Arc::clone(&colleague));
+        let gate =
+            ApprovalGate::new(Code::Off, Always::default()).with_colleague(Arc::clone(&colleague));
         let read = tool("read", ToolEffect::ReadOnly, &[]);
         let note = tool("note", ToolEffect::Internal, &[]);
         let write = tool("write", ToolEffect::Write, &[]);
@@ -1271,8 +1261,10 @@ mod tests {
             },
             "an unknown tool counts as more than a read"
         );
-        let waiting = stores.claim_approval("s-1", "c-send", None).unwrap();
-        assert!(waiting.is_some(), "the approver can read the call");
+        assert!(
+            stores.open_approvals().unwrap().is_empty(),
+            "the gate writes no record: the engine notice does"
+        );
     }
 
     #[tokio::test]
@@ -1310,29 +1302,20 @@ mod tests {
     #[test]
     fn each_api_send_waits_and_an_api_get_does_not() {
         use littleguy_tools::api::{GET_TOOL, SEND_REASON, SEND_TOOL};
-        let dir = tempfile::tempdir().unwrap();
-        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
         let call = |name: &str| ToolCall {
             id: format!("c-{name}"),
             name: name.to_owned(),
             arguments: json!({"integration": "github", "method": "POST", "path": "/x"}),
         };
-        let off = ApprovalGate::new(
-            Arc::clone(&stores),
-            Code::Off,
-            Always::default(),
-            &FlowRules::new(),
-        );
+        let off = ApprovalGate::new(Code::Off, Always::default());
         assert_eq!(off.decide_call(&call(SEND_TOOL), None), ToolDecision::Allow);
         let on = ApprovalGate::new(
-            stores,
             Code::Off,
             Always {
                 google: true,
                 api: true,
                 routes: false,
             },
-            &FlowRules::new(),
         );
         assert_eq!(
             on.decide_call(&call(SEND_TOOL), None),
@@ -1356,8 +1339,6 @@ mod tests {
     #[test]
     fn each_send_route_waits_and_a_call_route_does_not() {
         use crate::camel::tools::{CALL_TOOL, SEND_REASON, SEND_TOOL};
-        let dir = tempfile::tempdir().unwrap();
-        let stores = crate::memory::open(&dir.path().join("lg.db"), None).unwrap();
         let call = |name: &str| ToolCall {
             id: format!("c-{name}"),
             name: name.to_owned(),
@@ -1368,7 +1349,7 @@ mod tests {
             ..Always::default()
         };
         assert!(routes.any());
-        let on = ApprovalGate::new(stores, Code::Off, routes, &FlowRules::new());
+        let on = ApprovalGate::new(Code::Off, routes);
         assert_eq!(
             on.decide_call(&call(SEND_TOOL), None),
             ToolDecision::RequireApproval {

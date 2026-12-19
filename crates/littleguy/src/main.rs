@@ -98,6 +98,7 @@ mod mirror;
 mod mutants;
 #[cfg(feature = "notes")]
 mod notes;
+mod notices;
 #[cfg(feature = "oauth")]
 mod oauth;
 mod one_shot;
@@ -122,6 +123,15 @@ mod recap;
 mod refine;
 #[cfg(feature = "reflection")]
 mod reflection;
+#[cfg(any(
+    feature = "catalog",
+    feature = "masking",
+    feature = "op-plan",
+    feature = "skill-catalog",
+    feature = "skills",
+    feature = "steady-window"
+))]
+mod request_parts;
 #[cfg(feature = "research")]
 mod research;
 #[cfg(feature = "self-debug")]
@@ -300,6 +310,11 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::lately::DEFAULT_HOURS)]
         hours: u32,
     },
+    /// Show the reversibility counters of the assistant: each tool call
+    /// that ran under `[reversibility] mode = "shadow"`, and what the gate
+    /// of `enforce` would have asked or denied (ADR
+    /// `write-reversibility-in-shadow`). It changes nothing.
+    Reversibility,
     /// Show the diary: what each local day cost, beside the ticks that ran
     /// on their own that day (ADR `the-owner-reads-the-diary`).
     Diary {
@@ -3020,6 +3035,7 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
+        Command::Reversibility => ask(&socket, &Request::Reversibility).await,
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
         Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
         Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
@@ -3394,6 +3410,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(snapshot.folder, std::path::absolute(&data).unwrap());
+    }
+
+    #[test]
+    fn reversibility_takes_no_argument() {
+        assert!(matches!(
+            Cli::try_parse_from(["lg", "reversibility"])
+                .unwrap()
+                .command,
+            Command::Reversibility
+        ));
+        assert!(Cli::try_parse_from(["lg", "reversibility", "--days", "3"]).is_err());
     }
 
     #[test]

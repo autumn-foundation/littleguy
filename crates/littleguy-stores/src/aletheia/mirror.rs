@@ -10,19 +10,27 @@
 //! The note tools write SQLite first, then the mirror. A crash between the
 //! two writes leaves the mirror behind. [`AletheiaStores::reconcile_notes`]
 //! runs at each start and brings it level with SQLite.
+//!
+//! The mirror also holds each catalog tool, by its name and its
+//! description. The config is the record of a tool. Each load of the
+//! config brings the mirror level with [`AletheiaStores::reconcile_docs`],
+//! and
+//! [`AletheiaStores::closest_docs`] finds a tool or a skill by its meaning
+//! for a discover call (ADR `catalogs-search-by-meaning`).
 
 use std::collections::BTreeMap;
 
 use autumn_harvest_agent::AgentError;
 use autumn_harvest_agent::memory::MemoryScope;
-use autumn_plugin_aletheiadb::NodeView;
+use autumn_plugin_aletheiadb::{NodeView, SemanticQuery};
 use serde_json::Value;
 
 use super::edges::link;
 use super::graph::{
-    EMBEDDING, GOAL, IDEA, NOTE, SCRIPT, SKILL, find_all, find_one, join, patch, props, text,
+    EMBEDDING, GOAL, IDEA, NOTE, SCRIPT, SKILL, TOOL, find_all, find_one, join, patch, props, text,
     vector,
 };
+use super::recall::MAX_SEARCH;
 use super::{AletheiaStores, REPLACES, agent, now_ms};
 
 /// The most characters of a note that its embedding reads. Embedding
@@ -51,6 +59,8 @@ pub enum Mirrored {
     Skill,
     /// An accepted script, named by its name. Its text holds no code.
     Script,
+    /// A catalog tool, named by its name. Its text is its description.
+    Tool,
 }
 
 impl Mirrored {
@@ -63,16 +73,18 @@ impl Mirrored {
             Self::Goal => GOAL,
             Self::Skill => SKILL,
             Self::Script => SCRIPT,
+            Self::Tool => TOOL,
         }
     }
 
     /// The text that the embedding of `name` and `text` reads. The text of
     /// an idea or a goal starts with its title, and its name is a number.
-    /// The text of a script starts with its name.
+    /// The text of a script starts with its name. A tool reads its name,
+    /// because a description often leaves the name out.
     #[must_use]
     pub fn embed_input(self, name: &str, text: &str) -> String {
         match self {
-            Self::Note | Self::Skill => embed_input(name, text),
+            Self::Note | Self::Skill | Self::Tool => embed_input(name, text),
             Self::Idea | Self::Goal | Self::Script => text.chars().take(EMBED_CHARS).collect(),
         }
     }
@@ -258,6 +270,70 @@ impl AletheiaStores {
             return Ok(0);
         }
         self.put_docs(kind, scope, changes).await
+    }
+
+    /// The names of the current nodes of `kind` in `scope` closest to
+    /// `query`, best first, at most `limit`. A node with no vector yet, or
+    /// with a score of zero or less, is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the embedder fails or the store cannot read.
+    pub async fn closest_docs(
+        &self,
+        kind: Mirrored,
+        scope: &MemoryScope,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, AgentError> {
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(embedding) = self
+            .embedder
+            .embed(&[query.to_owned()])
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Err(AgentError::new(
+                autumn_harvest_agent::ErrorKind::Unavailable,
+                "the embedder answered no vector",
+            ));
+        };
+        // Other scopes and old versions share the label, so ask for more.
+        let mut want = limit * 4 + 16;
+        loop {
+            let search = SemanticQuery::new(embedding.clone())
+                .with_k(want)
+                .with_label(kind.label());
+            let hits = self
+                .db
+                .semantic_search(&search)
+                .await
+                .map_err(|e| agent(&e))?;
+            // The index gives the closest first. A score of zero or less
+            // shares no meaning, so it ends the search.
+            let exhausted = hits.len() < want || hits.iter().any(|hit| hit.score <= 0.0);
+            let mut names: Vec<String> = Vec::new();
+            for hit in hits.iter().take_while(|hit| hit.score > 0.0) {
+                let node = &hit.node;
+                if text(node, "scope").as_deref() != Some(scope.as_str()) || !is_live(node) {
+                    continue;
+                }
+                if let Some(name) = text(node, "name")
+                    && !names.contains(&name)
+                {
+                    names.push(name);
+                }
+            }
+            if names.len() >= limit || exhausted || want >= MAX_SEARCH {
+                names.truncate(limit);
+                return Ok(names);
+            }
+            want = (want * 2).min(MAX_SEARCH);
+        }
     }
 }
 
@@ -552,6 +628,109 @@ mod tests {
         assert_eq!(
             Mirrored::Skill.embed_input("deploy", "Ship the site."),
             "deploy\nShip the site."
+        );
+    }
+
+    fn tools_scope() -> MemoryScope {
+        MemoryScope::new("agent:assistant/mark:tools")
+    }
+
+    fn record(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_tool_is_found_by_its_meaning_in_its_own_scope() {
+        let stores = stores().await;
+        let tools = record(&[
+            ("gmail_send", "Send an email message to a person."),
+            ("calendar_list", "List the events of a calendar day."),
+        ]);
+        stores
+            .reconcile_docs(Mirrored::Tool, &tools_scope(), &tools)
+            .await
+            .unwrap();
+        // A skill and a tool of another scope with the same words stay out.
+        stores
+            .reconcile_docs(
+                Mirrored::Skill,
+                &tools_scope(),
+                &record(&[("mailer", "Send an email message.")]),
+            )
+            .await
+            .unwrap();
+        stores
+            .reconcile_docs(
+                Mirrored::Tool,
+                &MemoryScope::new("agent:other:tools"),
+                &record(&[("other_send", "Send an email message.")]),
+            )
+            .await
+            .unwrap();
+        let found = stores
+            .closest_docs(Mirrored::Tool, &tools_scope(), "email person", 5)
+            .await
+            .unwrap();
+        assert_eq!(found, vec!["gmail_send"]);
+        let both = stores
+            .closest_docs(Mirrored::Tool, &tools_scope(), "send events", 5)
+            .await
+            .unwrap();
+        assert_eq!(both.len(), 2, "{both:?}");
+        let one = stores
+            .closest_docs(Mirrored::Tool, &tools_scope(), "send events", 1)
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_gone_or_changed_tool_shows_only_its_current_version() {
+        let stores = stores().await;
+        stores
+            .reconcile_docs(
+                Mirrored::Tool,
+                &tools_scope(),
+                &record(&[("fetch", "Read a web page."), ("gone", "Read a web feed.")]),
+            )
+            .await
+            .unwrap();
+        stores
+            .reconcile_docs(
+                Mirrored::Tool,
+                &tools_scope(),
+                &record(&[("fetch", "Read a web page or a web feed.")]),
+            )
+            .await
+            .unwrap();
+        let found = stores
+            .closest_docs(Mirrored::Tool, &tools_scope(), "web feed", 5)
+            .await
+            .unwrap();
+        assert_eq!(found, vec!["fetch"], "one name, once, and no ended tool");
+    }
+
+    #[tokio::test]
+    async fn an_empty_query_or_limit_finds_nothing_and_calls_no_embedder() {
+        let stores = stores().await;
+        for (query, limit) in [("  ", 5), ("web", 0)] {
+            let found = stores
+                .closest_docs(Mirrored::Tool, &tools_scope(), query, limit)
+                .await
+                .unwrap();
+            assert_eq!(found, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_tool_embeds_its_name_with_its_description() {
+        assert_eq!(Mirrored::Tool.label(), TOOL);
+        assert_eq!(
+            Mirrored::Tool.embed_input("now", "The current time."),
+            "now\nThe current time."
         );
     }
 

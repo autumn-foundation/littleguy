@@ -1471,6 +1471,13 @@ pub struct ModelConfig {
     pub council_name: Option<String>,
     /// The model of the reviewer, as `--reviewer-model-name`.
     pub reviewer_name: Option<String>,
+    /// The model of the unattended calls, as `--tick-model-name`: each
+    /// heartbeat tick, each reflection and each memory pass. A chat, the
+    /// brief and a booked wake keep the main model. A small, cheap model
+    /// fits, since no person waits for a tick (ADR
+    /// `a-tick-runs-on-a-cheaper-model`). With `batch`, the batches name
+    /// this model.
+    pub tick_name: Option<String>,
     /// Which calls go through the batch API of OpenRouter, at about half
     /// the price (ADR `unhurried-turns-go-by-batch`). `unattended` batches
     /// the heartbeat, each reflection, each memory pass and the council.
@@ -1536,6 +1543,7 @@ fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
         ("name", &raw.name),
         ("council_name", &raw.council_name),
         ("reviewer_name", &raw.reviewer_name),
+        ("tick_name", &raw.tick_name),
     ] {
         if value.as_deref().is_some_and(|name| name.trim().is_empty()) {
             return Err(ConfigError::ModelName(key));
@@ -1550,6 +1558,7 @@ fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
         name: raw.name.map(|name| name.trim().to_owned()),
         council_name: raw.council_name.map(|name| name.trim().to_owned()),
         reviewer_name: raw.reviewer_name.map(|name| name.trim().to_owned()),
+        tick_name: raw.tick_name.map(|name| name.trim().to_owned()),
         ..raw
     })
 }
@@ -7857,6 +7866,16 @@ mod tests {
         assert!(empty.to_string().contains("model.name"), "{empty}");
         assert!(parse("[model]\nprovider = \"gemini\"").is_err());
         assert!(parse("[model]\ntemperature = 1").is_err(), "an unknown key");
+    }
+
+    #[test]
+    fn the_model_section_names_a_tick_model_and_refuses_an_empty_one() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n{text}"));
+        assert_eq!(parse("").unwrap().model.tick_name, None);
+        let set = parse("[model]\ntick_name = \" vendor/cheap \"").unwrap();
+        assert_eq!(set.model.tick_name.as_deref(), Some("vendor/cheap"));
+        let empty = parse("[model]\ntick_name = \" \"").unwrap_err();
+        assert!(empty.to_string().contains("model.tick_name"), "{empty}");
     }
 
     #[test]

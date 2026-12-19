@@ -72,6 +72,7 @@ pub mod sprite_hold;
 pub mod tag_end;
 pub mod tenant_name;
 pub mod tick_calls;
+pub mod tick_model;
 pub mod unread;
 pub mod vet_verdict;
 

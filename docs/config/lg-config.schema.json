@@ -173,6 +173,13 @@
             "string",
             "null"
           ]
+        },
+        "tick_name": {
+          "description": "The model of the unattended calls, as `--tick-model-name`: each\nheartbeat tick, each reflection and each memory pass. A chat, the\nbrief and a booked wake keep the main model. A small, cheap model\nfits, since no person waits for a tick (ADR\n`a-tick-runs-on-a-cheaper-model`). With `batch`, the batches name\nthis model.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"

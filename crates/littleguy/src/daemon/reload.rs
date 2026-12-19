@@ -255,7 +255,7 @@ pub(super) struct Assembled {
 /// fetch counts with memory or plans on, and for the verdicts of projects
 /// (ADR `no-change-is-a-pass`), which keep them even with both off.
 #[cfg(feature = "self-debug")]
-fn run_log_opens_store(config: &Config) -> bool {
+const fn run_log_opens_store(config: &Config) -> bool {
     config.memory.enabled || config.tools.plans || config.projects.is_some()
 }
 

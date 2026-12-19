@@ -280,6 +280,7 @@ fn run_log(
             },
         )
         .effect(ToolEffect::ReadOnly)
+        .idempotent()
         .label(labels::UNTRUSTED_INPUT)
         .shared()
 }
@@ -317,6 +318,7 @@ fn model_usage(log: RunLog) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .shared()
 }
 
@@ -421,13 +423,10 @@ mod tests {
         let out = tool
             .execute(
                 json!({"view": "fetches", "hours": 1}),
-                &autumn_harvest_agent::ToolContext {
-                    run_id: autumn_harvest_agent::RunId::new("run-1"),
-                    call_id: String::from("call-1"),
-                    session_id: None,
-                    step: 0,
-                    workspace: None,
-                },
+                &autumn_harvest_agent::ToolContext::new(
+                    autumn_harvest_agent::RunId::new("run-1"),
+                    String::from("call-1"),
+                ),
             )
             .await
             .unwrap();
@@ -525,13 +524,10 @@ mod tests {
                 loaded: true,
             }])
             .unwrap();
-        let ctx = autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("run-1"),
-            call_id: String::from("call-1"),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("run-1"),
+            String::from("call-1"),
+        );
         let tool = tools(Path::new("lg.db"), Some(&stores), false).remove(0);
         let out = tool.execute(json!({"view": "loads"}), &ctx).await.unwrap();
         assert_eq!(out["loads"][0]["name"], "triage-inbox");
@@ -541,13 +537,10 @@ mod tests {
     #[tokio::test]
     async fn run_log_reads_the_tick_log_and_refuses_a_view_it_lacks() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-        let ctx = autumn_harvest_agent::ToolContext {
-            run_id: autumn_harvest_agent::RunId::new("run-1"),
-            call_id: String::from("call-1"),
-            session_id: None,
-            step: 0,
-            workspace: None,
-        };
+        let ctx = autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("run-1"),
+            String::from("call-1"),
+        );
         let full = tools(Path::new("lg.db"), Some(&stores), false).remove(0);
         let wakes = full.execute(json!({"view": "wakes"}), &ctx).await.unwrap();
         assert_eq!(wakes["ticks"], json!([]));

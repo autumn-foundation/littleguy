@@ -1,7 +1,12 @@
 //! Durable SQLite stores for the memory and the episode log of littleguy.
 //!
-//! autumn-harvest-agent 0.10 ships these two stores in process memory only
-//! (autumn-harvest#2604). [`SqliteStores`] keeps both in one SQLite file.
+//! autumn-harvest-agent 0.12 ships durable SQLite stores
+//! (autumn-harvest#2604). They open the file with the checkpoint on, and the
+//! replicator of `[durability]` must be the one checkpointer. No call
+//! changes the limit of a block in a stored scope. So [`SqliteStores`]
+//! keeps the memory and the episode log in one SQLite file until the
+//! engine has these two parts
+//! (roadmap entry `the-engine-keeps-the-memory`).
 //! The daemon puts it beside `lg.db`, so the runtime stays the one writer of
 //! `lg.db` (ADR 0001).
 //!
@@ -22,8 +27,8 @@
 //! (`camel_replies`), and the run of each op (`camel_runs`), with the
 //! `camel` feature.
 //!
-//! The file also keeps each tool call that waits for an approval
-//! ([`approvals`]), the answers of approvals that did not go out yet
+//! The file also keeps the engine notice of each tool call that waits for
+//! an approval ([`approvals`]), the answers of approvals that did not go out yet
 //! ([`kept_answers`]), and the goals and ideas of the assistant (`plans`,
 //! with the `plans` feature).
 //!
@@ -101,12 +106,12 @@ pub mod waiting;
 #[cfg(feature = "followups")]
 pub mod wakes;
 
-pub use approvals::{ApprovalRecord, Claim, Verdict};
+pub use approvals::{ApprovalRecord, Notice, Verdict};
 #[cfg(feature = "self-debug")]
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 32;
+pub const SCHEMA_VERSION: i64 = 34;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -146,9 +151,11 @@ CREATE TABLE IF NOT EXISTS episode_clears (
 );
 CREATE TABLE IF NOT EXISTS approvals (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    call_id   TEXT NOT NULL,
+    notice    TEXT,
+    execution TEXT,
     tool      TEXT NOT NULL,
     arguments TEXT NOT NULL,
+    truncated INTEGER NOT NULL DEFAULT 0,
     reason    TEXT NOT NULL,
     signal    TEXT UNIQUE,
     requester TEXT,
@@ -606,6 +613,7 @@ CREATE TABLE IF NOT EXISTS held_entries (
     at_ms      INTEGER NOT NULL,
     state      TEXT NOT NULL,
     decided_ms INTEGER,
+    attempt    INTEGER,
     UNIQUE (scope, edit_key)
 );
 CREATE TABLE IF NOT EXISTS fact_checks (
@@ -624,9 +632,11 @@ CREATE TABLE IF NOT EXISTS fact_ends (
     entry       TEXT NOT NULL,
     ended_by    TEXT NOT NULL,
     at_ms       INTEGER NOT NULL,
-    restored_ms INTEGER
+    restored_ms INTEGER,
+    attempt     INTEGER
 );
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
+CREATE UNIQUE INDEX IF NOT EXISTS approvals_notice ON approvals (notice);
 CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
 CREATE INDEX IF NOT EXISTS goals_status ON goals (status, next_check_ms);
@@ -1173,9 +1183,11 @@ impl SqliteStores {
                 )
                 .optional()?;
             match stored {
-                // An edit fails only by the rules of `apply_op`, and each such
-                // error is a `Tool` error.
-                Some(Some(message)) => Ok(Err(AgentError::new(ErrorKind::Tool, message))),
+                // An edit fails only by the rules of `apply_op`, so each stored
+                // error is a refusal. Engine 0.12 gives a refusal the kind
+                // `Refused` (autumn-harvest #3012). A row of an older build holds
+                // a refusal too, so it replays as `Refused` as well.
+                Some(Some(message)) => Ok(Err(AgentError::refused(message))),
                 Some(None) => Ok(current(&blocks, op)),
                 None => {
                     let result = autumn_harvest_agent::memory::apply_to(&mut blocks, op, labels);
@@ -1354,9 +1366,7 @@ fn current(blocks: &[MemoryBlock], op: &MemoryOp) -> Result<MemoryBlock, AgentEr
         .iter()
         .find(|block| block.label == op.block())
         .cloned()
-        .ok_or_else(|| {
-            AgentError::new(ErrorKind::Tool, format!("no memory block {:?}", op.block()))
-        })
+        .ok_or_else(|| AgentError::refused(format!("no memory block {:?}", op.block())))
 }
 
 fn load_log(conn: &Connection, scope: &MemoryScope) -> Result<EpisodeLog, Failure> {
@@ -1447,11 +1457,34 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
+    if found < 34 {
+        drop_policy_records(conn)?;
+    }
     #[cfg(feature = "plans")]
     plans::repair_goals(conn, sql_profile::now_ms())?;
     // A current file takes no write, so a start does not wait for a lock.
     if found != SCHEMA_VERSION {
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    Ok(())
+}
+
+/// Version 34: the engine notice replaces the record that the policy
+/// wrote before each wait. A record that no wait claimed has no signal, so
+/// nobody can decide it, and it goes. The call id column goes too.
+fn drop_policy_records(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute(
+        "DELETE FROM approvals WHERE signal IS NULL AND closed = 0",
+        [],
+    )?;
+    let mut statement = conn.prepare("PRAGMA table_info(approvals)")?;
+    let has_call_id = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .any(|name| name == "call_id");
+    if has_call_id {
+        conn.execute_batch("ALTER TABLE approvals DROP COLUMN call_id")?;
     }
     Ok(())
 }
@@ -1509,6 +1542,15 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 32 (issue 313): the key of the request that queued a prompt
     // run.
     ("prompt_runs", "key", "TEXT"),
+    // Version 33 (issue 315): the block state of the last attempt of a
+    // keep or a restore, so a retry replays its edit key.
+    ("held_entries", "attempt", "INTEGER"),
+    ("fact_ends", "attempt", "INTEGER"),
+    // Version 34: the engine notice of each wait, its run, and whether it
+    // cut the arguments.
+    ("approvals", "notice", "TEXT"),
+    ("approvals", "execution", "TEXT"),
+    ("approvals", "truncated", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

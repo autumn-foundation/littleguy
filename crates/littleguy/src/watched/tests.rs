@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, RunId, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{
+    AgentError, BoxFuture, ErrorKind, FnTool, RunId, Tool, ToolContext, ToolEffect,
+};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -12,11 +14,8 @@ fn ctx(call: &str) -> ToolContext {
 
 fn ctx_at(call: &str, step: u32) -> ToolContext {
     ToolContext {
-        run_id: RunId::new("r"),
-        call_id: call.to_owned(),
-        session_id: None,
         step,
-        workspace: None,
+        ..ToolContext::new(RunId::new("r"), call.to_owned())
     }
 }
 
@@ -71,7 +70,7 @@ async fn a_call_sends_its_start_with_the_input_and_its_end_with_the_result() {
         .unwrap();
     assert_eq!(out, serde_json::json!("hi"));
     let start = tool_of(rx.try_recv().unwrap());
-    assert_eq!(start.call, "r:0:c-1");
+    assert_eq!(start.call, littleguy_core::call_key(&ctx("c-1")));
     assert_eq!(start.tool, "echo");
     assert_eq!(start.effect, "write");
     assert_eq!(start.phase, ToolPhase::Start);
@@ -158,8 +157,104 @@ async fn a_reused_call_id_in_a_later_round_is_a_new_call() {
     let calls: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
         .map(|piece| tool_of(piece).call)
         .collect();
-    assert_eq!(
-        calls,
-        ["r:0:call_0", "r:0:call_0", "r:1:call_0", "r:1:call_0"]
+    let (first, second) = (
+        littleguy_core::call_key(&ctx_at("call_0", 0)),
+        littleguy_core::call_key(&ctx_at("call_0", 1)),
     );
+    assert_ne!(first, second);
+    assert_eq!(calls, [first.clone(), first, second.clone(), second]);
+}
+
+/// A tool whose effect call returns an undo token.
+#[derive(Debug)]
+struct Undoable;
+
+impl Tool for Undoable {
+    fn name(&self) -> &'static str {
+        "undoable"
+    }
+
+    fn description(&self) -> &'static str {
+        "Takes back its own write."
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object"})
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: serde_json::Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
+        Box::pin(async { Ok(serde_json::json!("plain")) })
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        _input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        let target = autumn_harvest_agent::reversibility::TargetRef::new("t").unwrap_or_default();
+        let token = UndoToken::new(
+            ctx.effect_key(),
+            target,
+            autumn_harvest_agent::reversibility::Inverse::Discard,
+        );
+        Box::pin(async move { Ok(Executed::new(serde_json::json!("wrote")).with_undo(token)) })
+    }
+
+    fn compensate<'a>(
+        &'a self,
+        _token: &'a UndoToken,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        Box::pin(async { Ok(CompensationStatus::Restored) })
+    }
+}
+
+#[tokio::test]
+async fn an_effect_call_sends_its_pieces_and_keeps_its_token() {
+    let live = Arc::new(Live::default());
+    let mut rx = watched_by(&live, true);
+    let tool = Watched::wrap(Arc::new(Undoable), &live);
+    let ctx = ctx("c-1");
+    let executed = tool
+        .execute_effect(serde_json::json!({"text": "hi"}), &ctx)
+        .await
+        .unwrap();
+    assert!(executed.undo.is_some());
+    let start = tool_of(rx.try_recv().unwrap());
+    assert_eq!(start.phase, ToolPhase::Start);
+    assert_eq!(start.input.as_deref(), Some(r#"{"text":"hi"}"#));
+    let end = tool_of(rx.try_recv().unwrap());
+    assert_eq!(end.phase, ToolPhase::Done);
+    assert_eq!(end.output.as_deref(), Some("wrote"));
+}
+
+#[tokio::test]
+async fn a_stopped_op_runs_no_effect_call_but_still_takes_one_back() {
+    let live = Arc::new(Live::default());
+    let mut rx = watched_by(&live, true);
+    let tool = Watched::wrap(Arc::new(Undoable), &live);
+    let ctx = ctx("c-1");
+    let token = tool
+        .execute_effect(serde_json::json!({}), &ctx)
+        .await
+        .unwrap()
+        .undo
+        .expect("a token");
+    assert!(live.stop("m-1"));
+    let refused = tool
+        .execute_effect(serde_json::json!({}), &ctx)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains(STOPPED));
+    let status = tool.compensate(&token, &ctx).await.unwrap();
+    assert_eq!(status, CompensationStatus::Restored);
+    let ends: Vec<ToolPhase> = std::iter::from_fn(|| rx.try_recv().ok())
+        .map(|piece| tool_of(piece).phase)
+        .filter(|phase| *phase != ToolPhase::Start)
+        .collect();
+    assert_eq!(ends, [ToolPhase::Done, ToolPhase::Failed, ToolPhase::Done]);
 }

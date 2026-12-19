@@ -42,8 +42,8 @@ the prompt, or copies a stale one.
   the memory snapshot follow it.
 - A head line tells the model that these are the words of the owner, and
   that what it learns belongs in its memory.
-- `user` is a profile section of a reload (ADR 0018). A new text applies
-  from the next message.
+- A reload applies `user` (ADR 0018). A new text applies from the next
+  message.
 - zerg keeps one profile for each owner on its account page and puts it
   in the base config of each agent of that owner. An agent config that
   sets `[user]` itself wins, so `about = ""` turns the profile off for

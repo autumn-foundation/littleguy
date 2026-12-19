@@ -177,7 +177,12 @@ impl MemoryFleet {
 
     /// Closes the memory and stops the replication. The last generation
     /// gets more tries until `left` ends.
-    pub(super) async fn close(mut self, left: Duration) {
+    ///
+    /// It returns the closed fleet. The fleet shares the slot ownership of
+    /// the tenant fleet, so it must cast its release vote once the renew
+    /// loop stops (autumn-web #3826). Without the vote, the slots lapse
+    /// instead of being released.
+    pub(super) async fn close(mut self, left: Duration) -> DatabaseFleet<AletheiaDbEngine> {
         self.replication.set_shutdown_deadline_in(left);
         drop(self.open.take());
         self.fleet.close_all().await;
@@ -192,6 +197,7 @@ impl MemoryFleet {
         if let Some(shipper) = self.shipper.take() {
             let _ = tokio::task::spawn_blocking(move || shipper.join()).await;
         }
+        self.fleet
     }
 }
 

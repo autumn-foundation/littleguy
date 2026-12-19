@@ -16,6 +16,11 @@
 //! has no skill, so the lens removes `discover_skills` from it. The kernel
 //! `littleguy_core::catalog::lists_skill` decides each line, and Verus
 //! proves it.
+//!
+//! `discover_skills` ranks by the words of the name and the description.
+//! With memory on, the mirror of AletheiaDB holds each skill (ADR 0050),
+//! and the call ranks by the meaning too (ADR
+//! `catalogs-search-by-meaning`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -29,7 +34,7 @@ use littleguy_core::catalog::{self as kernel, DISCOVER_SKILLS};
 use littleguy_models::prefix::split_snapshot;
 use serde_json::{Value, json};
 
-use crate::discover::{Ask, discover_schema, more_hint};
+use crate::discover::{Ask, ByMeaning, discover_schema, more_hint};
 use crate::plans::SkillsDir;
 
 /// The sentence of the engine listing after its heading.
@@ -131,15 +136,13 @@ pub fn shown(request: &ChatRequest, keep: &BTreeSet<String>) -> Option<ChatReque
         .iter()
         .any(|tool| tool.name == LOAD_SKILL_TOOL)
     {
-        return Some(ChatRequest {
-            tools: request
-                .tools
-                .iter()
-                .filter(|tool| tool.name != DISCOVER_SKILLS)
-                .cloned()
-                .collect(),
-            ..request.clone()
-        });
+        let tools = request
+            .tools
+            .iter()
+            .filter(|tool| tool.name != DISCOVER_SKILLS)
+            .cloned()
+            .collect();
+        return Some(crate::request_parts::with_tools(request, tools));
     }
     let mut changed = false;
     let messages: Vec<ChatMessage> = request
@@ -168,10 +171,7 @@ pub fn shown(request: &ChatRequest, keep: &BTreeSet<String>) -> Option<ChatReque
             }
         })
         .collect();
-    changed.then(|| ChatRequest {
-        messages,
-        ..request.clone()
-    })
+    changed.then(|| crate::request_parts::with_messages(request, messages))
 }
 
 /// `model` behind the skill lens: each request lists only the skills of
@@ -233,25 +233,29 @@ impl AgentModel for SkillLens {
     }
 }
 
-/// The `discover_skills` tool over the skills folder of `skills`.
+/// The `discover_skills` tool over the skills folder of `skills`. With
+/// `meaning`, it ranks by the meaning too.
 #[must_use]
-pub fn tool(skills: &SkillsDir) -> Arc<dyn Tool> {
+pub fn tool(skills: &SkillsDir, meaning: Option<ByMeaning>) -> Arc<dyn Tool> {
     Arc::new(Discover {
         skills: skills.clone(),
+        meaning,
     })
 }
 
-/// `discover_skills`: find skills by words.
+/// `discover_skills`: find skills by words and by meaning.
 #[derive(Debug)]
 struct Discover {
     /// The skills folder of the config that runs now.
     skills: SkillsDir,
+    /// The meaning search over the mirror of the skills.
+    meaning: Option<ByMeaning>,
 }
 
 impl Discover {
-    fn run(&self, input: &Value) -> Result<Value, AgentError> {
+    async fn run(&self, input: &Value) -> Result<Value, AgentError> {
         let ask = Ask::parse(input)?;
-        let mut known: Vec<(String, String)> = self
+        let mut loaded: Vec<(String, String, String)> = self
             .skills
             .get()
             .and_then(|dir| crate::skills::load(&dir).ok())
@@ -259,18 +263,37 @@ impl Discover {
                 shelf
                     .skills
                     .into_iter()
-                    .map(|skill| (skill.name, skill.description))
+                    .map(|skill| (skill.name, skill.description, skill.body))
                     .collect()
             })
             .unwrap_or_default();
         // The engine lists skills in name order. The tool does too.
-        known.sort();
-        let found = kernel::rank(
-            ask.query,
-            known
+        loaded.sort();
+        // The mirror embeds the description and the body, so a change to
+        // either asks the meaning search again.
+        let digest = crate::fnv::fnv1a(
+            &loaded
                 .iter()
-                .map(|(name, about)| (name.as_str(), about.as_str())),
+                .map(|(name, about, body)| format!("{name}\0{about}\0{body}"))
+                .collect::<Vec<_>>()
+                .join("\0"),
         );
+        let known: Vec<(String, String)> = loaded
+            .into_iter()
+            .map(|(name, about, _)| (name, about))
+            .collect();
+        let items: Vec<(&str, &str)> = known
+            .iter()
+            .map(|(name, about)| (name.as_str(), about.as_str()))
+            .collect();
+        let meaning = match &self.meaning {
+            Some(meaning) => {
+                let names: Vec<&str> = items.iter().map(|(name, _)| *name).collect();
+                meaning.order(ask.query, &names, digest).await
+            }
+            None => Vec::new(),
+        };
+        let found = kernel::fuse(ask.query, &items, &meaning);
         let (start, end) = ask.page(found.len());
         let listed: Vec<Value> = found
             .get(start..end)
@@ -309,7 +332,8 @@ impl Tool for Discover {
     fn description(&self) -> &'static str {
         "Find a skill: know-how that you read with load_skill. The skill list in \
          your prompt shows only the core skills. Look here before a task that a \
-         skill may cover. Give words to find in the name and the description. \
+         skill may cover. Give words to find in the name and the description, \
+         or say what the task is. \
          Give no query to list all skills, up to 100 a call. When `more` is \
          above 0, call again with the offset that `next` names."
     }
@@ -323,11 +347,16 @@ impl Tool for Discover {
         input: Value,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
-        Box::pin(std::future::ready(self.run(&input)))
+        Box::pin(async move { self.run(&input).await })
     }
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+
+    /// A read changes nothing, so a repeat changes nothing (issue #474).
+    fn idempotent(&self) -> bool {
+        true
     }
 
     fn interruptible(&self) -> bool {

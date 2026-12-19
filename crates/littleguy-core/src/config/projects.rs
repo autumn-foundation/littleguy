@@ -34,8 +34,8 @@ pub enum ProjectTools {
     #[default]
     Typed,
     /// `run_code` with the checkout as its work folder, and no typed file
-    /// tools. The config refuses it until `run_code` runs in a project
-    /// (autumn-harvest issue #2952).
+    /// tools. `run_code` reaches a checkout only on a project Sprite, so
+    /// the config needs `sprite = true` on each project.
     Shell,
 }
 
@@ -53,8 +53,8 @@ pub(super) struct RawProjects {
     git_url: Option<String>,
     /// How the model works on the files: `typed` (the default) gives
     /// `project_read` and `project_edit`. `shell` hides them and leaves
-    /// `run_code` in the checkout. `shell` waits for `run_code` in a
-    /// project (autumn-harvest issue #2952), so the config refuses it now.
+    /// `run_code` in the checkout. `run_code` reaches a checkout only on a
+    /// project Sprite, so `shell` needs `sprite = true` on each project.
     tools: Option<ProjectTools>,
     /// The projects.
     #[serde(default)]
@@ -177,6 +177,12 @@ struct RawProject {
     /// open a draft PR. The default is false. The owner turns it on (ADR
     /// `one-permission-model`).
     unattended: Option<bool>,
+    /// Whether the work tree of the project lives on its own project
+    /// Sprite, which zerg holds (ADR `a-project-runs-on-its-own-sprite`).
+    /// lg keeps only the git folder then. zerg writes the key once the
+    /// project Sprite answers. The default is false. A build without the
+    /// feature `project-sprite` refuses true.
+    sprite: Option<bool>,
     /// A retired key: `unattended` now. lg still reads it, with a note.
     /// The schema leaves it out.
     #[schemars(skip)]
@@ -200,6 +206,12 @@ pub struct ProjectsConfig {
 }
 
 impl ProjectsConfig {
+    /// Whether a project of the section lives on a project Sprite.
+    #[must_use]
+    pub fn any_sprite(&self) -> bool {
+        self.projects.iter().any(|project| project.sprite)
+    }
+
     /// The project named `name`.
     #[must_use]
     pub fn project(&self, name: &str) -> Option<&Project> {
@@ -220,6 +232,8 @@ pub struct Project {
     pub base: String,
     /// Whether a run that no person watches may code in the project.
     pub unattended: bool,
+    /// Whether the work tree lives on the project Sprite of the project.
+    pub sprite: bool,
 }
 
 /// Whether `name` is a project name.
@@ -278,12 +292,6 @@ fn projects(
     let bad = |why: String| ConfigError::Projects(why);
     let mutants = mutants(raw.mutants.as_ref())?;
     let tools = raw.tools.unwrap_or_default();
-    if tools == ProjectTools::Shell {
-        return Err(bad(String::from(
-            "tools = \"shell\" needs run_code in a project, which waits for \
-             autumn-harvest issue #2952 in the engine that lg uses",
-        )));
-    }
     let remote = san_mateo
         .and_then(|section| section.remote.as_ref())
         .ok_or_else(|| {
@@ -363,7 +371,19 @@ fn projects(
             repo: project.repo.to_ascii_lowercase(),
             base,
             unattended,
+            sprite: project.sprite.unwrap_or(false),
         });
+    }
+    // The shell mode hides the typed file tools, so `run_code` must reach
+    // each checkout. It reaches one only on a project Sprite.
+    if tools == ProjectTools::Shell
+        && let Some(local) = projects.iter().find(|project| !project.sprite)
+    {
+        return Err(bad(format!(
+            "tools = \"shell\" needs run_code in each checkout, and run_code reaches a \
+             checkout only on a project Sprite: project `{}` has no `sprite = true`",
+            local.name
+        )));
     }
     Ok(ProjectsConfig {
         dir: raw.dir.map(PathBuf::from),

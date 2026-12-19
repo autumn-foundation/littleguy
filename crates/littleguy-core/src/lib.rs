@@ -23,8 +23,10 @@ pub mod compaction;
 pub mod config;
 pub mod conflict;
 pub mod diary;
+pub mod edit_attempt;
 pub mod embed;
 pub mod entity;
+pub mod explore;
 pub mod fact_key;
 pub mod find;
 pub mod folder_path;
@@ -35,6 +37,7 @@ pub mod ics;
 pub mod ids;
 pub mod lately;
 pub mod latency;
+pub mod list_marker;
 pub mod memory_copies;
 pub mod memory_room;
 pub mod metaskill;
@@ -46,6 +49,8 @@ pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
 pub mod permissions;
+pub mod project_sprite;
+pub mod projection;
 pub mod prompt_gate;
 pub mod quiet;
 pub mod quote;
@@ -56,6 +61,7 @@ pub mod ref_clash;
 pub mod reload;
 pub mod request_size;
 pub mod resend;
+pub mod reversibility;
 pub mod rhythm;
 pub mod route;
 pub mod run_key;
@@ -89,11 +95,11 @@ pub use config::{
     MemoryBackend, MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider,
     ModelReasoning, MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig,
     PlanOps, Project, ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension,
-    RemoteSanMateo, Replica, ResearchConfig, RunEnv, RunLimits, RunsConfig, S3Replica,
-    SanMateoConfig, SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig, SandboxFiles,
-    SandboxLimits, ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig, TickWrites,
-    Toolchain, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender, env_name_refusal,
-    san_mateo_integration, slack_sender,
+    RemoteSanMateo, Replica, ResearchConfig, ReversibilityConfig, ReversibilityMode, RunEnv,
+    RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
+    SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig,
+    SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig,
+    chat_user, discord_sender, env_name_refusal, san_mateo_integration, slack_sender,
 };
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};

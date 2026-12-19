@@ -45,7 +45,6 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument as _;
 
 use crate::approvals::Requester;
-use crate::brief::BriefDelivery;
 use crate::camel::Camel;
 use crate::chats::Chats;
 #[cfg(feature = "oauth")]
@@ -499,8 +498,9 @@ fn notes_of(
 
 /// The harness of the assistant. With `memory`, the assistant keeps notes
 /// and an episode log in that store. `db` is the database that the
-/// consolidation dispatcher reads. With `brief`, the delivery sends the
-/// answer of each heartbeat tick to the owner. The daemon arms each tick.
+/// consolidation dispatcher reads. `delivery` keeps the engine notice of
+/// each call that waits, and with a brief it sends the answer of each
+/// heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
 /// tools are on. `guard` adds the `run_code` tool, the flow rules and the
 /// approval gate. Each run that `holds` holds may only read (ADR 0054),
@@ -519,7 +519,7 @@ pub fn harness(
     config: &Config,
     models: &crate::batch::Models,
     memory: Option<(crate::memory::Stores, &Path)>,
-    brief: Option<Arc<BriefDelivery>>,
+    delivery: crate::notices::Notices,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
     holds: crate::guard::Holds,
@@ -530,7 +530,7 @@ pub fn harness(
         // A tick with no cap of its own takes this one too. With no bound
         // in the config, an op runs until the model answers (ADR 0034).
         .max_steps(config.max_steps.unwrap_or(u32::MAX))
-        // Each op ends its run, so the next op reads the profile again
+        // Each op ends its run, so a run holds the history of one op
         // (ADR 0035).
         .max_ops_per_run(runs::OPS_PER_RUN);
     // With no cap in the config, the cap follows the window of the model.
@@ -643,10 +643,50 @@ pub fn harness(
         harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
         profile = crate::memory::profile(profile, &config.memory, unattended);
     }
-    if let Some(delivery) = brief {
-        harness = harness.delivery(delivery);
+    if delivery.delivers_reports() {
         profile = profile.deliver();
     }
+    if !delivery.is_empty() {
+        harness = harness.delivery(Arc::new(delivery));
+    }
+    opted_in(harness, profile, config)
+}
+
+/// `harness` with the assistant of `profile`, in the reversibility mode of
+/// `config` (ADR `write-reversibility-in-shadow`). Under `shadow`, the
+/// profile opts in and the ceiling of the worker allows it, so the engine
+/// records the class of each call and counts what `enforce` would do. No
+/// decision changes. With no section or `off`, the profile stays as it
+/// was, so an op records no new patch marker.
+#[cfg(feature = "reversibility")]
+fn opted_in(harness: AgentHarness, mut profile: AgentProfile, config: &Config) -> AgentHarness {
+    use autumn_harvest_agent::reversibility::RevMode;
+    use littleguy_core::ReversibilityMode;
+
+    let mode = config
+        .reversibility
+        .map_or(ReversibilityMode::Off, |section| section.mode);
+    if mode == ReversibilityMode::Off {
+        return harness.agent(profile);
+    }
+    match harness.clone().reversibility_ceiling(RevMode::Shadow) {
+        Ok(raised) => {
+            profile.reversibility = Some(RevMode::Shadow);
+            raised.agent(profile)
+        }
+        // The engine refuses only a mode of a newer release, never
+        // `Shadow`. So this arm keeps the assistant as it was.
+        Err(error) => {
+            tracing::warn!(%error, "the engine refused the shadow ceiling, so reversibility is off");
+            harness.agent(profile)
+        }
+    }
+}
+
+/// A build without reversibility adds the assistant as it is. A config
+/// with the section fails the start ([`crate::features::check`]).
+#[cfg(not(feature = "reversibility"))]
+fn opted_in(harness: AgentHarness, profile: AgentProfile, _config: &Config) -> AgentHarness {
     harness.agent(profile)
 }
 
@@ -1291,11 +1331,12 @@ pub struct Daemon {
     kit: Box<reload::Kit>,
     /// The readers of the answers that the model writes now.
     live: Arc<live::Live>,
-    /// Whether the run of the assistant must end before the next op, so
-    /// that op reads a new profile (ADR 0035).
-    roll_due: bool,
-    /// The ends that this daemon asked for, for their idempotency keys.
-    rolls: u64,
+    /// Whether the engine must read the profile of the assistant again
+    /// before the next op (ADR 0035).
+    reload_due: bool,
+    /// The profile reloads that this daemon sent, for their idempotency
+    /// keys.
+    reloads: u64,
     /// When the last purge of the ended runs finished.
     purged_at: Option<Timestamp>,
     /// When the held memory writes last expired (ADR
@@ -1330,12 +1371,20 @@ pub struct Daemon {
     /// The runs that the last idle check listed. No commit means no run
     /// started or ended, so the next check reuses them.
     listed: Option<Listed>,
+    /// The last wake read of the runtime, while no connection committed
+    /// since and it has not fallen due (ADR
+    /// `a-quiet-tick-reads-its-wake-once`). A lock holds it, so the view,
+    /// which has a shared borrow, keeps it too.
+    woke: std::sync::Mutex<Option<KeptWake>>,
     /// How many idle ticks drove the assistant. A test seam.
     #[cfg(test)]
     idle_drives: u64,
     /// How many idle checks listed the runs. A test seam.
     #[cfg(test)]
     idle_lists: u64,
+    /// How many times the daemon read the wake of the runtime. A test seam.
+    #[cfg(test)]
+    wake_reads: std::sync::atomic::AtomicU64,
 }
 
 /// The wall clock of the daemon. Tests set one clock for the daemon and its
@@ -1422,6 +1471,8 @@ impl Daemon {
         let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
         let mut kit = reload::Kit {
+            #[cfg(all(feature = "catalog", feature = "aletheia"))]
+            tool_mirror: crate::mirror::ToolMirror::default(),
             db: db.to_path_buf(),
             runtime,
             // A side model defaults to the model of the assistant.
@@ -1463,6 +1514,8 @@ impl Daemon {
             projects_dir: crate::projects::Dir::default(),
             #[cfg(feature = "mutants")]
             projects: None,
+            #[cfg(feature = "project-sprite")]
+            sprite_projects: None,
             #[cfg(feature = "mutants")]
             mutants: crate::mutants::Link::default(),
             #[cfg(feature = "scripts")]
@@ -1512,6 +1565,8 @@ impl Daemon {
             #[cfg(feature = "gate")]
             gate_waiting: None,
             untrusted: Arc::default(),
+            #[cfg(test)]
+            tools: Vec::new(),
             presence: crate::ticks::Presence::default(),
             #[cfg(feature = "self-debug")]
             boot: crate::config_view::Boot::this_process().clone(),
@@ -1566,8 +1621,8 @@ impl Daemon {
             kit: Box::new(kit),
             live,
             // A run from before this start holds an old profile.
-            roll_due: true,
-            rolls: 0,
+            reload_due: true,
+            reloads: 0,
             purged_at: None,
             held_expired_at: None,
             #[cfg(feature = "fact-conflicts")]
@@ -1582,10 +1637,13 @@ impl Daemon {
             commits,
             quiet: None,
             listed: None,
+            woke: std::sync::Mutex::new(None),
             #[cfg(test)]
             idle_drives: 0,
             #[cfg(test)]
             idle_lists: 0,
+            #[cfg(test)]
+            wake_reads: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1968,6 +2026,7 @@ impl Daemon {
                 },
             )),
             Request::History => self.history().await,
+            Request::Reversibility => self.reversibility().await,
             Request::Unread => self.unread().await,
             Request::MarkSeen { mark, shown } => self.mark_seen(&mark, shown).await,
             Request::Thread => self.thread().await,
@@ -2325,7 +2384,7 @@ impl Daemon {
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before this message.
-        self.roll().await?;
+        self.reload_profile().await?;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
@@ -2503,7 +2562,7 @@ impl Daemon {
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
             Response::Pairing { code } => (pairing_text(code.as_deref()), false),
-            Response::Waiting { approval } => (crate::approvals::waiting_text(approval), true),
+            Response::Waiting { approval } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
         Ok(Some(Outgoing {
@@ -2589,6 +2648,32 @@ impl Daemon {
             let turns = state.map_or_else(Vec::new, |state| turns(&state.transcript));
             Ok(Response::History { turns })
         }
+    }
+
+    /// The reversibility counters of the assistant, read by the loop when
+    /// the snapshot cannot give the state (ADR
+    /// `write-reversibility-in-shadow`).
+    #[cfg(feature = "reversibility")]
+    fn reversibility(&self) -> impl Future<Output = Result<Response>> + Send + 'static {
+        // The query starts now, so the future holds no borrow of the daemon.
+        let query = self.state();
+        let config = self.kit.config.clone();
+        async move {
+            let state = query.await?;
+            Ok(reversibility::answer(&config, state.as_ref()))
+        }
+    }
+
+    /// Reversibility is off in a build without it.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reversibility reads the state of the assistant"
+    )]
+    fn reversibility(&self) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("reversibility", "reversibility"),
+        }))
     }
 
     /// How many turns that the assistant sent on its own came after the
@@ -3349,9 +3434,30 @@ impl Daemon {
     /// failed read logs and gives none, so a hook still answers.
     #[must_use]
     pub fn next_wake_ms(&self) -> Option<i64> {
-        self.rt.next_wake_at().unwrap_or_else(|error| {
+        self.next_wake(self.commit_count()).unwrap_or_else(|error| {
             tracing::warn!(error = %error, "the next wake could not be read");
             None
+        })
+    }
+
+    /// The time of the next wake of the runtime, in epoch milliseconds.
+    /// `count` is the commit count that the caller read before this call.
+    /// With no commit since the kept read and no kept wake due, the kept
+    /// wake answers (ADR `a-quiet-tick-reads-its-wake-once`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read its wakes.
+    fn next_wake(&self, count: Option<i64>) -> autumn_harvest_sqlite::SqliteResult<Option<i64>> {
+        let mut kept = self
+            .woke
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        KeptWake::or_read(&mut kept, count, &self.clock, || {
+            #[cfg(test)]
+            self.wake_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.rt.next_wake_at()
         })
     }
 
@@ -3521,7 +3627,7 @@ impl Daemon {
             return Ok(Poll::Needed);
         }
         let now = (self.clock)().as_millisecond();
-        if self.rt.next_wake_at()?.is_some_and(|at| at <= now) {
+        if self.next_wake(count)?.is_some_and(|at| at <= now) {
             return Ok(Poll::Needed);
         }
         Ok(Poll::Idle(listed.run))
@@ -3575,12 +3681,19 @@ impl Daemon {
             return Ok(None);
         };
         let before = self.commit_count();
-        if let (Some(quiet), Some(before)) = (&self.quiet, before) {
+        if let (Some(quiet), Some(before)) = (&mut self.quiet, before) {
             let now = (self.clock)().as_millisecond();
-            let due = self
-                .rt
-                .next_wake_since(quiet.started)?
-                .is_some_and(|at| at <= now);
+            // The wake since the drive keeps as the wake of the check does
+            // (ADR `a-quiet-tick-reads-its-wake-once`).
+            let (rt, started) = (&self.rt, quiet.started);
+            #[cfg(test)]
+            let reads = &self.wake_reads;
+            let due = KeptWake::or_read(&mut quiet.woke, Some(before), &self.clock, || {
+                #[cfg(test)]
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                rt.next_wake_since(started)
+            })?
+            .is_some_and(|at| at <= now);
             if littleguy_core::quiet::reuses(quiet.exec == exec, quiet.count, before, due) {
                 return Ok(Some(quiet.wait.state()));
             }
@@ -3602,6 +3715,7 @@ impl Daemon {
                 count: after,
                 started,
                 wait,
+                woke: None,
             });
         }
         Ok(state)
@@ -3609,7 +3723,7 @@ impl Daemon {
 
     /// The commit count of the runtime database, or `None` when it cannot
     /// be read. A tick without a count drives.
-    fn commit_count(&mut self) -> Option<i64> {
+    fn commit_count(&self) -> Option<i64> {
         self.commits
             .count()
             .inspect_err(|error| tracing::debug!(%error, "the commit count failed"))
@@ -3642,7 +3756,7 @@ impl Daemon {
         #[cfg(feature = "council")]
         let started = (self.clock)();
         // A new profile reaches the run before a tick.
-        self.roll().await?;
+        self.reload_profile().await?;
         // A poll fires each due schedule, such as the nightly consolidation,
         // and drives every run once. The drive below drives the assistant
         // anyway, so the tick polls only when the poll has more to do.
@@ -3675,6 +3789,9 @@ impl Daemon {
         // A wait can start or end without a message: a brief tick asks, or
         // a deadline passes.
         self.settle(run.as_ref(), None).await?;
+        // A call that waits for a connect goes on once the owner connects
+        // (ADR `a-call-waits-for-a-connect`).
+        self.answer_connect().await;
         // The release sends the kept answers first.
         self.release_held().await;
         // The proposals of the ops of this tick get their marks, and then
@@ -3736,6 +3853,58 @@ struct Quiet {
     started: i64,
     /// The wait that the drive ended in.
     wait: Wait,
+    /// The wake since the start of the drive, as the last quiet tick read
+    /// it (ADR `a-quiet-tick-reads-its-wake-once`).
+    woke: Option<KeptWake>,
+}
+
+/// A wake read of the runtime, kept with the commit count before it and
+/// the time after it (ADR `a-quiet-tick-reads-its-wake-once`).
+///
+/// With no commit, the database is the same. A later read then only drops
+/// a backoff that ended, so a wake that has not fallen due stays the
+/// wake. The kept wake answers until a commit, until it falls due, or
+/// until the clock goes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeptWake {
+    /// The commit count before the read.
+    count: i64,
+    /// The time after the read, in epoch milliseconds.
+    read: i64,
+    /// The wake that the read gave, or `None` for no wake.
+    wake: Option<i64>,
+}
+
+impl KeptWake {
+    /// The wake in `kept` when the tick may answer with it, or else the
+    /// wake that `read` gives, which `kept` then keeps. `count` is the
+    /// commit count that the caller read before this call. A count that
+    /// failed keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `read`, and keeps nothing.
+    fn or_read<E>(
+        kept: &mut Option<Self>,
+        count: Option<i64>,
+        clock: &Clock,
+        read: impl FnOnce() -> Result<Option<i64>, E>,
+    ) -> Result<Option<i64>, E> {
+        let at = clock().as_millisecond();
+        if let Some(held) = *kept
+            && !littleguy_core::quiet::rereads(Some(held.count), count, held.read, held.wake, at)
+        {
+            return Ok(held.wake);
+        }
+        *kept = None;
+        let wake = read()?;
+        *kept = count.map(|count| Self {
+            count,
+            read: clock().as_millisecond(),
+            wake,
+        });
+        Ok(wake)
+    }
 }
 
 /// A wait that an idle tick may reuse: on a signal or on a timer.
@@ -4625,6 +4794,33 @@ fn queue(
     (task, rx)
 }
 
+/// How long the loop waits for its aborted tasks. A task in a blocking
+/// call, such as a model call of an eval, stops only when the call ends.
+/// The loop does not wait that long.
+const TASKS_STOP: Duration = Duration::from_secs(5);
+
+/// Aborts each task beside the loop, and waits for it for at most
+/// [`TASKS_STOP`]. An aborted task stops only at its next await. So the
+/// loop waits, and no task holds a store when the loop ends. A late write
+/// then puts no file back in a folder that a fresh session removed.
+async fn stop_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
+    for task in &tasks {
+        task.abort();
+    }
+    let joined = async {
+        for task in tasks {
+            if let Err(error) = task.await
+                && error.is_panic()
+            {
+                tracing::warn!(%error, "a task beside the loop panicked");
+            }
+        }
+    };
+    if tokio::time::timeout(TASKS_STOP, joined).await.is_err() {
+        tracing::warn!("a task beside the loop did not stop in time");
+    }
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -4730,9 +4926,7 @@ async fn serve(
         // Each job may change what a read sees: a pair, a reload, a skill.
         daemon.publish();
     }
-    for task in tasks {
-        task.abort();
-    }
+    stop_tasks(tasks).await;
     // No job runs now. A reply route that waits fails at once.
     drop(rx);
     #[cfg(feature = "camel")]
@@ -4967,10 +5161,16 @@ async fn stream_chat(
     result
 }
 
-/// Writes each piece as it comes, until the answer comes. The sink sends
-/// each piece during the drive, before the owner answers, so the pieces
-/// that still wait then are written first. A reader that goes keeps the op
-/// running to its end.
+/// How often a relay checks that its client is still connected.
+const HANG_UP_CHECK: Duration = Duration::from_secs(1);
+
+/// Writes each piece as it comes, until the answer comes.
+///
+/// The sink sends each piece during the drive, before the owner answers,
+/// so the pieces that still wait then are written first. When the reader
+/// goes, the op runs to its end. The relay then closes the pieces of the
+/// op. So each editor call of the op ends at once, and does not wait for
+/// its limit (issue 317).
 async fn relay(
     answer: oneshot::Receiver<Response>,
     mut taken: mpsc::Receiver<live::Piece>,
@@ -4978,6 +5178,7 @@ async fn relay(
 ) -> Result<Response> {
     let mut answer = std::pin::pin!(answer);
     let mut written = Ok(());
+    let mut gone = false;
     let response = loop {
         tokio::select! {
             biased;
@@ -4985,6 +5186,14 @@ async fn relay(
                 if let (Ok(()), Some(line)) = (&written, wire_piece(piece)) {
                     written = write_line(write, &line).await;
                 }
+                if written.is_err() && !gone {
+                    gone = true;
+                    taken.close();
+                }
+            }
+            () = hung_up(write), if !gone => {
+                gone = true;
+                taken.close();
             }
             response = &mut answer => break response,
         }
@@ -4995,6 +5204,19 @@ async fn relay(
         }
     }
     written.and_then(|()| response.context("the daemon dropped the request"))
+}
+
+/// Ends when the peer of `write` closes the whole stream.
+///
+/// The bridge closes its write side after it sends its request. So an end
+/// of file on the read side is not a hang-up.
+async fn hung_up(write: &tokio::net::unix::OwnedWriteHalf) {
+    loop {
+        match write.ready(tokio::io::Interest::WRITABLE).await {
+            Ok(ready) if !ready.is_write_closed() => tokio::time::sleep(HANG_UP_CHECK).await,
+            _ => return,
+        }
+    }
 }
 
 /// A live piece as a line of the wire. The answer is the response line,
@@ -5246,6 +5468,8 @@ mod refine;
 mod reload;
 #[cfg(feature = "camel")]
 mod replies;
+#[cfg(feature = "reversibility")]
+mod reversibility;
 #[cfg(feature = "auto-approve")]
 mod review;
 #[cfg(feature = "rhythm")]
@@ -7984,7 +8208,9 @@ mod tests {
                 let facts: Vec<serde_json::Value> = user
                     .lines()
                     .filter(|line| line.contains("tea"))
-                    .filter_map(|line| line.split("id=\"").nth(1)?.split('"').next())
+                    // Engine 0.12 lists the facts of the block first, each
+                    // with an id of its own. Only an episode is a source.
+                    .filter_map(|line| line.split("<episode id=\"").nth(1)?.split('"').next())
                     .map(|id| {
                         serde_json::json!({
                             "subject": "mark", "relation": "likes", "object": "tea",
@@ -8421,8 +8647,10 @@ mod tests {
                         passes.push(user.clone());
                         passes.len()
                     };
+                    // The facts of the block come first, with ids of their
+                    // own. The source is the episode.
                     let id = user
-                        .split("id=\"")
+                        .split("<episode id=\"")
                         .nth(1)
                         .and_then(|rest| rest.split('"').next())
                         .unwrap_or_default()
@@ -11982,12 +12210,17 @@ mod tests {
     #[cfg(feature = "mutants")]
     mod mutants;
     mod one_shot;
+    #[cfg(feature = "openai")]
+    mod openrouter;
     #[cfg(feature = "patches")]
     mod patches;
     #[cfg(feature = "camel")]
     mod replies;
+    mod reruns;
     #[cfg(feature = "research")]
     mod research;
+    #[cfg(feature = "reversibility")]
+    mod reversibility;
     #[cfg(feature = "camel-san-mateo")]
     mod routes;
     #[cfg(feature = "sandbox")]

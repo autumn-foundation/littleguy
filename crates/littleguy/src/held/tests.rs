@@ -522,3 +522,169 @@ async fn tag_holds_an_exact_copy_of_a_clean_fact() {
     assert_eq!(kit.entries("memory").await, vec![String::from(FACT)]);
     assert_eq!(kit.record.held_waiting().unwrap().len(), 1);
 }
+
+/// Holds `edit` in the `memory` block, and returns the entry.
+fn hold(kit: &Kit, edit: HeldEdit) -> littleguy_stores::held::HeldEntry {
+    let id = kit
+        .record
+        .hold(&littleguy_stores::held::NewHeld {
+            scope: scope().as_str().to_owned(),
+            block: String::from("memory"),
+            edit,
+            labels: Vec::new(),
+            source: HeldSource::Pass,
+            key: String::from("h:1"),
+            at_ms: 1,
+        })
+        .unwrap();
+    kit.record.held_entry(id).unwrap().unwrap()
+}
+
+/// Keeps `entry` through a store that stops after the commit, then keeps
+/// it again through the inner store.
+async fn keep_after_a_crash(kit: &Kit, entry: &littleguy_stores::held::HeldEntry) {
+    let crashing = super::crash::AfterCommit {
+        inner: Arc::clone(&kit.inner) as Arc<dyn MemoryStore>,
+    };
+    let stopped = keep(&kit.record, &crashing, entry.id, &digest(entry))
+        .await
+        .unwrap_err();
+    assert!(stopped.contains("did not apply"), "{stopped}");
+    assert_eq!(
+        kit.record.held_entry(entry.id).unwrap().unwrap().state,
+        HeldState::Waiting,
+        "the crash comes before the decision"
+    );
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    keep(&kit.record, store, entry.id, &digest(entry))
+        .await
+        .unwrap();
+    assert_eq!(
+        kit.record.held_entry(entry.id).unwrap().unwrap().state,
+        HeldState::Kept
+    );
+}
+
+#[tokio::test]
+async fn a_replace_kept_again_after_a_crash_replays_its_apply() {
+    let kit = Kit::new();
+    kit.inner
+        .apply(&scope(), add("memory", "tea"), &EditKey::new("r:1:1"))
+        .await
+        .unwrap();
+    let entry = hold(
+        &kit,
+        HeldEdit::Replace {
+            old: String::from("tea"),
+            text: String::from("coffee"),
+        },
+    );
+    keep_after_a_crash(&kit, &entry).await;
+    assert_eq!(kit.entries("memory").await, vec![String::from("coffee")]);
+}
+
+#[tokio::test]
+async fn a_remove_kept_again_after_a_crash_replays_its_apply() {
+    let kit = Kit::new();
+    for (n, text) in ["tea", "milk"].into_iter().enumerate() {
+        kit.inner
+            .apply(
+                &scope(),
+                add("memory", text),
+                &EditKey::new(format!("r:1:{n}")),
+            )
+            .await
+            .unwrap();
+    }
+    let entry = hold(
+        &kit,
+        HeldEdit::Remove {
+            old: String::from("tea"),
+        },
+    );
+    keep_after_a_crash(&kit, &entry).await;
+    assert_eq!(kit.entries("memory").await, vec![String::from("milk")]);
+}
+
+#[tokio::test]
+async fn an_add_kept_again_after_a_crash_goes_in_once() {
+    let kit = Kit::new();
+    let entry = hold(
+        &kit,
+        HeldEdit::Add {
+            text: String::from("tea"),
+        },
+    );
+    keep_after_a_crash(&kit, &entry).await;
+    assert_eq!(kit.entries("memory").await, vec![String::from("tea")]);
+}
+
+#[tokio::test]
+async fn a_keep_that_broke_before_the_commit_keeps_its_state_and_applies_later() {
+    let kit = Kit::new();
+    let entry = hold(
+        &kit,
+        HeldEdit::Add {
+            text: String::from("tea"),
+        },
+    );
+    let down = super::crash::Down {
+        inner: Arc::clone(&kit.inner) as Arc<dyn MemoryStore>,
+    };
+    let broke = keep(&kit.record, &down, entry.id, &digest(&entry))
+        .await
+        .unwrap_err();
+    assert!(broke.contains("did not apply"), "{broke}");
+    let saved = kit.record.held_entry(entry.id).unwrap().unwrap().attempt;
+    assert!(saved.is_some(), "a break keeps the state");
+    // A clean write changes the block before the retry.
+    kit.inner
+        .apply(&scope(), add("memory", "milk"), &EditKey::new("r:2:1"))
+        .await
+        .unwrap();
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    keep(&kit.record, store, entry.id, &digest(&entry))
+        .await
+        .unwrap();
+    assert_eq!(
+        kit.entries("memory").await,
+        vec![String::from("milk"), String::from("tea")]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_keep_clears_its_state() {
+    let kit = Kit::new();
+    let entry = hold(
+        &kit,
+        HeldEdit::Remove {
+            old: String::from("absent"),
+        },
+    );
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    let refused = keep(&kit.record, store, entry.id, &digest(&entry))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("did not apply"), "{refused}");
+    let after = kit.record.held_entry(entry.id).unwrap().unwrap();
+    assert_eq!(after.attempt, None);
+    assert_eq!(after.state, HeldState::Waiting);
+}
+
+#[tokio::test]
+async fn apply_once_refuses_a_decided_row_and_applies_nothing() {
+    let kit = Kit::new();
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    let decided = super::apply_once(
+        store,
+        &scope(),
+        add("memory", "tea"),
+        "held:9",
+        None,
+        |_| Ok(false),
+    )
+    .await
+    .unwrap_err();
+    assert!(decided.message().contains("decided already"), "{decided}");
+    assert_eq!(kit.entries("memory").await, Vec::<String>::new());
+}

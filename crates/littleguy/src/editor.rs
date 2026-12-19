@@ -199,6 +199,10 @@ impl Daemon for Socket {
 /// Returns an error when stdin fails.
 pub async fn serve(socket: PathBuf) -> std::io::Result<()> {
     let bridge = littleguy_acp::Bridge::new(Socket::new(socket));
+    // A thread of the editor reopens after a restart (ADR
+    // `an-editor-thread-outlives-a-restart`).
+    #[cfg(feature = "acp-load")]
+    let bridge = bridge.loading();
     littleguy_acp::rpc::serve(
         tokio::io::stdin(),
         tokio::io::stdout(),
@@ -207,22 +211,24 @@ pub async fn serve(socket: PathBuf) -> std::io::Result<()> {
     .await
 }
 
-/// The text of an editor message for the conversation. With a folder, a
-/// first line says which files the editor tools reach. The files of a
-/// project on this machine are not the same files.
+/// The text of an editor message for the conversation. With a folder, the
+/// last line says which files the editor tools reach. The files of a
+/// project on this machine are not the same files. The words of the owner
+/// come first, so a title or a find snippet shows them.
 #[must_use]
 pub fn framed(text: &str, editor: Option<&crate::protocol::EditorFolder>) -> String {
     editor.map_or_else(
         || text.to_owned(),
         |folder| {
-            let can = match (folder.read, folder.write) {
-                (true, true) => "editor_read and editor_edit reach its files",
-                (true, false) => "editor_read reaches its files, and it lets you change none",
-                (false, _) => "it lends no files, only its terminals",
+            let can = match (folder.read, folder.write, folder.terminal) {
+                (true, true, _) => "editor_read and editor_edit reach its files",
+                (true, false, _) => "editor_read reaches its files, and it lets you change none",
+                (false, _, true) => "it lends no files, only its terminals",
+                (false, _, false) => "it lends no files and no terminal",
             };
             format!(
-                "[From the editor, in the folder `{}`: {can}. The project tools act on other \
-                 copies.]\n{text}",
+                "{text}\n[From the editor, in the folder `{}`: {can}. The project tools act on \
+                 other copies.]",
                 folder.cwd
             )
         },

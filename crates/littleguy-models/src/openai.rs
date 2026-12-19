@@ -26,6 +26,11 @@
 //! A live request carries a key that routes it to the machine that holds
 //! its cache: `session_id` on OpenRouter, and `prompt_cache_key` at the URL
 //! of OpenAI (ADR `requests-stick-to-a-warm-cache`). A batch carries none.
+//!
+//! OpenRouter reports what each call cost in `usage.cost`. The model keeps
+//! that cost by the token counts of the call, so the cost ledger of the
+//! engine records it (ADR `openrouter-reports-its-cost`). A server that
+//! reports no cost, such as OpenAI, leaves the call unpriced.
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
@@ -35,6 +40,8 @@ use serde_json::{Value, json};
 
 use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
 use crate::prefix::{CacheTtl, system_blocks};
+use crate::price::{UsageKey, usage_key};
+use crate::recent::Recent;
 
 mod sticky;
 
@@ -108,7 +115,14 @@ pub struct OpenAiModel {
     client: Http,
     /// How long a route that takes a `ttl` keeps Tier 0 in its cache.
     ttl: CacheTtl,
+    /// The cost that the server reported for each recent call, by its
+    /// token counts. Clones share it.
+    costs: Recent<UsageKey, u64>,
 }
+
+/// The most calls whose cost the model keeps. The engine asks for the
+/// cost right after the call, so a few suffice.
+const KEPT_COSTS: usize = 256;
 
 /// The key stays out of every log line.
 impl std::fmt::Debug for OpenAiModel {
@@ -148,6 +162,7 @@ impl OpenAiModel {
             reasoning: None,
             client: Http::new(),
             ttl: CacheTtl::default(),
+            costs: Recent::new(KEPT_COSTS),
         }
     }
 
@@ -254,6 +269,29 @@ impl OpenAiModel {
     pub(crate) const fn provider(&self) -> Provider {
         self.provider
     }
+
+    /// The answer in the response `body`. The cost that `body` reports
+    /// stays under the token counts of the answer, for
+    /// [`AgentModel::cost_usd_micros`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`parse_response`].
+    pub(crate) fn finish(&self, body: &Value) -> Result<ChatResponse, AgentError> {
+        let response = parse_response(body)?;
+        self.keep_cost(&response.usage, reported_cost(&body["usage"]));
+        Ok(response)
+    }
+
+    /// Keeps `cost` for the call with `usage`. With no cost, an earlier
+    /// call with the same counts keeps no price: the newest call wins.
+    pub(crate) fn keep_cost(&self, usage: &TokenUsage, cost: Option<u64>) {
+        let key = usage_key(usage);
+        match cost {
+            Some(cost) => self.costs.put(key, cost),
+            None => self.costs.forget(&key),
+        }
+    }
 }
 
 /// The suffix of a model name that names the batch price on OpenRouter.
@@ -305,7 +343,7 @@ impl AgentModel for OpenAiModel {
             let text = read_body(self.send(&body).await?).await?;
             let body: Value = serde_json::from_str(&text)
                 .map_err(|e| AgentError::new(ErrorKind::Decode, format!("not JSON: {e}")))?;
-            parse_response(&body)
+            self.finish(&body)
         })
     }
 
@@ -339,13 +377,54 @@ impl AgentModel for OpenAiModel {
             for data in frames.end() {
                 stream.event(&data, on_delta)?;
             }
-            parse_response(&stream.finish()?)
+            self.finish(&stream.finish()?)
         })
     }
 
     fn model_id(&self) -> Option<&str> {
         Some(&self.id)
     }
+
+    /// The cost that the server reported for the call with `usage`. A
+    /// call with no reported cost, or one the model no longer keeps, has
+    /// no price.
+    fn cost_usd_micros(&self, usage: &TokenUsage) -> Option<u64> {
+        self.costs.get(&usage_key(usage))
+    }
+}
+
+/// The cost of a call in millionths of a US dollar, from the `usage` of
+/// its response, or `None` when the response names no cost.
+///
+/// OpenRouter puts the charge of the call in `usage.cost`, in US dollars.
+/// With a key of the owner at the vendor (`is_byok`), that charge is only
+/// the fee of OpenRouter, and the vendor bills
+/// `cost_details.upstream_inference_cost` on top. Such a call with no
+/// upstream cost has no price, so the sum stays a floor.
+#[must_use]
+pub fn reported_cost(usage: &Value) -> Option<u64> {
+    let charged = usd_micros(&usage["cost"])?;
+    if usage["is_byok"].as_bool() != Some(true) {
+        return Some(charged);
+    }
+    let upstream = usd_micros(&usage["cost_details"]["upstream_inference_cost"])?;
+    Some(charged.saturating_add(upstream))
+}
+
+/// `value`, a count of US dollars, in millionths of a dollar, rounded to
+/// the nearest. A value that is not a finite number of zero or more is
+/// `None`.
+fn usd_micros(value: &Value) -> Option<u64> {
+    let usd = value
+        .as_f64()
+        .filter(|usd| usd.is_finite() && *usd >= 0.0)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the value is finite and not negative, and a float cast saturates at u64::MAX"
+    )]
+    let micros = (usd * 1_000_000.0).round() as u64;
+    Some(micros)
 }
 
 /// The id of `model` of `provider`, in the characters that the engine cost
@@ -878,6 +957,39 @@ mod tests {
     use autumn_harvest_agent::{ChatMessage, ToolDefinition};
 
     use super::*;
+
+    #[test]
+    fn the_reported_cost_is_in_millionths_of_a_dollar() {
+        // What OpenRouter sent for a short call of `google/gemini-4-neon`.
+        let usage = json!({"prompt_tokens": 36, "completion_tokens": 5, "cost": 0.000_183,
+            "is_byok": false, "cost_details": {"upstream_inference_cost": 0.000_183}});
+        assert_eq!(reported_cost(&usage), Some(183));
+        assert_eq!(reported_cost(&json!({"cost": 0})), Some(0));
+        assert_eq!(
+            reported_cost(&json!({"cost": 12.345_678_9})),
+            Some(12_345_679)
+        );
+        assert_eq!(reported_cost(&json!({"cost": 1e30})), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_missing_or_odd_cost_has_no_price() {
+        assert_eq!(reported_cost(&json!({"prompt_tokens": 3})), None);
+        assert_eq!(reported_cost(&Value::Null), None);
+        assert_eq!(reported_cost(&json!({"cost": -0.5})), None);
+        assert_eq!(reported_cost(&json!({"cost": "0.5"})), None);
+    }
+
+    #[test]
+    fn a_byok_call_adds_the_upstream_cost_or_has_no_price() {
+        let byok = json!({"cost": 0.000_1, "is_byok": true,
+            "cost_details": {"upstream_inference_cost": 0.002}});
+        assert_eq!(reported_cost(&byok), Some(2_100));
+        assert_eq!(
+            reported_cost(&json!({"cost": 0.000_1, "is_byok": true})),
+            None
+        );
+    }
 
     #[test]
     fn a_batch_name_calls_the_base_model() {

@@ -244,6 +244,17 @@ impl Writer {
     }
 }
 
+/// The key of the task skill that the call `ctx` writes: its run, then
+/// its call key.
+///
+/// A retry finds its row by this key. The op settles the rows of its tool
+/// calls by the run that each key starts with. The call key of the engine
+/// is a hash that holds no run, so the run goes first (issue #474).
+#[must_use]
+pub fn row_key(ctx: &autumn_harvest_agent::ToolContext) -> String {
+    format!("{}:{}", ctx.run_id.as_str(), littleguy_core::call_key(ctx))
+}
+
 /// `write_task_skill`: a skill for the task at hand, from the metaskill.
 #[must_use]
 pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
@@ -275,7 +286,7 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
                         "`task` is empty: name the task",
                     ));
                 }
-                let key = littleguy_core::call_key(&ctx);
+                let key = row_key(&ctx);
                 let at_ms = jiff::Timestamp::now().as_millisecond();
                 let text = writer
                     .write(&key, littleguy_stores::task_skills::FROM_TOOL, task, at_ms)
@@ -286,6 +297,9 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
     .shared()
 }
 
@@ -384,10 +398,8 @@ struct Dropping {
 impl Dropping {
     /// `request` without old task skills, or `None` when nothing changes.
     fn dropped(request: &ChatRequest) -> Option<ChatRequest> {
-        dropped(&request.messages).map(|messages| ChatRequest {
-            messages,
-            ..request.clone()
-        })
+        dropped(&request.messages)
+            .map(|messages| crate::request_parts::with_messages(request, messages))
     }
 }
 

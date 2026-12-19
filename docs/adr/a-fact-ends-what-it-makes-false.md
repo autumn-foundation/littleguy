@@ -115,7 +115,9 @@ repaired only when it found a conflict changed 3%, at 0.723 against 0.736.
   lists each end, with the new fact. The brief says "2 facts ended: ...".
   `memory_ended` lists the ends of the last 30 days. `memory_restore`
   writes an ended entry again as a new version, so an end that was wrong
-  costs one tap. CLI: `lg memory ended`, `lg memory restore <id>`.
+  costs one tap. A restore saves its block state before the apply, as a
+  keep does (issue 315).
+  CLI: `lg memory ended`, `lg memory restore <id>`.
 - **The key rule widens.** The rule of the pass (`facts::RULE`) adds one
   sentence: "When a known fact means the same as the new one with other
   words, reuse the words of the known fact." The check also ends a fact

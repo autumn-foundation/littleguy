@@ -25,18 +25,13 @@ pub struct Merge {
     /// A part of a section that changed on the host waits too. Its name is
     /// `<section>.<part>`, such as `sandbox.toolchains`.
     pub restart: Vec<&'static str>,
-    /// The sections that changed and shape the agent profile, in file
-    /// order. autumn-harvest reads the profile once per run (autumn-harvest
-    /// #2658), so they apply from the next message, which starts a new run
-    /// (ADR 0035).
-    pub profile: Vec<&'static str>,
 }
 
 impl Merge {
     /// Whether the merge changes nothing that runs.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.applied.is_empty() && self.profile.is_empty()
+        self.applied.is_empty()
     }
 
     /// Adds `name` to [`Merge::restart`] in file order, as a part of the
@@ -58,16 +53,23 @@ impl Merge {
 
 /// Merges `next` into `current`.
 ///
-/// Each live section takes its new value. Each restart section keeps its current value, and its name goes into
-/// [`Merge::restart`] when it changed. Each profile section takes its new
-/// value, and its name goes into [`Merge::profile`] when it changed.
+/// Each live section takes its new value, and its name goes into
+/// [`Merge::applied`] when it changed. Each restart section keeps its
+/// current value, and its name goes into [`Merge::restart`] when it
+/// changed.
+///
+/// The profile sections are live too: `system`, `user`, `window`,
+/// `max_steps`, `max_request_bytes`, `clock`, `mask_tool_results_over`,
+/// `steady_window`, `compaction` and `tools`. The daemon tells the engine
+/// to read the profile again after a reload.
 ///
 /// The restart sections start something at start. The owner names the
 /// agent and its rows. `model` builds the model clients. `san_mateo`, `ui` and `hooks` bind a server.
 /// `chat_relay` builds the relay client and its hooks.
 /// `google` needs the San Mateo connections. `sandbox`, `scripts` and `jobs` start a backend,
 /// `mcp` starts the servers, `durability` opens the tenant database, and
-/// `telemetry` starts the exporters.
+/// `telemetry` starts the exporters. `reversibility` sets the ceiling of
+/// the worker, which the engine reads only at start.
 ///
 /// Two keys wait inside a live section: `[skills.vet] model` and
 /// `[research] judge`. Each one names a side model, and the daemon builds
@@ -77,14 +79,6 @@ impl Merge {
 pub fn merge(current: &Config, mut next: Config) -> Merge {
     let mut applied = Vec::new();
     let mut restart = Vec::new();
-    let mut profile = Vec::new();
-    macro_rules! profile {
-        ($($field:ident),*) => {
-            $(if current.$field != next.$field {
-                profile.push(stringify!($field));
-            })*
-        };
-    }
     macro_rules! live {
         ($($field:ident),*) => {
             $(if current.$field != next.$field {
@@ -102,7 +96,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     }
     keep!(owner, model);
     keep_side_models(current, &mut next, &mut restart);
-    profile!(
+    live!(
         system,
         user,
         window,
@@ -116,17 +110,16 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     live!(discord, slack, camel);
     keep!(san_mateo, google);
     live!(memory, brief, heartbeat, skills, projects, permissions);
-    profile!(tools);
+    live!(tools);
     keep!(sandbox, scripts, jobs);
     live!(approvals, flow);
     keep!(mcp);
     live!(refine, council, runs);
-    keep!(ui, hooks, chat_relay, durability, telemetry);
+    keep!(ui, hooks, chat_relay, durability, telemetry, reversibility);
     Merge {
         config: next,
         applied,
         restart,
-        profile,
     }
 }
 
@@ -169,6 +162,7 @@ pub const RESTART_SECTIONS: &[&str] = &[
     "chat_relay",
     "durability",
     "telemetry",
+    "reversibility",
 ];
 
 /// The text of the config that runs after a reload.
@@ -289,8 +283,7 @@ mod tests {
             "system = \"new\"\nwindow = 12\n[[camel.route]]\nid = \"inbox\"\nfrom = \"timer:t?period=1000\"\n[ui]\nbind = \"127.0.0.1:9999\"",
         );
         let merge = merge(&current, next);
-        assert_eq!(merge.applied, ["camel"]);
-        assert_eq!(merge.profile, ["system", "window"]);
+        assert_eq!(merge.applied, ["system", "window", "camel"]);
         assert_eq!(merge.restart, ["ui", "hooks"]);
         assert_eq!(merge.config.system, "new");
         assert_eq!(merge.config.window, 12);
@@ -313,39 +306,106 @@ mod tests {
     }
 
     #[test]
-    fn compaction_and_the_request_cap_apply_from_the_next_message() {
+    fn compaction_and_the_request_cap_apply_at_once() {
         let merge = merge(
             &parse(""),
             parse("max_request_bytes = 600000\n[compaction]\nat_percent = 70"),
         );
-        assert_eq!(merge.profile, ["max_request_bytes", "compaction"]);
-        assert_eq!(merge.applied, [] as [&str; 0]);
+        assert_eq!(merge.applied, ["max_request_bytes", "compaction"]);
         assert_eq!(merge.restart, [] as [&str; 0]);
         assert_eq!(merge.config.max_request_bytes, Some(600_000));
         assert_eq!(merge.config.compaction.map(|c| c.at_percent), Some(70));
     }
 
     #[test]
-    fn the_mask_size_applies_from_the_next_message() {
+    fn the_mask_size_applies_at_once() {
         let merge = merge(&parse(""), parse("mask_tool_results_over = 0"));
-        assert_eq!(merge.profile, ["mask_tool_results_over"]);
+        assert_eq!(merge.applied, ["mask_tool_results_over"]);
         assert_eq!(merge.restart, [] as [&str; 0]);
     }
 
     #[test]
-    fn the_steady_window_switch_applies_from_the_next_message() {
+    fn the_steady_window_switch_applies_at_once() {
         let merge = merge(&parse(""), parse("steady_window = false"));
-        assert_eq!(merge.profile, ["steady_window"]);
+        assert_eq!(merge.applied, ["steady_window"]);
         assert_eq!(merge.restart, [] as [&str; 0]);
         assert_eq!(merge.config.steady_window, Some(false));
     }
 
     #[test]
-    fn the_clock_switch_applies_from_the_next_message() {
+    fn the_clock_switch_applies_at_once() {
         let merge = merge(&parse(""), parse("clock = false"));
-        assert_eq!(merge.profile, ["clock"]);
+        assert_eq!(merge.applied, ["clock"]);
         assert!(!merge.is_empty());
         assert_eq!(merge.config.clock, Some(false));
+    }
+
+    /// Each profile section, in file order, with a line that changes it.
+    const PROFILE_EDITS: [(&str, &str); 10] = [
+        ("system", "system = \"new\""),
+        ("user", "[user]\nabout = \"I like tea.\""),
+        ("window", "window = 12"),
+        ("max_steps", "max_steps = 3"),
+        ("max_request_bytes", "max_request_bytes = 600000"),
+        ("clock", "clock = false"),
+        ("mask_tool_results_over", "mask_tool_results_over = 0"),
+        ("steady_window", "steady_window = false"),
+        ("compaction", "[compaction]\nat_percent = 70"),
+        ("tools", "[tools]\nfetch_max_chars = 1234"),
+    ];
+
+    /// A config with the lines of `picked`. The top-level keys go before
+    /// the first table.
+    fn edited(picked: &[(&str, &str)]) -> Config {
+        let (keys, tables): (Vec<_>, Vec<_>) =
+            picked.iter().partition(|(_, line)| !line.starts_with('['));
+        let lines: Vec<_> = keys.iter().chain(&tables).map(|(_, line)| *line).collect();
+        parse(&lines.join("\n"))
+    }
+
+    #[test]
+    fn each_profile_section_applies_at_once_in_file_order() {
+        let next = edited(&PROFILE_EDITS);
+        let merge = merge(&parse(""), next.clone());
+        let names: Vec<_> = PROFILE_EDITS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(merge.applied, names);
+        assert_eq!(merge.restart, [] as [&str; 0]);
+        assert_eq!(
+            merge.config, next,
+            "each profile section takes its new value"
+        );
+    }
+
+    #[test]
+    fn a_profile_section_back_at_its_default_applies_beside_a_restart() {
+        let current = edited(&PROFILE_EDITS);
+        let next = parse("[ui]\nbind = \"127.0.0.1:9999\"");
+        let merge = merge(&current, next);
+        let names: Vec<_> = PROFILE_EDITS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(merge.applied, names);
+        assert_eq!(merge.restart, ["ui"]);
+        assert_eq!(merge.config.compaction, None, "the section went");
+        assert_eq!(merge.config.ui, current.ui, "the restart section waits");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_profile_change_applies_and_nothing_waits(
+            picks in proptest::collection::vec(proptest::bool::ANY, PROFILE_EDITS.len()),
+        ) {
+            let picked: Vec<_> = PROFILE_EDITS
+                .iter()
+                .zip(&picks)
+                .filter_map(|(edit, on)| on.then_some(*edit))
+                .collect();
+            let next = edited(&picked);
+            let merge = merge(&parse(""), next.clone());
+            let names: Vec<_> = picked.iter().map(|(name, _)| *name).collect();
+            proptest::prop_assert_eq!(&merge.applied, &names);
+            proptest::prop_assert!(merge.restart.is_empty());
+            proptest::prop_assert_eq!(merge.is_empty(), names.is_empty());
+            proptest::prop_assert_eq!(merge.config, next);
+        }
     }
 
     #[test]
@@ -378,6 +438,16 @@ mod tests {
         assert_eq!(merge.applied, ["skills"]);
         assert_eq!(merge.restart, [] as [&str; 0]);
         assert!(!merge.config.skills.vet.on);
+    }
+
+    #[test]
+    fn a_new_reversibility_mode_waits_for_a_restart() {
+        let current = parse("");
+        let next = parse("[reversibility]\nmode = \"shadow\"\n");
+        let merge = merge(&current, next);
+        assert_eq!(merge.applied, [] as [&str; 0]);
+        assert_eq!(merge.restart, ["reversibility"]);
+        assert_eq!(merge.config.reversibility, None);
     }
 
     #[test]

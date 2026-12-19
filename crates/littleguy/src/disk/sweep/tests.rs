@@ -443,6 +443,30 @@ fn a_pass_with_the_sweep_off_only_measures() {
     assert!(!target.exists());
 }
 
+#[tokio::test]
+async fn an_asked_no_op_sweep_publishes_its_report_and_stops_running() {
+    // An empty root keeps the sweep a no-op even on a nearly full disk.
+    let root = tempfile::tempdir().unwrap();
+    let disk = Disk::new(settings(vec![root.path().into()], root.path()));
+    disk.ask(SweepScope::Stale);
+    assert!(disk.health().unwrap().running);
+    let worker = tokio::spawn(Arc::clone(&disk).run_forever());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while disk.health().unwrap().running {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the requested sweep must finish");
+    worker.abort();
+    let last = disk.health().unwrap().last_sweep.unwrap();
+    assert_eq!(last.asked, Some(SweepScope::Stale));
+    assert_eq!(last.removed, Vec::<Removed>::new());
+    assert_eq!(last.errors, Vec::<String>::new());
+    assert_eq!(last.freed_bytes, 0);
+    assert_eq!(last.kept_busy, 0);
+}
+
 #[test]
 fn the_process_scan_reads_this_machine() {
     // The test starts its own builder: `sleep` through a link named
@@ -458,10 +482,22 @@ fn the_process_scan_reads_this_machine() {
         .arg("30")
         .spawn()
         .unwrap();
+    let pid = builder.id();
+    // The spawn returns when the exec replaces the memory of the child. The
+    // kernel gives the child its new name a moment later. So the test
+    // waits for the name, and a busy machine does not fail the scan.
+    let comm = format!("/proc/{pid}/comm");
+    for _ in 0..500 {
+        match std::fs::read_to_string(&comm) {
+            Ok(name) if name.trim() != "cargo" => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
     let seen = builders_run();
     // A miss says what the table held for the builder, so a rare miss
     // names its cause.
-    let pid = builder.id();
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
     let again = builders_run();
     builder.kill().unwrap();

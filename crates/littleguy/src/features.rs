@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 66] = [
+pub const ALL: [Feature; 73] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -39,6 +39,10 @@ pub const ALL: [Feature; 66] = [
     Feature {
         name: "claude",
         on: cfg!(feature = "claude"),
+    },
+    Feature {
+        name: "chatgpt-plan",
+        on: cfg!(feature = "chatgpt-plan"),
     },
     Feature {
         name: "openai",
@@ -97,6 +101,10 @@ pub const ALL: [Feature; 66] = [
         on: cfg!(feature = "shelf"),
     },
     Feature {
+        name: "reversibility",
+        on: cfg!(feature = "reversibility"),
+    },
+    Feature {
         name: "aletheia",
         on: cfg!(feature = "aletheia"),
     },
@@ -107,6 +115,18 @@ pub const ALL: [Feature; 66] = [
     Feature {
         name: "entity-graph",
         on: cfg!(feature = "entity-graph"),
+    },
+    Feature {
+        name: "explore",
+        on: cfg!(feature = "explore"),
+    },
+    Feature {
+        name: "explore-copy",
+        on: cfg!(feature = "explore-copy"),
+    },
+    Feature {
+        name: "explore-history",
+        on: cfg!(feature = "explore-history"),
     },
     Feature {
         name: "refine",
@@ -151,6 +171,10 @@ pub const ALL: [Feature; 66] = [
     Feature {
         name: "acp",
         on: cfg!(feature = "acp"),
+    },
+    Feature {
+        name: "acp-load",
+        on: cfg!(feature = "acp-load"),
     },
     Feature {
         name: "disk",
@@ -285,6 +309,10 @@ pub const ALL: [Feature; 66] = [
         on: cfg!(feature = "mutants"),
     },
     Feature {
+        name: "project-sprite",
+        on: cfg!(feature = "project-sprite"),
+    },
+    Feature {
         name: "durability",
         on: cfg!(feature = "durability"),
     },
@@ -351,6 +379,14 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[projects.mutants]",
             "mutants",
         ),
+        (
+            config
+                .projects
+                .as_ref()
+                .is_some_and(littleguy_core::ProjectsConfig::any_sprite),
+            "sprite = true in [[projects.project]]",
+            "project-sprite",
+        ),
         (config.editor.is_some(), "[editor]", "acp"),
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
@@ -399,6 +435,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "op-plan",
         ),
         (config.research.is_some(), "[research]", "research"),
+        (
+            config.reversibility.is_some(),
+            "[reversibility]",
+            "reversibility",
+        ),
     ]
     .into_iter()
     .chain(context_needs(config))
@@ -652,6 +693,11 @@ mod tests {
             "[gate]",
             "gate",
         ),
+        (
+            "owner = \"mark\"\n[reversibility]\nmode = \"shadow\"",
+            "[reversibility]",
+            "reversibility",
+        ),
     ];
 
     #[test]
@@ -687,6 +733,27 @@ mod tests {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("[projects.mutants]"), "{error}");
             assert!(error.contains("`mutants`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_project_sprite_needs_its_feature() {
+        if !has("projects") {
+            return;
+        }
+        let projects = "owner = \"mark\"\n[san_mateo]\nremote = { url = \"https://z.dev/sm\", \
+                        bearer_env = \"T\" }\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                        provider = \"github\"\n[projects]\n[[projects.project]]\nname = \"app\"\n\
+                        integration = \"github\"\nrepo = \"a/b\"\n";
+        // A project on the Sprite of the agent needs no more.
+        check(&parse(projects)).unwrap();
+        let result = check(&parse(&format!("{projects}sprite = true\n")));
+        if has("project-sprite") {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("sprite = true"), "{error}");
+            assert!(error.contains("`project-sprite`"), "{error}");
         }
     }
 

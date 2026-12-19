@@ -76,29 +76,10 @@ impl Daemon {
             return Ok(Response::Error { message: off() });
         };
         let record = stores.record();
-        let refused = |message: String| Ok(Response::Error { message });
-        let end = match record.fact_end(id)? {
-            Some(end) if end.restored_ms.is_none() => end,
-            Some(_) => return refused(format!("end {id} was restored already")),
-            None => return refused(format!("{id} is not an end of a fact")),
-        };
         let store = crate::memory::written(&stores, &self.kit.config.memory.timezone);
-        let add = autumn_harvest_agent::memory::MemoryOp::Add {
-            block: end.block.clone(),
-            text: littleguy_core::conflict::without_date(&end.entry),
-        };
-        let scope = autumn_harvest_agent::memory::MemoryScope::new(end.scope.clone());
-        // The key names the state of the block, so a restore that failed on
-        // a full block runs again once there is room.
-        let state = match crate::held::block_state(store.as_ref(), &scope, &end.block).await {
-            Ok(state) => state,
-            Err(error) => return refused(format!("end {id} did not restore: {error}")),
-        };
-        let key = autumn_harvest_agent::memory::EditKey::new(format!("restore:{id}:{state:016x}"));
-        if let Err(error) = store.apply(&scope, add, &key).await {
-            return refused(format!("end {id} did not restore: {error}"));
+        if let Err(message) = crate::conflicts::restore(&record, store.as_ref(), id).await {
+            return Ok(Response::Error { message });
         }
-        record.restore_end(id, jiff::Timestamp::now().as_millisecond())?;
         listing(&self.kit.config, Some(&record))
     }
 

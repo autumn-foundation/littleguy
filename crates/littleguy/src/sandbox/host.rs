@@ -53,10 +53,11 @@ mod tests;
 
 /// The house keys and model keys that `lg` reads by name. The code never
 /// gets them, even when the environment of `lg` holds them.
-pub const SECRET_NAMES: [&str; 13] = [
+pub const SECRET_NAMES: [&str; 14] = [
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
+    "LG_CHATGPT_PLAN_TOKEN",
     "LG_BRAVE_API_KEY",
     "LG_SAN_MATEO_KEY",
     "LG_SAN_MATEO_KEY_ID",

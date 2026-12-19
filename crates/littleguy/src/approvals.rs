@@ -1,18 +1,19 @@
 //! How a person sees and decides a call that waits.
 //!
-//! The daemon claims the record of each wait (`littleguy-stores`). It sends
-//! the approver a direct message on Discord or Slack with the call and two
-//! buttons. The owner can
-//! also decide with `lg approve` and `lg deny`. A decision answers the
+//! The engine sends a notice for each wait, and the daemon keeps it as a
+//! record (`littleguy-stores`). The daemon sends the approver a direct
+//! message on Discord or Slack with the call and two buttons. The owner
+//! can also decide with `lg approve` and `lg deny`. A decision answers the
 //! wait with an engine signal.
 //!
 //! An approval sends the recorded arguments back as an edit. So the call
-//! runs with exactly the arguments that the approver read, even when a
-//! model reused a call id.
+//! runs with exactly the arguments that the approver read. A call whose
+//! arguments the engine cut can only be denied.
 
 use std::fmt::Write as _;
 
-use autumn_harvest_agent::Approval;
+use autumn_harvest_agent::authorization::authorization_call_id;
+use autumn_harvest_agent::{Approval, AuthorizationAnswer};
 use littleguy_channels::{Button, ButtonStyle, Service};
 use littleguy_stores::ApprovalRecord;
 
@@ -78,12 +79,16 @@ pub const REVIEW_UNSURE: &str = ". The reviewer is unsure: ";
 ///
 /// # Errors
 ///
-/// Returns the text for the person when a call with unknown arguments is
-/// approved. Such a call can only be denied.
+/// Returns the text for the person when a call with unknown or cut
+/// arguments is approved. Such a call can only be denied.
 pub fn payload(record: &ApprovalRecord, choice: &Choice) -> Result<Approval, String> {
     match choice {
         Choice::Approve if record.arguments.is_null() => Err(format!(
             "request #{} has no recorded arguments, so it can only be denied",
+            record.id
+        )),
+        Choice::Approve if record.truncated => Err(format!(
+            "request #{} has cut arguments, so it can only be denied",
             record.id
         )),
         Choice::Approve => Ok(Approval::Edit {
@@ -92,6 +97,58 @@ pub fn payload(record: &ApprovalRecord, choice: &Choice) -> Result<Approval, Str
         Choice::Deny(reason) => Ok(Approval::Reject {
             reason: reason.clone(),
         }),
+    }
+}
+
+/// Whether a person can only deny `record`: the engine cut its arguments,
+/// or sent no notice for its wait. A connect request is never deny-only,
+/// because the owner can still connect.
+#[must_use]
+pub fn deny_only(record: &ApprovalRecord) -> bool {
+    !is_connect(record) && (record.truncated || record.arguments.is_null())
+}
+
+/// The argument key of a connect request: the integration that the call
+/// needs (ADR `a-call-waits-for-a-connect`).
+pub const CONNECT_KEY: &str = "connect";
+
+/// The reason of a connect request whose wait names none.
+pub const CONNECT_REASON: &str = "the assistant needs a connected account";
+
+/// Whether `record` waits for a connect rather than for an approval: its
+/// wait is on an authorization signal of the engine.
+#[must_use]
+pub fn is_connect(record: &ApprovalRecord) -> bool {
+    record
+        .signal
+        .as_deref()
+        .is_some_and(|signal| authorization_call_id(signal).is_some())
+}
+
+/// The integration that the connect request `record` names, if any.
+#[must_use]
+pub fn connect_integration(record: &ApprovalRecord) -> Option<&str> {
+    record.arguments[CONNECT_KEY]
+        .as_str()
+        .filter(|key| !key.is_empty())
+}
+
+/// The arguments of a connect request for `integration`.
+#[must_use]
+pub fn connect_arguments(integration: &str) -> serde_json::Value {
+    serde_json::json!({ CONNECT_KEY: integration })
+}
+
+/// The signal payload of `choice` on a connect request. An approval says
+/// that the owner connected. The tool checks again, so a false answer
+/// costs one more ask, never a call without a credential.
+#[must_use]
+pub fn connect_answer(choice: &Choice) -> AuthorizationAnswer {
+    match choice {
+        Choice::Approve => AuthorizationAnswer::Connected,
+        Choice::Deny(reason) => AuthorizationAnswer::Declined {
+            reason: reason.clone(),
+        },
     }
 }
 
@@ -244,6 +301,23 @@ fn known_parts(record: &ApprovalRecord) -> Option<(String, String)> {
     }
 }
 
+/// The buttons of the notice of the connect request `id`. They send the
+/// same choices as the buttons of an approval.
+#[must_use]
+pub fn connect_buttons(id: i64) -> [Button; 2] {
+    let [connected, skip] = buttons(id);
+    [
+        Button {
+            label: String::from("Connected"),
+            ..connected
+        },
+        Button {
+            label: String::from("Skip"),
+            ..skip
+        },
+    ]
+}
+
 /// What the call does, for a person: the runtime and the code of a
 /// `run_code` call, the mail of a send, the event of an invite, the method
 /// and path of an `api_send`, or the arguments of any other call. The
@@ -255,6 +329,9 @@ pub fn describe(record: &ApprovalRecord) -> String {
 
 /// [`describe`], with at most `shown` characters of the body.
 fn describe_within(record: &ApprovalRecord, shown: Option<usize>) -> String {
+    if is_connect(record) {
+        return format!("{}\nWhy: {}", connect_text(record), record.reason);
+    }
     let arguments = &record.arguments;
     let (body, header) = known_parts(record).unwrap_or_else(|| {
         match (arguments["runtime"].as_str(), arguments["code"].as_str()) {
@@ -291,9 +368,32 @@ fn describe_within(record: &ApprovalRecord, shown: Option<usize>) -> String {
     text
 }
 
+/// The buttons of the notice of `record`. A record that a person can only
+/// deny gets only the deny button.
+#[must_use]
+pub fn buttons_for(record: &ApprovalRecord) -> Vec<Button> {
+    let [approve, deny] = buttons(record.id);
+    if deny_only(record) {
+        vec![deny]
+    } else {
+        vec![approve, deny]
+    }
+}
+
 /// The notice that asks the approver.
 #[must_use]
 pub fn notice(record: &ApprovalRecord) -> String {
+    if deny_only(record) {
+        return format!(
+            "Request #{}: {} (`{}`).\n{}\nThe engine cut the arguments or sent no notice. \
+             So you can only deny it here, or run `lg deny {}`.",
+            record.id,
+            record.reason,
+            record.tool,
+            describe_within(record, Some(MAX_SHOWN_CHARS)),
+            record.id
+        );
+    }
     format!(
         "Request #{}: {} (`{}`).\n{}\nApprove it here, or run `lg approve {}` or `lg deny {}`.",
         record.id,
@@ -302,6 +402,58 @@ pub fn notice(record: &ApprovalRecord) -> String {
         describe_within(record, Some(MAX_SHOWN_CHARS)),
         record.id,
         record.id
+    )
+}
+
+/// What a connect request asks, for a person.
+fn connect_text(record: &ApprovalRecord) -> String {
+    connect_integration(record).map_or_else(
+        || String::from("Connect the account that the call needs."),
+        |key| format!("Connect `{key}`, then the call goes on."),
+    )
+}
+
+/// The notice of the connect request `record`, with a fresh connect link
+/// when the daemon could make one. The link holds a session token, so only
+/// the notice holds it, never the record.
+#[must_use]
+pub fn connect_notice(record: &ApprovalRecord, link: Option<&str>) -> String {
+    let key = connect_integration(record).unwrap_or("<integration>");
+    let open = link.map_or_else(
+        || format!("Run `lg connect {key}`."),
+        |link| format!("Open {link} to connect, or run `lg connect {key}`."),
+    );
+    format!(
+        "Request #{}: {} (`{}`).\n{}\n{open} I go on by myself once it is connected. \
+         Press Skip or run `lg deny {}` to go on without it.",
+        record.id,
+        record.reason,
+        record.tool,
+        connect_text(record),
+        record.id
+    )
+}
+
+/// The text that tells a requester to wait for the connect request
+/// `record`.
+#[must_use]
+pub fn connect_waiting_text(record: &ApprovalRecord) -> String {
+    connect_integration(record).map_or_else(
+        || {
+            format!(
+                "I need an account connected before I go on (request #{}). I will answer \
+                 here once it is connected or skipped.",
+                record.id
+            )
+        },
+        |key| {
+            format!(
+                "I need `{key}` connected before I go on (request #{}). The owner connects \
+                 it with `lg connect {key}`, and I will answer here once it is connected or \
+                 skipped.",
+                record.id
+            )
+        },
     )
 }
 
@@ -322,11 +474,12 @@ mod tests {
     fn record(arguments: Value) -> ApprovalRecord {
         ApprovalRecord {
             id: 7,
-            call_id: String::from("call-1"),
+            truncated: false,
             tool: String::from("run_code"),
             arguments,
             reason: String::from("the assistant wants to run code"),
             signal: Some(String::from("tool_approval:1:0:call-1")),
+            execution: None,
             requester: None,
             verdict: None,
             closed: false,
@@ -375,11 +528,12 @@ mod tests {
     fn a_send_and_an_invite_show_what_goes_out() {
         let record = |tool: &str, arguments: serde_json::Value| ApprovalRecord {
             id: 4,
-            call_id: String::from("c"),
+            truncated: false,
             tool: tool.to_owned(),
             arguments,
             reason: String::from("r"),
             signal: None,
+            execution: None,
             requester: None,
             verdict: None,
             closed: false,
@@ -472,6 +626,34 @@ mod tests {
     }
 
     #[test]
+    fn a_call_that_can_only_be_denied_gets_only_the_deny_button() {
+        assert!(!deny_only(&record(json!({"code": "a"}))));
+        let cut = ApprovalRecord {
+            truncated: true,
+            ..record(json!("{"))
+        };
+        for record in [cut, record(Value::Null)] {
+            assert!(deny_only(&record));
+            let shown = buttons_for(&record);
+            assert_eq!(shown.len(), 1);
+            assert_eq!(shown[0].custom_id, "lg:deny:7");
+            assert!(notice(&record).contains("only deny"), "{}", notice(&record));
+        }
+        assert_eq!(buttons_for(&record(json!({}))).len(), 2);
+    }
+
+    #[test]
+    fn a_call_with_cut_arguments_can_only_be_denied() {
+        let cut = ApprovalRecord {
+            truncated: true,
+            ..record(json!("{\"code\": \"ec"))
+        };
+        let refused = payload(&cut, &Choice::Approve).unwrap_err();
+        assert!(refused.contains("only be denied"), "{refused}");
+        assert!(payload(&cut, &Choice::Deny(String::new())).is_ok());
+    }
+
+    #[test]
     fn a_notice_shows_the_code_in_a_fence_that_holds() {
         let text = notice(&record(json!({
             "runtime": "python3",
@@ -512,5 +694,105 @@ mod tests {
     #[test]
     fn the_waiting_text_names_the_request() {
         assert!(waiting_text(7).contains("#7"));
+    }
+
+    /// A connect request of `api_get` for `acme`, as the daemon records it.
+    fn connect_record() -> ApprovalRecord {
+        ApprovalRecord {
+            tool: String::from("api_get"),
+            arguments: connect_arguments("acme"),
+            reason: String::from("no account is connected. The owner runs `lg connect acme`"),
+            signal: Some(String::from("tool_authorization:1:0:0:call-1")),
+            ..record(Value::Null)
+        }
+    }
+
+    #[test]
+    fn a_connect_request_with_no_notice_is_not_deny_only() {
+        // The owner can still connect, so a connect request keeps both
+        // answers.
+        let unnamed = ApprovalRecord {
+            arguments: Value::Null,
+            ..connect_record()
+        };
+        assert!(!deny_only(&unnamed));
+        assert!(deny_only(&record(Value::Null)));
+    }
+
+    #[test]
+    fn a_connect_request_is_known_by_its_signal() {
+        assert!(is_connect(&connect_record()));
+        assert!(!is_connect(&record(json!({"code": "1"}))));
+        let unclaimed = ApprovalRecord {
+            signal: None,
+            ..connect_record()
+        };
+        assert!(
+            !is_connect(&unclaimed),
+            "an unclaimed record waits on nothing"
+        );
+        assert_eq!(connect_integration(&connect_record()), Some("acme"));
+        assert_eq!(connect_integration(&record(Value::Null)), None);
+    }
+
+    #[test]
+    fn a_connect_answer_follows_the_choice() {
+        assert_eq!(
+            connect_answer(&Choice::Approve),
+            AuthorizationAnswer::Connected
+        );
+        assert_eq!(
+            connect_answer(&Choice::Deny(String::from("not now"))),
+            AuthorizationAnswer::Declined {
+                reason: String::from("not now")
+            }
+        );
+    }
+
+    #[test]
+    fn a_connect_notice_carries_the_link_and_the_ways_out() {
+        let record = connect_record();
+        let link = "http://127.0.0.1:3003/connect?connect_session_token=t";
+        let text = connect_notice(&record, Some(link));
+        assert!(
+            text.starts_with("Request #7: no account is connected"),
+            "{text}"
+        );
+        assert!(text.contains(link), "{text}");
+        assert!(text.contains("`lg deny 7`"), "{text}");
+        assert!(text.contains("Connect `acme`"), "{text}");
+        let bare = connect_notice(&record, None);
+        assert!(bare.contains("Run `lg connect acme`."), "{bare}");
+        assert!(!bare.contains("connect_session_token"), "{bare}");
+    }
+
+    #[test]
+    fn a_connect_is_described_without_a_link() {
+        let text = describe(&connect_record());
+        assert!(
+            text.starts_with("Connect `acme`, then the call goes on."),
+            "{text}"
+        );
+        assert!(text.contains("lg connect acme"), "{text}");
+        let waiting = connect_waiting_text(&connect_record());
+        assert!(
+            waiting.contains("acme") && waiting.contains("#7"),
+            "{waiting}"
+        );
+    }
+
+    #[test]
+    fn the_connect_buttons_send_the_approval_choices() {
+        let [connected, skip] = connect_buttons(7);
+        assert_eq!(connected.label, "Connected");
+        assert_eq!(skip.label, "Skip");
+        assert_eq!(
+            parse_custom_id(&connected.custom_id),
+            Some((Choice::Approve, 7))
+        );
+        assert!(matches!(
+            parse_custom_id(&skip.custom_id),
+            Some((Choice::Deny(_), 7))
+        ));
     }
 }

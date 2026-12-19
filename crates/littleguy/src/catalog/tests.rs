@@ -57,13 +57,7 @@ fn catalog() -> Arc<Catalog> {
 }
 
 fn ctx() -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("r"),
-        call_id: String::from("c"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("r"), String::from("c"))
 }
 
 fn meta(catalog: &Arc<Catalog>, name: &str) -> Arc<dyn Tool> {
@@ -167,37 +161,139 @@ fn an_entry_keeps_the_effect_and_the_labels() {
     assert!(catalog.get("read_file").is_none());
 }
 
-#[test]
-fn a_query_ranks_a_name_match_first() {
+/// The names that `catalog` finds for `query`, best first.
+async fn found(catalog: &Catalog, query: &str) -> Vec<String> {
+    catalog
+        .search(query)
+        .await
+        .iter()
+        .map(|entry| entry.definition.name.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_query_ranks_a_name_match_first() {
     let catalog = catalog();
-    let found: Vec<&str> = catalog
-        .find("mail")
-        .iter()
-        .map(|entry| entry.definition.name.as_str())
-        .collect();
-    assert_eq!(found, ["mail_send", "mail_search"]);
-    let runs: Vec<&str> = catalog
-        .find("failed RUNS")
-        .iter()
-        .map(|entry| entry.definition.name.as_str())
-        .collect();
-    assert_eq!(runs, ["run_log"]);
-    assert!(catalog.find("calendar").is_empty());
-    assert_eq!(catalog.find("").len(), 3);
-    assert_eq!(catalog.find("  ").len(), 3);
+    assert_eq!(found(&catalog, "mail").await, ["mail_send", "mail_search"]);
+    assert_eq!(found(&catalog, "failed RUNS").await, ["run_log"]);
+    assert_eq!(found(&catalog, "calendar").await, Vec::<String>::new());
+    assert_eq!(found(&catalog, "").await.len(), 3);
+    assert_eq!(found(&catalog, "  ").await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_short_word_matches_only_a_name() {
+    let catalog = catalog();
+    // "a" and "to" are in each description, so they would match all.
+    assert_eq!(
+        found(&catalog, "send a mail to").await,
+        ["mail_send", "mail_search"]
+    );
+    assert_eq!(found(&catalog, "to").await, Vec::<String>::new());
+}
+
+/// A meaning search that answers `names`, or fails with `None`, and
+/// counts its calls.
+#[derive(Debug)]
+struct Fake {
+    names: Option<Vec<&'static str>>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Fake {
+    fn new(names: Option<Vec<&'static str>>) -> Arc<Self> {
+        Arc::new(Self {
+            names,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::discover::Meaning for Fake {
+    fn closest<'a>(&'a self, _query: &'a str, limit: usize) -> BoxFuture<'a, Option<Vec<String>>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let names = self.names.as_ref().map(|names| {
+            names
+                .iter()
+                .take(limit)
+                .map(|name| (*name).to_owned())
+                .collect()
+        });
+        Box::pin(std::future::ready(names))
+    }
+}
+
+#[tokio::test]
+async fn the_meaning_finds_a_tool_that_no_word_matches() {
+    let catalog = catalog();
+    // "history" is in no name and no description.
+    assert_eq!(
+        found(&catalog, "history of jobs").await,
+        Vec::<String>::new()
+    );
+    let fake = Fake::new(Some(vec!["run_log", "read_file", "gone_tool"]));
+    catalog.search_by(ByMeaning::new(fake.clone()));
+    // `read_file` is core, and `gone_tool` is not in the catalog: neither
+    // comes back.
+    assert_eq!(found(&catalog, "history of jobs").await, ["run_log"]);
+    let discover = meta(&catalog, DISCOVER_TOOLS);
+    let out = discover
+        .execute(json!({"query": "history of jobs"}), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(out["tools"][0]["name"], "run_log");
+    assert_eq!(out["matches"], 1);
+    assert_eq!(fake.calls(), 1, "the second call reads the cache");
+}
+
+#[tokio::test]
+async fn a_name_match_stays_first_and_no_query_asks_no_meaning() {
+    let catalog = catalog();
+    let fake = Fake::new(Some(vec!["run_log", "mail_search"]));
+    catalog.search_by(ByMeaning::new(fake.clone()));
+    assert_eq!(
+        found(&catalog, "send").await,
+        ["mail_send", "run_log", "mail_search"]
+    );
+    assert_eq!(found(&catalog, "").await.len(), 3);
+    assert_eq!(fake.calls(), 1, "a list of all asks no meaning");
+}
+
+#[tokio::test]
+async fn a_failed_meaning_search_ranks_by_the_words() {
+    let catalog = catalog();
+    let fake = Fake::new(None);
+    catalog.search_by(ByMeaning::new(fake.clone()));
+    assert_eq!(found(&catalog, "mail").await, ["mail_send", "mail_search"]);
+    assert_eq!(found(&catalog, "mail").await, ["mail_send", "mail_search"]);
+    assert_eq!(
+        fake.calls(),
+        2,
+        "a failure is not kept, so the next call tries again"
+    );
+}
+
+#[tokio::test]
+async fn the_first_meaning_search_stays() {
+    let catalog = catalog();
+    catalog.search_by(ByMeaning::new(Fake::new(Some(vec!["run_log"]))));
+    catalog.search_by(ByMeaning::new(Fake::new(Some(vec!["mail_send"]))));
+    assert_eq!(found(&catalog, "jobs").await, ["run_log"]);
 }
 
 #[test]
-fn a_short_word_matches_only_a_name() {
-    let catalog = catalog();
-    // "a" and "to" are in each description, so they would match all.
-    let found: Vec<&str> = catalog
-        .find("send a mail to")
-        .iter()
-        .map(|entry| entry.definition.name.as_str())
-        .collect();
-    assert_eq!(found, ["mail_send", "mail_search"]);
-    assert!(catalog.find("to").is_empty());
+fn the_records_hold_each_catalog_tool_and_its_description() {
+    let records = catalog().records();
+    let names: Vec<&str> = records.keys().map(String::as_str).collect();
+    assert_eq!(names, ["mail_search", "mail_send", "run_log"]);
+    assert_eq!(
+        records["mail_send"],
+        "Sends a mail to a person. It acts outside."
+    );
 }
 
 #[test]

@@ -101,7 +101,9 @@ follows the window and clears with a new conversation.
   the source tools and the date. `X-Lg-Waiting` counts it as `memory`, so
   the zerg inbox (zerg ADR 0011) shows it. The council never decides one:
   each held entry is outside text by definition. Keep applies the edit
-  as an owner request, with no labels, so the kept entry is clean. Drop
+  as an owner request, with no labels, so the kept entry is clean. The
+  keep saves the block state on the row before the apply. A retry after
+  a crash then uses the same edit key (issue 315). Drop
   ends the held entry. A held entry that nobody answers ends after 30
   days. Each end keeps the history in AletheiaDB.
   Protocol requests: `memory_held`, `memory_keep`, `memory_drop`. CLI:

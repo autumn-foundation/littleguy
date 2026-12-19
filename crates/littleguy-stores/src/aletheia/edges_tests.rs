@@ -111,13 +111,10 @@ async fn a_replace_links_the_new_fact_to_the_old_one() {
 async fn a_fact_of_a_tool_call_links_to_the_episode_of_its_run() {
     let store = store().await;
     // The engine builds the key, so a change of its format fails here.
-    let call = autumn_harvest_agent::ToolContext {
-        run_id: autumn_harvest_agent::message::RunId::new("inc:s1"),
-        call_id: String::from("call_a"),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    };
+    let call = autumn_harvest_agent::ToolContext::new(
+        autumn_harvest_agent::message::RunId::new("inc:s1"),
+        String::from("call_a"),
+    );
     // The fact comes first: the episode is written at the end of the op.
     store
         .apply(&scope(), add("Mark likes tea"), &EditKey::for_call(&call))
@@ -491,6 +488,7 @@ async fn each_mirrored_kind_links_its_versions() {
         Mirrored::Goal,
         Mirrored::Skill,
         Mirrored::Script,
+        Mirrored::Tool,
     ] {
         for text in ["first", "second"] {
             let change = NoteChange {
@@ -504,7 +502,7 @@ async fn each_mirrored_kind_links_its_versions() {
         let new = id(&store, label, "text", &format!("second {kind:?}")).await;
         assert_eq!(out(&store, new, REPLACES).await, vec![old], "{kind:?}");
     }
-    assert_eq!(edges(&store).await, 5);
+    assert_eq!(edges(&store).await, 6);
 }
 
 #[tokio::test]

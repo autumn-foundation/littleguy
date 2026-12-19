@@ -53,7 +53,15 @@ pub(super) async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
         .unwrap();
     stores.mark_sent("brief:1").unwrap();
     stores
-        .record_approval("c", "run_code", &json!({"a": 1}), "ask")
+        .record_notice(&littleguy_stores::Notice {
+            key: "k",
+            execution: "e1",
+            signal: "tool_approval:0:0:c",
+            tool: "run_code",
+            arguments: &json!({"a": 1}),
+            truncated: false,
+            reason: "ask",
+        })
         .unwrap();
 }
 
@@ -1316,4 +1324,35 @@ fn a_slow_checkpoint_goes_on_the_slow_page() {
     // A ship that did not checkpoint adds nothing.
     note_ship(&owner, &TickReport::default(), took);
     assert_eq!(ours(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn startup_keeps_the_opening_epoch_when_the_lease_lapses() {
+    // Stall the single runtime thread after store preparation so no renewal
+    // can run before startup records the epoch. The test lease lasts 3s.
+    static STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    struct Stall;
+    impl std::io::Write for Stall {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(bytes).contains("the tenant database is open") {
+                std::thread::sleep(Duration::from_secs(4));
+                STALLED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = tracing_subscriber::fmt().with_writer(|| Stall).finish();
+    let _guard = tracing::subscriber::set_default(log);
+    let dir = tempfile::tempdir().unwrap();
+    let volume = dir.path().join("volume");
+    let replica = dir.path().join("replica");
+    let table = Arc::new(Table::default());
+    let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+    let epoch = fleet.tenant().unwrap().epoch;
+    assert!(STALLED.load(std::sync::atomic::Ordering::Relaxed));
+    fleet.close().await;
+    assert_eq!(epoch, Some(1));
 }

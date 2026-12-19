@@ -555,11 +555,8 @@ impl Durability {
             .context("preparing the tenant database")?
             .with_context(|| format!("preparing {}", path.display()))?;
         tracing::info!(path = %path.display(), "the tenant database is open");
-        let epoch = self
-            .databases
-            .ownership()
-            .and_then(|ownership| ownership.epoch_for(key.routing_slot()))
-            .map(autumn_web::lock::FencingToken::get);
+        // The lease can lapse during preparation. Keep the epoch we opened under.
+        let epoch = database.epoch().map(autumn_web::lock::FencingToken::get);
         let runtime = runtime_of(&path);
         let (root, file, replica) = (
             runtime_root(&self.prefix, &key),
@@ -687,9 +684,10 @@ impl Durability {
         // generation ships before the slots go. The tenant then gets a
         // whole window of its own.
         #[cfg(feature = "aletheia")]
-        if let Some(memory) = self.memory.get_mut().take() {
-            memory.close(FINAL_FLUSH).await;
-        }
+        let memory = match self.memory.get_mut().take() {
+            Some(memory) => Some(memory.close(FINAL_FLUSH).await),
+            None => None,
+        };
         let deadline = std::time::Instant::now() + FINAL_FLUSH;
         self.replication.set_shutdown_deadline_in(FINAL_FLUSH);
         // The lease goes first, or the close waits for it.
@@ -713,8 +711,17 @@ impl Durability {
         if let Some(ownership) = self.ownership.take() {
             ownership.stop.cancel();
             let _ = ownership.task.await;
-            if self.fence.reason().is_none() && self.databases.release_ownership().await {
-                tracing::info!("the host released its slots");
+            if self.fence.reason().is_none() {
+                // Each fleet that shares the claim votes once (autumn-web
+                // #3826). The memory votes first. The tenant fleet casts
+                // the last vote, and the slots go only when both are ready.
+                #[cfg(feature = "aletheia")]
+                if let Some(memory) = &memory {
+                    memory.release_ownership().await;
+                }
+                if self.databases.release_ownership().await {
+                    tracing::info!("the host released its slots");
+                }
             }
         }
     }

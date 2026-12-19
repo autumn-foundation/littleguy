@@ -41,19 +41,20 @@ use serde_json::Value;
 
 use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, Fnv, GOAL, IDEA, LOG,
-    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, find_all, find_one, patch, text,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, TOOL, find_all, find_one, patch,
+    text,
 };
 use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, mirror, now_ms};
 
 /// Every label of the store. The check counts each one.
-const LABELS: [&str; 18] = [
+const LABELS: [&str; 19] = [
     SCOPE, FACT, EDIT_KEY, LOG, EPISODE, LOG_ENTRY, LOG_KEY, DERIVED, CLEAR, NOTE, IDEA, GOAL,
-    SKILL, SCRIPT, FINDING, PAGE, META, ENTITY,
+    SKILL, SCRIPT, TOOL, FINDING, PAGE, META, ENTITY,
 ];
 
 /// The labels whose nodes carry an embedding.
-pub(super) const EMBEDDED: [&str; 9] = [
-    FACT, EPISODE, NOTE, IDEA, GOAL, SKILL, SCRIPT, FINDING, PAGE,
+pub(super) const EMBEDDED: [&str; 10] = [
+    FACT, EPISODE, NOTE, IDEA, GOAL, SKILL, SCRIPT, TOOL, FINDING, PAGE,
 ];
 
 /// The properties of the meta node that the move changes. The check skips
@@ -148,6 +149,11 @@ pub struct Journal {
     pub total: u64,
     /// The nodes whose old vector the move took off.
     pub done: u64,
+    /// The nodes that wait for the fill after the move: each node with a
+    /// text and no vector of the new length (issue #241). `None` in a
+    /// journal from before this field.
+    #[serde(default)]
+    pub waiting: Option<u64>,
     /// The file name of the backup, beside the directory.
     pub backup: String,
     /// The node counts and digests of the copy before any vector came off.
@@ -291,6 +297,7 @@ pub(super) async fn begin(
         updated_ms: started_ms,
         total: 0,
         done: 0,
+        waiting: None,
         backup: backup.to_string_lossy().into_owned(),
         source: Vec::new(),
         rolled_back: false,
@@ -396,6 +403,7 @@ async fn copy(dir: &Path, next: &Path, journal: &mut Journal) -> Result<(), Move
     journal.source = source;
     journal.total = total;
     journal.done = 0;
+    journal.waiting = None;
     journal.phase = Phase::Embedding;
     journal.error = None;
     tracing::info!(total, "the memory move copied the directory");
@@ -504,7 +512,9 @@ async fn stale(db: &AletheiaDb, dims: usize) -> Result<Vec<u64>, AletheiaDbError
 pub(super) fn input(label: &str, node: &NodeView) -> Option<String> {
     let body = text(node, "text")?;
     Some(match text(node, "name") {
-        Some(name) if label == NOTE || label == SKILL => mirror::embed_input(&name, &body),
+        Some(name) if label == NOTE || label == SKILL || label == TOOL => {
+            mirror::embed_input(&name, &body)
+        }
         _ => body,
     })
 }
@@ -540,6 +550,11 @@ async fn strip(dir: &Path, next: &Path, journal: &mut Journal) -> Result<(), Mov
     .await?;
     journal.done = journal.total.min(count + journal.done);
     let left = stale(&db, dims).await?.len() as u64;
+    let waiting = db
+        .read(move |tx| super::fill::waiting_in(tx, dims))
+        .await?
+        .len() as u64;
+    journal.waiting = Some(waiting);
     drop(db);
     check(next, journal, left).await?;
     journal.phase = Phase::Ready;

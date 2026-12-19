@@ -71,7 +71,7 @@ fn write(file: &Path, text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reload_stores_the_system_prompt_and_names_the_restart_sections() {
+async fn a_reload_applies_the_system_prompt_to_the_next_chat() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("lg.toml");
     write(&file, "system = \"You are the old prompt.\"");
@@ -97,15 +97,14 @@ async fn a_reload_stores_the_system_prompt_and_names_the_restart_sections() {
     assert_eq!(
         answer,
         Response::Reloaded {
-            applied: Vec::new(),
+            applied: vec![String::from("system")],
             restart: vec![String::from("ui")],
-            profile: vec![String::from("system")],
         }
     );
     assert!(daemon.config().system.contains("the new prompt"));
     assert_eq!(daemon.config().ui, config.ui);
-    // The run that read the old prompt ends, so the next message has the
-    // new one (ADR 0035).
+    // The run after m1 read the old profile at its start. The engine reads
+    // the profile again, so the next chat uses the new prompt.
     daemon.handle_request(UID, chat("m2")).await;
     assert!(model.last_system().contains("the new prompt"));
 
@@ -116,9 +115,119 @@ async fn a_reload_stores_the_system_prompt_and_names_the_restart_sections() {
         Response::Reloaded {
             applied: Vec::new(),
             restart: vec![String::from("ui")],
-            profile: Vec::new(),
         }
     );
+}
+
+/// The engine reloads the profile of a paused assistant. The assistant
+/// stays paused, and a later chat uses the new prompt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_keeps_a_paused_assistant_paused() {
+    use autumn_harvest_agent::{AgentOp, AgentStatus, Control};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "system = \"You are the old prompt.\"");
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default());
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    daemon.handle_request(UID, chat("m1")).await;
+    let id = daemon.routing.assistant().clone();
+    let pause = AgentOp::Control(Control::Pause { reason: None });
+    sqlite::send(&mut daemon.rt, &id, &pause, Some("pause-1")).unwrap();
+    sqlite::drive(&mut daemon.rt, &id).await.unwrap();
+
+    write(&file, "system = \"You are the new prompt.\"");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
+    let before = sqlite::current_run(&daemon.rt, &id).unwrap();
+    daemon.reload_profile().await.unwrap();
+    // A good reload ends the run, so a new run reads the new profile.
+    let after = sqlite::current_run(&daemon.rt, &id).unwrap();
+    assert!(after.is_some());
+    assert_ne!(before, after, "no profile reload went to the engine");
+    let state = sqlite::state(&daemon.rt, &id).await.unwrap().unwrap();
+    assert!(
+        matches!(state.status, AgentStatus::Paused { .. }),
+        "the reload resumed the assistant: {:?}",
+        state.status
+    );
+    assert_eq!(state.last_error, None, "the profile reload failed");
+    assert!(!daemon.reload_due);
+}
+
+/// The engine replays the profile read of a run, also after a restart. A
+/// start tells the engine to read the profile again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_applies_the_system_prompt_to_the_next_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let file = dir.path().join("lg.toml");
+    let model = Arc::new(Recorder::default());
+    write(&file, "system = \"You are the old prompt.\"");
+    let config = Config::load(&file).unwrap();
+    let mut daemon = Daemon::open(
+        &db,
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap();
+    daemon.handle_request(UID, chat("m1")).await;
+    assert!(model.last_system().contains("the old prompt"));
+    drop(daemon);
+
+    write(&file, "system = \"You are the new prompt.\"");
+    let config = Config::load(&file).unwrap();
+    let mut daemon = Daemon::open(
+        &db,
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap();
+    daemon.handle_request(UID, chat("m2")).await;
+    assert!(model.last_system().contains("the new prompt"));
+}
+
+/// With no run yet, the reload sends no op. The first chat starts a run,
+/// and that run reads the new profile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_before_the_first_chat_sends_no_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "system = \"You are the old prompt.\"");
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default());
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    write(&file, "system = \"You are the new prompt.\"");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
+    daemon.reload_profile().await.unwrap();
+    let id = daemon.routing.assistant().clone();
+    assert_eq!(sqlite::current_run(&daemon.rt, &id).unwrap(), None);
+    assert_eq!(daemon.reloads, 0, "an op went out with no run");
+    assert!(!daemon.reload_due);
+    daemon.handle_request(UID, chat("m1")).await;
+    assert!(model.last_system().contains("the new prompt"));
 }
 
 /// Issue 268: a reload keeps the sandbox of the start. A new toolchain on
@@ -149,7 +258,6 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
     let unchanged = Response::Reloaded {
         applied: Vec::new(),
         restart: Vec::new(),
-        profile: Vec::new(),
     };
     assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
 
@@ -160,7 +268,6 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
         Response::Reloaded {
             applied: Vec::new(),
             restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
-            profile: Vec::new(),
         }
     );
     assert_eq!(daemon.config(), &config);
@@ -177,7 +284,6 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
         Response::Reloaded {
             applied: vec![String::from("approvals")],
             restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
-            profile: Vec::new(),
         }
     );
     assert_eq!(daemon.config().approvals.timeout_secs, 120);
@@ -249,9 +355,8 @@ async fn a_file_without_owner_reloads_with_the_default_owner() {
     assert_eq!(
         answer,
         Response::Reloaded {
-            applied: Vec::new(),
+            applied: vec![String::from("system")],
             restart: Vec::new(),
-            profile: vec![String::from("system")],
         }
     );
     assert_eq!(daemon.config().owner.as_str(), "snag");
@@ -442,9 +547,8 @@ fn the_answer_names_each_section() {
     assert_eq!(
         answer,
         Response::Reloaded {
-            applied: Vec::new(),
+            applied: vec![String::from("window")],
             restart: vec![String::from("hooks")],
-            profile: vec![String::from("window")],
         }
     );
 }
@@ -564,7 +668,7 @@ mod camel {
         assert!(!message.contains("the config applied"), "{message}");
         std::fs::write(&file, "system = \"new\"").unwrap();
         let answer = handle.ask(Request::Reload).await.unwrap();
-        assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+        assert!(matches!(answer, Response::Reloaded { .. }), "no reload");
         stop_tx.send(()).unwrap();
         served.await.unwrap().unwrap();
     }
@@ -693,9 +797,8 @@ async fn the_owner_profile_reaches_the_model_and_a_reload_changes_it() {
     assert_eq!(
         answer,
         Response::Reloaded {
-            applied: Vec::new(),
+            applied: vec![String::from("user")],
             restart: Vec::new(),
-            profile: vec![String::from("user")],
         }
     );
     daemon.handle_request(UID, chat("m2")).await;

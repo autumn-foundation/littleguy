@@ -20,9 +20,13 @@
 //! So the engine checks the inner tool: its effect, its labels, the
 //! approval gate and the tick caps. The kernel in
 //! `littleguy_core::catalog` decides each rewrite, and Verus proves it.
+//!
+//! `discover_tools` ranks by the words of the name and the description.
+//! With memory on, the mirror of AletheiaDB holds each catalog tool, and
+//! the call ranks by the meaning too (ADR `catalogs-search-by-meaning`).
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ContentPart,
@@ -33,7 +37,7 @@ use littleguy_core::catalog::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::discover::{Ask, discover_schema, more_hint};
+use crate::discover::{Ask, ByMeaning, discover_schema, more_hint};
 
 /// The most characters of one summary.
 pub const MAX_SUMMARY_CHARS: usize = 160;
@@ -63,6 +67,8 @@ pub struct Catalog {
     entries: Vec<Entry>,
     /// The core and the kept names. The lens never hides one.
     kept: BTreeSet<String>,
+    /// The meaning search of `discover_tools`, once the daemon sets it.
+    meaning: OnceLock<ByMeaning>,
 }
 
 impl Catalog {
@@ -88,7 +94,36 @@ impl Catalog {
                 labels: tool.labels().to_vec(),
             })
             .collect();
-        Self { entries, kept }
+        Self {
+            entries,
+            kept,
+            meaning: OnceLock::new(),
+        }
+    }
+
+    /// Ranks each search by `meaning` too. The first call wins, so a
+    /// catalog keeps one search for its life. A reload builds a new
+    /// catalog. Only the mirror of AletheiaDB searches by meaning.
+    #[cfg(any(feature = "aletheia", test))]
+    pub fn search_by(&self, meaning: ByMeaning) {
+        if self.meaning.set(meaning).is_err() {
+            tracing::debug!("the catalog already searches by meaning");
+        }
+    }
+
+    /// The text of each tool for the mirror, by name: its description.
+    #[cfg(any(feature = "aletheia", test))]
+    #[must_use]
+    pub fn records(&self) -> std::collections::BTreeMap<String, String> {
+        self.entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.name().to_owned(),
+                    entry.definition.description.clone(),
+                )
+            })
+            .collect()
     }
 
     /// The names, in order.
@@ -139,19 +174,41 @@ impl Catalog {
         }
     }
 
-    /// The entries that match `query`, best first, as
-    /// [`kernel::rank`] ranks them.
-    #[must_use]
-    pub fn find(&self, query: &str) -> Vec<&Entry> {
-        kernel::rank(
-            query,
-            self.entries
+    /// The entries that match `query` by the words or by the meaning, best
+    /// first, as [`kernel::fuse`] ranks them. With no meaning search, or
+    /// when it fails, the words rank alone.
+    pub async fn search(&self, query: &str) -> Vec<&Entry> {
+        let meaning = match self.meaning.get() {
+            Some(meaning) => meaning.order(query, &self.names(), self.digest()).await,
+            None => Vec::new(),
+        };
+        self.ranked(query, &meaning)
+    }
+
+    /// The digest of the name and the description of each tool. The
+    /// cache of the meaning search keys its answers by it.
+    fn digest(&self) -> u64 {
+        crate::fnv::fnv1a(
+            &self
+                .entries
                 .iter()
-                .map(|entry| (entry.name(), entry.definition.description.as_str())),
+                .map(|entry| format!("{}\0{}", entry.name(), entry.definition.description))
+                .collect::<Vec<_>>()
+                .join("\0"),
         )
-        .into_iter()
-        .filter_map(|index| self.entries.get(index))
-        .collect()
+    }
+
+    /// The entries of [`kernel::fuse`] over `query` and `meaning`.
+    fn ranked(&self, query: &str, meaning: &[usize]) -> Vec<&Entry> {
+        let items: Vec<(&str, &str)> = self
+            .entries
+            .iter()
+            .map(|entry| (entry.name(), entry.definition.description.as_str()))
+            .collect();
+        kernel::fuse(query, &items, meaning)
+            .into_iter()
+            .filter_map(|index| self.entries.get(index))
+            .collect()
     }
 
     /// Whether the catalog has no tool.
@@ -208,9 +265,9 @@ struct Discover {
 }
 
 impl Discover {
-    fn run(&self, input: &Value) -> Result<Value, AgentError> {
+    async fn run(&self, input: &Value) -> Result<Value, AgentError> {
         let ask = Ask::parse(input)?;
-        let found = self.catalog.find(ask.query);
+        let found = self.catalog.search(ask.query).await;
         let (start, end) = ask.page(found.len());
         let tools: Vec<Value> = found
             .get(start..end)
@@ -257,9 +314,9 @@ impl Tool for Discover {
     fn description(&self) -> &'static str {
         "Find a tool that is not in your tool list. Many tools are in a catalog. \
          A prompt can name a catalog tool. Give words to find in the name and \
-         the description. Give no query to list the whole catalog, up to 100 \
-         tools a call. The result shows the name, a summary and the effect of \
-         each match. When `more` is above 0, call again with the offset that \
+         the description, or say what the tool does. Give no query to list the \
+         whole catalog, up to 100 tools a call. The result shows the name, a \
+         summary and the effect of each match. When `more` is above 0, call again with the offset that \
          `next` names."
     }
 
@@ -272,11 +329,16 @@ impl Tool for Discover {
         input: Value,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
-        Box::pin(std::future::ready(self.run(&input)))
+        Box::pin(async move { self.run(&input).await })
     }
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+
+    /// A read changes nothing, so a repeat changes nothing (issue #474).
+    fn idempotent(&self) -> bool {
+        true
     }
 
     fn interruptible(&self) -> bool {
@@ -350,6 +412,11 @@ impl Tool for Describe {
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+
+    /// A read changes nothing, so a repeat changes nothing (issue #474).
+    fn idempotent(&self) -> bool {
+        true
     }
 
     fn interruptible(&self) -> bool {
@@ -535,11 +602,7 @@ pub fn shown(request: &ChatRequest, catalog: &Catalog) -> Option<ChatRequest> {
                 .collect(),
         })
         .collect();
-    changed.then(|| ChatRequest {
-        messages,
-        tools,
-        ..request.clone()
-    })
+    changed.then(|| crate::request_parts::with_parts(request, messages, tools))
 }
 
 /// `part` as the engine reads it: an exact `execute_tool` call of a hidden,

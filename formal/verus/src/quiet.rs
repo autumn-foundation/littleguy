@@ -1,6 +1,7 @@
 //! The quiet tick kernel (ADR `a-quiet-tick-replays-nothing`): whether an
 //! idle tick may answer with the outcome of its last drive, and whether
-//! its idle check may reuse the runs that it listed last.
+//! its idle check may reuse the runs that it listed last, and whether it
+//! may answer with the wake that it read last.
 //!
 //! Each function mirrors `littleguy-core/src/quiet.rs`. The bodies between
 //! the mirror markers must match the Rust source token for token.
@@ -63,6 +64,42 @@ pub fn relists(kept: Option<i64>, now: Option<i64>) -> (r: bool)
         None => true,
     }
     // mirror-end relists
+}
+
+// mirror: crates/littleguy-core/src/quiet.rs rereads
+pub fn rereads(kept: Option<i64>, now: Option<i64>, read: i64, wake: Option<i64>, at: i64) -> (r: bool)
+    ensures
+        // With no kept read, the tick reads.
+        kept.is_none() ==> r,
+        // A count that failed always leads to a new read.
+        now.is_none() ==> r,
+        // A commit since the kept read always leads to a new read.
+        kept.is_some() && now.is_some() && kept.unwrap() != now.unwrap() ==> r,
+        // A clock before the kept read always leads to a new read.
+        at < read ==> r,
+        // A kept wake at or before now always leads to a new read, so a
+        // kept answer is never a due wake.
+        wake.is_some() && wake.unwrap() <= at ==> r,
+        // Nothing else leads to a new read.
+        kept.is_some() && now.is_some() && kept.unwrap() == now.unwrap() && read <= at
+            && (wake.is_none() || at < wake.unwrap()) ==> !r,
+{
+    // mirror-begin rereads
+    match kept {
+        Some(kept) => match now {
+            Some(now) => {
+                kept != now
+                    || at < read
+                    || match wake {
+                        Some(wake) => wake <= at,
+                        None => false,
+                    }
+            }
+            None => true,
+        },
+        None => true,
+    }
+    // mirror-end rereads
 }
 
 } // verus!

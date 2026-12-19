@@ -15,6 +15,8 @@
 
 #[cfg(feature = "batch")]
 pub mod batch;
+#[cfg(all(unix, feature = "chatgpt-plan"))]
+pub mod chatgpt_plan;
 #[cfg(feature = "claude")]
 pub mod claude;
 #[cfg(feature = "openai")]
@@ -28,7 +30,7 @@ pub mod offline;
 pub mod openai;
 pub mod prefix;
 pub mod price;
-#[cfg(feature = "claude")]
+#[cfg(any(feature = "claude", feature = "openai"))]
 mod recent;
 #[cfg(feature = "claude")]
 mod turn_store;

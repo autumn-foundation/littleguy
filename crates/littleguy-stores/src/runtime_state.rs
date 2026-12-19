@@ -20,14 +20,36 @@ use crate::sql_profile::{self, DbName};
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The newest state of one entity, as the runtime database holds it.
+/// `T` is the decoded snapshot: a JSON value by default.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EntityState {
+pub enum EntityState<T = serde_json::Value> {
     /// The entity has no run.
     NoRun,
     /// The value of the newest state snapshot of the run.
-    Snapshot(serde_json::Value),
+    Snapshot(T),
     /// The run has no snapshot yet.
     Unknown,
+}
+
+/// What a walk of the events found, before a decode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Found {
+    /// The entity has no run.
+    NoRun,
+    /// The run has a snapshot, which [`Seen`] keeps as text.
+    Snapshot,
+    /// The run has no snapshot yet.
+    Unknown,
+}
+
+/// The snapshot text `text` as a JSON value.
+fn json_value(text: &str) -> Result<serde_json::Value, AgentError> {
+    serde_json::from_str(text).map_err(|e| {
+        AgentError::new(
+            ErrorKind::Tool,
+            format!("a state snapshot is not JSON: {e}"),
+        )
+    })
 }
 
 /// A read error as a store error.
@@ -124,6 +146,29 @@ impl StateReader {
         workflow_id: &str,
         snapshot: &str,
     ) -> Result<EntityState, AgentError> {
+        self.read_with(db, workflow_name, workflow_id, snapshot, json_value)
+    }
+
+    /// The newest committed state of an entity, as [`StateReader::read`]
+    /// finds it, with the snapshot text decoded by `decode`.
+    ///
+    /// A caller that wants a typed state decodes the text once. A decode
+    /// into a JSON value first builds a tree that the typed decode then
+    /// copies and drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Tool` error when the file cannot be read, and the error
+    /// of `decode` when the snapshot does not decode.
+    #[track_caller]
+    pub fn read_with<T>(
+        &self,
+        db: &Path,
+        workflow_name: &str,
+        workflow_id: &str,
+        snapshot: &str,
+        decode: impl FnOnce(&str) -> Result<T, AgentError>,
+    ) -> Result<EntityState<T>, AgentError> {
         let site = Location::caller();
         let asked = Instant::now();
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
@@ -152,11 +197,19 @@ impl StateReader {
         let read = sql_profile::global().run(DbName::Runtime, site, waited, conn, |conn| {
             seen.advance(conn)
         });
-        let state = read.unwrap_or_else(|error| {
-            // A failed read starts over on a new connection.
-            *held = None;
-            Err(read_error(&error))
-        });
+        let state = match read {
+            Ok(Found::NoRun) => Ok(EntityState::NoRun),
+            Ok(Found::Unknown) => Ok(EntityState::Unknown),
+            Ok(Found::Snapshot) => seen.value.as_deref().map_or_else(
+                || Ok(EntityState::Unknown),
+                |text| decode(text).map(EntityState::Snapshot),
+            ),
+            Err(error) => {
+                // A failed read starts over on a new connection.
+                *held = None;
+                Err(read_error(&error))
+            }
+        };
         drop(held);
         state
     }
@@ -175,10 +228,13 @@ impl StateReader {
 /// which cannot write. A commit of any other connection, such as the one
 /// of the runtime, changes the count. The idle tick reads it before and
 /// after a drive (ADR `a-quiet-tick-replays-nothing`).
+///
+/// The connection sits behind a lock, so a reader with a shared borrow of
+/// the daemon can count too (ADR `a-quiet-tick-reads-its-wake-once`).
 #[derive(Debug)]
 pub struct Commits {
     db: PathBuf,
-    conn: Option<Connection>,
+    conn: Mutex<Option<Connection>>,
 }
 
 impl Commits {
@@ -188,14 +244,14 @@ impl Commits {
     pub fn new(db: &Path) -> Self {
         Self {
             db: db.to_path_buf(),
-            conn: None,
+            conn: Mutex::new(None),
         }
     }
 
     /// Closes the connection of the counter, so that the runtime closes
     /// last and removes its WAL. The next count opens a new connection.
-    pub fn close(&mut self) {
-        self.conn = None;
+    pub fn close(&self) {
+        *self.conn.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// The commit count now. Two counts are equal when no other
@@ -205,34 +261,36 @@ impl Commits {
     ///
     /// Returns a `Tool` error when the file cannot be read. The next count
     /// opens a new connection.
-    pub fn count(&mut self) -> Result<i64, AgentError> {
-        if self.conn.is_none() {
-            self.conn = Some(open(&self.db).map_err(|e| read_error(&e))?);
+    pub fn count(&self) -> Result<i64, AgentError> {
+        let mut held = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            *held = Some(open(&self.db).map_err(|e| read_error(&e))?);
         }
-        let Some(conn) = &self.conn else {
+        let Some(conn) = held.as_ref() else {
             return Err(read_error(&rusqlite::Error::InvalidQuery));
         };
-        conn.pragma_query_value(None, "data_version", |row| row.get(0))
-            .map_err(|error| {
-                // A failed count starts over on a new connection.
-                self.conn = None;
-                read_error(&error)
-            })
+        let count = conn.pragma_query_value(None, "data_version", |row| row.get(0));
+        if count.is_err() {
+            // A failed count starts over on a new connection.
+            *held = None;
+        }
+        drop(held);
+        count.map_err(|error| read_error(&error))
     }
 }
 
 impl Seen {
-    /// Reads the events after the last read, and returns the state.
-    fn advance(&mut self, conn: &Connection) -> rusqlite::Result<Result<EntityState, AgentError>> {
+    /// Reads the events after the last read, and says what it found. The
+    /// statements are cached, so a read compiles none after the first.
+    fn advance(&mut self, conn: &Connection) -> rusqlite::Result<Found> {
         let (workflow_name, workflow_id, snapshot) = &self.key;
         if let Some(exec) = &self.exec {
             // The run of the last read, by its key.
             let running: Option<bool> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT state = 'RUNNING' FROM harvest_executions WHERE exec_id = ?1",
-                    params![exec],
-                    |row| row.get(0),
-                )
+                )?
+                .query_row(params![exec], |row| row.get(0))
                 .optional()?;
             if running != Some(true) {
                 self.exec = None;
@@ -240,59 +298,51 @@ impl Seen {
         }
         if self.exec.is_none() {
             let exec: Option<String> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT exec_id FROM harvest_executions \
                      WHERE workflow_name = ?1 AND workflow_id = ?2 AND state = 'RUNNING' \
                      ORDER BY rowid DESC LIMIT 1",
-                    params![workflow_name, workflow_id],
-                    |row| row.get(0),
-                )
+                )?
+                .query_row(params![workflow_name, workflow_id], |row| row.get(0))
                 .optional()?;
             let Some(exec) = exec else {
-                return Ok(Ok(EntityState::NoRun));
+                return Ok(Found::NoRun);
             };
             self.exec = Some(exec);
             self.last_seq = i64::MIN;
             self.value = None;
         }
         let Some(exec) = &self.exec else {
-            return Ok(Ok(EntityState::NoRun));
+            return Ok(Found::NoRun);
         };
         // The newest event bounds the walk, so an event that the engine
         // appends during it waits for the next read.
-        let newest: Option<i64> = conn.query_row(
-            "SELECT max(seq) FROM harvest_events WHERE exec_id = ?1",
-            params![exec],
-            |row| row.get(0),
-        )?;
+        let newest: Option<i64> = conn
+            .prepare_cached("SELECT max(seq) FROM harvest_events WHERE exec_id = ?1")?
+            .query_row(params![exec], |row| row.get(0))?;
         if let Some(newest) = newest.filter(|newest| *newest > self.last_seq) {
             let value: Option<Option<String>> = conn
-                .query_row(
+                .prepare_cached(
                     "SELECT json_extract(event_json, '$.data.value') FROM harvest_events \
                      WHERE exec_id = ?1 AND seq > ?3 AND seq <= ?4 \
                        AND json_extract(event_json, '$.type') = 'SideEffectRecorded' \
                        AND json_extract(event_json, '$.data.name') = ?2 \
                      ORDER BY seq DESC LIMIT 1",
-                    params![exec, snapshot, self.last_seq, newest],
-                    |row| row.get(0),
-                )
+                )?
+                .query_row(params![exec, snapshot, self.last_seq, newest], |row| {
+                    row.get(0)
+                })
                 .optional()?;
             if let Some(value) = value {
                 self.value = value;
             }
             self.last_seq = newest;
         }
-        let Some(value) = &self.value else {
-            return Ok(Ok(EntityState::Unknown));
-        };
-        Ok(serde_json::from_str(value)
-            .map(EntityState::Snapshot)
-            .map_err(|e| {
-                AgentError::new(
-                    ErrorKind::Tool,
-                    format!("a state snapshot is not JSON: {e}"),
-                )
-            }))
+        Ok(if self.value.is_some() {
+            Found::Snapshot
+        } else {
+            Found::Unknown
+        })
     }
 }
 
@@ -323,7 +373,7 @@ mod tests {
     fn the_commit_count_moves_only_with_a_commit() {
         let dir = tempfile::tempdir().unwrap();
         let (db, conn) = database(dir.path());
-        let mut commits = Commits::new(&db);
+        let commits = Commits::new(&db);
         let first = commits.count().unwrap();
         assert_eq!(commits.count().unwrap(), first, "a read is no commit");
         // A write that changes no row commits nothing.
@@ -407,6 +457,36 @@ mod tests {
         // New events with no snapshot keep the newest one.
         event(&conn, "r1", 54, OTHER);
         assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 2})));
+    }
+
+    #[test]
+    fn a_reader_gives_the_snapshot_text_to_its_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let reader = StateReader::default();
+        let text = |reader: &StateReader| {
+            reader.read_with(&db, "agent", "", "harvest.entity.state", |text| {
+                Ok(text.to_owned())
+            })
+        };
+        assert_eq!(text(&reader).unwrap(), EntityState::NoRun);
+        run(&conn, "r1", "RUNNING", 1, None);
+        assert_eq!(text(&reader).unwrap(), EntityState::Unknown);
+        event(&conn, "r1", 1, &snapshot(7));
+        assert_eq!(
+            text(&reader).unwrap(),
+            EntityState::Snapshot(String::from(r#"{"n":7}"#))
+        );
+        // The error of the decode is the error of the read.
+        let failed = reader.read_with(&db, "agent", "", "harvest.entity.state", |_| {
+            Err::<(), _>(AgentError::new(ErrorKind::Tool, "no"))
+        });
+        assert!(failed.unwrap_err().to_string().contains("no"));
+        // A failed decode keeps the walk: the next read needs no new event.
+        assert_eq!(
+            text(&reader).unwrap(),
+            EntityState::Snapshot(String::from(r#"{"n":7}"#))
+        );
     }
 
     #[test]

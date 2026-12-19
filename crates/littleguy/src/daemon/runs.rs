@@ -1,18 +1,16 @@
-//! The runs of the assistant: a new run for each message, and the purge of
-//! the runs that ended (ADR 0035).
+//! The runs of the assistant: a profile reload after a start or a reload,
+//! and the purge of the runs that ended (ADR 0035).
 //!
-//! autumn-harvest 0.10 reads the profile of an agent once, at the start of
-//! a run, and replay keeps that read (autumn-harvest #2658). So the
-//! assistant ends its run after each op, at a checkpoint, and the next run
-//! reads the profile of the harness that runs then. A run then holds the
-//! history of one op, not of every op since the first.
+//! The engine reads the profile of an agent once, at the start of a run.
+//! Replay keeps that read, also after a restart. So after a start and
+//! after each reload of the config, the daemon sends
+//! `Control::ReloadProfile`. The engine reads the profile of the harness
+//! that runs now, and ends the run at a checkpoint. The next run uses the
+//! new profile. The op does not change a pause, so a paused assistant
+//! stays paused.
 //!
-//! The next run starts at once after the checkpoint, and it reads the
-//! profile before the next change. So after a start and after a reload,
-//! the daemon sends one op that changes nothing: a `Resume` of an agent
-//! that is not paused. That op ends the run too, and the run after it reads
-//! the new profile. `Control::ReloadProfile` replaces it at the next engine
-//! upgrade.
+//! Each op also ends its run, so a run holds the history of one op, not of
+//! every op since the first.
 //!
 //! An ended run stays in the database for `[runs] keep_days`, so the run log
 //! tools can read it. A purge once a day deletes the older ones.
@@ -40,30 +38,37 @@ const PURGE_BATCHES: u32 = 4;
 const DAY_SECS: u64 = 24 * 60 * 60;
 
 impl Daemon {
-    /// Ends the run of the assistant when a start or a reload asked for
-    /// it, so the next op reads the profile of the config that runs now.
+    /// Tells the engine to read the profile of the assistant again when a
+    /// start or a reload asked for it. The next op then uses the profile of
+    /// the config that runs now.
     ///
-    /// A call that waits for a decision holds the op of the run, so the end
-    /// waits for the decision too.
+    /// A call that waits for a decision holds the op of the run, so the
+    /// reload waits for the decision too.
     ///
     /// # Errors
     ///
     /// Returns an error when the runtime cannot send the op or drive the
     /// run.
-    pub(super) async fn roll(&mut self) -> Result<()> {
-        if !self.roll_due || self.waiting.is_some() {
+    pub(super) async fn reload_profile(&mut self) -> Result<()> {
+        if !self.reload_due || self.waiting.is_some() {
             return Ok(());
         }
         let id = self.routing.assistant().clone();
         // With no run, the first op starts one, and it reads the profile.
         if sqlite::current_run(&self.rt, &id)?.is_some() {
-            self.rolls += 1;
-            let key = format!("roll:{}:{}", (self.clock)().as_microsecond(), self.rolls);
-            let op = AgentOp::Control(Control::Resume);
+            self.reloads += 1;
+            // Each reload has its own key. The engine drops a second op
+            // with the same key.
+            let key = format!(
+                "reload-profile:{}:{}",
+                (self.clock)().as_microsecond(),
+                self.reloads
+            );
+            let op = AgentOp::Control(Control::ReloadProfile);
             sqlite::send(&mut self.rt, &id, &op, Some(&key))?;
             super::busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
         }
-        self.roll_due = false;
+        self.reload_due = false;
         Ok(())
     }
 

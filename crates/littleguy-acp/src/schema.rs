@@ -194,6 +194,28 @@ pub struct NewSessionResponse {
     pub modes: SessionModeState,
 }
 
+/// The `session/load` request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionRequest {
+    /// The session to open again.
+    pub session_id: String,
+    /// The folder of the session: an absolute path.
+    #[serde(default)]
+    pub cwd: String,
+    /// The MCP servers of the editor. The bridge does not use them.
+    #[serde(default)]
+    pub mcp_servers: Vec<Value>,
+}
+
+/// The answer to `session/load`, after the replay of the thread.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionResponse {
+    /// The modes of the session.
+    pub modes: SessionModeState,
+}
+
 /// The modes of a session, and the one that it is in.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -362,6 +384,11 @@ pub struct SessionNotification {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "sessionUpdate", rename_all = "snake_case")]
 pub enum SessionUpdate {
+    /// A piece of a message of the owner, as a load shows it again.
+    UserMessageChunk {
+        /// The piece.
+        content: ContentBlock,
+    },
     /// A piece of the answer.
     AgentMessageChunk {
         /// The piece.

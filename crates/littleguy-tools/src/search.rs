@@ -172,6 +172,11 @@ impl Tool for SearchTool {
         ToolEffect::ReadOnly
     }
 
+    /// A search reads only, so a repeat changes nothing (issue #474).
+    fn idempotent(&self) -> bool {
+        true
+    }
+
     fn labels(&self) -> &[String] {
         &self.labels
     }

@@ -19,11 +19,15 @@
 //! - [`commands`] lists the slash commands of an editor.
 //! - [`text`] holds the pure kernels: the prompt text, the tool titles and
 //!   the answer that the stream missed.
+//! - `load` (feature `load`) decides whether a thread of the editor
+//!   reopens after a restart.
 
 pub mod bridge;
 pub mod commands;
 pub mod daemon;
 pub mod files;
+#[cfg(feature = "load")]
+pub mod load;
 pub mod rpc;
 pub mod schema;
 pub mod text;

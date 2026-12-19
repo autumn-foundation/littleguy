@@ -386,6 +386,10 @@ impl SqliteStores {
     ) -> Result<(), AgentError> {
         let note = checked("note", note)?;
         self.write(|tx| {
+            // A retried call landed already, so it answers before the check.
+            if keyed(tx, "idea_notes", key)?.is_some() {
+                return Ok(Ok(()));
+            }
             if status(tx, "ideas", id)?.as_deref() != Some("open") {
                 return Ok(Err(refuse(format!("idea {id} is not open"))));
             }
@@ -615,7 +619,7 @@ impl SqliteStores {
 
     /// Adds a progress note to the active goal `id`, for the call `key`. A
     /// goal with checks has its next check due one interval from now. With
-    /// `finished`, the goal is done.
+    /// `finished`, the goal is done. A retried call succeeds once more.
     ///
     /// # Errors
     ///
@@ -631,6 +635,10 @@ impl SqliteStores {
     ) -> Result<(), AgentError> {
         let note = checked("note", note)?;
         self.write(|tx| {
+            // A retried call landed already, so it answers before the check.
+            if keyed(tx, "goal_notes", key)?.is_some() {
+                return Ok(Ok(()));
+            }
             if status(tx, "goals", id)?.as_deref() != Some(GoalStatus::Active.as_str()) {
                 return Ok(Err(refuse(format!("goal {id} is not active"))));
             }
@@ -816,6 +824,11 @@ enum Notes {
 /// the id of its fifth newest note, and reads its notes from that id up,
 /// through the index on the owner and the id. So it reads the notes that
 /// it answers, and no older ones.
+///
+/// The statement has no `ORDER BY`. SQLite cannot know the order of the
+/// rows of `json_each`, so an order on the owner and the id sorts every
+/// row in a temporary B-tree. Each owner keeps its own list here, so the
+/// read orders the few notes of each owner by id instead.
 fn newest_notes(
     conn: &rusqlite::Connection,
     notes: Notes,
@@ -831,24 +844,29 @@ fn newest_notes(
         Notes::Idea => ("idea_notes", "idea"),
     };
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT n.{column}, n.at_ms, n.text \
+        "SELECT n.{column}, n.id, n.at_ms, n.text \
          FROM json_each(?1) AS j CROSS JOIN {table} AS n \
          WHERE n.{column} = j.value \
          AND n.id >= coalesce((SELECT m.id FROM {table} AS m WHERE m.{column} = j.value \
-                               ORDER BY m.id DESC LIMIT 1 OFFSET ?2 - 1), 0) \
-         ORDER BY n.{column}, n.id"
+                               ORDER BY m.id DESC LIMIT 1 OFFSET ?2 - 1), 0)"
     ))?;
     let array = serde_json::to_string(&owners)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     let mut rows = statement.query(params![array, LISTED_NOTES])?;
+    let mut read: std::collections::HashMap<i64, Vec<(i64, Note)>> =
+        std::collections::HashMap::with_capacity(owners.len());
     while let Some(row) = rows.next()? {
-        found
-            .entry(row.get::<_, i64>(0)?)
-            .or_insert_with(Vec::new)
-            .push(Note {
-                at_ms: row.get(1)?,
-                text: row.get(2)?,
-            });
+        read.entry(row.get::<_, i64>(0)?).or_default().push((
+            row.get(1)?,
+            Note {
+                at_ms: row.get(2)?,
+                text: row.get(3)?,
+            },
+        ));
+    }
+    for (owner, mut notes) in read {
+        notes.sort_unstable_by_key(|(id, _)| *id);
+        found.insert(owner, notes.into_iter().map(|(_, note)| note).collect());
     }
     Ok(found)
 }
@@ -1337,6 +1355,39 @@ mod tests {
         let plans = stores.plans().unwrap();
         assert_eq!(plans.ideas[0].notes.len(), 1);
         assert_eq!(plans.goals.len(), 1);
+    }
+
+    // A restart can start a call again after it landed (issue #474). The
+    // second run answers as the first did, even though the first moved
+    // the goal or the idea on.
+    #[test]
+    fn a_retried_call_after_its_own_move_answers_again() {
+        let stores = stores();
+        let goal = stores.propose_goal("g", "G", "w", None, None, 0).unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        stores
+            .goal_progress("done", goal, "shipped", true, 1)
+            .unwrap();
+        stores
+            .goal_progress("done", goal, "shipped", true, 2)
+            .unwrap();
+        let idea = stores.add_idea("i", "I", "b", 0).unwrap();
+        stores.research_idea("look", idea, "found it", 1).unwrap();
+        stores.conclude_idea("close", idea, "answered", 2).unwrap();
+        stores.research_idea("look", idea, "found it", 3).unwrap();
+        // A new call on the moved rows is still refused.
+        refused(stores.goal_progress("late", goal, "more", false, 3));
+        refused(stores.research_idea("late", idea, "more", 4));
+        let notes: i64 = stores
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM goal_notes) + (SELECT COUNT(*) FROM idea_notes)",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(notes, 3);
     }
 
     #[test]

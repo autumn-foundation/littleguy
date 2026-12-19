@@ -410,6 +410,7 @@ pub fn config_tool(summary: Value) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .shared()
 }
 

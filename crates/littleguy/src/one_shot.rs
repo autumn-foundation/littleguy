@@ -627,6 +627,7 @@ fn model_label(args: &ServeArgs) -> String {
         ModelChoice::Offline => ("offline", littleguy_models::offline::OFFLINE_MODEL_ID),
         ModelChoice::Claude => ("anthropic", CLAUDE_DEFAULT),
         ModelChoice::OpenAi => ("openai", ""),
+        ModelChoice::ChatgptPlan => ("chatgpt-plan", ""),
         ModelChoice::OpenRouter => ("openrouter", ""),
     };
     format!(

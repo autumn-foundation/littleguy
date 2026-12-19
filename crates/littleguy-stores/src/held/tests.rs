@@ -137,3 +137,49 @@ fn an_old_mark_goes_with_the_expiry() {
     // The mark is gone, so the episode counts as marked again.
     assert!(stores.any_marked(&[String::from("e1")]).unwrap());
 }
+
+#[test]
+fn a_waiting_edit_keeps_the_state_of_its_attempt() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = stores.hold(&held("k1", add("x"), 1)).unwrap();
+    assert_eq!(stores.held_entry(id).unwrap().unwrap().attempt, None);
+    assert!(stores.save_held_attempt(id, Some(u64::MAX)).unwrap());
+    assert_eq!(
+        stores.held_entry(id).unwrap().unwrap().attempt,
+        Some(u64::MAX),
+        "each bit of the state comes back"
+    );
+    assert!(stores.save_held_attempt(id, None).unwrap());
+    assert_eq!(stores.held_entry(id).unwrap().unwrap().attempt, None);
+    stores.decide_held(id, HeldState::Kept, 2).unwrap();
+    assert!(
+        !stores.save_held_attempt(id, Some(1)).unwrap(),
+        "a decided edit takes no attempt"
+    );
+    assert!(!stores.save_held_attempt(99, Some(1)).unwrap());
+}
+
+#[test]
+fn an_old_file_gains_the_attempt_of_its_held_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE held_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL,
+                block TEXT NOT NULL, op TEXT NOT NULL, old TEXT, text TEXT NOT NULL,
+                labels TEXT NOT NULL, source TEXT NOT NULL, edit_key TEXT NOT NULL,
+                at_ms INTEGER NOT NULL, state TEXT NOT NULL, decided_ms INTEGER,
+                UNIQUE (scope, edit_key));
+             INSERT INTO held_entries (scope, block, op, text, labels, source, edit_key, at_ms, state)
+             VALUES ('s', 'memory', 'add', 'x', '[]', 'tool', 'k1', 1, 'waiting');",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 31).unwrap();
+    }
+    let stores = SqliteStores::open(&path).unwrap();
+    assert_eq!(stores.held_entry(1).unwrap().unwrap().attempt, None);
+    assert!(stores.save_held_attempt(1, Some(7)).unwrap());
+    assert_eq!(stores.held_entry(1).unwrap().unwrap().attempt, Some(7));
+}

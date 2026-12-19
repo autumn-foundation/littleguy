@@ -5,6 +5,9 @@
 Accepted, 2026-12-15. Roadmap entry
 [the-memory-recounts-after-a-replay](../roadmap/the-memory-recounts-after-a-replay.md).
 Issue #228: `lg memory` panicked after a replace and a restart.
+Amended by
+[ADR: a miscount never fails the health](a-miscount-never-fails-the-health.md):
+the health read answers and marks its version counts.
 
 ## Context
 
@@ -34,7 +37,8 @@ A restore from the persisted indexes counts each version one time.
 - **Both opens recount.** The open next to `lg.db` and the open on the
   memory fleet use the same step, `aletheia::open_counted`.
 - **The health names the cause.** When the counters disagree, the
-  health read gives an error that names issue #228. It never panics.
+  health read names issue #228. It never panics. (Amended: it answers,
+  and marks its version counts, rather than failing.)
 
 ## Consequences
 

@@ -17,8 +17,7 @@ use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::memory::MemoryScope;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use littleguy_stores::aletheia::{
-    AletheiaStores, Connect, Connection, Found, Link, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS, Recall,
-    Window,
+    AletheiaStores, Connect, Connection, Found, Link, MAX_BRIDGES, MAX_TOPICS, MIN_TOPICS,
 };
 use serde_json::{Value, json};
 
@@ -56,19 +55,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Connect, AgentError> 
             .ok_or_else(|| refuse("`limit` must be a whole number from 1"))?,
     };
     Ok(Connect {
-        scopes: Recall {
-            facts: scope.clone(),
-            episodes: MemoryScope::new(format!("{}:episodes", scope.as_str())),
-            notes: MemoryScope::new(format!("{}:notes", scope.as_str())),
-            plans: MemoryScope::new(format!("{}:plans", scope.as_str())),
-            skills: MemoryScope::new(format!("{}:skills", scope.as_str())),
-            research: MemoryScope::new(format!("{}:research", scope.as_str())),
-            query: String::new(),
-            limit: 1,
-            kinds: Vec::new(),
-            window: Window::Now,
-            expand: false,
-        },
+        scopes: crate::recall::scopes(scope),
         topics,
         limit,
     })
@@ -170,6 +157,7 @@ pub fn tool(
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }

@@ -5,13 +5,7 @@ use littleguy_stores::skill_drafts::DraftEvals;
 use super::*;
 
 fn context(call: &str) -> ToolContext {
-    ToolContext {
-        run_id: RunId::new("run-1"),
-        call_id: call.to_owned(),
-        session_id: None,
-        step: 0,
-        workspace: None,
-    }
+    ToolContext::new(RunId::new("run-1"), call.to_owned())
 }
 
 const OWN: &str = r#"[{"task":"Plan a trip.","checks":[{"contains":"budget"}]}]"#;
@@ -121,6 +115,15 @@ async fn an_edit_that_breaks_a_rule_is_refused() {
     no_evals["evals"] = json!([]);
     let error = refused(no_evals, "c4").await;
     assert!(error.contains("evals"), "{error}");
+    let mut contradicts = input("Repair once", "Retry once with a new tool.");
+    contradicts["evals"] = json!([
+        {"task": "Reply OK", "checks": [{"contains": "OK"}, {"absent": "ok"}]},
+    ]);
+    let error = refused(contradicts, "c5").await;
+    assert!(
+        error.contains("case 1: check 1 requires text forbidden by check 2"),
+        "{error}"
+    );
     assert_eq!(stores.metaskill_edits(10).unwrap(), Vec::new());
     assert!(stores.next_eval_run().unwrap().is_none());
 }

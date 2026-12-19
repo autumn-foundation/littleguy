@@ -296,8 +296,40 @@ pub fn refusal(hypothesis: &str, cases: &[EvalCase]) -> Option<String> {
                 ));
             }
         }
+        if let Some((required, forbidden)) = conflict(&case.checks) {
+            return Some(format!(
+                "case {n}: check {required} requires text forbidden by check {forbidden}, so no answer passes both"
+            ));
+        }
     }
     None
+}
+
+/// The 1-based indices of the first `contains` check and `absent` check of
+/// `checks` that no answer passes together, or `None`.
+///
+/// An answer that holds the `contains` text also holds every part of it.
+/// So when the `contains` text holds the `absent` text, in any case, the
+/// two checks never pass together and no answer earns full credit. The
+/// test uses the same lowercasing as [`Check::passes`], so it refuses only
+/// pairs that the scorer itself can never pass. The message names the
+/// checks by index and never echoes their text.
+fn conflict(checks: &[Check]) -> Option<(usize, usize)> {
+    checks.iter().enumerate().find_map(|(i, required)| {
+        let Check::Contains(required) = required else {
+            return None;
+        };
+        let required = required.to_lowercase();
+        checks
+            .iter()
+            .enumerate()
+            .find_map(|(j, forbidden)| match forbidden {
+                Check::Absent(forbidden) if required.contains(&forbidden.to_lowercase()) => {
+                    Some((i + 1, j + 1))
+                }
+                _ => None,
+            })
+    })
 }
 
 #[cfg(test)]
@@ -432,7 +464,204 @@ mod tests {
         assert!(refusal("h", &blank).is_some());
     }
 
+    fn checked(checks: Vec<Check>) -> Vec<EvalCase> {
+        vec![EvalCase {
+            task: String::from("Reply OK"),
+            checks,
+        }]
+    }
+
+    fn contains(text: &str) -> Check {
+        Check::Contains(String::from(text))
+    }
+
+    fn absent(text: &str) -> Check {
+        Check::Absent(String::from(text))
+    }
+
+    /// The case that scores every answered trial 500: `OK` passes the
+    /// first check and fails the second, `no` does the reverse.
+    #[test]
+    fn opposite_checks_score_a_constant_half() {
+        let case = &checked(vec![contains("OK"), absent("ok")])[0];
+        for answer in ["OK", "ok then", "no", "nothing"] {
+            assert_eq!(case.score(answer, true), 500, "{answer}");
+        }
+    }
+
+    #[test]
+    fn checks_that_never_pass_together_are_refused() {
+        for checks in [
+            vec![contains("OK"), absent("ok")],
+            vec![absent("ok"), contains("OK")],
+            vec![contains("ok"), absent("OK")],
+            vec![contains("OK"), absent("K")],
+            vec![absent("K"), contains("OK")],
+            vec![contains("Paris"), absent("London"), absent("ari")],
+        ] {
+            let why = refusal("h", &checked(checks.clone()));
+            assert!(
+                why.as_deref()
+                    .is_some_and(|why| why.contains("requires text forbidden")),
+                "{checks:?}: {why:?}"
+            );
+        }
+        let why = refusal(
+            "h",
+            &checked(vec![absent("x"), contains("OK"), absent("k")]),
+        );
+        assert_eq!(
+            why.as_deref(),
+            Some("case 1: check 2 requires text forbidden by check 3, so no answer passes both")
+        );
+    }
+
+    #[test]
+    fn checks_that_can_pass_together_are_kept() {
+        for checks in [
+            vec![contains("K"), absent("OK")],
+            vec![contains("Paris"), absent("London")],
+            vec![contains("OK"), contains("ok")],
+            vec![absent("OK"), absent("ok")],
+        ] {
+            assert_eq!(refusal("h", &checked(checks.clone())), None, "{checks:?}");
+        }
+        let split = vec![
+            EvalCase {
+                task: String::from("Reply OK"),
+                checks: vec![contains("OK")],
+            },
+            EvalCase {
+                task: String::from("Reply no"),
+                checks: vec![absent("ok")],
+            },
+        ];
+        assert_eq!(refusal("h", &split), None, "opposites in two cases");
+    }
+
+    /// The case refused for a later conflict names its own number.
+    #[test]
+    fn a_conflict_names_its_case() {
+        let mut cases = checked(vec![contains("x")]);
+        cases.extend(checked(vec![contains("OK"), absent("ok")]));
+        assert!(refusal("h", &cases).is_some_and(|why| why.starts_with("case 2:")));
+    }
+
+    /// Short texts from a small alphabet, so that conflicts are common.
+    fn small_text() -> impl Strategy<Value = String> {
+        "[aAbB ]{0,4}[aAbB]"
+    }
+
+    /// A check of [`small_text`].
+    fn small_check() -> impl Strategy<Value = Check> {
+        prop_oneof![
+            small_text().prop_map(Check::Contains),
+            small_text().prop_map(Check::Absent),
+        ]
+    }
+
+    /// `text` with the case of each letter flipped where `flips` says so.
+    fn flipped(text: &str, flips: &[bool]) -> String {
+        text.chars()
+            .zip(flips.iter().chain(std::iter::repeat(&false)))
+            .map(|(c, &flip)| {
+                if flip && c.is_lowercase() {
+                    c.to_uppercase().collect::<String>()
+                } else if flip {
+                    c.to_lowercase().collect::<String>()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
+    }
+
     proptest! {
+        /// Sound, on answers that hold the required text: a random answer
+        /// seldom does, so it seldom tests anything. Half the time the
+        /// forbidden text is a part of the required one in another case,
+        /// so a refusal is common.
+        #[test]
+        fn a_refused_pair_fails_every_answer_that_holds_its_text(
+            required in "\\PC{1,8}",
+            cut in (0_usize..8, 0_usize..8),
+            flips in prop::collection::vec(any::<bool>(), 8),
+            prefix in "\\PC{0,6}",
+            suffix in "\\PC{0,6}",
+            other in "\\PC{1,4}",
+            take_part in any::<bool>(),
+        ) {
+            let chars: Vec<char> = required.chars().collect();
+            let (a, b) = (cut.0.min(chars.len() - 1), cut.1.min(chars.len() - 1));
+            let part: String = chars[a.min(b)..=a.max(b)].iter().collect();
+            let forbidden = if take_part { flipped(&part, &flips) } else { other };
+            prop_assume!(!required.trim().is_empty() && !forbidden.trim().is_empty());
+            let checks = vec![Check::Contains(required.clone()), Check::Absent(forbidden)];
+            let answer = format!("{prefix}{}{suffix}", flipped(&required, &flips));
+            if refusal("h", &checked(checks.clone())).is_some() {
+                prop_assert!(!checks.iter().all(|check| check.passes(&answer)));
+            }
+        }
+
+        /// Complete for a case of up to five checks: when `refusal` keeps
+        /// it, one answer passes every check. That answer is each required
+        /// text, joined by a character that no check holds. So three
+        /// checks never conflict unless two of them do.
+        #[test]
+        fn a_kept_case_has_an_answer_that_scores_full(
+            checks in prop::collection::vec(small_check(), 1..=MAX_CHECKS),
+        ) {
+            let cases = checked(checks);
+            let witness = cases[0]
+                .checks
+                .iter()
+                .filter_map(|check| match check {
+                    Check::Contains(text) => Some(text.as_str()),
+                    Check::Absent(_) => None,
+                })
+                .collect::<Vec<_>>()
+                .join("|");
+            match refusal("h", &cases) {
+                None => prop_assert_eq!(cases[0].score(&witness, true), FULL),
+                Some(why) => {
+                    prop_assert!(why.contains("requires text forbidden"), "{}", why);
+                    prop_assert!(cases[0].score(&witness, true) < FULL);
+                }
+            }
+        }
+
+        /// Sound for a case: a refused case caps every answer below full.
+        #[test]
+        fn a_refused_case_never_scores_full(
+            checks in prop::collection::vec(small_check(), 1..=MAX_CHECKS),
+            answer in "[aAbB |]{0,24}",
+        ) {
+            let cases = checked(checks);
+            if refusal("h", &cases).is_some() {
+                prop_assert!(cases[0].score(&answer, true) < FULL);
+            }
+        }
+    }
+
+    proptest! {
+        /// A refused pair never passes together, and a kept pair passes
+        /// together on the answer that is its `contains` text.
+        #[test]
+        fn a_conflict_is_exactly_a_pair_that_never_passes(
+            required in "[a-zA-Z ]{1,6}",
+            forbidden in "[a-zA-Z ]{1,3}",
+            answer in "[a-zA-Z ]{0,12}",
+        ) {
+            prop_assume!(!required.trim().is_empty() && !forbidden.trim().is_empty());
+            let checks = vec![Check::Contains(required.clone()), Check::Absent(forbidden)];
+            let refused = refusal("h", &checked(checks.clone())).is_some();
+            if refused {
+                prop_assert!(!checks.iter().all(|check| check.passes(&answer)));
+            } else {
+                prop_assert!(checks.iter().all(|check| check.passes(&required)));
+            }
+        }
+
         #[test]
         fn a_score_never_passes_full(passed in any::<u32>(), total in any::<u32>(), ok in any::<bool>()) {
             prop_assert!(score(passed, total, ok) <= FULL);

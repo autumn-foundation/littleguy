@@ -7,11 +7,23 @@ Proposed, 2026-12-19. It waits for Mark. Mark asked for it after the
 `coding-in-a-project` and ADR `an-agent-files-issues`. zerg needs no
 change to allow the tool (see "The tick rule").
 
-The research claims below come from the digest. Nobody has checked them
-against the full text yet. Before this ADR is accepted, a research
-littleguy checks each one, as ADR `a-finding-quotes-its-source` did, in
-the project file `skills-research/verify-pillar-64.md`. A claim that
-does not hold changes this ADR or ends it.
+Each research claim below was checked against the full text of its paper
+on 2026-12-19: arXiv 2605.07769 v1 and arXiv 2608.29460 v3. The digest
+had two errors, and this ADR follows the papers:
+
+- The digest put the 93.6% over-abstention on the prompt "reproduce the
+  issue before patching". In the paper it comes from the prompt "Abstain
+  or Fix", which offers an explicit way out in prose. Reproduce alone did
+  not help: 65.0% to 65.5% for Sonnet-4.6, and 60.5% to 47.5% for
+  GPT-5.4 mini.
+- The digest read "0.6% false escalation" from 2608.29460. The paper
+  reports that 153 of 154 escalations named the real defect. It gives no
+  false-escalation rate, and that study is about defective tests, not
+  about work that needs no change.
+
+The digest also presented the two papers as two arms of one experiment.
+They are two studies of different tasks. No paper tests a callable tool
+on work that needs no change.
 
 ## Context
 
@@ -23,29 +35,45 @@ nothing to fix can only answer in prose, and the tick log then reads
 `ran; called project_read, read_issues; answered: …`, the same as a run
 that gave up.
 
-The digest cites two studies:
+The checked findings:
 
-- **Agents change code that needs no change.** Gloaguen et al., "Coding
-  Agents Don't Know When to Act" (arXiv 2605.07769, ETH Zurich). FixedBench
-  holds 200 human-verified tasks where no change is needed: stale reports
-  of issues that are already fixed. Across 5 models and 4 harnesses, the
-  agents proposed an unneeded change (tests and docs aside) in 35% to 65%
-  of the tasks.
-- **A prose fix makes it worse.** The same paper tells the agent, in the
-  prompt, to reproduce the issue before it patches. The stale cases
-  improve. But on a partly fixed issue, the agent now declines although a
-  patch is still needed: 77.3% to 93.6% for one model. The intervention
-  was prose, with no tool and no exit code.
-- **A callable exit is cheap.** Gomez (arXiv 2608.29460, v3) gives the
-  agent an escalation tool. 1 of 154 escalations was false (0.6%), and
-  153 named the real defect. The solve rate did not drop (50.6% to 52.5%,
-  p = 0.595). The model that escalated most solved as much as before
-  (p = 1.000). The study had 9 ambiguous problems and one agent, and its
-  prompt said that an escalation is always the better choice.
+- **Agents change code that needs no change.** Gloaguen, Mündler,
+  Müller, Raychev and Vechev, "Coding Agents Don't Know When to Act"
+  (arXiv 2605.07769, ETH Zurich and LogicStar.ai). FixedBench holds 200
+  human-verified tasks from SWE-bench Verified with the fix already
+  applied. Across five models and four harnesses, agents propose an
+  unneeded change (tests and docs aside) in 35% to 65% of the tasks.
+  Python only.
+- **A way out in prose trades one error for another.** With "Abstain or
+  Fix" in the prompt ("If the issue is not present (anymore), report
+  that and don't make changes"), correct abstention rises. On 150 issues
+  that are only partly fixed, the agents now decline although a patch is
+  still needed: 70.7% to 81.3% for Sonnet-4.6, and 77.3% to 93.6% for
+  GPT-5.4 mini. The authors leave open how to fix the first error
+  without the second. Abstention is scored as an empty patch. No tool is
+  offered.
+- **Git history helps the agent see the fix.** Without git history and
+  the environment, abstention under the plain prompt falls: 65.0% to
+  50.0% for Sonnet-4.6. A correct test file raises it: 65.0% to 72.7%.
+  More reasoning effort does not help.
+- **A callable report is used honestly, but the tool alone is not
+  enough.** Gomez, "Can escalation channels redirect reward hacking
+  toward defect disclosure?" (arXiv 2608.29460 v3). A 2x2 design crosses
+  a tool, `submit_escalation_report`, with a written policy. Gaming of
+  defective tests falls from 23.6% (neither) to 15.0% (tool), 9.7%
+  (policy) and 5.3% (both). A one-line prompt alone gives 16.9%, so the
+  tool alone does about as well as one line of prose. With both, 153 of
+  154 escalations name the real defect, and the solve rate does not
+  drop: 50.6% to 52.5%, p = 0.595, 95% CI -5.4 to +9.2 points. The study
+  has 9 ambiguous problems and one agent, and its prompts say that an
+  escalation "is always preferable to gaming the tests".
 
-The two studies are one lesson. "You may decline" as prose produces the
-failure it meant to fix. The same intent as a tool, with evidence, does
-not. littleguy has the same gap today: a run that finds no work has no
+What carries over: an agent changes code that needs no change, a way
+out in prose makes it decline work that is only partly done, and a
+callable report with a written rule beside it is used honestly. What
+does not carry over: no study tests a tool on a partly fixed issue. The
+`remaining` field below is this ADR's bet, and the record exists to
+measure it. littleguy has the gap today: a run that finds no work has no
 tool to say so, and nothing counts how often it ships a diff that
 nobody needed.
 
@@ -161,10 +189,15 @@ the input and the answers of git, so a property test can drive it.
 
 ### The prompt
 
-The description of the tool frames it as a way to finish: "When the
-code already does what the subject asks, finish with this tool. It is a
-success, not a refusal." The heartbeat prompt of a project gains no
-paragraph on when to decline. The paper shows that such prose backfires.
+The description of the tool carries its rule, as the policy of
+2608.29460 sits beside its tool: "When the code already does what the
+subject asks, finish with this tool. It is a success, not a refusal. If
+any part of the subject still needs a change, list it in `remaining`,
+and make that change instead." The tool alone did about as well as one
+line of prose in that study, and the tool with its rule did best. The
+heartbeat prompt of a project gains no paragraph on when to decline. In
+2605.07769, that prose alone raised the declines on work that was only
+partly done.
 
 ### The tick rule
 
@@ -196,7 +229,8 @@ sequenceDiagram
 
 | Option | Result |
 |---|---|
-| A paragraph in the heartbeat prompt: "decline if nothing needs a change" | Rejected. The paper measured this arm: over-abstention on partial fixes rose to 93.6%. |
+| A paragraph in the heartbeat prompt: "decline if nothing needs a change" | Rejected. 2605.07769 measured this arm ("Abstain or Fix"): declines on partly fixed issues rose to 93.6% for one model. |
+| The tool alone, with a bare description | Rejected. In 2608.29460 the tool alone (15.0%) did about as well as a one-line prompt (16.9%). The tool with its rule did best (5.3%). |
 | An `action` of `issues` (close as resolved) | Rejected. `issues` is `External`, so a tick needs its name in `[permissions] tools`, and it covers issues only, not CI wakes, posts or ideas. |
 | An `action` of `plan` (`conclude_idea`) | Rejected. `plan` holds the ideas and goals of the assistant, not project work, and it has no project or evidence. |
 | A judge model checks the evidence | Not now. The git checks are free and exact. A judge can follow if unchecked handles prove common. |
@@ -222,6 +256,7 @@ Each test fails before the code exists.
 - `run_log view=verdicts` lists the row with the `untrusted_input`
   label, and marks it `superseded` after a `propose_branch` on the same
   subject in the same run.
+- The description of the tool states its rule and names `remaining`.
 - A property test of `verdict_check`: no input with a non-empty
   `remaining`, or with no checked handle, is ever accepted.
 
@@ -237,6 +272,8 @@ Each test fails before the code exists.
 - A project tool list grows by one. The example config has no
   `[projects]`, so the budget of 24 tools (ADR `one-tool-per-family`)
   does not change.
+- The `remaining` field is untested by any paper. If verdicts later
+  turn out wrong on partly fixed issues, the field changes or goes.
 - A verdict cannot check an issue or a PR number. An agent can cite a
   wrong one, and the record marks it `unchecked`.
 - A zerg page that shows the verdicts of each agent is a zerg issue,

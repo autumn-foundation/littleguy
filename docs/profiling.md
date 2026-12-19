@@ -53,8 +53,10 @@ tick for that long before the stop, and the callgrind summary prints the
 cost of one tick. The tick count follows the wall clock, so compare the
 cost of one tick, not the total. The summary also prints the cost of one
 op (one message) and of the memory work of one op: the episode append
-and the read of the stored episode log. It prints the cost of the wake
-read of one tick too. `daemon.callgrind.txt` lists the functions by
+and the read of the stored episode log. It prints the cost of the model
+stack of one op: the wrappers around the model, which rewrite each
+request, and the offline answer. It prints the cost of the wake read of
+one tick too. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
 

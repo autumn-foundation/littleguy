@@ -2397,6 +2397,7 @@ async fn shared_extras(
     db: &Path,
     keys: &Arc<house_keys::HouseKeys>,
     durable: Option<&HostDurability>,
+    mcp_meta: &littleguy_core::mcp_meta::McpMeta,
 ) -> Result<daemon::Extras> {
     #[cfg(any(
         feature = "auto-approve",
@@ -2417,7 +2418,7 @@ async fn shared_extras(
         .as_ref()
         .map(|section| sandbox::runtime(section, &secrets, &toolchains))
         .transpose()?;
-    let mcp = tools::mcp_tools(&config.mcp, keys.lookup()).await;
+    let mcp = tools::mcp_tools(&config.mcp, keys.lookup(), mcp_meta).await;
     #[cfg(feature = "aletheia")]
     let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;
     #[cfg(not(feature = "aletheia"))]
@@ -2592,7 +2593,15 @@ async fn start_owner(
             slack: relayed(&links),
             tenant,
             runtime: runtime.clone(),
-            ..shared_extras(&config, args, &db, &keys, durable).await?
+            ..shared_extras(
+                &config,
+                args,
+                &db,
+                &keys,
+                durable,
+                &littleguy_core::mcp_meta::McpMeta::default(),
+            )
+            .await?
         };
         #[cfg(feature = "discord")]
         let discord = links.discord.is_some() || relayed(&links);
@@ -4276,6 +4285,32 @@ mod tests {
             Cli::try_parse_from(["lg", "run", "--task-skill", "--shelf", "-"]).is_err(),
             "a trial is one mode or the other"
         );
+    }
+
+    /// A trial of a lesson draft passes its `_meta` fields to each MCP
+    /// call (ADR `lessons-prove-their-gain`). They need `--trial`, and a
+    /// field of the trace context is refused at the parse.
+    #[test]
+    fn the_cli_parses_the_meta_of_a_lesson_trial() {
+        let args = run_args(&[
+            "lg",
+            "run",
+            "--trial",
+            "--mcp-meta",
+            "zerg.dev/arm=a.b=",
+            "--mcp-meta=k=-v",
+            "-",
+        ]);
+        assert_eq!(args.mcp_meta, ["zerg.dev/arm=a.b=", "k=-v"]);
+        assert_eq!(run_args(&["lg", "run", "-"]).mcp_meta, Vec::<String>::new());
+        for words in [
+            &["lg", "run", "--mcp-meta", "k=v", "-"][..],
+            &["lg", "run", "--trial", "--mcp-meta", "traceparent=x", "-"],
+            &["lg", "run", "--trial", "--mcp-meta", "novalue", "-"],
+            &["lg", "run", "--trial", "--mcp-meta", "k=", "-"],
+        ] {
+            assert!(Cli::try_parse_from(words).is_err(), "{words:?}");
+        }
     }
 
     #[test]

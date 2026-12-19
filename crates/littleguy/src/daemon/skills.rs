@@ -1451,7 +1451,7 @@ fn validation_of(
 }
 
 /// The entry of `run` and its `trials`, grouped by case.
-fn eval_run_entry(
+pub(super) fn eval_run_entry(
     run: littleguy_stores::skill_evals::EvalRun,
     trials: &[littleguy_stores::skill_evals::Trial],
 ) -> crate::protocol::EvalRunEntry {
@@ -2158,6 +2158,7 @@ mod tests {
             draft_status: Some(String::from("draft")),
             keeps_apart_as: None,
             model: None,
+            trial_meta: None,
         }
     }
 

@@ -9,6 +9,7 @@
 //! - `picture` answers with one text block and one image block.
 //! - `count` answers with the number of `count` calls so far.
 //! - `has space` has a name that a model provider does not take.
+//! - `meta` answers with the `_meta` of its call, as JSON.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::response::IntoResponse;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    PaginatedRequestParams, RequestMetaObject, ServerCapabilities, ServerConfig, Tool,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
@@ -26,7 +27,7 @@ use rmcp::{ErrorData, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 
 /// The tools of [`TestServer`], by name.
-pub const TOOLS: [&str; 7] = [
+pub const TOOLS: [&str; 8] = [
     "echo",
     "fail",
     "env",
@@ -34,6 +35,7 @@ pub const TOOLS: [&str; 7] = [
     "picture",
     "count",
     "has space",
+    "meta",
 ];
 
 /// The MCP server of the tests.
@@ -80,7 +82,13 @@ fn argument(request: &CallToolRequestParams, field: &str) -> Result<String, Erro
 }
 
 impl TestServer {
-    fn answer(&self, request: &CallToolRequestParams) -> Result<CallToolResult, ErrorData> {
+    /// The answer to `request`. `seen` is the `_meta` of the context of
+    /// the call.
+    fn answer(
+        &self,
+        request: &CallToolRequestParams,
+        seen: &RequestMetaObject,
+    ) -> Result<CallToolResult, ErrorData> {
         let text = |t: String| Ok(CallToolResult::success(vec![ContentBlock::text(t)]));
         match request.name.as_ref() {
             "echo" => text(argument(request, "text")?),
@@ -101,6 +109,11 @@ impl TestServer {
                 text(n.to_string())
             }
             "has space" => text(String::from("spaced")),
+            // The service may move `_meta` into the context of the call.
+            "meta" => text(
+                serde_json::to_string(request.meta.as_ref().unwrap_or(seen))
+                    .unwrap_or_else(|_| String::from("{}")),
+            ),
             other => Err(ErrorData::invalid_params(
                 format!("no tool `{other}`"),
                 None,
@@ -134,9 +147,12 @@ impl ServerHandler for TestServer {
     fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<CallToolResponse, ErrorData>> + Send + '_ {
-        std::future::ready(self.answer(&request).map(CallToolResponse::from))
+        std::future::ready(
+            self.answer(&request, &context.meta)
+                .map(CallToolResponse::from),
+        )
     }
 }
 

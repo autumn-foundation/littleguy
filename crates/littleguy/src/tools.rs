@@ -165,12 +165,18 @@ pub fn search_key(keys: &crate::house_keys::HouseKeys) -> Option<String> {
 /// reads each variable that a server names (ADR 0040). A server that fails
 /// gives no tools, and the log says why. The daemon still starts, so one
 /// broken server does not take the assistant down.
+/// Each call carries the fields of `meta` in its `_meta` (ADR
+/// `lessons-prove-their-gain`).
 #[cfg(feature = "mcp")]
-pub async fn mcp_tools(servers: &[McpServer], vars: Vars) -> Vec<Arc<dyn Tool>> {
+pub async fn mcp_tools(
+    servers: &[McpServer],
+    vars: Vars,
+    meta: &littleguy_core::mcp_meta::McpMeta,
+) -> Vec<Arc<dyn Tool>> {
     if servers.is_empty() {
         return Vec::new();
     }
-    let found = littleguy_tools::mcp::connect(servers, &vars).await;
+    let found = littleguy_tools::mcp::connect_with_meta(servers, &vars, meta).await;
     for (id, error) in &found.failed {
         tracing::warn!(server = %id, %error, "an MCP server gives no tools");
     }
@@ -187,6 +193,7 @@ pub async fn mcp_tools(servers: &[McpServer], vars: Vars) -> Vec<Arc<dyn Tool>> 
 pub fn mcp_tools(
     _servers: &[McpServer],
     _vars: crate::house_keys::Env,
+    _meta: &littleguy_core::mcp_meta::McpMeta,
 ) -> std::future::Ready<Vec<Arc<dyn Tool>>> {
     std::future::ready(Vec::new())
 }
@@ -545,9 +552,13 @@ mod tests {
     #[tokio::test]
     async fn without_mcp_there_are_no_mcp_tools() {
         assert!(
-            mcp_tools(&[], crate::house_keys::process_env())
-                .await
-                .is_empty()
+            mcp_tools(
+                &[],
+                crate::house_keys::process_env(),
+                &littleguy_core::mcp_meta::McpMeta::default()
+            )
+            .await
+            .is_empty()
         );
     }
 
@@ -560,9 +571,13 @@ mod tests {
     #[tokio::test]
     async fn a_broken_mcp_server_gives_no_tools() {
         assert!(
-            mcp_tools(&[], crate::house_keys::process_env())
-                .await
-                .is_empty()
+            mcp_tools(
+                &[],
+                crate::house_keys::process_env(),
+                &littleguy_core::mcp_meta::McpMeta::default()
+            )
+            .await
+            .is_empty()
         );
         let broken = McpServer {
             id: String::from("gone"),
@@ -577,9 +592,13 @@ mod tests {
             timeout_secs: 5,
         };
         assert!(
-            mcp_tools(&[broken], crate::house_keys::process_env())
-                .await
-                .is_empty()
+            mcp_tools(
+                &[broken],
+                crate::house_keys::process_env(),
+                &littleguy_core::mcp_meta::McpMeta::default()
+            )
+            .await
+            .is_empty()
         );
     }
 
@@ -598,7 +617,12 @@ mod tests {
             tools: Some(vec![String::from("echo"), String::from("gone")]),
             timeout_secs: 5,
         };
-        let mcp = mcp_tools(&[web], crate::house_keys::process_env()).await;
+        let mcp = mcp_tools(
+            &[web],
+            crate::house_keys::process_env(),
+            &littleguy_core::mcp_meta::McpMeta::default(),
+        )
+        .await;
         let config = ToolsConfig {
             web_search: false,
             files: false,

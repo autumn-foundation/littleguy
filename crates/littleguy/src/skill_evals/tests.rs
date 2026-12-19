@@ -719,6 +719,7 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
         trajectory: false,
         task_skill: false,
         shelf: false,
+        mcp_meta: None,
     };
     let result = runner.run(spec(&pinned)).await;
     assert_eq!(result.status, 0);
@@ -738,6 +739,19 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
         "a trial reads its own copy: {sent}"
     );
     assert!(!sent.contains("--task-skill"), "{sent}");
+    assert!(!sent.contains("--mcp-meta"), "{sent}");
+    // A trial of a lesson passes the meta fields of its arm.
+    let meta = McpMeta::from_pairs(["zerg.dev/arm=w.sig", "a=-1"]).unwrap();
+    let lesson = TrialSpec {
+        mcp_meta: Some(&meta),
+        ..spec(&pinned)
+    };
+    runner.run(lesson).await;
+    let sent = std::fs::read_to_string(&args).unwrap();
+    assert!(
+        sent.contains("--mcp-meta=a=-1 --mcp-meta=zerg.dev/arm=w.sig --trial"),
+        "{sent}"
+    );
     // A trial of the metaskill asks for a task skill in each op.
     let metaskill = TrialSpec {
         task_skill: true,
@@ -1272,4 +1286,195 @@ async fn a_comparison_of_the_modes_drops_only_the_procedure_skills() {
         crate::skills::load(dir.path()).unwrap().skills.len() == 3,
         "the agent's folder is untouched"
     );
+}
+
+/// A runner that answers "done" when its trial carries the `with` marker,
+/// and records the marker of each trial by its message id.
+#[derive(Default)]
+struct LessonRunner {
+    seen: Mutex<Vec<(String, Option<String>, bool)>>,
+}
+
+impl Trials for LessonRunner {
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            let marker = spec
+                .mcp_meta
+                .and_then(|meta| meta.fields().get("zerg.dev/arm").cloned());
+            let has_skill = spec.skills.join("deploy").join("SKILL.md").exists();
+            self.seen
+                .lock()
+                .unwrap()
+                .push((spec.message_id.clone(), marker.clone(), has_skill));
+            TrialResult {
+                answer: String::from(if marker.as_deref() == Some("w.sig") {
+                    "done"
+                } else {
+                    "nope"
+                }),
+                status: 0,
+                rounds: Some(1),
+                tokens: Some(10),
+                usage: Vec::new(),
+                stale: false,
+                trajectory: None,
+            }
+        })
+    }
+}
+
+fn lesson_meta() -> littleguy_stores::skill_evals::TrialMeta {
+    let arm = |value: &str| {
+        std::collections::BTreeMap::from([(String::from("zerg.dev/arm"), value.to_owned())])
+    };
+    littleguy_stores::skill_evals::TrialMeta {
+        null_hypothesis: String::from("I placed parts before the library."),
+        with: arm("w.sig"),
+        without: arm("o.sig"),
+    }
+}
+
+fn queue_lesson(stores: &SqliteStores, meta: &littleguy_stores::skill_evals::TrialMeta) -> i64 {
+    stores
+        .queue_lesson_run(
+            littleguy_stores::skill_evals::NewLessonRun {
+                key: "register-first",
+                reason: "draft 3",
+                evals: CASES,
+                meta,
+            },
+            1,
+        )
+        .unwrap()
+}
+
+/// ADR `lessons-prove-their-gain`: both arms read the same skills, each
+/// trial carries the meta of its arm, no vet runs, and the gate judges the
+/// scores as it does for a draft.
+#[tokio::test]
+async fn a_lesson_run_passes_the_meta_of_each_arm_and_gains() {
+    let dir = tempfile::tempdir().unwrap();
+    crate::skills::write(dir.path(), "deploy", "Ship the site.", "1. Build.", "owner").unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let meta = lesson_meta();
+    let id = queue_lesson(&stores, &meta);
+    let runner = LessonRunner::default();
+    let pass = pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &runner,
+        clock,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass, Pass::Ended);
+    let run = stores.eval_run(id).unwrap().unwrap();
+    assert_eq!(run.state, "gain");
+    assert_eq!(run.with_mean, Some(1000));
+    let seen = runner.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 20);
+    for (message_id, marker, has_skill) in &seen {
+        let want = if message_id.contains("-with-") {
+            "w.sig"
+        } else {
+            "o.sig"
+        };
+        assert_eq!(marker.as_deref(), Some(want), "{message_id}");
+        assert!(has_skill, "both arms read the skills of the agent");
+    }
+    // The arms still alternate.
+    assert!(seen[0].0.ends_with("-0-with-0") && seen[4].0.ends_with("-0-without-1"));
+    assert_eq!(stores.lesson_runs("register-first").unwrap()[0].id, id);
+}
+
+/// ADR `lessons-prove-their-gain`: with the evals off, a lesson run ends
+/// `off`, as the run of a draft does.
+#[tokio::test]
+async fn a_lesson_run_is_off_when_the_evals_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = queue_lesson(&stores, &lesson_meta());
+    let mut off = settings(dir.path());
+    off.evals.on = false;
+    let runner = LessonRunner::default();
+    assert_eq!(
+        pass(&stores, &off, &fixed(&off), &runner, clock)
+            .await
+            .unwrap(),
+        Pass::Ended
+    );
+    assert_eq!(stores.eval_run(id).unwrap().unwrap().state, "off");
+    assert!(runner.seen.lock().unwrap().is_empty());
+}
+
+/// ADR `lessons-prove-their-gain`: a lesson run that stops at the cap goes
+/// on later with the same meta for each arm.
+#[tokio::test]
+async fn a_capped_lesson_run_resumes_with_its_metas() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = queue_lesson(&stores, &lesson_meta());
+    let mut capped = settings(dir.path());
+    capped.evals.daily_trials = 3;
+    let runner = LessonRunner::default();
+    assert_eq!(
+        pass(&stores, &capped, &fixed(&capped), &runner, clock)
+            .await
+            .unwrap(),
+        Pass::AtCap
+    );
+    let later = || clock() + littleguy_core::tick_calls::DAY_MS + 1;
+    assert_eq!(
+        pass(
+            &stores,
+            &settings(dir.path()),
+            &fixed(&settings(dir.path())),
+            &runner,
+            later
+        )
+        .await
+        .unwrap(),
+        Pass::Ended
+    );
+    assert_eq!(stores.eval_run(id).unwrap().unwrap().state, "gain");
+    let seen = runner.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 20);
+    assert!(seen.iter().all(|(message_id, marker, _)| {
+        marker.as_deref()
+            == Some(if message_id.contains("-with-") {
+                "w.sig"
+            } else {
+                "o.sig"
+            })
+    }));
+}
+
+/// ADR `lessons-prove-their-gain`: a lesson run whose stored meta is gone
+/// or refused does not measure.
+#[tokio::test]
+async fn a_lesson_run_with_a_bad_meta_is_unmeasured() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let mut meta = lesson_meta();
+    meta.with
+        .insert(String::from("traceparent"), String::from("00-x"));
+    let id = queue_lesson(&stores, &meta);
+    let runner = LessonRunner::default();
+    pass(
+        &stores,
+        &settings(dir.path()),
+        &fixed(&settings(dir.path())),
+        &runner,
+        clock,
+    )
+    .await
+    .unwrap();
+    let run = stores.eval_run(id).unwrap().unwrap();
+    assert_eq!(run.state, "unmeasured");
+    assert_eq!(
+        run.note.as_deref(),
+        Some("a meta field of its arms is refused")
+    );
+    assert!(runner.seen.lock().unwrap().is_empty());
 }

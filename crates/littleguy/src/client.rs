@@ -558,6 +558,7 @@ pub fn render(response: &Response) -> (String, bool) {
         }
         Response::Metaskill { metaskill } => (render_metaskill(metaskill), true),
         Response::KeptVets { vets, unread } => (render_kept_vets(vets, unread), true),
+        Response::LessonEvals { runs } => (render_lesson_runs(runs), true),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
@@ -801,6 +802,34 @@ fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
         );
     }
     out
+}
+
+/// One line per eval run of a lesson draft, newest first: its number, its
+/// state, its means and why it ran (ADR `lessons-prove-their-gain`).
+fn render_lesson_runs(runs: &[crate::protocol::EvalRunEntry]) -> String {
+    if runs.is_empty() {
+        return String::from("no eval run of this lesson");
+    }
+    let mean = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+    runs.iter()
+        .map(|run| {
+            let note = run
+                .note
+                .as_deref()
+                .map(|note| format!(": {note}"))
+                .unwrap_or_default();
+            format!(
+                "run {} {} {}, with {} without {} ({}){note}",
+                run.id,
+                run.name,
+                run.state,
+                mean(run.with_mean),
+                mean(run.without_mean),
+                run.reason
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The dry-run vet of each kept item, with each operation and the answer
@@ -1775,6 +1804,43 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
+
+    #[test]
+    fn the_runs_of_a_lesson_render_one_per_line() {
+        let run = |id, state: &str, with_mean, note: Option<&str>| crate::protocol::EvalRunEntry {
+            id,
+            subject: String::from("lesson"),
+            draft: None,
+            name: String::from("lesson:l"),
+            reason: String::from("draft 3"),
+            state: state.to_owned(),
+            trials: 5,
+            margin: 200,
+            with_mean,
+            without_mean: with_mean.map(|_| 500),
+            note: note.map(str::to_owned),
+            created_ms: 1,
+            finished_ms: None,
+            evals: Vec::new(),
+            draft_status: None,
+            keeps_apart_as: None,
+            cases: Vec::new(),
+        };
+        let (text, ok) = render(&Response::LessonEvals {
+            runs: vec![
+                run(2, "gain", Some(900), None),
+                run(1, "superseded", None, Some("waits for the daily trial cap")),
+            ],
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "run 2 lesson:l gain, with 900 without 500 (draft 3)\n\
+             run 1 lesson:l superseded, with - without - (draft 3): waits for the daily trial cap"
+        );
+        let (text, _) = render(&Response::LessonEvals { runs: Vec::new() });
+        assert_eq!(text, "no eval run of this lesson");
+    }
 
     #[test]
     fn a_reload_names_the_applied_and_the_waiting_sections() {

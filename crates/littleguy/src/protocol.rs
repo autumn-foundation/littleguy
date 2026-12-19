@@ -515,6 +515,15 @@ pub enum Request {
     /// (ADR `write-reversibility-in-shadow`). It changes nothing. Only the
     /// owner may.
     Reversibility,
+    /// The pages that `web_fetch` read in the last `days` days, host by
+    /// host, and whether the thin ones call for a browser (ADR
+    /// `the-owner-sees-what-the-assistant-reads`). It changes nothing.
+    /// Only the owner may.
+    Sources {
+        /// The days. `None` takes two weeks. Ninety days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
     /// The clusters of the skills that do the same thing, and the
     /// categories over their cap. It reads only. Only the owner may (ADR
     /// `skills-consolidate-before-accept`).
@@ -2494,6 +2503,18 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counters: Option<Box<autumn_harvest_agent::reversibility::RevCounters>>,
     },
+    /// The pages that `web_fetch` read in a window, host by host.
+    Sources {
+        /// The time of the read, in epoch milliseconds.
+        now_ms: i64,
+        /// The days of the window.
+        days: u32,
+        /// Whether the fetch log lost pages of the window to its trim.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// The hosts and the verdict.
+        sources: littleguy_core::sources::Sources,
+    },
     /// How long the brief waited for the owner on each morning.
     BriefWait {
         /// The time of the read, in epoch milliseconds.
@@ -3614,6 +3635,35 @@ mod tests {
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("partial"), "a whole window leaves it out");
         assert!(line.contains(r#""standing":"idle""#));
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_sources_request_and_answer_round_trip() {
+        let request = Request::Sources { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"sources"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Sources { days: Some(7) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Sources {
+            now_ms: 1_000,
+            days: 14,
+            partial: false,
+            sources: littleguy_core::sources::tally(
+                &[littleguy_core::sources::HostReads {
+                    host: String::from("arxiv.org"),
+                    pages: 3,
+                    thin: 0,
+                    last_ms: 900,
+                }],
+                Vec::new(),
+            ),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("partial"), "a whole window leaves it out");
+        assert!(line.contains(r#""verdict":"too_few""#));
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

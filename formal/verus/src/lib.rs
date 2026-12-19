@@ -68,6 +68,7 @@ pub mod metaskill_gate;
 pub mod mutant_gate;
 pub mod skill_gate;
 pub mod slot_watch;
+pub mod sources;
 pub mod sprite_hold;
 pub mod tag_end;
 pub mod tenant_name;

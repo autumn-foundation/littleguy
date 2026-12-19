@@ -74,6 +74,7 @@ pub mod skill_chain;
 pub mod skill_gate;
 pub mod skill_overlap;
 pub mod slot_watch;
+pub mod sources;
 pub mod sprite_hold;
 pub mod tag_end;
 pub mod task_skill;

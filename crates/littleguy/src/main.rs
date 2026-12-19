@@ -338,6 +338,14 @@ enum Command {
         #[arg(long, default_value_t = littleguy_core::brief_wait::DEFAULT_DAYS)]
         days: u32,
     },
+    /// Show the hosts that `web_fetch` read, the most pages first, how
+    /// many came back thin, and whether a browser would help (ADR
+    /// `the-owner-sees-what-the-assistant-reads`). It writes nothing.
+    Sources {
+        /// The days to read, up to now, up to 90.
+        #[arg(long, default_value_t = littleguy_core::sources::DEFAULT_DAYS)]
+        days: u32,
+    },
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
@@ -3117,12 +3125,8 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
         Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
         Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
-        Command::Spend { days } => {
-            let request = Request::Spend {
-                since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
-            };
-            ask(&socket, &request).await
-        }
+        Command::Sources { days } => ask(&socket, &Request::Sources { days: Some(days) }).await,
+        Command::Spend { days } => ask(&socket, &spend_request(days)).await,
         Command::History { id, find } => ask(&socket, &history_request(id, find)).await,
         Command::Approve { id } => ask(&socket, &Request::Approve { id }).await,
         Command::Deny { id, reason } => ask(&socket, &Request::Deny { id, reason }).await,
@@ -3251,6 +3255,13 @@ fn history_request(id: Option<i64>, find: Option<String>) -> Request {
     }
 }
 
+/// The spend of the last `days` days, up to now.
+fn spend_request(days: u32) -> Request {
+    Request::Spend {
+        since_ms: spend_since(jiff::Timestamp::now().as_millisecond(), days),
+    }
+}
+
 /// The start of a window of `days` that ends at `now_ms`.
 fn spend_since(now_ms: i64, days: u32) -> i64 {
     now_ms.saturating_sub(i64::from(days).saturating_mul(24 * 60 * 60 * 1000))
@@ -3272,6 +3283,16 @@ mod tests {
         };
         assert_eq!(shelf(&["lg", "skills", "shelf", "--days", "7"]), 7);
         assert_eq!(shelf(&["lg", "skills", "shelf"]), 28);
+    }
+
+    #[test]
+    fn sources_take_a_count_of_days() {
+        let sources = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Sources { days } => days,
+            _ => panic!("not the sources"),
+        };
+        assert_eq!(sources(&["lg", "sources", "--days", "7"]), 7);
+        assert_eq!(sources(&["lg", "sources"]), 14);
     }
 
     #[test]

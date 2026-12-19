@@ -11,10 +11,11 @@
 //! only when the owner named its tool, the cap is at most
 //! [`MAX_TICK_CALLS`], and fewer calls than the cap ran in the last day.
 //!
-//! `formal/verus/src/tick_calls.rs` proves that a call of a tool that the
-//! owner did not name never passes. It also proves that the calls that pass
-//! never take the count of a day past its cap. Each body between the mirror
-//! markers matches the proof. `verus_mirror` fails when they drift.
+//! `formal/verus/src/tick_calls.rs` proves that when the plain rule refuses
+//! a call, only a listed tool can pass and the call fits under its cap.
+//! The proof takes `used` as input. The daemon sets the rolling window and
+//! the store counts the calls. Neither step is part of the proof.
+//! `verus_mirror` checks that the marked bodies match.
 
 /// The window of a cap: one day, in milliseconds.
 pub const DAY_MS: i64 = 86_400_000;

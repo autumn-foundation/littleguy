@@ -113,6 +113,10 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     live!(tools);
     keep!(sandbox, scripts, jobs);
     live!(approvals, flow);
+    // `patches` and `api` name San Mateo integrations and shape the tools,
+    // so they apply at once with `tools`. The others shape a turn or a
+    // sweep and apply at once too.
+    live!(research, patches, api, editor, gate, plan, retired, disk);
     keep!(mcp);
     live!(refine, council, runs);
     keep!(ui, hooks, chat_relay, durability, telemetry, reversibility);
@@ -191,6 +195,69 @@ pub fn running_text(started: &str, reloaded: &str) -> Result<String, toml::de::E
     Ok(running.to_string())
 }
 
+/// Fails to build when a field is added to [`Config`] and left out of the
+/// lists in [`merge`].
+///
+/// A field in neither `keep!` nor `live!` takes its new value with no
+/// record: `applied` and `restart` stay empty, so the
+/// reload reports that nothing changed while the running daemon has already
+/// taken the value. The destructure below names every field and uses no
+/// `..`, so a new field stops the build here. Add it to a list in [`merge`],
+/// then add it below.
+const _: () = {
+    #[expect(dead_code, reason = "the destructure is the check")]
+    const fn every_field_is_classified(config: &Config) {
+        let Config {
+            owner: _,
+            system: _,
+            user: _,
+            window: _,
+            max_steps: _,
+            max_request_bytes: _,
+            clock: _,
+            mask_tool_results_over: _,
+            steady_window: _,
+            compaction: _,
+            research: _,
+            discord: _,
+            slack: _,
+            chat_relay: _,
+            camel: _,
+            san_mateo: _,
+            google: _,
+            api: _,
+            patches: _,
+            projects: _,
+            editor: _,
+            memory: _,
+            brief: _,
+            heartbeat: _,
+            skills: _,
+            gate: _,
+            plan: _,
+            tools: _,
+            permissions: _,
+            retired: _,
+            sandbox: _,
+            scripts: _,
+            jobs: _,
+            disk: _,
+            reversibility: _,
+            approvals: _,
+            flow: _,
+            mcp: _,
+            model: _,
+            refine: _,
+            council: _,
+            runs: _,
+            ui: _,
+            hooks: _,
+            durability: _,
+            telemetry: _,
+        } = config;
+    }
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,6 +299,16 @@ mod tests {
     fn a_part_of_a_live_section_is_refused() {
         let config = parse("");
         merge(&config, config.clone()).restart_in("memory", "memory.x");
+    }
+
+    #[test]
+    fn a_research_and_api_change_applies_at_once() {
+        // Both were in no list: the reload reported nothing and the running
+        // daemon took the value anyway.
+        let merge = merge(&parse(""), parse("[research]\nconcurrency = 4"));
+        assert!(!merge.is_empty(), "the owner is told that it changed");
+        assert_eq!(merge.applied, ["research"]);
+        assert_eq!(merge.restart, [] as [&str; 0]);
     }
 
     #[test]

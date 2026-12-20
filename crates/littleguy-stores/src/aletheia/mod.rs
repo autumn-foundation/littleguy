@@ -264,6 +264,7 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
     config.vector_metric = VectorMetric::Cosine;
     config.timeout_ms = CALL_TIMEOUT_MS;
     config.auto_vector_index = true;
+    config.database = synchronous_log();
     if history > 0 {
         let mut temporal = TemporalVectorSettings::default();
         // A snapshot at each write that changes a vector, as the fill
@@ -275,6 +276,22 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
         config.temporal_vector = Some(temporal);
     }
     config
+}
+
+/// The engine setting that syncs the write-ahead log on the thread of each
+/// write (ADR `the-memory-log-syncs-on-the-write`).
+///
+/// The engine default is group commit. A write then waits for a flusher
+/// thread, which wakes every 10 ms whether or not a write waits. One
+/// daemon is the only writer of the memory, and it writes a few times a
+/// message. So a batch holds one write, and the flusher spends most of an
+/// idle second. In both modes a write returns once its frames are synced.
+fn synchronous_log() -> toml::Table {
+    let mut wal = toml::Table::new();
+    wal.insert("durability_mode".into(), "Synchronous".into());
+    let mut database = toml::Table::new();
+    database.insert("wal".into(), wal.into());
+    database
 }
 
 /// The settings of the memory directory on a durable fleet.

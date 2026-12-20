@@ -973,6 +973,11 @@ fn message_text(message: &autumn_harvest_agent::ChatMessage) -> String {
         .content
         .iter()
         .filter_map(|part| match part {
+            autumn_harvest_agent::ContentPart::Text(text)
+                if message.role == autumn_harvest_agent::ChatRole::Assistant =>
+            {
+                Some(text.trim())
+            }
             autumn_harvest_agent::ContentPart::Text(text) => {
                 Some(crate::clock::unstamped(text.trim()).trim())
             }

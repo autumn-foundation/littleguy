@@ -14,7 +14,7 @@
 
 Hold per call site (microseconds, context only):
 
-- `runtime conversations.rs:204`: 1 calls, 7495 us held
+- `runtime conversations.rs:204`: 1 calls, 5770 us held
 
 Plans (EXPLAIN QUERY PLAN, each parameter bound as NULL):
 
@@ -59,7 +59,7 @@ SEARCH harvest_executions USING INDEX idx_harvest_executions_key (workflow_name=
 
 Hold per call site (microseconds, context only):
 
-- `runtime conversations.rs:330`: 4 calls, 6526 us held
+- `runtime conversations.rs:330`: 4 calls, 4765 us held
 
 Plans (EXPLAIN QUERY PLAN, each parameter bound as NULL):
 
@@ -99,7 +99,7 @@ SEARCH e USING INDEX sqlite_autoindex_harvest_events_1 (exec_id=? AND seq=?)
 
 Hold per call site (microseconds, context only):
 
-- `runtime conversations.rs:330`: 1 calls, 11270 us held
+- `runtime conversations.rs:330`: 1 calls, 9814 us held
 
 Plans (EXPLAIN QUERY PLAN, each parameter bound as NULL):
 
@@ -128,21 +128,22 @@ SEARCH e USING INDEX sqlite_autoindex_harvest_events_1 (exec_id=? AND seq=?)
 
 ## Find in the past conversations (["Lisbon trip", "Turn 7:", "dentist"], [50, 1, 0] hits)
 
-6 statements, 70127 VM steps, 2372 full-scan steps, 0 sorts, 0 automatic-index rows.
+10 statements, 72177 VM steps, 2372 full-scan steps, 0 sorts, 0 automatic-index rows.
 
 | db | runs | share of runs | VM steps | share of VM steps | full-scan steps | sorts | autoindex rows | statement |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
-| runtime | 3 | 50.0% | 70112 | 100.0% | 2372 | 0 | 0 | `SELECT s.signal_seq, s.received_at, CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcr...` |
-| runtime | 3 | 50.0% | 15 | 0.0% | 0 | 0 | 0 | `PRAGMA query_only=1` |
+| runtime | 3 | 30.0% | 72138 | 99.9% | 2372 | 0 | 0 | `SELECT s.signal_seq, s.received_at, CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcr...` |
+| runtime | 4 | 40.0% | 24 | 0.0% | 0 | 0 | 0 | `PRAGMA data_version` |
+| runtime | 3 | 30.0% | 15 | 0.0% | 0 | 0 | 0 | `PRAGMA query_only=1` |
 
 Hold per call site (microseconds, context only):
 
-- `runtime conversations/find.rs:127`: 3 calls, 12433 us held
+- `runtime conversations/find.rs:137`: 3 calls, 14608 us held
 
 Plans (EXPLAIN QUERY PLAN, each parameter bound as NULL):
 
 ```text
--- SELECT s.signal_seq, s.received_at, CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript' THEN CASE WHEN json_extract(s.payload_json, '$.op.type') = 'user_message' AND s.idempotency_key LIKE ?3 ESCAPE '\' AND instr(lower(coalesce(json_extract(s.payload_json, '$.op.text'), '')), lower(?5)) > 0 THEN coalesce(json_extract(s.payload_json, '$.op.text'), '') END ELSE coalesce(json_extract(s.payload_json, '$.op.text'), '') END AS text, CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript' THEN coalesce((SELECT t.signal_seq FROM harvest_signals AS t CROSS JOIN harvest_executions AS f ON f.exec_id = t.exec_id WHERE t.signal_seq >= s.signal_seq AND t.name = ?4 AND f.workflow_name = ?1 AND f.workflow_id = ?2 AND json_extract(t.payload_json, '$.op.type') = 'user_message' AND t.idempotency_key LIKE ?3 ESCAPE '\' ORDER BY t.signal_seq LIMIT 1), 0) END AS first FROM harvest_signals AS s CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id WHERE s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 AND ((json_extract(s.payload_json, '$.op.type') = 'user_message' AND s.idempotency_key LIKE ?3 ESCAPE '\' AND instr(lower(coalesce(json_extract(s.payload_json, '$.op.text'), '')), lower(?5)) > 0) OR coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript') ORDER BY s.signal_seq DESC /* scan: a find walks the ops newest first and stops at the cap */
+-- SELECT s.signal_seq, s.received_at, CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript' THEN CASE WHEN json_extract(s.payload_json, '$.op.type') = 'user_message' AND s.idempotency_key LIKE ?3 ESCAPE '\' AND instr(lower(coalesce(json_extract(s.payload_json, '$.op.text'), '')), lower(?5)) > 0 THEN coalesce(json_extract(s.payload_json, '$.op.text'), '') END ELSE coalesce(json_extract(s.payload_json, '$.op.text'), '') END AS text, CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript' THEN coalesce((SELECT CASE WHEN t.signal_seq = s.signal_seq OR coalesce(json_extract(t.payload_json, '$.op.action'), '') <> 'clear_transcript' THEN t.signal_seq ELSE 0 END FROM harvest_signals AS t CROSS JOIN harvest_executions AS f ON f.exec_id = t.exec_id WHERE t.signal_seq >= s.signal_seq AND t.name = ?4 AND f.workflow_name = ?1 AND f.workflow_id = ?2 AND ((json_extract(t.payload_json, '$.op.type') = 'user_message' AND t.idempotency_key LIKE ?3 ESCAPE '\') OR (t.signal_seq > s.signal_seq AND coalesce(json_extract(t.payload_json, '$.op.action'), '') = 'clear_transcript')) ORDER BY t.signal_seq LIMIT 1), 0) END AS first FROM harvest_signals AS s CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id WHERE s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 AND ((json_extract(s.payload_json, '$.op.type') = 'user_message' AND s.idempotency_key LIKE ?3 ESCAPE '\' AND instr(lower(coalesce(json_extract(s.payload_json, '$.op.text'), '')), lower(?5)) > 0) OR coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript') ORDER BY s.signal_seq DESC /* scan: a find walks the ops newest first and stops at the cap */
 SCAN s
 SEARCH e USING INDEX sqlite_autoindex_harvest_executions_1 (exec_id=?)
 CORRELATED SCALAR SUBQUERY 1
@@ -164,7 +165,7 @@ SEARCH f USING INDEX sqlite_autoindex_harvest_executions_1 (exec_id=?)
 
 Hold per call site (microseconds, context only):
 
-- `stores plans.rs:733`: 1 calls, 531 us held
+- `stores plans.rs:733`: 1 calls, 657 us held
 
 Plans (EXPLAIN QUERY PLAN, each parameter bound as NULL):
 
@@ -213,8 +214,8 @@ SEARCH ideas USING INDEX ideas_status (status=?)
 
 Hold per call site (microseconds, context only):
 
-- `stores plans.rs:712`: 1 calls, 248 us held
-- `stores scripts.rs:397`: 1 calls, 122 us held
+- `stores plans.rs:712`: 1 calls, 261 us held
+- `stores scripts.rs:397`: 1 calls, 83 us held
 
 Plans (EXPLAIN QUERY PLAN, each parameter bound as NULL):
 
@@ -273,19 +274,19 @@ SCAN scripts USING INDEX sqlite_autoindex_scripts_1
 
 Hold per call site (microseconds, context only):
 
-- `runtime daemon/reads.rs:788`: 2 calls, 85 us held
-- `runtime runlog.rs:227`: 1 calls, 1379 us held
-- `stores memory_left.rs:82`: 1 calls, 26 us held
-- `stores notes.rs:102`: 1 calls, 34 us held
-- `stores plans.rs:712`: 1 calls, 167 us held
-- `stores prompt_evals.rs:505`: 1 calls, 20 us held
-- `stores seen.rs:100`: 1 calls, 186 us held
-- `stores seen.rs:91`: 1 calls, 96 us held
-- `stores skill_evals.rs:1146`: 1 calls, 73 us held
-- `stores skill_vets.rs:425`: 1 calls, 31 us held
+- `runtime daemon/reads.rs:788`: 2 calls, 129 us held
+- `runtime runlog.rs:227`: 1 calls, 1527 us held
+- `stores memory_left.rs:82`: 1 calls, 37 us held
+- `stores notes.rs:102`: 1 calls, 56 us held
+- `stores plans.rs:712`: 1 calls, 172 us held
+- `stores prompt_evals.rs:505`: 1 calls, 22 us held
+- `stores seen.rs:100`: 1 calls, 331 us held
+- `stores seen.rs:91`: 1 calls, 52 us held
+- `stores skill_evals.rs:1146`: 1 calls, 107 us held
+- `stores skill_vets.rs:425`: 1 calls, 51 us held
 - `stores task_skills.rs:229`: 1 calls, 18 us held
-- `stores tick_log.rs:56`: 1 calls, 78 us held
-- `stores wakes.rs:272`: 1 calls, 53 us held
+- `stores tick_log.rs:56`: 1 calls, 59 us held
+- `stores wakes.rs:272`: 1 calls, 28 us held
 
 Plans (EXPLAIN QUERY PLAN, each parameter bound as NULL):
 
@@ -376,7 +377,7 @@ SCAN notes USING INDEX sqlite_autoindex_notes_1
 
 ## Send the turns (800 turns, 73 new conversations, the messages from another source)
 
-23257 statements, 2030419 VM steps, 290928 full-scan steps, 2 sorts, 0 automatic-index rows.
+23253 statements, 2030395 VM steps, 290928 full-scan steps, 2 sorts, 0 automatic-index rows.
 
 | db | runs | share of runs | VM steps | share of VM steps | full-scan steps | sorts | autoindex rows | statement |
 |---|---:|---:|---:|---:|---:|---:|---:|---|
@@ -390,7 +391,7 @@ SCAN notes USING INDEX sqlite_autoindex_notes_1
 | runtime | 1140 | 4.9% | 20516 | 1.0% | 0 | 0 | 0 | `SELECT exec_id FROM harvest_executions WHERE workflow_name = ?1 AND workflow_id = ?2 AND state = 'RUNNING' ORDER BY rowi...` |
 | stores | 2204 | 9.5% | 19828 | 1.0% | 0 | 0 | 0 | `SELECT turns, tail FROM seen_marks WHERE id = 1` |
 | stores | 4409 | 19.0% | 13227 | 0.7% | 0 | 0 | 0 | `COMMIT` |
-| runtime | 1279 | 5.5% | 7674 | 0.4% | 0 | 0 | 0 | `PRAGMA data_version` |
+| runtime | 1275 | 5.5% | 7650 | 0.4% | 0 | 0 | 0 | `PRAGMA data_version` |
 | stores | 73 | 0.3% | 2035 | 0.1% | 0 | 0 | 0 | `INSERT INTO seen_marks (id, turns, tail) VALUES (1, ?1, ?2) ON CONFLICT (id) DO UPDATE SET turns = excluded.turns, tail ...` |
 | stores | 1 | 0.0% | 31 | 0.0% | 0 | 1 | 0 | `SELECT id, kind, reason, state, trials, margin, k, note, report, version, created_ms, finished_ms FROM prompt_runs WHERE...` |
 | stores | 1 | 0.0% | 12 | 0.0% | 0 | 0 | 0 | `SELECT id, subject, draft, name, reason, evals, state, trials, margin, with_mean, without_mean, note, created_ms, finish...` |
@@ -402,17 +403,17 @@ SCAN notes USING INDEX sqlite_autoindex_notes_1
 
 Hold per call site (microseconds, context only):
 
-- `runtime daemon/reads.rs:788`: 2132 calls, 187789 us held
-- `stores held.rs:258`: 1066 calls, 130293 us held
-- `stores prompt_evals.rs:339`: 1 calls, 150 us held
-- `stores prompt_evals.rs:601`: 1 calls, 88 us held
-- `stores scripts.rs:279`: 1 calls, 94 us held
-- `stores seen.rs:114`: 2204 calls, 566093 us held
-- `stores seen.rs:82`: 73 calls, 5400 us held
-- `stores skill_evals.rs:1112`: 1 calls, 82 us held
-- `stores skill_evals.rs:619`: 1 calls, 183 us held
-- `stores skill_vets.rs:337`: 1 calls, 44 us held
-- `stores wakes.rs:198`: 1066 calls, 148480 us held
+- `runtime daemon/reads.rs:788`: 2132 calls, 186228 us held
+- `stores held.rs:258`: 1066 calls, 130318 us held
+- `stores prompt_evals.rs:339`: 1 calls, 146 us held
+- `stores prompt_evals.rs:601`: 1 calls, 60 us held
+- `stores scripts.rs:279`: 1 calls, 45 us held
+- `stores seen.rs:114`: 2204 calls, 574359 us held
+- `stores seen.rs:82`: 73 calls, 5608 us held
+- `stores skill_evals.rs:1112`: 1 calls, 63 us held
+- `stores skill_evals.rs:619`: 1 calls, 92 us held
+- `stores skill_vets.rs:337`: 1 calls, 18 us held
+- `stores wakes.rs:198`: 1066 calls, 149333 us held
 
 Plans (EXPLAIN QUERY PLAN, each parameter bound as NULL):
 
@@ -487,8 +488,8 @@ SCAN vet_queue
 
 Hold per call site (microseconds, context only):
 
-- `stores plans.rs:661`: 1 calls, 16 us held
-- `stores plans.rs:688`: 1 calls, 56 us held
+- `stores plans.rs:661`: 1 calls, 19 us held
+- `stores plans.rs:688`: 1 calls, 18 us held
 
 Plans (EXPLAIN QUERY PLAN, each parameter bound as NULL):
 

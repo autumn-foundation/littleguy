@@ -29,6 +29,13 @@ const AGENT: Agent<'static> = Agent {
 /// walk that handed back every op took 38.
 const MAX_STEPS_PER_OP: u64 = 26;
 
+/// The most VM steps for each op of a find in a history where every
+/// second op is a clear and no conversation has a turn. Each clear looks
+/// for its first turn, so this costs more than a plain history: 56 for
+/// each op, against 32 for the walk that handed back every op. A look
+/// that ran on past the next clear took 3,779, and grew with the history.
+const MAX_STEPS_PER_EMPTY_OP: u64 = 60;
+
 /// The most VM steps of a find of a probe that each turn holds, in the
 /// history of the test. The walk that handed back every op took 98,831.
 const MAX_STEPS_COMMON: u64 = 98_831;
@@ -112,6 +119,30 @@ fn steps(db: &Path, probe: &str) -> Result<(usize, u64), Box<dyn std::error::Err
     Ok((found.hits.len(), steps))
 }
 
+/// A history of `conversations` conversations with no turn: each holds one
+/// message from another source and its clear. Returns the count of ops.
+fn empty_history(conn: &Connection, conversations: i64) -> rusqlite::Result<i64> {
+    let mut n = 0;
+    for _ in 0..conversations {
+        n += 1;
+        let key = format!("slack:{n}");
+        op(
+            conn,
+            n,
+            &key,
+            &serde_json::json!({"type": "user_message", "text": "tea from slack", "message_id": key}),
+        )?;
+        n += 1;
+        op(
+            conn,
+            n,
+            &format!("new-conversation:{n}"),
+            &serde_json::json!({"type": "control", "action": "clear_transcript"}),
+        )?;
+    }
+    Ok(n)
+}
+
 #[test]
 fn a_find_of_a_missing_phrase_reads_little_for_each_op() {
     let dir = tempfile::tempdir().unwrap();
@@ -131,5 +162,18 @@ fn a_find_of_a_missing_phrase_reads_little_for_each_op() {
     assert!(
         common <= MAX_STEPS_COMMON,
         "a find of a probe in each turn took {common} VM steps for {ops} ops"
+    );
+    // A clear looks for the first turn of its own conversation only. A
+    // look that ran past the next clear read the rest of the history for
+    // each clear of a run of conversations with no turn.
+    let dir = tempfile::tempdir().unwrap();
+    let (db, conn) = database(dir.path()).unwrap();
+    let ops = u64::try_from(empty_history(&conn, 1_000).unwrap()).unwrap();
+    let (hits, empty) = steps(&db, "coffee").unwrap();
+    assert_eq!(hits, 0);
+    let per_op = empty / ops;
+    assert!(
+        per_op <= MAX_STEPS_PER_EMPTY_OP,
+        "a find in conversations with no turn took {empty} VM steps for {ops} ops, {per_op} for each"
     );
 }

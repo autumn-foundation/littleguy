@@ -30,9 +30,11 @@ use super::{Agent, OP_SIGNAL, like, open, read_error};
 /// key order and sorts nothing.
 ///
 /// Each row holds its text when it is a turn that holds the probe. A clear
-/// also holds the first turn at or after it, the id of the conversation
-/// that it opens, or 0 when no turn follows. That column is NULL exactly
-/// for the rows that are no clear. SQLite reuses no expression of a row,
+/// also holds the first turn of the conversation that it opens, its id, or
+/// 0 when that conversation has no turn. That column is NULL exactly for
+/// the rows that are no clear. The look for that turn stops at the next
+/// clear, so a run of conversations with no turn costs each clear one
+/// conversation, not the rest of the history. SQLite reuses no expression of a row,
 /// so each test of the action is one more call: a row that the `WHERE`
 /// keeps and that is no clear can only be a turn that holds the probe, so
 /// its text needs no second sift.
@@ -49,13 +51,21 @@ const WALK: &str = "\
                 ELSE coalesce(json_extract(s.payload_json, '$.op.text'), '') END AS text, \
            CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') \
                      = 'clear_transcript' \
-                THEN coalesce((SELECT t.signal_seq \
+                THEN coalesce((SELECT CASE WHEN t.signal_seq = s.signal_seq \
+                                                OR coalesce(json_extract(t.payload_json, \
+                                                                         '$.op.action'), '') \
+                                                   <> 'clear_transcript' \
+                                           THEN t.signal_seq ELSE 0 END \
                                FROM harvest_signals AS t \
                                CROSS JOIN harvest_executions AS f ON f.exec_id = t.exec_id \
                                WHERE t.signal_seq >= s.signal_seq AND t.name = ?4 \
                                  AND f.workflow_name = ?1 AND f.workflow_id = ?2 \
-                                 AND json_extract(t.payload_json, '$.op.type') = 'user_message' \
-                                 AND t.idempotency_key LIKE ?3 ESCAPE '\\' \
+                                 AND ((json_extract(t.payload_json, '$.op.type') = 'user_message' \
+                                       AND t.idempotency_key LIKE ?3 ESCAPE '\\') \
+                                      OR (t.signal_seq > s.signal_seq \
+                                          AND coalesce(json_extract(t.payload_json, \
+                                                                    '$.op.action'), '') \
+                                              = 'clear_transcript')) \
                                ORDER BY t.signal_seq LIMIT 1), 0) END AS first \
     FROM harvest_signals AS s CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
     WHERE s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \

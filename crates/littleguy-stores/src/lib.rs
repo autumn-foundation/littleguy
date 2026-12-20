@@ -748,7 +748,7 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
-const TABLES: [&str; 40] = [
+const TABLES: [&str; 41] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",

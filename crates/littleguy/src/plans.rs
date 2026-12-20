@@ -493,12 +493,30 @@ fn records_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentE
         })
         .map(|kept| kept.name)
         .collect();
-    Ok(active_skills(shelf.get().as_deref())
+    Ok(kept_texts(shelf.get().as_deref())
         .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| !recorded.contains(name))
+        .filter(|(name, _)| !recorded.contains(name))
         .take(MAX_RECORDS_DUE)
+        .map(|(name, text)| json!({"name": name, "text": text}))
         .collect())
+}
+
+/// The name and text digest of each skill that loads from `dir`. A
+/// record describes one text, so `record_skill` names the text it read.
+#[cfg(feature = "skills")]
+fn kept_texts(dir: Option<&std::path::Path>) -> Vec<(String, String)> {
+    dir.and_then(|dir| crate::skills::load(dir).ok())
+        .map(|shelf| {
+            shelf
+                .skills
+                .into_iter()
+                .map(|skill| {
+                    let text = crate::skill_evals::text_digest(&skill.description, &skill.body);
+                    (skill.name, text)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `record_skill`: the record of a kept skill that has none (ADR
@@ -512,29 +530,39 @@ fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool>
     FnTool::new(
         "record_skill",
         "Give the record of a kept skill that has none: list_plans lists those in \
-         `records_due`. Read the skill with load_skill first, then describe what its text \
-         does now: the trigger, the steps with the tools each one calls, the check and the \
-         boundary. Describe the text, not what it should do. littleguy compares records to \
-         find kept skills that do the same thing. A skill that has a record keeps it.",
+         `records_due`, each with its name and `text`. Read the skill with load_skill first, \
+         then describe what its text does now: the trigger, the steps with the tools each one \
+         calls, the check and the boundary. Describe the text, not what it should do. Pass the \
+         `text` that records_due gave: a skill whose text changed since then is refused, so \
+         list it again. littleguy compares records to find kept skills that do the same \
+         thing. A skill that has a record keeps it.",
         object(
             &json!({
                 "name": {"type": "string", "description": "A kept skill from `records_due`."},
+                "text": {"type": "string", "description": "Its `text` in `records_due`."},
                 "record": record_schema(),
             }),
-            &["name", "record"],
+            &["name", "text", "record"],
         ),
         move |input| {
             let stores = Arc::clone(&records);
             let shelf = shelf.clone();
             async move {
                 let name = text(&input, "name")?.trim();
-                if !active_skills(shelf.get().as_deref())
-                    .iter()
-                    .any(|(kept, _)| kept == name)
-                {
+                let read = text(&input, "text")?.trim();
+                let kept = kept_texts(shelf.get().as_deref());
+                let Some((_, now)) = kept.iter().find(|(kept, _)| kept == name) else {
                     return Err(refuse(format!(
                         "`{name}` is not a kept skill. list_plans lists the skills with no \
                          record in `records_due`"
+                    )));
+                };
+                // The record describes the text that the call read. A text
+                // that changed since then would keep a record of another one.
+                if now != read {
+                    return Err(refuse(format!(
+                        "the text of `{name}` changed since records_due listed it. Read it \
+                         again with load_skill, and pass its new `text` from list_plans"
                     )));
                 }
                 let record = parsed_record(&input["record"])?;

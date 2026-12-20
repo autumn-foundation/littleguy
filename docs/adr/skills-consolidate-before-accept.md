@@ -336,9 +336,11 @@ The record of a kept skill with none is derived:
   with no record that reads in `records_due`, while the consolidation is
   on. An owner add, a skill that zerg pushed and a skill from before
   records have none.
-- The assistant reads each with `load_skill` and answers with
-  `record_skill {name, record}`. The record passes the record check of a
-  draft. It has no trace, since the turn that derives it did not use the
+- Each due skill comes with the digest of its text. The assistant reads
+  each with `load_skill` and answers with `record_skill {name, text,
+  record}`. A text that changed since the listing, such as an owner add
+  over the skill, is refused, so a record never describes another text.
+  The record passes the record check of a draft. It has no trace, since the turn that derives it did not use the
   skill.
 - A kept record stays: only an accepted draft replaces it, and an owner
   add forgets it, so the skill is due again. The same record again

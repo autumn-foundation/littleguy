@@ -170,7 +170,7 @@ impl NoteTool {
                 self.record(cut_in);
                 (version, existed)
             }
-            Guarded::Moved { cut_in, .. } => {
+            Guarded::Moved { cut_in, .. } | Guarded::Gone { cut_in } => {
                 self.record(cut_in);
                 return Err(refused(format!(
                     "the note `{}` changed after this call read it, so nothing was written. \
@@ -247,6 +247,10 @@ impl NoteTool {
             Guarded::Moved { cut_in, .. } => {
                 self.record(cut_in);
                 Ok(CompensationStatus::Conflict)
+            }
+            Guarded::Gone { cut_in } => {
+                self.record(cut_in);
+                Ok(CompensationStatus::Expired)
             }
         }
     }

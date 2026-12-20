@@ -227,17 +227,20 @@ impl SqliteStores {
             }
             let existed = text_of(tx, name)?.is_some();
             if restore.put_back {
-                let prior: Option<String> = tx
+                // A missing row is a prior that a prune took after the
+                // undo read it. A row with no text is a note that was
+                // absent before the write. Only the second deletes.
+                let prior: Option<Option<String>> = tx
                     .query_row(
                         "SELECT text FROM note_priors WHERE key = ?1",
                         params![restore.key],
                         |row| row.get(0),
                     )
-                    .optional()?
-                    .flatten();
+                    .optional()?;
                 match prior {
-                    Some(text) => put(tx, name, &text, restore.now_ms)?,
-                    None => {
+                    None => return Ok(Guarded::Gone { cut_in }),
+                    Some(Some(text)) => put(tx, name, &text, restore.now_ms)?,
+                    Some(None) => {
                         tx.execute("DELETE FROM notes WHERE name = ?1", params![name])?;
                     }
                 }
@@ -315,6 +318,11 @@ pub enum Guarded {
     Moved {
         /// The version that the change found.
         found: i64,
+        /// The version after the cut-in write, when one ran.
+        cut_in: Option<i64>,
+    },
+    /// The prior of the undo is gone: its window closed. Nothing changed.
+    Gone {
         /// The version after the cut-in write, when one ran.
         cut_in: Option<i64>,
     },
@@ -541,6 +549,32 @@ mod tests {
         stores.restore_note_if(&bump).unwrap();
         assert_eq!(stores.note_version("fresh").unwrap(), 3);
         assert_eq!(stores.note("fresh").unwrap(), None);
+    }
+
+    /// A prior that a prune took after the undo read it restores nothing.
+    /// It never reads as a note that was absent, so the note stays.
+    #[test]
+    fn a_restore_whose_prior_went_changes_nothing() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores.write_note("todo", "old", 1).unwrap();
+        stores
+            .change_note_if(&change("todo", Some("new"), 1, "k1"))
+            .unwrap();
+        let mut prune = change("other", Some("x"), 0, "k2");
+        prune.now_ms = 101;
+        stores.change_note_if(&prune).unwrap();
+        let restore = GuardedRestore {
+            name: "todo",
+            key: "k1",
+            expect: 2,
+            put_back: true,
+            now_ms: 102,
+            cut_in: None,
+        };
+        let gone = stores.restore_note_if(&restore).unwrap();
+        assert_eq!(gone, Guarded::Gone { cut_in: None });
+        assert_eq!(stores.note("todo").unwrap().unwrap().text, "new");
+        assert_eq!(stores.note_version("todo").unwrap(), 2);
     }
 
     #[test]

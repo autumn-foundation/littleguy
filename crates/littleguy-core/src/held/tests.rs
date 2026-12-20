@@ -4,7 +4,7 @@ use super::*;
 use crate::fact_key;
 
 const POLICIES: [OutsidePolicy; 3] = [OutsidePolicy::Hold, OutsidePolicy::Tag, OutsidePolicy::Off];
-const EDITS: [Edit; 3] = [Edit::Add, Edit::Replace, Edit::Remove];
+const EDITS: [Edit; 4] = [Edit::Add, Edit::Replace, Edit::Remove, Edit::Supersede];
 
 #[test]
 fn a_clean_write_always_goes_in() {
@@ -38,6 +38,16 @@ fn tag_never_lets_a_page_end_a_clean_entry() {
     assert_eq!(choose(tag, true, true, Edit::Remove, false), Choice::Hold);
     assert_eq!(choose(tag, true, true, Edit::Replace, true), Choice::Tag);
     assert_eq!(choose(tag, true, true, Edit::Remove, true), Choice::Write);
+}
+
+#[test]
+fn tag_writes_a_fact_of_the_pass_with_the_tag() {
+    for old in [false, true] {
+        assert_eq!(
+            choose(OutsidePolicy::Tag, true, true, Edit::Supersede, old),
+            Choice::Tag
+        );
+    }
 }
 
 #[test]

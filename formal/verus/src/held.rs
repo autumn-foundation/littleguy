@@ -21,6 +21,7 @@ pub enum Edit {
     Add,
     Replace,
     Remove,
+    Supersede,
 }
 
 /// What a write does.
@@ -47,8 +48,11 @@ pub fn choose(
         // Under hold, each marked write to a guarded block waits.
         guarded && marked && policy == OutsidePolicy::Hold ==> r == Choice::Hold,
         // Under tag, a page never replaces or removes an entry with no tag.
-        guarded && marked && policy == OutsidePolicy::Tag && !old_tagged && edit != Edit::Add
-            ==> r == Choice::Hold,
+        guarded && marked && policy == OutsidePolicy::Tag && !old_tagged
+            && (edit == Edit::Replace || edit == Edit::Remove) ==> r == Choice::Hold,
+        // Under tag, a fact of the pass goes in with the tag.
+        guarded && marked && policy == OutsidePolicy::Tag && edit == Edit::Supersede
+            ==> r == Choice::Tag,
         // Under off, each write goes in as before.
         policy == OutsidePolicy::Off ==> r == Choice::Write,
 {
@@ -60,7 +64,7 @@ pub fn choose(
             OutsidePolicy::Off => Choice::Write,
             OutsidePolicy::Hold => Choice::Hold,
             OutsidePolicy::Tag => match edit {
-                Edit::Add => Choice::Tag,
+                Edit::Add | Edit::Supersede => Choice::Tag,
                 Edit::Replace => {
                     if old_tagged {
                         Choice::Tag

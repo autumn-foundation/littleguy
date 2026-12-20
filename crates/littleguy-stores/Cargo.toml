@@ -39,6 +39,9 @@ patches = []
 # The runs of the mutant gate of a branch that changes tests
 # (`mutant_runs`, ADR `a-test-proves-its-kills`).
 mutants = []
+# The no-change verdicts of the agent in a project (`verdicts`, ADR
+# `no-change-is-a-pass`).
+verdicts = []
 # The saved scripts that the assistant proposes and the owner accepts, and
 # their run log (`scripts`, ADR 0046).
 scripts = []

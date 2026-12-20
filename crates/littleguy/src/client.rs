@@ -496,6 +496,12 @@ pub fn render(response: &Response) -> (String, bool) {
             render_shelf(*now_ms, *days, *partial, *catalog, shelf),
             true,
         ),
+        Response::Sources {
+            now_ms,
+            days,
+            partial,
+            sources,
+        } => (render_sources(*now_ms, *days, *partial, sources), true),
         Response::BriefWait {
             days,
             partial,
@@ -539,13 +545,19 @@ pub fn render(response: &Response) -> (String, bool) {
             gate,
             chains,
             metaskill,
+            sync_failure,
             ..
         } => {
             let listed = render_skills(skills, invalid, drafts, gate.as_deref());
-            // Each risky path of the kept library comes after the skills,
-            // one per line (ADR `a-skill-is-vetted-for-its-use`). The
-            // metaskill line goes last.
-            let lines: Vec<String> = std::iter::once(listed)
+            // A failed sync goes first: the assistant runs on an older
+            // skill set until it clears. Each risky path of the kept
+            // library comes after the skills, one per line (ADR
+            // `a-skill-is-vetted-for-its-use`). The metaskill line goes
+            // last.
+            let lines: Vec<String> = sync_failure
+                .iter()
+                .map(|failure| format!("error: {failure}"))
+                .chain(std::iter::once(listed))
                 .filter(|listed| !listed.is_empty())
                 .chain(
                     chains
@@ -558,6 +570,7 @@ pub fn render(response: &Response) -> (String, bool) {
         }
         Response::Metaskill { metaskill } => (render_metaskill(metaskill), true),
         Response::KeptVets { vets, unread } => (render_kept_vets(vets, unread), true),
+        Response::LessonEvals { runs } => (render_lesson_runs(runs), true),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
@@ -801,6 +814,34 @@ fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
         );
     }
     out
+}
+
+/// One line per eval run of a lesson draft, newest first: its number, its
+/// state, its means and why it ran (ADR `lessons-prove-their-gain`).
+fn render_lesson_runs(runs: &[crate::protocol::EvalRunEntry]) -> String {
+    if runs.is_empty() {
+        return String::from("no eval run of this lesson");
+    }
+    let mean = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+    runs.iter()
+        .map(|run| {
+            let note = run
+                .note
+                .as_deref()
+                .map(|note| format!(": {note}"))
+                .unwrap_or_default();
+            format!(
+                "run {} {} {}, with {} without {} ({}){note}",
+                run.id,
+                run.name,
+                run.state,
+                mean(run.with_mean),
+                mean(run.without_mean),
+                run.reason
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The dry-run vet of each kept item, with each operation and the answer
@@ -1314,6 +1355,59 @@ fn render_shelf(
     lines.join("\n")
 }
 
+/// The sources (ADR `the-owner-sees-what-the-assistant-reads`): the
+/// verdict, one line for each host, the most pages first, then the thin
+/// reasons.
+fn render_sources(
+    now_ms: i64,
+    days: u32,
+    partial: bool,
+    sources: &littleguy_core::sources::Sources,
+) -> String {
+    use littleguy_core::lately::ago;
+
+    let mut lines = vec![format!(
+        "the last {days} days: {}. {}",
+        sources.verdict.word(),
+        littleguy_core::sources::advice(sources)
+    )];
+    if partial {
+        lines.push(String::from(
+            "the fetch log keeps its newest rows only, so older pages of the window are gone",
+        ));
+    }
+    for host in &sources.hosts {
+        let thin = if host.thin > 0 {
+            format!(", {} thin", host.thin)
+        } else {
+            String::new()
+        };
+        let mostly = if host.mostly_thin {
+            "  [mostly thin]"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{:<32} {} pages{thin}, last {}{mostly}",
+            host.host,
+            host.pages,
+            ago(host.last_ms, now_ms)
+        ));
+    }
+    if sources.more_hosts > 0 {
+        lines.push(format!("and {} more hosts", sources.more_hosts));
+    }
+    if !sources.reasons.is_empty() {
+        let reasons: Vec<String> = sources
+            .reasons
+            .iter()
+            .map(|(reason, n)| format!("{reason} {n}"))
+            .collect();
+        lines.push(format!("thin, by reason: {}", reasons.join(", ")));
+    }
+    lines.join("\n")
+}
+
 /// The brief wait (ADR `the-brief-meets-the-owner`): one line for each
 /// morning, the newest first, then the advice on the time of the brief.
 fn render_brief_wait(
@@ -1776,6 +1870,69 @@ mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
 
+    /// autumn-harvest issue #3163: a failed skill sync leads the listing.
+    #[test]
+    fn a_failed_skill_sync_leads_the_skills_listing() {
+        let listing = |sync_failure: Option<String>| Response::Skills {
+            skills: Vec::new(),
+            invalid: Vec::new(),
+            drafts: Vec::new(),
+            gate: None,
+            eval_runs: Vec::new(),
+            kept_evals: Vec::new(),
+            consolidation: None,
+            chains: Vec::new(),
+            metaskill: None,
+            sync_failure,
+        };
+        let (text, _) = render(&listing(Some(
+            "the skills did not reach the assistant: x".into(),
+        )));
+        assert!(
+            text.starts_with("error: the skills did not reach the assistant: x"),
+            "{text}"
+        );
+        let (text, _) = render(&listing(None));
+        assert!(!text.contains("error:"), "{text}");
+    }
+
+    #[test]
+    fn the_runs_of_a_lesson_render_one_per_line() {
+        let run = |id, state: &str, with_mean, note: Option<&str>| crate::protocol::EvalRunEntry {
+            id,
+            subject: String::from("lesson"),
+            draft: None,
+            name: String::from("lesson:l"),
+            reason: String::from("draft 3"),
+            state: state.to_owned(),
+            trials: 5,
+            margin: 200,
+            with_mean,
+            without_mean: with_mean.map(|_| 500),
+            note: note.map(str::to_owned),
+            created_ms: 1,
+            finished_ms: None,
+            evals: Vec::new(),
+            draft_status: None,
+            keeps_apart_as: None,
+            cases: Vec::new(),
+        };
+        let (text, ok) = render(&Response::LessonEvals {
+            runs: vec![
+                run(2, "gain", Some(900), None),
+                run(1, "superseded", None, Some("waits for the daily trial cap")),
+            ],
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "run 2 lesson:l gain, with 900 without 500 (draft 3)\n\
+             run 1 lesson:l superseded, with - without - (draft 3): waits for the daily trial cap"
+        );
+        let (text, _) = render(&Response::LessonEvals { runs: Vec::new() });
+        assert_eq!(text, "no eval run of this lesson");
+    }
+
     #[test]
     fn a_reload_names_the_applied_and_the_waiting_sections() {
         let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
@@ -2037,6 +2194,35 @@ mod tests {
         assert!(lines[4].starts_with("  pivot asks"));
         assert_eq!(lines[5], "units 2, violations 0");
         assert_eq!(lines[6], "unknown outcomes: rerun 1");
+    }
+
+    #[test]
+    fn the_sources_list_each_host_with_the_verdict() {
+        use littleguy_core::sources::{DAY_MS, HostReads, tally};
+
+        let now = 1_797_422_400_000;
+        let host = |name: &str, pages, thin| HostReads {
+            host: name.to_owned(),
+            pages,
+            thin,
+            last_ms: now - 2 * DAY_MS,
+        };
+        let sources = tally(
+            &[host("arxiv.org", 18, 0), host("notion.site", 3, 3)],
+            vec![(String::from("empty_root"), 3)],
+        );
+        let text = render_sources(now, 14, true, &sources);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("the last 14 days: a browser would help. 3 of 21 pages"));
+        assert!(lines[1].starts_with("the fetch log keeps its newest rows only"));
+        assert!(lines[2].starts_with("arxiv.org") && lines[2].contains("18 pages, last 2 d ago"));
+        assert!(lines[3].contains("3 thin") && lines[3].ends_with("[mostly thin]"));
+        assert_eq!(lines[4], "thin, by reason: empty_root 3");
+        assert_eq!(
+            render_sources(now, 14, false, &tally(&[], Vec::new())),
+            "the last 14 days: too few pages. 0 pages read in this window: too few to judge. \
+             A verdict needs 20 pages or more."
+        );
     }
 
     #[test]
@@ -2576,6 +2762,9 @@ mod tests {
     fn the_skills_listing_names_the_model_of_each_validation() {
         let skill = SkillEntry {
             vet: None,
+            record: None,
+            kept_cases: Vec::new(),
+            kept_mean: None,
             name: String::from("deploy"),
             description: String::from("Ship."),
             body: String::new(),

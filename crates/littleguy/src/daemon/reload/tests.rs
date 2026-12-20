@@ -1106,3 +1106,29 @@ async fn plans_off_with_nothing_else_planned_stops_the_timer() {
     assert_eq!(daemon.next_wake_ms(), None, "the timer stops");
     assert_eq!(stores.pending_wakes().unwrap().len(), 1, "the wake stays");
 }
+
+/// With projects, `run_log` opens the store for the view of the verdicts,
+/// even with memory and plans off: `no_change_needed` keeps verdicts there
+/// either way (ADR `no-change-is-a-pass`).
+#[cfg(feature = "self-debug")]
+#[test]
+fn run_log_opens_the_store_for_the_verdicts_of_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "");
+    let mut config = Config::load(&file).unwrap();
+    config.memory.enabled = false;
+    config.tools.plans = false;
+    assert!(!run_log_opens_store(&config));
+    config.projects = Some(littleguy_core::ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
+        dir: None,
+        git_url: String::from("https://zerg.example/git"),
+        tools: littleguy_core::ProjectTools::Typed,
+        projects: Vec::new(),
+    });
+    assert!(run_log_opens_store(&config));
+    config.projects = None;
+    config.memory.enabled = true;
+    assert!(run_log_opens_store(&config));
+}

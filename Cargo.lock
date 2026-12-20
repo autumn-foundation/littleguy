@@ -4324,6 +4324,7 @@ dependencies = [
 name = "littleguy-models"
 version = "0.1.0"
 dependencies = [
+ "autumn-harvest",
  "autumn-harvest-agent",
  "base64 0.23.1",
  "form_urlencoded",

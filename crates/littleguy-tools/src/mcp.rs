@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
+use littleguy_core::mcp_meta::McpMeta;
 use littleguy_core::{McpServer, McpTransport};
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ContentBlock, ProtocolVersion, RequestMetaObject,
@@ -97,10 +98,18 @@ pub struct McpTools {
 /// gives no tools and goes into [`McpTools::failed`]. `vars` reads the
 /// variables that a server config names.
 pub async fn connect(servers: &[McpServer], vars: &Vars) -> McpTools {
+    connect_with_meta(servers, vars, &McpMeta::default()).await
+}
+
+/// Opens each server as [`connect`] does. Each `tools/call` carries the
+/// fields of `meta` in its `_meta`, as `lg run --mcp-meta` asks (ADR
+/// `lessons-prove-their-gain`).
+pub async fn connect_with_meta(servers: &[McpServer], vars: &Vars, meta: &McpMeta) -> McpTools {
     let mut all = McpTools::default();
     let mut names = BTreeSet::new();
     for server in servers {
-        let connection = Connection::new(server.clone(), connector(server, vars));
+        let connection =
+            Connection::with_meta(server.clone(), connector(server, vars), meta.clone());
         match connection.tools(&mut names).await {
             Ok((tools, skipped)) => {
                 all.tools.extend(tools);
@@ -172,18 +181,28 @@ async fn open(transport: &McpTransport, vars: &Vars) -> Result<Client, McpError>
     }
 }
 
-/// `params` with the trace context `fields` in `_meta`, as MCP SEP-414
-/// names them (ADR `opentelemetry`). So the server, such as the gateway of
-/// zerg, continues the trace of the run.
+/// `params` with the fields of `extra` and the trace context `fields` in
+/// `_meta`.
+///
+/// The trace fields follow MCP SEP-414 (ADR `opentelemetry`), so the
+/// server, such as the gateway of zerg, continues the trace of the run.
+/// The fields of `extra` are those of `lg run --mcp-meta` (ADR
+/// `lessons-prove-their-gain`). [`McpMeta`] refuses a trace name, so the
+/// two never meet. Should a reader give another name, its trace field
+/// still wins.
 #[must_use]
 pub fn with_trace(
     mut params: CallToolRequestParams,
+    extra: &McpMeta,
     fields: Vec<(String, String)>,
 ) -> CallToolRequestParams {
-    if fields.is_empty() {
+    if fields.is_empty() && extra.is_empty() {
         return params;
     }
     let meta = params.meta.get_or_insert_with(RequestMetaObject::new);
+    for (name, value) in extra.fields() {
+        meta.insert(name.clone(), Value::String(value.clone()));
+    }
     for (name, value) in fields {
         meta.insert(name, Value::String(value));
     }
@@ -249,6 +268,8 @@ pub struct Connection {
     server: McpServer,
     connector: Connector,
     client: tokio::sync::Mutex<Option<Arc<Client>>>,
+    /// The `_meta` fields of each call.
+    meta: McpMeta,
 }
 
 impl fmt::Debug for Connection {
@@ -264,10 +285,18 @@ impl Connection {
     /// client yet.
     #[must_use]
     pub fn new(server: McpServer, connector: Connector) -> Arc<Self> {
+        Self::with_meta(server, connector, McpMeta::default())
+    }
+
+    /// A connection as [`Self::new`] makes it, whose calls carry the
+    /// fields of `meta` in their `_meta`.
+    #[must_use]
+    pub fn with_meta(server: McpServer, connector: Connector, meta: McpMeta) -> Arc<Self> {
         Arc::new(Self {
             server,
             connector,
             client: tokio::sync::Mutex::new(None),
+            meta,
         })
     }
 
@@ -381,7 +410,7 @@ impl Connection {
         if let Some(arguments) = arguments {
             params = params.with_arguments(arguments);
         }
-        let params = with_trace(params, littleguy_core::trace_context::current());
+        let params = with_trace(params, &self.meta, littleguy_core::trace_context::current());
         let bound = Duration::from_secs(self.server.timeout_secs);
         let Ok(answer) = tokio::time::timeout(bound, client.call_tool(params)).await else {
             return Err(refuse(format!(

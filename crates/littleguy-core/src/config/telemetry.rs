@@ -35,8 +35,9 @@ pub(super) struct RawTelemetry {
     /// The `service.name` of each signal. The default is `littleguy`.
     service_name: Option<String>,
     /// The percent of new traces to keep, from 0 to 100. A span with a
-    /// parent follows the choice of its parent. The default is 100.
-    #[schemars(range(max = 100))]
+    /// parent follows the choice of its parent. The default is 100, and 0 is
+    /// refused while traces go out, because a ratio of zero drops every one.
+    #[schemars(range(min = 1, max = 100))]
     sample_percent: Option<u8>,
     /// Whether spans go out. The default is true.
     traces: Option<bool>,
@@ -110,17 +111,26 @@ pub(super) fn telemetry(raw: RawTelemetry) -> Result<TelemetryConfig, ConfigErro
     if sample_percent > 100 {
         return bad(format!("sample_percent {sample_percent} is over 100"));
     }
+    let (traces, metrics, logs) = (
+        raw.traces.unwrap_or(true),
+        raw.metrics.unwrap_or(true),
+        raw.logs.unwrap_or(true),
+    );
+    // A ratio of zero is not a small ratio: the OpenTelemetry specification
+    // calls it non-probabilistic and would have the SDK drop every span, so
+    // this section would say that traces go out and send none. `traces =
+    // false` says the same thing legibly.
+    if sample_percent == 0 && traces {
+        return bad(String::from(
+            "sample_percent 0 drops every trace: set `traces = false` instead",
+        ));
+    }
     let metrics_secs = raw.metrics_secs.unwrap_or(DEFAULT_METRICS_SECS);
     if metrics_secs < MIN_METRICS_SECS {
         return bad(format!(
             "metrics_secs {metrics_secs} is under {MIN_METRICS_SECS}"
         ));
     }
-    let (traces, metrics, logs) = (
-        raw.traces.unwrap_or(true),
-        raw.metrics.unwrap_or(true),
-        raw.logs.unwrap_or(true),
-    );
     if !(traces || metrics || logs) {
         return bad(String::from(
             "it turns traces, metrics and logs off: remove the section instead",
@@ -185,6 +195,24 @@ mod tests {
         assert_eq!(telemetry.sample_percent, 25);
         assert!(telemetry.traces && telemetry.metrics && !telemetry.logs);
         assert_eq!(telemetry.metrics_secs, 15);
+    }
+
+    #[test]
+    fn a_zero_sample_percent_is_refused_rather_than_dropping_every_trace() {
+        // `traces = true` with `sample_percent = 0` said that traces go out
+        // while the SDK would drop all of them.
+        assert!(
+            error("endpoint = \"https://z.example\"\nsample_percent = 0")
+                .contains("traces = false")
+        );
+        // With traces already off, a zero ratio drops nothing that was not
+        // dropped already, so it is allowed.
+        let config =
+            parse("endpoint = \"https://z.example\"\nsample_percent = 0\ntraces = false").unwrap();
+        assert_eq!(config.telemetry.unwrap().sample_percent, 0);
+        // A single percent is a small ratio, not a dropped one.
+        let config = parse("endpoint = \"https://z.example\"\nsample_percent = 1").unwrap();
+        assert_eq!(config.telemetry.unwrap().sample_percent, 1);
     }
 
     #[test]

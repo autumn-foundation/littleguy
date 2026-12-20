@@ -15,6 +15,8 @@
 //! [`Piece`] line for each piece of text while the model writes, then the
 //! response line (issue #67).
 
+use std::collections::BTreeMap;
+
 use littleguy_core::MessageId;
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
@@ -515,6 +517,15 @@ pub enum Request {
     /// (ADR `write-reversibility-in-shadow`). It changes nothing. Only the
     /// owner may.
     Reversibility,
+    /// The pages that `web_fetch` read in the last `days` days, host by
+    /// host, and whether the thin ones call for a browser (ADR
+    /// `the-owner-sees-what-the-assistant-reads`). It changes nothing.
+    /// Only the owner may.
+    Sources {
+        /// The days. `None` takes two weeks. Ninety days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
     /// The clusters of the skills that do the same thing, and the
     /// categories over their cap. It reads only. Only the owner may (ADR
     /// `skills-consolidate-before-accept`).
@@ -577,6 +588,18 @@ pub enum Request {
         /// The digest of the cluster, from `skill_consolidation`.
         digest: String,
     },
+    /// Ask the assistant to merge kept skills of several agents into one
+    /// skill of this agent (ADR `skills-consolidate-before-accept`). zerg
+    /// sends the source texts, records and kept cases. `list_plans` lists
+    /// the ask in `merges_due`, and the merged draft waits for the owner
+    /// like any merge. A retry with the same `key` keeps one ask. It
+    /// answers with the skills listing. Only the owner may.
+    ProposeMerge {
+        /// The key of the call, such as the digest of the cluster in zerg.
+        key: String,
+        /// The skills to merge, 2 to 8.
+        sources: Vec<OutsideSource>,
+    },
     /// Write a skill that the owner wrote as a `SKILL.md` (ADR 0067). It
     /// refuses a name that a skill has, unless `replace` is set. Only the
     /// owner may.
@@ -637,6 +660,44 @@ pub enum Request {
     /// comparison that is open already is not queued again. Answers with
     /// the skills listing. Only the owner may.
     CompareSkillModes,
+    /// Run evals of the lesson draft `lesson` of zerg (ADR
+    /// `lessons-prove-their-gain`). The trials of both arms read the same
+    /// skills. Each MCP call of a `with` trial carries `with_meta` in its
+    /// `_meta`, and each of a `without` trial `without_meta`. The gateway
+    /// of zerg serves the lesson by them. lg never reads them. A new run
+    /// of a lesson supersedes its open run. Answers with
+    /// [`Response::LessonEvals`]. Only the owner may.
+    RunLessonEvals {
+        /// zerg's key of the lesson draft: 1 to 64 bytes of `[a-z0-9-]`.
+        lesson: String,
+        /// What the agent did before the lesson, and what changes with it.
+        null_hypothesis: String,
+        /// The eval cases, as `propose_skill` takes them.
+        evals: Vec<littleguy_core::skill_gate::EvalCase>,
+        /// The `_meta` fields of each MCP `tools/call` of a `with` trial.
+        #[serde(default)]
+        with_meta: BTreeMap<String, String>,
+        /// The `_meta` fields of each MCP `tools/call` of a `without` trial.
+        #[serde(default)]
+        without_meta: BTreeMap<String, String>,
+        /// Why, for the log.
+        reason: String,
+    },
+    /// The eval runs of the lesson draft `lesson` of zerg, newest first
+    /// (ADR `lessons-prove-their-gain`). It changes nothing. Answers with
+    /// [`Response::LessonEvals`]. Only the owner may.
+    LessonEvals {
+        /// zerg's key of the lesson draft.
+        lesson: String,
+    },
+    /// Supersede the open eval run of the lesson draft `lesson` of zerg
+    /// (ADR `lessons-prove-their-gain`). Answers with
+    /// [`Response::LessonEvals`] after the change. A lesson with no run
+    /// answers with no runs. Only the owner may.
+    CancelLessonEvals {
+        /// zerg's key of the lesson draft.
+        lesson: String,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -760,6 +821,46 @@ pub struct SkillEntry {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vet: Option<VetEntry>,
+    /// The record of its structure, when the store keeps one. zerg scores
+    /// the overlap of skills across agents with it (ADR
+    /// `skills-consolidate-before-accept`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<littleguy_core::skill_overlap::Record>,
+    /// Its kept eval cases, when it keeps evals. A merge across agents
+    /// measures the merged skill on them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_cases: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// The mean of its own kept run, the floor of its cases in a merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_mean: Option<u32>,
+}
+
+/// One kept skill of another agent, or of this one, that a merge across
+/// agents absorbs (ADR `skills-consolidate-before-accept`). zerg sends it
+/// with `propose_merge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutsideSource {
+    /// The agent that keeps it.
+    pub agent: String,
+    /// Its name on that agent.
+    pub name: String,
+    /// When to load it.
+    pub description: String,
+    /// The know-how, in markdown.
+    pub body: String,
+    /// The record of its structure.
+    pub record: littleguy_core::skill_overlap::Record,
+    /// The mean of its kept run on that agent, the floor of its cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_mean: Option<u32>,
+    /// Its kept eval cases, 1 to 5. A source with none adds no case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// Whether it is a kept skill of this agent, so that an accept of the
+    /// merge retires it here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here: bool,
 }
 
 /// The run that last showed the gain of a kept skill (ADR
@@ -947,7 +1048,7 @@ pub struct PromptEstimate {
 pub struct EvalRunEntry {
     /// Its number.
     pub id: i64,
-    /// `draft` or `skill`.
+    /// `draft`, `skill`, `modes`, `metaskill` or `lesson`.
     pub subject: String,
     /// The draft, for a run of a draft.
     #[serde(default)]
@@ -1402,6 +1503,9 @@ pub struct PendingMerge {
     pub boundary: String,
     /// One row per absorbed skill.
     pub rows: Vec<MergeRow>,
+    /// The ask of the owner, for a merge across agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<i64>,
 }
 
 /// One absorbed skill of a merge.
@@ -1409,6 +1513,9 @@ pub struct PendingMerge {
 pub struct MergeRow {
     /// The kept skill.
     pub name: String,
+    /// The agent that keeps it, for a merge across agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// When it applies.
     pub trigger: String,
     /// When not to use it.
@@ -2494,6 +2601,18 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counters: Option<Box<autumn_harvest_agent::reversibility::RevCounters>>,
     },
+    /// The pages that `web_fetch` read in a window, host by host.
+    Sources {
+        /// The time of the read, in epoch milliseconds.
+        now_ms: i64,
+        /// The days of the window.
+        days: u32,
+        /// Whether the fetch log lost pages of the window to its trim.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// The hosts and the verdict.
+        sources: littleguy_core::sources::Sources,
+    },
     /// How long the brief waited for the owner on each morning.
     BriefWait {
         /// The time of the read, in epoch milliseconds.
@@ -2709,6 +2828,19 @@ pub enum Response {
         /// The metaskill of the agent. An older daemon sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metaskill: Option<Box<MetaskillEntry>>,
+        /// Why the last sync of the skills folder did not reach the
+        /// assistant, or `None` when it did. The assistant then runs on an
+        /// older skill set, so the owner must see it, not only the log
+        /// (autumn-harvest issue #3163). An older daemon sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_failure: Option<String>,
+    },
+    /// The eval runs of one lesson draft of zerg, newest first, with
+    /// their cases and trials (ADR `lessons-prove-their-gain`). Each has
+    /// the subject `lesson` and the name `lesson:<key>`.
+    LessonEvals {
+        /// The runs, superseded ones too.
+        runs: Vec<EvalRunEntry>,
     },
     /// The metaskill of the agent.
     Metaskill {
@@ -3173,6 +3305,88 @@ mod tests {
         }
     }
 
+    /// ADR `lessons-prove-their-gain`: zerg mirrors these shapes.
+    #[test]
+    fn the_lesson_eval_requests_and_answer_have_their_shape() {
+        let run = Request::RunLessonEvals {
+            lesson: String::from("register-libraries-first"),
+            null_hypothesis: String::from("I placed parts first."),
+            evals: vec![littleguy_core::skill_gate::EvalCase {
+                task: String::from("Place a part."),
+                checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
+                    "placed",
+                ))],
+            }],
+            with_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("w"))]),
+            without_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("o"))]),
+            reason: String::from("draft 3"),
+        };
+        for (request, shape) in [
+            (
+                run,
+                serde_json::json!({
+                    "kind": "run_lesson_evals",
+                    "lesson": "register-libraries-first",
+                    "null_hypothesis": "I placed parts first.",
+                    "evals": [{"task": "Place a part.", "checks": [{"contains": "placed"}]}],
+                    "with_meta": {"zerg.dev/arm": "w"},
+                    "without_meta": {"zerg.dev/arm": "o"},
+                    "reason": "draft 3",
+                }),
+            ),
+            (
+                Request::LessonEvals {
+                    lesson: String::from("l"),
+                },
+                serde_json::json!({"kind": "lesson_evals", "lesson": "l"}),
+            ),
+            (
+                Request::CancelLessonEvals {
+                    lesson: String::from("l"),
+                },
+                serde_json::json!({"kind": "cancel_lesson_evals", "lesson": "l"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), shape);
+            assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
+        }
+        // An arm with no meta may leave its map out.
+        let sparse = serde_json::json!({
+            "kind": "run_lesson_evals", "lesson": "l", "null_hypothesis": "h",
+            "evals": [], "with_meta": {"a": "b"}, "reason": "r",
+        });
+        assert!(matches!(
+            serde_json::from_value::<Request>(sparse).unwrap(),
+            Request::RunLessonEvals { without_meta, .. } if without_meta.is_empty()
+        ));
+        let answer = Response::LessonEvals {
+            runs: vec![EvalRunEntry {
+                id: 7,
+                subject: String::from("lesson"),
+                draft: None,
+                name: String::from("lesson:l"),
+                reason: String::from("draft 3"),
+                state: String::from("queued"),
+                trials: 0,
+                margin: 0,
+                with_mean: None,
+                without_mean: None,
+                note: None,
+                created_ms: 1,
+                finished_ms: None,
+                evals: Vec::new(),
+                draft_status: None,
+                keeps_apart_as: None,
+                cases: Vec::new(),
+            }],
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(wire["kind"], "lesson_evals");
+        assert_eq!(wire["runs"][0]["subject"], "lesson");
+        assert_eq!(wire["runs"][0]["name"], "lesson:l");
+        assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
+    }
+
     #[test]
     fn the_held_memory_requests_round_trip() {
         for request in [
@@ -3429,6 +3643,31 @@ mod tests {
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
     }
 
+    #[test]
+    fn a_merge_across_agents_round_trips() {
+        let request = Request::ProposeMerge {
+            key: String::from("cluster"),
+            sources: vec![OutsideSource {
+                agent: String::from("bo"),
+                name: String::from("mail"),
+                description: String::from("Send a mail."),
+                body: String::from("1. Send it."),
+                record: littleguy_core::skill_overlap::Record {
+                    trigger: String::from("a mail"),
+                    steps: Vec::new(),
+                    check: String::from("sent"),
+                    boundary: String::from("no spam"),
+                },
+                kept_mean: Some(700),
+                cases: Vec::new(),
+                here: false,
+            }],
+        };
+        let line = serde_json::to_string(&request).unwrap();
+        assert!(line.contains(r#""kind":"propose_merge""#), "{line}");
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+    }
+
     /// An accept of a script names each flag that the owner clears, and
     /// an older client that sends none still parses (ADR
     /// `a-skill-is-vetted-for-its-use`).
@@ -3614,6 +3853,35 @@ mod tests {
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("partial"), "a whole window leaves it out");
         assert!(line.contains(r#""standing":"idle""#));
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
+    fn the_sources_request_and_answer_round_trip() {
+        let request = Request::Sources { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"sources"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Sources { days: Some(7) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Sources {
+            now_ms: 1_000,
+            days: 14,
+            partial: false,
+            sources: littleguy_core::sources::tally(
+                &[littleguy_core::sources::HostReads {
+                    host: String::from("arxiv.org"),
+                    pages: 3,
+                    thin: 0,
+                    last_ms: 900,
+                }],
+                Vec::new(),
+            ),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("partial"), "a whole window leaves it out");
+        assert!(line.contains(r#""verdict":"too_few""#));
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

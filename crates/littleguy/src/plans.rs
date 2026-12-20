@@ -438,7 +438,7 @@ fn merges_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentEr
         .map(|skill| (skill.name, skill.category))
         .collect();
     let standing = crate::skill_merge::standing(stores, &kept, shelf.consolidate())?;
-    Ok(standing
+    let mut due: Vec<Value> = standing
         .clusters
         .iter()
         .filter(|cluster| cluster.merge == crate::protocol::MergeState::Due)
@@ -456,7 +456,15 @@ fn merges_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentEr
                         its `merge`.",
             })
         })
-        .collect())
+        .collect();
+    // The asks of the owner for merges across agents wait while the
+    // consolidation is on, like the clusters here.
+    if standing.on {
+        due.extend(crate::skill_merge::outside::due(
+            &crate::skill_merge::outside::asks(stores)?,
+        ));
+    }
+    Ok(Value::Array(due))
 }
 
 /// One waiting draft in full, for `list_plans` with a `draft`.
@@ -672,12 +680,16 @@ fn distinct(
 fn merge_schema() -> Value {
     json!({
         "type": "object",
-        "description": "Only to merge the kept skills of one cluster that list_plans lists in `merges_due`.",
+        "description": "Only to merge the kept skills of one cluster that list_plans lists in `merges_due`, or the skills of an ask of the owner there.",
         "properties": {
             "sources": {
                 "type": "array",
                 "items": {"type": "string"},
-                "description": "Every kept skill of the cluster.",
+                "description": "Every kept skill of the cluster, or every `source` of the ask.",
+            },
+            "outside": {
+                "type": "integer",
+                "description": "The `outside` number of an ask of the owner in `merges_due`, for a merge across agents.",
             },
             "sections": {
                 "type": "array",
@@ -720,6 +732,17 @@ fn checked_names(input: &Value, merge: Option<&crate::skill_merge::MergeAsk>) ->
         .unwrap_or_default();
     if let Some(merge) = merge {
         checked.extend(merge.sources.iter().cloned().map(Value::String));
+        // A source of a merge across agents is `agent/name`. Its name may
+        // be a kept skill here, or close to one.
+        if merge.outside.is_some() {
+            checked.extend(
+                merge
+                    .sources
+                    .iter()
+                    .filter_map(|source| source.rsplit_once('/'))
+                    .map(|(_, name)| Value::String(name.to_owned())),
+            );
+        }
     }
     Value::Array(checked)
 }

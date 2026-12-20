@@ -973,6 +973,11 @@ fn message_text(message: &autumn_harvest_agent::ChatMessage) -> String {
         .content
         .iter()
         .filter_map(|part| match part {
+            autumn_harvest_agent::ContentPart::Text(text)
+                if message.role == autumn_harvest_agent::ChatRole::Assistant =>
+            {
+                Some(text.trim())
+            }
             autumn_harvest_agent::ContentPart::Text(text) => {
                 Some(crate::clock::unstamped(text.trim()).trim())
             }
@@ -1001,20 +1006,51 @@ fn ran_with(trace: &crate::trace::TickTrace) -> String {
     format!("ran; {tools}; {answer}")
 }
 
+/// The no-change verdicts that the tick of `trace` kept and did not take
+/// back, in the words of its row (ADR `no-change-is-a-pass`).
+#[cfg(all(feature = "self-debug", feature = "projects"))]
+fn tick_concluded(
+    stores: &SqliteStores,
+    trace: Option<&crate::trace::TickTrace>,
+) -> Option<String> {
+    trace.and_then(|trace| match stores.verdicts_of_run(&trace.run_id) {
+        Ok(verdicts) => crate::projects::no_change::concluded(&verdicts),
+        Err(error) => {
+            tracing::warn!(%error, "the verdicts of a tick did not read");
+            None
+        }
+    })
+}
+
+/// A build with no projects keeps no verdicts.
+#[cfg(all(feature = "self-debug", not(feature = "projects")))]
+const fn tick_concluded(
+    _stores: &SqliteStores,
+    _trace: Option<&crate::trace::TickTrace>,
+) -> Option<String> {
+    None
+}
+
 /// How a tick went, in a few words. `skipped` is the verdict of the
 /// heartbeat precheck, `finished` counts the booked wakes it ended, and
 /// `trace` says what it did: its tool calls and its answer (ADR 0028).
+/// `concluded` names the no-change verdicts of the tick, as a success (ADR
+/// `no-change-is-a-pass`).
 #[cfg(feature = "self-debug")]
 fn tick_outcome(
     skipped: Option<bool>,
     finished: usize,
     trace: Option<&crate::trace::TickTrace>,
+    concluded: Option<&str>,
 ) -> String {
-    let ran = if skipped == Some(true) {
+    let mut ran = if skipped == Some(true) {
         String::from("skipped by the precheck: no goal due and no idea open; no model call")
     } else {
         trace.map_or_else(|| String::from("ran"), ran_with)
     };
+    if let Some(concluded) = concluded {
+        ran = format!("{ran}; {concluded}");
+    }
     match finished {
         0 => ran,
         1 => format!("{ran}; ended 1 booked wake"),
@@ -1259,12 +1295,13 @@ fn open_runtime(
         );
     }
     let runtime = runtime.unwrap_or_else(|| db.to_path_buf());
+    // Only the owner reads the turns, as on the socket.
     for file in [db, runtime.as_path()] {
         if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            crate::paths::private_folder(parent)?;
         }
     }
+    crate::paths::private_database(&runtime)?;
     // A durable runtime ships, so its replicator is its one checkpointer
     // (ADR 0053).
     let rt = if replicated {
@@ -1303,6 +1340,10 @@ pub struct Daemon {
     /// The skills folder at the last sync. `None` syncs at the next tick.
     #[cfg(feature = "skills")]
     skills_stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
+    /// Why the last sync did not reach the overlay, or `None`. The skills
+    /// listing shows it to the owner.
+    #[cfg(feature = "skills")]
+    skills_sync_failure: Option<String>,
     /// The link to the eval task of skill drafts (ADR
     /// `a-skill-proves-its-gain`). Only `lg serve` sets it.
     #[cfg(feature = "skills")]
@@ -1616,6 +1657,8 @@ impl Daemon {
             config_text: None,
             #[cfg(feature = "skills")]
             skills_stamp: None,
+            #[cfg(feature = "skills")]
+            skills_sync_failure: None,
             chats,
             clock: Arc::new(Timestamp::now),
             approvals: built.approvals,
@@ -1712,6 +1755,8 @@ impl Daemon {
             refine: self.refine.clone(),
             #[cfg(feature = "skills")]
             skills_dir: self.skills_dir(),
+            #[cfg(feature = "skills")]
+            skills_sync_failure: self.skills_sync_failure.clone(),
             #[cfg(feature = "skills")]
             vet: Arc::clone(&self.kit.vet),
             #[cfg(feature = "oauth")]
@@ -2054,6 +2099,7 @@ impl Daemon {
             | Request::Rhythm { .. }
             | Request::BriefWait { .. }
             | Request::Shelf { .. }
+            | Request::Sources { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -2098,6 +2144,7 @@ impl Daemon {
             | Request::DeclineSkill { .. }
             | Request::KeepSkillApart { .. }
             | Request::DeclineSkillMerge { .. }
+            | Request::ProposeMerge { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }
             | Request::VetKept { .. }
@@ -2105,6 +2152,16 @@ impl Daemon {
             | Request::SetMetaskill { .. }
             | Request::DecideMetaskillEdit { .. }
             | Request::CompareSkillModes) => Box::pin(self.skills_request(request)).await,
+            #[cfg(feature = "skills")]
+            request @ (Request::RunLessonEvals { .. }
+            | Request::LessonEvals { .. }
+            | Request::CancelLessonEvals { .. }) => self.lessons_request(request),
+            #[cfg(not(feature = "skills"))]
+            Request::RunLessonEvals { .. }
+            | Request::LessonEvals { .. }
+            | Request::CancelLessonEvals { .. } => Ok(Response::Error {
+                message: crate::features::missing("lesson evals", "skills"),
+            }),
             request @ (Request::MutantRuns { .. } | Request::OpenMutantBranch { .. }) => {
                 #[cfg(feature = "mutants")]
                 let response = self.mutants_request(request).await;
@@ -3031,11 +3088,12 @@ impl Daemon {
                     }
                     trace
                 });
+                let concluded = tick_concluded(stores, trace.as_ref());
                 stores.record_tick(&littleguy_stores::tick_log::Tick {
                     kind: kind.label().to_owned(),
                     due_ms: due.as_millisecond(),
                     seen_ms: now.as_millisecond(),
-                    outcome: tick_outcome(skipped, finished, trace.as_ref()),
+                    outcome: tick_outcome(skipped, finished, trace.as_ref(), concluded.as_deref()),
                 })?;
             }
             // Only the tick log reads the kind and the count.
@@ -3993,8 +4051,7 @@ fn cli_inbound(uid: u32, message_id: String, text: String) -> Result<Inbound> {
 /// Returns an error when another daemon answers on `path`, or the bind fails.
 pub async fn bind(path: &Path) -> Result<UnixListener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        crate::paths::private_folder(parent)?;
     }
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
@@ -5466,6 +5523,8 @@ mod one_shot;
 #[cfg(feature = "skills")]
 mod task_skills;
 pub use reads::Reads;
+#[cfg(feature = "skills")]
+mod lessons;
 mod mutants;
 mod patches;
 #[cfg(feature = "plans")]
@@ -5490,6 +5549,8 @@ mod scripts;
 mod shelf;
 #[cfg(feature = "skills")]
 mod skills;
+#[cfg(feature = "sources")]
+mod sources;
 mod usage;
 #[cfg(feature = "discord")]
 pub use discord::DiscordLink;
@@ -5631,6 +5692,32 @@ mod tests {
     use littleguy_models::OfflineModel;
 
     use super::*;
+
+    /// A tick that kept a no-change verdict says so in its row, as a
+    /// success (ADR `no-change-is-a-pass`).
+    #[cfg(feature = "self-debug")]
+    #[test]
+    fn a_tick_row_names_its_no_change_verdict() {
+        let trace = crate::trace::TickTrace {
+            run_id: String::from("r:s1"),
+            tools: vec![
+                String::from("read_issues"),
+                String::from("no_change_needed"),
+            ],
+            answer: String::from("HEARTBEAT_OK"),
+        };
+        let concluded = "concluded: no change needed (already_fixed) for issue 12 in app";
+        assert_eq!(
+            tick_outcome(None, 0, Some(&trace), Some(concluded)),
+            "ran; called read_issues, no_change_needed; nothing to tell (HEARTBEAT_OK); \
+             concluded: no change needed (already_fixed) for issue 12 in app"
+        );
+        assert_eq!(
+            tick_outcome(None, 1, Some(&trace), None),
+            "ran; called read_issues, no_change_needed; nothing to tell (HEARTBEAT_OK); \
+             ended 1 booked wake"
+        );
+    }
     use crate::protocol::MAX_REQUEST_BYTES;
 
     const UID: u32 = 1000;
@@ -7690,6 +7777,117 @@ mod tests {
         )
     }
 
+    /// A source of `propose_merge`, of the agent `agent`.
+    #[cfg(feature = "skills")]
+    fn outside_source(agent: &str, name: &str, here: bool) -> crate::protocol::OutsideSource {
+        crate::protocol::OutsideSource {
+            agent: agent.to_owned(),
+            name: name.to_owned(),
+            // A source here carries its text as the agent keeps it.
+            description: String::from(if here { "Fix it." } else { "Send a mail." }),
+            body: String::from(if here { "1. Do it." } else { "1. Send it." }),
+            record: serde_json::from_str(
+                r#"{"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}"#,
+            )
+            .unwrap(),
+            kept_mean: Some(700),
+            cases: vec![littleguy_core::skill_gate::EvalCase {
+                task: format!("Mail as {agent}."),
+                checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
+                    "sent",
+                ))],
+            }],
+            here,
+        }
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_merges_skills_across_agents_into_one_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let mail = skills
+            .iter()
+            .find(|skill| skill.name == "send-mail")
+            .unwrap();
+        assert_eq!(
+            mail.record.as_ref().map(|record| record.boundary.as_str()),
+            Some("b"),
+            "zerg reads the record of each kept skill"
+        );
+        let ask = Request::ProposeMerge {
+            key: String::from("cluster-1"),
+            sources: vec![
+                outside_source("ana", "send-mail", true),
+                outside_source("bo", "mail-out", false),
+            ],
+        };
+        let answer = daemon.handle_request(UID, ask).await;
+        assert!(matches!(answer, Response::Skills { .. }), "the ask is kept");
+        let refused = daemon
+            .handle_request(
+                UID,
+                Request::ProposeMerge {
+                    key: String::from("cluster-2"),
+                    sources: vec![outside_source("bo", "mail-out", false)],
+                },
+            )
+            .await;
+        assert!(matches!(refused, Response::Error { .. }), "one source");
+        daemon
+            .handle_request(
+                UID,
+                request(
+                    "om-1",
+                    r##"use propose_skill {"name": "mail", "description": "Send a mail.", "body": "# Mail\n\n## Send\n\nSend it.", "record": {"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}, "scope": "procedure", "null_hypothesis": "Two agents mail apart.", "evals": [{"task": "Mail it.", "checks": [{"contains": "sent"}]}], "merge": {"outside": 1, "sources": ["ana/send-mail", "bo/mail-out"], "sections": [{"heading": "Mail", "from": ["ana/send-mail"]}, {"heading": "Mail / Send", "from": ["ana/send-mail", "bo/mail-out"]}]}}"##,
+                ),
+            )
+            .await;
+        let found = consolidation_of(&mut daemon).await;
+        assert_eq!(found.merges.len(), 1, "the merge across agents waits");
+        assert_eq!(found.merges[0].outside, Some(1));
+        let rows: Vec<(Option<&str>, &str, Option<u32>)> = found.merges[0]
+            .rows
+            .iter()
+            .map(|row| (row.agent.as_deref(), row.boundary.as_str(), row.kept_mean))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("ana"), "no spam", Some(700)),
+                (Some("bo"), "no spam", Some(700))
+            ]
+        );
+        daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: found.merges[0].draft,
+                    anyway: true,
+                    clear_flags: Vec::new(),
+                },
+            )
+            .await;
+        let shelf = crate::skills::load(&dir.path().join("skills")).unwrap();
+        let mut names: Vec<&str> = shelf.skills.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["fix-ci", "heal-ci", "mail", "mend-ci"],
+            "only the source here retires"
+        );
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        assert_eq!(
+            stores.outside_merge(1).unwrap().unwrap().state,
+            littleguy_stores::outside_merges::ACCEPTED
+        );
+    }
+
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
     async fn kept_skills_that_do_the_same_thing_form_a_cluster() {
@@ -7719,6 +7917,52 @@ mod tests {
             panic!("no listing");
         };
         assert_eq!(listed, consolidation);
+    }
+
+    /// autumn-harvest issue #3163: a sync that fails shows in the skills
+    /// listing, not only in the log, and a later sync that works clears it.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_skill_sync_shows_in_the_listing_until_a_sync_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        let shelf = dir.path().join("skills");
+        let write = |name: &str| {
+            std::fs::create_dir_all(shelf.join(name)).unwrap();
+            let body = "Step.\n".repeat(5_000);
+            let text = crate::skills::render(name, "Sort the inbox.", &body, None);
+            std::fs::write(shelf.join(name).join("SKILL.md"), text).unwrap();
+        };
+        // Engine 0.12 refuses an overlay over 64 KiB, so the folder reads
+        // and the overlay put fails. Issue #3163 of autumn-harvest removes
+        // that cap, so the upgrade needs another refusal here.
+        for name in ["one", "two", "three"] {
+            write(name);
+        }
+        // The tick syncs, then the loop publishes the view of the reads.
+        daemon.sync_skills().await;
+        daemon.publish();
+        let Response::Skills { sync_failure, .. } =
+            daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let failure = sync_failure.expect("the listing shows the failure");
+        assert!(
+            failure.starts_with("the skills did not reach the assistant"),
+            "the failure names the sync"
+        );
+        // One skill alone fits, so the next sync works.
+        std::fs::remove_dir_all(shelf.join("two")).unwrap();
+        std::fs::remove_dir_all(shelf.join("three")).unwrap();
+        daemon.sync_skills().await;
+        daemon.publish();
+        let Response::Skills { sync_failure, .. } =
+            daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        assert!(sync_failure.is_none(), "a sync that works clears it");
     }
 
     #[cfg(feature = "skills")]
@@ -10613,6 +10857,27 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "sources")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_the_sources_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1-1", "tea")).await;
+        let sources = Request::Sources { days: Some(7) };
+        assert!(matches!(
+            daemon.handle_request(UID, sources.clone()).await,
+            Response::Sources {
+                days: 7,
+                partial: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            daemon.handle_request(UID + 1, sources).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+    }
+
     #[cfg(feature = "brief-wait")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_owner_reads_how_long_the_brief_waited_and_no_one_else() {
@@ -12224,6 +12489,7 @@ mod tests {
     mod openrouter;
     #[cfg(feature = "patches")]
     mod patches;
+    mod private_files;
     #[cfg(feature = "camel")]
     mod replies;
     mod reruns;

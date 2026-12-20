@@ -1488,10 +1488,11 @@ fn kept_skill_vet(
     Ok(None)
 }
 
-/// The kept skills that the text of `skill` absorbed, when the newest
-/// accepted draft of its name is a merge and still wrote the kept text.
-/// A skill of any other author is an add over the merge, and a later
-/// accept of the name is newer than the merge, so neither names sources.
+/// The kept skills that the text of `skill` absorbed, when the accepted
+/// draft that wrote the kept text is a merge. The draft is the newest
+/// accepted one whose text is the kept text: the owner may accept an older
+/// draft over a newer one, so the id alone does not say. A skill of any
+/// other author is an add over the merge, so it names no sources.
 fn merged_from(
     stores: &littleguy_stores::SqliteStores,
     skill: &skills::Skill,
@@ -1502,12 +1503,13 @@ fn merged_from(
     ) {
         return Ok(Vec::new());
     }
-    let Some(draft) = stores.accepted_skill_draft(&skill.name)? else {
+    let Some(draft) = stores
+        .accepted_skill_drafts(&skill.name)?
+        .into_iter()
+        .find(|draft| wrote(draft, skill))
+    else {
         return Ok(Vec::new());
     };
-    if draft.description != skill.description {
-        return Ok(Vec::new());
-    }
     let Some(merge) = crate::skill_merge::of(&draft) else {
         return Ok(Vec::new());
     };
@@ -1527,6 +1529,26 @@ fn merged_from(
             }
         })
         .collect())
+}
+
+/// Whether the accepted `draft` wrote the text of `skill`. An accept fills
+/// the script sections again, so both bodies are compared with every
+/// section written the same way.
+fn wrote(draft: &littleguy_stores::skill_drafts::SkillDraft, skill: &skills::Skill) -> bool {
+    draft.description == skill.description
+        && unfilled(&draft.body).trim() == unfilled(&skill.body).trim()
+}
+
+/// `body` with each script section written as for a missing script.
+#[cfg(feature = "scripts")]
+fn unfilled(body: &str) -> String {
+    crate::script_docs::fill(body, &|_| None)
+}
+
+/// A build with no scripts writes no sections.
+#[cfg(not(feature = "scripts"))]
+fn unfilled(body: &str) -> String {
+    body.to_owned()
 }
 
 /// The entry of each kept skill of `found`, with its vet, its validation,
@@ -2256,6 +2278,67 @@ mod tests {
         assert_eq!(kept(ASSISTANT_AUTHOR).as_deref(), Some("note"));
         assert_eq!(kept(COUNCIL_AUTHOR).as_deref(), Some("note"));
         assert_eq!(kept(OWNER_AUTHOR), None);
+    }
+
+    /// Regression: the owner accepts an older plain draft over a newer
+    /// merge of the same name. The merge has the higher id, but the file
+    /// holds the plain text, so the skill names no sources.
+    #[test]
+    fn the_sources_come_from_the_draft_that_wrote_the_kept_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let stores = littleguy_stores::SqliteStores::open(&db).unwrap();
+        let add = |key: &str, body: &str, merge_of: &'static str| {
+            stores
+                .add_shaped_skill_draft(
+                    key,
+                    "mail",
+                    "Send a mail.",
+                    body,
+                    littleguy_stores::skill_drafts::DraftEvals::NONE,
+                    littleguy_stores::skill_drafts::DraftShape {
+                        merge_of,
+                        ..littleguy_stores::skill_drafts::DraftShape::NONE
+                    },
+                    1,
+                )
+                .unwrap()
+        };
+        let plain = add("k1", "1. Send it.", "");
+        // Its evals showed no gain, so a newer draft of the name may come.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE skill_drafts SET status = 'no_gain' WHERE id = ?1",
+                [plain],
+            )
+            .unwrap();
+        let merge = add(
+            "k2",
+            "1. Send it twice.",
+            r#"{"cluster": "c", "sources": [{"name": "send-mail", "kept_mean": null}], "case_sources": [], "sections": []}"#,
+        );
+        let kept = |body: &str| skills::Skill {
+            name: String::from("mail"),
+            description: String::from("Send a mail."),
+            body: body.to_owned(),
+            author: Some(ASSISTANT_AUTHOR.to_owned()),
+            category: None,
+            path: PathBuf::from("mail/SKILL.md"),
+        };
+        let names = |body: &str| -> Vec<String> {
+            merged_from(&stores, &kept(body))
+                .unwrap()
+                .into_iter()
+                .map(|source| source.name)
+                .collect()
+        };
+        assert!(stores.accept_skill_draft(merge, 2).unwrap());
+        assert_eq!(names("1. Send it twice.\n"), ["send-mail"]);
+        assert!(stores.accept_skill_draft(plain, 3).unwrap());
+        assert_eq!(names("1. Send it.\n"), Vec::<String>::new());
+        // Text that no accepted draft wrote names no sources either.
+        assert_eq!(names("1. Edited."), Vec::<String>::new());
     }
 
     /// The dry run of a kept skill of the assistant reads the declared use

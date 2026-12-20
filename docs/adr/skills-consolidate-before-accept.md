@@ -336,6 +336,9 @@ The Skills listing names the sources of a kept merge:
   agents. zerg reads it when the owner promotes the merge to the shared
   library, and offers to demote the shared copies of its sources (zerg
   ADR `skills-merge-with-evidence`).
-- It reads the newest accepted draft of the name. A skill of another
-  author is an add over the merge, so it names no sources. Neither does
-  a skill whose description differs from that draft's.
+- It reads the newest accepted draft of the name whose text is the kept
+  text, with each script section written the same way. The owner may
+  accept an older draft over a newer one, so the id alone does not say
+  which draft wrote the file. A skill of another author is an add over
+  the merge, so it names no sources. Neither does text that no accepted
+  draft wrote.

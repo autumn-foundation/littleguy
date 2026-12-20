@@ -412,6 +412,24 @@ impl SqliteStores {
         })
     }
 
+    /// Every accepted draft of `name`, newest id first. The owner may
+    /// accept an older draft over a newer one, so the id does not say
+    /// which one the skill file holds: the caller compares the text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn accepted_skill_drafts(&self, name: &str) -> Result<Vec<SkillDraft>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {DRAFT_COLUMNS} FROM skill_drafts \
+                 WHERE status = 'accepted' AND name = ?1 ORDER BY id DESC"
+            ))?;
+            let rows = statement.query_map(params![name], draft_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The draft `id`, if it waits.
     ///
     /// # Errors

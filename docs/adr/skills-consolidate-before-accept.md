@@ -328,3 +328,18 @@ Step 4 stores `validated_on` on the kept evals:
   with the text that the ask carried, so a revision after the ask stops
   the merge. The others live on other agents: zerg shows them, and offers to
   retire each one after the accept.
+
+The record of a kept skill with none is derived:
+
+- lg has no model call outside an op, so the derivation is the
+  assistant's turn, as a merge is. `list_plans` lists up to 5 kept skills
+  with no record that reads in `records_due`, while the consolidation is
+  on. An owner add, a skill that zerg pushed and a skill from before
+  records have none.
+- The assistant reads each with `load_skill` and answers with
+  `record_skill {name, record}`. The record passes the record check of a
+  draft. It has no trace, since the turn that derives it did not use the
+  skill.
+- A kept record stays: only an accepted draft replaces it, and an owner
+  add forgets it, so the skill is due again. The same record again
+  answers as the first call did, since a restart may run the call again.

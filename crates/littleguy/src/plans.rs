@@ -286,7 +286,8 @@ fn list_plans_description() -> String {
     if cfg!(feature = "skills") {
         text.push_str(
             " With `draft`, it reads that one skill draft in full in place of the list: read a \
-             draft before you revise it, since a revision replaces its whole text.",
+             draft before you revise it, since a revision replaces its whole text. \
+             `records_due` names kept skills with no record: give each one with record_skill.",
         );
     }
     text
@@ -312,6 +313,8 @@ pub fn tools(
     let tools = tools.chain(std::iter::once(plan_tool(stores)));
     #[cfg(feature = "skills")]
     let tools = tools.chain(std::iter::once(propose_skill(stores, skills)));
+    #[cfg(feature = "skills")]
+    let tools = tools.chain(std::iter::once(record_skill(stores, skills)));
     #[cfg(feature = "followups")]
     let tools = tools.chain(std::iter::once(wake_tool(stores, wakes)));
     // A build with none of the tool groups has no tools here.
@@ -376,6 +379,7 @@ fn list_plans(
                         })
                         .collect();
                     listing["merges_due"] = merges_due(&stores, &shelf)?;
+                    listing["records_due"] = records_due(&stores, &shelf)?;
                     listing
                 };
                 #[cfg(feature = "followups")]
@@ -465,6 +469,98 @@ fn merges_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentEr
         ));
     }
     Ok(Value::Array(due))
+}
+
+/// The most kept skills that `records_due` lists at once, so one turn
+/// can answer them all.
+#[cfg(feature = "skills")]
+const MAX_RECORDS_DUE: usize = 5;
+
+/// The kept skills that have no record, for `list_plans` (ADR
+/// `skills-consolidate-before-accept`): an owner add, a shared skill or a
+/// skill from before records. No cluster counts them until they have one.
+/// Off, the consolidation reads no record, so none is due.
+#[cfg(feature = "skills")]
+fn records_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentError> {
+    if !shelf.consolidate().on {
+        return Ok(json!([]));
+    }
+    let recorded: Vec<String> = stores
+        .skill_records()?
+        .into_iter()
+        .filter(|kept| {
+            serde_json::from_str::<littleguy_core::skill_overlap::Record>(&kept.record).is_ok()
+        })
+        .map(|kept| kept.name)
+        .collect();
+    Ok(active_skills(shelf.get().as_deref())
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| !recorded.contains(name))
+        .take(MAX_RECORDS_DUE)
+        .collect())
+}
+
+/// `record_skill`: the record of a kept skill that has none (ADR
+/// `skills-consolidate-before-accept`). The consolidation compares kept
+/// skills by their records, so a skill with none never joins a cluster.
+/// A kept record stays: only an accepted draft replaces it.
+#[cfg(feature = "skills")]
+fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool> {
+    let records = Arc::clone(stores);
+    let shelf = skills.clone();
+    FnTool::new(
+        "record_skill",
+        "Give the record of a kept skill that has none: list_plans lists those in \
+         `records_due`. Read the skill with load_skill first, then describe what its text \
+         does now: the trigger, the steps with the tools each one calls, the check and the \
+         boundary. Describe the text, not what it should do. littleguy compares records to \
+         find kept skills that do the same thing. A skill that has a record keeps it.",
+        object(
+            &json!({
+                "name": {"type": "string", "description": "A kept skill from `records_due`."},
+                "record": record_schema(),
+            }),
+            &["name", "record"],
+        ),
+        move |input| {
+            let stores = Arc::clone(&records);
+            let shelf = shelf.clone();
+            async move {
+                let name = text(&input, "name")?.trim();
+                if !active_skills(shelf.get().as_deref())
+                    .iter()
+                    .any(|(kept, _)| kept == name)
+                {
+                    return Err(refuse(format!(
+                        "`{name}` is not a kept skill. list_plans lists the skills with no \
+                         record in `records_due`"
+                    )));
+                }
+                let record = parsed_record(&input["record"])?;
+                let encoded = serde_json::to_string(&record)
+                    .map_err(|error| refuse(format!("the record does not encode: {error}")))?;
+                if stores.fill_skill_record(name, &encoded, now_ms())? {
+                    return Ok(json!({"recorded": name}));
+                }
+                // A call that a restart runs again finds its own record.
+                let same = stores
+                    .skill_records()?
+                    .into_iter()
+                    .any(|kept| kept.name == name && kept.record == encoded);
+                if same {
+                    return Ok(json!({"recorded": name}));
+                }
+                Err(refuse(format!(
+                    "`{name}` has a record already. A record changes with an accepted draft \
+                     of the skill"
+                )))
+            }
+        },
+    )
+    .effect(ToolEffect::Internal)
+    .idempotent()
+    .shared()
 }
 
 /// One waiting draft in full, for `list_plans` with a `draft`.
@@ -1851,6 +1947,7 @@ mod tests {
             .into_iter()
             .chain(cfg!(feature = "plans").then_some("plan"))
             .chain(cfg!(feature = "skills").then_some("propose_skill"))
+            .chain(cfg!(feature = "skills").then_some("record_skill"))
             .chain(cfg!(feature = "followups").then_some("wake"))
             .collect();
         assert_eq!(names, want);

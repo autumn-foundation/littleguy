@@ -8035,6 +8035,139 @@ mod tests {
         assert_eq!(consolidation_of(&mut daemon).await.clusters, []);
     }
 
+    /// A `record_skill` call for the kept skill `name`, whose one step
+    /// calls `tool`.
+    #[cfg(feature = "skills")]
+    fn record_skill(key: &str, name: &str, tool: &str) -> Request {
+        request(
+            key,
+            &format!(
+                r#"use record_skill {{"name": "{name}", "record": {{"trigger": "a mess", "steps": [{{"verb": "tidy", "tools": ["{tool}"]}}], "check": "tidy", "boundary": "no deletes"}}}}"#
+            ),
+        )
+    }
+
+    /// The `records_due` of the assistant's listing.
+    #[cfg(feature = "skills")]
+    async fn records_due(daemon: &mut Daemon, key: &str) -> serde_json::Value {
+        let listed = daemon
+            .handle_request(UID, request(key, "use list_plans {}"))
+            .await;
+        let listing: serde_json::Value =
+            serde_json::from_str(reply_text(&listed).trim_start_matches("log: ")).unwrap();
+        listing["records_due"].clone()
+    }
+
+    /// ADR `skills-consolidate-before-accept`: a kept skill with no record
+    /// is listed until the assistant gives it one, and a kept record
+    /// stays.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_assistant_fills_the_record_of_a_skill_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        daemon
+            .handle_request(
+                UID,
+                Request::AddSkill {
+                    name: String::from("tidy"),
+                    description: String::from("Tidy the workspace."),
+                    body: String::from("1. Sort the files."),
+                    replace: false,
+                },
+            )
+            .await;
+        assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
+        assert_eq!(
+            records_due(&mut daemon, "l-1").await,
+            serde_json::json!(["tidy"])
+        );
+        let unknown = daemon
+            .handle_request(UID, record_skill("r-0", "nope", "list_files"))
+            .await;
+        assert!(
+            reply_text(&unknown).contains("is not a kept skill"),
+            "{}",
+            reply_text(&unknown)
+        );
+        let recorded = daemon
+            .handle_request(UID, record_skill("r-1", "tidy", "list_files"))
+            .await;
+        assert_eq!(reply_text(&recorded), r#"log: {"recorded":"tidy"}"#);
+        assert_eq!(
+            consolidation_of(&mut daemon).await.unrecorded,
+            Vec::<String>::new()
+        );
+        assert_eq!(records_due(&mut daemon, "l-2").await, serde_json::json!([]));
+        // The same record again answers as the first did: a restart may
+        // run the call again.
+        let again = daemon
+            .handle_request(UID, record_skill("r-2", "tidy", "list_files"))
+            .await;
+        assert_eq!(reply_text(&again), r#"log: {"recorded":"tidy"}"#);
+        let other = daemon
+            .handle_request(UID, record_skill("r-3", "fix-ci", "delete_file"))
+            .await;
+        assert!(
+            reply_text(&other).contains("has a record already"),
+            "{}",
+            reply_text(&other)
+        );
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let steps = |name: &str| -> Vec<String> {
+            skills
+                .iter()
+                .find(|skill| skill.name == name)
+                .and_then(|skill| skill.record.as_ref())
+                .map(|record| {
+                    record
+                        .steps
+                        .iter()
+                        .flat_map(|step| step.tools.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(steps("tidy"), ["list_files"]);
+        assert_eq!(steps("fix-ci"), ["fetch", "grep", "write", "test"]);
+    }
+
+    /// With the consolidation off, no record is read, so none is due.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_record_is_due_while_the_consolidation_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut off = config();
+        off.refine = Some(littleguy_core::RefineConfig::default());
+        off.skills.catalog = Some(false);
+        off.skills.consolidate.on = false;
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &off,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(dir.path().join("skills"));
+        daemon
+            .handle_request(
+                UID,
+                Request::AddSkill {
+                    name: String::from("tidy"),
+                    description: String::from("Tidy the workspace."),
+                    body: String::from("1. Sort the files."),
+                    replace: false,
+                },
+            )
+            .await;
+        assert_eq!(records_due(&mut daemon, "l-1").await, serde_json::json!([]));
+    }
+
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_merge_whose_source_changed_is_refused_at_accept() {
@@ -8411,6 +8544,7 @@ mod tests {
                 "job",
                 "jobs",
                 "task_skill",
+                "recorded",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",

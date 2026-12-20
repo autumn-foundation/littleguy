@@ -23,6 +23,12 @@
 //! task skill from the metaskill, and `without` is the folder as it is, in
 //! shelf mode.
 //!
+//! A lesson draft of zerg (ADR `lessons-prove-their-gain`): both arms are
+//! the folder as it is, and each trial passes the `_meta` fields of its
+//! arm to `lg run --mcp-meta`. The gateway of zerg serves the lesson by
+//! them, so the gateway makes the difference between the arms. A lesson
+//! run has no vet: zerg vets its side.
+//!
 //! A run that stops, at the daily cap or with the daemon, keeps its trials.
 //! The next pass runs only the trials that it lacks.
 
@@ -34,11 +40,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use autumn_harvest_agent::BoxFuture;
 use littleguy_core::config::SkillEvalsConfig;
+use littleguy_core::mcp_meta::McpMeta;
 use littleguy_core::metaskill_gate;
 use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::metaskill_edits::{self, METASKILL, edit_of_run};
-use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, MODES, Trial, TrialUsage};
+use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, LESSON, MODES, Trial, TrialUsage};
 use littleguy_stores::skill_vets::NewVet;
 use tokio::sync::watch;
 
@@ -322,6 +329,9 @@ pub struct TrialSpec<'a> {
     /// skill, whatever the mode of the agent. The shelf arm of a
     /// comparison of the skill modes uses it.
     pub shelf: bool,
+    /// The `_meta` fields of each MCP call of the trial, for a trial of a
+    /// lesson (ADR `lessons-prove-their-gain`). `None` adds none.
+    pub mcp_meta: Option<&'a McpMeta>,
 }
 
 /// What one trial left.
@@ -962,6 +972,7 @@ async fn one_trial(
         trajectory: false,
         task_skill: arms.task_skill || (arms.compare && slot.arm == Arm::With),
         shelf: arms.compare && slot.arm == Arm::Without,
+        mcp_meta: arms.meta(slot.arm),
     };
     let result = trials.run(spec).await;
     if result.stale {
@@ -993,6 +1004,8 @@ fn prepare(
         metaskill_arms(stores, run, dir, now)?
     } else if run.subject == MODES {
         modes_arms(stores, run, dir)?
+    } else if run.subject == LESSON {
+        lesson_arms(run, dir)?
     } else {
         build_arms(stores, run, dir)?
     };
@@ -1087,6 +1100,32 @@ fn modes_arms(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Arms, 
     });
     made.map_err(|error| {
         tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of a comparison of the modes do not build");
+        "its skills folders could not be made"
+    })
+}
+
+/// The two arms of the lesson run `run`, or the note of an unmeasured run
+/// (ADR `lessons-prove-their-gain`). Both arms are the folder as it is.
+/// Each carries the `_meta` fields that zerg gave for it, checked again,
+/// since the store holds them as text.
+fn lesson_arms(run: &EvalRun, dir: &Path) -> Result<Arms, &'static str> {
+    let Some(meta) = &run.trial_meta else {
+        return Err("it has no meta fields for its arms");
+    };
+    let checked = |fields: &std::collections::BTreeMap<String, String>| {
+        McpMeta::new(fields.clone()).map_err(|error| {
+            tracing::warn!(%error, run = run.id, "a meta field of a lesson run is refused");
+            "a meta field of its arms is refused"
+        })
+    };
+    let with = checked(&meta.with)?;
+    let without = checked(&meta.without)?;
+    let made = Arms::copies(dir).map(|mut arms| {
+        arms.meta = Some((with, without));
+        arms
+    });
+    made.map_err(|error| {
+        tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of a lesson run do not build");
         "its skills folders could not be made"
     })
 }
@@ -1238,6 +1277,9 @@ struct Arms {
     /// The digest of what the `with` arm measures, when it is not a skill:
     /// the edited metaskill.
     text: Option<String>,
+    /// The `_meta` fields of the `with` and the `without` trials of a
+    /// lesson run.
+    meta: Option<(McpMeta, McpMeta)>,
 }
 
 impl Arms {
@@ -1251,6 +1293,7 @@ impl Arms {
             task_skill: false,
             compare: false,
             text: None,
+            meta: None,
         };
         copy_dir(dir, &arms.with)?;
         copy_dir(dir, &arms.without)?;
@@ -1297,6 +1340,14 @@ impl Arms {
         self.text
             .clone()
             .unwrap_or_else(|| measured_text(&self.with, name))
+    }
+
+    /// The `_meta` fields of the trials of `arm`, if they carry any.
+    fn meta(&self, arm: Arm) -> Option<&McpMeta> {
+        self.meta.as_ref().map(|(with, without)| match arm {
+            Arm::With => with,
+            Arm::Without => without,
+        })
     }
 
     fn dir(&self, arm: Arm) -> &Path {
@@ -1420,6 +1471,10 @@ impl Process {
             anyhow::bail!("this build has no prompt optimizer, so it cannot run an overlay trial");
         }
         command.args(mode_flag(&spec));
+        // The `=` form keeps a field that starts with `-` one value.
+        for pair in spec.mcp_meta.map(McpMeta::pairs).unwrap_or_default() {
+            command.arg(format!("--mcp-meta={pair}"));
+        }
         command
             .arg("--trial")
             .arg("--skills-dir")

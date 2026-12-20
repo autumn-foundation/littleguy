@@ -15,6 +15,8 @@
 //! [`Piece`] line for each piece of text while the model writes, then the
 //! response line (issue #67).
 
+use std::collections::BTreeMap;
+
 use littleguy_core::MessageId;
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
@@ -637,6 +639,44 @@ pub enum Request {
     /// comparison that is open already is not queued again. Answers with
     /// the skills listing. Only the owner may.
     CompareSkillModes,
+    /// Run evals of the lesson draft `lesson` of zerg (ADR
+    /// `lessons-prove-their-gain`). The trials of both arms read the same
+    /// skills. Each MCP call of a `with` trial carries `with_meta` in its
+    /// `_meta`, and each of a `without` trial `without_meta`. The gateway
+    /// of zerg serves the lesson by them. lg never reads them. A new run
+    /// of a lesson supersedes its open run. Answers with
+    /// [`Response::LessonEvals`]. Only the owner may.
+    RunLessonEvals {
+        /// zerg's key of the lesson draft: 1 to 64 bytes of `[a-z0-9-]`.
+        lesson: String,
+        /// What the agent did before the lesson, and what changes with it.
+        null_hypothesis: String,
+        /// The eval cases, as `propose_skill` takes them.
+        evals: Vec<littleguy_core::skill_gate::EvalCase>,
+        /// The `_meta` fields of each MCP `tools/call` of a `with` trial.
+        #[serde(default)]
+        with_meta: BTreeMap<String, String>,
+        /// The `_meta` fields of each MCP `tools/call` of a `without` trial.
+        #[serde(default)]
+        without_meta: BTreeMap<String, String>,
+        /// Why, for the log.
+        reason: String,
+    },
+    /// The eval runs of the lesson draft `lesson` of zerg, newest first
+    /// (ADR `lessons-prove-their-gain`). It changes nothing. Answers with
+    /// [`Response::LessonEvals`]. Only the owner may.
+    LessonEvals {
+        /// zerg's key of the lesson draft.
+        lesson: String,
+    },
+    /// Supersede the open eval run of the lesson draft `lesson` of zerg
+    /// (ADR `lessons-prove-their-gain`). Answers with
+    /// [`Response::LessonEvals`] after the change. A lesson with no run
+    /// answers with no runs. Only the owner may.
+    CancelLessonEvals {
+        /// zerg's key of the lesson draft.
+        lesson: String,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -947,7 +987,7 @@ pub struct PromptEstimate {
 pub struct EvalRunEntry {
     /// Its number.
     pub id: i64,
-    /// `draft` or `skill`.
+    /// `draft`, `skill`, `modes`, `metaskill` or `lesson`.
     pub subject: String,
     /// The draft, for a run of a draft.
     #[serde(default)]
@@ -2710,6 +2750,13 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metaskill: Option<Box<MetaskillEntry>>,
     },
+    /// The eval runs of one lesson draft of zerg, newest first, with
+    /// their cases and trials (ADR `lessons-prove-their-gain`). Each has
+    /// the subject `lesson` and the name `lesson:<key>`.
+    LessonEvals {
+        /// The runs, superseded ones too.
+        runs: Vec<EvalRunEntry>,
+    },
     /// The metaskill of the agent.
     Metaskill {
         /// The text, and whether it is the one that lg ships.
@@ -3171,6 +3218,88 @@ mod tests {
             assert_eq!(serde_json::to_value(&request).unwrap(), shape);
             assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
         }
+    }
+
+    /// ADR `lessons-prove-their-gain`: zerg mirrors these shapes.
+    #[test]
+    fn the_lesson_eval_requests_and_answer_have_their_shape() {
+        let run = Request::RunLessonEvals {
+            lesson: String::from("register-libraries-first"),
+            null_hypothesis: String::from("I placed parts first."),
+            evals: vec![littleguy_core::skill_gate::EvalCase {
+                task: String::from("Place a part."),
+                checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
+                    "placed",
+                ))],
+            }],
+            with_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("w"))]),
+            without_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("o"))]),
+            reason: String::from("draft 3"),
+        };
+        for (request, shape) in [
+            (
+                run,
+                serde_json::json!({
+                    "kind": "run_lesson_evals",
+                    "lesson": "register-libraries-first",
+                    "null_hypothesis": "I placed parts first.",
+                    "evals": [{"task": "Place a part.", "checks": [{"contains": "placed"}]}],
+                    "with_meta": {"zerg.dev/arm": "w"},
+                    "without_meta": {"zerg.dev/arm": "o"},
+                    "reason": "draft 3",
+                }),
+            ),
+            (
+                Request::LessonEvals {
+                    lesson: String::from("l"),
+                },
+                serde_json::json!({"kind": "lesson_evals", "lesson": "l"}),
+            ),
+            (
+                Request::CancelLessonEvals {
+                    lesson: String::from("l"),
+                },
+                serde_json::json!({"kind": "cancel_lesson_evals", "lesson": "l"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), shape);
+            assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
+        }
+        // An arm with no meta may leave its map out.
+        let sparse = serde_json::json!({
+            "kind": "run_lesson_evals", "lesson": "l", "null_hypothesis": "h",
+            "evals": [], "with_meta": {"a": "b"}, "reason": "r",
+        });
+        assert!(matches!(
+            serde_json::from_value::<Request>(sparse).unwrap(),
+            Request::RunLessonEvals { without_meta, .. } if without_meta.is_empty()
+        ));
+        let answer = Response::LessonEvals {
+            runs: vec![EvalRunEntry {
+                id: 7,
+                subject: String::from("lesson"),
+                draft: None,
+                name: String::from("lesson:l"),
+                reason: String::from("draft 3"),
+                state: String::from("queued"),
+                trials: 0,
+                margin: 0,
+                with_mean: None,
+                without_mean: None,
+                note: None,
+                created_ms: 1,
+                finished_ms: None,
+                evals: Vec::new(),
+                draft_status: None,
+                keeps_apart_as: None,
+                cases: Vec::new(),
+            }],
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(wire["kind"], "lesson_evals");
+        assert_eq!(wire["runs"][0]["subject"], "lesson");
+        assert_eq!(wire["runs"][0]["name"], "lesson:l");
+        assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
     }
 
     #[test]

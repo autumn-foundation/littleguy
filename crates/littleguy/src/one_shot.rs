@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{AgentState, AgentStop};
 use littleguy_core::Config;
+use littleguy_core::mcp_meta::McpMeta;
 
 use crate::paths::Env;
 use crate::protocol::{Request, Response};
@@ -90,6 +91,35 @@ pub struct RunArgs {
     #[cfg(feature = "prompt-optimizer")]
     #[arg(long)]
     pub overlay: Option<PathBuf>,
+    /// Add `KEY=VALUE` to the `_meta` of each MCP tool call of the task,
+    /// beside the trace context. It repeats. A trial of a lesson draft of
+    /// zerg uses it, and the gateway of zerg reads it (ADR
+    /// `lessons-prove-their-gain`). It needs `--trial`. A key of the trace
+    /// context, such as `traceparent`, is refused.
+    #[arg(
+        long = "mcp-meta",
+        value_name = "KEY=VALUE",
+        requires = "trial",
+        value_parser = meta_pair
+    )]
+    pub mcp_meta: Vec<String>,
+}
+
+/// Checks one `--mcp-meta` field, so a bad one fails the parse.
+fn meta_pair(text: &str) -> Result<String, String> {
+    McpMeta::from_pairs([text])
+        .map(|_| text.to_owned())
+        .map_err(|error| error.to_string())
+}
+
+/// The fields of each `--mcp-meta` of `args`.
+///
+/// # Errors
+///
+/// Returns an error when a key comes twice, or a field is refused.
+fn mcp_meta_of(args: &RunArgs) -> Result<McpMeta> {
+    McpMeta::from_pairs(args.mcp_meta.iter().map(String::as_str))
+        .map_err(|error| anyhow::anyhow!("--mcp-meta: {error}"))
 }
 
 /// Runs one task. Returns whether the op ended with an answer.
@@ -112,6 +142,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let task = task_text(&args.task, std::io::stdin().lock())?;
     // A bad id fails the start, not the op.
     let key = client::message_key(args.message_id.clone())?;
+    let mcp_meta = mcp_meta_of(&args)?;
     // `apply_flags` runs after `run_config`. So a relative `--skills-dir`
     // starts at the working folder.
     let RunConfig { mut config, folder } = run_config(
@@ -136,7 +167,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args), overlay.as_deref()) => opened,
+        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args, mcp_meta), overlay.as_deref()) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -258,25 +289,29 @@ fn apply_flags(config: &mut Config, args: &RunArgs) {
     }
 }
 
-/// The trial mode of `args`.
-const fn trial_of(args: &RunArgs) -> Trial {
+/// The trial mode of `args`, whose MCP calls carry `mcp_meta`.
+const fn trial_of(args: &RunArgs, mcp_meta: McpMeta) -> Trial {
     Trial {
         held: args.trial,
         #[cfg(feature = "skills")]
         task_skill: args.task_skill,
         #[cfg(not(feature = "skills"))]
         task_skill: false,
+        mcp_meta,
     }
 }
 
 /// How a task runs as an eval trial.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Trial {
     /// Every run may only read (ADR `a-skill-proves-its-gain`).
     pub held: bool,
     /// Each op gets a task skill from the metaskill of the skills folder,
     /// with no gate to ask (ADR `a-metaskill-writes-the-skill`).
     pub task_skill: bool,
+    /// The `_meta` fields of each MCP call (ADR
+    /// `lessons-prove-their-gain`).
+    pub mcp_meta: McpMeta,
 }
 
 /// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
@@ -304,7 +339,7 @@ pub async fn open(
         not(feature = "skills"),
         expect(unused_mut, reason = "only skills sets a field")
     )]
-    let mut extras = crate::shared_extras(config, serve, db, &keys, None).await?;
+    let mut extras = crate::shared_extras(config, serve, db, &keys, None, &trial.mcp_meta).await?;
     #[cfg(feature = "skills")]
     {
         extras.task_always = trial.task_skill;

@@ -10,14 +10,23 @@
 //! queues a run with the subject `skill`. Its verdict marks the skill and
 //! never retires it: an accepted skill is the owner's.
 //!
+//! A lesson draft of zerg queues a run with the subject `lesson` (ADR
+//! `lessons-prove-their-gain`). Both of its arms read the same skills, and
+//! each trial passes the `_meta` fields of its arm to the MCP calls. The
+//! gateway of zerg serves the lesson by them. The run keeps the fields of
+//! both arms in `trial_meta`, so a run that pauses goes on with them.
+//!
 //! The run states are `queued`, `running`, `gain`, `no_gain`,
 //! `unmeasured`, `off` and `superseded`. A run is `off` when the owner
 //! turned the evals off: its draft waits as before ADR
 //! `a-skill-proves-its-gain`, and the council may decide it. A revision or a close of a draft
 //! supersedes its open run, so a late trial of old text never counts.
 
+use std::collections::BTreeMap;
+
 use autumn_harvest_agent::AgentError;
 use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
 
 use super::{Failure, SqliteStores};
 
@@ -45,6 +54,54 @@ pub const MODES_NAME: &str = "modes:compare";
 
 /// The reason of a run of [`MODES`]: the owner asked for it.
 pub const OWNER_ASKED: &str = "the owner asked";
+
+/// The run of a lesson draft of zerg (ADR `lessons-prove-their-gain`).
+pub const LESSON: &str = "lesson";
+
+/// The name of each run of a [`LESSON`] is this prefix and the key of the
+/// lesson. A skill name has no colon, so no skill shares it.
+pub const LESSON_PREFIX: &str = "lesson:";
+
+/// The run name of the lesson `key`.
+#[must_use]
+pub fn lesson_name(key: &str) -> String {
+    format!("{LESSON_PREFIX}{key}")
+}
+
+/// What the two arms of a lesson run carry, kept with the run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialMeta {
+    /// What the agent did before the lesson, and what changes with it.
+    pub null_hypothesis: String,
+    /// The `_meta` fields of each MCP call of a `with` trial.
+    pub with: BTreeMap<String, String>,
+    /// The `_meta` fields of each MCP call of a `without` trial.
+    pub without: BTreeMap<String, String>,
+}
+
+impl TrialMeta {
+    /// The fields of `arm`.
+    #[must_use]
+    pub const fn of(&self, arm: Arm) -> &BTreeMap<String, String> {
+        match arm {
+            Arm::With => &self.with,
+            Arm::Without => &self.without,
+        }
+    }
+}
+
+/// A lesson run to queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewLessonRun<'a> {
+    /// The key of the lesson draft in zerg.
+    pub key: &'a str,
+    /// Why, for the log.
+    pub reason: &'a str,
+    /// The eval cases, as JSON.
+    pub evals: &'a str,
+    /// What the arms carry.
+    pub meta: &'a TrialMeta,
+}
 
 /// One eval run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +143,8 @@ pub struct EvalRun {
     pub keeps_apart_as: Option<String>,
     /// The model that its trials measured, once it ended with a verdict.
     pub model: Option<String>,
+    /// What the arms of a lesson run carry. Other runs have none.
+    pub trial_meta: Option<TrialMeta>,
 }
 
 impl EvalRun {
@@ -213,7 +272,7 @@ const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trial
                             WHERE d.id = skill_eval_runs.draft), \
                            (SELECT NULLIF(d.proposed_name, '') FROM skill_drafts d \
                             WHERE d.id = skill_eval_runs.draft AND d.variant_of <> ''), \
-                           model";
+                           model, trial_meta";
 
 /// The id of the newest run of each skill that keeps evals. A skill with
 /// no run of its own counts the run of its accepted draft. One run per
@@ -246,6 +305,13 @@ const STANDING_EDITS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
      AND r.name IN (SELECT 'metaskill:' || id FROM metaskill_edits) \
      GROUP BY r.name";
 
+/// The ids of the newest run of each lesson that the log keeps (ADR
+/// `lessons-prove-their-gain`). zerg reads its verdict before the owner
+/// accepts the lesson.
+const STANDING_LESSONS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
+     WHERE r.state <> 'superseded' AND r.subject = 'lesson' \
+     GROUP BY r.name";
+
 fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
     Ok(EvalRun {
         id: row.get(0)?,
@@ -265,6 +331,11 @@ fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
         draft_status: row.get(14)?,
         keeps_apart_as: row.get(15)?,
         model: row.get(16)?,
+        // The store writes this JSON itself. A text that does not read
+        // leaves a lesson run with no fields, and the run says so.
+        trial_meta: row
+            .get::<_, Option<String>>(17)?
+            .and_then(|text| serde_json::from_str(&text).ok()),
     })
 }
 
@@ -306,6 +377,17 @@ fn queue_draft_run_for(
         params![DRAFT, draft, name, reason, evals, now_ms],
     )?;
     Ok(())
+}
+
+/// Supersedes the open runs of the lesson run name `name`. Returns how
+/// many.
+fn supersede_lesson_runs(tx: &Transaction<'_>, name: &str, now_ms: i64) -> Result<u32, Failure> {
+    let ended = tx.execute(
+        "UPDATE skill_eval_runs SET state = 'superseded', finished_ms = ?3 \
+         WHERE subject = ?1 AND name = ?2 AND state IN ('queued', 'running')",
+        params![LESSON, name, now_ms],
+    )?;
+    Ok(u32::try_from(ended).unwrap_or(u32::MAX))
 }
 
 fn count(n: u64) -> i64 {
@@ -405,8 +487,9 @@ impl SqliteStores {
                  AND EXISTS (SELECT 1 FROM skill_trials t WHERE t.run = skill_eval_runs.id)";
             let restarted = tx.execute(
                 &format!(
-                    "INSERT INTO skill_eval_runs (subject, draft, name, reason, evals, created_ms) \
-                     SELECT subject, draft, name, ?1, evals, ?2 FROM skill_eval_runs \
+                    "INSERT INTO skill_eval_runs \
+                     (subject, draft, name, reason, evals, created_ms, trial_meta) \
+                     SELECT subject, draft, name, ?1, evals, ?2, trial_meta FROM skill_eval_runs \
                      WHERE {open} ORDER BY id"
                 ),
                 params![reason, now_ms],
@@ -474,6 +557,56 @@ impl SqliteStores {
                     run_of,
                 )
                 .optional()?)
+        })
+    }
+
+    /// Queues a run of the lesson `run.key` (ADR `lessons-prove-their-gain`),
+    /// and supersedes its open run. Returns the new run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn queue_lesson_run(&self, run: NewLessonRun<'_>, now_ms: i64) -> Result<i64, AgentError> {
+        let name = lesson_name(run.key);
+        self.write(|tx| {
+            let meta = super::encode(run.meta)?;
+            supersede_lesson_runs(tx, &name, now_ms)?;
+            tx.execute(
+                "INSERT INTO skill_eval_runs \
+                 (subject, name, reason, evals, created_ms, trial_meta) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![LESSON, name, run.reason, run.evals, now_ms, meta],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+    }
+
+    /// Supersedes the open run of the lesson `key`. Returns how many runs
+    /// it ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn cancel_lesson_runs(&self, key: &str, now_ms: i64) -> Result<u32, AgentError> {
+        let name = lesson_name(key);
+        self.write(|tx| supersede_lesson_runs(tx, &name, now_ms))
+    }
+
+    /// The runs of the lesson `key`, newest first, the superseded ones
+    /// too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn lesson_runs(&self, key: &str) -> Result<Vec<EvalRun>, AgentError> {
+        let name = lesson_name(key);
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM skill_eval_runs WHERE subject = ?1 AND name = ?2 \
+                 ORDER BY id DESC"
+            ))?;
+            let rows = statement.query_map(params![LESSON, name], run_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -556,8 +689,10 @@ impl SqliteStores {
                 return Ok(true);
             }
             tx.execute(
-                "INSERT INTO skill_eval_runs (subject, draft, name, reason, evals, created_ms) \
-                 SELECT subject, draft, name, ?2, evals, ?3 FROM skill_eval_runs WHERE id = ?1",
+                "INSERT INTO skill_eval_runs \
+                 (subject, draft, name, reason, evals, created_ms, trial_meta) \
+                 SELECT subject, draft, name, ?2, evals, ?3, trial_meta FROM skill_eval_runs \
+                 WHERE id = ?1",
                 params![id, reason, now_ms],
             )?;
             tx.execute(
@@ -772,7 +907,8 @@ impl SqliteStores {
                 let old = format!(
                     "SELECT id FROM skill_eval_runs WHERE id <= ?1 AND finished_ms IS NOT NULL \
                      AND id NOT IN ({STANDING_RUNS}) AND id NOT IN ({KEPT_RUNS}) \
-                     AND id NOT IN ({STANDING_EDITS}) AND id NOT IN ({STANDING_MODES})"
+                     AND id NOT IN ({STANDING_EDITS}) AND id NOT IN ({STANDING_MODES}) \
+                     AND id NOT IN ({STANDING_LESSONS})"
                 );
                 tx.execute(
                     &format!(
@@ -1089,6 +1225,169 @@ mod tests {
             without_mean: Some(500),
             note: None,
         }
+    }
+
+    fn lesson_meta() -> TrialMeta {
+        TrialMeta {
+            null_hypothesis: String::from("I registered the library after the first part."),
+            with: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("w.sig"))]),
+            without: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("o.sig"))]),
+        }
+    }
+
+    fn lesson<'a>(key: &'a str, meta: &'a TrialMeta) -> NewLessonRun<'a> {
+        NewLessonRun {
+            key,
+            reason: "zerg asked",
+            evals: CASES,
+            meta,
+        }
+    }
+
+    /// ADR `lessons-prove-their-gain`: a lesson run keeps its metas, a new
+    /// run of the same lesson supersedes the open one, and a cancel ends it.
+    #[test]
+    fn a_lesson_run_keeps_its_metas_and_a_new_one_supersedes_it() {
+        let meta = lesson_meta();
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let first = stores
+            .queue_lesson_run(lesson("register-first", &meta), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert_eq!(run.id, first);
+        assert_eq!(run.subject, LESSON);
+        assert_eq!(run.name, "lesson:register-first");
+        assert_eq!(run.draft, None);
+        assert_eq!(run.reason, "zerg asked");
+        assert_eq!(run.evals, CASES);
+        assert_eq!(run.trial_meta.as_ref(), Some(&meta));
+        assert_eq!(
+            run.trial_meta.as_ref().unwrap().of(Arm::With)["zerg.dev/arm"],
+            "w.sig"
+        );
+        // Another lesson does not touch it.
+        let other = stores.queue_lesson_run(lesson("other", &meta), 11).unwrap();
+        let second = stores
+            .queue_lesson_run(lesson("register-first", &meta), 12)
+            .unwrap();
+        let runs = stores.lesson_runs("register-first").unwrap();
+        assert_eq!(
+            runs.iter()
+                .map(|run| (run.id, run.state.as_str()))
+                .collect::<Vec<_>>(),
+            [(second, "queued"), (first, "superseded")]
+        );
+        assert_eq!(stores.lesson_runs("other").unwrap()[0].id, other);
+        assert_eq!(stores.cancel_lesson_runs("register-first", 13).unwrap(), 1);
+        assert_eq!(stores.cancel_lesson_runs("register-first", 14).unwrap(), 0);
+        assert_eq!(
+            stores.lesson_runs("register-first").unwrap()[0].state,
+            "superseded"
+        );
+        assert_eq!(stores.lesson_runs("nobody").unwrap(), []);
+        assert_eq!(stores.next_eval_run().unwrap().unwrap().id, other);
+    }
+
+    /// ADR `lessons-prove-their-gain`: a lesson run that starts again, on a
+    /// new model or a new basis, keeps the metas of its arms.
+    #[test]
+    fn a_restarted_lesson_run_keeps_its_metas() {
+        let meta = lesson_meta();
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores.queue_lesson_run(lesson("l", &meta), 10).unwrap();
+        assert!(stores.start_eval_run(id, 5, 200).unwrap());
+        stores
+            .record_skill_trial(id, &trial(0, Arm::With, 1000, 11), &[])
+            .unwrap();
+        assert_eq!(
+            stores.restart_open_eval_runs("model changed", 12).unwrap(),
+            1
+        );
+        let restarted = stores.next_eval_run().unwrap().unwrap();
+        assert_ne!(restarted.id, id);
+        assert_eq!(restarted.trial_meta.as_ref(), Some(&meta));
+        assert!(stores.start_eval_run(restarted.id, 5, 200).unwrap());
+        assert!(
+            stores
+                .pin_eval_run_basis(restarted.id, "a", "basis", 13)
+                .unwrap()
+        );
+        stores
+            .record_skill_trial(restarted.id, &trial(0, Arm::With, 1000, 14), &[])
+            .unwrap();
+        assert!(
+            !stores
+                .pin_eval_run_basis(restarted.id, "b", "basis", 15)
+                .unwrap()
+        );
+        let fresh = stores.next_eval_run().unwrap().unwrap();
+        assert_eq!(fresh.reason, "basis");
+        assert_eq!(fresh.trial_meta.as_ref(), Some(&meta));
+        // A pause and a requeue keep the run itself.
+        assert!(stores.start_eval_run(fresh.id, 5, 200).unwrap());
+        assert!(stores.pause_eval_run(fresh.id, "cap").unwrap());
+        assert_eq!(
+            stores
+                .eval_run(fresh.id)
+                .unwrap()
+                .unwrap()
+                .trial_meta
+                .as_ref(),
+            Some(&meta)
+        );
+    }
+
+    /// ADR `lessons-prove-their-gain`: the newest verdict of each lesson
+    /// stays past the bound of the log.
+    #[test]
+    fn the_newest_lesson_run_stays_past_the_log_bound() {
+        let meta = lesson_meta();
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores.queue_lesson_run(lesson("kept", &meta), 1).unwrap();
+        assert!(stores.start_eval_run(id, 5, 50).unwrap());
+        assert!(stores.finish_eval_run(id, gain(), 2).unwrap());
+        for at in 0..=MAX_LOGGED_RUNS {
+            let (next, _) = stores.queue_mode_comparison(CASES, 10 + at).unwrap();
+            assert!(stores.skip_eval_run(next, 10 + at).unwrap());
+        }
+        let (last, _) = stores.queue_mode_comparison(CASES, 9_000).unwrap();
+        assert!(stores.start_eval_run(last, 5, 50).unwrap());
+        assert!(stores.finish_eval_run(last, gain(), 9_001).unwrap());
+        assert_eq!(stores.lesson_runs("kept").unwrap()[0].id, id);
+    }
+
+    /// Version 35: a file of version 34 gains the column of the lesson
+    /// metas, and its old runs have none.
+    #[test]
+    fn a_version_34_file_gains_the_lesson_metas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE skill_eval_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT NOT NULL,
+                    draft INTEGER, name TEXT NOT NULL, reason TEXT NOT NULL,
+                    evals TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',
+                    trials INTEGER NOT NULL DEFAULT 0, margin INTEGER NOT NULL DEFAULT 0,
+                    with_mean INTEGER, without_mean INTEGER, note TEXT,
+                    created_ms INTEGER NOT NULL, finished_ms INTEGER, basis TEXT,
+                    model TEXT, text_digest TEXT
+                );
+                INSERT INTO skill_eval_runs (subject, name, reason, evals, created_ms)
+                    VALUES ('skill', 'deploy', 'owner', '[]', 1);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 34).unwrap();
+        }
+        let meta = lesson_meta();
+        let stores = SqliteStores::open(&path).unwrap();
+        assert_eq!(stores.next_eval_run().unwrap().unwrap().trial_meta, None);
+        let id = stores.queue_lesson_run(lesson("l", &meta), 2).unwrap();
+        assert_eq!(
+            stores.eval_run(id).unwrap().unwrap().trial_meta.as_ref(),
+            Some(&meta)
+        );
     }
 
     /// ADR `a-metaskill-writes-the-skill`, step 4: one comparison is open

@@ -239,7 +239,8 @@ CREATE TABLE IF NOT EXISTS skill_eval_runs (
     finished_ms  INTEGER,
     basis        TEXT,
     model        TEXT,
-    text_digest  TEXT
+    text_digest  TEXT,
+    trial_meta   TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1570,6 +1571,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("approvals", "notice", "TEXT"),
     ("approvals", "execution", "TEXT"),
     ("approvals", "truncated", "INTEGER NOT NULL DEFAULT 0"),
+    // Version 35 (ADR `lessons-prove-their-gain`): the null hypothesis
+    // and the `_meta` fields of each arm of a lesson run, as JSON.
+    ("skill_eval_runs", "trial_meta", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

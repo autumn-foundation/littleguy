@@ -2136,6 +2136,16 @@ impl Daemon {
             | Request::SetMetaskill { .. }
             | Request::DecideMetaskillEdit { .. }
             | Request::CompareSkillModes) => Box::pin(self.skills_request(request)).await,
+            #[cfg(feature = "skills")]
+            request @ (Request::RunLessonEvals { .. }
+            | Request::LessonEvals { .. }
+            | Request::CancelLessonEvals { .. }) => self.lessons_request(request),
+            #[cfg(not(feature = "skills"))]
+            Request::RunLessonEvals { .. }
+            | Request::LessonEvals { .. }
+            | Request::CancelLessonEvals { .. } => Ok(Response::Error {
+                message: crate::features::missing("lesson evals", "skills"),
+            }),
             request @ (Request::MutantRuns { .. } | Request::OpenMutantBranch { .. }) => {
                 #[cfg(feature = "mutants")]
                 let response = self.mutants_request(request).await;
@@ -5498,6 +5508,8 @@ mod one_shot;
 #[cfg(feature = "skills")]
 mod task_skills;
 pub use reads::Reads;
+#[cfg(feature = "skills")]
+mod lessons;
 mod mutants;
 mod patches;
 #[cfg(feature = "plans")]

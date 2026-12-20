@@ -389,9 +389,10 @@ patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # pushes through the git proxy of zerg, the model reads and edits the files,
 # pushes `lg/<agent>/` branches and opens draft PRs (ADR
 # `coding-in-a-project`). It reads, opens, comments on and triages the
-# issues of each project (ADR `an-agent-files-issues`). Needs `patches`
-# for its edit kernel.
-projects = ["patches"]
+# issues of each project (ADR `an-agent-files-issues`). `no_change_needed`
+# ends the work on a subject that needs no change, with evidence that git
+# checks (ADR `no-change-is-a-pass`). Needs `patches` for its edit kernel.
+projects = ["patches", "littleguy-stores/verdicts"]
 # `[projects.mutants]`: a pushed branch that changes tests runs the mutant
 # gate, and `open_pr` waits for its verdict (ADR `a-test-proves-its-kills`).
 # The runner runs `cargo mutants` on the `host` backend. Needs `projects`.

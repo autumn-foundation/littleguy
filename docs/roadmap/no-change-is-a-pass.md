@@ -1,5 +1,6 @@
 ---
-status: idea
+status: done
+pr: 526
 ---
 
 No change is a pass: `no_change_needed`, an `Internal` project tool that

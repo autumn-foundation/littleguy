@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-19. It waits for Mark. Mark asked for it after the
+Accepted, 2026-12-19, and built. Mark asked for it after the
 `@factory` research digest, Round 62 (Pillar 64). It amends ADR
 `coding-in-a-project` and ADR `an-agent-files-issues`. zerg needs no
 change to allow the tool (see "The tick rule").
@@ -136,9 +136,12 @@ a model to do it.
 
 - A `commit` must exist in the git folder of the project and be an
   ancestor of the base branch (`git merge-base --is-ancestor`).
-- A `path` must exist in the checkout at its HEAD, and a `line` must not
-  pass its end. The path rules of `project_read` apply: no `.git`, no
-  link, no path outside the checkout.
+- A `path` must be a file in the tree of HEAD, read from the git folder
+  (`git ls-tree`), so a project Sprite checks the same way. A `line`
+  must not pass its end. A folder checks only with no line. A link, a
+  submodule and a line of a file over 4 MiB stay `unchecked`. The path
+  rules of `project_read` apply: no `.git`, no `..`, no path outside the
+  checkout.
 - An `issue` or a `pull` is kept as `unchecked`. A check would need a
   call through the `/sm` proxy of zerg, and this tool makes none.
 - A call with no checked handle is refused: "name a commit or a file
@@ -147,8 +150,11 @@ a model to do it.
 - The daemon adds the HEAD commit of the checkout to the record. The
   model does not supply it.
 
-The check is a pure kernel in `littleguy-core` (`verdict_check`) over
-the input and the answers of git, so a property test can drive it.
+The kernel `littleguy_core::no_change` reads the input (`parse`) and
+decides from the counts alone (`decide`), so a property test can drive
+it. `formal/verus/src/no_change.rs` proves that `decide` concludes
+exactly when nothing remains, the call names one to eight handles, and
+at least one of them checked.
 
 ### The record
 
@@ -156,18 +162,21 @@ the input and the answers of git, so a property test can drive it.
   project, the subject, the reason, each handle with `checked` or
   `unchecked`, the HEAD commit, the summary, the run id and the time.
   The daemon takes control characters out of the summary and clips it.
-- **The tick log names it.** A tick that made a verdict reads, for
-  example, `ran; concluded: no change needed (already_fixed) for issue
-  412 in egregore` (ADR 0028). The `concluded` word marks a success, so a
+- **The tick log names it.** A tick that made a verdict adds, for
+  example, `concluded: no change needed (already_fixed) for issue 412 in
+  egregore` to its row (ADR 0028). A verdict that the run took back is
+  left out. The `concluded` word marks a success, so a
   run that declined with evidence no longer reads like a run that gave
   up.
-- **`run_log` gains the view `verdicts`.** It lists the newest verdicts
-  with their handles. It joins the `run_log` family (ReadOnly,
+- **`run_log` gains the view `verdicts`** when the daemon has
+  `[projects]`. It lists the newest verdicts with their handles. It joins the `run_log` family (ReadOnly,
   untrusted), so no new read tool. The summary can repeat issue text, so
   the view keeps the `untrusted_input` label.
-- **`project_status` shows the last verdict** of each subject that the
-  status names, beside the mutant verdict of ADR
-  `a-test-proves-its-kills`.
+- **`project_status` shows the newest verdicts** of a project that it
+  names, at most five, as `no_change_verdicts`, beside the mutant
+  verdict of ADR `a-test-proves-its-kills`.
+- **The tool needs the store.** A daemon that cannot open `lg.db` does
+  not offer `no_change_needed`.
 
 ### What the verdict does not do
 
@@ -177,8 +186,9 @@ the input and the answers of git, so a property test can drive it.
   verdict can supply the comment. One tool per effect keeps a verdict
   from writing to GitHub.
 - **It refuses no later change.** A run may still edit and push after a
-  verdict on the same subject. The record then holds both, and the
-  `verdicts` view marks such a verdict `superseded`. A refusal would
+  verdict. A push of the same run in the same project marks each of its
+  verdicts there `superseded`. A push names no subject, so the mark
+  goes by run and project. A refusal would
   trap an agent that found the remaining part late.
 - **It is not memory.** ADR `outside-text-is-held-apart` holds a write
   to the `memory` or `user` block after outside text. A verdict writes
@@ -251,13 +261,14 @@ Each test fails before the code exists.
   `unchecked`. A call with no other handle is refused.
 - On a tick in a project with `unattended = false`, the tick rule allows
   `no_change_needed` and still refuses `project_edit`.
-- The hold of memory writes after outside text does not hold the call.
+- The tool writes the verdict store, never the memory store that the
+  hold of outside text wraps, and the tick rule allows the call.
 - A tick row after a verdict reads `concluded: no change needed …`.
-- `run_log view=verdicts` lists the row with the `untrusted_input`
-  label, and marks it `superseded` after a `propose_branch` on the same
-  subject in the same run.
+- `run_log view=verdicts` lists the row, and `project_status` shows it.
+  A `propose_branch` of the same run in the same project marks it
+  `superseded`.
 - The description of the tool states its rule and names `remaining`.
-- A property test of `verdict_check`: no input with a non-empty
+- A property test of `decide`: no input with a non-empty
   `remaining`, or with no checked handle, is ever accepted.
 
 ## Consequences

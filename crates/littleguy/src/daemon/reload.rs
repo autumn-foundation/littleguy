@@ -251,6 +251,14 @@ pub(super) struct Assembled {
     pub(super) refine: Option<Arc<crate::refine::Refine>>,
 }
 
+/// Whether `run_log` opens the memory store: for the tick log and the
+/// fetch counts with memory or plans on, and for the verdicts of projects
+/// (ADR `no-change-is-a-pass`), which keep them even with both off.
+#[cfg(feature = "self-debug")]
+const fn run_log_opens_store(config: &Config) -> bool {
+    config.memory.enabled || config.tools.plans || config.projects.is_some()
+}
+
 impl Kit {
     /// The search of the owner's `recall` request (ADR 0061): the store
     /// and the refresh of the tool. `None` while memory is off, or before
@@ -565,10 +573,13 @@ impl Kit {
         }
         // The run log reads the runtime database. Its views of the tick log
         // and the fetch counts read the memory store (ADRs 0025 and 0063),
-        // which a daemon with memory and plans off does not open.
+        // which a daemon with memory and plans off does not open. Projects
+        // open it for their verdicts (ADR `no-change-is-a-pass`), so the
+        // view of the verdicts opens it too.
         #[cfg(feature = "self-debug")]
         if config.tools.runs {
-            let memory = if config.memory.enabled || config.tools.plans {
+            let verdicts = config.projects.is_some();
+            let memory = if run_log_opens_store(config) {
                 Some(self.stores()?)
             } else {
                 None
@@ -578,6 +589,7 @@ impl Kit {
                 &self.runtime,
                 memory.as_ref(),
                 fetches,
+                verdicts,
             ));
         }
         // Notes are memory, and the file switch covers them too. A daemon
@@ -714,13 +726,6 @@ impl Kit {
 
     /// The project tools of `config`, as [`Self::projects_of`] keeps them.
     #[cfg(feature = "projects")]
-    #[cfg_attr(
-        not(feature = "mutants"),
-        expect(
-            clippy::needless_pass_by_ref_mut,
-            reason = "a build with the mutant gate writes the kit"
-        )
-    )]
     fn projects_built(&mut self, config: &Config) -> Option<Arc<crate::projects::Projects>> {
         #[cfg(feature = "mutants")]
         {
@@ -753,6 +758,15 @@ impl Kit {
         // of its project (the route kernel of each tool).
         let projects =
             projects.map(|projects| projects.with_attended(Arc::clone(&self.presence.attended)));
+        // `no_change_needed` keeps its verdicts in the store (ADR
+        // `no-change-is-a-pass`). Without the store, the tool is not offered.
+        let projects = projects.map(|projects| match self.stores() {
+            Ok(stores) => projects.with_verdicts(stores),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "no_change_needed is off");
+                projects
+            }
+        });
         #[cfg(feature = "mutants")]
         return self.with_mutant_gate(config, projects);
         #[cfg(not(feature = "mutants"))]

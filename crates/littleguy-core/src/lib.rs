@@ -44,6 +44,7 @@ pub mod metaskill;
 pub mod metaskill_gate;
 pub mod mutant_gate;
 pub mod mutant_plan;
+pub mod no_change;
 pub mod note_name;
 pub mod op_plan;
 pub mod pairing;

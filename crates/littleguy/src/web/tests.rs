@@ -3383,3 +3383,79 @@ fn the_chains_doc_names_each_step_and_its_ops() {
     assert!(page.contains(" → "));
     assert!(page.contains("<strong>post</strong>"));
 }
+
+/// The paths of the pages that need no owner session, each with its reason.
+/// `/login` redeems a link of the owner, and refuses any other token.
+/// `/logout` only ends the session of the caller.
+const OPEN_PAGES: [&str; 2] = ["/login", "/logout"];
+
+/// A query with each field that a page reads, so the handler of each GET
+/// route runs, and not only its extractor.
+const QUERY: &str = "before=1&key=x&turns=1&tail=1&kept=1&hidden=1&days=7";
+
+/// A form with each field that a page reads, so the handler of each POST
+/// route runs, and not only its extractor.
+const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x";
+
+/// `pattern` with each `{name}` part as `1`, as a caller would send it.
+fn filled(pattern: &str) -> String {
+    pattern
+        .split('/')
+        .map(|part| {
+            if part.starts_with('{') && part.ends_with('}') {
+                "1"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The value of the CSRF cookie that `answer` sets.
+fn csrf_cookie(answer: &autumn_web::test::TestResponse) -> Option<String> {
+    answer
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .find_map(|(_, cookie)| cookie.strip_prefix("autumn-csrf="))
+        .and_then(|rest| rest.split(';').next())
+        .map(str::to_owned)
+}
+
+/// Another user of the machine reaches a loopback address too, and the
+/// CSRF cookie goes to any caller. So each route of the pages must ask
+/// for the owner session itself. This walks every route of the build, so
+/// a new page that forgets `signed` fails here (ADR 0014).
+#[tokio::test(flavor = "multi_thread")]
+async fn every_page_route_refuses_a_caller_with_no_owner_session() {
+    let config = config(true);
+    let rig = rig(&config).await;
+    let home = rig.client.get("/").send().await;
+    home.assert_status(401);
+    let csrf = csrf_cookie(&home).unwrap();
+    let mut checked = 0;
+    for route in routes(&Plan::of(&config)) {
+        if OPEN_PAGES.contains(&route.path) {
+            continue;
+        }
+        let path = filled(route.path);
+        let answer = if route.method == autumn_web::reexports::axum::http::Method::GET {
+            rig.client.get(&format!("{path}?{QUERY}")).send().await
+        } else {
+            rig.client
+                .post(&path)
+                .header("X-CSRF-Token", &csrf)
+                .form(FORM)
+                .send()
+                .await
+        };
+        assert_eq!(
+            answer.status, 401,
+            "{} {path} answers a caller with no owner session",
+            route.method
+        );
+        checked += 1;
+    }
+    assert!(checked >= 20, "only {checked} routes were checked");
+}

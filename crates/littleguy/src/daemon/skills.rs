@@ -239,7 +239,9 @@ impl Daemon {
 
     /// Puts the skills of the folder in the overlay, when the folder changed
     /// since the last sync. A failure goes to the log once: the next change
-    /// of the folder tries again.
+    /// of the folder tries again. The failure also stays in the skills
+    /// listing until a sync succeeds. A log line alone hid a failed sync
+    /// for weeks (autumn-harvest issue #3163).
     pub(super) async fn sync_skills(&mut self) {
         // The skill tools read the folder of the config that runs now.
         self.kit.skills_dir.set(self.skills_dir());
@@ -276,15 +278,22 @@ impl Daemon {
                                 skills = found.skills.len(),
                                 "the skills changed"
                             );
+                            self.skills_sync_failure = None;
                         }
-                        Ok(None) => {}
+                        Ok(None) => self.skills_sync_failure = None,
                         Err(error) => {
-                            tracing::warn!(error = %format!("{error:#}"), "the skills did not reach the overlay");
+                            let error = format!("{error:#}");
+                            tracing::warn!(error = %error, "the skills did not reach the overlay");
+                            self.skills_sync_failure =
+                                Some(format!("the skills did not reach the assistant: {error}"));
                         }
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), "the skills folder does not read");
+                    let error = format!("{error:#}");
+                    tracing::warn!(error = %error, "the skills folder does not read");
+                    self.skills_sync_failure =
+                        Some(format!("the skills folder does not read: {error}"));
                 }
             }
             self.skills_stamp = Some(stamp);
@@ -300,7 +309,10 @@ impl Daemon {
             &self.kit.config.skills,
         )?;
         let scripts = self.scripts_request(Request::Scripts)?;
-        Ok(with_chains(listed, Some(&scripts)))
+        Ok(with_sync_failure(
+            with_chains(listed, Some(&scripts)),
+            self.skills_sync_failure.clone(),
+        ))
     }
 
     /// Gathers the kept library of the daemon for a dry run of the vet.
@@ -988,7 +1000,17 @@ fn listing(
         kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
         chains: Vec::new(),
         metaskill: Some(Box::new(metaskill_entry(dir, stores, config.mode)?)),
+        sync_failure: None,
     })
+}
+
+/// `listed` with `failure`, the reason the last sync failed. A listing of
+/// another kind stays as it is.
+pub(super) fn with_sync_failure(mut listed: Response, failure: Option<String>) -> Response {
+    if let Response::Skills { sync_failure, .. } = &mut listed {
+        *sync_failure = failure;
+    }
+    listed
 }
 
 /// The most chains that a listing shows.
@@ -1798,6 +1820,7 @@ mod tests {
             consolidation: None,
             chains: Vec::new(),
             metaskill: None,
+            sync_failure: None,
         };
         let Response::Skills { chains, .. } = with_chains(listed.clone(), None) else {
             panic!("not a listing");

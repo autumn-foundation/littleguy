@@ -2807,6 +2807,12 @@ pub enum Response {
         /// The metaskill of the agent. An older daemon sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metaskill: Option<Box<MetaskillEntry>>,
+        /// Why the last sync of the skills folder did not reach the
+        /// assistant, or `None` when it did. The assistant then runs on an
+        /// older skill set, so the owner must see it, not only the log
+        /// (autumn-harvest issue #3163). An older daemon sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_failure: Option<String>,
     },
     /// The eval runs of one lesson draft of zerg, newest first, with
     /// their cases and trials (ADR `lessons-prove-their-gain`). Each has

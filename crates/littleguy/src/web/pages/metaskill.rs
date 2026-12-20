@@ -474,6 +474,24 @@ mod tests {
         assert!(label(&entry(Vec::new())).into_string().contains("edited"));
     }
 
+    /// autumn-harvest issue #3163: the Skills page shows a failed sync on
+    /// top, so the owner sees it without the log.
+    #[test]
+    fn the_skills_page_shows_a_failed_sync() {
+        let listed: Answer = serde_json::from_value(serde_json::json!({
+            "kind": "skills", "skills": [], "invalid": [], "drafts": [],
+            "sync_failure": "the skills did not reach the assistant: too big",
+        }))
+        .unwrap();
+        let page = super::super::skills_view(&listed, None, None, None, None).into_string();
+        assert!(
+            page.contains(
+                r#"<p class="error">the skills did not reach the assistant: too big</p>"#
+            ),
+            "{page}"
+        );
+    }
+
     #[test]
     fn a_refused_form_shows_the_text_that_the_owner_sent() {
         let listed: Answer = serde_json::from_value(serde_json::json!({

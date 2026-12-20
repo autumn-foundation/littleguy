@@ -1488,9 +1488,47 @@ fn kept_skill_vet(
     Ok(None)
 }
 
-/// The validation of the kept `skill` among `kept`, if a run showed its
-/// gain (ADR `skills-consolidate-before-accept`). The validation holds for
-/// the text that the run measured only.
+/// The kept skills that the text of `skill` absorbed, when the newest
+/// accepted draft of its name is a merge and still wrote the kept text.
+/// A skill of any other author is an add over the merge, and a later
+/// accept of the name is newer than the merge, so neither names sources.
+fn merged_from(
+    stores: &littleguy_stores::SqliteStores,
+    skill: &skills::Skill,
+) -> Result<Vec<crate::protocol::MergedSource>> {
+    if !matches!(
+        skill.author.as_deref(),
+        Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
+    ) {
+        return Ok(Vec::new());
+    }
+    let Some(draft) = stores.accepted_skill_draft(&skill.name)? else {
+        return Ok(Vec::new());
+    };
+    if draft.description != skill.description {
+        return Ok(Vec::new());
+    }
+    let Some(merge) = crate::skill_merge::of(&draft) else {
+        return Ok(Vec::new());
+    };
+    Ok(merge
+        .sources
+        .into_iter()
+        .map(|source| {
+            // A source of a merge across agents is labelled `agent/name`.
+            let name = source
+                .agent
+                .as_deref()
+                .and_then(|agent| source.name.strip_prefix(&format!("{agent}/")))
+                .map_or_else(|| source.name.clone(), str::to_owned);
+            crate::protocol::MergedSource {
+                name,
+                agent: source.agent,
+            }
+        })
+        .collect())
+}
+
 /// The entry of each kept skill of `found`, with its vet, its validation,
 /// and the record, cases and mean that a merge across agents reads.
 fn skill_entries(
@@ -1504,11 +1542,15 @@ fn skill_entries(
     };
     let mut skills = Vec::with_capacity(found.len());
     for skill in found {
-        let vet = match stores {
-            Some(stores) => kept_skill_vet(stores, &skill)?.map(vet_entry),
-            None => None,
+        let (vet, merged_from) = match stores {
+            Some(stores) => (
+                kept_skill_vet(stores, &skill)?.map(vet_entry),
+                merged_from(stores, &skill)?,
+            ),
+            None => (None, Vec::new()),
         };
         skills.push(SkillEntry {
+            merged_from,
             record: kept_parts.record(&skill.name),
             kept_cases: kept_cases(kept_evals, &skill.name),
             kept_mean: kept_parts.mean(&skill.name),
@@ -1574,6 +1616,9 @@ fn kept_cases(
         .unwrap_or_default()
 }
 
+/// The validation of the kept `skill` among `kept`, if a run showed its
+/// gain (ADR `skills-consolidate-before-accept`). The validation holds for
+/// the text that the run measured only.
 fn validation_of(
     kept: &[littleguy_stores::skill_evals::KeptEvals],
     skill: &skills::Skill,

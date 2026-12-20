@@ -124,6 +124,10 @@ pub enum HeldState {
     Dropped,
     /// Nobody answered in [`EXPIRE_DAYS`].
     Expired,
+    /// A newer held edit of the same entry took its place.
+    Superseded,
+    /// A keep found the entry that it changes gone from the block.
+    Stale,
 }
 
 impl HeldState {
@@ -135,6 +139,8 @@ impl HeldState {
             Self::Kept => "kept",
             Self::Dropped => "dropped",
             Self::Expired => "expired",
+            Self::Superseded => "superseded",
+            Self::Stale => "stale",
         }
     }
 
@@ -143,6 +149,8 @@ impl HeldState {
             "kept" => Self::Kept,
             "dropped" => Self::Dropped,
             "expired" => Self::Expired,
+            "superseded" => Self::Superseded,
+            "stale" => Self::Stale,
             _ => Self::Waiting,
         }
     }
@@ -206,6 +214,14 @@ pub struct HeldStats {
     pub dropped: u32,
     /// The edits that nobody answered.
     pub expired: u32,
+    /// The edits that a newer edit of the same entry replaced. A daemon
+    /// from before this count leaves it out, so it reads as 0.
+    #[serde(default)]
+    pub superseded: u32,
+    /// The edits whose entry was gone when the owner kept them. A daemon
+    /// from before this count leaves it out, so it reads as 0.
+    #[serde(default)]
+    pub stale: u32,
 }
 
 const COLUMNS: &str = "id, scope, block, op, old, text, labels, source, edit_key, at_ms, state, \
@@ -274,13 +290,18 @@ impl SqliteStores {
 
     /// Records `held`, once for its scope and edit key. Returns its id.
     ///
+    /// A new edit takes the place of each older edit that waits for the
+    /// same entry: the same scope and block, and the same old entry, or for
+    /// an add the same text. Each nightly pass can hold the same change
+    /// again. Without this, a keep of one copy leaves the others to fail.
+    ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn hold(&self, held: &NewHeld) -> Result<i64, AgentError> {
         let labels = serde_json::to_string(&held.labels).unwrap_or_else(|_| String::from("[]"));
         self.write(|tx| {
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT INTO held_entries \
                  (scope, block, op, old, text, labels, source, edit_key, at_ms, state) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting') \
@@ -300,11 +321,31 @@ impl SqliteStores {
                     held.at_ms
                 ],
             )?;
-            Ok(tx.query_row(
+            let id: i64 = tx.query_row(
                 "SELECT id FROM held_entries WHERE scope = ?1 AND edit_key = ?2",
                 params![held.scope, held.key],
                 |row| row.get(0),
-            )?)
+            )?;
+            // A replay of the same key inserts nothing, so it ends nothing.
+            if inserted > 0 {
+                // An add waits for its text. A replace or a remove waits
+                // for the entry that it changes.
+                let (same, value) = match &held.edit {
+                    HeldEdit::Add { text } => ("op = 'add' AND text", text.as_str()),
+                    HeldEdit::Replace { old, .. } | HeldEdit::Remove { old } => {
+                        ("op <> 'add' AND old", old.as_str())
+                    }
+                };
+                tx.execute(
+                    &format!(
+                        "UPDATE held_entries SET state = 'superseded', decided_ms = ?5 \
+                         WHERE state = 'waiting' AND id <> ?1 AND scope = ?2 AND block = ?3 \
+                         AND {same} = ?4"
+                    ),
+                    params![id, held.scope, held.block, value, held.at_ms],
+                )?;
+            }
+            Ok(id)
         })
     }
 
@@ -433,6 +474,8 @@ impl SqliteStores {
                     HeldState::Kept => stats.kept = count,
                     HeldState::Dropped => stats.dropped = count,
                     HeldState::Expired => stats.expired = count,
+                    HeldState::Superseded => stats.superseded = count,
+                    HeldState::Stale => stats.stale = count,
                 }
             }
             Ok(stats)

@@ -2642,6 +2642,9 @@ mod tests {
     fn the_skills_listing_names_the_model_of_each_validation() {
         let skill = SkillEntry {
             vet: None,
+            record: None,
+            kept_cases: Vec::new(),
+            kept_mean: None,
             name: String::from("deploy"),
             description: String::from("Ship."),
             body: String::new(),

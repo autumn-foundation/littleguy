@@ -228,8 +228,8 @@ the merges:
   records the digest of the cluster: each kept name and its record. A
   changed record makes a new digest, and the merge is due again.
 - The council accepts and declines a merge draft the same way.
-- `propose_merge`, the owner request for a cluster across agents, comes
-  with the zerg side.
+- `propose_merge`, the owner request for a cluster across agents, ships
+  in its own PR, before the zerg side. Its build notes follow step 4.
 
 Step 3 ships in two parts. Part 3a adds `usage` to scripts:
 
@@ -291,3 +291,40 @@ Step 4 stores `validated_on` on the kept evals:
   <model>", "not validated on <model>: last validated on <other>", or
   "before its cases changed" when the kept cases differ from the validated
   ones. The model never sees it.
+
+`propose_merge` ships the owner request for a merge across agents:
+
+- The Skills listing gives each kept skill its record, its kept cases and
+  its kept mean. zerg scores the overlap across agents and builds an ask
+  from them, with no new request.
+- `propose_merge {key, sources}` takes 2 to 8 sources. Each has its agent,
+  name, description, body, record, kept mean and kept cases, and `here`
+  when it is a kept skill of this agent. A source is named `agent/name`,
+  since two agents may keep skills of one name. Each source passes the
+  checks of a skill here: the engine check, the record check and the
+  case check. An ask of only this agent's skills is refused, since its own
+  consolidation merges those. An ask needs the consolidation on.
+- lg keeps the ask in `outside_merges` (schema 35). A retry with the same
+  key, or an open ask of the same digest, keeps one ask. Closed asks keep
+  the newest 20.
+- `list_plans` lists each open ask that no draft answers in
+  `merges_due`, with the text of each source, since `load_skill` reads
+  only this agent's folder. The assistant answers with `propose_skill`
+  and a `merge` whose `outside` is the number of the ask.
+- The merge is measured like a merge here. Its cases are the kept cases
+  of the ask, one of each source first. Each case of a source keeps the
+  floor of that source's kept mean, from the agent that keeps it. The
+  trials run on this agent's model.
+- The review shows each source with its agent, trigger and boundary.
+  An accept retires only the sources of this agent and closes the ask as
+  accepted. zerg retires the others on the owner's tap. A decline of the
+  draft closes the ask, and so does `decline_skill_merge` with the digest
+  of an ask that no draft answers yet. A merge draft that ends `no_gain`
+  holds its ask: the owner decides on that draft, and no new draft is
+  asked for.
+- A source may carry up to 15 kept cases, since a source that is itself
+  a merge keeps a merge's cases. Each case takes the case check.
+- At the accept, lg checks that each source of this agent is still kept
+  with the text that the ask carried, so a revision after the ask stops
+  the merge. The others live on other agents: zerg shows them, and offers to
+  retire each one after the accept.

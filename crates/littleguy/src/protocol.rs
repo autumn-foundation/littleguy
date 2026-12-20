@@ -579,6 +579,18 @@ pub enum Request {
         /// The digest of the cluster, from `skill_consolidation`.
         digest: String,
     },
+    /// Ask the assistant to merge kept skills of several agents into one
+    /// skill of this agent (ADR `skills-consolidate-before-accept`). zerg
+    /// sends the source texts, records and kept cases. `list_plans` lists
+    /// the ask in `merges_due`, and the merged draft waits for the owner
+    /// like any merge. A retry with the same `key` keeps one ask. It
+    /// answers with the skills listing. Only the owner may.
+    ProposeMerge {
+        /// The key of the call, such as the digest of the cluster in zerg.
+        key: String,
+        /// The skills to merge, 2 to 8.
+        sources: Vec<OutsideSource>,
+    },
     /// Write a skill that the owner wrote as a `SKILL.md` (ADR 0067). It
     /// refuses a name that a skill has, unless `replace` is set. Only the
     /// owner may.
@@ -800,6 +812,46 @@ pub struct SkillEntry {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vet: Option<VetEntry>,
+    /// The record of its structure, when the store keeps one. zerg scores
+    /// the overlap of skills across agents with it (ADR
+    /// `skills-consolidate-before-accept`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<littleguy_core::skill_overlap::Record>,
+    /// Its kept eval cases, when it keeps evals. A merge across agents
+    /// measures the merged skill on them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_cases: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// The mean of its own kept run, the floor of its cases in a merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_mean: Option<u32>,
+}
+
+/// One kept skill of another agent, or of this one, that a merge across
+/// agents absorbs (ADR `skills-consolidate-before-accept`). zerg sends it
+/// with `propose_merge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutsideSource {
+    /// The agent that keeps it.
+    pub agent: String,
+    /// Its name on that agent.
+    pub name: String,
+    /// When to load it.
+    pub description: String,
+    /// The know-how, in markdown.
+    pub body: String,
+    /// The record of its structure.
+    pub record: littleguy_core::skill_overlap::Record,
+    /// The mean of its kept run on that agent, the floor of its cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_mean: Option<u32>,
+    /// Its kept eval cases, 1 to 5. A source with none adds no case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// Whether it is a kept skill of this agent, so that an accept of the
+    /// merge retires it here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here: bool,
 }
 
 /// The run that last showed the gain of a kept skill (ADR
@@ -1442,6 +1494,9 @@ pub struct PendingMerge {
     pub boundary: String,
     /// One row per absorbed skill.
     pub rows: Vec<MergeRow>,
+    /// The ask of the owner, for a merge across agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<i64>,
 }
 
 /// One absorbed skill of a merge.
@@ -1449,6 +1504,9 @@ pub struct PendingMerge {
 pub struct MergeRow {
     /// The kept skill.
     pub name: String,
+    /// The agent that keeps it, for a merge across agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// When it applies.
     pub trigger: String,
     /// When not to use it.
@@ -3556,6 +3614,31 @@ mod tests {
         }
         let chat = serde_json::to_value(Request::Pairs).unwrap();
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
+    }
+
+    #[test]
+    fn a_merge_across_agents_round_trips() {
+        let request = Request::ProposeMerge {
+            key: String::from("cluster"),
+            sources: vec![OutsideSource {
+                agent: String::from("bo"),
+                name: String::from("mail"),
+                description: String::from("Send a mail."),
+                body: String::from("1. Send it."),
+                record: littleguy_core::skill_overlap::Record {
+                    trigger: String::from("a mail"),
+                    steps: Vec::new(),
+                    check: String::from("sent"),
+                    boundary: String::from("no spam"),
+                },
+                kept_mean: Some(700),
+                cases: Vec::new(),
+                here: false,
+            }],
+        };
+        let line = serde_json::to_string(&request).unwrap();
+        assert!(line.contains(r#""kind":"propose_merge""#), "{line}");
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
     }
 
     /// An accept of a script names each flag that the owner clears, and

@@ -76,6 +76,8 @@ pub mod metaskill_edits;
 pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
+#[cfg(feature = "skills")]
+pub mod outside_merges;
 #[cfg(feature = "patches")]
 pub mod patches;
 #[cfg(feature = "plans")]
@@ -336,6 +338,14 @@ CREATE TABLE IF NOT EXISTS skill_merge_declines (
     digest      TEXT PRIMARY KEY,
     members     TEXT NOT NULL,
     declined_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outside_merges (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    key        TEXT NOT NULL UNIQUE,
+    sources    TEXT NOT NULL,
+    digest     TEXT NOT NULL,
+    state      TEXT NOT NULL DEFAULT 'open',
+    created_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS skill_evals_meta (
     key   TEXT PRIMARY KEY,
@@ -757,6 +767,7 @@ const TABLES: [&str; 40] = [
     "skill_evals",
     "skill_records",
     "skill_merge_declines",
+    "outside_merges",
     "skill_vets",
     "vet_queue",
     "task_skills",

@@ -71,10 +71,12 @@ noise, not effect.
   does not run.
 - **A person is never held to a cap.** The run of an op of a person keeps
   every tool, as before, and takes no place.
-- **A proof.** `littleguy-core::tick_calls::tick_verdict` decides each
-  call. `formal/verus/src/tick_calls.rs` proves that a tool that the owner
-  did not name never passes, that a passed call leaves room under its cap,
-  and that any run of tries keeps the count of a day at or under the cap.
+- **What the proof covers.** Plain calls pass without a cap. For other
+  calls, `formal/verus/src/tick_calls.rs` proves that `tick_verdict`
+  rejects unlisted tools. For a listed tool starting at or below its cap,
+  any number of tries keeps the count at or below that cap. The proof
+  takes the initial count as input. It does not verify how `TickCalls`
+  sets the rolling window or how `take_tick_call` counts rows in SQLite.
 
 ## Consequences
 

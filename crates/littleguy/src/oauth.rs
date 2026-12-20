@@ -542,8 +542,10 @@ pub async fn open_store(db: &Path, tenant: Option<&Path>) -> Result<SanMateoStor
     // The first start opens San Mateo before the runtime makes the data
     // folder, so the store makes it.
     if let (None, Some(parent)) = (tenant, old.parent().filter(|p| !p.as_os_str().is_empty())) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        crate::paths::private_folder(parent)?;
+    }
+    if tenant.is_none() {
+        crate::paths::private_database(&old)?;
     }
     let store = match tenant {
         Some(tenant) => SanMateoStore::open_shared(tenant)

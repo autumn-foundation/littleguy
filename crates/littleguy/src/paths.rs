@@ -158,7 +158,7 @@ pub fn write_env_config(file: &Path, text: &str) -> Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        private_folder(dir)?;
     }
     let next = companion(file, ".next");
     // A stop between the create and the rename leaves the old file here.
@@ -226,6 +226,99 @@ pub fn retire(old: &Path, name: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
+/// Makes the folder `dir` that holds the files of the owner, with mode
+/// 0700. Only the owner reads the turns that the socket guards, so other
+/// users must not read them in the files either. A folder above `dir` that
+/// is missing gets the usual mode. A folder that exists keeps its mode:
+/// the owner may have made it for more than littleguy.
+///
+/// # Errors
+///
+/// Returns an error when a folder cannot be made.
+pub fn private_folder(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            Err(error).with_context(|| format!("creating {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Keeps the folder `dir`, which only littleguy makes and fills, to the
+/// owner: mode 0700. Its parent is made private, as the folder of the
+/// database is. A missing `dir` stays missing: its store makes it, and a
+/// move of the store may need it gone until the move settles. So call
+/// this before the store opens, for the parent, and after, for `dir`. A
+/// folder open to others loses the bits of the group and of other users.
+///
+/// # Errors
+///
+/// Returns an error when the parent cannot be made or a mode cannot be
+/// set.
+#[cfg(feature = "aletheia")]
+pub fn private_store_folder(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        private_folder(parent)?;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return Ok(());
+    };
+    let mode = meta.permissions().mode();
+    if meta.is_dir() && mode & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & 0o700))
+            .with_context(|| format!("setting the mode of {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Keeps the SQLite file `db` and its `-wal` and `-shm` files to the
+/// owner: mode 0600, before SQLite opens it. A new file starts with that
+/// mode, and SQLite gives its log the mode of the file. A file that an
+/// older daemon left open to others loses the bits of the group and of
+/// other users. A folder that the owner made may let other users in, so
+/// each file must keep them out itself.
+///
+/// # Errors
+///
+/// Returns an error when a file cannot be made or its mode cannot be set.
+pub fn private_database(db: &Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(db)
+    {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(error).with_context(|| format!("creating {}", db.display()));
+        }
+        _ => {}
+    }
+    for file in [
+        db.to_path_buf(),
+        companion(db, "-wal"),
+        companion(db, "-shm"),
+    ] {
+        // A link keeps the mode of its file. The store that opens it
+        // decides whether a link may stand there.
+        let Ok(meta) = std::fs::symlink_metadata(&file) else {
+            continue;
+        };
+        let mode = meta.permissions().mode();
+        if meta.is_file() && mode & 0o077 != 0 {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode & 0o700))
+                .with_context(|| format!("setting the mode of {}", file.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// The file beside `path` whose name is the name of `path` and `suffix`.
 fn companion(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
@@ -236,6 +329,84 @@ fn companion(path: &Path, suffix: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mode of `path`, without the kind of file.
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    /// Sets the mode of `path`.
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn a_new_data_folder_is_private_and_an_old_one_keeps_its_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let new = root.path().join("share").join("littleguy");
+        private_folder(&new).unwrap();
+        assert_eq!(mode_of(&new), 0o700);
+        // The folder of the owner keeps its mode, and a second call is fine.
+        let old = root.path().join("mine");
+        std::fs::create_dir(&old).unwrap();
+        set_mode(&old, 0o755);
+        private_folder(&old).unwrap();
+        private_folder(&new).unwrap();
+        assert_eq!(mode_of(&old), 0o755);
+    }
+
+    #[cfg(feature = "aletheia")]
+    #[test]
+    fn a_store_folder_turns_private() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let store = data.join("memory.aletheia");
+        // The store makes its folder, so a missing one stays missing.
+        private_store_folder(&store).unwrap();
+        assert_eq!(mode_of(&data), 0o700);
+        assert!(!store.exists());
+        std::fs::create_dir(&store).unwrap();
+        set_mode(&store, 0o755);
+        private_store_folder(&store).unwrap();
+        assert_eq!(mode_of(&store), 0o700);
+    }
+
+    #[test]
+    fn a_database_starts_private_and_an_open_one_turns_private() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("lg.db");
+        private_database(&db).unwrap();
+        assert_eq!(mode_of(&db), 0o600);
+        assert_eq!(std::fs::read(&db).unwrap(), b"");
+        std::fs::write(&db, "rows").unwrap();
+        std::fs::write(companion(&db, "-wal"), "log").unwrap();
+        for file in [db.clone(), companion(&db, "-wal")] {
+            set_mode(&file, 0o664);
+        }
+        private_database(&db).unwrap();
+        assert_eq!(mode_of(&db), 0o600);
+        assert_eq!(mode_of(&companion(&db, "-wal")), 0o600);
+        // The rows stay.
+        assert_eq!(std::fs::read_to_string(&db).unwrap(), "rows");
+    }
+
+    #[test]
+    fn a_link_at_the_database_keeps_the_mode_of_its_file() {
+        let root = tempfile::tempdir().unwrap();
+        let other = root.path().join("other.db");
+        std::fs::write(&other, "theirs").unwrap();
+        set_mode(&other, 0o644);
+        let db = root.path().join("lg.db");
+        std::os::unix::fs::symlink(&other, &db).unwrap();
+        private_database(&db).unwrap();
+        assert_eq!(mode_of(&other), 0o644);
+    }
 
     #[test]
     fn a_config_folder_becomes_absolute() {

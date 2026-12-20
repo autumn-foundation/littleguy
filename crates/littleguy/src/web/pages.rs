@@ -42,6 +42,8 @@ mod rhythm;
 mod scripts;
 #[cfg(feature = "shelf")]
 mod shelf;
+#[cfg(feature = "sources")]
+mod sources;
 mod sql;
 mod unread;
 use crate::client::render;
@@ -140,6 +142,7 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(brief_wait_routes())
     .chain(shelf_routes())
     .chain(reversibility_routes())
+    .chain(sources_routes())
     .collect()
 }
 
@@ -232,6 +235,19 @@ fn reversibility_routes() -> Vec<autumn_web::Route> {
 /// No Reversibility page in a build without reversibility.
 #[cfg(not(feature = "reversibility"))]
 const fn reversibility_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Sources page (ADR
+/// `the-owner-sees-what-the-assistant-reads`).
+#[cfg(feature = "sources")]
+fn sources_routes() -> Vec<autumn_web::Route> {
+    routes![sources::sources_page]
+}
+
+/// No Sources page in a build without the sources.
+#[cfg(not(feature = "sources"))]
+const fn sources_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -547,6 +563,99 @@ async fn thread(
     }
 }
 
+/// One read-only page that Manage links to.
+struct ManageLink {
+    /// Whether the build has the page.
+    on: bool,
+    /// The heading of its section.
+    heading: &'static str,
+    /// The path of the page.
+    href: &'static str,
+    /// The text of the link.
+    link: &'static str,
+    /// The rest of the line, after the link.
+    rest: &'static str,
+}
+
+/// The read-only pages that Manage links to, in the order it shows them.
+const MANAGE_LINKS: [ManageLink; 9] = [
+    ManageLink {
+        on: cfg!(feature = "ahead"),
+        heading: "Ahead",
+        href: "/ahead",
+        link: "What wakes littleguy next",
+        rest: ": the booked wakes, the goal checks, the brief and the heartbeat.",
+    },
+    ManageLink {
+        on: cfg!(feature = "lately"),
+        heading: "Lately",
+        href: "/lately",
+        link: "What littleguy did on its own",
+        rest: ": each tick of the heartbeat, the brief and the booked wakes, and which ones spent a model call.",
+    },
+    ManageLink {
+        on: cfg!(feature = "diary"),
+        heading: "Diary",
+        href: "/diary",
+        link: "What each day cost",
+        rest: ": the model calls and their cost for each day, beside the ticks that ran on their own.",
+    },
+    ManageLink {
+        on: cfg!(feature = "rhythm"),
+        heading: "Rhythm",
+        href: "/rhythm",
+        link: "When you write",
+        rest: ": your turns by weekday and hour, and the quiet hours that the heartbeat could keep.",
+    },
+    ManageLink {
+        on: cfg!(feature = "shelf"),
+        heading: "Shelf",
+        href: "/shelf",
+        link: "Which skills earn their place",
+        rest: ": each kept skill beside the conversations that read it, and what the idle ones cost each prompt.",
+    },
+    ManageLink {
+        on: cfg!(feature = "sources"),
+        heading: "Sources",
+        href: "/sources",
+        link: "What the assistant reads on the web",
+        rest: ": each host that web_fetch read, the pages that came back thin, and whether a browser would help.",
+    },
+    ManageLink {
+        on: cfg!(feature = "reversibility"),
+        heading: "Reversibility",
+        href: "/reversibility",
+        link: "What enforce would stop",
+        rest: ": each tool call by its class, and the calls that a stricter gate would have asked or denied, counted in shadow.",
+    },
+    ManageLink {
+        on: cfg!(feature = "brief-wait"),
+        heading: "Brief wait",
+        href: "/brief-wait",
+        link: "How long the brief waits",
+        rest: ": each morning, the brief beside your first turn, and the time that has it ready just before you.",
+    },
+    ManageLink {
+        on: true,
+        heading: "SQL",
+        href: "/sql",
+        link: "SQL profile",
+        rest: ": the slow queries and the query plans of this littleguy.",
+    },
+];
+
+/// The sections of Manage that link to each read-only page of the build.
+fn manage_links() -> Markup {
+    html! {
+        @for view in MANAGE_LINKS.iter().filter(|view| view.on) {
+            section {
+                h2 { (view.heading) }
+                p { a href=(view.href) { (view.link) } (view.rest) }
+            }
+        }
+    }
+}
+
 /// The page of approvals, pairing, refine and connections.
 #[get("/manage")]
 async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
@@ -566,82 +675,7 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
             (pairs)
             (overlays)
             (connections)
-            @if cfg!(feature = "ahead") {
-                section {
-                    h2 { "Ahead" }
-                    p {
-                        a href="/ahead" { "What wakes littleguy next" }
-                        ": the booked wakes, the goal checks, the brief and the heartbeat."
-                    }
-                }
-            }
-            @if cfg!(feature = "lately") {
-                section {
-                    h2 { "Lately" }
-                    p {
-                        a href="/lately" { "What littleguy did on its own" }
-                        ": each tick of the heartbeat, the brief and the booked wakes, and \
-                         which ones spent a model call."
-                    }
-                }
-            }
-            @if cfg!(feature = "diary") {
-                section {
-                    h2 { "Diary" }
-                    p {
-                        a href="/diary" { "What each day cost" }
-                        ": the model calls and their cost for each day, beside the ticks \
-                         that ran on their own."
-                    }
-                }
-            }
-            @if cfg!(feature = "rhythm") {
-                section {
-                    h2 { "Rhythm" }
-                    p {
-                        a href="/rhythm" { "When you write" }
-                        ": your turns by weekday and hour, and the quiet hours that the \
-                         heartbeat could keep."
-                    }
-                }
-            }
-            @if cfg!(feature = "shelf") {
-                section {
-                    h2 { "Shelf" }
-                    p {
-                        a href="/shelf" { "Which skills earn their place" }
-                        ": each kept skill beside the conversations that read it, and \
-                         what the idle ones cost each prompt."
-                    }
-                }
-            }
-            @if cfg!(feature = "reversibility") {
-                section {
-                    h2 { "Reversibility" }
-                    p {
-                        a href="/reversibility" { "What enforce would stop" }
-                        ": each tool call by its class, and the calls that a stricter gate \
-                         would have asked or denied, counted in shadow."
-                    }
-                }
-            }
-            @if cfg!(feature = "brief-wait") {
-                section {
-                    h2 { "Brief wait" }
-                    p {
-                        a href="/brief-wait" { "How long the brief waits" }
-                        ": each morning, the brief beside your first turn, and the time \
-                         that has it ready just before you."
-                    }
-                }
-            }
-            section {
-                h2 { "SQL" }
-                p {
-                    a href="/sql" { "SQL profile" }
-                    ": the slow queries and the query plans of this littleguy."
-                }
-            }
+            (manage_links())
         }
     };
     page(&unread::titled("Manage", count), Some(csrf.token()), &body).into_response()
@@ -2129,6 +2163,7 @@ fn skills_view(
         consolidation,
         chains,
         metaskill,
+        sync_failure,
     } = skills
     else {
         return html! {
@@ -2192,6 +2227,7 @@ fn skills_view(
                 }
             }
             section #file {
+                @if let Some(failure) = sync_failure { p.error { (failure) } }
                 @if let Some(notice) = notice { (notice) }
                 @match (form, open.and_then(|index| items.get(index))) {
                     (Some(form), _) => (skill_form(form)),

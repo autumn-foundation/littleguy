@@ -444,6 +444,27 @@ impl SqliteStores {
         })
     }
 
+    /// Declines the merge draft `id` that the gate closed as `no_gain`, so
+    /// the owner can close a merge that showed no gain. Returns whether it
+    /// closed. A draft that is no merge keeps its `no_gain` status.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn decline_failed_merge(&self, id: i64) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            let closed = tx.execute(
+                "UPDATE skill_drafts SET status = 'declined' \
+                 WHERE id = ?1 AND status = 'no_gain' AND merge_of <> ''",
+                params![id],
+            )? == 1;
+            if closed {
+                crate::skill_evals::supersede_draft_runs(tx, id)?;
+            }
+            Ok(closed)
+        })
+    }
+
     /// Accepts the draft `id` that waits or that the gate closed as
     /// `no_gain`, and keeps its evals under its name for a later re-run.
     /// Returns whether it closed.

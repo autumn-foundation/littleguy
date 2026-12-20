@@ -70,7 +70,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_13 = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -163,7 +163,9 @@ memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # `[skills]`: SKILL.md files that reach the assistant through its profile
 # overlay, `propose_skill`, the drafts of `list_plans`, and the Skills tab.
 # With `mode = "metaskill"`, a skill written for each task from the metaskill
-# too, dropped after the task (ADR `a-metaskill-writes-the-skill`).
+# too, dropped after the task (ADR `a-metaskill-writes-the-skill`). The
+# evals of the lesson drafts of zerg run beside those of the skill drafts
+# (ADR `lessons-prove-their-gain`).
 skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
 # `lg ahead` and the Ahead page: one list of what wakes the assistant
 # next, the booked wakes, the goal checks, the brief slots, the memory pass
@@ -279,6 +281,12 @@ shelf = ["gate"]
 # ask and deny, and `lg reversibility` and the Reversibility page show the
 # counts (ADR `write-reversibility-in-shadow`). No decision changes.
 reversibility = []
+# `lg sources` and the Sources page: the hosts that `web_fetch` read in a
+# window, from the fetch log, the most pages first, with the pages that
+# came back thin, and whether a browser would help (ADR
+# `the-owner-sees-what-the-assistant-reads`). It changes nothing. Needs
+# `self-debug`, which keeps the log, and `web`, which reads the pages.
+sources = ["self-debug", "web"]
 # The memory blocks and the episode log in AletheiaDB, and `recall`: the
 # assistant finds an old fact or episode by meaning, at every time, now
 # or as of a past time (ADR 0047). `[memory.embeddings]` also needs
@@ -389,9 +397,10 @@ patches = ["api", "littleguy-stores/patches", "dep:sha2", "dep:similar"]
 # pushes through the git proxy of zerg, the model reads and edits the files,
 # pushes `lg/<agent>/` branches and opens draft PRs (ADR
 # `coding-in-a-project`). It reads, opens, comments on and triages the
-# issues of each project (ADR `an-agent-files-issues`). Needs `patches`
-# for its edit kernel.
-projects = ["patches"]
+# issues of each project (ADR `an-agent-files-issues`). `no_change_needed`
+# ends the work on a subject that needs no change, with evidence that git
+# checks (ADR `no-change-is-a-pass`). Needs `patches` for its edit kernel.
+projects = ["patches", "littleguy-stores/verdicts"]
 # `[projects.mutants]`: a pushed branch that changes tests runs the mutant
 # gate, and `open_pr` waits for its verdict (ADR `a-test-proves-its-kills`).
 # The runner runs `cargo mutants` on the `host` backend. Needs `projects`.

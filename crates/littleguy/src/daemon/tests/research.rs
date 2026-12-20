@@ -82,12 +82,13 @@ impl Researcher {
             let text: String = request.messages.iter().map(text_of).collect();
             let source = text.rsplit("Source: ").next().unwrap_or_default().trim();
             // A source run of this model reads no tool, so it has nothing
-            // to quote. The `grounded` scorer then takes only "not in the
-            // source" (ADR `a-finding-quotes-its-source`).
+            // to quote. The `grounded` scorer then takes only an answer that
+            // is "not in the source" and nothing else (ADR
+            // `a-finding-quotes-its-source`).
             let answer = if self.unquoted.load(std::sync::atomic::Ordering::Relaxed) {
                 format!("read {source}")
             } else {
-                format!("read {source}. Not in the source.")
+                String::from("Not in the source.")
             };
             return respond(
                 vec![ContentPart::Text(answer)],
@@ -171,8 +172,8 @@ async fn one_sweep_call_reads_each_source_and_names_its_spend() {
     assert_eq!(labels, ["alpha", "beta"]);
     assert!(rows.iter().all(|row| row["ok"] == true), "{result}");
     let text = result["text"].as_str().unwrap();
-    assert!(text.contains("read https://a.example"), "{text}");
-    assert!(text.contains("read https://b.example"), "{text}");
+    assert!(text.contains("alpha: Not in the source."), "{text}");
+    assert!(text.contains("beta: Not in the source."), "{text}");
     assert_eq!(result["spent"]["ceiling"], 100_000);
     assert_eq!(result["spent"]["total_tokens"], 2 * (ITEM_IN + ITEM_OUT));
 }

@@ -42,6 +42,8 @@ batch = ["openai", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:tracing"]
 jev = ["littleguy-core/pq-tls", "dep:reqwest", "dep:tracing"]
 
 [dev-dependencies]
+# The tests check an id against the cost ledger of the engine.
+autumn-harvest = { version = "0.12.0", default-features = false }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }

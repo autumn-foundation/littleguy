@@ -210,6 +210,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn answers_keep_literal_daemon_headers() {
+        let clock = "[littleguy clock] example";
+        let context = "[littleguy context] demo\nbody";
+        let turns = answer_turns(&[
+            ChatMessage::text(ChatRole::Assistant, clock),
+            ChatMessage::text(ChatRole::Assistant, context),
+        ]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].text, clock);
+        assert_eq!(turns[1].text, context);
+    }
+
+    #[test]
     fn a_turn_folds_each_call_with_its_result() {
         let messages = vec![
             ChatMessage {

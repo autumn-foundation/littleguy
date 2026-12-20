@@ -204,6 +204,11 @@ impl Rig {
             .unwrap_or_else(|e| panic!("{name}: {e}"))
     }
 
+    /// Whether the rig offers the tool `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool.name() == name)
+    }
+
     pub async fn refused(&self, name: &str, input: Value) -> String {
         self.call(name, input).await.unwrap_err().to_string()
     }

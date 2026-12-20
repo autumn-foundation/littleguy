@@ -823,6 +823,7 @@ impl Step<'_> {
             trajectory: arm == BASE && side == Side::Train,
             task_skill: false,
             shelf: false,
+            mcp_meta: None,
         };
         let result = self.trials.run(spec).await;
         if result.stale {

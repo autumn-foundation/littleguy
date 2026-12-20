@@ -23,6 +23,7 @@ pub mod files;
 pub mod gate;
 pub mod git;
 pub mod issues;
+pub mod no_change;
 #[cfg(feature = "project-sprite")]
 pub mod sprite;
 #[cfg(feature = "project-sprite")]
@@ -128,6 +129,9 @@ pub struct Projects {
     /// switch of its project. `None` takes each run as watched: the tick
     /// rule is then off, and the engine keeps each tick read-only.
     attended: Option<Arc<crate::ticks::Attended>>,
+    /// The store of the no-change verdicts (ADR `no-change-is-a-pass`).
+    /// Without it, `no_change_needed` is not offered.
+    verdicts: Option<Arc<littleguy_stores::SqliteStores>>,
 }
 
 impl std::fmt::Debug for Projects {
@@ -191,6 +195,7 @@ impl Projects {
             #[cfg(feature = "project-sprite")]
             zerg,
             attended: None,
+            verdicts: None,
         })
     }
 
@@ -583,7 +588,7 @@ fn project_status(projects: &Arc<Projects>) -> Arc<dyn Tool> {
         "project_status",
         told(projects, "List the projects you code in, or show one: whether it is checked out, its head, the \
          files you changed and their diff, the branches you pushed, and the mutant gate of each \
-         branch with its survivors. Name `project` for one."),
+         branch with its survivors, and your newest no-change verdicts. Name `project` for one."),
         json!({
             "type": "object",
             "properties": {
@@ -626,6 +631,9 @@ fn project_status(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 #[cfg(feature = "mutants")]
                 if let Some(runs) = projects.gate_status(project) {
                     found["mutant_gate"] = runs;
+                }
+                if let Some(verdicts) = projects.verdict_status(project) {
+                    found["no_change_verdicts"] = verdicts;
                 }
                 Ok(found)
             }
@@ -942,7 +950,10 @@ fn propose_branch(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 if projects.holds_secret(&[topic]) {
                     return Err(refuse("the topic holds the value of a house key"));
                 }
-                push_branch(&projects, &project, topic, &message, sprite).await
+                let pushed = push_branch(&projects, &project, topic, &message, sprite).await?;
+                // A push takes back a no-change verdict of the same run.
+                projects.supersede(ctx.run_id.as_str(), &project);
+                Ok(pushed)
             }
         },
     )
@@ -1824,6 +1835,7 @@ pub fn tools(projects: &Arc<Projects>) -> Vec<Arc<dyn Tool>> {
         issues::read_issues(projects),
         issues::issues(projects),
     ]);
+    out.extend(no_change::no_change_needed(projects));
     #[cfg(feature = "project-sprite")]
     if projects.config.any_sprite() {
         out.extend(sprite::tools(projects));

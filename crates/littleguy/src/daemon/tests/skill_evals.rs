@@ -1,5 +1,6 @@
 //! The config copy of the skill evals across a reload (ADR
-//! `a-skill-proves-its-gain`).
+//! `a-skill-proves-its-gain`), and the owner requests of the evals of a
+//! lesson (ADR `lessons-prove-their-gain`).
 
 use super::*;
 
@@ -59,4 +60,98 @@ async fn a_reload_writes_the_text_it_accepted_into_the_config_copy() {
     );
     daemon.send_eval_settings();
     assert_eq!(std::fs::read_to_string(&copy).unwrap(), running);
+}
+
+/// ADR `lessons-prove-their-gain`: zerg queues, reads and cancels the evals
+/// of a lesson draft through owner requests.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_queues_reads_and_cancels_the_evals_of_a_lesson() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+    let arm = |value: &str| {
+        std::collections::BTreeMap::from([(String::from("zerg.dev/arm"), value.to_owned())])
+    };
+    let run = |with: &str| Request::RunLessonEvals {
+        lesson: String::from("register-first"),
+        null_hypothesis: String::from("I placed parts before the library."),
+        evals: vec![littleguy_core::skill_gate::EvalCase {
+            task: String::from("Place a part."),
+            checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
+                "placed",
+            ))],
+        }],
+        with_meta: arm(with),
+        without_meta: arm("o.sig"),
+        reason: String::from("draft 3"),
+    };
+    let states = |answer: Response| match answer {
+        Response::LessonEvals { runs } => runs
+            .into_iter()
+            .map(|run| {
+                assert_eq!(run.subject, "lesson");
+                assert_eq!(run.name, "lesson:register-first");
+                assert_eq!(run.draft, None);
+                (run.state, run.evals.len())
+            })
+            .collect::<Vec<_>>(),
+        // Print no whole answer: a response type can carry OAuth data.
+        _ => panic!("the answer is not lesson evals"),
+    };
+    let queued = || (String::from("queued"), 1);
+    let superseded = || (String::from("superseded"), 1);
+    assert_eq!(
+        states(daemon.handle_request(UID, run("w.sig")).await),
+        [queued()]
+    );
+    assert_eq!(
+        states(daemon.handle_request(UID, run("w.sig2")).await),
+        [queued(), superseded()],
+        "a new run supersedes the open one"
+    );
+    let read = Request::LessonEvals {
+        lesson: String::from("register-first"),
+    };
+    assert_eq!(
+        states(daemon.handle_request(UID, read.clone()).await),
+        [queued(), superseded()]
+    );
+    let cancel = Request::CancelLessonEvals {
+        lesson: String::from("register-first"),
+    };
+    assert_eq!(
+        states(daemon.handle_request(UID, cancel).await),
+        [superseded(), superseded()]
+    );
+    let unknown = Request::CancelLessonEvals {
+        lesson: String::from("nobody"),
+    };
+    assert!(matches!(
+        daemon.handle_request(UID, unknown).await,
+        Response::LessonEvals { runs } if runs.is_empty()
+    ));
+    // A bad request queues nothing.
+    let mut same = run("o.sig");
+    if let Request::RunLessonEvals { lesson, .. } = &mut same {
+        *lesson = String::from("other");
+    }
+    assert!(matches!(
+        daemon.handle_request(UID, same).await,
+        Response::Error { message } if message.contains("the same")
+    ));
+    assert!(matches!(
+        daemon
+            .handle_request(
+                UID,
+                Request::LessonEvals {
+                    lesson: String::from("Bad Key")
+                }
+            )
+            .await,
+        Response::Error { .. }
+    ));
+    // Only the owner may.
+    assert!(matches!(
+        daemon.handle_request(UID + 1, read).await,
+        Response::Error { message } if message.contains("only the owner")
+    ));
 }

@@ -532,6 +532,14 @@ fn the_byte_cut_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_sources_proof_covers_the_shipped_verdict() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/sources.rs",
+        "formal/verus/src/sources.rs",
+    )
+}
+
+#[test]
 fn the_edit_attempt_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/edit_attempt.rs",

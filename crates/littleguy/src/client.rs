@@ -496,6 +496,12 @@ pub fn render(response: &Response) -> (String, bool) {
             render_shelf(*now_ms, *days, *partial, *catalog, shelf),
             true,
         ),
+        Response::Sources {
+            now_ms,
+            days,
+            partial,
+            sources,
+        } => (render_sources(*now_ms, *days, *partial, sources), true),
         Response::BriefWait {
             days,
             partial,
@@ -1349,6 +1355,59 @@ fn render_shelf(
     lines.join("\n")
 }
 
+/// The sources (ADR `the-owner-sees-what-the-assistant-reads`): the
+/// verdict, one line for each host, the most pages first, then the thin
+/// reasons.
+fn render_sources(
+    now_ms: i64,
+    days: u32,
+    partial: bool,
+    sources: &littleguy_core::sources::Sources,
+) -> String {
+    use littleguy_core::lately::ago;
+
+    let mut lines = vec![format!(
+        "the last {days} days: {}. {}",
+        sources.verdict.word(),
+        littleguy_core::sources::advice(sources)
+    )];
+    if partial {
+        lines.push(String::from(
+            "the fetch log keeps its newest rows only, so older pages of the window are gone",
+        ));
+    }
+    for host in &sources.hosts {
+        let thin = if host.thin > 0 {
+            format!(", {} thin", host.thin)
+        } else {
+            String::new()
+        };
+        let mostly = if host.mostly_thin {
+            "  [mostly thin]"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{:<32} {} pages{thin}, last {}{mostly}",
+            host.host,
+            host.pages,
+            ago(host.last_ms, now_ms)
+        ));
+    }
+    if sources.more_hosts > 0 {
+        lines.push(format!("and {} more hosts", sources.more_hosts));
+    }
+    if !sources.reasons.is_empty() {
+        let reasons: Vec<String> = sources
+            .reasons
+            .iter()
+            .map(|(reason, n)| format!("{reason} {n}"))
+            .collect();
+        lines.push(format!("thin, by reason: {}", reasons.join(", ")));
+    }
+    lines.join("\n")
+}
+
 /// The brief wait (ADR `the-brief-meets-the-owner`): one line for each
 /// morning, the newest first, then the advice on the time of the brief.
 fn render_brief_wait(
@@ -2135,6 +2194,35 @@ mod tests {
         assert!(lines[4].starts_with("  pivot asks"));
         assert_eq!(lines[5], "units 2, violations 0");
         assert_eq!(lines[6], "unknown outcomes: rerun 1");
+    }
+
+    #[test]
+    fn the_sources_list_each_host_with_the_verdict() {
+        use littleguy_core::sources::{DAY_MS, HostReads, tally};
+
+        let now = 1_797_422_400_000;
+        let host = |name: &str, pages, thin| HostReads {
+            host: name.to_owned(),
+            pages,
+            thin,
+            last_ms: now - 2 * DAY_MS,
+        };
+        let sources = tally(
+            &[host("arxiv.org", 18, 0), host("notion.site", 3, 3)],
+            vec![(String::from("empty_root"), 3)],
+        );
+        let text = render_sources(now, 14, true, &sources);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("the last 14 days: a browser would help. 3 of 21 pages"));
+        assert!(lines[1].starts_with("the fetch log keeps its newest rows only"));
+        assert!(lines[2].starts_with("arxiv.org") && lines[2].contains("18 pages, last 2 d ago"));
+        assert!(lines[3].contains("3 thin") && lines[3].ends_with("[mostly thin]"));
+        assert_eq!(lines[4], "thin, by reason: empty_root 3");
+        assert_eq!(
+            render_sources(now, 14, false, &tally(&[], Vec::new())),
+            "the last 14 days: too few pages. 0 pages read in this window: too few to judge. \
+             A verdict needs 20 pages or more."
+        );
     }
 
     #[test]

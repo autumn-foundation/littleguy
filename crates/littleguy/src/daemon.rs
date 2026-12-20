@@ -2094,6 +2094,7 @@ impl Daemon {
             | Request::Rhythm { .. }
             | Request::BriefWait { .. }
             | Request::Shelf { .. }
+            | Request::Sources { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -5543,6 +5544,8 @@ mod scripts;
 mod shelf;
 #[cfg(feature = "skills")]
 mod skills;
+#[cfg(feature = "sources")]
+mod sources;
 mod usage;
 #[cfg(feature = "discord")]
 pub use discord::DiscordLink;
@@ -10845,6 +10848,27 @@ mod tests {
         );
         assert!(matches!(
             daemon.handle_request(UID + 1, shelf).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+    }
+
+    #[cfg(feature = "sources")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_the_sources_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1-1", "tea")).await;
+        let sources = Request::Sources { days: Some(7) };
+        assert!(matches!(
+            daemon.handle_request(UID, sources.clone()).await,
+            Response::Sources {
+                days: 7,
+                partial: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            daemon.handle_request(UID + 1, sources).await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
     }

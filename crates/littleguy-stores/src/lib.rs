@@ -76,6 +76,7 @@ pub mod metaskill_edits;
 pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
+pub mod off_ledger;
 #[cfg(feature = "skills")]
 pub mod outside_merges;
 #[cfg(feature = "patches")]

@@ -158,7 +158,14 @@ async fn a_skill_that_hurts_closes_into_the_log() {
     assert_eq!(stores.skill_drafts().unwrap(), []);
     assert_eq!(stores.eval_gate_counts().unwrap(), (1, 1));
     // The spend of the trials lands on the agent.
-    assert_eq!(stores.skill_trial_spend(0).unwrap()[0].calls, 20);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_EVALS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        20
+    );
 }
 
 #[tokio::test]
@@ -940,14 +947,28 @@ async fn a_flagged_draft_runs_no_trial_and_waits() {
         .unwrap();
     assert_eq!(vet.verdict, "flag");
     assert_eq!(vet.prompt, crate::skill_vet::PROMPT);
-    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 1);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_VETS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        1
+    );
 
     // The owner asks for the evals again: the kept vet flags with no call.
     assert!(stores.rerun_draft_evals(draft, "owner", 2).unwrap());
     pass(&stores, &flagged, &fixed(&flagged), &fake, clock)
         .await
         .unwrap();
-    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 1);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_VETS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        1
+    );
     assert_eq!(
         stores.draft_eval_run(draft).unwrap().unwrap().state,
         FLAGGED
@@ -1061,13 +1082,27 @@ async fn a_pass_vets_script_drafts_and_added_texts_once() {
         None,
         "the queue is empty"
     );
-    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 2);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_VETS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        2
+    );
 
     // A second pass keeps the vet of the same text, with no call.
     pass(&stores, &vetted, &fixed(&vetted), &fake, clock)
         .await
         .unwrap();
-    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 2);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_VETS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        2
+    );
 
     // With the vet off, an added text waits in the queue.
     stores

@@ -92,17 +92,16 @@ pub(super) async fn answer(
     })
 }
 
-/// The model calls of the eval trials of skills since `since_ms`, in
-/// slots. Each trial runs on its own temporary database, so its calls miss
-/// the ledger of the runtime. The store keeps them, and the spend adds
-/// them too (ADR `a-skill-proves-its-gain`).
-#[cfg(feature = "skills")]
+/// The model calls since `since_ms` that the cost ledger does not hold,
+/// in slots. A trial runs on its own temporary database, and a vet or a
+/// task skill calls the model outside a run. The stores keep these calls,
+/// and the spend adds the same stores.
 fn trial_slots(stores: Option<&SqliteStores>, since_ms: i64) -> Result<Vec<Slot>> {
     let Some(stores) = stores else {
         return Ok(Vec::new());
     };
     Ok(stores
-        .skill_trial_slots(since_ms, SLOT_MS)?
+        .off_ledger_slots(littleguy_stores::off_ledger::ALL, since_ms, SLOT_MS)?
         .into_iter()
         .map(|(start_ms, calls, cost_usd_micros, unpriced_calls)| Slot {
             start_ms,
@@ -111,16 +110,6 @@ fn trial_slots(stores: Option<&SqliteStores>, since_ms: i64) -> Result<Vec<Slot>
             unpriced_calls,
         })
         .collect())
-}
-
-/// A build without skills runs no eval trials.
-#[cfg(not(feature = "skills"))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the build with skills reads the store, which can fail"
-)]
-const fn trial_slots(_stores: Option<&SqliteStores>, _since_ms: i64) -> Result<Vec<Slot>> {
-    Ok(Vec::new())
 }
 
 /// The `count` local days that end with the day of `now`, today first,

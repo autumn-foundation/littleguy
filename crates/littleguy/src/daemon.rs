@@ -2603,23 +2603,33 @@ impl Daemon {
         if self.store.is_delivered(&channel, &sender, &message.id) {
             return Ok(None);
         }
-        // A request waits, so the message runs after the decision.
-        if self.waiting.is_some() {
-            let known = self.held.iter().any(|(held, m)| {
-                *held == service && m.id == message.id && m.channel_id == message.channel_id
-            });
-            if !known {
-                self.held.push_back((service, message.clone()));
-            }
-            return Ok(None);
-        }
         let inbound = Inbound {
             channel,
             sender: sender.clone(),
             message_id: chat_message_id(service, message)?,
             text: message.content.clone(),
         };
-        let response = self.handle(&inbound, &message.channel_id).await?;
+        let response = if self.waiting.is_some() {
+            // A request waits. Only a message for the assistant waits with
+            // it, and runs after the decision. A stranger gets the answer
+            // of the route at once, so a stranger never grows the held
+            // queue.
+            match route(&self.routing, &inbound) {
+                Route::Agent(_) => {
+                    let known = self.held.iter().any(|(held, m)| {
+                        *held == service && m.id == message.id && m.channel_id == message.channel_id
+                    });
+                    if !known {
+                        self.held.push_back((service, message.clone()));
+                    }
+                    return Ok(None);
+                }
+                Route::Pairing => self.issue_code(&inbound, &message.channel_id),
+                Route::Drop => return Ok(None),
+            }
+        } else {
+            self.handle(&inbound, &message.channel_id).await?
+        };
         let (text, track) = match response {
             Response::Reply { text, .. } => (text, true),
             // The op ran before, but its reply did not go out.

@@ -2912,8 +2912,20 @@ async fn the_history_lists_past_conversations_and_opens_one_read_only() {
 /// through a long thread, and axe counts that as a serious violation
 /// (`scrollable-region-focusable`). The scroll box takes a tab stop, and a
 /// name, so a screen reader says what the tab stop is.
+const NAMED_THREAD: &str = "#scroller[tabindex='0'][role='region'][aria-label='Conversation']";
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_thread_takes_a_named_tab_stop_so_the_keyboard_can_scroll_it() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    let home = rig.client.get("/").send().await;
+    home.assert_selector_count(NAMED_THREAD, 1);
+}
+
+/// A past conversation scrolls by keyboard too, as the chat does.
+#[cfg(feature = "history")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_past_thread_takes_a_named_tab_stop_so_the_keyboard_can_scroll_it() {
     let rig = rig(&config(false)).await;
     sign_in(&rig).await;
     for (id, text) in [("cli-1-1", "green tea"), ("cli-2-1", "oolong")] {
@@ -2933,10 +2945,6 @@ async fn the_thread_takes_a_named_tab_stop_so_the_keyboard_can_scroll_it() {
         })
         .await
         .unwrap();
-    let named = "#scroller[tabindex='0'][role='region'][aria-label='Conversation']";
-    let home = rig.client.get("/").send().await;
-    home.assert_selector_count(named, 1);
-
     let listing = rig.client.get("/history").send().await;
     let old: Vec<String> = listing
         .selector_attr("ul.conversations a", "href")
@@ -2946,7 +2954,7 @@ async fn the_thread_takes_a_named_tab_stop_so_the_keyboard_can_scroll_it() {
         .collect();
     let past = rig.client.get(&old[0]).send().await;
     past.assert_status(200);
-    past.assert_selector_count(named, 1);
+    past.assert_selector_count(NAMED_THREAD, 1);
 }
 
 #[cfg(feature = "history-find")]

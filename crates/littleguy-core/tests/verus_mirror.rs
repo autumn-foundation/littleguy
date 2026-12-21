@@ -578,3 +578,31 @@ fn the_tick_model_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/tick_model.rs",
     )
 }
+
+/// Fails unless this file checks every proof under `formal/verus/src` that
+/// holds a mirror body. A proof that this file leaves out goes unchecked.
+#[test]
+fn every_proof_with_a_mirror_body_is_checked() -> TestResult {
+    let this = include_str!("verus_mirror.rs");
+    let mut unchecked = Vec::new();
+    for entry in std::fs::read_dir(root().join("formal/verus/src"))? {
+        let path = entry?.path();
+        let text = std::fs::read_to_string(&path)?;
+        if !text
+            .lines()
+            .any(|line| line.trim().starts_with("// mirror-begin"))
+        {
+            continue;
+        }
+        let name = format!(
+            "\"formal/verus/src/{}\"",
+            path.file_name().ok_or("no file name")?.to_string_lossy()
+        );
+        if !this.contains(&name) {
+            unchecked.push(name);
+        }
+    }
+    unchecked.sort();
+    assert!(unchecked.is_empty(), "unchecked proofs: {unchecked:?}");
+    Ok(())
+}

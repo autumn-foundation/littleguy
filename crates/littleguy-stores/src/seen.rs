@@ -10,6 +10,9 @@
 //! window drops turns, but a row stays until the owner looks (ADR
 //! `news-outlives-the-window`).
 
+use std::any::Any;
+use std::sync::PoisonError;
+
 use autumn_harvest_agent::AgentError;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -118,27 +121,146 @@ impl SqliteStores {
             let mark = read_mark(tx)?;
             let kept = kept_rows(tx)?;
             let plan = plan(mark.as_ref(), &kept);
-            let held = u64::try_from(kept.len()).unwrap_or(u64::MAX);
-            let added = u64::try_from(plan.keep.len()).unwrap_or(u64::MAX);
-            for id in plan.drop {
-                tx.execute(
-                    "DELETE FROM kept_news WHERE id = ?1",
-                    params![id.cast_signed()],
-                )?;
-            }
-            for (anchor, text) in plan.keep {
-                let tail = serde_json::to_string(&anchor.tail).map_err(Failure::Json)?;
-                tx.execute(
-                    "INSERT INTO kept_news (turns, tail, text) VALUES (?1, ?2, ?3)",
-                    params![anchor.turns.cast_signed(), tail, text],
-                )?;
-            }
-            if must_trim(held, added, MAX_KEPT.cast_unsigned()) {
-                tx.execute(TRIM, params![MAX_KEPT])?;
-            }
-            Ok(())
+            apply(tx, &kept, plan)
         })
     }
+
+    /// Applies the plan of the kept news in one write, as
+    /// [`SqliteStores::settle_news`] does with no mark. `plan` gets `key`,
+    /// the seen mark and the kept rows, and nothing else decides it.
+    ///
+    /// The store keeps the key of the last keyed settle that changed
+    /// nothing, and the version of the news that it read. When the key and
+    /// the version are the same again, the plan changes nothing again. So
+    /// the settle reads no row and runs no plan. The loop settles twice in
+    /// each op, and with no tick the thread is the same both times. The
+    /// read of up to 500 rows was most of the SQL of each message
+    /// (`docs/sql-profiles/kept-news-settle-once`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn settle_news_keyed<K: PartialEq + Send + 'static>(
+        &self,
+        key: K,
+        plan: impl FnOnce(&K, Option<&SeenMark>, &[KeptNews]) -> NewsPlan,
+    ) -> Result<(), AgentError> {
+        // The settle checks the version in its own transaction. So a key
+        // that another settle kept meanwhile is still sound, and the lock
+        // need not span the write.
+        let before = self
+            .news
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let still = self.write(|tx| {
+            let version = news_version(tx)?;
+            let same = before.as_ref().is_some_and(|settled| {
+                settled.version.same(&version) && settled.key.downcast_ref::<K>() == Some(&key)
+            });
+            if same {
+                return Ok(Some(version));
+            }
+            let kept = kept_rows(tx)?;
+            let plan = plan(&key, version.mark.as_ref(), &kept);
+            if plan.keep.is_empty() && plan.drop.is_empty() {
+                return Ok(Some(version));
+            }
+            apply(tx, &kept, plan)?;
+            Ok(None)
+        })?;
+        *self.news.lock().unwrap_or_else(PoisonError::into_inner) = still.map(|version| Settled {
+            key: Box::new(key),
+            version,
+        });
+        Ok(())
+    }
+}
+
+/// The key and the version of the news of the last keyed settle that
+/// changed nothing.
+pub(crate) struct Settled {
+    /// The key of the plan.
+    key: Box<dyn Any + Send>,
+    /// The version of the news that the settle read.
+    version: NewsVersion,
+}
+
+/// What a plan of the kept news reads: the seen mark, and the rows, named
+/// by their count and their largest id.
+///
+/// An id grows and never comes back (`AUTOINCREMENT`), and no write
+/// changes a row. So a later state of one file with the same count and the
+/// same largest id holds the same rows. Each row of the later state has an
+/// id up to that largest id, so the earlier state held it. The count is the
+/// same, so no row went (`formal/verus/src/news_trim.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewsVersion {
+    /// The seen mark, or `None` before the first mark.
+    pub mark: Option<SeenMark>,
+    /// The count of kept rows.
+    pub rows: u64,
+    /// The largest id of a kept row, or 0 with no row.
+    pub newest: u64,
+}
+
+impl NewsVersion {
+    /// Whether `self` and `other` name the same mark and the same rows.
+    #[must_use]
+    pub fn same(&self, other: &Self) -> bool {
+        self.mark == other.mark && same_rows(self.rows, self.newest, other.rows, other.newest)
+    }
+}
+
+/// Whether two states of the kept news of one file hold the same rows: the
+/// one with `rows` rows and the largest id `newest`, and the one with
+/// `then_rows` rows and the largest id `then_newest`.
+#[must_use]
+pub const fn same_rows(rows: u64, newest: u64, then_rows: u64, then_newest: u64) -> bool {
+    // mirror-begin same_rows
+    rows == then_rows && newest == then_newest
+    // mirror-end same_rows
+}
+
+/// Drops and adds the rows of `plan`, and trims the rows to the cap when
+/// the `kept` rows and the new rows can pass it.
+fn apply(tx: &Connection, kept: &[KeptNews], plan: NewsPlan) -> Result<(), Failure> {
+    let held = u64::try_from(kept.len()).unwrap_or(u64::MAX);
+    let added = u64::try_from(plan.keep.len()).unwrap_or(u64::MAX);
+    for id in plan.drop {
+        tx.execute(
+            "DELETE FROM kept_news WHERE id = ?1",
+            params![id.cast_signed()],
+        )?;
+    }
+    for (anchor, text) in plan.keep {
+        let tail = serde_json::to_string(&anchor.tail).map_err(Failure::Json)?;
+        tx.execute(
+            "INSERT INTO kept_news (turns, tail, text) VALUES (?1, ?2, ?3)",
+            params![anchor.turns.cast_signed(), tail, text],
+        )?;
+    }
+    if must_trim(held, added, MAX_KEPT.cast_unsigned()) {
+        tx.execute(TRIM, params![MAX_KEPT])?;
+    }
+    Ok(())
+}
+
+/// The version of the kept news. Each scalar is one step of the VM:
+/// `count(*)` counts the rows from the pages of the table, with no loop
+/// over the rows, and `max(id)` reads the last key.
+fn news_version(conn: &Connection) -> Result<NewsVersion, Failure> {
+    let mark = read_mark(conn)?;
+    let (rows, newest) = conn.query_row(
+        "SELECT (SELECT count(*) FROM kept_news), (SELECT coalesce(max(id), 0) FROM kept_news)",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    Ok(NewsVersion {
+        mark,
+        rows: rows.cast_unsigned(),
+        newest: newest.cast_unsigned(),
+    })
 }
 
 /// Keeps `mark` as the one seen mark.
@@ -365,6 +487,82 @@ mod tests {
             .unwrap()
     }
 
+    /// A plan of the kept news that only the key `key`, the mark and the
+    /// rows decide, as the plan of the loop does.
+    fn keyed_plan(key: u64, mark: Option<&SeenMark>, kept: &[KeptNews]) -> NewsPlan {
+        let turns = mark.map_or(0, |mark| mark.turns);
+        let pick = key + turns + kept.len() as u64;
+        match pick % 4 {
+            0 => plan(&[(pick, "news")], &[]),
+            1 => NewsPlan {
+                keep: Vec::new(),
+                drop: kept.first().map(|row| row.id).into_iter().collect(),
+            },
+            _ => NewsPlan::default(),
+        }
+    }
+
+    /// One step of the keyed proptest.
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// A keyed settle of the loop with this key.
+        Keyed(u64),
+        /// A mark of a page.
+        Mark(u64),
+        /// A settle that drops the row at this place.
+        Drop(usize),
+    }
+
+    fn step() -> impl proptest::strategy::Strategy<Value = Step> {
+        use proptest::prelude::*;
+        prop_oneof![
+            4 => (0_u64..3).prop_map(Step::Keyed),
+            1 => (0_u64..4).prop_map(Step::Mark),
+            1 => (0_usize..6).prop_map(Step::Drop),
+        ]
+    }
+
+    #[test]
+    fn a_plan_that_changes_rows_keeps_no_key() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let mut runs = 0;
+        for _ in 0..3 {
+            stores
+                .settle_news_keyed(1_u8, |_, _, _| {
+                    runs += 1;
+                    plan(&[(1, "news")], &[])
+                })
+                .unwrap();
+        }
+        assert_eq!(runs, 3, "a plan that keeps a row runs at each settle");
+        assert_eq!(stores.kept_news().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_key_of_another_type_reads_again() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let mut runs = 0;
+        stores
+            .settle_news_keyed(1_u8, |_, _, _| {
+                runs += 1;
+                NewsPlan::default()
+            })
+            .unwrap();
+        stores
+            .settle_news_keyed(1_u16, |_, _, _| {
+                runs += 1;
+                NewsPlan::default()
+            })
+            .unwrap();
+        stores
+            .settle_news_keyed(1_u16, |_, _, _| {
+                runs += 1;
+                NewsPlan::default()
+            })
+            .unwrap();
+        assert_eq!(runs, 2, "only the same key of the same type skips");
+    }
+
     proptest::proptest! {
         /// The trim keeps the same rows as the scan of each row against the
         /// list of the newest ids: with fewer rows than the cap, at the cap,
@@ -380,6 +578,52 @@ mod tests {
                 left_after(TRIM, &steps, cap),
                 left_after(scan, &steps, cap)
             );
+        }
+
+        /// Keyed settles leave the same rows and the same mark as settles
+        /// that read the rows each time, after each step: with marks and
+        /// drops between, and plans that keep, drop or change nothing.
+        #[test]
+        fn the_keyed_settles_keep_the_rows_of_a_read_at_each_settle(
+            steps in proptest::collection::vec(step(), 0..40),
+        ) {
+            let keyed = SqliteStores::open_in_memory().unwrap();
+            let read = SqliteStores::open_in_memory().unwrap();
+            for step in steps {
+                match step {
+                    Step::Keyed(key) => {
+                        keyed
+                            .settle_news_keyed(key, |key, mark, kept| keyed_plan(*key, mark, kept))
+                            .unwrap();
+                        read.settle_news(None, |mark, kept| keyed_plan(key, mark, kept))
+                            .unwrap();
+                    }
+                    Step::Mark(turns) => {
+                        keyed.mark_seen(&anchor(turns)).unwrap();
+                        read.mark_seen(&anchor(turns)).unwrap();
+                    }
+                    Step::Drop(at) => {
+                        for stores in [&keyed, &read] {
+                            stores
+                                .settle_news(None, |_, kept| NewsPlan {
+                                    keep: Vec::new(),
+                                    drop: kept.get(at).map(|row| row.id).into_iter().collect(),
+                                })
+                                .unwrap();
+                        }
+                    }
+                }
+                proptest::prop_assert_eq!(keyed.kept_news().unwrap(), read.kept_news().unwrap());
+                proptest::prop_assert_eq!(keyed.seen_mark().unwrap(), read.seen_mark().unwrap());
+            }
+        }
+
+        /// Two versions are the same exactly when the counts and the
+        /// largest ids are equal.
+        #[test]
+        fn same_rows_compares_both(a: u64, b: u64, c: u64, d: u64) {
+            proptest::prop_assert_eq!(same_rows(a, b, c, d), a == c && b == d);
+            proptest::prop_assert!(same_rows(a, b, a, b));
         }
 
         /// The guard trims exactly when the rows that a settle held and the

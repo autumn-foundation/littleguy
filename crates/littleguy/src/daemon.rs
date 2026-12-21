@@ -5627,13 +5627,17 @@ fn mark_seen(
 /// Keeps each unread news turn of `transcript` that no row holds yet, so
 /// the news outlives the window (ADR `news-outlives-the-window`). A
 /// failure only warns: the news still counts while it stays in the window.
+///
+/// The spine keys the settle. An op settles before and after its drive,
+/// and with no tick between, the second settle of one op and the first of
+/// the next see the same spine. Then the store skips the read of the rows
+/// (`docs/sql-profiles/kept-news-settle-once`).
 fn keep_news(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMessage]) {
     let Some(stores) = &kit.stores else {
         return;
     };
-    let spine = spine(transcript);
-    if let Err(error) = stores.settle_news(None, |mark, kept| {
-        crate::unread::kept::keep(&spine, mark, kept)
+    if let Err(error) = stores.settle_news_keyed(spine(transcript), |spine, mark, kept| {
+        crate::unread::kept::keep(spine, mark, kept)
     }) {
         tracing::warn!(%error, "the news did not keep");
     }

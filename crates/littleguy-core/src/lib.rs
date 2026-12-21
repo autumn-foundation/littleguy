@@ -47,6 +47,7 @@ pub mod mutant_gate;
 pub mod mutant_plan;
 pub mod no_change;
 pub mod note_name;
+pub mod note_undo;
 pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;

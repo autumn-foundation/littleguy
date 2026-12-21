@@ -75,6 +75,33 @@ async fn a_store_on_disk_reports_its_size_and_its_backups() {
     assert!(health.history.is_none());
 }
 
+#[tokio::test]
+async fn a_store_on_disk_syncs_its_log_on_each_write() {
+    // ADR `the-memory-log-syncs-on-the-write`: no flusher thread wakes on
+    // a timer, and a write still lasts across a reopen.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
+    store
+        .apply(&scope(), add("Mark likes tea"), &EditKey::new("k1"))
+        .await
+        .unwrap();
+    let health = store.health().await.unwrap();
+    assert_eq!(health.wal.durability, "synchronous");
+    assert!(health.wal.healthy);
+    let nodes = health.nodes;
+    drop(store);
+    let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
+    assert_eq!(store.health().await.unwrap().nodes, nodes);
+}
+
+#[tokio::test]
+async fn a_store_in_memory_syncs_its_log_on_each_write() {
+    let store = store().await;
+    let health = store.health().await.unwrap();
+    assert_eq!(health.wal.durability, "synchronous");
+}
+
 #[test]
 fn a_missing_directory_has_no_size() {
     let dir = tempfile::tempdir().unwrap();

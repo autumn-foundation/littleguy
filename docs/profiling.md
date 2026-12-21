@@ -56,7 +56,8 @@ op (one message) and of the memory work of one op: the episode append
 and the read of the stored episode log. It prints the cost of the model
 stack of one op: the wrappers around the model, which rewrite each
 request, and the offline answer. It prints the cost of the wake read of
-one tick too. `daemon.callgrind.txt` lists the functions by
+one tick too, and the whole cost and the wakes of the flusher of the
+memory log, a thread outside each op and each tick. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
 

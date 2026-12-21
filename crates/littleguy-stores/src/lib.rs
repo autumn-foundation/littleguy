@@ -115,7 +115,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 35;
+pub const SCHEMA_VERSION: i64 = 36;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -456,6 +456,17 @@ CREATE TABLE IF NOT EXISTS notes (
     text       TEXT NOT NULL,
     updated_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS note_marks (
+    name    TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS note_priors (
+    key      TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    text     TEXT,
+    until_ms INTEGER NOT NULL,
+    undone   INTEGER
+);
 CREATE TABLE IF NOT EXISTS patches (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     title      TEXT NOT NULL,
@@ -668,6 +679,7 @@ CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
 CREATE INDEX IF NOT EXISTS goals_status ON goals (status, next_check_ms);
 CREATE INDEX IF NOT EXISTS goal_notes_goal ON goal_notes (goal, id);
+CREATE INDEX IF NOT EXISTS note_priors_until ON note_priors (until_ms);
 CREATE INDEX IF NOT EXISTS skill_drafts_status ON skill_drafts (status, name);
 CREATE INDEX IF NOT EXISTS skill_eval_runs_state ON skill_eval_runs (state, id);
 CREATE INDEX IF NOT EXISTS skill_eval_runs_draft ON skill_eval_runs (draft, id);
@@ -748,6 +760,10 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
+/// `note_marks` and `note_priors` are not copied. A prior only serves the
+/// undo of a write in the op that runs it (ADR
+/// `a-note-takes-back-its-own-write`), and a move runs before any op. The
+/// version of each moved note starts again at 0.
 const TABLES: [&str; 41] = [
     "memory_scopes",
     "memory_edits",
@@ -813,6 +829,9 @@ pub struct SqliteStores {
     source: Source,
     /// The blocks of a new scope. [`SqliteStores::set_limits`] sizes them.
     template: Mutex<Vec<MemoryBlock>>,
+    /// The last keyed settle of the kept news that changed nothing
+    /// ([`SqliteStores::settle_news_keyed`]).
+    news: Mutex<Option<seen::Settled>>,
 }
 
 impl std::fmt::Debug for SqliteStores {
@@ -861,6 +880,7 @@ impl SqliteStores {
         Ok(Self {
             source: Source::Shared(path),
             template: Mutex::new(MemoryBlock::defaults()),
+            news: Mutex::new(None),
         })
     }
 
@@ -897,6 +917,7 @@ impl SqliteStores {
         Ok(Self {
             source: Source::Held(Mutex::new(conn)),
             template: Mutex::new(MemoryBlock::defaults()),
+            news: Mutex::new(None),
         })
     }
 

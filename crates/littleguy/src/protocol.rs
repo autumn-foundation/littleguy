@@ -833,6 +833,23 @@ pub struct SkillEntry {
     /// The mean of its own kept run, the floor of its cases in a merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_mean: Option<u32>,
+    /// The kept skills that its text absorbed, when an accepted merge
+    /// wrote it. zerg offers to demote their shared copies when the owner
+    /// promotes the merge (ADR `skills-consolidate-before-accept`). An
+    /// owner add over the merge, or an older daemon, sends none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_from: Vec<MergedSource>,
+}
+
+/// One kept skill that an accepted merge absorbed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedSource {
+    /// Its name on the agent that kept it.
+    pub name: String,
+    /// The agent that kept it, for a merge across agents. `None` for a
+    /// skill of this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 /// One kept skill of another agent, or of this one, that a merge across
@@ -3666,6 +3683,31 @@ mod tests {
         let line = serde_json::to_string(&request).unwrap();
         assert!(line.contains(r#""kind":"propose_merge""#), "{line}");
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+    }
+
+    /// A merged skill names its sources, and an entry of an older daemon
+    /// with none still parses.
+    #[test]
+    fn a_skill_entry_names_what_it_merged() {
+        let old = serde_json::json!({
+            "name": "mail", "description": "Send a mail.", "body": "1. Send.",
+            "author": null, "path": "/s/mail/SKILL.md",
+        });
+        let entry: SkillEntry = serde_json::from_value(old).unwrap();
+        assert_eq!(entry.merged_from, []);
+        let merged = SkillEntry {
+            merged_from: vec![MergedSource {
+                name: String::from("mail-out"),
+                agent: Some(String::from("bo")),
+            }],
+            ..entry
+        };
+        let value = serde_json::to_value(&merged).unwrap();
+        assert_eq!(
+            value["merged_from"],
+            serde_json::json!([{"name": "mail-out", "agent": "bo"}])
+        );
+        assert_eq!(serde_json::from_value::<SkillEntry>(value).unwrap(), merged);
     }
 
     /// An accept of a script names each flag that the owner clears, and

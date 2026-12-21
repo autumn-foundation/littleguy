@@ -53,7 +53,7 @@ camel = []
 batch = ["dep:littleguy-core"]
 # The memory blocks and the episode log in AletheiaDB, with the facts and
 # episodes that `recall` finds by meaning (`aletheia`, ADR 0047).
-aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", "dep:tokio"]
+aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", "dep:tokio", "dep:toml"]
 # `connect`: the Muse engine of AletheiaDB finds the facts and episodes
 # between topics (`semantic-reasoning`, ADR 0049).
 semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]
@@ -95,6 +95,8 @@ san-mateo-sqlite = { version = "0.5", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# The version of `autumn-plugin-aletheiadb`, whose config holds a `toml::Table`.
+toml = { version = "1", optional = true }
 uuid = { version = "1", optional = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
@@ -130,6 +132,10 @@ name = "find_stops_at_the_cap"
 required-features = ["history-find"]
 
 [[test]]
+name = "find_reads_only_the_hits"
+required-features = ["history-find"]
+
+[[test]]
 name = "listing_reads_each_op_once"
 required-features = ["history"]
 
@@ -154,6 +160,9 @@ name = "kept_news_trim_reads_little"
 
 [[test]]
 name = "kept_news_settle_skips_the_trim"
+
+[[test]]
+name = "kept_news_settle_once"
 
 [lints]
 workspace = true

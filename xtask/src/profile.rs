@@ -433,6 +433,16 @@ const PER_TICK: [(&str, &str); 1] = [(
     "<autumn_harvest_sqlite::runtime::SqliteRuntime>::next_wake_since ",
 )];
 
+/// The background flusher of the write-ahead log of the memory store, and
+/// the drain that each of its wakes runs. The flusher runs on its own
+/// thread for the life of the daemon, outside each op and each tick. It
+/// wakes on a timer whether or not a write waits, so an idle daemon pays
+/// for it every second. The summary prints its whole cost and its wakes.
+const FLUSHER: (&str, &str) = (
+    "<aletheiadb::storage::wal::concurrent_system::ConcurrentWalSystem>::flush_loop ",
+    "<aletheiadb::storage::wal::concurrent_system::BackgroundFlusher>::drain_and_flush ",
+);
+
 /// The inclusive cost and the call count of the function `name` in a
 /// `callgrind_annotate --inclusive=yes --tree=caller` summary.
 ///
@@ -468,6 +478,19 @@ pub fn per_call(tree: &str, name: &str) -> Option<(u64, u64)> {
         }
     }
     None
+}
+
+/// The line of the summary on the memory flusher: its whole cost and its
+/// wakes, or none when the run started no flusher.
+pub fn flusher_line(tree: &str) -> String {
+    let (loop_fn, wake_fn) = FLUSHER;
+    match per_call(tree, loop_fn) {
+        Some((cost, _)) => {
+            let wakes = per_call(tree, wake_fn).map_or(0, |(_, calls)| calls);
+            format!("memory flusher: {cost} instructions, {wakes} wakes")
+        }
+        None => String::from("memory flusher: none"),
+    }
 }
 
 /// The call count `(7x)` at the end of a line of a callgrind tree.
@@ -511,6 +534,7 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
                     }
                 }
             }
+            let _ = writeln!(head, "{}", flusher_line(&tree));
             if let Some((cost, ops)) = per_call(&tree, OP_FN) {
                 let _ = writeln!(head, "op: {ops} calls, {} instructions each", cost / ops);
                 for (label, name) in PER_OP {
@@ -733,6 +757,23 @@ mod tests {
  78,700,101 (18.36%)  *  src/daemon.rs:<lg::daemon::Daemon>::tick::{closure#0} [/lg]
 ";
         assert_eq!(per_call(tree, TICK_FN), Some((78_722_329, 34)));
+    }
+
+    #[test]
+    fn the_flusher_line_reads_the_cost_and_the_wakes_of_the_flusher() {
+        // The shape of the flusher thread in `--tree=caller` of valgrind 3.22.
+        let tree = "\
+ 14,624,832 ( 5.88%)  < /src/concurrent_system.rs:__rust_begin_short_backtrace::<..> (1x) [/lg]
+ 14,624,832 ( 5.88%)  *  /src/concurrent_system.rs:<aletheiadb::storage::wal::concurrent_system::ConcurrentWalSystem>::flush_loop [/lg]
+
+ 12,690,158 ( 5.10%)  < /src/concurrent_system.rs:<aletheiadb::storage::wal::concurrent_system::ConcurrentWalSystem>::flush_loop (5,991x) [/lg]
+ 12,690,158 ( 5.10%)  *  /src/concurrent_system.rs:<aletheiadb::storage::wal::concurrent_system::BackgroundFlusher>::drain_and_flush [/lg]
+";
+        assert_eq!(
+            flusher_line(tree),
+            "memory flusher: 14624832 instructions, 5991 wakes"
+        );
+        assert_eq!(flusher_line(""), "memory flusher: none");
     }
 
     #[test]

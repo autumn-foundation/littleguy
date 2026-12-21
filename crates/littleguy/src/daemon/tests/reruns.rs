@@ -73,17 +73,17 @@ fn broad(dir: &Path) -> Config {
 
 /// The tools that declare no class and are not idempotent, so the engine
 /// refuses a call of one that a restart starts again. Each one can land
-/// twice: a note write, an editor edit, a call of any catalog tool, a
-/// script or a job that runs again, and a fetch that logs its page again.
-/// A script or skill draft can write over a later draft of its name.
-/// A new tool goes here only when it can land twice too.
+/// twice: an editor edit, a call of any catalog tool, a script or a job
+/// that runs again, and a fetch that logs its page again. A script or
+/// skill draft can write over a later draft of its name. A new tool goes
+/// here only when it can land twice too. `note` declares `Clean` and
+/// takes back its own write (ADR `a-note-takes-back-its-own-write`), so
+/// it is no finding, and a restart still refuses it as unknown.
 const UNDECLARED: &[&str] = &[
     #[cfg(feature = "acp")]
     "editor_edit",
     #[cfg(feature = "catalog")]
     "execute_tool",
-    #[cfg(feature = "notes")]
-    "note",
     #[cfg(feature = "scripts")]
     "propose_script",
     #[cfg(feature = "skills")]

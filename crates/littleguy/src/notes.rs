@@ -20,11 +20,14 @@ use std::sync::Arc;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
-use jiff::Timestamp;
 use littleguy_stores::SqliteStores;
 use serde_json::{Value, json};
 
 use crate::tool_input::optional_text;
+
+mod undo;
+
+pub use undo::NoteTool;
 
 /// Where a note change goes after it lands in `memory.db` (ADR 0050).
 pub trait NoteMirror: Send + Sync {
@@ -164,55 +167,9 @@ pub fn tools(
     stores: &Arc<SqliteStores>,
     mirror: Option<Arc<dyn NoteMirror>>,
 ) -> Vec<Arc<dyn Tool>> {
-    let change = Arc::clone(stores);
     let read = Arc::clone(stores);
     vec![
-        FnTool::new(
-            "note",
-            "Write or delete one of your notes. action=write saves `text` under `name`: \
-             what you learned and will need again. It replaces a note of the same name. \
-             action=delete deletes the note `name`, for example one that you joined into \
-             another. Notes are your own, so this works on a heartbeat too, where \
-             write_file and delete_file are refused unless the owner lets a heartbeat \
-             change the workspace. Fix a note as soon as you learn it is wrong.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["write", "delete"]},
-                    "name": {"type": "string", "description": "A short name, such as ui-punchlist."},
-                    "text": {"type": "string", "description": "For write: the whole note, in markdown."},
-                },
-                "required": ["action", "name"],
-            }),
-            move |input| {
-                let stores = Arc::clone(&change);
-                let mirror = mirror.clone();
-                async move {
-                    let name = text(&input, "name")?;
-                    match text(&input, "action")? {
-                        "write" => {
-                            let body = text(&input, "text")?;
-                            let new =
-                                stores.write_note(name, body, Timestamp::now().as_millisecond())?;
-                            mirror_quietly(mirror.as_ref(), name.trim(), Some(body)).await;
-                            Ok(json!({"note": name.trim(), "new": new, "chars": body.chars().count()}))
-                        }
-                        "delete" => {
-                            let deleted = stores.delete_note(name)?;
-                            if deleted {
-                                mirror_quietly(mirror.as_ref(), name.trim(), None).await;
-                            }
-                            Ok(json!({"note": name.trim(), "deleted": deleted}))
-                        }
-                        other => Err(refuse(format!(
-                            "there is no action `{other}`. Use write or delete"
-                        ))),
-                    }
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
+        Arc::new(NoteTool::new(Arc::clone(stores), mirror)),
         FnTool::new(
             "read_note",
             "Read one of your notes by its `name`, with when it last changed. With no name, \

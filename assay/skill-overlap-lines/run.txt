@@ -1,0 +1,86 @@
+seed 1 library clusters at 450 (sizes): [3, 3, 3, 3, 3, 9, 6, 6, 3]
+  mixed: {"morning-brief", "reply-to-mail", "schedule-meeting"}
+  mixed: {"page-to-note", "watch-deploy"}
+  mixed: {"price-sweep", "research-idea"}
+seed 2 library clusters at 450 (sizes): [3, 3, 3, 3, 3, 9, 6, 3, 3, 3]
+  mixed: {"morning-brief", "reply-to-mail", "schedule-meeting"}
+  mixed: {"page-to-note", "research-idea"}
+seed 3 library clusters at 450 (sizes): [3, 6, 3, 3, 3, 9, 3, 3, 3, 3]
+  mixed: {"explain-code", "page-to-note"}
+  mixed: {"morning-brief", "reply-to-mail", "schedule-meeting"}
+
+== arm traces, score shipped
+line  recall  false-variant  sibling-false  mixed-libs  mean-ARI
+ 300  1.000   0.0878         0.4847         50/50      0.019
+ 350  0.999   0.0447         0.3014         50/50      0.174
+ 400  0.997   0.0193         0.1357         50/50      0.410
+ 450  0.983   0.0076         0.0563         50/50      0.653
+ 500  0.958   0.0027         0.0213         40/50      0.848
+ 550  0.881   0.0009         0.0076         22/50      0.900
+ 600  0.759   0.0002         0.0016          6/50      0.884
+ 650  0.598   0.0000         0.0003          1/50      0.798
+ 700  0.418   0.0000         0.0000          0/50      0.617
+ 750  0.263   0.0000         0.0000          0/50      0.406
+ 800  0.156   0.0000         0.0000          0/50      0.269
+ 850  0.083   0.0000         0.0000          0/50      0.144
+ 900  0.035   0.0000         0.0000          0/50      0.061
+
+== arm traces, score control-jaccard
+line  recall  false-variant  sibling-false  mixed-libs  mean-ARI
+ 300  0.999   0.0407         0.2728         50/50      0.182
+ 350  0.997   0.0167         0.1108         50/50      0.443
+ 400  0.997   0.0146         0.1010         50/50      0.481
+ 450  0.976   0.0037         0.0290         42/50      0.816
+ 500  0.976   0.0037         0.0290         42/50      0.816
+ 550  0.887   0.0006         0.0049         18/50      0.916
+ 600  0.862   0.0005         0.0037         15/50      0.914
+ 650  0.703   0.0001         0.0013          6/50      0.847
+ 700  0.579   0.0000         0.0001          0/50      0.769
+ 750  0.554   0.0000         0.0001          0/50      0.752
+ 800  0.363   0.0000         0.0001          0/50      0.534
+ 850  0.192   0.0000         0.0000          0/50      0.299
+ 900  0.191   0.0000         0.0000          0/50      0.297
+
+== arm no-traces, score shipped
+line  recall  false-variant  sibling-false  mixed-libs  mean-ARI
+ 300  0.999   0.0579         0.3817         50/50      0.130
+ 350  0.998   0.0265         0.1795         50/50      0.334
+ 400  0.997   0.0138         0.0910         50/50      0.525
+ 450  0.990   0.0070         0.0479         50/50      0.658
+ 500  0.965   0.0021         0.0167         32/50      0.880
+ 550  0.898   0.0010         0.0081         25/50      0.903
+ 600  0.782   0.0001         0.0012          6/50      0.904
+ 650  0.607   0.0000         0.0002          2/50      0.804
+ 700  0.443   0.0000         0.0000          0/50      0.639
+ 750  0.325   0.0000         0.0000          0/50      0.506
+ 800  0.205   0.0000         0.0000          0/50      0.343
+ 850  0.091   0.0000         0.0000          0/50      0.154
+ 900  0.054   0.0000         0.0000          0/50      0.087
+
+== arm no-traces, score control-jaccard
+line  recall  false-variant  sibling-false  mixed-libs  mean-ARI
+ 300  0.999   0.0407         0.2728         50/50      0.182
+ 350  0.997   0.0167         0.1108         50/50      0.443
+ 400  0.997   0.0146         0.1010         50/50      0.481
+ 450  0.976   0.0037         0.0290         42/50      0.816
+ 500  0.976   0.0037         0.0290         42/50      0.816
+ 550  0.887   0.0006         0.0049         18/50      0.916
+ 600  0.862   0.0005         0.0037         15/50      0.914
+ 650  0.703   0.0001         0.0013          6/50      0.847
+ 700  0.579   0.0000         0.0001          0/50      0.769
+ 750  0.554   0.0000         0.0001          0/50      0.752
+ 800  0.363   0.0000         0.0001          0/50      0.534
+ 850  0.192   0.0000         0.0000          0/50      0.299
+ 900  0.191   0.0000         0.0000          0/50      0.297
+
+Distinct pairs >= 600 (primary arm), by family pair, top 10:
+     28  morning-brief / reply-to-mail
+     13  page-to-note / watch-deploy
+     13  reply-to-mail / schedule-meeting
+     11  morning-brief / schedule-meeting
+      7  goal-progress / research-idea
+      3  page-to-note / research-idea
+      2  explain-code / tidy-workspace
+      2  memory-upkeep / page-to-note
+      1  debug-own-runs / memory-upkeep
+      1  explain-code / memory-upkeep

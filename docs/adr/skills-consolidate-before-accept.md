@@ -328,3 +328,17 @@ Step 4 stores `validated_on` on the kept evals:
   with the text that the ask carried, so a revision after the ask stops
   the merge. The others live on other agents: zerg shows them, and offers to
   retire each one after the accept.
+
+The Skills listing names the sources of a kept merge:
+
+- A kept skill gives `merged_from`, each source that its accepted merge
+  absorbed, by its name on its agent, with the agent for a merge across
+  agents. zerg reads it when the owner promotes the merge to the shared
+  library, and offers to demote the shared copies of its sources (zerg
+  ADR `skills-merge-with-evidence`).
+- It reads the newest accepted draft of the name whose text is the kept
+  text, with each script section written the same way. The owner may
+  accept an older draft over a newer one, so the id alone does not say
+  which draft wrote the file. A skill of another author is an add over
+  the merge, so it names no sources. Neither does text that no accepted
+  draft wrote.

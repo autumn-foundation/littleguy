@@ -2765,6 +2765,7 @@ mod tests {
             record: None,
             kept_cases: Vec::new(),
             kept_mean: None,
+            merged_from: Vec::new(),
             name: String::from("deploy"),
             description: String::from("Ship."),
             body: String::new(),

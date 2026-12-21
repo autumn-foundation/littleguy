@@ -7777,6 +7777,24 @@ mod tests {
         )
     }
 
+    /// The sources that the kept skill `name` merged, as the listing names
+    /// them: each name with its agent.
+    #[cfg(feature = "skills")]
+    async fn merged_from(daemon: &mut Daemon, name: &str) -> Vec<(String, Option<String>)> {
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        skills
+            .iter()
+            .find(|skill| skill.name == name)
+            .unwrap()
+            .merged_from
+            .iter()
+            .map(|source| (source.name.clone(), source.agent.clone()))
+            .collect()
+    }
+
     /// A source of `propose_merge`, of the agent `agent`.
     #[cfg(feature = "skills")]
     fn outside_source(agent: &str, name: &str, here: bool) -> crate::protocol::OutsideSource {
@@ -7880,6 +7898,14 @@ mod tests {
             names,
             ["fix-ci", "heal-ci", "mail", "mend-ci"],
             "only the source here retires"
+        );
+        assert_eq!(
+            merged_from(&mut daemon, "mail").await,
+            [
+                (String::from("send-mail"), Some(String::from("ana"))),
+                (String::from("mail-out"), Some(String::from("bo")))
+            ],
+            "each source by its name on its agent"
         );
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         assert_eq!(
@@ -8015,6 +8041,16 @@ mod tests {
         let mut names: Vec<&str> = shelf.skills.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["ci-repair", "send-mail"]);
+        let here = |name: &str| (name.to_owned(), None);
+        assert_eq!(
+            merged_from(&mut daemon, "ci-repair").await,
+            [here("fix-ci"), here("heal-ci"), here("mend-ci")]
+        );
+        assert_eq!(
+            merged_from(&mut daemon, "send-mail").await,
+            [],
+            "not a merge"
+        );
         let retired = dir.path().join("skills").join(crate::skills::RETIRED);
         let notes = std::fs::read_dir(&retired)
             .unwrap()
@@ -8033,6 +8069,23 @@ mod tests {
             .collect();
         assert_eq!(records, ["ci-repair", "send-mail"]);
         assert_eq!(consolidation_of(&mut daemon).await.clusters, []);
+        // An add of the owner over the merge names no sources.
+        daemon
+            .handle_request(
+                UID,
+                Request::AddSkill {
+                    name: String::from("ci-repair"),
+                    description: String::from("Fix a red run."),
+                    body: String::from("1. Read the log."),
+                    replace: true,
+                },
+            )
+            .await;
+        assert_eq!(
+            merged_from(&mut daemon, "ci-repair").await,
+            [],
+            "the owner's text is not the merge"
+        );
     }
 
     /// A `record_skill` call for the kept skill `name` read as `text`,

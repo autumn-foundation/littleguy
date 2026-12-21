@@ -9,35 +9,85 @@
 //! The read walks the ops newest first, in `signal_seq` order, and stops
 //! once it knows the answer. A hit waits for the id of its conversation
 //! until the walk reaches the clear before it, since the id is the first
-//! turn after that clear. So a phrase of many turns reads only the newest
-//! stretch of the history, not each op of it (ADR `sql-profiling`).
+//! turn after that clear, and that clear names it. So a phrase of many
+//! turns reads only the newest stretch of the history, not each op of it
+//! (ADR `sql-profiling`).
+//!
+//! SQLite hands back only the clears and the turns that hold the probe. A
+//! turn that misses the probe never reaches the caller, so a phrase that
+//! few turns hold costs about 23 VM steps for each op, not 38.
 
 use std::path::Path;
 
 use autumn_harvest_agent::AgentError;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::{Agent, OP_SIGNAL, like, open, read_error};
 
-/// The ops of an agent, newest first: each with whether it is a turn,
-/// whether it is a clear, and its text when it is a turn that holds the
-/// probe. The walk stops at the cap, so it reads the rows in key order and
-/// sorts nothing.
+/// The ops of an agent that the caller needs, newest first: each clear,
+/// and each turn that holds the probe. So SQLite hands back no turn that
+/// misses the probe. The walk stops at the cap, so it reads the rows in
+/// key order and sorts nothing.
+///
+/// Each row holds its text when it is a turn that holds the probe. A clear
+/// also holds the first turn of the conversation that it opens, its id, or
+/// 0 when that conversation has no turn. That column is NULL exactly for
+/// the rows that are no clear. The look for that turn stops at the next
+/// clear, so a run of conversations with no turn costs each clear one
+/// conversation, not the rest of the history. SQLite reuses no expression of a row,
+/// so each test of the action is one more call: a row that the `WHERE`
+/// keeps and that is no clear can only be a turn that holds the probe, so
+/// its text needs no second sift.
 const WALK: &str = "\
     SELECT s.signal_seq, s.received_at, \
-           (json_extract(s.payload_json, '$.op.type') = 'user_message' \
-            AND s.idempotency_key LIKE ?3 ESCAPE '\\') AS turn, \
-           coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript' \
-             AS clear, \
-           CASE WHEN json_extract(s.payload_json, '$.op.type') = 'user_message' \
-                     AND s.idempotency_key LIKE ?3 ESCAPE '\\' \
-                     AND instr(lower(coalesce(json_extract(s.payload_json, '$.op.text'), '')), \
-                               lower(?5)) > 0 \
-                THEN coalesce(json_extract(s.payload_json, '$.op.text'), '') END AS text \
+           CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') \
+                     = 'clear_transcript' \
+                THEN CASE WHEN json_extract(s.payload_json, '$.op.type') = 'user_message' \
+                               AND s.idempotency_key LIKE ?3 ESCAPE '\\' \
+                               AND instr(lower(coalesce(json_extract(s.payload_json, \
+                                                                    '$.op.text'), '')), \
+                                         lower(?5)) > 0 \
+                          THEN coalesce(json_extract(s.payload_json, '$.op.text'), '') END \
+                ELSE coalesce(json_extract(s.payload_json, '$.op.text'), '') END AS text, \
+           CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') \
+                     = 'clear_transcript' \
+                THEN coalesce((SELECT CASE WHEN t.signal_seq = s.signal_seq \
+                                                OR coalesce(json_extract(t.payload_json, \
+                                                                         '$.op.action'), '') \
+                                                   <> 'clear_transcript' \
+                                           THEN t.signal_seq ELSE 0 END \
+                               FROM harvest_signals AS t \
+                               CROSS JOIN harvest_executions AS f ON f.exec_id = t.exec_id \
+                               WHERE t.signal_seq >= s.signal_seq AND t.name = ?4 \
+                                 AND f.workflow_name = ?1 AND f.workflow_id = ?2 \
+                                 AND ((json_extract(t.payload_json, '$.op.type') = 'user_message' \
+                                       AND t.idempotency_key LIKE ?3 ESCAPE '\\') \
+                                      OR (t.signal_seq > s.signal_seq \
+                                          AND coalesce(json_extract(t.payload_json, \
+                                                                    '$.op.action'), '') \
+                                              = 'clear_transcript')) \
+                               ORDER BY t.signal_seq LIMIT 1), 0) END AS first \
     FROM harvest_signals AS s CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
     WHERE s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
+      AND ((json_extract(s.payload_json, '$.op.type') = 'user_message' \
+            AND s.idempotency_key LIKE ?3 ESCAPE '\\' \
+            AND instr(lower(coalesce(json_extract(s.payload_json, '$.op.text'), '')), \
+                      lower(?5)) > 0) \
+           OR coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript') \
     ORDER BY s.signal_seq DESC \
     /* scan: a find walks the ops newest first and stops at the cap */";
+
+/// The first turn of an agent: the id of the oldest conversation, which no
+/// clear opens. The walk reads it only when a hit of that conversation
+/// waits for its id.
+const FIRST: &str = "\
+    SELECT s.signal_seq \
+    FROM harvest_signals AS s CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
+    WHERE s.name = ?3 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
+      AND json_extract(s.payload_json, '$.op.type') = 'user_message' \
+      AND s.idempotency_key LIKE ?4 ESCAPE '\\' \
+    ORDER BY s.signal_seq LIMIT 1 \
+    /* scan: the walk stops at the first turn, near the start of the history */";
 
 /// Where a turn sits in the history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,46 +147,51 @@ pub fn find<T>(
         .map_err(|e| read_error(&e))?;
     // The hits from `waiting` on lack the id of their conversation.
     let mut waiting = 0;
-    // The oldest turn of the conversation that the walk is in.
-    let mut first = None;
     let mut live = true;
     while let Some(row) = rows.next().map_err(|e| read_error(&e))? {
         let seq: i64 = row.get(0).map_err(|e| read_error(&e))?;
-        let turn: Option<bool> = row.get(2).map_err(|e| read_error(&e))?;
-        let clear: bool = row.get(3).map_err(|e| read_error(&e))?;
-        if turn == Some(true) {
-            first = Some(seq);
-            let text: Option<String> = row.get(4).map_err(|e| read_error(&e))?;
-            if !found.more
-                && let Some(hit) = text.as_deref().and_then(&mut keep)
-            {
-                if found.hits.len() == cap {
-                    found.more = true;
-                } else {
-                    let at_ms = row.get(1).map_err(|e| read_error(&e))?;
-                    let place = Place {
-                        seq,
-                        at_ms,
-                        conversation: seq,
-                        live,
-                    };
-                    found.hits.push((place, hit));
-                }
+        let text: Option<String> = row.get(2).map_err(|e| read_error(&e))?;
+        // NULL for an op that is no clear, 0 for a clear with no turn after.
+        let first: Option<i64> = row.get(3).map_err(|e| read_error(&e))?;
+        if !found.more
+            && let Some(hit) = text.as_deref().and_then(&mut keep)
+        {
+            if found.hits.len() == cap {
+                found.more = true;
+            } else {
+                let at_ms = row.get(1).map_err(|e| read_error(&e))?;
+                let place = Place {
+                    seq,
+                    at_ms,
+                    conversation: seq,
+                    live,
+                };
+                found.hits.push((place, hit));
             }
         }
         // A clear opens the conversation that the walk has just read, so it
         // counts after the turn of its own row.
-        if clear {
-            name(&mut found.hits[waiting..], first);
+        if let Some(first) = first {
+            name(&mut found.hits[waiting..], (first > 0).then_some(first));
             waiting = found.hits.len();
-            first = None;
             live = false;
             if found.more {
                 break;
             }
         }
     }
-    name(&mut found.hits[waiting..], first);
+    drop(rows);
+    if waiting < found.hits.len() {
+        let first = conn
+            .query_row(
+                FIRST,
+                params![agent.workflow, agent.id, OP_SIGNAL, like(agent.key_prefix)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| read_error(&e))?;
+        name(&mut found.hits[waiting..], first);
+    }
     Ok(found)
 }
 
@@ -260,6 +315,44 @@ mod tests {
                 oracle(&db, AGENT, "tea", cap)
             };
             proptest::prop_assert_eq!(walked, sorted);
+        }
+    }
+
+    proptest::proptest! {
+        /// A clear that is a turn without the probe hands back no text,
+        /// and a row that the walk keeps is a clear or a turn that holds
+        /// the probe. So the filtered walk answers as the sorted read too.
+        #[test]
+        fn the_filtered_walk_answers_as_the_sorted_read(
+            picks in proptest::collection::vec(0_u8..11, 0..40),
+            cap in 1_usize..6,
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, conn) = database(dir.path());
+            for (at, pick) in (1_i64..).zip(&picks) {
+                match pick {
+                    9 => op(
+                        &conn,
+                        &format!("cli-{at}"),
+                        &serde_json::json!({
+                            "type": "user_message",
+                            "action": "clear_transcript",
+                            "text": "coffee and a clear",
+                        }),
+                        at,
+                    ),
+                    10 => op(
+                        &conn,
+                        &format!("cli-{at}"),
+                        &serde_json::json!({"type": "user_message", "text": "a TEA"}),
+                        at,
+                    ),
+                    _ => add(&conn, *pick, at),
+                }
+            }
+            let keep = |text: &str| text.contains("tea").then(|| text.to_owned());
+            let walked = find(&db, AGENT, "tea", cap, keep).unwrap();
+            proptest::prop_assert_eq!(walked, oracle(&db, AGENT, "tea", cap));
         }
     }
 

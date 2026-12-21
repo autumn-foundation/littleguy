@@ -329,6 +329,20 @@ Step 4 stores `validated_on` on the kept evals:
   the merge. The others live on other agents: zerg shows them, and offers to
   retire each one after the accept.
 
+The Skills listing names the sources of a kept merge:
+
+- A kept skill gives `merged_from`, each source that its accepted merge
+  absorbed, by its name on its agent, with the agent for a merge across
+  agents. zerg reads it when the owner promotes the merge to the shared
+  library, and offers to demote the shared copies of its sources (zerg
+  ADR `skills-merge-with-evidence`).
+- It reads the newest accepted draft of the name whose text is the kept
+  text, with each script section written the same way. The owner may
+  accept an older draft over a newer one, so the id alone does not say
+  which draft wrote the file. A skill of another author is an add over
+  the merge, so it names no sources. Neither does text that no accepted
+  draft wrote.
+
 The record of a kept skill with none is derived:
 
 - lg has no model call outside an op, so the derivation is the
@@ -340,8 +354,8 @@ The record of a kept skill with none is derived:
   each with `load_skill` and answers with `record_skill {name, text,
   record}`. A text that changed since the listing, such as an owner add
   over the skill, is refused, so a record never describes another text.
-  The record passes the record check of a draft. It has no trace, since the turn that derives it did not use the
-  skill.
+  The record passes the record check of a draft. It has no trace, since
+  the turn that derives it did not use the skill.
 - A kept record stays: only an accepted draft replaces it, and an owner
   add forgets it, so the skill is due again. The same record again
   answers as the first call did, since a restart may run the call again.

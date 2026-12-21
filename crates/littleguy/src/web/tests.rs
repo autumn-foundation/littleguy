@@ -2906,6 +2906,49 @@ async fn the_history_lists_past_conversations_and_opens_one_read_only() {
     missing.assert_body_contains("no past conversation has the id 99999");
 }
 
+/// The thread scrolls by keyboard in every browser (Wayfinder, 2026-12-21).
+/// Only Chromium lets the keyboard into a scroll box that holds no control.
+/// In Firefox and Safari a reader without a mouse could not scroll back
+/// through a long thread, and axe counts that as a serious violation
+/// (`scrollable-region-focusable`). The scroll box takes a tab stop, and a
+/// name, so a screen reader says what the tab stop is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_thread_takes_a_named_tab_stop_so_the_keyboard_can_scroll_it() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    for (id, text) in [("cli-1-1", "green tea"), ("cli-2-1", "oolong")] {
+        rig.handle
+            .ask(Request::Chat {
+                message_id: String::from(id),
+                text: String::from(text),
+            })
+            .await
+            .unwrap();
+    }
+    rig.handle.ask(Request::NewConversation).await.unwrap();
+    rig.handle
+        .ask(Request::Chat {
+            message_id: String::from("cli-3-1"),
+            text: String::from("coffee"),
+        })
+        .await
+        .unwrap();
+    let named = "#scroller[tabindex='0'][role='region'][aria-label='Conversation']";
+    let home = rig.client.get("/").send().await;
+    home.assert_selector_count(named, 1);
+
+    let listing = rig.client.get("/history").send().await;
+    let old: Vec<String> = listing
+        .selector_attr("ul.conversations a", "href")
+        .into_iter()
+        .flatten()
+        .filter(|link| link.starts_with("/history/"))
+        .collect();
+    let past = rig.client.get(&old[0]).send().await;
+    past.assert_status(200);
+    past.assert_selector_count(named, 1);
+}
+
 #[cfg(feature = "history-find")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_history_finds_the_turns_that_hold_some_words() {

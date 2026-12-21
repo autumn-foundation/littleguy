@@ -165,6 +165,20 @@ fn every_marked_source_has_a_proof() -> TestResult {
     Ok(())
 }
 
+/// Fails when the proof of the plan spend holds another hint room than the
+/// shipped one. The constant sits outside the mirrored bodies, so the body
+/// check cannot see it.
+#[test]
+fn the_plan_spend_proof_has_the_shipped_hint_room() -> TestResult {
+    let proof = std::fs::read_to_string(root().join("formal/verus/src/op_plan.rs"))?;
+    let line = format!(
+        "pub const SAVE_HINT_ROOM: u64 = {};",
+        littleguy_core::op_plan::SAVE_HINT_ROOM
+    );
+    assert!(proof.contains(&line), "update SAVE_HINT_ROOM in the proof");
+    Ok(())
+}
+
 #[test]
 fn a_body_ignores_white_space_and_keeps_its_order() -> TestResult {
     let text =

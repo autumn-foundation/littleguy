@@ -1649,12 +1649,15 @@ scopes = [
 [google]
 integration = "google"   # the key of the integration above
 mail = true              # mail_search, mail_read, mail_draft, mail_send
-calendar = true          # calendar_events, calendar_create
+calendar = true          # calendar_events, calendar_create, calendar_invite
 ```
 
 Run `lg connect google` once to connect the account.
 
-Each send waits for a person, and so does each event that invites someone.
+Each send waits for a person, and so does each `calendar_invite`.
+`calendar_create` adds an event with no guests, and `mail_draft` and
+`calendar_create` can take back their own write
+([ADR](docs/adr/a-draft-and-an-event-take-back-their-own-write.md)).
 The approver sees the addresses, the subject and the whole body before
 anything goes out. Mail and events count as untrusted input and private
 data, so after a read the Rule of Two also holds each draft. Tokens stay in

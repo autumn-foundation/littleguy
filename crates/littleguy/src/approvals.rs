@@ -248,7 +248,7 @@ fn known_parts(record: &ApprovalRecord) -> Option<(String, String)> {
             }
             Some((text("body"), header))
         }
-        "calendar_create" => {
+        "calendar_create" | "calendar_invite" => {
             let header = [
                 line("Event", &arguments["summary"]),
                 line("Start", &arguments["start"]),
@@ -549,7 +549,7 @@ mod tests {
             "{mail}"
         );
         let invite = describe(&record(
-            "calendar_create",
+            "calendar_invite",
             serde_json::json!({"summary": "Sync", "start": "9", "end": "10", "attendees": ["a@x.org", "b@x.org"]}),
         ));
         assert_eq!(

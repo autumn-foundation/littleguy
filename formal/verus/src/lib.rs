@@ -25,6 +25,7 @@ pub mod colleague;
 pub mod compaction;
 pub mod conflict_gate;
 pub mod diary;
+pub mod discard_undo;
 pub mod edit_attempt;
 pub mod entity;
 pub mod explore;

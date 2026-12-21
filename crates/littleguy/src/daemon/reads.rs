@@ -1089,4 +1089,148 @@ mod tests {
         assert_eq!((written[0].calls, written[0].cost_usd_micros), (1, 9));
         assert_eq!(trial_spend(Some(&stores), 51).unwrap().len(), 0);
     }
+
+    /// Each store of calls outside the ledger shows as its own rows, in
+    /// one order: skill evals, prompt evals, vets, then task skills.
+    #[test]
+    fn the_spend_shows_each_store_outside_the_ledger() {
+        use littleguy_stores::skill_drafts::DraftEvals;
+        use littleguy_stores::skill_evals::{Arm, Trial, TrialUsage};
+        use littleguy_stores::skill_vets::{NewVet, SKILL, VetUsage};
+
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let used = |model: &str, cost_usd_micros: u64| TrialUsage {
+            model: String::from(model),
+            calls: 2,
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd_micros,
+            unpriced: 0,
+        };
+        let evals = DraftEvals {
+            null_hypothesis: "I searched by hand.",
+            evals: r#"[{"task":"t","checks":[{"contains":"x"}]}]"#,
+        };
+        stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals, 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let trial = Trial {
+            case_no: 0,
+            arm: Arm::With,
+            score: 1000,
+            status: 0,
+            rounds: Some(2),
+            tokens: Some(100),
+            ms: 50,
+            started_ms: 40,
+        };
+        stores
+            .record_skill_trial(run.id, &trial, &[used("a", 100), used("b", 300)])
+            .unwrap();
+        #[cfg(feature = "prompt-optimizer")]
+        {
+            use littleguy_stores::prompt_evals::{NewRun, OPTIMIZE, PromptTrial};
+            let run = NewRun {
+                kind: OPTIMIZE,
+                reason: "owner",
+                trials: 5,
+                margin: 100,
+                k: 3,
+                key: None,
+            };
+            let id = stores.queue_prompt_run(&run, 10).unwrap().unwrap();
+            let trial = PromptTrial {
+                case_id: String::from("a"),
+                arm: String::from("base"),
+                side: String::from("train"),
+                round: 0,
+                score: 1000,
+                status: 0,
+                rounds: None,
+                tokens: None,
+                ms: 50,
+                started_ms: 40,
+                answer: None,
+                trajectory: None,
+            };
+            let usage =
+                |model: &str, cost_usd_micros: u64| littleguy_stores::prompt_evals::TrialUsage {
+                    model: String::from(model),
+                    calls: 1,
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cost_usd_micros,
+                    unpriced: 0,
+                };
+            assert!(
+                stores
+                    .record_prompt_trial(id, &trial, &[usage("p", 9), usage("q", 5)])
+                    .unwrap()
+            );
+        }
+        let vet = |model, at_ms| NewVet {
+            subject: SKILL,
+            name: "deploy",
+            draft: Some(1),
+            digest: "d",
+            verdict: "clear",
+            ops: "[]",
+            note: None,
+            prompt: "vet-1",
+            model,
+            usage: Some(VetUsage {
+                input_tokens: 3,
+                output_tokens: 1,
+                cost_usd_micros: None,
+            }),
+            at_ms,
+        };
+        stores.add_vet(&vet("v", 40)).unwrap();
+        // A vet with no call costs nothing and shows no row.
+        stores
+            .add_vet(&NewVet {
+                usage: None,
+                ..vet("", 41)
+            })
+            .unwrap();
+        stores
+            .add_task_skill(&NewTaskSkill {
+                key: "k",
+                source: FROM_GATE,
+                task_digest: "t",
+                metaskill: "m",
+                text: "1. Do.",
+                model: "w",
+                usage: None,
+                at_ms: 40,
+            })
+            .unwrap();
+        let rows: Vec<_> = trial_spend(Some(&stores), 0)
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.model,
+                    row.calls,
+                    row.input_tokens,
+                    row.cost_usd_micros,
+                    row.unpriced_calls,
+                )
+            })
+            .collect();
+        let mut want = vec![
+            (String::from("b (skill evals)"), 2, 10, 300, 0),
+            (String::from("a (skill evals)"), 2, 10, 100, 0),
+        ];
+        if cfg!(feature = "prompt-optimizer") {
+            want.push((String::from("p (prompt evals)"), 1, 1, 9, 0));
+            want.push((String::from("q (prompt evals)"), 1, 1, 5, 0));
+        }
+        want.push((String::from("v (skill vet)"), 1, 3, 0, 1));
+        want.push((String::from("w (task skills)"), 1, 0, 0, 1));
+        assert_eq!(rows, want);
+        assert!(trial_spend(Some(&stores), 41).unwrap().is_empty());
+    }
 }

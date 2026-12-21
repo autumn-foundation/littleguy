@@ -268,6 +268,123 @@ mod tests {
         assert_eq!(days[1].calls, 0);
     }
 
+    /// A vet and a task skill each make one call that the ledger does not
+    /// hold. The spend shows them, so the day shows them too.
+    #[cfg(feature = "skills")]
+    #[tokio::test]
+    async fn the_calls_of_vets_and_task_skills_count_on_their_day() {
+        use littleguy_stores::skill_vets::{NewVet, SKILL, VetUsage};
+        use littleguy_stores::task_skills::{FROM_GATE, NewTaskSkill, WriteUsage};
+
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let now = at("2026-12-10T12:00:00Z");
+        stores
+            .add_vet(&NewVet {
+                subject: SKILL,
+                name: "deploy",
+                draft: Some(1),
+                digest: "d",
+                verdict: "clear",
+                ops: "[]",
+                note: None,
+                prompt: "vet-1",
+                model: "m",
+                usage: Some(VetUsage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    cost_usd_micros: Some(70),
+                }),
+                at_ms: now.as_millisecond() - HOUR,
+            })
+            .unwrap();
+        stores
+            .add_task_skill(&NewTaskSkill {
+                key: "k",
+                source: FROM_GATE,
+                task_digest: "t",
+                metaskill: "m",
+                text: "1. Do.",
+                model: "m",
+                usage: Some(WriteUsage {
+                    input_tokens: 10,
+                    output_tokens: 2,
+                    cost_usd_micros: None,
+                }),
+                at_ms: now.as_millisecond() - 25 * HOUR,
+            })
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("lg.db");
+        let (_, _, days) = parts(
+            answer(&missing, Some(&stores), "UTC", Some(2), now)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            (
+                days[0].calls,
+                days[0].cost_usd_micros,
+                days[0].unpriced_calls
+            ),
+            (1, 70, 0)
+        );
+        assert_eq!((days[1].calls, days[1].unpriced_calls), (1, 1));
+    }
+
+    /// The trials of the prompt optimizer run on their own database too.
+    #[cfg(feature = "prompt-optimizer")]
+    #[tokio::test]
+    async fn the_calls_of_prompt_trials_count_on_their_day() {
+        use littleguy_stores::prompt_evals::{NewRun, OPTIMIZE, PromptTrial, TrialUsage};
+
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let now = at("2026-12-10T12:00:00Z");
+        let run = NewRun {
+            kind: OPTIMIZE,
+            reason: "owner",
+            trials: 5,
+            margin: 100,
+            k: 3,
+            key: None,
+        };
+        let id = stores.queue_prompt_run(&run, 10).unwrap().unwrap();
+        let trial = PromptTrial {
+            case_id: String::from("a"),
+            arm: String::from("base"),
+            side: String::from("train"),
+            round: 0,
+            score: 1000,
+            status: 0,
+            rounds: Some(2),
+            tokens: Some(100),
+            ms: 50,
+            started_ms: now.as_millisecond() - HOUR,
+            answer: None,
+            trajectory: None,
+        };
+        let used = TrialUsage {
+            model: String::from("m"),
+            calls: 3,
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd_micros: 400,
+            unpriced: 0,
+        };
+        assert!(
+            stores
+                .record_prompt_trial(id, &trial, std::slice::from_ref(&used))
+                .unwrap()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("lg.db");
+        let (_, _, days) = parts(
+            answer(&missing, Some(&stores), "UTC", Some(2), now)
+                .await
+                .unwrap(),
+        );
+        assert_eq!((days[0].calls, days[0].cost_usd_micros), (3, 400));
+    }
+
     #[tokio::test]
     async fn the_ticks_of_each_day_come_from_the_tick_log() {
         let dir = tempfile::tempdir().unwrap();

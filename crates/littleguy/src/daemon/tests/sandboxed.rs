@@ -1486,7 +1486,7 @@ async fn the_mark_of_outside_text_holds_for_a_resumed_run_after_a_restart() {
 }
 
 /// A tick after a restart drives the run before any op. A tick may call
-/// `run_code` when the owner names it in `[tools.tick_calls]`, so the tick
+/// `run_code` when the owner names it in `[permissions] tools`, so the tick
 /// reads the mark of outside text first, as it reads the colleague mark.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tick_after_a_restart_reads_the_mark_of_outside_text() {

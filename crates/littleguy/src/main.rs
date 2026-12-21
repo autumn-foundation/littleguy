@@ -2547,8 +2547,8 @@ async fn shared_extras(
 
 /// The window of the main model of `args` (ADR
 /// `the-window-of-the-model-bounds-the-op`): the model list of OpenRouter,
-/// kept beside `db`, the table of lg, or the default window. A retired
-/// `[model] window` key only warns.
+/// kept beside `db`, the table of lg, or the default window. A
+/// `[model] window` key is retired and only warns.
 #[cfg_attr(
     not(feature = "openai"),
     expect(

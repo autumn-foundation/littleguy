@@ -42,7 +42,7 @@
 //! `run_script` is `ReadOnly`, so a script that the owner accepted keeps
 //! what it changes (ADR 0046).
 //!
-//! With `[tools] tick_writes = "workspace"`, each arm lets the tick act
+//! With a grant of `[permissions]`, each arm lets the tick act
 //! ([`tick`]). The engine then keeps the workspace of the tick. The tick
 //! rule of [`crate::ticks`] refuses each other tool that writes or acts
 //! outside (ADR `a-tick-writes-its-workspace`).

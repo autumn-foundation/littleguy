@@ -188,3 +188,28 @@ calls fall through to the bins of an arena.
 The trade is memory. The peak resident set of the daemon after 200
 messages, without valgrind, grew from 72.7 MB to 110.1 MB. mimalloc keeps
 the freed pages of each thread for reuse.
+
+### The pages: the reads of the owner
+
+The run of 2026-12-22 read the pages, which no pass before had measured.
+A history, a rhythm or a diary page asks the runtime database, and so
+does `lg spend`. Each read opened a new connection, and SQLite parsed the
+whole schema of the engine for it, about 4.4 million instructions. The
+daemon now keeps one connection for these reads (ADR
+`the-owner-reads-keep-a-connection`). The numbers are the mean of
+`--reads 10`, so one read of the ten still opens the connection.
+
+| Path | Before | After |
+|---|---|---|
+| History read, 45 messages | 6,692,346 | 1,475,617 (-78%) |
+| History read, 200 messages | 9,203,791 | 3,875,888 (-58%) |
+| Rhythm read, 45 messages | 5,816,259 | 634,358 (-89%) |
+| Rhythm read, 200 messages | 7,789,495 | 2,555,037 (-67%) |
+| Diary read, 45 messages | 5,124,537 | 150,489 (-97%) |
+| Diary read, 200 messages | 5,523,804 | 543,302 (-90%) |
+| Spend read, 45 messages | 5,235,611 | 220,024 (-96%) |
+| Spend read, 200 messages | 5,800,035 | 794,371 (-86%) |
+
+`strace` counts 2,472 syscalls for 80 reads after 45 messages, down from
+7,982. What is left of a history and a rhythm read walks each op of the
+history, so it grows with the history.

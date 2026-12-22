@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, WorkspaceMount};
 use littleguy_core::Config;
 use littleguy_stores::SqliteStores;
+use littleguy_stores::runtime_reads::{RuntimeFile as _, RuntimeReads};
 use littleguy_stores::runtime_state::{EntityState, StateReader};
 
 use crate::protocol::{Request, Response, WorkspaceEntry};
@@ -49,7 +50,8 @@ pub struct View {
     pub(super) db: PathBuf,
     /// The runtime database, for the state of the assistant and its past
     /// conversations.
-    pub(super) runtime: PathBuf,
+    /// The daemon keeps its connection and closes it.
+    pub(super) runtime: Arc<RuntimeReads>,
     /// The reader of the state of the assistant, which the daemon keeps.
     pub(super) state_reader: Arc<StateReader>,
     pub(super) assistant: AgentId,
@@ -238,7 +240,7 @@ impl View {
     #[cfg(feature = "diary")]
     async fn diary(&self, days: Option<u32>) -> Result<Response> {
         super::diary::answer(
-            &self.runtime,
+            littleguy_stores::runlog::RunLog::over(Arc::clone(&self.runtime)),
             self.stores.as_deref(),
             &self.config.memory.timezone,
             days,
@@ -706,7 +708,7 @@ impl View {
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
     fn state(&self) -> Option<Result<Option<AgentState>>> {
-        match committed_state(&self.state_reader, &self.runtime, &self.assistant) {
+        match committed_state(&self.state_reader, self.runtime.path(), &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
             Ok(Committed::State(state)) => Some(Ok(Some(*state))),
             Ok(Committed::Unknown) => None,
@@ -852,11 +854,11 @@ fn decode_snapshot(text: &str) -> Result<Committed> {
 /// so it runs on a blocking thread.
 #[cfg(feature = "self-debug")]
 async fn spend(
-    runtime: &std::path::Path,
+    runtime: &Arc<RuntimeReads>,
     stores: Option<&littleguy_stores::SqliteStores>,
     since_ms: i64,
 ) -> Result<Response> {
-    let log = littleguy_stores::runlog::RunLog::new(runtime);
+    let log = littleguy_stores::runlog::RunLog::over(Arc::clone(runtime));
     let rows = tokio::task::spawn_blocking(move || log.usage(since_ms))
         .await
         .context("the spend read stopped")?
@@ -970,7 +972,7 @@ const fn trial_spend(
     reason = "the run log build awaits a blocking read, and the caller awaits both"
 )]
 async fn spend(
-    _runtime: &std::path::Path,
+    _runtime: &Arc<RuntimeReads>,
     _stores: Option<&littleguy_stores::SqliteStores>,
     _since_ms: i64,
 ) -> Result<Response> {

@@ -890,7 +890,7 @@ mod tests {
                 "diary read: 10 calls, 5000000 instructions each",
             ]
         );
-        assert!(read_lines("").is_empty());
+        assert_eq!(read_lines(""), [] as [String; 0]);
     }
 
     #[test]

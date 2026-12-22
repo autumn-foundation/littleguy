@@ -2273,6 +2273,7 @@ struct RawHeartbeat {
     /// Where a tick with news speaks: `web`, or a chat user, such as
     /// `discord:123` or `slack:U123`. The web chat keeps the news in any
     /// case.
+    #[schemars(regex(pattern = r"^(web|(discord:)?[0-9]{1,20}|slack:[UW][A-Z0-9]{1,31})$"))]
     deliver: Option<String>,
     /// The instruction that starts each tick.
     prompt: Option<String>,

@@ -1045,7 +1045,7 @@
       "properties": {
         "deliver": {
           "default": "web",
-          "description": "Where a tick with news speaks.",
+          "description": "Where a tick with news speaks: `web`, or a chat user, such as\n`discord:123` or `slack:U123`. The web chat keeps the news in any\ncase.",
           "enum": [
             "web"
           ],

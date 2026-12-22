@@ -439,6 +439,14 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         ),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
+        (
+            config
+                .heartbeat
+                .as_ref()
+                .is_some_and(|beat| beat.deliver.chat().is_some()),
+            "[heartbeat] deliver",
+            "heartbeat-chat",
+        ),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
         (
@@ -656,6 +664,11 @@ mod tests {
             "tick-model",
         ),
         ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),
+        (
+            "owner = \"mark\"\n[heartbeat]\ndeliver = \"discord:42\"",
+            "[heartbeat] deliver",
+            "heartbeat-chat",
+        ),
         (
             "owner = \"mark\"\n[skills]\ndir = \"/tmp/skills\"",
             "[skills]",

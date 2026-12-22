@@ -797,7 +797,7 @@ every_minutes = 60              # the default
 quiet = "22:00-08:00"           # no ticks in these hours; optional
 timezone = "America/Chicago"    # of `quiet`; the default is the memory time zone
 research = true                 # research open ideas when no goal is due
-deliver = "web"                 # where news goes: the web chat, for now
+deliver = "web"                 # the default; or "discord:<id>" or "slack:<id>" for a direct message too
 # prompt = "..."                # the instruction of each tick
 ```
 
@@ -827,6 +827,14 @@ the timer has a key that names what it sets, so a second arm at the same
 wake is never dropped quietly. A reflection runs only while its pass is
 pending, so one pass costs one reflection at most
 ([ADR 0045](docs/adr/0045-a-wake-key-names-what-the-arm-sets.md)).
+
+With `deliver = "discord:123456789012345678"` or `"slack:U012AB3CD"`, the
+news also comes to you as a direct message, once, and the web chat keeps
+it. A tick with nothing to say sends nothing, and so does a tick that
+fails. A reload applies a change. A brief and a heartbeat can write to the
+same user: each tick sends one message
+([ADR](docs/adr/heartbeat-news-reaches-a-chat.md)). A build without the
+`heartbeat-chat` feature refuses a chat user here.
 
 The heartbeat comes with the `heartbeat` feature, which is on by default
 and needs `plans`. A build without it refuses a `[heartbeat]` section at

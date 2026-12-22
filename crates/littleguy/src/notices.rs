@@ -1,23 +1,38 @@
 //! The delivery of the assistant: the engine notice of each call that
-//! waits, and the morning brief.
+//! waits, the morning brief, and the news of a heartbeat.
 //!
 //! The engine sends one notice before a gated call waits. The notice
 //! holds the signal, the tool and the arguments. [`Notices`] keeps it as a
 //! record in the stores. The daemon sets the requester and sends the
 //! direct message after the drive, so the reviewer of `approve = "auto"`
 //! decides first (ADR 0037).
+//!
+//! The engine sends each answer of an op too. [`target`] picks who gets
+//! it: only a brief and a heartbeat reach a chat, each at its own user (ADR
+//! `heartbeat-news-reaches-a-chat`). The channels send the answers to
+//! people themselves.
 
 use std::sync::Arc;
 
-use autumn_harvest_agent::{AgentError, ApprovalNotice, BoxFuture, Delivery, Report};
+use autumn_harvest_agent::{
+    AgentError, AgentStop, ApprovalNotice, BoxFuture, Delivery, Report, ReportSource,
+};
+use littleguy_core::tick_target::{Target, target};
 use littleguy_stores::{Notice, SqliteStores};
 
 use crate::brief::BriefDelivery;
+#[cfg(feature = "heartbeat-chat")]
+use crate::heartbeat_chat::HeartbeatChat;
+use crate::wake::ArmedKind;
 
-/// Keeps each approval notice, and sends the brief.
+/// Keeps each approval notice, and sends the brief and the heartbeat news.
 #[derive(Debug, Default)]
 pub struct Notices {
     brief: Option<Arc<BriefDelivery>>,
+    #[cfg(feature = "heartbeat-chat")]
+    heartbeat: Option<Arc<HeartbeatChat>>,
+    /// The kind of the armed wake, set by the wake plan.
+    armed: Arc<ArmedKind>,
     approvals: Option<Arc<SqliteStores>>,
 }
 
@@ -25,24 +40,81 @@ impl Notices {
     /// A delivery that sends the brief with `brief`, and keeps each
     /// approval notice in `approvals`.
     #[must_use]
-    pub const fn new(
-        brief: Option<Arc<BriefDelivery>>,
-        approvals: Option<Arc<SqliteStores>>,
-    ) -> Self {
-        Self { brief, approvals }
+    pub fn new(brief: Option<Arc<BriefDelivery>>, approvals: Option<Arc<SqliteStores>>) -> Self {
+        Self {
+            brief,
+            approvals,
+            ..Self::default()
+        }
     }
 
-    /// Whether it sends reports. Only the brief sends one.
+    /// Reads the kind of each tick from `armed`, which the wake plan sets.
+    #[must_use]
+    pub fn armed_by(mut self, armed: Arc<ArmedKind>) -> Self {
+        self.armed = armed;
+        self
+    }
+
+    /// Sends the news of each heartbeat with `heartbeat`.
+    #[cfg(feature = "heartbeat-chat")]
+    #[must_use]
+    pub fn with_heartbeat(mut self, heartbeat: Option<Arc<HeartbeatChat>>) -> Self {
+        self.heartbeat = heartbeat;
+        self
+    }
+
+    /// Whether the news of a heartbeat goes to a chat.
+    #[cfg(feature = "heartbeat-chat")]
+    const fn sends_heartbeats(&self) -> bool {
+        self.heartbeat.is_some()
+    }
+
+    /// A build without the feature keeps the news in the web chat.
+    #[cfg(not(feature = "heartbeat-chat"))]
+    #[expect(clippy::unused_self, reason = "one signature for both builds")]
+    const fn sends_heartbeats(&self) -> bool {
+        false
+    }
+
+    /// Whether it sends reports. Only the brief and the heartbeat send one.
     #[must_use]
     pub const fn delivers_reports(&self) -> bool {
-        self.brief.is_some()
+        self.brief.is_some() || self.sends_heartbeats()
     }
 
-    /// Whether it has no brief and no store. Then the engine default is
-    /// enough.
+    /// Whether it sends no report and has no store. Then the engine default
+    /// is enough.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.brief.is_none() && self.approvals.is_none()
+        !self.delivers_reports() && self.approvals.is_none()
+    }
+
+    /// Sends `report` to the user of its kind of tick, if any.
+    async fn send(&self, report: &Report) -> Result<(), AgentError> {
+        let answered = matches!(report.stop, AgentStop::Completed | AgentStop::OutputCapped);
+        let target = target(
+            report.source == ReportSource::Heartbeat,
+            self.armed.get(),
+            answered,
+            self.brief.is_some(),
+            self.sends_heartbeats(),
+        );
+        match target {
+            Target::Brief => {
+                if let Some(brief) = &self.brief {
+                    return brief.send(report).await;
+                }
+            }
+            Target::Heartbeat =>
+            {
+                #[cfg(feature = "heartbeat-chat")]
+                if let Some(heartbeat) = &self.heartbeat {
+                    return heartbeat.send(report).await;
+                }
+            }
+            Target::Nobody => {}
+        }
+        Ok(())
     }
 
     /// Keeps `notice` in the stores.
@@ -73,10 +145,7 @@ impl Notices {
 
 impl Delivery for Notices {
     fn deliver<'a>(&'a self, report: &'a Report) -> BoxFuture<'a, Result<(), AgentError>> {
-        match &self.brief {
-            Some(brief) => brief.deliver(report),
-            None => Box::pin(std::future::ready(Ok(()))),
-        }
+        Box::pin(self.send(report))
     }
 
     fn notify_approval<'a>(
@@ -166,5 +235,89 @@ mod tests {
             stop: AgentStop::Completed,
         };
         notices.deliver(&report).await.unwrap();
+    }
+
+    /// A delivery with a brief and a heartbeat for two users of `fake`, with
+    /// the kind that the wake plan would set.
+    #[cfg(all(feature = "heartbeat-chat", feature = "discord"))]
+    fn two_users(fake: &littleguy_channels::testing::FakeDiscord) -> (Notices, Arc<ArmedKind>) {
+        let config = littleguy_core::Config::parse(
+            "owner = \"mark\"\n[brief]\nto = \"discord:1\"\n[heartbeat]\ndeliver = \"discord:2\"",
+        )
+        .unwrap();
+        let stores = stores();
+        let chats = Arc::new(crate::chats::Chats::default());
+        chats.set_discord(littleguy_channels::DiscordRest::new(
+            fake.api_base.clone(),
+            "token",
+        ));
+        let brief = BriefDelivery::new(
+            config.brief.as_ref().unwrap(),
+            Arc::clone(&stores),
+            Arc::clone(&chats),
+        );
+        let armed = Arc::<ArmedKind>::default();
+        let notices = Notices::new(Some(Arc::new(brief)), None)
+            .armed_by(Arc::clone(&armed))
+            .with_heartbeat(HeartbeatChat::of(&config, Some(&stores), &chats));
+        (notices, armed)
+    }
+
+    #[cfg(all(feature = "heartbeat-chat", feature = "discord"))]
+    #[tokio::test]
+    async fn each_tick_writes_to_its_own_user_once_and_an_early_stop_is_no_news() {
+        use littleguy_core::tick_target::TickKind;
+
+        let fake = littleguy_channels::testing::FakeDiscord::start()
+            .await
+            .unwrap();
+        let (notices, armed) = two_users(&fake);
+        assert!(notices.delivers_reports());
+        let report = |run: &str, source, stop| Report {
+            source,
+            run_id: RunId::new(run),
+            segment: 0,
+            session_id: None,
+            text: format!("text of {run}"),
+            stop,
+        };
+        let tick = ReportSource::Heartbeat;
+        let done = AgentStop::Completed;
+        for (kind, report) in [
+            // A reflection and a booked wake stay in the web chat.
+            (TickKind::Other, report("other", tick, done)),
+            (TickKind::Heartbeat, report("beat", tick, done)),
+            // The engine delivers at least once.
+            (TickKind::Heartbeat, report("beat", tick, done)),
+            // With the provider down, each tick fails.
+            (TickKind::Heartbeat, report("down", tick, AgentStop::Failed)),
+            // The answer to a person, while a heartbeat is armed.
+            (
+                TickKind::Heartbeat,
+                report("person", ReportSource::Run, done),
+            ),
+            (TickKind::Brief, report("brief", tick, done)),
+            (
+                TickKind::Brief,
+                report("cut", tick, AgentStop::StepsExhausted),
+            ),
+        ] {
+            armed.set(kind);
+            notices.deliver(&report).await.unwrap();
+        }
+        let sent: Vec<(String, String)> = fake
+            .sent()
+            .into_iter()
+            .map(|sent| (sent.channel_id, sent.content))
+            .collect();
+        let dm = |channel: &str, text: &str| (String::from(channel), String::from(text));
+        assert_eq!(
+            sent,
+            [
+                dm("dm2", "text of beat"),
+                dm("dm1", "text of brief"),
+                dm("dm1", "text of cut"),
+            ]
+        );
     }
 }

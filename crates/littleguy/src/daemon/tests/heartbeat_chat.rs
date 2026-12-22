@@ -187,3 +187,22 @@ async fn a_heartbeat_with_no_news_sends_nothing_with_memory_and_brief_off() {
     settle(&mut daemon).await;
     assert_eq!(sent(&fake), [dm("ok: check in")]);
 }
+
+/// A Sprite sleeps, or the owner restarts `lg serve`. The engine timer
+/// fires in the first drive of the new process, before it arms a wake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_that_came_due_while_the_daemon_was_down_still_writes() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(MemoryModel::default());
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let config = parsed(&beat("discord:555"));
+    let db = dir.path().join("lg.db");
+    let daemon = Box::pin(with_idea(&db, &config, &model, &clock, &fake)).await;
+    drop(daemon);
+    clock.set("2026-11-14T13:05:00Z");
+    let mut daemon = brief_daemon(&db, &config, &model, &clock, &fake);
+    tick_until(&mut daemon, || !fake.sent().is_empty()).await;
+    settle(&mut daemon).await;
+    assert_eq!(sent(&fake), [dm("ok: check in")]);
+}

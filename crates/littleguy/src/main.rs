@@ -81,6 +81,8 @@ mod gate;
 mod guard;
 #[cfg(feature = "aletheia")]
 mod harvest;
+#[cfg(feature = "heartbeat-chat")]
+mod heartbeat_chat;
 #[cfg(feature = "held-memory")]
 mod held;
 mod house_keys;

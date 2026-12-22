@@ -457,12 +457,21 @@ pub fn routing(
 }
 
 /// Logs when `approver` is a user of a chat that is not in `services`.
-fn warn_unreachable(approver: Option<&SenderId>, services: &[Service]) {
-    let on = approver
-        .and_then(|sender| Service::split_sender(sender.as_str()))
-        .is_some_and(|(service, _)| services.contains(&service));
-    if approver.is_some() && !on {
+fn warn_unreachable(config: &Config, services: &[Service]) {
+    let off = |user: Option<&SenderId>| {
+        user.is_some_and(|user| {
+            !Service::split_sender(user.as_str())
+                .is_some_and(|(service, _)| services.contains(&service))
+        })
+    };
+    if off(config.approvals.approver.as_ref()) {
         tracing::warn!("approvals.approver is set, but its chat is off: decide with `lg approve`");
+    }
+    let beat = config.heartbeat.as_ref();
+    if off(beat.and_then(|beat| beat.deliver.chat())) {
+        tracing::warn!(
+            "heartbeat.deliver names a chat that is off: its news stays in the web chat"
+        );
     }
 }
 
@@ -1596,7 +1605,7 @@ impl Daemon {
             folder: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
-            brief_armed: Arc::default(),
+            armed_kind: Arc::default(),
             #[cfg(feature = "followups")]
             wake_links: crate::plans::WakeLinks::default(),
             #[cfg(feature = "heartbeat")]
@@ -2827,7 +2836,8 @@ impl Daemon {
     /// resumed or scheduled run after a restart keeps the rules. The mark
     /// of outside text holds across a restart (ADR 0033), and so does the
     /// colleague mark (ADR `a-colleague-is-not-the-owner`). A restart
-    /// builds both clear, and the next op may come after a drive.
+    /// builds both clear, and the next op may come after a drive. The same
+    /// read tells the delivery which kind of wake the engine timer holds.
     ///
     /// # Errors
     ///
@@ -2847,6 +2857,16 @@ impl Daemon {
         // transcript either, so the marks stay clear and unknown.
         match sqlite::state(&self.rt, self.routing.assistant()).await {
             Ok(state) => {
+                // A wake that came due while the daemon was down fires in
+                // the first drive, before this process arms one. So the
+                // delivery takes its kind from the timer of the engine.
+                if let Some(state) = &state
+                    && self.wake.as_ref().and_then(Wake::armed_at).is_none()
+                {
+                    self.kit
+                        .armed_kind
+                        .set(crate::wake::held_kind(&state.heartbeat));
+                }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
                 colleague.reset(transcript);
@@ -3193,9 +3213,9 @@ impl Daemon {
         if next.is_none() && self.wake.is_none() {
             return Ok(());
         }
-        let brief_armed = Arc::clone(&self.kit.brief_armed);
+        let armed_kind = Arc::clone(&self.kit.armed_kind);
         self.wake
-            .get_or_insert_with(|| Wake::idle(brief_armed))
+            .get_or_insert_with(|| Wake::idle(armed_kind))
             .set_followup(next, now);
         Ok(())
     }
@@ -3334,9 +3354,9 @@ impl Daemon {
     /// Plans `planned` as the next wake.
     #[cfg(feature = "reflection")]
     fn plan(&mut self, planned: Planned) {
-        let brief_armed = Arc::clone(&self.kit.brief_armed);
+        let armed_kind = Arc::clone(&self.kit.armed_kind);
         self.wake
-            .get_or_insert_with(|| Wake::idle(brief_armed))
+            .get_or_insert_with(|| Wake::idle(armed_kind))
             .reflect_with(
                 &planned.pass,
                 &planned.prompt,
@@ -10682,6 +10702,33 @@ mod tests {
         tick_until(&mut daemon, || fake.sent().len() == 2).await;
         assert_eq!(fake.sent().len(), 2);
         assert_eq!(model.calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// The engine timer fires in the first drive of the new process, before
+    /// the daemon arms a wake.
+    #[cfg(feature = "discord")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_brief_that_came_due_while_the_daemon_was_down_reaches_the_owner() {
+        use littleguy_channels::testing::FakeDiscord;
+
+        let fake = FakeDiscord::start().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at("2026-11-09T07:00:00Z");
+        let config = brief_config("Morning.", Some("discord:555"));
+        {
+            let mut daemon = brief_daemon(&db, &config, &model, &clock, &fake);
+            daemon.tick().await.unwrap();
+        }
+        clock.set("2026-11-09T08:05:00Z");
+        let mut daemon = brief_daemon(&db, &config, &model, &clock, &fake);
+        tick_until(&mut daemon, || !fake.sent().is_empty()).await;
+        for _ in 0..3 {
+            daemon.tick().await.unwrap();
+        }
+        let sent: Vec<String> = fake.sent().into_iter().map(|sent| sent.content).collect();
+        assert_eq!(sent, ["ok: Morning."]);
     }
 
     #[cfg(all(feature = "discord", feature = "slack"))]

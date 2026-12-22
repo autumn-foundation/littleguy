@@ -438,15 +438,6 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "tick-model",
         ),
         (config.refine.is_some(), "[refine]", "refine"),
-        (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
-        (
-            config
-                .heartbeat
-                .as_ref()
-                .is_some_and(|beat| beat.deliver.chat().is_some()),
-            "[heartbeat] deliver",
-            "heartbeat-chat",
-        ),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
         (
@@ -467,8 +458,22 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         ),
     ]
     .into_iter()
+    .chain(heartbeat_needs(config))
     .chain(context_needs(config))
     .collect()
+}
+
+/// The parts of `[heartbeat]` that need a feature, as [`needs`] lists them.
+fn heartbeat_needs(config: &Config) -> [(bool, &'static str, &'static str); 2] {
+    let beat = config.heartbeat.as_ref();
+    [
+        (beat.is_some(), "[heartbeat]", "heartbeat"),
+        (
+            beat.is_some_and(|beat| beat.deliver.chat().is_some()),
+            "[heartbeat] deliver",
+            "heartbeat-chat",
+        ),
+    ]
 }
 
 /// The parts of `config` that shape the context or the memory and need a

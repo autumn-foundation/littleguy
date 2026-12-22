@@ -17,7 +17,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::{
     AgentError, AgentStop, ApprovalNotice, BoxFuture, Delivery, Report, ReportSource,
 };
-use littleguy_core::tick_target::{Target, target};
+use littleguy_core::tick_target::{On, Target, target};
 use littleguy_stores::{Notice, SqliteStores};
 
 use crate::brief::BriefDelivery;
@@ -96,8 +96,10 @@ impl Notices {
             report.source == ReportSource::Heartbeat,
             self.armed.get(),
             answered,
-            self.brief.is_some(),
-            self.sends_heartbeats(),
+            On {
+                brief: self.brief.is_some(),
+                heartbeat: self.sends_heartbeats(),
+            },
         );
         match target {
             Target::Brief => {

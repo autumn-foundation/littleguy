@@ -326,6 +326,20 @@ pub const ALL: [Feature; 75] = [
     },
 ];
 
+/// The features that no default build has: what `full` adds to `default` in
+/// `Cargo.toml`.
+const OPT_IN: [&str; 9] = [
+    "camel",
+    "camel-san-mateo",
+    "google",
+    "api",
+    "patches",
+    "projects",
+    "mutants",
+    "project-sprite",
+    "durability",
+];
+
 /// Whether this build has the feature `name`.
 #[must_use]
 pub fn has(name: &str) -> bool {
@@ -338,21 +352,40 @@ pub fn missing(what: &str, feature: &str) -> String {
     format!("{what} needs the `{feature}` feature, and this lg is built without it")
 }
 
+/// The value of `--features` that builds an `lg` for `needs`: each feature
+/// that this build lacks, and each opt-in one that the config uses. A build
+/// drops an opt-in feature that its command does not name, so a command
+/// with only the missing one would break the next section.
+fn build_features(needs: &[(bool, &'static str, &'static str)]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for &(used, _, feature) in needs {
+        if used && (!has(feature) || OPT_IN.contains(&feature)) && !names.contains(&feature) {
+            names.push(feature);
+        }
+    }
+    names.join(",")
+}
+
 /// Checks that this build has each feature that `config` needs.
 ///
 /// # Errors
 ///
-/// Returns an error that names each section and its missing feature.
+/// Returns an error that names each section and its missing feature, and
+/// the command that builds them in.
 pub fn check(config: &Config) -> Result<()> {
-    let problems: Vec<String> = needs(config)
-        .into_iter()
+    let needs = needs(config);
+    let problems: Vec<String> = needs
+        .iter()
         .filter(|(used, _, feature)| *used && !has(feature))
         .map(|(_, section, feature)| missing(section, feature))
         .collect();
     if !problems.is_empty() {
         bail!(
-            "{}. Build lg with those features, or remove the sections",
-            problems.join("; ")
+            "{}. Build it in with `cargo install --path crates/littleguy --features {features}`, \
+             or from the repository with `cargo run --bin lg --features {features} -- serve`. \
+             Or remove the section from the config. docs/features.md lists each feature",
+            problems.join("; "),
+            features = build_features(&needs)
         );
     }
     log_switched_off(config);
@@ -607,6 +640,48 @@ mod tests {
     }
 
     #[test]
+    fn the_opt_in_list_is_what_full_adds_to_the_default() {
+        let manifest = include_str!("../Cargo.toml");
+        let full = manifest
+            .lines()
+            .find_map(|line| line.strip_prefix("full = ["))
+            .unwrap();
+        let mut added: Vec<&str> = full
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|name| *name != "default")
+            .collect();
+        added.sort_unstable();
+        let mut listed = OPT_IN.to_vec();
+        listed.sort_unstable();
+        assert_eq!(added, listed);
+    }
+
+    /// Two opt-in sections: whichever one the build lacks, the command
+    /// names both, so the next build does not drop the other.
+    #[test]
+    fn the_command_keeps_each_opt_in_feature_of_the_config() {
+        let config = parse(
+            "owner = \"mark\"\n[[camel.route]]\nid = \"inbox\"\nfrom = \"file:/tmp/in\"\n\
+             [durability]\n[durability.replica]\npath = \"/tmp/replica\"",
+        );
+        assert_eq!(build_features(&needs(&config)), "camel,durability");
+        if has("camel") && has("durability") {
+            check(&config).unwrap();
+        } else {
+            let error = check(&config).unwrap_err().to_string();
+            for part in [
+                "cargo install --path crates/littleguy --features camel,durability`",
+                "cargo run --bin lg --features camel,durability -- serve`",
+                "docs/features.md",
+            ] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn a_config_without_sections_fits_every_build() {
         let config = Config::for_owner(OwnerName::new("mark").unwrap());
         check(&config).unwrap();
@@ -728,6 +803,7 @@ mod tests {
                 let error = result.unwrap_err().to_string();
                 assert!(error.contains(section), "{error}");
                 assert!(error.contains(&format!("`{feature}`")), "{error}");
+                assert!(error.contains(" --features "), "{error}");
             }
         }
     }

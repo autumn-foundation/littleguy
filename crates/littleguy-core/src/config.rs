@@ -6711,12 +6711,9 @@ mod tests {
         let mut model_blocks = 0;
         for block in readme.split("```toml\n").skip(1) {
             let body = block.split("```").next().unwrap_or_default();
-            let text = if body.contains("owner =") {
-                body.to_owned()
-            } else {
-                format!("owner = \"m\"\n{body}")
-            };
-            match Config::parse(&text) {
+            // As `lg` reads it: the block as written, with $USER as the
+            // default owner.
+            match Config::parse_with_owner(body, Some("m")) {
                 Ok(config) if config.model.provider.is_some() => model_blocks += 1,
                 Ok(_) => {}
                 Err(error) => panic!("a README block does not parse: {error}\n{body}"),

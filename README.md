@@ -114,7 +114,7 @@ cargo install --path crates/littleguy --no-default-features --features discord,c
 ```
 
 A config section of a feature that the build leaves out stops `lg serve`
-at start, and the error names the feature.
+at start, and the error gives the command that builds it in.
 [`docs/features.md`](docs/features.md) lists each feature and the crates
 it adds. CI renders that table from the manifests, so it cannot drift.
 [ADR 0012](docs/adr/0012-feature-flags.md) explains the design.
@@ -1958,6 +1958,8 @@ refine overlays and the OAuth connections live in a tenant database,
 beside it. Both ship their WAL to a replica, and come back on a new disk:
 
 ```toml
+owner = "mark"             # required here: the owner names the tenant files
+
 [durability]
 root = "/data/fleet"       # the default is `fleet` next to the database
 restore_missing = true     # a new volume restores the files from the replica
@@ -2003,6 +2005,8 @@ zerg control plane before it opens a file, and each file ships under the
 epoch of the claim:
 
 ```toml
+owner = "mark"                  # as above
+
 [durability.replica]
 path = "/mnt/replica"           # as above
 

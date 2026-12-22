@@ -82,6 +82,13 @@ const F1_TENANTS: &str = "tenants/";
 /// The path of the tenant database in the root. F1 used it too.
 const TENANT_PATH: &str = "{tenant}.db";
 
+/// The old files of the stores that move into the tenant.
+const IMPORTED_FILES: [&str; 3] = [
+    crate::memory::IMPORTED_FILE,
+    "overlays.db.imported",
+    "san-mateo.db.imported",
+];
+
 /// How long the close of the tenant may ship its last frames.
 const FINAL_FLUSH: Duration = Duration::from_secs(30);
 
@@ -373,9 +380,13 @@ impl Durability {
             bail!("owner `{name}` {}", littleguy_core::tenant_name::RULE);
         }
         let root = root_of(config, db);
-        std::fs::create_dir_all(&root)
-            .with_context(|| format!("creating the tenant folder {}", root.display()))?;
+        crate::paths::private_folder(&root)?;
         check_root(&root, db)?;
+        // The stores that moved into the tenant keep their old rows.
+        let home = db.parent().unwrap_or_else(|| Path::new("."));
+        for name in IMPORTED_FILES {
+            crate::paths::close_retired(home, name)?;
+        }
         let fleet = DatabaseFleet::builder(fleet_config(&root)?)
             .build()
             .map_err(|error| {
@@ -393,6 +404,9 @@ impl Durability {
         })
         .await
         .context("building the replica")??;
+        if let Replica::Path(replica) = &config.replica {
+            private_replica(replica, &config.prefix, owner)?;
+        }
         // The tenant keeps its F1 replica key.
         let destination: Arc<dyn ReplicaDestination> =
             Arc::new(F1Keys::new(destination, &config.prefix));
@@ -549,6 +563,9 @@ impl Durability {
             .open(&key)
             .await
             .map_err(|error| anyhow!("opening {} failed: {error}", path.display()))?;
+        // The fleet makes or restores the file with the mode of the process.
+        // SQLite gives each later log the mode of the file.
+        crate::paths::close_database(&path)?;
         let file = path.clone();
         tokio::task::spawn_blocking(move || SqliteStores::create_shared(&file))
             .await
@@ -568,6 +585,7 @@ impl Durability {
         })
         .await
         .context("preparing the runtime")??;
+        crate::paths::close_database(&runtime)?;
         Ok(Tenant {
             owner: owner.clone(),
             key,
@@ -725,6 +743,30 @@ impl Durability {
             }
         }
     }
+}
+
+/// Keeps the part of the folder replica at `replica` that holds `owner`
+/// to the user of `lg serve`: `<replica>/<prefix>/tenants/<owner>` gets
+/// mode 0700. The tenant, the runtime and the memory all ship there, and
+/// each object is a copy of what the owner says or knows. The folders above
+/// it keep their modes, because other agents can share them.
+///
+/// Some mounts hold one mode for each file. There the mount says who reads
+/// the replica, so a mode that cannot be set is a warning.
+///
+/// # Errors
+///
+/// Returns an error when the folder cannot be made.
+fn private_replica(replica: &Path, prefix: &str, owner: &OwnerName) -> Result<()> {
+    let folder = replica.join(prefix).join(F1_TENANTS).join(owner.as_str());
+    crate::paths::private_folder(&folder)?;
+    if let Err(error) = crate::paths::close_folder(&folder) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "other users of this machine may read the replica: mount it for this user only"
+        );
+    }
+    Ok(())
 }
 
 /// The replica root of the runtime of the tenant `key` under `prefix`: the
@@ -1258,8 +1300,7 @@ pub fn take_home(old: &Path, new: &Path) -> Result<HomeLock> {
         }
     }
     if let Some(parent) = new.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        crate::paths::private_folder(parent)?;
     }
     // The marker comes first. After a crash, the next start moves the file.
     write_marker(&marker, new)?;
@@ -1290,7 +1331,9 @@ fn lock_path(db: &Path) -> Result<PathBuf> {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(home).with_context(|| format!("creating {}", home.display()))?;
+    // The lock comes before the daemon, so it makes the data folder of a
+    // first start.
+    crate::paths::private_folder(home)?;
     let home = home
         .canonicalize()
         .with_context(|| format!("finding the folder {}", home.display()))?;

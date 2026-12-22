@@ -435,6 +435,8 @@ pub async fn open_aletheia(
     // private only now.
     crate::paths::private_store_folder(&dir)?;
     let old = path_for(db);
+    // The rows stay in the file after the move, so it stays private too.
+    crate::paths::close_database(&old)?;
     let rows = if old.exists() {
         Some(SqliteStores::open(&old).with_context(|| format!("opening {}", old.display()))?)
     } else {

@@ -463,9 +463,10 @@ fn of_the_owner(read: Vec<PathBuf>) -> Vec<PathBuf> {
     read.into_iter()
         .filter(|path| {
             let name = path.display().to_string();
-            [".db", ".db-wal", ".db-shm", ".db.imported"]
+            [".db", ".db-wal", ".db-shm"]
                 .iter()
                 .any(|end| name.ends_with(end))
+                || name.contains(".db.imported")
                 || name.contains("/replica/")
                 || name.contains(".aletheia/")
         })
@@ -534,6 +535,10 @@ fn a_start_takes_back_the_durable_files_that_another_user_could_read() -> TestRe
     let first = serve(&host)?;
     answer(&chat(&host, "m-1", &format!("my PIN is {SENTINEL}"))?)?;
     stop(first)?;
+    // Two stores that moved into the tenant before.
+    for old in ["memory.db.imported", "memory.db.imported.2"] {
+        std::fs::write(data.join(old), SENTINEL)?;
+    }
     open_to_all(&data)?;
     open_to_all(&host.path("replica"))?;
 

@@ -802,8 +802,7 @@ impl Turns {
             return Ok(());
         };
         self.prune_if_due(dir);
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        crate::turn_store::private_dir(dir)?;
         crate::turn_store::write_atomic(&path, bytes.as_bytes())
     }
 

@@ -156,7 +156,7 @@ impl Fixture {
 
     /// Records one trial of the run `run`. One in seven gives no rounds and
     /// no tokens.
-    fn trial(&mut self, run: i64, case_no: u32, arm: Arm, k: u32) -> Result<(), Failure> {
+    fn trial(&self, run: i64, case_no: u32, arm: Arm, k: u32) -> Result<(), Failure> {
         let told = (case_no + k) % 7 != 6;
         let started_ms = self.now_ms + i64::from(case_no * TRIALS + k) * 1_000;
         self.stores.record_skill_trial(
@@ -217,13 +217,14 @@ fn description(name: &str) -> String {
 
 /// The body of the draft `n`, of the skill `name`.
 fn body(name: &str, n: u32) -> String {
-    let mut text = format!("# {name}\n\nRevision {n}.\n");
-    for step in 1..=12 {
-        text.push_str(&format!(
-            "\n{step}. Read the page of {name}, compare it with the last note, and write what changed."
-        ));
-    }
-    text
+    let steps: Vec<String> = (1..=12)
+        .map(|step| {
+            format!(
+                "{step}. Read the page of {name}, compare it with the last note, and write what changed."
+            )
+        })
+        .collect();
+    format!("# {name}\n\nRevision {n}.\n\n{}", steps.join("\n"))
 }
 
 /// A merge of the skills `one` and `two`, as JSON. The second one has no

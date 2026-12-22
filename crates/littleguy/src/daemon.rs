@@ -12681,6 +12681,8 @@ mod tests {
     mod flow;
     #[cfg(feature = "google")]
     mod google;
+    #[cfg(all(feature = "heartbeat-chat", feature = "discord"))]
+    mod heartbeat_chat;
     #[cfg(feature = "held-memory")]
     mod held;
     #[cfg(any(feature = "discord", feature = "sandbox"))]

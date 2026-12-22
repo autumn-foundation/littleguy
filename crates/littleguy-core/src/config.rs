@@ -6568,6 +6568,44 @@ mod tests {
     }
 
     #[test]
+    fn the_heartbeat_can_deliver_to_a_chat_user() {
+        let parse = |deliver: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[heartbeat]\ndeliver = \"{deliver}\""
+            ))
+        };
+        for (deliver, user) in [
+            ("discord:42", "discord:42"),
+            ("42", "discord:42"),
+            ("slack:U012AB3CD", "slack:U012AB3CD"),
+        ] {
+            let beat = parse(deliver).unwrap().heartbeat.unwrap();
+            assert_eq!(
+                beat.deliver.chat().map(SenderId::as_str),
+                Some(user),
+                "{deliver}"
+            );
+        }
+        assert_eq!(
+            parse("web").unwrap().heartbeat.unwrap().deliver.chat(),
+            None
+        );
+        // A name with no user, or a user that does not fit its service,
+        // names each form that works.
+        for bad in ["discord", "slack:42", "mail:me", ""] {
+            let error = parse(bad).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::HeartbeatDeliver(_)),
+                "{bad}: {error}"
+            );
+            let text = error.to_string();
+            for form in ["\"web\"", "\"discord:<id>\"", "\"slack:<id>\""] {
+                assert!(text.contains(form), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn a_bad_heartbeat_section_is_refused() {
         let parse =
             |section: &str| Config::parse(&format!("owner = \"mark\"\n[heartbeat]\n{section}"));

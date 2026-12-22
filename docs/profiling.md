@@ -43,6 +43,7 @@ cargo xtask profile daemon                         # callgrind, 5 messages
 cargo xtask profile daemon --tool dhat
 cargo xtask profile daemon --tool memcheck --messages 3
 cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
+cargo xtask profile daemon --messages 45 --reads 10 # and the reads of the owner
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
@@ -58,7 +59,9 @@ stack of one op: the wrappers around the model, which rewrite each
 request, and the offline answer. It prints the cost of the wake read of
 one tick too, the cost of one read of the commit count and the reads
 of one tick, and the whole cost and the wakes of the flusher of the
-memory log, a thread outside each op and each tick. `daemon.callgrind.txt` lists the functions by
+memory log, a thread outside each op and each tick. With `--reads N` the
+owner reads the history, the rhythm, the diary and the spend N times
+through `lg`, and the summary prints the cost of one read. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
 

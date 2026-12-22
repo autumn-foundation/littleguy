@@ -24,6 +24,11 @@
 //! twice, and the run reports the second, which finds the mirror of the
 //! plans level.
 //!
+//! With `--skills`, the run profiles the skills listing alone, on a
+//! library of that many kept skills with their drafts, vets and eval runs
+//! (`littleguy-stores/examples/skills_fixture.rs`). Each view of the
+//! goals, skills, patches and scripts tabs reads that listing.
+//!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
 //! per statement: runs, VM steps, full-scan steps, sorts and rows of an
@@ -59,6 +64,10 @@ pub struct SqlArgs {
     /// this file, so a change can show the same answers.
     #[arg(long)]
     pub answers: Option<std::path::PathBuf>,
+    /// Profile the skills listing alone, with this many kept skills and no
+    /// history. The engine takes at most 32.
+    #[arg(long, conflicts_with = "turns")]
+    pub skills: Option<u32>,
 }
 
 /// The lengths of the conversations, in turns, in a fixed cycle. Most
@@ -385,17 +394,47 @@ fn seed_news(root: &Path, home: &Path, turns: u32) -> Result<()> {
     Ok(())
 }
 
-/// Starts `lg serve` with the offline model in a fresh `home`, with the
-/// goals, the ideas and the kept news of `turns` turns.
-fn serve(root: &Path, lg_bin: &Path, home: &Path, log: &Path, turns: u32) -> Result<Daemon> {
+/// Fills `memory.db` and the skills folder of `home` with a library of
+/// `skills` kept skills, through the public calls of the store.
+fn seed_skills(root: &Path, home: &Path, skills: u32) -> Result<()> {
+    sh::cargo()
+        .args([
+            "run",
+            "--quiet",
+            "--profile",
+            "profiling",
+            "--locked",
+            "-p",
+            "littleguy-stores",
+            "--features",
+            "skills",
+            "--example",
+            "skills_fixture",
+            "--",
+        ])
+        .arg(home.join("memory.db"))
+        .arg(home.join("skills"))
+        .arg(skills.to_string())
+        .dir(root)
+        .echo()
+        .run()?;
+    Ok(())
+}
+
+/// Clears `home` of the last run.
+fn fresh(home: &Path) -> Result<()> {
     if home.exists() {
         std::fs::remove_dir_all(home).context("clearing the last home")?;
     }
     fs::create_dir_all(home)?;
-    seed_plans(root, home, turns)?;
-    seed_news(root, home, turns)?;
+    Ok(())
+}
+
+/// Starts `lg serve` with the offline model in `home`, with `config` as
+/// its config file.
+fn serve(lg_bin: &Path, home: &Path, log: &Path, config_text: &str) -> Result<Daemon> {
     let config = home.join("lg.toml");
-    fs::write_string(&config, crate::profile::DAEMON_CONFIG)?;
+    fs::write_string(&config, config_text)?;
     let socket = home.join("lg.sock");
     let mut serve = Process::new(lg_bin);
     serve
@@ -634,6 +673,62 @@ fn finds(socket: &Path, report: &mut String) -> Result<()> {
     )
 }
 
+/// The config lines of the skills run. The skills reach the assistant
+/// through `[refine]`. The evals are off, so no trial changes the counts.
+const SKILLS_CONFIG: &str = "\n[refine]\n\n[skills.evals]\non = false\n";
+
+/// Reads the skills listing once on a library of `skills` kept skills, and
+/// reports it.
+fn skills_run(
+    root: &Path,
+    lg_bin: &Path,
+    home: &Path,
+    log: &Path,
+    skills: u32,
+    args: &SqlArgs,
+) -> Result<()> {
+    seed_skills(root, home, skills)?;
+    let config = format!("{}{SKILLS_CONFIG}", crate::profile::DAEMON_CONFIG);
+    let daemon = serve(lg_bin, home, log, &config)?;
+    let socket = home.join("lg.sock");
+    let request = serde_json::json!({"kind": "skills"});
+    // The first listing opens the stores.
+    ask(&socket, &request)?;
+    let before = snapshot(&socket)?;
+    let answer = ask(&socket, &request)?;
+    let after = snapshot(&socket)?;
+    daemon.stop()?;
+    if answer["kind"] != "skills" {
+        bail!("the skills listing failed: {answer}");
+    }
+    let count = |key: &str| answer[key].as_array().map_or(0, Vec::len);
+    let mut report = String::new();
+    writeln!(
+        report,
+        "# SQL profile: the skills listing of {skills} kept skills\n\n\
+         `cargo xtask profile sql --skills {skills}`.\n"
+    )?;
+    phase(
+        &mut report,
+        &format!(
+            "List the skills ({} kept, {} drafts wait, {} eval runs shown)",
+            count("skills"),
+            count("drafts"),
+            count("eval_runs")
+        ),
+        &before,
+        &after,
+    )?;
+    if let Some(path) = &args.answers {
+        fs::write_string(root.join(path), &serde_json::to_string_pretty(&answer)?)?;
+    }
+    if let Some(write) = &args.write {
+        fs::write_string(root.join(write), &report)?;
+    }
+    println!("{report}");
+    Ok(())
+}
+
 /// Runs the harness.
 pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     // The harness counts SQLite statements, not heap calls, so it runs the
@@ -642,7 +737,14 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let out = out_dir(root);
     let home = out.join("sql-home");
     let socket = home.join("lg.sock");
-    let daemon = serve(root, &lg_bin, &home, &out.join("sql.stderr"), args.turns)?;
+    let log = out.join("sql.stderr");
+    fresh(&home)?;
+    if let Some(skills) = args.skills {
+        return skills_run(root, &lg_bin, &home, &log, skills, args);
+    }
+    seed_plans(root, &home, args.turns)?;
+    seed_news(root, &home, args.turns)?;
+    let daemon = serve(&lg_bin, &home, &log, crate::profile::DAEMON_CONFIG)?;
 
     let started = Instant::now();
     let before_seed = snapshot(&socket)?;

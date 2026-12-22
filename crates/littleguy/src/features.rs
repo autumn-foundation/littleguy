@@ -326,8 +326,8 @@ pub const ALL: [Feature; 75] = [
     },
 ];
 
-/// The features that no default build has: what `full` adds to `default` in
-/// `Cargo.toml`.
+/// The opt-in features: what `full` adds to `default` in `Cargo.toml`. A
+/// default feature can still turn one on, as `acp` does with `patches`.
 const OPT_IN: [&str; 9] = [
     "camel",
     "camel-san-mateo",

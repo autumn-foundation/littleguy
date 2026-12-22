@@ -576,6 +576,30 @@ impl SqliteStores {
         })
     }
 
+    /// Keeps `record` as the structure of the kept skill `name`, when it has
+    /// none: an owner add, a shared skill or a skill from before records
+    /// (ADR `skills-consolidate-before-accept`). The assistant derives it
+    /// from the text, outside the turn that used the skill, so it has no
+    /// trace. A record that is kept stays. Returns whether it was kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn fill_skill_record(
+        &self,
+        name: &str,
+        record: &str,
+        now_ms: i64,
+    ) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "INSERT INTO skill_records (name, record, trace, kept_ms) \
+                 VALUES (?1, ?2, '[]', ?3) ON CONFLICT (name) DO NOTHING",
+                params![name, record, now_ms],
+            )? > 0)
+        })
+    }
+
     /// Forgets the structure of the kept skill `name`, as a retire or an
     /// owner add does. Its scope goes too (ADR
     /// `a-metaskill-writes-the-skill`): a skill that the owner writes over
@@ -759,6 +783,48 @@ mod tests {
         assert_eq!(kept[0].record, "{\"r\":1}");
         assert!(stores.forget_skill_record("deploy").unwrap());
         assert_eq!(stores.skill_records().unwrap(), Vec::<KeptRecord>::new());
+    }
+
+    /// ADR `skills-consolidate-before-accept`: a derived record fills a
+    /// skill with none, with no trace, and never replaces a kept one.
+    #[test]
+    fn a_derived_record_fills_only_a_skill_with_none() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_shaped_skill_draft(
+                "k1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                DraftEvals::NONE,
+                shape("{\"r\":1}", "", ""),
+                1,
+            )
+            .unwrap();
+        assert!(stores.accept_skill_draft(id, 2).unwrap());
+        assert!(!stores.fill_skill_record("deploy", "{\"r\":2}", 3).unwrap());
+        assert!(stores.fill_skill_record("tidy", "{\"r\":3}", 3).unwrap());
+        let kept: Vec<(String, String, String)> = stores
+            .skill_records()
+            .unwrap()
+            .into_iter()
+            .map(|kept| (kept.name, kept.record, kept.trace))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (
+                    String::from("deploy"),
+                    String::from("{\"r\":1}"),
+                    String::from("[\"fetch\"]")
+                ),
+                (
+                    String::from("tidy"),
+                    String::from("{\"r\":3}"),
+                    String::from("[]")
+                ),
+            ]
+        );
     }
 
     /// ADR `a-metaskill-writes-the-skill`, step 4: the scope of a name is

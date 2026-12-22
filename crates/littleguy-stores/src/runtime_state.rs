@@ -269,7 +269,11 @@ impl Commits {
         let Some(conn) = held.as_ref() else {
             return Err(read_error(&rusqlite::Error::InvalidQuery));
         };
-        let count = conn.pragma_query_value(None, "data_version", |row| row.get(0));
+        // The statement is cached, so a count compiles none after the
+        // first. SQLite reads the version at each step, not at the compile.
+        let count = conn
+            .prepare_cached("PRAGMA data_version")
+            .and_then(|mut statement| statement.query_row([], |row| row.get(0)));
         if count.is_err() {
             // A failed count starts over on a new connection.
             *held = None;
@@ -383,6 +387,16 @@ mod tests {
         let second = commits.count().unwrap();
         assert_ne!(second, first, "a commit of another connection moves it");
         assert_eq!(commits.count().unwrap(), second);
+        // The counter reuses its statement. Each later commit still moves
+        // the count, and each read between commits keeps it.
+        let mut last = second;
+        for n in 2..6 {
+            run(&conn, &format!("r{n}"), "RUNNING", n, None);
+            let now = commits.count().unwrap();
+            assert_ne!(now, last, "commit {n} moves the count");
+            assert_eq!(commits.count().unwrap(), now, "a read after commit {n}");
+            last = now;
+        }
     }
 
     #[test]

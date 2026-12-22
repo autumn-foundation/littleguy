@@ -2316,6 +2316,24 @@ mod tests {
         assert_eq!(replayed(&model.body(&talk(1))), [true]);
     }
 
+    /// A raw turn holds what the assistant says to the owner.
+    #[test]
+    fn another_user_reads_no_turn_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let turns = dir.path().join("turns");
+        let model = ClaudeModel::new("sk-test").turn_dir(turns.clone());
+        finish(&model, &talk(0), &thought("s0", "answer 0", DEFAULT_MODEL));
+        assert_eq!(std::fs::read_dir(&turns).unwrap().count(), 1);
+        assert_eq!(mode(&turns), 0o700, "a new folder");
+        // An older daemon left the folder open to every user.
+        std::fs::set_permissions(&turns, std::fs::Permissions::from_mode(0o755)).unwrap();
+        finish(&model, &talk(1), &thought("s1", "answer 1", DEFAULT_MODEL));
+        assert_eq!(std::fs::read_dir(&turns).unwrap().count(), 2);
+        assert_eq!(mode(&turns), 0o700, "an old folder");
+    }
+
     #[test]
     fn the_memory_drops_the_oldest_turn_first() {
         let turns = Turns::with_cap(2);

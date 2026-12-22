@@ -928,6 +928,25 @@ mod tests {
         conn
     }
 
+    /// AletheiaDB is the default memory. The rows of an older daemon stay in
+    /// `memory.db`, so a start takes that file back from the other users.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_start_on_aletheia_takes_back_an_open_memory_db() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        drop(open(&db, None).unwrap());
+        let old = path_for(&db);
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let stores = open_aletheia(&db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&old).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(stores);
+    }
+
     #[cfg(feature = "aletheia")]
     #[tokio::test]
     async fn the_first_start_moves_memory_db_into_aletheia_once() {

@@ -204,10 +204,11 @@ pub fn mcp_tools(
 pub fn google_tools(
     config: Option<&GoogleConfig>,
     api: Option<Arc<dyn GoogleApi>>,
+    reaches: &Arc<dyn littleguy_tools::Reaches>,
 ) -> Vec<Arc<dyn Tool>> {
     match (config, api) {
         (Some(config), Some(api)) => {
-            littleguy_tools::google::google_tools(&api, config.mail, config.calendar)
+            littleguy_tools::google::google_tools(&api, reaches, config.mail, config.calendar)
         }
         (Some(_), None) => {
             tracing::warn!("the Google tools are off: San Mateo did not start");
@@ -229,7 +230,11 @@ pub type ApiLink = (
 /// that `config` names. A config with an `[api]` section but no link, which
 /// only a test builds, gets none.
 #[cfg(feature = "api")]
-pub fn api_tools(config: Option<&ApiConfig>, link: Option<&ApiLink>) -> Vec<Arc<dyn Tool>> {
+pub fn api_tools(
+    config: Option<&ApiConfig>,
+    link: Option<&ApiLink>,
+    reaches: &Arc<dyn littleguy_tools::Reaches>,
+) -> Vec<Arc<dyn Tool>> {
     match (config, link) {
         (Some(config), Some((api, integrations))) => {
             let named: Vec<_> = integrations
@@ -237,7 +242,7 @@ pub fn api_tools(config: Option<&ApiConfig>, link: Option<&ApiLink>) -> Vec<Arc<
                 .filter(|i| config.integrations.contains(&i.key))
                 .cloned()
                 .collect();
-            littleguy_tools::api::api_tools(api, &named, config.max_chars)
+            littleguy_tools::api::api_tools(api, reaches, &named, config.max_chars)
         }
         (Some(_), None) => {
             tracing::warn!("the API tools are off: San Mateo did not start");

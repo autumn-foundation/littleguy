@@ -81,6 +81,8 @@ mod gate;
 mod guard;
 #[cfg(feature = "aletheia")]
 mod harvest;
+#[cfg(feature = "heartbeat-chat")]
+mod heartbeat_chat;
 #[cfg(feature = "held-memory")]
 mod held;
 mod house_keys;
@@ -349,9 +351,10 @@ enum Command {
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
-        /// The window in days, up to now. The ledger keeps the runs of
-        /// `[runs] keep_days`.
-        #[arg(long, default_value_t = 1)]
+        /// The window in days, up to now, 1 at least. The ledger keeps the
+        /// runs of `[runs] keep_days`, and the answer says when the window
+        /// is longer.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         days: u32,
     },
     /// List the past conversations of the web and the CLI, or show one by
@@ -2491,7 +2494,7 @@ async fn shared_extras(
     let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
-    let window = model_window(config, args, db).await;
+    let window = model_window(config, args, db, &|var| keys.get(var)).await;
     #[cfg(not(any(
         feature = "auto-approve",
         feature = "council",
@@ -2547,8 +2550,9 @@ async fn shared_extras(
 
 /// The window of the main model of `args` (ADR
 /// `the-window-of-the-model-bounds-the-op`): the model list of OpenRouter,
-/// kept beside `db`, the table of lg, or the default window. A
-/// `[model] window` key is retired and only warns.
+/// read from the base URL first with the key that `key` gives, kept beside
+/// `db`, the table of lg, or the default window. A `[model] window` key is
+/// retired and only warns.
 #[cfg_attr(
     not(feature = "openai"),
     expect(
@@ -2556,7 +2560,12 @@ async fn shared_extras(
         reason = "the build with openai reads the model list of OpenRouter"
     )
 )]
-async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<window::Window> {
+async fn model_window(
+    config: &Config,
+    args: &ServeArgs,
+    db: &Path,
+    key: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Option<window::Window> {
     let name = match args.model {
         ModelChoice::Offline => None,
         #[cfg(feature = "claude")]
@@ -2581,14 +2590,15 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
     }
     #[cfg(feature = "openai")]
     let listed = if args.model == ModelChoice::OpenRouter {
-        window::openrouter_list(db.parent()).await
+        let key = key(Provider::OpenRouter.key_var()).filter(|key| !key.trim().is_empty());
+        window::openrouter_list(db.parent(), args.base_url.as_deref(), key.as_deref()).await
     } else {
         None
     };
     #[cfg(not(feature = "openai"))]
     let listed: Option<std::collections::HashMap<String, u64>> = None;
     #[cfg(not(feature = "openai"))]
-    let _ = db;
+    let _ = (db, key);
     // The offline model has no name and no window. Any named model has one.
     let found = name.map(|_| window::resolve_or_default(name, listed.as_ref()));
     if let Some(found) = found {
@@ -3581,6 +3591,9 @@ mod tests {
             Command::Spend { days } => assert_eq!(days, 1),
             _ => panic!("not spend"),
         }
+        // Zero days hold nothing, and the answer would read as a fact
+        // about the ledger (issue #522).
+        assert!(Cli::try_parse_from(["lg", "spend", "--days", "0"]).is_err());
         assert_eq!(super::spend_since(10 * 86_400_000, 7), 3 * 86_400_000);
         assert_eq!(super::spend_since(0, 1), -86_400_000);
     }

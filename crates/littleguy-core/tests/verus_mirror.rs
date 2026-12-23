@@ -572,9 +572,25 @@ fn the_news_trim_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_tick_target_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/tick_target.rs",
+        "formal/verus/src/tick_target.rs",
+    )
+}
+
+#[test]
 fn the_tick_model_proof_covers_the_shipped_kernel() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/tick_model.rs",
         "formal/verus/src/tick_model.rs",
+    )
+}
+
+#[test]
+fn the_grant_reach_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/grant_reach.rs",
+        "formal/verus/src/grant_reach.rs",
     )
 }

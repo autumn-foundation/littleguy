@@ -559,6 +559,9 @@ pub struct ReadOnlyRuns {
     /// The mark of outside text, set before a call that brings it runs
     /// (ADR `outside-text-is-held-apart`).
     marking: Option<Arc<Untrusted>>,
+    /// Where the policy notes who watches each run, for the provider calls
+    /// (ADR `calls-through-a-grant`).
+    watched: Arc<crate::ticks::Watched>,
 }
 
 impl ReadOnlyRuns {
@@ -571,7 +574,15 @@ impl ReadOnlyRuns {
             rules: ToolRules::only_effects(&BTreeSet::from([ToolEffect::ReadOnly])),
             colleague: None,
             marking: None,
+            watched: Arc::default(),
         }
+    }
+
+    /// Notes in `watched` whether a person watches the run of each call.
+    #[must_use]
+    pub fn noting(mut self, watched: Arc<crate::ticks::Watched>) -> Self {
+        self.watched = watched;
+        self
     }
 
     /// Marks `mark` before each call that brings outside text, with or
@@ -614,6 +625,10 @@ impl ToolPolicy for ReadOnlyRuns {
             if let Some(mark) = &self.marking {
                 mark.see_call(call.name.as_str(), tool);
             }
+            // The learn mode takes the first run that asks, so ask once.
+            let run = info.run_id.as_str();
+            let held = self.runs.holds(run);
+            self.watched.note(run, !info.unattended && !held);
             if let Some(colleague) = &self.colleague
                 && colleague.verdict(tool, false) == Verdict::Refuse
             {
@@ -621,7 +636,7 @@ impl ToolPolicy for ReadOnlyRuns {
                     reason: String::from(COLLEAGUE_REFUSED),
                 };
             }
-            if self.runs.holds(info.run_id.as_str()) {
+            if held {
                 let decision = self.rules.decide(call, tool, info).await;
                 if matches!(decision, ToolDecision::Deny { .. }) {
                     return decision;
@@ -880,6 +895,30 @@ mod tests {
             id: format!("c-{name}"),
             name: name.to_owned(),
             arguments: json!({}),
+        }
+    }
+
+    /// Only a run that the engine calls attended, and that lg does not hold
+    /// read-only, is watched (ADR `calls-through-a-grant`).
+    #[tokio::test]
+    async fn the_outer_policy_notes_who_watches_each_run() {
+        let runs = Arc::new(Unattended::default());
+        runs.hold("life:s2");
+        let watched = Arc::new(crate::ticks::Watched::default());
+        let policy = ReadOnlyRuns::new(Arc::new(autumn_harvest_agent::AllowAll), runs)
+            .noting(Arc::clone(&watched));
+        let read = tool("read", ToolEffect::ReadOnly, &[]);
+        for (run, unattended, is_watched) in [
+            ("life:s0", false, true),
+            ("life:s1", true, false),
+            ("life:s2", false, false),
+        ] {
+            let mut info = info(run);
+            info.unattended = unattended;
+            policy
+                .decide(&call_of("read"), Some(read.as_ref()), &info)
+                .await;
+            assert_eq!(watched.holds(run), is_watched, "{run}");
         }
     }
 

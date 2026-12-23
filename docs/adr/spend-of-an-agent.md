@@ -27,11 +27,19 @@ agent spent, and the ticks and heartbeats never reach zerg as replies.
 - `lg spend [--days N]` (one day by default) prints one line for each
   model and a total. A cost with unpriced
   calls is a floor and carries a `+`.
+- A cost shows exact, to the micro dollar, with two decimals at least, so
+  the rows add up to the total. The first release rounded each row and the
+  total up to the cent on their own, and they did not (issue #522). The
+  diary shows its costs the same way.
+- `lg spend` refuses a window of zero days. It holds no call, and "no
+  model calls" would read as a fact about the ledger.
 
 ## Consequences
 
 - The ledger keeps the rows of the runs that `[runs] keep_days` keeps
   (30 days by default). A window that starts earlier comes back short.
+  The answer then sets `partial`, and `lg spend` says that older calls
+  may be gone.
   zerg keeps its own history if it needs a longer one.
 - A request to a paused Sprite wakes it. zerg asks only when the owner
   asks.

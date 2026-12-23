@@ -13,7 +13,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{
-    ConfigError, RawTools, SanMateoConfig, ToolsConfig, chat_relay::service_url, is_name, is_repo,
+    ConfigError, RawTools, RemoteSanMateo, RemoteToken, SanMateoConfig, ToolsConfig,
+    chat_relay::service_url, is_name, is_repo, is_variable,
 };
 
 /// The longest project name.
@@ -51,6 +52,11 @@ pub(super) struct RawProjects {
     /// The default takes the URL of `[san_mateo] remote` and puts `/git`
     /// in place of its last `/sm`.
     git_url: Option<String>,
+    /// The variable that holds the token of the git proxy and of the
+    /// project Sprites, such as `ZERG_MCP_TOKEN`. The default is the
+    /// `bearer_env` of `[san_mateo] remote`. With `token_env` there, set
+    /// this key and `git_url`: a grant token opens no git proxy.
+    git_token_env: Option<String>,
     /// How the model works on the files: `typed` (the default) gives
     /// `project_read` and `project_edit`. `shell` hides them and leaves
     /// `run_code` in the checkout. `run_code` reaches a checkout only on a
@@ -197,6 +203,9 @@ pub struct ProjectsConfig {
     pub dir: Option<PathBuf>,
     /// The base URL of the git proxy, with no trailing `/`.
     pub git_url: String,
+    /// The variable that holds the token of the git proxy and of the
+    /// project Sprites.
+    pub git_token_env: String,
     /// How the model works on the files of a checkout.
     pub tools: ProjectTools,
     /// The projects, in the order of the file.
@@ -278,6 +287,49 @@ pub(super) fn with_tools(
     Ok((tools, section))
 }
 
+/// The URL of the git proxy, and the variable of its token. Both follow
+/// from a `remote` with a bearer token. A grant remote needs both keys.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::Projects`] with the reason.
+fn git_proxy(
+    git_url: Option<String>,
+    git_token_env: Option<String>,
+    remote: &RemoteSanMateo,
+) -> Result<(String, String), ConfigError> {
+    let bad = |why: String| ConfigError::Projects(why);
+    let git_url = match git_url {
+        Some(url) => url.trim_end_matches('/').to_owned(),
+        None => git_url_of(&remote.url).ok_or_else(|| {
+            bad(format!(
+                "set git_url: the remote `{}` does not end in /sm",
+                remote.url
+            ))
+        })?,
+    };
+    if !service_url(&git_url) {
+        return Err(bad(format!(
+            "git_url `{git_url}` is not an https URL, or http on a loopback host"
+        )));
+    }
+    let git_token_env = match (git_token_env, &remote.token) {
+        (Some(name), _) => name,
+        (None, RemoteToken::Bearer(name)) => name.clone(),
+        (None, RemoteToken::Grant(_)) => {
+            return Err(bad(String::from(
+                "set git_token_env: the grant token of [san_mateo] remote opens no git proxy",
+            )));
+        }
+    };
+    if !is_variable(&git_token_env) {
+        return Err(bad(format!(
+            "git_token_env `{git_token_env}` is not an environment variable name"
+        )));
+    }
+    Ok((git_url, git_token_env))
+}
+
 /// Checks the `[projects]` section against the San Mateo remote. A
 /// retired key adds a note to `retired`.
 ///
@@ -299,20 +351,7 @@ fn projects(
                 "it needs [san_mateo] remote: the daemon clones and pushes through zerg",
             ))
         })?;
-    let git_url = match raw.git_url {
-        Some(url) => url.trim_end_matches('/').to_owned(),
-        None => git_url_of(&remote.url).ok_or_else(|| {
-            bad(format!(
-                "set git_url: the remote `{}` does not end in /sm",
-                remote.url
-            ))
-        })?,
-    };
-    if !service_url(&git_url) {
-        return Err(bad(format!(
-            "git_url `{git_url}` is not an https URL, or http on a loopback host"
-        )));
-    }
+    let (git_url, git_token_env) = git_proxy(raw.git_url, raw.git_token_env, remote)?;
     if raw.project.len() > MAX_PROJECTS {
         return Err(bad(format!("it has more than {MAX_PROJECTS} projects")));
     }
@@ -388,6 +427,7 @@ fn projects(
     Ok(ProjectsConfig {
         dir: raw.dir.map(PathBuf::from),
         git_url,
+        git_token_env,
         tools,
         projects,
         mutants,

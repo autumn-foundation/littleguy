@@ -70,7 +70,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_13 = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -78,8 +78,8 @@ default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai",
 acp = ["dep:littleguy-acp", "patches"]
 # `session/load` of `lg acp`: a thread of the editor reopens after a
 # restart of the editor or of `lg serve`, and shows its turns again, while
-# its conversation goes on. A thread of a conversation that `/new` ended
-# says to start a new one (ADR `an-editor-thread-outlives-a-restart`).
+# its conversation goes on. A thread that a `/new` left behind says to
+# start a new one (ADR `an-editor-thread-outlives-a-restart`).
 # Needs `history`, which finds the conversation that goes on.
 acp-load = ["acp", "history", "littleguy-acp/load"]
 # `[disk]`: the build sweep. `lg serve` measures each Rust build folder and
@@ -150,6 +150,10 @@ plans = ["littleguy-stores/plans"]
 # `[heartbeat]`: the assistant wakes on its own every so often. Its precheck
 # skips a tick with no model call when no goal is due and no idea waits.
 heartbeat = ["plans"]
+# `[heartbeat] deliver = "discord:<id>"` or `"slack:<id>"`: a heartbeat that
+# has news also writes it to the owner as a direct message, once (ADR
+# `heartbeat-news-reaches-a-chat`). Needs `heartbeat`.
+heartbeat-chat = ["heartbeat"]
 # `wake`: the assistant books a wake to look at something again later, or
 # cancels one.
 followups = ["littleguy-stores/followups"]

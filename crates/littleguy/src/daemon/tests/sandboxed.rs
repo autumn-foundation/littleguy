@@ -2097,6 +2097,7 @@ fn coding_config(on: bool) -> Config {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![littleguy_core::Project {
             name: String::from("app"),

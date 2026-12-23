@@ -1124,6 +1124,7 @@ fn run_log_opens_the_store_for_the_verdicts_of_projects() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: Vec::new(),
     });

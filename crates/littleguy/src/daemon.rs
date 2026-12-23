@@ -11026,6 +11026,7 @@ mod tests {
             Response::Spend {
                 since_ms: 0,
                 models: Vec::new(),
+                partial: true,
             }
         );
         daemon.handle_request(UID, request("s-1", "hello")).await;
@@ -11049,6 +11050,7 @@ mod tests {
             Response::Spend {
                 since_ms: later,
                 models: Vec::new(),
+                partial: false,
             }
         );
         assert!(matches!(

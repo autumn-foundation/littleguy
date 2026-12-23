@@ -255,8 +255,10 @@ const CLEARS: &str = "\
 /// Whether the conversation of `agent` that goes on holds a turn of its
 /// prefix. A file with no run holds none.
 ///
-/// The last clear bounds the walk, so the read grows with the conversation
-/// and not with the history.
+/// The search for the last clear walks back from the newest signal and
+/// stops there, and the second walk starts at it. So the read grows with
+/// the conversation and not with the history. The plan names the first walk
+/// a scan, because no bound tells where it stops.
 ///
 /// # Errors
 ///
@@ -276,7 +278,8 @@ pub fn joined(db: &Path, agent: Agent<'_>) -> Result<bool, AgentError> {
              -9223372036854775808) \
          AND +s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
          AND json_extract(s.payload_json, '$.op.type') = 'user_message' \
-         AND s.idempotency_key LIKE ?3 ESCAPE '\\')"
+         AND s.idempotency_key LIKE ?3 ESCAPE '\\') \
+         /* scan: from the newest signal back to the last clear, where it stops */"
     );
     conn.query_row(
         &sql,

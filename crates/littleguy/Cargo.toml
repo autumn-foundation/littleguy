@@ -78,8 +78,8 @@ default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai",
 acp = ["dep:littleguy-acp", "patches"]
 # `session/load` of `lg acp`: a thread of the editor reopens after a
 # restart of the editor or of `lg serve`, and shows its turns again, while
-# its conversation goes on. A thread of a conversation that `/new` ended
-# says to start a new one (ADR `an-editor-thread-outlives-a-restart`).
+# its conversation goes on. A thread that a `/new` left behind says to
+# start a new one (ADR `an-editor-thread-outlives-a-restart`).
 # Needs `history`, which finds the conversation that goes on.
 acp-load = ["acp", "history", "littleguy-acp/load"]
 # `[disk]`: the build sweep. `lg serve` measures each Rust build folder and

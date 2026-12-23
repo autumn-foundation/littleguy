@@ -1443,6 +1443,12 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   request open, so another channel can still decide it.
 - **Commands.** `/new`, `/approvals`, `/ahead`, `/lately`, `/spend` and
   `/recall` run as `lg` runs them, and answer with the same text.
+- **Restarts.** After Zed or `lg serve` restarts, the last thread reopens
+  with its turns, and your next message goes on in it. That needs the
+  thread to be in the conversation that goes on now. A thread that a
+  `/new` left behind, or one where you typed nothing since the `/new`,
+  does not reopen. Start a new thread then: it goes on with the current
+  conversation. The older turns stay in `lg history`.
 - **Cancel.** A cancel ends the prompt in the editor at once, and the
   bridge sends `editor_stop`. An editor call that waits ends, the op
   runs no more tools, and a call of the op that waits for an approval

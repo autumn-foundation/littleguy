@@ -429,6 +429,14 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Seen => (String::from("marked as seen"), true),
         Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
         Response::Answered => (String::from("the editor answer is in"), true),
+        Response::EditorThread { joined: true } => (
+            String::from("the thread is in the conversation that goes on"),
+            true,
+        ),
+        Response::EditorThread { joined: false } => (
+            String::from("the thread has no message in the conversation that goes on"),
+            true,
+        ),
         Response::Stopped { stopped: true } => (String::from("the op stops"), true),
         Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
         Response::Conversations {

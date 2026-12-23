@@ -458,6 +458,16 @@ impl View {
             Request::Conversation { .. } => Some(Ok(Response::Error {
                 message: crate::features::missing("past conversations", "history"),
             })),
+            #[cfg(feature = "acp-load")]
+            Request::EditorThread { session } => Some(super::history::editor_thread(
+                &self.runtime,
+                &self.assistant,
+                session,
+            )),
+            #[cfg(not(feature = "acp-load"))]
+            Request::EditorThread { .. } => Some(Ok(Response::Error {
+                message: crate::features::missing("reopening an editor thread", "acp-load"),
+            })),
             Request::FindPast { words } => Some(self.find_past(words)),
             Request::Rhythm { days } => Some(self.rhythm(*days)),
             Request::BriefWait { days } => Some(self.brief_wait(*days)),
@@ -494,6 +504,7 @@ impl View {
             }
             Request::Conversations
             | Request::Conversation { .. }
+            | Request::EditorThread { .. }
             | Request::FindPast { .. }
             | Request::Rhythm { .. }
             | Request::BriefWait { .. } => {

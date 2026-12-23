@@ -204,16 +204,39 @@ async fn a_save_that_did_not_end_leaves_no_old_vector() {
     }
 }
 
-#[tokio::test]
-async fn only_a_save_that_ended_keeps_its_vector_files() {
+#[test]
+fn only_a_save_that_ended_keeps_its_vector_files() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(DIRECTORY);
+    let path = dir.path();
     // A new directory has nothing to drop.
-    drop_unordered(&path).unwrap();
-    write(&path, 0, 0..2, false).await;
-    drop_unordered(&path).unwrap();
-    assert!(vectors(&path).exists(), "the close saved the whole store");
-    std::fs::remove_file(path.join("indexes/indexes/manifest.idx")).unwrap();
-    drop_unordered(&path).unwrap();
-    assert!(!vectors(&path).exists(), "no manifest covers the files");
+    drop_unordered(path).unwrap();
+    // Writes the files with the given times, and tells if the vectors stay.
+    let stay = |nodes: u64, vector: u64, manifest: Option<u64>| {
+        let indexes = path.join("indexes").join("indexes");
+        let _ = std::fs::remove_dir_all(&indexes);
+        let save = |file: PathBuf, at: u64| {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at);
+            std::fs::File::create(file)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        };
+        save(indexes.join("graph").join("adjacency.idx"), nodes);
+        save(vectors(path).join("embedding").join("meta.idx"), vector);
+        if let Some(at) = manifest {
+            save(indexes.join("manifest.idx"), at);
+        }
+        drop_unordered(path).unwrap();
+        vectors(path).exists()
+    };
+    assert!(stay(1, 2, Some(3)), "the save ended");
+    assert!(stay(1, 2, Some(2)), "the manifest follows at once");
+    assert!(!stay(3, 1, Some(2)), "the nodes are newer");
+    assert!(!stay(2, 2, Some(2)), "the nodes can be of a later save");
+    assert!(
+        !stay(1, 3, Some(2)),
+        "the vectors are newer than the manifest"
+    );
+    assert!(!stay(1, 2, None), "no manifest covers the vectors");
 }

@@ -67,6 +67,10 @@ fn span(dir: &Path) -> io::Result<Option<(SystemTime, SystemTime)>> {
 /// agrees, but one is old. Without the files the open builds the index from
 /// the nodes.
 ///
+/// Nodes with the time of the vectors can be of a later save, so equal times
+/// drop the files too. That costs a small store one short fill. The
+/// manifest follows the vectors at once, so there equal times are normal.
+///
 /// Call it before the open, with the lock of the directory held.
 pub(super) fn drop_unordered(dir: &Path) -> io::Result<()> {
     let vectors = VECTOR_INDEX
@@ -78,7 +82,7 @@ pub(super) fn drop_unordered(dir: &Path) -> io::Result<()> {
     let nodes = written(&vectors.with_file_name("graph").join("adjacency.idx"))?;
     let manifest = written(&vectors.with_file_name("manifest.idx"))?;
     let ordered = match (nodes, span(&vectors)?, manifest) {
-        (Some(nodes), Some((first, last)), Some(manifest)) => nodes <= first && last <= manifest,
+        (Some(nodes), Some((first, last)), Some(manifest)) => nodes < first && last <= manifest,
         _ => false,
     };
     if !ordered {

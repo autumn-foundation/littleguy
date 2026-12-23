@@ -142,7 +142,7 @@ fn list_notes(stores: &SqliteStores, input: &Value) -> Result<Value, AgentError>
     let docs = notes
         .iter()
         .map(|note| (note.name.as_str(), note.text.as_str()));
-    let (hits, more) = littleguy_tools::rank(docs, query, littleguy_tools::limit_of(input))?;
+    let (hits, more) = littleguy_tools::rank(docs, query, littleguy_tools::limit_of(input)?)?;
     let matches = hits.iter().map(|hit| {
         let entry = json!({
             "note": hit.name,

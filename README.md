@@ -757,6 +757,8 @@ of a waiting draft revises it, and a name close to another one, such as
 `read-a-web-page` next to `read-a-page`, is refused unless littleguy says
 that the two differ. Skills reach the
 assistant through the refine overlay, so they need a `[refine]` section.
+Without one, no skill loads and littleguy drafts none, and the log of
+`lg serve` says so when the folder holds a skill.
 [ADR 0024](docs/adr/0024-skills.md) explains the design. Skills come with
 the `skills` feature, which is on by default and needs `refine`.
 

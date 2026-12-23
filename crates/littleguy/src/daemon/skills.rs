@@ -237,11 +237,26 @@ impl Daemon {
             .or_else(|| self.skills_default.clone())
     }
 
+    /// Why the skills of `dir` load nothing with no `[refine]` section, or
+    /// `None` when the folder has no skill or did not change since the last
+    /// note.
+    pub(super) fn unused_skills(&mut self, dir: &std::path::Path) -> Option<String> {
+        let stamp = skills::stamp(dir);
+        if self.skills_unused == stamp {
+            return None;
+        }
+        self.skills_unused = stamp;
+        (!self.skills_unused.is_empty())
+            .then(|| off_for(true, false))
+            .flatten()
+    }
+
     /// Puts the skills of the folder in the overlay, when the folder changed
     /// since the last sync. A failure goes to the log once: the next change
     /// of the folder tries again. The failure also stays in the skills
     /// listing until a sync succeeds. A log line alone hid a failed sync
-    /// for weeks (autumn-harvest issue #3163).
+    /// for weeks (autumn-harvest issue #3163). With no `[refine]` section,
+    /// no skill loads, and the log says so once for each change.
     pub(super) async fn sync_skills(&mut self) {
         // The skill tools read the folder of the config that runs now.
         self.kit.skills_dir.set(self.skills_dir());
@@ -250,9 +265,21 @@ impl Daemon {
             .set_consolidate(self.kit.config.skills.consolidate);
         self.kit.skills_dir.set_mode(self.kit.config.skills.mode);
         {
-            let (Some(dir), Some(refine)) = (self.skills_dir(), self.refine.as_deref()) else {
+            let Some(dir) = self.skills_dir() else {
                 return;
             };
+            let Some(refine) = self.refine.as_deref() else {
+                if let Some(reason) = self.unused_skills(&dir) {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        skills = self.skills_unused.len(),
+                        reason,
+                        "no skill of the folder loads"
+                    );
+                }
+                return;
+            };
+            self.skills_unused.clear();
             let stamp = skills::stamp(&dir);
             if self.skills_stamp.as_ref() == Some(&stamp) {
                 return;

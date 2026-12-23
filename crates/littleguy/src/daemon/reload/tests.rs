@@ -955,7 +955,7 @@ async fn each_tool_that_a_built_in_prompt_names_stays_in_the_call() {
         #[cfg(feature = "followups")]
         crate::wake::FOLLOWUP_PROMPT,
         #[cfg(feature = "reflection")]
-        crate::wake::REFLECT_PROMPT,
+        crate::wake::reflect_prompt(true),
     ];
     let named: BTreeSet<String> = prompts.iter().flat_map(|p| named_tools(p)).collect();
     // The check finds the tools that the tick prompts call.

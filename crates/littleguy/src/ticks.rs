@@ -190,7 +190,7 @@ pub struct CallReach {
 /// The tools whose each call waits for the owner. A run that no person
 /// watches writes through one only after the owner approved that call.
 #[cfg(any(feature = "api", feature = "google"))]
-const ALWAYS_ASK: [&str; 2] = ["api_send", "mail_send"];
+const ALWAYS_ASK: [&str; 3] = ["api_send", "mail_send", "calendar_invite"];
 
 #[cfg(any(feature = "api", feature = "google"))]
 impl littleguy_tools::Reaches for CallReach {

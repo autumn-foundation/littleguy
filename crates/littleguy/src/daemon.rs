@@ -641,7 +641,8 @@ pub fn harness(
                 .with_preapproved(holds.preapproved),
         );
     }
-    let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);
+    let mut outer =
+        crate::guard::ReadOnlyRuns::new(policy, holds.runs.held).noting(holds.runs.watched);
     if let Some(colleague) = refusing {
         outer = outer.refusing_after(colleague);
     }
@@ -4045,9 +4046,7 @@ async fn oauth_request(connections: Option<&Connections>, request: Request) -> R
         } => Response::Disconnected {
             removed: connections.disconnect(&integration, &connection).await?,
         },
-        _ => Response::Connections {
-            entries: connections.list().await?,
-        },
+        _ => crate::oauth::listing(Some(&connections.lister())).await?,
     })
 }
 
@@ -12728,6 +12727,8 @@ mod tests {
     mod flow;
     #[cfg(feature = "google")]
     mod google;
+    #[cfg(all(feature = "api", feature = "google", feature = "heartbeat"))]
+    mod grants;
     #[cfg(all(feature = "heartbeat-chat", feature = "discord"))]
     mod heartbeat_chat;
     #[cfg(feature = "held-memory")]

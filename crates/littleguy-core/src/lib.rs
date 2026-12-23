@@ -31,6 +31,7 @@ pub mod fact_key;
 pub mod find;
 pub mod folder_path;
 pub mod gate;
+pub mod grant_reach;
 pub mod held;
 pub mod house_keys;
 pub mod ics;
@@ -100,15 +101,15 @@ pub use config::{
     HeartbeatDelivery, HooksConfig, JobsConfig, McpServer, McpTransport, MemoryBackend,
     MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider, ModelReasoning,
     MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig, PlanOps, Project,
-    ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension, Replica,
-    ResearchConfig, ReversibilityConfig, ReversibilityMode, RunEnv, RunLimits, RunsConfig,
-    S3Replica, SanMateoConfig, SanMateoError, SandboxApprove, SandboxBackend, SandboxConfig,
-    SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig, SlackConfig, TelemetryConfig,
-    TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig, chat_user, discord_sender,
-    env_name_refusal, san_mateo_integration, slack_sender, toml_as_json,
+    ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
+    RemoteToken, Replica, ResearchConfig, ReversibilityConfig, ReversibilityMode, RunEnv,
+    RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
+    SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig,
+    SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig,
+    chat_user, discord_sender, env_name_refusal, san_mateo_integration, slack_sender, toml_as_json,
 };
-/// The shared `[san_mateo]` types of the San Mateo crate.
-pub use san_mateo::settings::{IntegrationSettings, RemoteSettings};
+/// The shared integration table of the San Mateo crate.
+pub use san_mateo::settings::IntegrationSettings;
 
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};

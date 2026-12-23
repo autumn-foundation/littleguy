@@ -2,10 +2,13 @@
 //! `the-shared-san-mateo-table`).
 //!
 //! [`Settings`] of the San Mateo crate parses and checks the table, so lg
-//! and San Mateo read one table in one way. lg adds three things:
+//! and San Mateo read one table in one way. lg adds four things:
 //!
 //! - `app_link` of an integration. San Mateo has no such key yet
 //!   (san-mateo issue 130), so lg takes it out before the parse.
+//! - The name of the token key of `remote`. The shared table reads
+//!   `bearer_env` as `token_env`, and lg calls another route for each one
+//!   (ADR `calls-through-a-grant`).
 //! - The checks that only lg makes, such as a loopback `bind` (ADR 0015).
 //! - The JSON schema. `Settings` derives none, so [`RawSanMateo`] mirrors
 //!   it. A test fails when the two differ.
@@ -26,6 +29,9 @@ pub const DEFAULT_SAN_MATEO_BIND: &str = "127.0.0.1:3003";
 /// The key of the GitHub App link in an integration table.
 const APP_LINK: &str = "app_link";
 
+/// The older name of `token_env` in the remote table.
+const BEARER_ENV: &str = "bearer_env";
+
 /// Why no type here is read.
 macro_rules! schema_only {
     ($($item:item)*) => {
@@ -41,8 +47,8 @@ schema_only! {
     #[derive(JsonSchema)]
     #[schemars(deny_unknown_fields)]
     pub(super) struct RawSanMateo {
-        /// A San Mateo proxy elsewhere, such as zerg, that keeps the
-        /// connections. Each call then goes there, and lg keeps no token.
+        /// A San Mateo elsewhere, such as zerg, that keeps the connections.
+        /// Each call then goes there, and lg keeps no credential.
         remote: Option<RawRemote>,
         /// The loopback address of the connect pages and the OAuth callback.
         bind: Option<String>,
@@ -53,15 +59,19 @@ schema_only! {
         integration: Vec<RawIntegration>,
     }
 
-    /// A San Mateo proxy elsewhere (littleguy ADR 0062, zerg ADR 0018).
+    /// A San Mateo elsewhere (ADR `calls-through-a-grant`).
     #[derive(JsonSchema)]
     #[schemars(deny_unknown_fields)]
     struct RawRemote {
-        /// The base URL of the proxy. A call goes to
-        /// `<url>/<integration>/proxy/<path>`.
+        /// The base URL of the remote. With `token_env`, a call goes to
+        /// `<url>/grant/proxy/<integration>/<path>`.
         url: String,
-        /// The variable that holds the bearer token of the proxy.
-        bearer_env: String,
+        /// The variable that holds the San Mateo grant token.
+        token_env: Option<String>,
+        /// The older form, for one release more: the variable that holds the
+        /// bearer token of a proxy. A call then goes to
+        /// `<url>/<integration>/proxy/<path>`. Use `token_env`.
+        bearer_env: Option<String>,
     }
 
     /// One OAuth integration that San Mateo keeps tokens for.
@@ -122,16 +132,22 @@ pub(super) struct SanMateoTable {
     settings: Settings,
     /// The `app_link` of each integration, in the order of the file.
     app_links: Vec<Option<String>>,
+    /// Whether the remote names its token with `bearer_env`.
+    bearer: bool,
 }
 
 impl<'de> Deserialize<'de> for SanMateoTable {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut table = toml::Table::deserialize(deserializer)?;
         let app_links = take_app_links(&mut table).map_err(D::Error::custom)?;
+        let bearer = table
+            .get("remote")
+            .is_some_and(|remote| remote.get(BEARER_ENV).is_some());
         let settings = table.try_into().map_err(D::Error::custom)?;
         Ok(Self {
             settings,
             app_links,
+            bearer,
         })
     }
 }
@@ -155,12 +171,46 @@ fn take_app_links(table: &mut toml::Table) -> Result<Vec<Option<String>>, &'stat
         .collect()
 }
 
+/// A San Mateo elsewhere that keeps the connections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteSanMateo {
+    /// The base URL of the remote, with no trailing slash.
+    pub url: String,
+    /// The variable of its token, and with it the route of a call.
+    pub token: RemoteToken,
+}
+
+/// The variable that holds the token of a [`RemoteSanMateo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteToken {
+    /// `token_env`: a grant token, for `<url>/grant/proxy/<integration>`.
+    Grant(String),
+    /// `bearer_env`: the token of a proxy at `<url>/<integration>/proxy`.
+    /// It goes one release after `token_env` came.
+    Bearer(String),
+}
+
+impl RemoteSanMateo {
+    /// The variable that holds the token.
+    #[must_use]
+    pub fn token_var(&self) -> &str {
+        match &self.token {
+            RemoteToken::Grant(name) | RemoteToken::Bearer(name) => name,
+        }
+    }
+
+    /// Whether the token is a San Mateo grant.
+    #[must_use]
+    pub const fn is_grant(&self) -> bool {
+        matches!(self.token, RemoteToken::Grant(_))
+    }
+}
+
 /// The San Mateo settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SanMateoConfig {
-    /// The proxy that keeps the connections, in the remote mode. Its URL
-    /// has no trailing slash.
-    pub remote: Option<RemoteSettings>,
+    /// The San Mateo that keeps the connections, in the remote mode.
+    pub remote: Option<RemoteSanMateo>,
     /// The loopback address of the connect pages and the OAuth callback.
     pub bind: SocketAddr,
     /// The integrations.
@@ -180,6 +230,7 @@ pub(super) fn san_mateo(
     let SanMateoTable {
         mut settings,
         app_links,
+        bearer,
     } = table;
     refuse_unused(&settings)?;
     let note = settings
@@ -191,7 +242,10 @@ pub(super) fn san_mateo(
         san_mateo::Error::Invalid(why) => SanMateoError::Table(why),
         other => SanMateoError::Table(other.to_string()),
     })?;
-    let remote = settings.remote.map(remote).transpose()?;
+    let remote = settings
+        .remote
+        .map(|shared| remote(shared, bearer))
+        .transpose()?;
     if remote.is_some() && app_links.iter().any(Option::is_some) {
         return Err(SanMateoError::RemoteAppLink);
     }
@@ -281,20 +335,28 @@ fn app_link(link: String) -> Result<String, SanMateoError> {
 }
 
 /// Checks the remote after [`Settings::validate`], and cuts the trailing
-/// slash of its URL.
+/// slash of its URL. `bearer` says that the table names its token with
+/// [`BEARER_ENV`].
 ///
 /// The parse of a URL escapes a quote, and the text here still holds it.
 /// lg writes the text into the catalog of the remote, so it takes no such
 /// character.
-fn remote(mut remote: RemoteSettings) -> Result<RemoteSettings, SanMateoError> {
+fn remote(remote: RemoteSettings, bearer: bool) -> Result<RemoteSanMateo, SanMateoError> {
     if remote
         .url
         .contains(|c: char| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
     {
         return Err(SanMateoError::RemoteUrl(remote.url));
     }
-    remote.url.truncate(remote.url.trim_end_matches('/').len());
-    Ok(remote)
+    let token = if bearer {
+        RemoteToken::Bearer(remote.token_env)
+    } else {
+        RemoteToken::Grant(remote.token_env)
+    };
+    Ok(RemoteSanMateo {
+        url: remote.url.trim_end_matches('/').to_owned(),
+        token,
+    })
 }
 
 /// The JSON value of a TOML document, for a provider catalog in TOML. A

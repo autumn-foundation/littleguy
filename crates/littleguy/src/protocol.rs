@@ -2720,6 +2720,10 @@ pub enum Response {
         since_ms: i64,
         /// One row for each model that the window called.
         models: Vec<ModelSpend>,
+        /// Whether the window starts before the calls that the ledger
+        /// keeps, so older calls may be gone.
+        #[serde(default)]
+        partial: bool,
     },
     /// What wakes the assistant in a window, the soonest first.
     Ahead {
@@ -3748,9 +3752,20 @@ mod tests {
                 cost_usd_micros: 40,
                 unpriced_calls: 0,
             }],
+            partial: true,
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+        // An answer of an older daemon names no `partial`.
+        assert_eq!(
+            serde_json::from_str::<Response>(r#"{"kind":"spend","since_ms":1,"models":[]}"#)
+                .unwrap(),
+            Response::Spend {
+                since_ms: 1,
+                models: Vec::new(),
+                partial: false,
+            }
+        );
     }
 
     #[test]

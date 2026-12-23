@@ -50,6 +50,7 @@ pub mod explore;
 mod fill;
 mod graph;
 pub mod health;
+mod index;
 mod log;
 mod mirror;
 #[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
@@ -294,6 +295,32 @@ fn synchronous_log() -> toml::Table {
     database
 }
 
+/// Opens the database of `config` with its counters checked and its vector
+/// index ready (ADR `the-open-keeps-a-full-vector-index`). The recount can
+/// open it again, so the index comes last.
+async fn open_ready(
+    mut config: AletheiaDbConfig,
+    on_disk: bool,
+) -> Result<AletheiaDb, AletheiaDbError> {
+    config.auto_vector_index = false;
+    // A store in memory has no index files and never replays a log.
+    if !on_disk {
+        let db = AletheiaDb::open(config).await?;
+        index::ready(&db).await?;
+        return Ok(db);
+    }
+    let db = AletheiaDb::open(config.clone()).await?;
+    // A full replay of the log sometimes counts a version two times (issue
+    // #228).
+    let db = open_counted(db, |db| {
+        drop(db);
+        AletheiaDb::open(config.clone())
+    })
+    .await?;
+    index::ready(&db).await?;
+    Ok(db)
+}
+
 /// The settings of the memory directory on a durable fleet.
 ///
 /// They are those of [`AletheiaStores::open`] for an embedder of
@@ -411,26 +438,18 @@ impl AletheiaStores {
         }
         let config = db_config(path.clone(), embedder.dimensions(), history);
         let started = std::time::Instant::now();
-        let db = match AletheiaDb::open(config.clone()).await {
+        if on_disk {
+            index::drop_unordered(Path::new(&path))?;
+        }
+        let db = match open_ready(config.clone(), on_disk).await {
             // The directory records other settings. The index is derived
             // data: the engine fills it again from the history.
             Err(error) if on_disk && error.kind() == DbErrorKind::FailedPrecondition => {
                 tracing::info!(%error, "the temporal vector index starts again with new settings");
                 forget_history(&path)?;
-                AletheiaDb::open(config.clone()).await?
+                open_ready(config, on_disk).await?
             }
             opened => opened?,
-        };
-        // A full replay of the log sometimes counts a version two times
-        // (issue #228). A store in memory never replays a log.
-        let db = if on_disk {
-            open_counted(db, |db| {
-                drop(db);
-                AletheiaDb::open(config.clone())
-            })
-            .await?
-        } else {
-            db
         };
         let open_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(open_millis, "the memory store opened");
@@ -1822,6 +1841,8 @@ mod health_tests;
 mod history_tests;
 #[cfg(test)]
 mod import_tests;
+#[cfg(test)]
+mod index_tests;
 /// The snapshots that the tests keep.
 #[cfg(test)]
 const TEST_HISTORY: usize = 64;

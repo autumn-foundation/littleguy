@@ -64,7 +64,7 @@ const META_KEYS: [&str; 3] = ["embedder", "dimensions", "embedded_ms"];
 /// The path of the vector index inside a directory, as AletheiaDB 0.3
 /// keeps it. The copy leaves it out, so the copy builds an index of the
 /// new length.
-const VECTOR_INDEX: [&str; 3] = ["indexes", "indexes", "vector"];
+pub(super) const VECTOR_INDEX: [&str; 3] = ["indexes", "indexes", "vector"];
 
 /// How the background fill calls the embedder.
 #[derive(Debug, Clone)]

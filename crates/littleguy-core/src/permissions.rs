@@ -256,6 +256,8 @@ pub const fn decide(capability: Capability, attended: bool, g: Grants) -> (Answe
                     CodeAsk::Never => {
                         if attended {
                             (Answer::Allow, Why::CodeUnasked)
+                        } else if g.capped {
+                            (Answer::Capped, Why::CodeContained)
                         } else {
                             (Answer::Allow, Why::CodeContained)
                         }

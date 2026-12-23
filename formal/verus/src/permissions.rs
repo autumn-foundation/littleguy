@@ -101,6 +101,8 @@ pub fn decide(capability: Capability, attended: bool, g: Grants) -> (r: (Answer,
         !attended && none(g) && !(capability is Read) && !(capability is Notes) ==> r.0 is Deny,
         // A cap holds only where the owner set one.
         r.0 is Capped ==> g.capped && !attended,
+        // A cap of the owner binds unattended code, contained code too.
+        !attended && g.capped && capability is Code ==> !(r.0 is Allow),
         // A project that is on lets an unattended run sync, edit, build and
         // push in it with no other key.
         !attended && g.project && capability is Project ==> r.0 is Allow,
@@ -144,6 +146,8 @@ pub fn decide(capability: Capability, attended: bool, g: Grants) -> (r: (Answer,
                     CodeAsk::Never => {
                         if attended {
                             (Answer::Allow, Why::CodeUnasked)
+                        } else if g.capped {
+                            (Answer::Capped, Why::CodeContained)
                         } else {
                             (Answer::Allow, Why::CodeContained)
                         }

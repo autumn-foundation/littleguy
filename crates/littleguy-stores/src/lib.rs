@@ -90,6 +90,8 @@ pub mod runtime_state;
 #[cfg(feature = "oauth")]
 pub mod san_mateo;
 #[cfg(feature = "scripts")]
+mod script_listing;
+#[cfg(feature = "scripts")]
 pub mod scripts;
 pub mod seen;
 #[cfg(feature = "skills")]

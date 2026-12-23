@@ -987,7 +987,7 @@ mod tests {
         assert_eq!(stores.script_exit_codes("count", 0).unwrap(), [3]);
     }
 
-    /// Issue 341: an upgrade from schema 36 keeps the codes that the run
+    /// Issue 341: an upgrade from schema 37 keeps the codes that the run
     /// log still holds, each with its newest run.
     #[test]
     fn an_upgrade_keeps_the_exit_codes_of_the_run_log() {
@@ -1006,7 +1006,7 @@ mod tests {
         }
         drop(stores);
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("DROP TABLE script_exits; PRAGMA user_version = 36;")
+        conn.execute_batch("DROP TABLE script_exits; PRAGMA user_version = 37;")
             .unwrap();
         drop(conn);
         for _ in 0..2 {

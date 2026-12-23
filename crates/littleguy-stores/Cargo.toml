@@ -72,9 +72,10 @@ explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugi
 # `explore-through-a-copy`, ADR `related-through-shared-entities`, ADR
 # `unlinked-memories`).
 explore-copy = ["explore", "autumn-plugin-aletheiadb/semantic-reasoning"]
-# An `explore` view that builds a history on a copy: how what the memory
-# held about a topic moved over time, through Kairos, Aura and Thermos
-# (`explore-history`, ADR `drift-of-a-topic`).
+# The `explore` views of the history of the memory: how what it held about
+# a topic moved over time, through Kairos, Aura and Thermos on a copy, and
+# what came, went and changed between two times (`explore-history`, ADR
+# `drift-of-a-topic`, ADR `changes-between-two-times`).
 explore-history = ["explore-copy"]
 # The San Mateo store of the OAuth connections, with a connection per call
 # in a tenant database (`san_mateo`, ADR 0052).

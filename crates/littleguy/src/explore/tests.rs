@@ -127,6 +127,12 @@ fn the_views_follow_the_build() {
         schema()["properties"]["buckets"].is_object(),
         cfg!(feature = "explore-history")
     );
+    let history = cfg!(feature = "explore-history");
+    assert_eq!(VIEWS.contains(&"changes"), history, "{VIEWS:?}");
+    assert_eq!(description().contains("`changes`"), history);
+    for key in ["since", "until"] {
+        assert_eq!(schema()["properties"][key].is_object(), history, "{key}");
+    }
     let pool = schema()["properties"]["pool"]["description"].to_string();
     assert_eq!(pool.contains("`drift`"), cfg!(feature = "explore-history"));
     let topic = schema()["properties"]["topic"]["description"].to_string();
@@ -1059,4 +1065,86 @@ async fn the_tool_says_what_changed_in_the_memory_since_a_time() {
     let changed = &reply["changed"]["rows"][0];
     assert_eq!(changed["from"]["text"], json!("the dentist is Dr Silva"));
     assert_eq!(changed["to"]["text"], json!("the dentist is Dr Costa"));
+}
+
+#[cfg(feature = "explore-history")]
+#[test]
+fn changes_takes_a_time_or_a_whole_day_and_the_last_week_by_default() {
+    const DAY: i64 = 86_400_000;
+    let span = |input: Value| {
+        let View::Changes(changes) = view(&input) else {
+            panic!("changes");
+        };
+        (changes.since_ms, changes.until_ms)
+    };
+    let ms = |text: &str| text.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+    assert_eq!(span(json!({"view": "changes"})), (NOW - 7 * DAY, NOW));
+    // NOW is 2027-01-15T08:00:00Z.
+    assert_eq!(
+        span(json!({"view": "changes", "since": "2026-12-01", "until": "2026-12-01"})),
+        (ms("2026-12-01T00:00:00Z"), ms("2026-12-02T00:00:00Z") - 1)
+    );
+    assert_eq!(
+        span(json!({"view": "changes", "since": "2027-01-15T07:00:00Z", "until": " Now "})),
+        (NOW - DAY / 24, NOW)
+    );
+    let until = "2026-12-20T00:00:00Z";
+    assert_eq!(
+        span(json!({"view": "changes", "until": until})),
+        (ms(until) - 7 * DAY, ms(until)),
+        "the week before `until`"
+    );
+    assert_eq!(
+        span(json!({"view": "changes", "until": "2030-01-01"})).1,
+        NOW,
+        "never later than now"
+    );
+    for (input, names) in [
+        (json!({"view": "changes", "since": "last week"}), "`since`"),
+        (json!({"view": "changes", "until": "soon"}), "`until`"),
+        (json!({"view": "changes", "since": 5}), "`since`"),
+        (json!({"view": "changes", "since": "2028-01-01"}), "`since`"),
+        (
+            json!({"view": "changes", "since": "2026-12-02", "until": "2026-12-01"}),
+            "`since`",
+        ),
+    ] {
+        let error = parse(&input, &scope(), NOW).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Tool, "{input}");
+        assert!(error.to_string().contains(names), "{input}: {error}");
+    }
+}
+
+#[cfg(feature = "explore-history")]
+#[test]
+fn a_changes_reply_dates_what_ended_and_names_what_ended_it() {
+    use littleguy_stores::aletheia::explore::Ended;
+    let View::Changes(asked) = view(&json!({"view": "changes"})) else {
+        panic!("changes");
+    };
+    let ended = |by: Option<&str>| Ended {
+        entry: hit("Ana lives in Lisbon", 1.0),
+        ended_ms: NOW - 1_000,
+        ended_by: by.map(str::to_owned),
+    };
+    let reply = changes_reply(
+        &asked,
+        &Diff {
+            held_since: 2,
+            passed: 1,
+            ended: Listed {
+                rows: vec![ended(Some("Ana moved to Porto")), ended(None)],
+                more: 3,
+            },
+            ..Diff::default()
+        },
+    );
+    assert_eq!(reply["until"], json!("2027-01-15T08:00:00Z"));
+    assert_eq!(reply["ended"]["more"], json!(3));
+    let rows = &reply["ended"]["rows"];
+    assert_eq!(rows[0]["ended"], json!("2027-01-15T07:59:59Z"));
+    assert_eq!(rows[0]["ended_by"], json!("Ana moved to Porto"));
+    assert!(rows[1].get("ended_by").is_none());
+    assert!(rows[0].get("score").is_none(), "a change has no score");
+    assert_eq!(reply["added"], json!({"rows": [], "more": 0}));
 }

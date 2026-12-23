@@ -65,7 +65,11 @@ pub(super) fn listing(config: &Config, db: &RuntimeReads, assistant: &AgentId) -
 ///
 /// Returns an error when the file cannot be read.
 #[cfg(feature = "acp-load")]
-pub(super) fn editor_thread(db: &Path, assistant: &AgentId, session: &str) -> Result<Response> {
+pub(super) fn editor_thread(
+    db: &RuntimeReads,
+    assistant: &AgentId,
+    session: &str,
+) -> Result<Response> {
     let prefix = format!("{}{session}-", littleguy_acp::bridge::MESSAGE_ID_PREFIX);
     let thread = Agent {
         key_prefix: &prefix,

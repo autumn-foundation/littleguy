@@ -253,11 +253,10 @@ const CLEARS: &str = "\
 /// # Errors
 ///
 /// Returns a `Tool` error when the file cannot be read.
-pub fn joined(db: &Path, agent: Agent<'_>) -> Result<bool, AgentError> {
-    if !db.exists() {
+pub fn joined(db: &(impl RuntimeFile + ?Sized), agent: Agent<'_>) -> Result<bool, AgentError> {
+    if !db.path().exists() {
         return Ok(false);
     }
-    let conn = open(db)?;
     let sql = format!(
         "SELECT EXISTS (SELECT 1 \
          FROM harvest_signals AS s \
@@ -271,12 +270,15 @@ pub fn joined(db: &Path, agent: Agent<'_>) -> Result<bool, AgentError> {
          AND s.idempotency_key LIKE ?3 ESCAPE '\\') \
          /* scan: from the newest signal back to the last clear, where it stops */"
     );
-    conn.query_row(
-        &sql,
-        params![agent.workflow, agent.id, like(agent.key_prefix), OP_SIGNAL],
-        |row| row.get(0),
-    )
-    .map_err(|e| read_error(&e))
+    db.read(read_error, |conn| {
+        conn.prepare_cached(&sql)
+            .map_err(|e| read_error(&e))?
+            .query_row(
+                params![agent.workflow, agent.id, like(agent.key_prefix), OP_SIGNAL],
+                |row| row.get(0),
+            )
+            .map_err(|e| read_error(&e))
+    })
 }
 
 /// One turn of a part: its `signal_seq`, its text, its run and its key.

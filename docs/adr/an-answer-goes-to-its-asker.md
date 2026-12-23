@@ -52,6 +52,9 @@ person whom the owner unpaired still got the answer.
 
 - A message that comes again with words that the conversation holds twice
   gets `(no answer yet)`, and the sender asks again.
+- The words are not an exact key. When the turn of a message left the
+  conversation, and another person later wrote exactly the same words, the
+  message that comes again still gets that answer.
 - After a restart, or when another op ran in the same drive, an answer of a
   request does not say that its op stopped early.
 - A sender whose chat the store does not know yet still gets the answer.

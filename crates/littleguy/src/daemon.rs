@@ -2119,7 +2119,8 @@ impl Daemon {
             | Request::DiskSweep { .. }
             | Request::Plans
             | Request::Conversations
-            | Request::Conversation { .. }) => {
+            | Request::Conversation { .. }
+            | Request::EditorThread { .. }) => {
                 self.view().answer(&request).await.unwrap_or_else(|| {
                     Ok(Response::Error {
                         message: String::from("this read cannot be answered"),

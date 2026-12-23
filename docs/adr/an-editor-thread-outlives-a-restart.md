@@ -5,6 +5,9 @@
 Proposed, 2026-12-18, by the Nova persona run, for Mark's issue #494. It
 waits for Mark.
 
+Amended 2026-12-23, for issues #516 and #517: a thread with a message in
+the conversation that goes on reopens, whatever its id names.
+
 ## Context
 
 After Zed restarts, or after `lg serve` restarts, Zed reopens the last
@@ -48,14 +51,26 @@ The daemon already has the two reads that a load needs:
   `lg-conversation-<id>-<stamp>`. The stamp keeps two threads on one
   conversation apart. With no live conversation, or no answer, the id is
   the stamp, as before. A new thread never fails for want of an id.
-- **A load compares two conversations.** `load::verdict(asked, live)`:
+- **A load compares two conversations.** `load::verdict`:
   - the id names the live conversation: the thread reopens;
-  - the id names another conversation, or none goes on: the error says
-    that `/new` ended it and to start a new thread;
+  - the id names another conversation, or none goes on: the thread
+    ended, unless the next point reopens it;
   - the id names no conversation (an older bridge, or a thread from
-    before the first turn): the error says that it cannot reopen and that
-    a new thread goes on with the current conversation.
-  The load asks the daemon nothing for an id that names no conversation.
+    before the first turn): the thread is unknown, unless the next
+    point reopens it.
+- **A message in the live conversation reopens a thread too.** The id of
+  a session is fixed at `session/new`, and ACP cannot rename it. A `/new`
+  in the thread moves the thread to the next conversation, but its id
+  still names the one before (issue #516). A thread from before the first
+  turn, or from an older bridge, names none (issue #517). So when the id
+  does not reopen the thread, the load asks `EditorThread {session}`:
+  whether a message of the thread came after the last `/new`. Each message
+  id starts with `cli-acp-<session id>-`, also in a reopened thread, so
+  the runtime database knows. If one did, the verdict is to reopen. The
+  read walks back to the last `/new` and no further. An `lg serve` from
+  before the request does not know it, and then the id alone decides.
+- **A refusal names `lg history`.** Zed shows only the error, with no
+  turns. So both errors say where the turns stay.
 - **A purge does not end a thread.** The id of a conversation is the
   place of its first turn that the database keeps. `[runs] keep_days`
   purges old runs, so in a conversation that runs longer than that, the
@@ -94,7 +109,7 @@ The daemon already has the two reads that a load needs:
   one while the start of the live conversation is kept. After a purge,
   only an id at or before the oldest kept turn reopens. A replay holds at
   most its limit, ends at the last turn, and shows a thread that fits
-  whole.
+  whole. A thread with a message in the live conversation always reopens.
 
 ## Alternatives
 
@@ -105,8 +120,7 @@ The daemon already has the two reads that a load needs:
 - **A new owner request for the current conversation id.** It would
   also give an id to a conversation with no turn yet. The two reads that
   exist already answer each case that matters. A thread that starts
-  before the first turn cannot reopen, and its error says to start a new
-  thread.
+  before the first turn reopens by its message there.
 - **`session/list`.** Zed can list sessions to offer them in its history.
   Only one session can go on, and the reopen covers the restart that
   issue #494 names. It can come later on the same kernel.
@@ -120,7 +134,12 @@ The daemon already has the two reads that a load needs:
 - A thread now shows every turn of the conversation, from each channel,
   as the history does. A message from Slack shows as a user chunk too.
 - Each `session/new` of a bridge that loads costs one `Conversations`
-  read, and each load costs two. The read walks the clears and the turns
-  of the runtime database, beside the loop (ADR 0038).
-- A thread that started before the first turn of a conversation cannot
-  reopen. Its error says what to do.
+  read, and each load costs two. A load whose id does not reopen the
+  thread also costs one or two `EditorThread` reads. The read walks the
+  clears and the turns of the runtime database, beside the loop (ADR
+  0038).
+- A thread whose last word is `/new` has no message in the conversation
+  that goes on, so it does not reopen. That conversation has no turn of
+  the thread to show, and a new thread goes on with it.
+- A thread with no message at all, from before the first turn of a
+  conversation, does not reopen. Its error says what to do.

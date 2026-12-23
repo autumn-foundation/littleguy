@@ -494,6 +494,14 @@ fn the_reads_of_a_load_read_the_same_in_the_bridge_and_the_daemon() {
     for (wire, daemon) in [
         (Wire::History, Request::History),
         (Wire::Conversations, Request::Conversations),
+        (
+            Wire::EditorThread {
+                session: String::from("s"),
+            },
+            Request::EditorThread {
+                session: String::from("s"),
+            },
+        ),
     ] {
         let line = serde_json::to_string(&wire).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), daemon);
@@ -502,6 +510,12 @@ fn the_reads_of_a_load_read_the_same_in_the_bridge_and_the_daemon() {
         let line = serde_json::to_string(response).unwrap();
         WireResponse::parse(&line).unwrap()
     };
+    for joined in [true, false] {
+        assert_eq!(
+            read(&Response::EditorThread { joined }),
+            WireResponse::EditorThread { joined }
+        );
+    }
     let turns = [Who::Person, Who::Assistant, Who::Unprompted]
         .into_iter()
         .map(|from| DaemonTurn {

@@ -984,3 +984,79 @@ async fn the_tool_finds_two_close_memories_that_nothing_ties() {
     assert_eq!(reply["pairs"].as_array().map(Vec::len), Some(1), "{reply}");
     assert_eq!(reply["pool"], json!(2));
 }
+
+/// Long enough that two edits never share a millisecond.
+#[cfg(feature = "explore-history")]
+async fn pause() {
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+}
+
+/// `ms` as the tool takes a time.
+#[cfg(feature = "explore-history")]
+fn stamp(ms: i64) -> String {
+    jiff::Timestamp::from_millisecond(ms).unwrap().to_string()
+}
+
+#[cfg(feature = "explore-history")]
+#[tokio::test]
+async fn the_tool_says_what_changed_in_the_memory_since_a_time() {
+    let stores = Arc::new(
+        AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+            .await
+            .unwrap(),
+    );
+    let add = |text: &str| MemoryOp::Add {
+        block: "memory".into(),
+        text: text.into(),
+    };
+    let edits = [
+        add("the dentist is Dr Silva"),
+        add("the car is blue"),
+        add("the cat likes tuna"),
+    ];
+    for (n, op) in edits.into_iter().enumerate() {
+        let key = EditKey::new(format!("before:{n}"));
+        stores.apply(&scope(), op, &key).await.unwrap();
+    }
+    pause().await;
+    let since = stamp(now_ms());
+    pause().await;
+    let edits = [
+        MemoryOp::Replace {
+            block: "memory".into(),
+            old: "the dentist is Dr Silva".into(),
+            text: "the dentist is Dr Costa".into(),
+        },
+        MemoryOp::Remove {
+            block: "memory".into(),
+            old: "the car is blue".into(),
+        },
+        add("the garden has a robot"),
+    ];
+    for (n, op) in edits.into_iter().enumerate() {
+        let key = EditKey::new(format!("after:{n}"));
+        stores.apply(&scope(), op, &key).await.unwrap();
+    }
+    pause().await;
+    let input = json!({"view": "changes", "since": since});
+    let view = parse(&input, &scope(), now_ms()).unwrap();
+    let reply = run(&stores, &view).await.unwrap();
+    assert_eq!(reply["view"], json!("changes"), "{reply}");
+    assert_eq!(
+        (&reply["held_since"], &reply["held_until"]),
+        (&json!(3), &json!(3))
+    );
+    let texts = |list: &str| -> Vec<String> {
+        reply[list]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["text"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert_eq!(texts("added"), ["the garden has a robot"], "{reply}");
+    assert_eq!(texts("ended"), ["the car is blue"], "{reply}");
+    let changed = &reply["changed"]["rows"][0];
+    assert_eq!(changed["from"]["text"], json!("the dentist is Dr Silva"));
+    assert_eq!(changed["to"]["text"], json!("the dentist is Dr Costa"));
+}

@@ -65,12 +65,20 @@ pub(super) fn answer(
     let mut first_check = None;
     let mut ideas = false;
     let plans_on = config.tools.plans && stores.is_some();
+    // A calendar may hold a wake from an earlier file. So the cancelled
+    // wakes do not depend on goals and ideas. With these off, no pending
+    // wake runs, so each one is off the calendar too.
+    if let Some(stores) = stores {
+        let mut gone = stores.cancelled_wakes(now_ms, until_ms, MAX_ENTRIES)?;
+        if !plans_on {
+            let ahead = |wake: &PendingWake| wake.at_ms > now_ms && wake.at_ms <= until_ms;
+            gone.extend(stores.pending_wakes()?.into_iter().filter(ahead));
+        }
+        cancelled.extend(gone.into_iter().map(booked));
+    }
     // The daemon arms a booked wake only with goals and ideas on.
     if let Some(stores) = stores.filter(|_| plans_on) {
         entries.extend(stores.pending_wakes()?.into_iter().map(booked));
-        // A calendar may hold a cancelled wake from an earlier file.
-        let gone = stores.cancelled_wakes(now_ms, until_ms, MAX_ENTRIES)?;
-        cancelled.extend(gone.into_iter().map(booked));
         {
             let plans = stores.current_plans()?;
             ideas = !plans.ideas.is_empty();
@@ -551,5 +559,30 @@ mod tests {
         let ids: Vec<_> = cancelled.iter().map(|entry| entry.id).collect();
         assert_eq!(ids, [Some(near)], "the window bounds them");
         assert_eq!(calendar, Some(stores.calendar_id().unwrap()));
+    }
+
+    /// Issue 353: with goals and ideas off, no wake runs. So a calendar
+    /// drops the pending wakes, and still drops the cancelled ones.
+    #[test]
+    fn with_goals_off_a_calendar_drops_every_wake() {
+        let stores = stores();
+        let gone = stores.add_wake("k1", NOW + HOUR, "gone", NOW).unwrap();
+        assert!(stores.cancel_wake(gone, NOW).unwrap());
+        let held = stores.add_wake("k2", NOW + HOUR, "held", NOW).unwrap();
+        stores.add_wake("k3", NOW + 9 * HOUR, "far", NOW).unwrap();
+        let off = answer(
+            &config(false),
+            Some(&stores),
+            Timers::default(),
+            Some(4),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(entries(&off), []);
+        let Response::Ahead { cancelled, .. } = off else {
+            panic!("not a list");
+        };
+        let ids: Vec<_> = cancelled.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, [Some(gone), Some(held)]);
     }
 }

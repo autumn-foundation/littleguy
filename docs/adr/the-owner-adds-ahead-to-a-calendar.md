@@ -48,7 +48,8 @@ plain text, so it needs no new crate.
   changes.
 - **A cancelled wake goes.** The file also holds each cancelled wake whose
   time is still ahead in the window, as an event with `STATUS:CANCELLED`.
-  At most 50 of them. The page and the terminal list do not show them.
+  At most 50 of them. With goals and ideas off, no booked wake runs, so the
+  file marks the pending ones in the same way. The page and the terminal list do not show them.
 - **Two doors.** `lg ahead --ics [--hours N]` prints the file, and a
   refusal of the daemon goes to the error stream. `GET /ahead.ics?hours=N`
   serves it as an attachment, behind the session of the owner, on the

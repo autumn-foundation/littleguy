@@ -2756,8 +2756,8 @@ pub enum Response {
         heartbeat: Option<AheadBeat>,
         /// Each wake in the window.
         entries: Vec<littleguy_core::ahead::Entry>,
-        /// The booked wakes of the window that the assistant cancelled.
-        /// They wake nothing. A calendar that holds one drops it.
+        /// The booked wakes of the window that the assistant cancelled, and
+        /// with goals and ideas off, the pending ones. They wake nothing. A calendar that holds one drops it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cancelled: Vec<littleguy_core::ahead::Entry>,
         /// The id of the calendar of this daemon. It keeps the events of

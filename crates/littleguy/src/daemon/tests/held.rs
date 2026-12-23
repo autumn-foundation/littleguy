@@ -244,7 +244,7 @@ async fn a_restore_lists_the_newer_fact_that_it_ends() {
         .handle_request(UID, Request::MemoryRestore { id: rome })
         .await;
     let Response::MemoryEnded { ends } = answer else {
-        panic!("no ends: {answer:?}");
+        panic!("the response is not the list of ends");
     };
     let waiting: Vec<_> = ends.iter().filter(|end| !end.restored).collect();
     assert_eq!(waiting.len(), 1);

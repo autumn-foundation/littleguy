@@ -208,8 +208,8 @@ Some limits stay:
   before the code starts, for example when no slot is free. That start
   counts too.
 - **The row keeps the newest outcome only.** An exit code of an earlier
-  attempt leaves the row. The warning for an exit code that the usage does
-  not name stays, because `script_exits` keeps the code (issue 341).
+  attempt leaves the row. So `lg scripts` can lose a warning for an exit
+  code that the usage does not name.
 - **The trim can reset a count.** The log keeps the newest 500 rows by
   number, and a retry keeps the number of its row. If 500 other rows come
   between two attempts, the row goes, and the count starts again at 1.

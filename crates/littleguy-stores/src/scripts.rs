@@ -125,12 +125,6 @@ fn count(runs: i64) -> u32 {
     u32::try_from(runs).unwrap_or(0)
 }
 
-/// The exit code of `outcome`, such as 3 of `exited 3`. A refusal, a
-/// signal and a run with no end have none.
-fn exit_code(outcome: &str) -> Option<i32> {
-    outcome.strip_prefix("exited ")?.parse().ok()
-}
-
 fn draft_of(row: &Row<'_>) -> rusqlite::Result<ScriptDraft> {
     Ok(ScriptDraft {
         id: row.get(0)?,
@@ -465,8 +459,7 @@ impl SqliteStores {
     }
 
     /// The exit codes that runs of the script `name` returned at or after
-    /// `since_ms`, the time of its accept, in order. They outlive the run
-    /// log (issue 341).
+    /// `since_ms`, the time of its accept, in order.
     ///
     /// # Errors
     ///
@@ -474,10 +467,19 @@ impl SqliteStores {
     pub fn script_exit_codes(&self, name: &str, since_ms: i64) -> Result<Vec<i32>, AgentError> {
         self.read(|conn| {
             let mut statement = conn.prepare(
-                "SELECT code FROM script_exits WHERE name = ?1 AND at_ms >= ?2 ORDER BY code",
+                "SELECT DISTINCT outcome FROM script_runs \
+                 WHERE name = ?1 AND at_ms >= ?2 AND outcome LIKE 'exited %'",
             )?;
-            let codes = statement.query_map(params![name, since_ms], |row| row.get(0))?;
-            Ok(codes.collect::<rusqlite::Result<_>>()?)
+            let rows =
+                statement.query_map(params![name, since_ms], |row| row.get::<_, String>(0))?;
+            let mut codes: Vec<i32> = rows
+                .collect::<rusqlite::Result<Vec<String>>>()?
+                .iter()
+                .filter_map(|outcome| outcome.strip_prefix("exited ")?.parse().ok())
+                .collect();
+            codes.sort_unstable();
+            codes.dedup();
+            Ok(codes)
         })
     }
 
@@ -488,10 +490,7 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn retire_script(&self, name: &str) -> Result<bool, AgentError> {
-        self.write(|tx| {
-            tx.execute("DELETE FROM script_exits WHERE name = ?1", params![name])?;
-            Ok(tx.execute("DELETE FROM scripts WHERE name = ?1", params![name])? == 1)
-        })
+        self.write(|tx| Ok(tx.execute("DELETE FROM scripts WHERE name = ?1", params![name])? == 1))
     }
 
     /// Logs the start of a run before the code runs, and returns the start
@@ -549,17 +548,6 @@ impl SqliteStores {
                 ],
                 |row| row.get::<_, i64>(0),
             )?;
-            // The trim drops the row, and a retry writes over its outcome. So
-            // the code has its own row (issue 341). Only the first run since
-            // the accept writes it.
-            if let Some(code) = exit_code(run.outcome) {
-                tx.execute(
-                    "INSERT INTO script_exits (name, code, at_ms) VALUES (?1, ?2, ?3) \
-                     ON CONFLICT (name, code) DO UPDATE SET at_ms = excluded.at_ms \
-                     WHERE at_ms < (SELECT accepted_ms FROM scripts WHERE name = ?1)",
-                    params![run.name, code, run.at_ms],
-                )?;
-            }
             // An update takes an id too, so the trim counts rows, not ids.
             tx.execute(
                 "DELETE FROM script_runs WHERE id <= (SELECT id FROM script_runs \
@@ -875,104 +863,6 @@ mod tests {
             (runs[0].runs, runs[0].outcome.as_str()),
             (1, "refused: changed")
         );
-    }
-
-    /// Issue 341: an exit code outlives the run log. The trim drops the
-    /// row of the run, and the code stays until the next accept.
-    #[test]
-    fn an_exit_code_outlives_its_run_in_the_log() {
-        let stores = SqliteStores::open_in_memory().unwrap();
-        stores.put_owner_script(&script("count", "a")).unwrap();
-        stores
-            .record_script_run(&attempt("odd", "exited 3", 10))
-            .unwrap();
-        for n in 0..=MAX_RUNS {
-            stores
-                .record_script_run(&NewScriptRun {
-                    name: "other",
-                    ..attempt(&format!("k{n}"), "exited 0", 11 + n)
-                })
-                .unwrap();
-        }
-        let runs = stores.script_runs(u32::MAX).unwrap();
-        assert!(runs.iter().all(|run| run.name == "other"), "the run went");
-        assert_eq!(stores.script_exit_codes("count", 5).unwrap(), [3]);
-        assert_eq!(stores.script_exit_codes("other", 5).unwrap(), [0]);
-        assert_eq!(
-            stores.script_exit_codes("count", 11).unwrap(),
-            [0; 0],
-            "a later accept starts again"
-        );
-    }
-
-    /// A code that came before an accept counts again when a run returns
-    /// it after the accept.
-    #[test]
-    fn an_exit_code_after_a_new_accept_counts_again() {
-        let stores = SqliteStores::open_in_memory().unwrap();
-        stores.put_owner_script(&script("count", "a")).unwrap();
-        stores
-            .record_script_run(&attempt("k1", "exited 3", 10))
-            .unwrap();
-        let revised = Script {
-            accepted_ms: 20,
-            ..script("count", "b")
-        };
-        stores.put_owner_script(&revised).unwrap();
-        assert_eq!(stores.script_exit_codes("count", 20).unwrap(), [0; 0]);
-        for (key, at_ms) in [("k2", 30), ("k3", 40)] {
-            stores
-                .record_script_run(&attempt(key, "exited 3", at_ms))
-                .unwrap();
-            assert_eq!(stores.script_exit_codes("count", 20).unwrap(), [3]);
-        }
-    }
-
-    /// A retry writes over the outcome of its row. The code of the earlier
-    /// attempt stays.
-    #[test]
-    fn a_retry_keeps_the_exit_code_of_the_earlier_attempt() {
-        let stores = SqliteStores::open_in_memory().unwrap();
-        for outcome in ["exited 3", STARTED, "exited 0", "signal 9"] {
-            stores
-                .record_script_run(&attempt("k1", outcome, 10))
-                .unwrap();
-        }
-        assert_eq!(stores.script_exit_codes("count", 5).unwrap(), [0, 3]);
-    }
-
-    /// A retired script leaves no exit code behind.
-    #[test]
-    fn a_retired_script_drops_its_exit_codes() {
-        let stores = SqliteStores::open_in_memory().unwrap();
-        stores.put_owner_script(&script("count", "a")).unwrap();
-        stores
-            .record_script_run(&attempt("k1", "exited 3", 10))
-            .unwrap();
-        assert!(stores.retire_script("count").unwrap());
-        assert_eq!(stores.script_exit_codes("count", 0).unwrap(), [0; 0]);
-    }
-
-    /// An upgrade from schema 36 takes the exit codes from the run log.
-    #[test]
-    fn an_upgrade_reads_the_exit_codes_of_the_run_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("memory.db");
-        drop(SqliteStores::open(&path).unwrap());
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS script_exits; \
-             INSERT INTO script_runs (name, args, run_id, outcome, duration_ms, at_ms, key) \
-             VALUES ('count', '[]', 'r', 'exited 3', 0, 7, 'a'), \
-             ('count', '[]', 'r', 'exited 3', 0, 9, 'b'), \
-             ('count', '[]', 'r', 'refused: changed', 0, 9, 'c'); \
-             PRAGMA user_version = 36;",
-        )
-        .unwrap();
-        drop(conn);
-        let stores = SqliteStores::open(&path).unwrap();
-        assert_eq!(stores.script_exit_codes("count", 9).unwrap(), [3]);
-        assert_eq!(stores.script_exit_codes("count", 10).unwrap(), [0; 0]);
     }
 
     /// Issue 120: an upgrade from schema 28 adds the count. An old row

@@ -759,7 +759,9 @@ enum HeldCommand {
     },
     /// List the entries that a newer fact ended in the last 30 days.
     Ended,
-    /// Write an ended entry into its block again.
+    /// Write an ended entry into its block again, with its old date. A newer
+    /// fact with the same subject and relation ends, and `lg memory ended`
+    /// lists it.
     Restore {
         /// The end id, from `lg memory ended`.
         id: i64,

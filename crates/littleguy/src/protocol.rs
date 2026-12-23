@@ -403,7 +403,9 @@ pub enum Request {
     /// The entries that a newer fact ended in the last 30 days, newest
     /// first (ADR `a-fact-ends-what-it-makes-false`). Only the owner may.
     MemoryEnded,
-    /// Write the ended entry `id` into its block again. Only the owner may.
+    /// Write the ended entry `id` into its block again, with its old date.
+    /// A newer fact with the same subject and relation ends, and the answer
+    /// lists it. Only the owner may.
     MemoryRestore {
         /// The end, from `memory_ended`.
         id: i64,

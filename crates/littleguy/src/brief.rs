@@ -179,6 +179,7 @@ mod tests {
             at_ms: 1,
             restored_ms: restored.then_some(2),
             attempt: None,
+            displaced: None,
         }
     }
 

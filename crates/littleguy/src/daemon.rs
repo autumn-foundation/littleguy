@@ -12753,6 +12753,8 @@ mod tests {
     mod research;
     #[cfg(feature = "reversibility")]
     mod reversibility;
+    #[cfg(feature = "discord")]
+    mod right_person;
     #[cfg(feature = "camel-san-mateo")]
     mod routes;
     #[cfg(feature = "sandbox")]

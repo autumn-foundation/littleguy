@@ -1,11 +1,12 @@
 //! The tick call kernel (ADR `a-tick-calls-named-tools`): whether a tick
 //! may make one call.
 //!
-//! A tick has no person watching. With `[tools] tick_writes = "workspace"`
-//! it may read, keep its notes and change its own workspace. The owner may
-//! also name a few tools in `[tools] tick_calls`, each with a cap of calls
-//! in a day. A coordinator then nudges its children on a tick, and a
-//! heartbeat posts to the board.
+//! A tick has no person watching. With `[permissions] unattended =
+//! ["workspace"]` it may read, keep its notes and change its own workspace.
+//! The owner may also name a few tools in `[permissions] tools`, and give
+//! each a cap of calls in a day in `[permissions.caps]` (ADR
+//! `one-permission-model`). A coordinator then nudges its children on a
+//! tick, and a heartbeat posts to the board.
 //!
 //! A call passes when the plain tick rule allows it. Otherwise it passes
 //! only when the owner named its tool, the cap is at most
@@ -26,7 +27,7 @@ pub const MAX_TICK_CALLS: u32 = 1_000;
 /// Whether a tick may make a call.
 ///
 /// - `plain`: the plain tick rule allows the call.
-/// - `listed`: the owner named its tool in `[tools] tick_calls`.
+/// - `listed`: the owner gave its tool a cap in `[permissions.caps]`.
 /// - `used`: the calls of that tool that ticks made in the last day.
 /// - `cap`: the cap of that tool.
 #[must_use]

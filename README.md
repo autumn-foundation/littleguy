@@ -815,9 +815,9 @@ tick cannot act outside or write anything that people see, save a tool
 that you name in `[permissions] tools`. A coordinator can then ask its
 children how the work goes on each heartbeat, and a heartbeat can post to
 the board. A mail or another send still waits for you. There is no cap
-unless you set one in `[permissions.caps]`. The old keys
-`[tools] tick_writes`, `[tools.tick_calls]` and a project's `ticks` still
-load, with a note at start. When it has news, the answer waits in the web chat, labelled
+unless you set one in `[permissions.caps]`.
+The old keys `[tools] tick_writes`, `[tools.tick_calls]` and a project's
+`ticks` still load, with a note at start. When it has news, the answer waits in the web chat, labelled
 "littleguy, on its own". Each page then shows a badge on **Chat**, and
 the tab title gets a `(n)` prefix
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the

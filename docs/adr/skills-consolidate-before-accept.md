@@ -247,7 +247,9 @@ Step 3 ships in two parts. Part 3a adds `usage` to scripts:
   says so.
 - The run log keeps each exit code. The listing, `lg scripts` and the
   Scripts tab name each code since the accept that the usage does not
-  declare.
+  declare. The run log keeps its newest 500 rows only, so a small table,
+  `script_exits`, keeps each code of a script with its newest run (issue
+  341). A retire of the script drops its codes.
 
 Part 3b writes the generated script sections into skills:
 

@@ -352,6 +352,27 @@ async fn a_call_that_does_not_fit_the_usage_never_runs() {
     // The run exited 0, which the usage does not name.
     let (_, scripts, _) = bench.listing();
     assert_eq!(scripts[0].unnamed_exits, [0]);
+    // Issue 341: later calls trim that run from the log. The listing still
+    // names its code.
+    for n in 0..=littleguy_stores::scripts::MAX_RUNS {
+        bench
+            .scripts
+            .stores
+            .record_script_run(&NewScriptRun {
+                key: &format!("later-{n}"),
+                name: "other",
+                args: &[],
+                stdin: None,
+                run_id: "r",
+                outcome: "refused: changed",
+                duration_ms: 0,
+                at_ms: now_ms(),
+            })
+            .unwrap();
+    }
+    let (_, scripts, runs) = bench.listing();
+    assert!(runs.iter().all(|run| run.name == "other"));
+    assert_eq!(scripts[0].unnamed_exits, [0]);
 }
 
 #[tokio::test]

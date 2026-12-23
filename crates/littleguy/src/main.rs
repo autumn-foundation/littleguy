@@ -2998,10 +2998,17 @@ async fn ask(socket: &Path, request: &Request) -> Result<bool> {
 async fn ahead_calendar(socket: &Path, hours: u32) -> Result<bool> {
     let response = client::send(socket, &Request::Ahead { hours: Some(hours) }).await?;
     if let Response::Ahead {
-        now_ms, entries, ..
+        now_ms,
+        entries,
+        cancelled,
+        calendar,
+        ..
     } = &response
     {
-        print!("{}", ahead_ics::calendar(*now_ms, entries));
+        print!(
+            "{}",
+            ahead_ics::calendar(*now_ms, calendar.as_deref(), entries, cancelled)
+        );
         Ok(true)
     } else {
         let (text, _) = client::render(&response);

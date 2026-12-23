@@ -2756,6 +2756,14 @@ pub enum Response {
         heartbeat: Option<AheadBeat>,
         /// Each wake in the window.
         entries: Vec<littleguy_core::ahead::Entry>,
+        /// The booked wakes of the window that the assistant cancelled.
+        /// They wake nothing. A calendar that holds one drops it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cancelled: Vec<littleguy_core::ahead::Entry>,
+        /// The id of the calendar of this daemon. It keeps the events of
+        /// two daemons apart. `None` for a daemon with no store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calendar: Option<String>,
     },
     /// What the assistant did on its own in a window, from the tick log.
     Lately {
@@ -3806,9 +3814,19 @@ mod tests {
                 at_ms: 2_000,
                 reason: littleguy_core::ahead::Reason::Heartbeat,
                 id: None,
+                slot: None,
                 about: String::new(),
                 spends: Some(false),
             }],
+            cancelled: vec![littleguy_core::ahead::Entry {
+                at_ms: 3_000,
+                reason: littleguy_core::ahead::Reason::Booked,
+                id: Some(4),
+                slot: None,
+                about: String::from("the deploy"),
+                spends: None,
+            }],
+            calendar: Some(String::from("c0ffee")),
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);

@@ -1965,3 +1965,201 @@ mod load {
         );
     }
 }
+
+/// A line of the daemon for the editor call `call`.
+fn call_line(call: &str, op: crate::wire::EditorOp) -> Line {
+    Line::Piece(Piece::EditorCall(crate::wire::EditorCall {
+        call: call.to_owned(),
+        tool_call: format!("t-{call}"),
+        op,
+    }))
+}
+
+/// A prompt whose stream the test feeds, on an editor with files and
+/// terminals.
+async fn fed(
+    dir: &std::path::Path,
+) -> (Script, Editor, u64, mpsc::Sender<Result<Line, DaemonError>>) {
+    let script = Script {
+        hang: true,
+        ..Script::default()
+    };
+    let mut editor = start(script.clone());
+    let caps = json!({"fs": {"readTextFile": true, "writeTextFile": true}, "terminal": true});
+    let session = editor.session_with(dir, caps).await;
+    let id = editor.prompt(&session, "go").await;
+    let feed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let feed = script.open.lock().unwrap().pop();
+            if let Some(feed) = feed {
+                break feed;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    (script, editor, id, feed)
+}
+
+/// A run of `sleep 600` as an editor call.
+fn sleep() -> crate::wire::EditorOp {
+    crate::wire::EditorOp::Run {
+        command: String::from("sleep"),
+        args: vec![String::from("600")],
+    }
+}
+
+/// The answer of an owner who allows.
+fn allowed() -> Value {
+    json!({"outcome": {"outcome": "selected", "optionId": "allow"}})
+}
+
+/// Issue 322: the assistant gives up on a command that runs. The bridge
+/// kills it, releases its terminal, ends the tool call in the editor and
+/// sends no answer. Then the prompt goes on, in order.
+#[tokio::test]
+async fn a_cancel_of_a_call_kills_its_command_and_the_prompt_goes_on() {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let (script, mut editor, id, feed) = fed(dir.path()).await;
+    match &script.seen()[0] {
+        Request::EditorChat {
+            editor: Some(folder),
+            ..
+        } => assert!(folder.cancels, "the bridge says that it takes a cancel"),
+        other => panic!("no folder: {other:?}"),
+    }
+    feed.send(Ok(call_line("e-0", sleep()))).await.unwrap();
+    let ask = editor.asked("session/request_permission").await;
+    editor.answer(&ask, allowed()).await;
+    let create = editor.asked("terminal/create").await;
+    editor
+        .answer(&create, json!({"terminalId": "term-1"}))
+        .await;
+    editor.asked("terminal/wait_for_exit").await;
+    // A cancel of another call changes nothing here.
+    for (call, op) in [("e-7", EditorOp::Cancel), ("e-0", EditorOp::Cancel)] {
+        feed.send(Ok(call_line(call, op))).await.unwrap();
+    }
+    feed.send(Ok(Line::Response(reply("Too slow."))))
+        .await
+        .unwrap();
+    let (done, seen) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    let shown: Vec<String> = seen
+        .iter()
+        .map(|m| match m["method"].as_str() {
+            Some("session/update") => {
+                let update = &m["params"]["update"];
+                let status = update["status"].as_str();
+                let text = update["content"]["text"].as_str();
+                status.or(text).unwrap_or("?").to_owned()
+            }
+            method => method.unwrap_or("?").to_owned(),
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        ["terminal/kill", "terminal/release", "failed", "Too slow."]
+    );
+    assert_eq!(seen[2]["params"]["update"]["toolCallId"], "t-e-0");
+    assert_eq!(
+        script.seen().len(),
+        1,
+        "no answer goes: {:?}",
+        script.seen()
+    );
+}
+
+/// Issue 322: a cancel while the owner still decides. An allow that comes
+/// after it starts no command.
+#[tokio::test]
+async fn an_allow_after_the_cancel_of_a_call_runs_nothing() {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let (_script, mut editor, id, feed) = fed(dir.path()).await;
+    feed.send(Ok(call_line("e-0", sleep()))).await.unwrap();
+    let ask = editor.asked("session/request_permission").await;
+    feed.send(Ok(call_line("e-0", EditorOp::Cancel)))
+        .await
+        .unwrap();
+    let ended = editor.next().await;
+    assert_eq!(ended["params"]["update"]["status"], "failed", "{ended}");
+    editor.answer(&ask, allowed()).await;
+    feed.send(Ok(Line::Response(reply("Late.")))).await.unwrap();
+    let (_, seen) = editor.until(id).await;
+    assert!(
+        seen.iter().all(|m| m["method"] != "terminal/create"),
+        "{seen:?}"
+    );
+}
+
+/// Issue 322: two calls of one round wait in line. A cancel of the second
+/// one, while the first one runs, means that the second one never starts.
+#[tokio::test]
+async fn a_cancel_of_a_call_that_waits_in_line_drops_it() {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let (_script, mut editor, id, feed) = fed(dir.path()).await;
+    for (call, op) in [
+        ("e-0", sleep()),
+        ("e-1", sleep()),
+        ("e-1", EditorOp::Cancel),
+        ("e-0", EditorOp::Cancel),
+    ] {
+        feed.send(Ok(call_line(call, op))).await.unwrap();
+    }
+    feed.send(Ok(Line::Response(reply("Done.")))).await.unwrap();
+    let (_, seen) = editor.until(id).await;
+    let asked = seen
+        .iter()
+        .filter(|m| m["method"] == "session/request_permission")
+        .count();
+    assert!(asked <= 1, "the second call never asks: {seen:?}");
+    assert!(
+        !seen.iter().any(|m| m.to_string().contains("t-e-1")),
+        "{seen:?}"
+    );
+}
+
+/// Issue 322: a cancel after the first write of an edit. The edit still
+/// writes each file, so it stays all or none.
+#[tokio::test]
+async fn an_edit_that_writes_ends_whole_after_its_cancel() {
+    use crate::wire::{EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let (script, mut editor, id, feed) = fed(dir.path()).await;
+    let files = ["a.rs", "b.rs"]
+        .map(|path| FileWrite {
+            path: path.to_owned(),
+            old: None,
+            new: String::from("x"),
+        })
+        .to_vec();
+    feed.send(Ok(call_line("e-0", EditorOp::Write { files })))
+        .await
+        .unwrap();
+    let ask = editor.asked("session/request_permission").await;
+    editor.answer(&ask, allowed()).await;
+    editor.has_no_file().await;
+    editor.has_no_file().await;
+    let first = editor.asked("fs/write_text_file").await;
+    feed.send(Ok(call_line("e-0", EditorOp::Cancel)))
+        .await
+        .unwrap();
+    // The bridge takes the cancel before the editor answers the write.
+    while feed.capacity() < feed.max_capacity() {
+        tokio::task::yield_now().await;
+    }
+    editor.answer(&first, Value::Null).await;
+    let second = editor.asked("fs/write_text_file").await;
+    assert!(
+        second["params"]["path"].as_str().unwrap().ends_with("b.rs"),
+        "{second}"
+    );
+    editor.answer(&second, Value::Null).await;
+    feed.send(Ok(Line::Response(reply("Late.")))).await.unwrap();
+    editor.until(id).await;
+    assert_eq!(script.seen().len(), 1, "no one waits for an answer");
+}

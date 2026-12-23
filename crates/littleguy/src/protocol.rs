@@ -2168,6 +2168,10 @@ pub enum Piece {
 /// The folder that an editor lends to an op (ADR
 /// `the-assistant-in-an-editor`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is its own capability of the editor, as the wire names it"
+)]
 pub struct EditorFolder {
     /// The folder of the session, as the editor names it.
     pub cwd: String,
@@ -2180,6 +2184,10 @@ pub struct EditorFolder {
     /// Whether the editor runs commands in its terminals.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
+    /// Whether the bridge takes an [`EditorOp::Cancel`]. An older bridge
+    /// does not read one, so it gets none (issue 322).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancels: bool,
 }
 
 /// The `read` of an [`EditorFolder`] that does not say.
@@ -2228,6 +2236,9 @@ pub enum EditorOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
+    /// Stop the editor call with the id of this one, because the assistant
+    /// no longer waits for it (issue 322). It gets no answer.
+    Cancel,
 }
 
 /// One file that an editor call writes.

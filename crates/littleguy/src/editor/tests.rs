@@ -93,11 +93,36 @@ fn an_answer_reads_as_lg_prints_it_and_an_error_stays() {
     assert_eq!(answer(&error), error);
 }
 
+/// One folder that lends all, as the bridge and as the daemon spell it.
+fn one_folder() -> (
+    littleguy_acp::wire::EditorFolder,
+    crate::protocol::EditorFolder,
+) {
+    let cwd = String::from("C:\\w");
+    (
+        littleguy_acp::wire::EditorFolder {
+            cwd: cwd.clone(),
+            read: true,
+            write: true,
+            terminal: true,
+            cancels: true,
+        },
+        crate::protocol::EditorFolder {
+            cwd,
+            read: true,
+            write: true,
+            terminal: true,
+            cancels: true,
+        },
+    )
+}
+
 /// The bridge keeps its own copy of the wire. Each request that it writes
 /// reads as the same request here.
 #[test]
 fn each_request_of_the_bridge_reads_in_the_daemon() {
     use littleguy_acp::wire::Request as Wire;
+    let (wire_folder, folder) = one_folder();
     let cases = [
         (
             Wire::EditorChat {
@@ -115,22 +140,12 @@ fn each_request_of_the_bridge_reads_in_the_daemon() {
             Wire::EditorChat {
                 message_id: String::from("m"),
                 text: String::from("t"),
-                editor: Some(littleguy_acp::wire::EditorFolder {
-                    cwd: String::from("C:\\w"),
-                    read: true,
-                    write: true,
-                    terminal: true,
-                }),
+                editor: Some(wire_folder),
             },
             Request::EditorChat {
                 message_id: String::from("m"),
                 text: String::from("t"),
-                editor: Some(crate::protocol::EditorFolder {
-                    cwd: String::from("C:\\w"),
-                    read: true,
-                    write: true,
-                    terminal: true,
-                }),
+                editor: Some(folder),
             },
         ),
         (
@@ -300,6 +315,7 @@ fn an_editor_message_says_which_files_the_tools_reach() {
         read: true,
         write: true,
         terminal: false,
+        cancels: true,
     };
     let text = framed("fix it", Some(&folder));
     // The words of the owner come first, so a title and a find snippet
@@ -407,6 +423,7 @@ fn each_editor_call_of_the_daemon_reads_in_the_bridge() {
             command: String::from("cargo"),
             args: vec![String::from("test")],
         },
+        crate::protocol::EditorOp::Cancel,
         crate::protocol::EditorOp::Write {
             files: vec![crate::protocol::FileWrite {
                 path: String::from("b.rs"),
@@ -576,6 +593,7 @@ fn a_reopened_thread_drops_each_frame_that_the_daemon_adds() {
             read,
             write,
             terminal,
+            cancels: true,
         };
         let text = framed("fix [it]\nnow", Some(&folder));
         assert_eq!(littleguy_acp::load::unframed(&text), "fix [it]\nnow");

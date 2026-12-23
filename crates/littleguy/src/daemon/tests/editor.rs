@@ -310,6 +310,7 @@ mod near_a_wake {
             read: true,
             write: true,
             terminal: false,
+            cancels: true,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(live::LIVE_PIECES);
         let taps = Arc::clone(&daemon.live);
@@ -423,6 +424,7 @@ mod near_a_wake {
             .map(|call| match &call.op {
                 crate::protocol::EditorOp::Read { path, .. } => path.as_str(),
                 crate::protocol::EditorOp::Write { .. } => "a write",
+                crate::protocol::EditorOp::Cancel => panic!("an answered call sends a cancel"),
                 crate::protocol::EditorOp::Run { .. } => "a run",
             })
             .collect();
@@ -456,6 +458,7 @@ async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
                 read: true,
                 write: false,
                 terminal: false,
+                cancels: true,
             }),
         };
         let mut pieces = handle.editor_live(request);
@@ -591,6 +594,7 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
                 read: true,
                 write: false,
                 terminal: false,
+                cancels: true,
             }),
         };
         let mut pieces = handle.editor_live(request);
@@ -1145,6 +1149,7 @@ async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
                 read: true,
                 write: false,
                 terminal: false,
+                cancels: true,
             }),
         };
         let mut line = serde_json::to_vec(&request).unwrap();
@@ -1228,6 +1233,7 @@ async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
                 read: true,
                 write: false,
                 terminal: false,
+                cancels: true,
             }),
         };
         let mut pieces = handle.editor_live(request);

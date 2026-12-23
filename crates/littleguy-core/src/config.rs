@@ -1676,7 +1676,8 @@ pub struct MemoryConfig {
     pub outside: Option<OutsidePolicy>,
     /// The similarity floor of a candidate that a new fact may make false,
     /// in thousandths (ADR `a-fact-ends-what-it-makes-false`). `None` takes
-    /// 550. A build without the `fact-conflicts` feature refuses a set
+    /// 550, which is for a model embedder. The hashing embedder scores a
+    /// changed fact lower, so it needs a lower floor. A build without the `fact-conflicts` feature refuses a set
     /// value.
     pub conflict_floor: Option<u16>,
     /// The most facts of the backlog that one pass checks. `None` takes 20.
@@ -1837,7 +1838,9 @@ struct RawMemory {
     outside: Option<OutsidePolicy>,
     /// The similarity floor, from 0 to 1, of an older entry that a new
     /// fact may make false (ADR `a-fact-ends-what-it-makes-false`). The
-    /// check asks a model only about an entry over it. When unset, 0.55.
+    /// check asks a model only about an entry over it. When unset, 0.55,
+    /// which is for a model embedder. The local hashing embedder scores a
+    /// changed fact lower, often from 0.4 to 0.5: try 0.35 with it.
     #[schemars(range(min = 0.0, max = 1.0))]
     conflict_floor: Option<f64>,
     /// The most new facts that the check after one consolidation pass

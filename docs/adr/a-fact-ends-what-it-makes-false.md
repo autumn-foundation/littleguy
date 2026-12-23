@@ -19,6 +19,10 @@ Built, 2026-12-12. The build changes these points of the decision below:
 - SQLite ranks by shared words: the share of the words of the shorter
   entry, three letters or more, that the other holds too. The same floor
   applies, so SQLite finds fewer candidates than meaning does.
+- The floor of 0.55 is for a model embedder. The local hashing embedder
+  scores shared words, and a changed fact often scores 0.4 to 0.5 there. So
+  the check finds few candidates at the default floor. `lg.toml.example`
+  names a lower floor for that embedder (issue 332).
 - A batch runs beside the daemon loop, once for each pass: when the
   newest fact of the backlog is newer than the last batch and has rested
   30 seconds. It holds the Sprite while it runs.

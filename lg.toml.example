@@ -135,6 +135,16 @@ pass_episodes = 8
 ## recall-drops-what-does-not-fit). No default: hashing and model
 ## embedders score on different scales, so pick it for yours.
 # recall_floor = 0.3
+## After each consolidation pass, a check asks the model which older entries
+## a new fact makes false. It asks only about entries with this similarity
+## or more, from 0 to 1 (ADR a-fact-ends-what-it-makes-false). The default,
+## 0.55, is for a model embedder. The local hashing embedder scores a changed
+## fact lower, often from 0.4 to 0.5, so the check then finds few entries.
+## With that embedder, try 0.35. The sqlite backend ranks by the share of
+## words that two entries share, and the default fits it.
+# conflict_floor = 0.55
+## The most new facts that one pass checks. The rest wait for the next pass.
+# conflict_checks = 20
 
 ## The endpoint that embeds facts, episodes and recall queries: any server
 ## of the OpenAI embeddings API. With no section, a local hashing embedder

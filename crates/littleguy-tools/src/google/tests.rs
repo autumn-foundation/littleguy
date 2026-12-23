@@ -1,7 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use autumn_harvest_agent::{ErrorKind, RunId};
+use autumn_harvest_agent::reversibility::{
+    CompensationStatus, Inverse, Reversibility, TargetRef, UndoToken, lint_tool,
+};
+use autumn_harvest_agent::{AuthorizationRequest, ErrorKind, RunId};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 
@@ -13,6 +16,9 @@ use super::*;
 struct FakeGoogle {
     replies: Mutex<HashMap<(String, String), (u16, Value)>>,
     seen: Mutex<Vec<ApiRequest>>,
+    /// Whether the owner has no connected account, so each call asks
+    /// them to connect one.
+    disconnected: Mutex<bool>,
 }
 
 impl FakeGoogle {
@@ -36,6 +42,10 @@ impl GoogleApi for FakeGoogle {
     ) -> BoxFuture<'_, Result<ApiResponse, AgentError>> {
         let key = (request.method.to_owned(), request.endpoint.clone());
         self.seen.lock().unwrap().push(request);
+        if *self.disconnected.lock().unwrap() {
+            let ask = AgentError::authorization_required(AuthorizationRequest::new("google"));
+            return Box::pin(std::future::ready(Err(ask)));
+        }
         let reply = self.replies.lock().unwrap().get(&key).cloned();
         let response = reply.map_or_else(
             || ApiResponse {
@@ -104,7 +114,8 @@ fn the_tools_carry_their_effects_and_labels() {
             "mail_draft",
             "mail_send",
             "calendar_events",
-            "calendar_create"
+            "calendar_create",
+            "calendar_invite"
         ]
     );
     let find = |n: &str| all.iter().find(|t| t.name() == n).unwrap();
@@ -127,7 +138,7 @@ fn the_tools_carry_their_effects_and_labels() {
     );
     assert_eq!(
         google_tools(&api, &(Arc::new(Full) as Arc<dyn Reaches>), false, true).len(),
-        2
+        3
     );
     assert!(format!("{:?}", all[0]).contains("MailSearch"));
 }
@@ -138,13 +149,15 @@ fn each_send_and_each_invite_waits() {
     assert_eq!(approval_reason("mail_draft", &json!({})), None);
     let invite = json!({"attendees": ["a@x.org"]});
     assert_eq!(
-        approval_reason("calendar_create", &invite),
+        approval_reason("calendar_invite", &invite),
         Some(INVITE_REASON)
     );
     assert_eq!(
-        approval_reason("calendar_create", &json!({"attendees": []})),
-        None
+        approval_reason("calendar_invite", &json!({})),
+        Some(INVITE_REASON),
+        "an invite waits even before its attendees are checked"
     );
+    assert_eq!(approval_reason("calendar_create", &invite), None);
     assert_eq!(approval_reason("calendar_create", &json!({})), None);
     assert_eq!(approval_reason("web_fetch", &invite), None);
 }
@@ -350,13 +363,13 @@ async fn events_are_listed_between_two_times() {
 }
 
 #[tokio::test]
-async fn an_event_invites_only_when_it_names_attendees() {
+async fn an_event_never_invites_and_an_invite_always_does() {
     let fake = Arc::new(FakeGoogle::default());
     fake.reply(
         "POST",
         "/calendar/v3/calendars/primary/events",
         200,
-        json!({"id": "e1", "htmlLink": "https://calendar.google.com/e1"}),
+        json!({"id": "e1", "etag": "\"1\"", "htmlLink": "https://calendar.google.com/e1"}),
     );
     let base = json!({"summary": "Focus", "start": "2026-11-10T09:00:00Z",
                       "end": "2026-11-10T10:00:00Z", "location": "home"});
@@ -364,7 +377,7 @@ async fn an_event_invites_only_when_it_names_attendees() {
     assert_eq!(alone["link"], "https://calendar.google.com/e1");
     let mut invite = base;
     invite["attendees"] = json!(["bo@x.org"]);
-    run(&fake, "calendar_create", invite).await.unwrap();
+    run(&fake, "calendar_invite", invite.clone()).await.unwrap();
     let seen = fake.seen();
     let updates = |i: usize| {
         seen[i]
@@ -381,12 +394,301 @@ async fn an_event_invites_only_when_it_names_attendees() {
         seen[1].body.as_ref().unwrap()["attendees"],
         json!([{"email": "bo@x.org"}])
     );
+    // A create with guests names the tool that invites, and sends nothing.
+    let refused = run(&fake, "calendar_create", invite).await.unwrap_err();
+    assert!(refused.to_string().contains("calendar_invite"), "{refused}");
+    let lonely = run(
+        &fake,
+        "calendar_invite",
+        json!({"summary": "x", "start": "a", "end": "b"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(lonely.to_string().contains("calendar_create"), "{lonely}");
     let bad = run(
         &fake,
-        "calendar_create",
+        "calendar_invite",
         json!({"summary": "x", "start": "a", "end": "b", "attendees": ["not an address"]}),
     )
     .await
     .unwrap_err();
     assert!(bad.to_string().contains("not an email address"));
+    assert_eq!(fake.seen().len(), 2, "a refused call sends nothing");
+}
+
+/// The tool `name` of a fake Google.
+fn tool(fake: &Arc<FakeGoogle>, name: &str) -> Arc<dyn Tool> {
+    tools(fake).into_iter().find(|t| t.name() == name).unwrap()
+}
+
+/// The token of one `execute_effect` of `name` with `input`.
+async fn token_of(fake: &Arc<FakeGoogle>, name: &str, input: Value) -> UndoToken {
+    let executed = tool(fake, name)
+        .execute_effect(input, &ctx())
+        .await
+        .unwrap();
+    *executed.undo.unwrap()
+}
+
+/// The status of one undo of `token` by the tool `name`.
+async fn undo(fake: &Arc<FakeGoogle>, name: &str, token: &UndoToken) -> CompensationStatus {
+    tool(fake, name).compensate(token, &ctx()).await.unwrap()
+}
+
+/// The method and endpoint of each request that the fake saw.
+fn calls(fake: &FakeGoogle) -> Vec<(String, String)> {
+    fake.seen()
+        .into_iter()
+        .map(|r| (r.method.to_owned(), r.endpoint))
+        .collect()
+}
+
+const DRAFT: &str = "/gmail/v1/users/me/drafts/d1";
+
+fn draft_input() -> Value {
+    json!({"to": "ana@x.org", "subject": "Lunch", "body": "Noon?"})
+}
+
+/// A fake Google that saved the draft `d1` with the message `m1`.
+fn drafted() -> Arc<FakeGoogle> {
+    let fake = Arc::new(FakeGoogle::default());
+    fake.reply(
+        "POST",
+        "/gmail/v1/users/me/drafts",
+        200,
+        json!({"id": "d1", "message": {"id": "m1", "threadId": "t1"}}),
+    );
+    fake
+}
+
+#[test]
+fn a_draft_and_an_event_declare_an_undo_and_a_send_does_not() {
+    let fake = Arc::new(FakeGoogle::default());
+    for name in ["mail_draft", "calendar_create"] {
+        let found = tool(&fake, name);
+        assert_eq!(found.reversibility(), Reversibility::Residue, "{name}");
+        assert!(found.compensates(), "{name}");
+        assert_eq!(lint_tool(found.as_ref()), Vec::new(), "{name}");
+    }
+    for name in ["mail_send", "calendar_invite"] {
+        let found = tool(&fake, name);
+        assert_eq!(found.effect(), ToolEffect::External, "{name}");
+        assert_eq!(found.reversibility(), Reversibility::Irreversible, "{name}");
+        assert!(!found.compensates(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_draft_returns_a_token_that_discards_it() {
+    let fake = drafted();
+    let token = token_of(&fake, "mail_draft", draft_input()).await;
+    assert_eq!(token.target().as_str(), "gmail:draft:d1");
+    assert_eq!(token.inverse(), &Inverse::Discard);
+    assert_eq!(token.post_version(), Some("m1"));
+    assert_eq!(token.key(), ctx().effect_key());
+    let executed = tool(&fake, "mail_draft")
+        .execute_effect(draft_input(), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(executed.output["draft_id"], "d1");
+}
+
+#[tokio::test]
+async fn an_undo_deletes_the_draft_once() {
+    let fake = drafted();
+    let token = token_of(&fake, "mail_draft", draft_input()).await;
+    fake.reply(
+        "GET",
+        DRAFT,
+        200,
+        json!({"id": "d1", "message": {"id": "m1"}}),
+    );
+    fake.reply("DELETE", DRAFT, 204, Value::Null);
+    assert_eq!(
+        undo(&fake, "mail_draft", &token).await,
+        CompensationStatus::Restored
+    );
+    let deletes: Vec<_> = calls(&fake)
+        .into_iter()
+        .filter(|(method, _)| method == "DELETE")
+        .collect();
+    assert_eq!(deletes, [(String::from("DELETE"), String::from(DRAFT))]);
+}
+
+#[tokio::test]
+async fn a_gone_draft_is_already_restored_and_a_changed_one_conflicts() {
+    let fake = drafted();
+    let token = token_of(&fake, "mail_draft", draft_input()).await;
+    // No reply for the read: the fake answers 404.
+    assert_eq!(
+        undo(&fake, "mail_draft", &token).await,
+        CompensationStatus::AlreadyRestored
+    );
+    fake.reply(
+        "GET",
+        DRAFT,
+        200,
+        json!({"id": "d1", "message": {"id": "m2"}}),
+    );
+    assert_eq!(
+        undo(&fake, "mail_draft", &token).await,
+        CompensationStatus::Conflict
+    );
+    assert!(
+        calls(&fake).iter().all(|(method, _)| method != "DELETE"),
+        "an undo deletes no draft that it did not leave"
+    );
+}
+
+#[tokio::test]
+async fn an_undo_without_an_account_asks_for_one() {
+    let fake = drafted();
+    let token = token_of(&fake, "mail_draft", draft_input()).await;
+    *fake.disconnected.lock().unwrap() = true;
+    assert_eq!(
+        undo(&fake, "mail_draft", &token).await,
+        CompensationStatus::NeedsAuthorization
+    );
+    *fake.disconnected.lock().unwrap() = false;
+    fake.reply("GET", DRAFT, 401, json!({"error": {"message": "revoked"}}));
+    assert_eq!(
+        undo(&fake, "mail_draft", &token).await,
+        CompensationStatus::NeedsAuthorization
+    );
+}
+
+#[tokio::test]
+async fn a_failed_read_is_an_error_and_deletes_nothing() {
+    let fake = drafted();
+    let token = token_of(&fake, "mail_draft", draft_input()).await;
+    fake.reply("GET", DRAFT, 500, json!({"error": {"message": "busy"}}));
+    let failed = tool(&fake, "mail_draft")
+        .compensate(&token, &ctx())
+        .await
+        .unwrap_err();
+    assert!(failed.to_string().contains("500"), "{failed}");
+    assert!(calls(&fake).iter().all(|(method, _)| method != "DELETE"));
+}
+
+#[tokio::test]
+async fn a_token_of_another_tool_or_shape_is_unsupported() {
+    let fake = drafted();
+    let token = token_of(&fake, "mail_draft", draft_input()).await;
+    assert_eq!(
+        undo(&fake, "calendar_create", &token).await,
+        CompensationStatus::Unsupported
+    );
+    let odd = UndoToken::new(
+        "k",
+        TargetRef::new("gmail:draft:../x").unwrap(),
+        Inverse::Discard,
+    )
+    .with_post_version("m1");
+    assert_eq!(
+        undo(&fake, "mail_draft", &odd).await,
+        CompensationStatus::Unsupported
+    );
+    let bare = UndoToken::new(
+        "k",
+        TargetRef::new("gmail:draft:d1").unwrap(),
+        Inverse::Discard,
+    );
+    assert_eq!(
+        undo(&fake, "mail_draft", &bare).await,
+        CompensationStatus::Unsupported
+    );
+    assert_eq!(fake.seen().len(), 1, "only the draft itself was sent");
+}
+
+const EVENT: &str = "/calendar/v3/calendars/primary/events/e1";
+
+fn event_input() -> Value {
+    json!({"summary": "Focus", "start": "2026-11-10T09:00:00Z", "end": "2026-11-10T10:00:00Z"})
+}
+
+/// A fake Google that created the event `e1` with the etag `"1"`.
+fn created() -> Arc<FakeGoogle> {
+    let fake = Arc::new(FakeGoogle::default());
+    fake.reply(
+        "POST",
+        "/calendar/v3/calendars/primary/events",
+        200,
+        json!({"id": "e1", "etag": "\"1\"", "status": "confirmed"}),
+    );
+    fake
+}
+
+#[tokio::test]
+async fn an_event_returns_a_token_and_an_undo_deletes_it_quietly() {
+    let fake = created();
+    let token = token_of(&fake, "calendar_create", event_input()).await;
+    assert_eq!(token.target().as_str(), "gcal:event:e1");
+    assert_eq!(token.inverse(), &Inverse::Discard);
+    assert_eq!(token.post_version(), Some("\"1\""));
+    fake.reply(
+        "GET",
+        EVENT,
+        200,
+        json!({"id": "e1", "etag": "\"1\"", "status": "confirmed"}),
+    );
+    fake.reply("DELETE", EVENT, 204, Value::Null);
+    assert_eq!(
+        undo(&fake, "calendar_create", &token).await,
+        CompensationStatus::Restored
+    );
+    let seen = fake.seen();
+    let delete = seen.iter().find(|r| r.method == "DELETE").unwrap();
+    assert_eq!(delete.endpoint, EVENT);
+    assert_eq!(
+        delete.params,
+        [(String::from("sendUpdates"), String::from("none"))]
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_or_missing_event_is_already_restored_and_a_moved_one_conflicts() {
+    let fake = created();
+    let token = token_of(&fake, "calendar_create", event_input()).await;
+    assert_eq!(
+        undo(&fake, "calendar_create", &token).await,
+        CompensationStatus::AlreadyRestored
+    );
+    fake.reply(
+        "GET",
+        EVENT,
+        200,
+        json!({"id": "e1", "etag": "\"2\"", "status": "cancelled"}),
+    );
+    assert_eq!(
+        undo(&fake, "calendar_create", &token).await,
+        CompensationStatus::AlreadyRestored
+    );
+    fake.reply(
+        "GET",
+        EVENT,
+        200,
+        json!({"id": "e1", "etag": "\"2\"", "status": "confirmed"}),
+    );
+    assert_eq!(
+        undo(&fake, "calendar_create", &token).await,
+        CompensationStatus::Conflict
+    );
+    assert!(calls(&fake).iter().all(|(method, _)| method != "DELETE"));
+}
+
+#[tokio::test]
+async fn a_delete_that_finds_the_target_gone_is_already_restored() {
+    let fake = created();
+    let token = token_of(&fake, "calendar_create", event_input()).await;
+    fake.reply(
+        "GET",
+        EVENT,
+        200,
+        json!({"id": "e1", "etag": "\"1\"", "status": "confirmed"}),
+    );
+    fake.reply("DELETE", EVENT, 410, json!({"error": {"message": "gone"}}));
+    assert_eq!(
+        undo(&fake, "calendar_create", &token).await,
+        CompensationStatus::AlreadyRestored
+    );
 }

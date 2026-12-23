@@ -519,10 +519,10 @@ fn notes_of(
 /// The cap follows the window of the model in `models` when the config
 /// sets none (ADR `the-window-of-the-model-bounds-the-op`). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
-/// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
-/// each run that `holds` does not name as attended gets the tick rule (ADR
-/// `a-tick-writes-its-workspace`). A tick may also call each tool of
-/// `holds.tick_calls` up to its cap (ADR `a-tick-calls-named-tools`).
+/// a grant of `[permissions]`, a tick may act, and each run that `holds`
+/// does not name as attended gets the tick rule (ADR
+/// `one-permission-model`). A tool of `holds.tick_calls` runs on a tick up
+/// to its cap (ADR `a-tick-calls-named-tools`).
 #[must_use]
 pub fn harness(
     config: &Config,

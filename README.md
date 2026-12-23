@@ -1619,6 +1619,16 @@ same name replaces the built-in one:
 catalog = "/etc/littleguy/providers.yaml"
 ```
 
+A catalog can also be TOML, with one table for each provider and the same
+keys. Give the file a `.toml` name, such as `providers.toml`:
+
+```toml
+[widgets]
+display_name = "Widgets"
+auth_mode = "API_KEY"
+proxy = { base_url = "https://api.widgets.example.com", headers = { authorization = "Bearer ${apiKey}" } }
+```
+
 The catalog decides where a token can go, so only you write it.
 
 A provider that takes an API key, such as `openai` or `airtable-pat`,

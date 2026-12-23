@@ -115,7 +115,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 36;
+pub const SCHEMA_VERSION: i64 = 37;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -567,6 +567,15 @@ CREATE TABLE IF NOT EXISTS script_runs (
     key         TEXT UNIQUE,
     runs        INTEGER NOT NULL DEFAULT 0
 );
+-- Version 37 (issue 341): the exit codes that the runs of each script
+-- returned. The run log drops old rows, and these stay. A code whose
+-- `at_ms` is before the accept is of an earlier text of the script.
+CREATE TABLE IF NOT EXISTS script_exits (
+    name  TEXT NOT NULL,
+    code  INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (name, code)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS wakes (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     at_ms      INTEGER NOT NULL,
@@ -701,7 +710,6 @@ CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_trial ON prompt_trial_usage (trial);
 CREATE INDEX IF NOT EXISTS script_drafts_status ON script_drafts (status, name);
-CREATE INDEX IF NOT EXISTS script_runs_name ON script_runs (name, outcome, at_ms);
 CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
@@ -764,7 +772,7 @@ impl From<rusqlite::Error> for StoreError {
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The
 /// version of each moved note starts again at 0.
-const TABLES: [&str; 41] = [
+const TABLES: [&str; 42] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -796,6 +804,7 @@ const TABLES: [&str; 41] = [
     "script_drafts",
     "scripts",
     "script_runs",
+    "script_exits",
     "seen_marks",
     "kept_news",
     "camel_replies",
@@ -1511,6 +1520,16 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
     }
     if found < 34 {
         drop_policy_records(conn)?;
+    }
+    if found < 37 {
+        // Version 37 (issue 341): the codes that the run log still holds.
+        // Only the read of the codes used the index.
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO script_exits (name, code, at_ms) \
+             SELECT name, CAST(substr(outcome, 8) AS INTEGER), MAX(at_ms) FROM script_runs \
+             WHERE outcome LIKE 'exited %' GROUP BY 1, 2; \
+             DROP INDEX IF EXISTS script_runs_name;",
+        )?;
     }
     #[cfg(feature = "plans")]
     plans::repair_goals(conn, sql_profile::now_ms())?;

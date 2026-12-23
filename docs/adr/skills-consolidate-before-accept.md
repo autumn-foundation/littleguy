@@ -245,9 +245,13 @@ Step 3 ships in two parts. Part 3a adds `usage` to scripts:
   line, and the code never runs. A script that an owner added, or one
   accepted before schema 23, has no usage and runs unchecked. Its listing
   says so.
-- The run log keeps each exit code. The listing, `lg scripts` and the
-  Scripts tab name each code since the accept that the usage does not
-  declare.
+- The table `script_exits` keeps each exit code that a run returned since
+  the accept (store schema 37). The run log drops its old rows, so it
+  cannot hold them (issue 341). The listing, `lg scripts` and the Scripts
+  tab name each code since the accept that the usage does not declare.
+- A new draft names each argument with no `<`, `>`, `[`, `]`, line break
+  or hidden character, so the usage line shows one argument for each name.
+  A script accepted before this rule still runs (issue 344).
 
 Part 3b writes the generated script sections into skills:
 

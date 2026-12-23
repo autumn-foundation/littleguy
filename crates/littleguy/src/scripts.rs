@@ -323,7 +323,10 @@ impl Scripts {
                 "say what the script does, and what its arguments and stdin are",
             ));
         }
-        usage_of(&draft.usage).map_err(refuse)?;
+        let usage = usage_of(&draft.usage).map_err(refuse)?;
+        if let Some(reason) = usage.as_ref().and_then(script_usage::name_refusal) {
+            return Err(refuse(reason));
+        }
         self.stores.add_script_draft(key, draft, now_ms())
     }
 
@@ -1121,7 +1124,7 @@ fn usage_schema() -> Value {
                     "type": "object",
                     "properties": {
                         "name": {"type": "string"},
-                        "pattern": {"type": "string", "description": "A regular expression that the whole argument matches, such as [a-z0-9-]+/[a-z0-9-]+."},
+                        "pattern": {"type": "string", "description": "A regular expression that the whole argument matches, such as [a-z0-9-]+/[a-z0-9-]+. Write [0-9] for a digit: \\d also matches the digits of other scripts, such as Arabic."},
                         "required": {"type": "boolean"},
                     },
                     "required": ["name", "pattern"],

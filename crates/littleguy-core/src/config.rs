@@ -290,6 +290,10 @@
 //! keeps tokens for. A client secret never goes in the file: the file names
 //! the variable that holds it.
 //!
+//! `remote` in `[san_mateo]` names a San Mateo elsewhere that keeps the
+//! connections, and `token_env` the variable of its grant token. The older
+//! `bearer_env` works for one release more.
+//!
 //! `catalog` in `[san_mateo]` names a `providers.yaml` in the Nango
 //! format, or a `.toml` file with the same keys. Its providers join the
 //! built-in ones.
@@ -350,7 +354,10 @@ pub use projects::{
 };
 pub use reversibility::{ReversibilityConfig, ReversibilityMode};
 pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
-pub use san_mateo::{DEFAULT_SAN_MATEO_BIND, SanMateoConfig, SanMateoError, toml_as_json};
+pub use san_mateo::{
+    DEFAULT_SAN_MATEO_BIND, RemoteSanMateo, RemoteToken, SanMateoConfig, SanMateoError,
+    toml_as_json,
+};
 pub use schema::{SCHEMA_FILE, config_schema};
 pub use telemetry::{
     DEFAULT_METRICS_SECS, DEFAULT_SERVICE_NAME, MIN_METRICS_SECS, TelemetryConfig,
@@ -6630,6 +6637,36 @@ mod tests {
         let alone = Config::parse("owner = \"m\"\n[api]\n");
         assert!(matches!(alone, Err(ConfigError::Api(why)) if why.contains("[san_mateo]")));
         assert_eq!(Config::parse("owner = \"m\"").unwrap().api, None);
+    }
+
+    #[test]
+    fn the_projects_section_names_the_token_of_the_git_proxy() {
+        let parse = |remote: &str, keys: &str| {
+            Config::parse(&format!(
+                "owner = \"m\"\n[san_mateo]\nremote = {{ url = \"https://zerg.fly.dev/sm\", \
+                 {remote} }}\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                 provider = \"github\"\n[projects]\n{keys}[[projects.project]]\n\
+                 name = \"app\"\nintegration = \"github\"\nrepo = \"acme/app\"\n"
+            ))
+        };
+        let token = |remote: &str, keys: &str| {
+            let config = parse(remote, keys).unwrap();
+            config.projects.unwrap().git_token_env
+        };
+        let (bearer, grant) = ("bearer_env = \"MCP\"", "token_env = \"GRANT\"");
+        assert_eq!(token(bearer, ""), "MCP");
+        assert_eq!(token(bearer, "git_token_env = \"GIT\"\n"), "GIT");
+        assert_eq!(token(grant, "git_token_env = \"GIT\"\n"), "GIT");
+        // A grant token opens no git proxy, so nothing stands in for it.
+        for (remote, keys) in [(grant, ""), (bearer, "git_token_env = \"low\"\n")] {
+            assert!(
+                matches!(
+                    parse(remote, keys),
+                    Err(ConfigError::Projects(why)) if why.contains("git_token_env")
+                ),
+                "{remote} {keys}"
+            );
+        }
     }
 
     #[test]

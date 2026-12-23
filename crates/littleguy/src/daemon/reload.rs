@@ -737,9 +737,9 @@ impl Kit {
             tracing::warn!("the project tools are off: San Mateo did not start");
             return None;
         };
-        let remote = config.san_mateo.as_ref()?.remote.as_ref()?;
-        let Some(token) = self.keys.get(&remote.token_env) else {
-            tracing::warn!(var = %remote.token_env, "the project tools are off: the token is unset");
+        config.san_mateo.as_ref()?.remote.as_ref()?;
+        let Some(token) = self.keys.get(&section.git_token_env) else {
+            tracing::warn!(var = %section.git_token_env, "the project tools are off: the token is unset");
             return None;
         };
         self.set_projects_dir(config);
@@ -933,12 +933,18 @@ impl Kit {
         crate::guard::Always,
     ) {
         type Tools = Vec<Arc<dyn autumn_harvest_agent::Tool>>;
+        #[cfg(any(feature = "google", feature = "api"))]
+        let reaches: Arc<dyn littleguy_tools::Reaches> = Arc::new(crate::ticks::CallReach {
+            watched: Arc::clone(&self.presence.watched),
+            grants: config.permissions.clone(),
+        });
         #[cfg(feature = "google")]
-        let google = crate::tools::google_tools(config.google.as_ref(), self.google.clone());
+        let google =
+            crate::tools::google_tools(config.google.as_ref(), self.google.clone(), &reaches);
         #[cfg(not(feature = "google"))]
         let google: Tools = Vec::new();
         #[cfg(feature = "api")]
-        let api = crate::tools::api_tools(config.api.as_ref(), self.api.as_ref());
+        let api = crate::tools::api_tools(config.api.as_ref(), self.api.as_ref(), &reaches);
         #[cfg(not(feature = "api"))]
         let api: Tools = Vec::new();
         #[cfg(feature = "camel")]
@@ -1269,15 +1275,18 @@ fn arm_gate(
     (gate, listed)
 }
 
-/// Whether a tool of `config` can ask for a connect: a local San Mateo
-/// with the API tools or the Google tools. The remote mode keeps one
+/// Whether a tool of `config` can ask for a connect: a local San Mateo, or
+/// a remote with a grant, with the API tools, the Google tools or the
+/// project tools. With `bearer_env`, San Mateo in memory keeps one
 /// connection for each integration, so no tool asks there.
 fn can_ask_for_a_connect(config: &Config) -> bool {
-    let local = config
-        .san_mateo
-        .as_ref()
-        .is_some_and(|section| section.remote.is_none());
-    local && (config.api.is_some() || config.google.is_some())
+    let grants = config.san_mateo.as_ref().is_some_and(|section| {
+        section
+            .remote
+            .as_ref()
+            .is_none_or(littleguy_core::RemoteSanMateo::is_grant)
+    });
+    grants && (config.api.is_some() || config.google.is_some() || config.projects.is_some())
 }
 
 /// Whether a load of `config` opens the memory store. The brief and a

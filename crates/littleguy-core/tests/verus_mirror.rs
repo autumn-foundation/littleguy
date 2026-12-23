@@ -586,3 +586,11 @@ fn the_tick_model_proof_covers_the_shipped_kernel() -> TestResult {
         "formal/verus/src/tick_model.rs",
     )
 }
+
+#[test]
+fn the_grant_reach_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/grant_reach.rs",
+        "formal/verus/src/grant_reach.rs",
+    )
+}

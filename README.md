@@ -1671,6 +1671,12 @@ The approver sees the addresses, the subject and the whole body before
 anything goes out. Mail and events count as untrusted input and private
 data, so after a read the Rule of Two also holds each draft. Tokens stay in
 San Mateo, and no tool sees one.
+
+Each call goes through a San Mateo grant of lg. A run that you do not watch,
+such as a heartbeat, gets a grant that only reads, so San Mateo refuses its
+write. A tool that you name in `[permissions] tools` keeps its write. One
+that always asks, such as `api_send`, still waits for you
+([ADR](docs/adr/calls-through-a-grant.md)).
 [ADR 0010](docs/adr/0010-mail-and-calendar.md) explains the design.
 
 ## Any API
@@ -1704,6 +1710,19 @@ URL of the provider in its catalog and adds the token, so no tool sees a
 token and no call can carry one elsewhere.
 [ADR 0031](docs/adr/0031-api-calls-through-san-mateo.md) explains the
 design.
+
+San Mateo can also run elsewhere, such as in zerg. Then lg keeps no
+connection, and each call takes the grant token of the remote:
+
+```toml
+[san_mateo]
+remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
+```
+
+A call goes to `<url>/grant/proxy/<integration>/<path>`. With no connection,
+the call waits, and the notice and `lg connect` give the link of the remote.
+The older `bearer_env`, the MCP token of zerg with a URL that ends in `/sm`,
+works for one release more.
 
 ## Patches that littleguy proposes
 
@@ -1791,15 +1810,16 @@ repository integration, and list the repositories on its role.
 
 ```toml
 [san_mateo]
-remote = { url = "https://zerg.example/sm", bearer_env = "ZERG_MCP_TOKEN" }
+remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
 
 [[san_mateo.integration]]
 key = "github"
 provider = "github"
 
 [projects]
+git_url = "https://zerg.example/git"
+git_token_env = "ZERG_MCP_TOKEN"           # the git proxy takes no grant token
 # dir = "projects"                         # next to lg.toml; ~ works as in [skills]
-# git_url = "https://zerg.example/git"     # from the remote, by default
 # tools = "typed"                          # "shell" waits for run_code in a project
 
 [[projects.project]]

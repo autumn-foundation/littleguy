@@ -29,7 +29,8 @@ of one table drift apart. The remote key already differed: lg said
   (san-mateo issue 130). lg takes it out before the parse, and puts it in
   the custom config of the integration after the apply.
 - **`bearer_env` and `token_env` both work in `remote`.** A config with
-  both fails.
+  both fails. Each one has its own route
+  ([calls through a grant](calls-through-a-grant.md)).
 - **`[[san_mateo.trusted_issuer]]` fails with a clear error.** It lets the
   clients of an identity provider sign in to San Mateo. lg offers that
   sign-in to no one: its San Mateo listens on loopback for the connect
@@ -51,11 +52,10 @@ schema types that mirror it, with the names that zerg reads: `RawSanMateo`,
 that `Settings` reads. A San Mateo release with a new key fails that test,
 so no key arrives unseen.
 
-The schema does not show `token_env`. zerg reads `RawRemote.token_env` as
-"this lg calls through a grant" (zerg PR 375), and then sends a grant token
-with the URL of the grant route. lg calls through a grant only after issue
-536. Until then, that signal would stop each provider call of an agent.
-Issue 536 adds the key to the schema.
+zerg reads `RawRemote.token_env` in the schema as "this lg calls through a
+grant" (zerg PR 375), and then sends a grant token with the URL of the
+grant route. Issue 536 made lg call through a grant, and added the key to
+the schema ([ADR](calls-through-a-grant.md)).
 
 ## Options
 

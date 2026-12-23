@@ -4,14 +4,14 @@ use san_mateo::settings::Settings;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{RemoteSettings, SanMateoError};
+use super::{RemoteSanMateo, RemoteToken, SanMateoError};
 use crate::config::{Config, ConfigError, SanMateoConfig, config_schema};
 
 /// The `[san_mateo]` section of `section`, as JSON. The type of the
 /// section can change, and the values must not.
 fn shape(section: &SanMateoConfig) -> Value {
     json!({
-        "remote": section.remote.as_ref().map(|r| [&r.url, &r.token_env]),
+        "remote": section.remote.as_ref().map(|r| [r.url.as_str(), r.token_var()]),
         "bind": section.bind.to_string(),
         "catalog": section.catalog,
         "integrations": section.integrations.iter().map(|i| json!([
@@ -101,6 +101,12 @@ fn each_documented_table_parses_as_before() {
         ),
         local(Value::Null, &[&google]),
         local(Value::Null, &[&github]),
+        json!({
+            "remote": ["https://zerg.example", "ZERG_GRANT_TOKEN"],
+            "bind": "127.0.0.1:3003",
+            "catalog": null,
+            "integrations": [],
+        }),
         local(
             Value::Null,
             &[&json!(["littleguy-pr", "github-pat", null, null, [], null])],
@@ -117,7 +123,7 @@ fn each_documented_table_parses_as_before() {
             ])],
         ),
         json!({
-            "remote": ["https://zerg.example/sm", "ZERG_MCP_TOKEN"],
+            "remote": ["https://zerg.example", "ZERG_GRANT_TOKEN"],
             "bind": "127.0.0.1:3003",
             "catalog": null,
             "integrations": [["github", "github", null, null, [], null]],
@@ -341,15 +347,21 @@ fn the_remote_takes_either_name_of_the_token_variable_and_not_both() {
     let remote = |keys: &str| {
         format!("[san_mateo]\nremote = {{ url = \"https://zerg.fly.dev/sm\", {keys} }}\n")
     };
-    for key in ["token_env", "bearer_env"] {
+    let var = || String::from("T");
+    for (key, token, is_grant) in [
+        ("token_env", RemoteToken::Grant(var()), true),
+        ("bearer_env", RemoteToken::Bearer(var()), false),
+    ] {
         let text = format!("owner = \"m\"\n{}", remote(&format!("{key} = \"T\"")));
         let section = Config::parse(&text).unwrap().san_mateo.unwrap();
+        let remote = section.remote.unwrap();
+        assert_eq!(remote.is_grant(), is_grant, "{key}");
         assert_eq!(
-            section.remote,
-            Some(RemoteSettings {
+            remote,
+            RemoteSanMateo {
                 url: String::from("https://zerg.fly.dev/sm"),
-                token_env: String::from("T"),
-            }),
+                token,
+            },
             "{key}"
         );
     }
@@ -426,11 +438,8 @@ fn the_schema_mirrors_the_shared_table() {
     }
     assert_eq!(schema_keys("RawSanMateo"), table);
 
-    // zerg reads `token_env` in this definition as "lg calls through a
-    // grant" (zerg PR 375), and that is littleguy issue 536. So the key
-    // works, and the schema does not show it before that issue ships.
+    // The text of San Mateo names no alias, and `bearer_env` is one.
     let mut remote = keys_of::<Settings>(|key| format!("[remote]\n{key}"));
-    assert!(remote.remove("token_env"));
     remote.insert(String::from("bearer_env"));
     assert_eq!(schema_keys("RawRemote"), remote);
 
@@ -444,14 +453,18 @@ fn the_schema_mirrors_the_shared_table() {
 }
 
 /// zerg reads these definitions by name for its config form and for
-/// `release_has` (zerg ADR 0014).
+/// `release_has` (zerg ADR 0014). It reads `RawRemote.token_env` as "this lg
+/// calls through a grant".
 #[test]
 fn the_schema_keeps_each_field_that_zerg_reads() {
     assert_eq!(
         schema_keys("RawSanMateo"),
         set(&["bind", "catalog", "integration", "remote"])
     );
-    assert_eq!(schema_keys("RawRemote"), set(&["bearer_env", "url"]));
+    assert_eq!(
+        schema_keys("RawRemote"),
+        set(&["bearer_env", "token_env", "url"])
+    );
     assert_eq!(
         schema_keys("RawIntegration"),
         set(&[

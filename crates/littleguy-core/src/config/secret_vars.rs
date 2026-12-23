@@ -13,8 +13,8 @@ impl Config {
     /// bearer of `[chat_relay]`, the bucket keys and the fleet token of
     /// `[durability]`, the key of `[memory.embeddings]`, the `env` list of
     /// each stdio MCP server and the `bearer_env` of each HTTP one, the
-    /// bearer of the remote San Mateo and the client secret of each
-    /// integration, and the bearer of `[telemetry]`.
+    /// token of the remote San Mateo and the client secret of each
+    /// integration, the token of the git proxy, and the bearer of `[telemetry]`.
     #[must_use]
     pub fn secret_vars(&self) -> Vec<String> {
         let mut names: Vec<&str> = Vec::new();
@@ -45,11 +45,14 @@ impl Config {
         }
         if let Some(san_mateo) = &self.san_mateo {
             if let Some(remote) = &san_mateo.remote {
-                names.push(&remote.token_env);
+                names.push(remote.token_var());
             }
             for integration in &san_mateo.integrations {
                 names.extend(integration.client_secret_env.as_deref());
             }
+        }
+        if let Some(projects) = &self.projects {
+            names.push(&projects.git_token_env);
         }
         if let Some(telemetry) = &self.telemetry {
             names.extend(telemetry.bearer_env.as_deref());
@@ -121,6 +124,13 @@ mod tests {
             "[san_mateo]\nremote = { url = \"https://zerg.example/sm\", bearer_env = \"SM_B\" }\n",
         );
         assert_eq!(names, ["SM_B"]);
+        let names = vars(
+            "[san_mateo]\nremote = { url = \"https://zerg.example\", token_env = \"SM_G\" }\n\
+             [[san_mateo.integration]]\nkey = \"gh\"\nprovider = \"github\"\n\
+             [projects]\ngit_url = \"https://zerg.example/git\"\ngit_token_env = \"GIT_T\"\n\
+             [[projects.project]]\nname = \"app\"\nintegration = \"gh\"\nrepo = \"a/b\"\n",
+        );
+        assert_eq!(names, ["SM_G", "GIT_T"]);
         let names = vars(
             "[san_mateo]\n[[san_mateo.integration]]\nkey = \"google\"\nprovider = \"google\"\n\
              client_id = \"c\"\nclient_secret_env = \"G_SECRET\"\n\

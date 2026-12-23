@@ -342,3 +342,20 @@ The Skills listing names the sources of a kept merge:
   which draft wrote the file. A skill of another author is an add over
   the merge, so it names no sources. Neither does text that no accepted
   draft wrote.
+
+The record of a kept skill with none is derived:
+
+- lg has no model call outside an op, so the derivation is the
+  assistant's turn, as a merge is. `list_plans` lists up to 5 kept skills
+  with no record that reads in `records_due`, while the consolidation is
+  on. An owner add, a skill that zerg pushed and a skill from before
+  records have none.
+- Each due skill comes with the digest of its text. The assistant reads
+  each with `load_skill` and answers with `record_skill {name, text,
+  record}`. A text that changed since the listing, such as an owner add
+  over the skill, is refused, so a record never describes another text.
+  The record passes the record check of a draft. It has no trace, since
+  the turn that derives it did not use the skill.
+- A kept record stays: only an accepted draft replaces it, and an owner
+  add forgets it, so the skill is due again. The same record again
+  answers as the first call did, since a restart may run the call again.

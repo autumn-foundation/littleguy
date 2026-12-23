@@ -457,12 +457,21 @@ pub fn routing(
 }
 
 /// Logs when `approver` is a user of a chat that is not in `services`.
-fn warn_unreachable(approver: Option<&SenderId>, services: &[Service]) {
-    let on = approver
-        .and_then(|sender| Service::split_sender(sender.as_str()))
-        .is_some_and(|(service, _)| services.contains(&service));
-    if approver.is_some() && !on {
+fn warn_unreachable(config: &Config, services: &[Service]) {
+    let off = |user: Option<&SenderId>| {
+        user.is_some_and(|user| {
+            !Service::split_sender(user.as_str())
+                .is_some_and(|(service, _)| services.contains(&service))
+        })
+    };
+    if off(config.approvals.approver.as_ref()) {
         tracing::warn!("approvals.approver is set, but its chat is off: decide with `lg approve`");
+    }
+    let beat = config.heartbeat.as_ref();
+    if off(beat.and_then(|beat| beat.deliver.chat())) {
+        tracing::warn!(
+            "heartbeat.deliver names a chat that is off: its news stays in the web chat"
+        );
     }
 }
 
@@ -632,7 +641,8 @@ pub fn harness(
                 .with_preapproved(holds.preapproved),
         );
     }
-    let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);
+    let mut outer =
+        crate::guard::ReadOnlyRuns::new(policy, holds.runs.held).noting(holds.runs.watched);
     if let Some(colleague) = refusing {
         outer = outer.refusing_after(colleague);
     }
@@ -1596,7 +1606,7 @@ impl Daemon {
             folder: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
-            brief_armed: Arc::default(),
+            armed_kind: Arc::default(),
             #[cfg(feature = "followups")]
             wake_links: crate::plans::WakeLinks::default(),
             #[cfg(feature = "heartbeat")]
@@ -2109,7 +2119,8 @@ impl Daemon {
             | Request::DiskSweep { .. }
             | Request::Plans
             | Request::Conversations
-            | Request::Conversation { .. }) => {
+            | Request::Conversation { .. }
+            | Request::EditorThread { .. }) => {
                 self.view().answer(&request).await.unwrap_or_else(|| {
                     Ok(Response::Error {
                         message: String::from("this read cannot be answered"),
@@ -2827,7 +2838,8 @@ impl Daemon {
     /// resumed or scheduled run after a restart keeps the rules. The mark
     /// of outside text holds across a restart (ADR 0033), and so does the
     /// colleague mark (ADR `a-colleague-is-not-the-owner`). A restart
-    /// builds both clear, and the next op may come after a drive.
+    /// builds both clear, and the next op may come after a drive. The same
+    /// read tells the delivery which kind of wake the engine timer holds.
     ///
     /// # Errors
     ///
@@ -2847,6 +2859,16 @@ impl Daemon {
         // transcript either, so the marks stay clear and unknown.
         match sqlite::state(&self.rt, self.routing.assistant()).await {
             Ok(state) => {
+                // A wake that came due while the daemon was down fires in
+                // the first drive, before this process arms one. So the
+                // delivery takes its kind from the timer of the engine.
+                if let Some(state) = &state
+                    && self.wake.as_ref().and_then(Wake::armed_at).is_none()
+                {
+                    self.kit
+                        .armed_kind
+                        .set(crate::wake::held_kind(&state.heartbeat));
+                }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
                 colleague.reset(transcript);
@@ -3193,9 +3215,9 @@ impl Daemon {
         if next.is_none() && self.wake.is_none() {
             return Ok(());
         }
-        let brief_armed = Arc::clone(&self.kit.brief_armed);
+        let armed_kind = Arc::clone(&self.kit.armed_kind);
         self.wake
-            .get_or_insert_with(|| Wake::idle(brief_armed))
+            .get_or_insert_with(|| Wake::idle(armed_kind))
             .set_followup(next, now);
         Ok(())
     }
@@ -3334,9 +3356,9 @@ impl Daemon {
     /// Plans `planned` as the next wake.
     #[cfg(feature = "reflection")]
     fn plan(&mut self, planned: Planned) {
-        let brief_armed = Arc::clone(&self.kit.brief_armed);
+        let armed_kind = Arc::clone(&self.kit.armed_kind);
         self.wake
-            .get_or_insert_with(|| Wake::idle(brief_armed))
+            .get_or_insert_with(|| Wake::idle(armed_kind))
             .reflect_with(
                 &planned.pass,
                 &planned.prompt,
@@ -4025,9 +4047,7 @@ async fn oauth_request(connections: Option<&Connections>, request: Request) -> R
         } => Response::Disconnected {
             removed: connections.disconnect(&integration, &connection).await?,
         },
-        _ => Response::Connections {
-            entries: connections.list().await?,
-        },
+        _ => crate::oauth::listing(Some(&connections.lister())).await?,
     })
 }
 
@@ -8092,6 +8112,155 @@ mod tests {
         );
     }
 
+    /// A `record_skill` call for the kept skill `name` read as `text`,
+    /// whose one step calls `tool`.
+    #[cfg(feature = "skills")]
+    fn record_skill(key: &str, name: &str, text: &str, tool: &str) -> Request {
+        request(
+            key,
+            &format!(
+                r#"use record_skill {{"name": "{name}", "text": "{text}", "record": {{"trigger": "a mess", "steps": [{{"verb": "tidy", "tools": ["{tool}"]}}], "check": "tidy", "boundary": "no deletes"}}}}"#
+            ),
+        )
+    }
+
+    /// The text digest of the kept skill `name` in `dir`, as
+    /// `records_due` gives it.
+    #[cfg(feature = "skills")]
+    fn text_of(dir: &std::path::Path, name: &str) -> String {
+        crate::skills::load(&dir.join("skills"))
+            .unwrap()
+            .skills
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .map(|skill| crate::skill_evals::text_digest(&skill.description, &skill.body))
+            .unwrap()
+    }
+
+    /// The `records_due` of the assistant's listing.
+    #[cfg(feature = "skills")]
+    async fn records_due(daemon: &mut Daemon, key: &str) -> serde_json::Value {
+        let listed = daemon
+            .handle_request(UID, request(key, "use list_plans {}"))
+            .await;
+        let listing: serde_json::Value =
+            serde_json::from_str(reply_text(&listed).trim_start_matches("log: ")).unwrap();
+        listing["records_due"].clone()
+    }
+
+    /// ADR `skills-consolidate-before-accept`: a kept skill with no record
+    /// is listed until the assistant gives it one, and a kept record
+    /// stays.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_assistant_fills_the_record_of_a_skill_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let add = |body: &str, replace: bool| Request::AddSkill {
+            name: String::from("tidy"),
+            description: String::from("Tidy the workspace."),
+            body: body.to_owned(),
+            replace,
+        };
+        daemon
+            .handle_request(UID, add("1. Sort the files.", false))
+            .await;
+        assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
+        let read = text_of(dir.path(), "tidy");
+        assert_eq!(
+            records_due(&mut daemon, "l-1").await,
+            serde_json::json!([{"name": "tidy", "text": read}])
+        );
+        let unknown = daemon
+            .handle_request(UID, record_skill("r-0", "nope", &read, "list_files"))
+            .await;
+        assert!(reply_text(&unknown).contains("is not a kept skill"));
+        // The owner writes over the skill after the assistant read it, so
+        // the record of the old text is refused.
+        daemon
+            .handle_request(UID, add("1. Sort the files by date.", true))
+            .await;
+        let stale = daemon
+            .handle_request(UID, record_skill("r-s", "tidy", &read, "list_files"))
+            .await;
+        assert!(reply_text(&stale).contains("changed since records_due listed it"));
+        assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
+        let read = text_of(dir.path(), "tidy");
+        let recorded = daemon
+            .handle_request(UID, record_skill("r-1", "tidy", &read, "list_files"))
+            .await;
+        assert_eq!(reply_text(&recorded), r#"log: {"recorded":"tidy"}"#);
+        assert_eq!(
+            consolidation_of(&mut daemon).await.unrecorded,
+            Vec::<String>::new()
+        );
+        assert_eq!(records_due(&mut daemon, "l-2").await, serde_json::json!([]));
+        // The same record again answers as the first did: a restart may
+        // run the call again.
+        let again = daemon
+            .handle_request(UID, record_skill("r-2", "tidy", &read, "list_files"))
+            .await;
+        assert_eq!(reply_text(&again), r#"log: {"recorded":"tidy"}"#);
+        let fix = text_of(dir.path(), "fix-ci");
+        let other = daemon
+            .handle_request(UID, record_skill("r-3", "fix-ci", &fix, "delete_file"))
+            .await;
+        assert!(reply_text(&other).contains("has a record already"));
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let steps = |name: &str| -> Vec<String> {
+            skills
+                .iter()
+                .find(|skill| skill.name == name)
+                .and_then(|skill| skill.record.as_ref())
+                .map(|record| {
+                    record
+                        .steps
+                        .iter()
+                        .flat_map(|step| step.tools.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(steps("tidy"), ["list_files"]);
+        assert_eq!(steps("fix-ci"), ["fetch", "grep", "write", "test"]);
+    }
+
+    /// With the consolidation off, no record is read, so none is due.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_record_is_due_while_the_consolidation_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut off = config();
+        off.refine = Some(littleguy_core::RefineConfig::default());
+        off.skills.catalog = Some(false);
+        off.skills.consolidate.on = false;
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &off,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(dir.path().join("skills"));
+        daemon
+            .handle_request(
+                UID,
+                Request::AddSkill {
+                    name: String::from("tidy"),
+                    description: String::from("Tidy the workspace."),
+                    body: String::from("1. Sort the files."),
+                    replace: false,
+                },
+            )
+            .await;
+        assert_eq!(records_due(&mut daemon, "l-1").await, serde_json::json!([]));
+    }
+
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_merge_whose_source_changed_is_refused_at_accept() {
@@ -8468,6 +8637,7 @@ mod tests {
                 "job",
                 "jobs",
                 "task_skill",
+                "recorded",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",
@@ -10534,6 +10704,33 @@ mod tests {
         assert_eq!(model.calls.load(Ordering::SeqCst), 3);
     }
 
+    /// The engine timer fires in the first drive of the new process, before
+    /// the daemon arms a wake.
+    #[cfg(feature = "discord")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_brief_that_came_due_while_the_daemon_was_down_reaches_the_owner() {
+        use littleguy_channels::testing::FakeDiscord;
+
+        let fake = FakeDiscord::start().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at("2026-11-09T07:00:00Z");
+        let config = brief_config("Morning.", Some("discord:555"));
+        {
+            let mut daemon = brief_daemon(&db, &config, &model, &clock, &fake);
+            daemon.tick().await.unwrap();
+        }
+        clock.set("2026-11-09T08:05:00Z");
+        let mut daemon = brief_daemon(&db, &config, &model, &clock, &fake);
+        tick_until(&mut daemon, || !fake.sent().is_empty()).await;
+        for _ in 0..3 {
+            daemon.tick().await.unwrap();
+        }
+        let sent: Vec<String> = fake.sent().into_iter().map(|sent| sent.content).collect();
+        assert_eq!(sent, ["ok: Morning."]);
+    }
+
     #[cfg(all(feature = "discord", feature = "slack"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_brief_to_a_slack_user_goes_to_slack() {
@@ -10830,6 +11027,7 @@ mod tests {
             Response::Spend {
                 since_ms: 0,
                 models: Vec::new(),
+                partial: true,
             }
         );
         daemon.handle_request(UID, request("s-1", "hello")).await;
@@ -10853,6 +11051,7 @@ mod tests {
             Response::Spend {
                 since_ms: later,
                 models: Vec::new(),
+                partial: false,
             }
         );
         assert!(matches!(
@@ -12531,6 +12730,10 @@ mod tests {
     mod flow;
     #[cfg(feature = "google")]
     mod google;
+    #[cfg(all(feature = "api", feature = "google", feature = "heartbeat"))]
+    mod grants;
+    #[cfg(all(feature = "heartbeat-chat", feature = "discord"))]
+    mod heartbeat_chat;
     #[cfg(feature = "held-memory")]
     mod held;
     #[cfg(any(feature = "discord", feature = "sandbox"))]

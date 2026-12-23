@@ -433,6 +433,12 @@ const PER_TICK: [(&str, &str); 1] = [(
     "<autumn_harvest_sqlite::runtime::SqliteRuntime>::next_wake_since ",
 )];
 
+/// The commit count of the runtime database, which the idle tick reads
+/// to learn whether anything changed since its last drive. A quiet tick
+/// reads it more than once, and a page reads it for the next wake. The
+/// summary prints the cost of one count and the counts of one tick.
+const COMMIT_COUNT: &str = "<littleguy_stores::runtime_state::Commits>::count ";
+
 /// The background flusher of the write-ahead log of the memory store, and
 /// the drain that each of its wakes runs. The flusher runs on its own
 /// thread for the life of the daemon, outside each op and each tick. It
@@ -493,6 +499,22 @@ pub fn flusher_line(tree: &str) -> String {
     }
 }
 
+/// The line of the summary on the commit count: the cost of one count and
+/// the counts of one tick, over `ticks` ticks. It gives none when the run
+/// counted nothing or ticked never.
+pub fn commit_line(tree: &str, ticks: u64) -> Option<String> {
+    let (cost, calls) = per_call(tree, COMMIT_COUNT)?;
+    if ticks == 0 {
+        return None;
+    }
+    Some(format!(
+        "commit count: {} instructions each, {}.{:02} per tick",
+        cost / calls,
+        calls / ticks,
+        calls % ticks * 100 / ticks
+    ))
+}
+
 /// The call count `(7x)` at the end of a line of a callgrind tree.
 fn count_of(line: &str) -> Option<u64> {
     let (_, tail) = line.rsplit_once(" (")?;
@@ -532,6 +554,9 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
                     if let Some((cost, _)) = per_call(&tree, name) {
                         let _ = writeln!(head, "{label}: {} instructions per tick", cost / calls);
                     }
+                }
+                if let Some(line) = commit_line(&tree, calls) {
+                    let _ = writeln!(head, "{line}");
                 }
             }
             let _ = writeln!(head, "{}", flusher_line(&tree));
@@ -774,6 +799,25 @@ mod tests {
             "memory flusher: 14624832 instructions, 5991 wakes"
         );
         assert_eq!(flusher_line(""), "memory flusher: none");
+    }
+
+    #[test]
+    fn the_commit_line_reads_the_cost_of_one_count_and_the_counts_of_a_tick() {
+        // The shape of the count in `--tree=caller` of valgrind 3.22.
+        let tree = "\
+  1,300,000 ( 0.55%)  < /src/daemon.rs:<lg::daemon::Daemon>::commit_count (120x) [/lg]
+    700,000 ( 0.30%)  < /src/daemon.rs:<lg::daemon::Daemon>::commit_count (80x) [/lg]
+  2,000,000 ( 0.85%)  *  /src/runtime_state.rs:<littleguy_stores::runtime_state::Commits>::count [/lg]
+
+  1,900,000 ( 0.80%)  < /src/runtime_state.rs:<littleguy_stores::runtime_state::Commits>::count (200x) [/lg]
+  1,900,000 ( 0.80%)  *  /src/pragma.rs:<rusqlite::Connection>::pragma_query_value::<i64, <littleguy_stores::runtime_state::Commits>::count::{closure#1}> [/lg]
+";
+        assert_eq!(
+            commit_line(tree, 64).as_deref(),
+            Some("commit count: 10000 instructions each, 3.12 per tick")
+        );
+        assert_eq!(commit_line(tree, 0), None);
+        assert_eq!(commit_line("", 64), None);
     }
 
     #[test]

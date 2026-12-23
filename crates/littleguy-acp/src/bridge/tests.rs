@@ -1616,6 +1616,16 @@ mod load {
         }
     }
 
+    fn joined(joined: bool) -> Response {
+        Response::EditorThread { joined }
+    }
+
+    fn asks(session: &str) -> Request {
+        Request::EditorThread {
+            session: session.to_owned(),
+        }
+    }
+
     fn turn(from: Speaker, text: &str) -> Turn {
         Turn {
             from,
@@ -1751,26 +1761,96 @@ mod load {
 
     #[tokio::test]
     async fn a_thread_of_an_ended_conversation_says_to_start_a_new_one() {
-        let script = Script::default().call(listing(Some(10)));
+        let script = Script::default()
+            .call(listing(Some(10)))
+            .call(joined(false));
         let mut editor = start_on(Bridge::new(script.clone()).loading());
         initialized(&mut editor).await;
         let (loaded, before) = load(&mut editor, "lg-conversation-9-x").await;
         assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
+        assert!(ENDED_THREAD.contains("`lg history`"));
         assert_eq!(before, Vec::<Value>::new());
-        assert_eq!(script.seen(), vec![Request::Conversations]);
+        assert_eq!(
+            script.seen(),
+            vec![Request::Conversations, asks("lg-conversation-9-x")]
+        );
         let id = editor.prompt("lg-conversation-9-x", "hi").await;
         let (done, _) = editor.until(id).await;
         assert!(done.get("error").is_some(), "an ended thread stays closed");
     }
 
     #[tokio::test]
-    async fn a_thread_that_names_no_conversation_asks_nothing() {
-        let script = Script::default();
+    async fn a_thread_with_no_conversation_and_no_message_cannot_reopen() {
+        let script = Script::default().call(listing(Some(9))).call(joined(false));
         let mut editor = start_on(Bridge::new(script.clone()).loading());
         initialized(&mut editor).await;
         let (loaded, _) = load(&mut editor, "18f3a2b-77-0").await;
         assert_eq!(loaded["error"]["message"], UNKNOWN_THREAD, "{loaded}");
-        assert_eq!(script.seen(), Vec::new());
+        assert!(UNKNOWN_THREAD.contains("`lg history`"));
+        assert_eq!(
+            script.seen(),
+            vec![Request::Conversations, asks("18f3a2b-77-0")]
+        );
+    }
+
+    /// A thread that ran `/new` itself keeps the id of the conversation
+    /// before (issue #516). A thread from before the first turn names none
+    /// (issue #517). Each one reopens by its message in the conversation
+    /// that goes on.
+    #[tokio::test]
+    async fn a_thread_with_a_message_in_the_live_conversation_reopens() {
+        for session in ["lg-conversation-3-x", "18f3a2b-77-0"] {
+            let script = Script::default()
+                .call(listing(Some(9)))
+                .call(joined(true))
+                .call(Response::History {
+                    turns: vec![turn(Speaker::Person, "b")],
+                })
+                .call(listing(Some(9)))
+                .call(joined(true));
+            let mut editor = start_on(Bridge::new(script.clone()).loading());
+            initialized(&mut editor).await;
+            let (loaded, before) = load(&mut editor, session).await;
+            assert!(loaded.get("error").is_none(), "{loaded}");
+            assert_eq!(
+                updates(&before),
+                vec![(String::from("user_message_chunk"), String::from("b"))]
+            );
+            assert_eq!(script.seen()[1], asks(session));
+        }
+    }
+
+    /// A `/new` between the reads ends the load of such a thread too, also
+    /// when the thread has a message in the newest conversation.
+    #[tokio::test]
+    async fn a_new_conversation_during_the_load_ends_a_joined_thread() {
+        let script = Script::default()
+            .call(listing(Some(9)))
+            .call(joined(true))
+            .call(Response::History { turns: Vec::new() })
+            .call(listing(Some(10)))
+            .call(joined(true));
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, before) = load(&mut editor, "lg-conversation-3-x").await;
+        assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
+        assert_eq!(before, Vec::<Value>::new());
+    }
+
+    /// An `lg serve` from before the request decides by the id alone.
+    #[tokio::test]
+    async fn an_older_assistant_decides_by_the_id_of_the_thread() {
+        let script = Script::default()
+            .call(listing(Some(9)))
+            .call(Response::Error {
+                message: String::from(
+                    "the request is not valid: unknown variant `editor_thread`, expected one of",
+                ),
+            });
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, _) = load(&mut editor, "lg-conversation-3-x").await;
+        assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
     }
 
     #[tokio::test]
@@ -1805,7 +1885,8 @@ mod load {
             .call(Response::History {
                 turns: vec![turn(Speaker::Person, "the new one")],
             })
-            .call(listing(Some(10)));
+            .call(listing(Some(10)))
+            .call(joined(false));
         let mut editor = start_on(Bridge::new(script.clone()).loading());
         initialized(&mut editor).await;
         let (loaded, before) = load(&mut editor, "lg-conversation-9-x").await;
@@ -1816,7 +1897,8 @@ mod load {
             vec![
                 Request::Conversations,
                 Request::History,
-                Request::Conversations
+                Request::Conversations,
+                asks("lg-conversation-9-x"),
             ]
         );
     }
@@ -1844,16 +1926,18 @@ mod load {
         );
         // A purge with a conversation that ended in the listing is no open
         // start: the thread of an older id ended.
-        let script = Script::default().call(Response::Conversations {
-            entries: vec![
-                ConversationEntry { id: 40, live: true },
-                ConversationEntry {
-                    id: 20,
-                    live: false,
-                },
-            ],
-            partial: true,
-        });
+        let script = Script::default()
+            .call(Response::Conversations {
+                entries: vec![
+                    ConversationEntry { id: 40, live: true },
+                    ConversationEntry {
+                        id: 20,
+                        live: false,
+                    },
+                ],
+                partial: true,
+            })
+            .call(joined(false));
         let mut editor = start_on(Bridge::new(script).loading());
         initialized(&mut editor).await;
         let (loaded, _) = load(&mut editor, "lg-conversation-9-x").await;

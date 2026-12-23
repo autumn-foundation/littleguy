@@ -429,6 +429,14 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Seen => (String::from("marked as seen"), true),
         Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
         Response::Answered => (String::from("the editor answer is in"), true),
+        Response::EditorThread { joined: true } => (
+            String::from("the thread is in the conversation that goes on"),
+            true,
+        ),
+        Response::EditorThread { joined: false } => (
+            String::from("the thread has no message in the conversation that goes on"),
+            true,
+        ),
         Response::Stopped { stopped: true } => (String::from("the op stops"), true),
         Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
         Response::Conversations {
@@ -445,7 +453,9 @@ pub fn render(response: &Response) -> (String, bool) {
             answered,
         } => (render_plans(goals, ideas, answered), true),
         Response::SqlProfile { profile } => (render_sql(profile), true),
-        Response::Spend { models, .. } => (render_spend(models), true),
+        Response::Spend {
+            models, partial, ..
+        } => (render_spend(models, *partial), true),
         Response::Ahead {
             now_ms,
             hours,
@@ -1183,6 +1193,20 @@ fn render_lately(
     lines.join("\n")
 }
 
+/// The regular noun `one` for `count` things: `call` for 1, else `calls`.
+fn noun(count: u64, one: &str) -> String {
+    if count == 1 {
+        one.to_owned()
+    } else {
+        format!("{one}s")
+    }
+}
+
+/// `count` with its noun, such as `1 call` or `2 calls`.
+fn counted(count: u64, one: &str) -> String {
+    format!("{count} {}", noun(count, one))
+}
+
 /// The diary (ADR `the-owner-reads-the-diary`): one line for each day,
 /// today first, with a bar of up to ten blocks for its share of the
 /// busiest day.
@@ -1191,12 +1215,13 @@ fn render_diary(zone: &str, partial: bool, days: &[littleguy_core::diary::Day]) 
     for day in days {
         let blocks = usize::try_from(day.bar.div_ceil(10)).unwrap_or(10);
         lines.push(format!(
-            "{}  {:<10} {:>4} calls  {:>9}  {} ticks, {} with a model call",
+            "{}  {:<10} {:>4} {:<5}  {:>11}  {}, {} with a model call",
             day.label,
             "#".repeat(blocks),
             day.calls,
+            noun(day.calls, "call"),
             day.cost(),
-            day.ticks,
+            counted(day.ticks, "tick"),
             day.spent_ticks()
         ));
     }
@@ -1526,43 +1551,42 @@ fn render_ahead(
     lines.join("\n")
 }
 
-/// One line per goal and per idea, with its number.
-/// The SQL profile as lines: the slowest statements by total time, each
-/// with its runs and the flags of its plan (ADR sql-profiling).
 /// One line for each model, then the total. A cost with unpriced calls is
-/// a floor, so it carries a `+`.
-fn render_spend(models: &[crate::protocol::ModelSpend]) -> String {
-    if models.is_empty() {
-        return String::from("no model calls");
-    }
-    let dollars = |micros: u64, floor: bool| {
-        let cents = micros.div_ceil(10_000);
-        format!(
-            "${}.{:02}{}",
-            cents / 100,
-            cents % 100,
-            if floor { "+" } else { "" }
-        )
-    };
+/// a floor, so it carries a `+`. A `partial` window starts before the
+/// oldest call that the ledger keeps, and a last line says so.
+fn render_spend(models: &[crate::protocol::ModelSpend], partial: bool) -> String {
+    use littleguy_core::diary::dollars;
+
     let mut lines: Vec<String> = models
         .iter()
         .map(|row| {
             format!(
-                "{}: {} calls, {} in, {} out, {}",
+                "{}: {}, {} in, {} out, {}",
                 row.model,
-                row.calls,
+                counted(row.calls, "call"),
                 row.input_tokens,
                 row.output_tokens,
                 dollars(row.cost_usd_micros, row.unpriced_calls > 0)
             )
         })
         .collect();
-    let total: u64 = models.iter().map(|row| row.cost_usd_micros).sum();
-    let floor = models.iter().any(|row| row.unpriced_calls > 0);
-    lines.push(format!("total: {}", dollars(total, floor)));
+    if models.is_empty() {
+        lines.push(String::from("no model calls in this window"));
+    } else {
+        let total: u64 = models.iter().map(|row| row.cost_usd_micros).sum();
+        let floor = models.iter().any(|row| row.unpriced_calls > 0);
+        lines.push(format!("total: {}", dollars(total, floor)));
+    }
+    if partial {
+        lines.push(String::from(
+            "the ledger keeps the runs of [runs] keep_days only, so older calls may be gone",
+        ));
+    }
     lines.join("\n")
 }
 
+/// The SQL profile as lines: the slowest statements by total time, each
+/// with its runs and the flags of its plan (ADR sql-profiling).
 fn render_sql(profile: &littleguy_stores::sql_profile::Snapshot) -> String {
     use littleguy_stores::sql_profile::millis;
     let mut lines = vec![format!(
@@ -2145,12 +2169,14 @@ mod tests {
         let mut yesterday = Day::new(String::from("Wed 2026-12-09"), 0, 1);
         yesterday.calls = 1;
         yesterday.cost_usd_micros = 1;
+        yesterday.ticks = 1;
+        yesterday.quiet_ticks = 1;
         yesterday.bar = 1;
         assert_eq!(
             render_diary("UTC", true, &[today, yesterday]),
             "days in UTC, today first\n\
-             Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
-             Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
+             Thu 2026-12-10  ##########   12 calls      $0.042+  24 ticks, 4 with a model call\n\
+             Wed 2026-12-09  #             1 call     $0.000001  1 tick, 0 with a model call\n\
              the tick log keeps its newest rows only, so older ticks are gone"
         );
     }
@@ -2566,7 +2592,7 @@ mod tests {
 
     #[test]
     fn the_spend_lists_each_model_and_a_total() {
-        assert_eq!(render_spend(&[]), "no model calls");
+        assert_eq!(render_spend(&[], false), "no model calls in this window");
         let row = |model: &str, cost, unpriced| crate::protocol::ModelSpend {
             model: model.to_owned(),
             calls: 3,
@@ -2576,15 +2602,28 @@ mod tests {
             unpriced_calls: unpriced,
         };
         assert_eq!(
-            render_spend(&[row("sonnet", 1_234_567, 0), row("haiku", 5_000, 0)]),
-            "sonnet: 3 calls, 900 in, 120 out, $1.24\n\
-             haiku: 3 calls, 900 in, 120 out, $0.01\n\
-             total: $1.24"
+            render_spend(
+                &[row("sonnet", 1_234_567, 0), row("haiku", 5_000, 0)],
+                false
+            ),
+            "sonnet: 3 calls, 900 in, 120 out, $1.234567\n\
+             haiku: 3 calls, 900 in, 120 out, $0.005\n\
+             total: $1.239567"
         );
         // An unpriced call makes the cost a floor.
         assert_eq!(
-            render_spend(&[row("free", 0, 2)]),
+            render_spend(&[row("free", 0, 2)], false),
             "free: 3 calls, 900 in, 120 out, $0.00+\ntotal: $0.00+"
+        );
+        let one = crate::protocol::ModelSpend {
+            calls: 1,
+            ..row("one", 1, 0)
+        };
+        assert_eq!(
+            render_spend(&[one], true),
+            "one: 1 call, 900 in, 120 out, $0.000001\n\
+             total: $0.000001\n\
+             the ledger keeps the runs of [runs] keep_days only, so older calls may be gone"
         );
     }
 

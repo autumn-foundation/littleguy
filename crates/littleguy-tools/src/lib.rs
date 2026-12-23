@@ -71,6 +71,17 @@ pub trait FetchLog: Send + Sync + std::fmt::Debug {
     fn fetched(&self, host: &str, thin: Option<&'static str>);
 }
 
+/// Says how far the provider calls of a tool call may reach (ADR
+/// `calls-through-a-grant`).
+///
+/// The daemon knows which runs a person watches, and which tools the owner
+/// named for the other runs.
+#[cfg(any(feature = "api", feature = "google"))]
+pub trait Reaches: Send + Sync + std::fmt::Debug {
+    /// The reach of a call of `tool` in the run `run_id`.
+    fn reach(&self, run_id: &str, tool: &str) -> littleguy_core::grant_reach::Reach;
+}
+
 /// A tool failure that the model reads and can act on. It never retries.
 fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)

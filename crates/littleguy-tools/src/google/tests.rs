@@ -35,7 +35,11 @@ impl FakeGoogle {
 }
 
 impl GoogleApi for FakeGoogle {
-    fn send(&self, request: ApiRequest) -> BoxFuture<'_, Result<ApiResponse, AgentError>> {
+    fn send_with(
+        &self,
+        request: ApiRequest,
+        _reach: Reach,
+    ) -> BoxFuture<'_, Result<ApiResponse, AgentError>> {
         let key = (request.method.to_owned(), request.endpoint.clone());
         self.seen.lock().unwrap().push(request);
         if *self.disconnected.lock().unwrap() {
@@ -57,13 +61,23 @@ impl GoogleApi for FakeGoogle {
     }
 }
 
+/// Each test of the calls has a run that may write.
+#[derive(Debug)]
+struct Full;
+
+impl Reaches for Full {
+    fn reach(&self, _run_id: &str, _tool: &str) -> Reach {
+        Reach::Full
+    }
+}
+
 fn ctx() -> ToolContext {
     ToolContext::new(RunId::new("run-1"), String::from("call-1"))
 }
 
 fn tools(fake: &Arc<FakeGoogle>) -> Vec<Arc<dyn Tool>> {
     let api: Arc<dyn GoogleApi> = Arc::clone(fake) as Arc<dyn GoogleApi>;
-    google_tools(&api, true, true)
+    google_tools(&api, &(Arc::new(Full) as Arc<dyn Reaches>), true, true)
 }
 
 async fn run(fake: &Arc<FakeGoogle>, name: &str, input: Value) -> Result<Value, AgentError> {
@@ -118,8 +132,14 @@ fn the_tools_carry_their_effects_and_labels() {
         assert_eq!(tool.input_schema()["type"], "object");
     }
     let api: Arc<dyn GoogleApi> = fake;
-    assert_eq!(google_tools(&api, true, false).len(), 4);
-    assert_eq!(google_tools(&api, false, true).len(), 3);
+    assert_eq!(
+        google_tools(&api, &(Arc::new(Full) as Arc<dyn Reaches>), true, false).len(),
+        4
+    );
+    assert_eq!(
+        google_tools(&api, &(Arc::new(Full) as Arc<dyn Reaches>), false, true).len(),
+        3
+    );
     assert!(format!("{:?}", all[0]).contains("MailSearch"));
 }
 

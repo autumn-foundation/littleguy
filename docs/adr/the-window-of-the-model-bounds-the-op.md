@@ -68,7 +68,11 @@ littleguy today:
   - For `openrouter`, from the `context_length` of the model in the
     model list of OpenRouter. The daemon reads the list once and keeps
     it in the data folder for a day. A `~` alias reads the window of the
-    model that it names in the list.
+    model that it names in the list. With a base URL, the daemon reads
+    `<base URL>/models` first, with the key. A relay may serve the model
+    calls only, as zerg does. So when that server has no list with
+    windows, the daemon reads the list of OpenRouter itself, with no key
+    (issue #522).
   - For `claude`, from a table in `littleguy-models` of the windows that
     Anthropic publishes. A model not in the table has no known window.
   - For `openai` and `offline`, only the key gives a window.

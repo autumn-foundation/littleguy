@@ -14,6 +14,7 @@ use autumn_harvest_agent::reversibility::{
 };
 use autumn_harvest_agent::{AgentError, ErrorKind, ToolContext};
 use littleguy_core::discard_undo::{self, Answer, Step};
+use littleguy_core::grant_reach::Reach;
 use serde_json::{Value, json};
 
 use super::{ApiRequest, CALENDAR, GMAIL, GoogleTool, Kind, gmail_id, refuse};
@@ -62,16 +63,17 @@ impl GoogleTool {
         input: Value,
         ctx: &ToolContext,
     ) -> Result<Executed, AgentError> {
+        let reach = self.reach(ctx);
         let (answer, made, target, version) = match self.kind {
             Kind::MailDraft => {
-                let (answer, saved) = self.draft(&input).await?;
+                let (answer, saved) = self.draft(reach, &input).await?;
                 (answer, saved, DRAFT, "/message/id")
             }
             Kind::CalendarCreate => {
-                let (answer, created) = self.create(&input, false).await?;
+                let (answer, created) = self.create(reach, &input, false).await?;
                 (answer, created, EVENT, "/etag")
             }
-            _ => return self.run(&input).await.map(Executed::new),
+            _ => return self.run(reach, &input).await.map(Executed::new),
         };
         let id = made["id"].as_str().unwrap_or_default();
         let fits = if target == DRAFT {
@@ -96,7 +98,11 @@ impl GoogleTool {
     }
 
     /// The undo of the write that `token` names.
-    pub(super) async fn undo(&self, token: &UndoToken) -> Result<CompensationStatus, AgentError> {
+    pub(super) async fn undo(
+        &self,
+        reach: Reach,
+        token: &UndoToken,
+    ) -> Result<CompensationStatus, AgentError> {
         let target = token.target().as_str();
         let found = match self.kind {
             Kind::MailDraft => target
@@ -119,7 +125,7 @@ impl GoogleTool {
         } else {
             ApiRequest::new("GET", endpoint.clone())
         };
-        let now = match self.ask(read).await? {
+        let now = match self.ask(reach, read).await? {
             Read::Found(now) => now,
             Read::Ends(status) => return Ok(status),
         };
@@ -137,7 +143,7 @@ impl GoogleTool {
                 if self.kind == Kind::CalendarCreate {
                     delete = delete.param("sendUpdates", "none");
                 }
-                Ok(match self.ask(delete).await? {
+                Ok(match self.ask(reach, delete).await? {
                     Read::Found(_) => CompensationStatus::Restored,
                     Read::Ends(status) => status,
                 })
@@ -146,9 +152,9 @@ impl GoogleTool {
     }
 
     /// Sends one call of an undo, and sorts its answer.
-    async fn ask(&self, request: ApiRequest) -> Result<Read, AgentError> {
+    async fn ask(&self, reach: Reach, request: ApiRequest) -> Result<Read, AgentError> {
         let what = format!("{} {}", request.method, request.endpoint);
-        let response = match self.api.send(request).await {
+        let response = match self.api.send_with(request, reach).await {
             Ok(response) => response,
             Err(error) if error.kind() == ErrorKind::AuthorizationRequired => {
                 return Ok(Read::Ends(CompensationStatus::NeedsAuthorization));

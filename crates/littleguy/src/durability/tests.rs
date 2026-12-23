@@ -1196,7 +1196,13 @@ async fn the_oauth_connections_come_back_from_the_replica() {
                 params: Vec::new(),
                 body: None,
             };
-            assert_eq!(api.send(request).await.unwrap().status, 200);
+            assert_eq!(
+                api.send_with(request, littleguy_core::grant_reach::Reach::Full)
+                    .await
+                    .unwrap()
+                    .status,
+                200
+            );
         }
         for url in [&mail, &calendar] {
             let sent = fake.requests_to(url);

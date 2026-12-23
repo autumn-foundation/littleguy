@@ -23,9 +23,10 @@ use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
+use littleguy_core::grant_reach::Reach;
 use serde_json::{Map, Value, json};
 
-use crate::{clip, refuse, text_field};
+use crate::{Reaches, clip, refuse, text_field};
 
 /// The name of the tool that reads.
 pub const GET_TOOL: &str = "api_get";
@@ -96,13 +97,27 @@ pub struct ApiAnswer {
 
 /// Sends calls to providers with the credentials of the owner.
 pub trait ProviderApi: Send + Sync + fmt::Debug {
-    /// Sends `call`.
+    /// Sends `call`. With [`Reach::Read`], San Mateo refuses a write.
     ///
     /// # Errors
     ///
     /// Returns a tool error when the integration has no connection, or the
     /// call does not reach the provider.
-    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>>;
+    fn send_with(
+        &self,
+        call: ApiCall,
+        reach: Reach,
+    ) -> BoxFuture<'_, Result<ApiAnswer, AgentError>>;
+
+    /// Sends `call` with [`Reach::Full`], for a caller with a write rule of
+    /// its own, such as the project tools.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::send_with`].
+    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+        self.send_with(call, Reach::Full)
+    }
 }
 
 /// The reason that a call to `name` waits for a person, or `None`.
@@ -111,7 +126,8 @@ pub fn approval_reason(name: &str) -> Option<&'static str> {
     (name == SEND_TOOL).then_some(SEND_REASON)
 }
 
-/// `api_get` and `api_send` on `api`, for `integrations`.
+/// `api_get` and `api_send` on `api`, for `integrations`. `reaches` says
+/// how far each call may reach.
 ///
 /// An answer keeps at most `max_chars` characters, or all of them when the
 /// owner sets no bound. A second call would repeat the request, so an
@@ -119,6 +135,7 @@ pub fn approval_reason(name: &str) -> Option<&'static str> {
 #[must_use]
 pub fn api_tools(
     api: &Arc<dyn ProviderApi>,
+    reaches: &Arc<dyn Reaches>,
     integrations: &[ApiIntegration],
     max_chars: Option<usize>,
 ) -> Vec<Arc<dyn Tool>> {
@@ -141,6 +158,7 @@ pub fn api_tools(
             Arc::new(ApiTool {
                 kind,
                 api: Arc::clone(api),
+                reaches: Arc::clone(reaches),
                 keys: keys.clone(),
                 description: kind.description(&list),
                 labels,
@@ -194,6 +212,7 @@ impl Kind {
 pub struct ApiTool {
     kind: Kind,
     api: Arc<dyn ProviderApi>,
+    reaches: Arc<dyn Reaches>,
     keys: Vec<String>,
     description: String,
     labels: Vec<String>,
@@ -450,11 +469,12 @@ impl Tool for ApiTool {
     fn execute<'a>(
         &'a self,
         input: Value,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
         Box::pin(async move {
             let call = self.call_of(&input)?;
-            let answer = self.api.send(call).await?;
+            let reach = self.reaches.reach(ctx.run_id.as_str(), self.name());
+            let answer = self.api.send_with(call, reach).await?;
             Ok(reading(&answer, self.max_chars))
         })
     }

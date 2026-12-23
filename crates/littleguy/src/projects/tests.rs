@@ -36,7 +36,11 @@ impl Remote {
 }
 
 impl ProviderApi for Remote {
-    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+    fn send_with(
+        &self,
+        call: ApiCall,
+        _reach: littleguy_core::grant_reach::Reach,
+    ) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
         // A page past the first has its own script entry, `<path>?page=N`.
         let paged = call
             .params
@@ -157,6 +161,7 @@ pub fn rig_with(
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: format!("file://{}", temp.path().join("proxy").display()),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
@@ -866,6 +871,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: Vec::new(),
     };
@@ -887,6 +893,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
             mutants: littleguy_core::MutantsConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example.com/git"),
+            git_token_env: String::from("ZERG_MCP_TOKEN"),
             tools: littleguy_core::ProjectTools::Typed,
             projects: Vec::new(),
         },
@@ -981,6 +988,7 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
@@ -1095,6 +1103,7 @@ fn the_shell_mode_hides_the_typed_file_tools() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools,
         projects: Vec::new(),
     };

@@ -148,15 +148,19 @@ pub const fn share(part: u64, whole: u64) -> u64 {
     // mirror-end share
 }
 
-/// `micros` as dollars for the owner, rounded up to the cent, with a `+`
-/// when the sum is a `floor`.
+/// `micros` as dollars for the owner, exact, with two decimals at least
+/// and a `+` when the sum is a `floor`.
+///
+/// It never rounds. Rows that each round to the cent do not add up to a
+/// total that rounds on its own (issue #522).
 #[must_use]
 pub fn dollars(micros: u64, floor: bool) -> String {
-    let cents = micros.div_ceil(10_000);
+    let part = format!("{:06}", micros % 1_000_000);
+    let (cents, rest) = part.split_at(2);
     format!(
-        "${}.{:02}{}",
-        cents / 100,
-        cents % 100,
+        "${}.{cents}{}{}",
+        micros / 1_000_000,
+        rest.trim_end_matches('0'),
         if floor { "+" } else { "" }
     )
 }
@@ -265,7 +269,7 @@ mod tests {
         // The bar measures cost when any day has a price.
         assert_eq!((wed.bar, mon.bar, tue.bar), (100, 50, 0));
         assert_eq!(tue.cost(), "$0.00+");
-        assert_eq!(wed.cost(), "$0.01");
+        assert_eq!(wed.cost(), "$0.008");
     }
 
     #[test]
@@ -286,10 +290,14 @@ mod tests {
     }
 
     #[test]
-    fn dollars_round_up_to_the_cent() {
+    fn dollars_are_exact_with_two_decimals_at_least() {
         assert_eq!(dollars(0, false), "$0.00");
-        assert_eq!(dollars(1, false), "$0.01");
-        assert_eq!(dollars(1_234_567, true), "$1.24+");
+        assert_eq!(dollars(1, false), "$0.000001");
+        assert_eq!(dollars(12_238, false), "$0.012238");
+        assert_eq!(dollars(1_234_567, true), "$1.234567+");
+        assert_eq!(dollars(500_000, false), "$0.50");
+        assert_eq!(dollars(12_000_000, false), "$12.00");
+        assert_eq!(dollars(1_250_000, true), "$1.25+");
     }
 
     #[test]
@@ -298,7 +306,23 @@ mod tests {
         assert_eq!(add(u64::MAX - 1, 5), u64::MAX);
     }
 
+    /// The micros that the owner reads in `text`.
+    fn micros(text: &str) -> u64 {
+        let (whole, part) = text.trim_start_matches('$').split_once('.').unwrap();
+        whole.parse::<u64>().unwrap() * 1_000_000 + format!("{part:0<6}").parse::<u64>().unwrap()
+    }
+
     proptest! {
+        /// Rows that the owner adds up give the total that they read
+        /// (issue #522).
+        #[test]
+        fn the_shown_rows_add_up_to_the_shown_total(
+            rows in proptest::collection::vec(0..1_000_000_000_u64, 0..8),
+        ) {
+            let shown: u64 = rows.iter().map(|&row| micros(&dollars(row, false))).sum();
+            prop_assert_eq!(shown, micros(&dollars(rows.iter().sum(), false)));
+        }
+
         #[test]
         fn a_share_stays_in_bounds(part: u64, whole: u64) {
             let r = share(part, whole);

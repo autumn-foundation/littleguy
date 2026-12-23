@@ -4,6 +4,8 @@
 
 Accepted, 2026-11-08. Amended 2026-12-03: on a fleet, the data lives in
 the tenant database ([ADR 0052](0052-san-mateo-in-the-tenant-database.md)).
+Amended 2026-12-23: San Mateo parses the `[san_mateo]` table and applies
+its integrations ([ADR the-shared-san-mateo-table](the-shared-san-mateo-table.md)).
 
 ## Context
 

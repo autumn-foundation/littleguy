@@ -181,8 +181,8 @@ pub(super) struct Kit {
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
     pub(super) live: Arc<super::live::Live>,
-    /// Whether the wake plan armed a brief. The brief delivery reads it.
-    pub(super) brief_armed: Arc<std::sync::atomic::AtomicBool>,
+    /// The kind of the armed wake. The delivery of the assistant reads it.
+    pub(super) armed_kind: Arc<crate::wake::ArmedKind>,
     /// What the wake tools share with the daemon.
     #[cfg(feature = "followups")]
     pub(super) wake_links: crate::plans::WakeLinks,
@@ -737,9 +737,9 @@ impl Kit {
             tracing::warn!("the project tools are off: San Mateo did not start");
             return None;
         };
-        let remote = config.san_mateo.as_ref()?.remote.as_ref()?;
-        let Some(token) = self.keys.get(&remote.bearer_env) else {
-            tracing::warn!(var = %remote.bearer_env, "the project tools are off: the token is unset");
+        config.san_mateo.as_ref()?.remote.as_ref()?;
+        let Some(token) = self.keys.get(&section.git_token_env) else {
+            tracing::warn!(var = %section.git_token_env, "the project tools are off: the token is unset");
             return None;
         };
         self.set_projects_dir(config);
@@ -933,12 +933,18 @@ impl Kit {
         crate::guard::Always,
     ) {
         type Tools = Vec<Arc<dyn autumn_harvest_agent::Tool>>;
+        #[cfg(any(feature = "google", feature = "api"))]
+        let reaches: Arc<dyn littleguy_tools::Reaches> = Arc::new(crate::ticks::CallReach {
+            watched: Arc::clone(&self.presence.watched),
+            grants: config.permissions.clone(),
+        });
         #[cfg(feature = "google")]
-        let google = crate::tools::google_tools(config.google.as_ref(), self.google.clone());
+        let google =
+            crate::tools::google_tools(config.google.as_ref(), self.google.clone(), &reaches);
         #[cfg(not(feature = "google"))]
         let google: Tools = Vec::new();
         #[cfg(feature = "api")]
-        let api = crate::tools::api_tools(config.api.as_ref(), self.api.as_ref());
+        let api = crate::tools::api_tools(config.api.as_ref(), self.api.as_ref(), &reaches);
         #[cfg(not(feature = "api"))]
         let api: Tools = Vec::new();
         #[cfg(feature = "camel")]
@@ -1064,7 +1070,7 @@ impl Kit {
         let wake = Wake::new(
             config.brief.as_ref(),
             config.heartbeat.as_ref(),
-            Arc::clone(&self.brief_armed),
+            Arc::clone(&self.armed_kind),
             Timestamp::now(),
         )?;
         let runtime =
@@ -1100,13 +1106,19 @@ impl Kit {
                     settings,
                     Arc::clone(stores),
                     Arc::clone(chats),
-                    Arc::clone(&self.brief_armed),
                 ))
             });
         let approvals = stores.clone().filter(|_| asks);
         // The engine sends a notice for each call that waits, and the
         // delivery keeps it.
-        let delivery = crate::notices::Notices::new(brief, approvals.clone());
+        let delivery = crate::notices::Notices::new(brief, approvals.clone())
+            .armed_by(Arc::clone(&self.armed_kind));
+        #[cfg(feature = "heartbeat-chat")]
+        let delivery = delivery.with_heartbeat(crate::heartbeat_chat::HeartbeatChat::of(
+            config,
+            stores.as_ref(),
+            chats,
+        ));
         let calls = stores
             .clone()
             .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
@@ -1114,7 +1126,7 @@ impl Kit {
             .is_some()
             .then(|| self.guard(config, flow, runtime, always));
         let approver = config.approvals.approver.clone();
-        warn_unreachable(approver.as_ref(), &self.services);
+        warn_unreachable(config, &self.services);
         refuse_left_out(config)?;
         #[cfg(any(feature = "heartbeat", feature = "reflection"))]
         let precheck = self.precheck(config, stores.as_ref());
@@ -1263,25 +1275,32 @@ fn arm_gate(
     (gate, listed)
 }
 
-/// Whether a tool of `config` can ask for a connect: a local San Mateo
-/// with the API tools or the Google tools. The remote mode keeps one
+/// Whether a tool of `config` can ask for a connect: a local San Mateo, or
+/// a remote with a grant, with the API tools, the Google tools or the
+/// project tools. With `bearer_env`, San Mateo in memory keeps one
 /// connection for each integration, so no tool asks there.
 fn can_ask_for_a_connect(config: &Config) -> bool {
-    let local = config
-        .san_mateo
-        .as_ref()
-        .is_some_and(|section| section.remote.is_none());
-    local && (config.api.is_some() || config.google.is_some())
+    let grants = config.san_mateo.as_ref().is_some_and(|section| {
+        section
+            .remote
+            .as_ref()
+            .is_none_or(littleguy_core::RemoteSanMateo::is_grant)
+    });
+    grants && (config.api.is_some() || config.google.is_some() || config.projects.is_some())
 }
 
-/// Whether a load of `config` opens the memory store. The brief keeps its
-/// sent reports there, and the guard keeps its calls that wait, when `asks`.
+/// Whether a load of `config` opens the memory store. The brief and a
+/// heartbeat that writes to a chat keep their sent reports there, and the guard keeps its calls that wait, when `asks`.
 /// The tick rule counts the calls of named tools there too. So each opens
 /// the store even when memory is off.
 fn needs_stores(config: &Config, asks: bool) -> bool {
     config.memory.enabled
         || config.gate.is_some()
         || config.brief.is_some()
+        || config
+            .heartbeat
+            .as_ref()
+            .is_some_and(|beat| beat.deliver.chat().is_some())
         || asks
         || config.tools.plans
         || !config.permissions.caps.is_empty()

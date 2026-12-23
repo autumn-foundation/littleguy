@@ -6,14 +6,15 @@
 //! tool policy also cannot tell a tick from an op, because `RunInfo` does
 //! not say that a run is unattended.
 //!
-//! So with `[tools] tick_writes = "workspace"`, the daemon lets the engine
+//! So with a grant of `[permissions]`, the daemon lets the engine
 //! run each tick with actions, and [`TickRuns`] narrows it again. The daemon
 //! names the run of each op of a person in [`Attended`] before the op
 //! runs. Every other run is a tick to the policy. A tick may read, keep its
 //! own notes (`Internal`), and call a `Write` tool that uses the workspace.
 //! The policy refuses each other call, save the tools that the owner names
-//! in `[tools.tick_calls]`. Each of those runs on a tick up to its cap of
-//! calls in a day ([`TickCalls`], ADR `a-tick-calls-named-tools`).
+//! in `[permissions] tools` (ADR `one-permission-model`). A tool with a cap
+//! in `[permissions.caps]` runs on a tick up to that many calls in a day
+//! ([`TickCalls`], ADR `a-tick-calls-named-tools`).
 //!
 //! An error goes the safe way. A run that the daemon did not name, such as
 //! an op that was in flight at a restart, gets the rules of a tick. It never
@@ -190,7 +191,7 @@ pub struct CallReach {
 /// The tools whose each call waits for the owner. A run that no person
 /// watches writes through one only after the owner approved that call.
 #[cfg(any(feature = "api", feature = "google"))]
-const ALWAYS_ASK: [&str; 2] = ["api_send", "mail_send"];
+const ALWAYS_ASK: [&str; 3] = ["api_send", "mail_send", "calendar_invite"];
 
 #[cfg(any(feature = "api", feature = "google"))]
 impl littleguy_tools::Reaches for CallReach {

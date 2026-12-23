@@ -348,6 +348,33 @@ fn unlinked(input: &Value, scopes: littleguy_stores::aletheia::Recall) -> Result
     }))
 }
 
+/// The `thread` view that `input` asks for, in `scopes`.
+fn thread(input: &Value, scopes: littleguy_stores::aletheia::Recall) -> Result<View, AgentError> {
+    Ok(View::Thread(Thread {
+        scopes,
+        topic: words(input, "topic", "the topic to follow")?,
+        depth: count(
+            input,
+            "depth",
+            (
+                thread_limits::MIN_DEPTH,
+                thread_limits::MAX_DEPTH,
+                thread_limits::DEFAULT_DEPTH,
+            ),
+        )?,
+        threshold: score(
+            input,
+            "threshold",
+            (
+                thread_limits::MIN_THRESHOLD,
+                thread_limits::MAX_THRESHOLD,
+                thread_limits::DEFAULT_THRESHOLD,
+            ),
+        )?,
+        limit: count(input, "limit", (1, MAX_ROWS, DEFAULT_ROWS))?,
+    }))
+}
+
 /// The view that `input` asks for, in the memory of `scope`, at `now_ms`.
 ///
 /// # Errors
@@ -358,29 +385,7 @@ pub fn parse(input: &Value, scope: &MemoryScope, now_ms: i64) -> Result<View, Ag
     let scopes = crate::recall::scopes(scope);
     let rows = (1, MAX_ROWS, DEFAULT_ROWS);
     match input["view"].as_str().unwrap_or_default() {
-        "thread" => Ok(View::Thread(Thread {
-            scopes,
-            topic: words(input, "topic", "the topic to follow")?,
-            depth: count(
-                input,
-                "depth",
-                (
-                    thread_limits::MIN_DEPTH,
-                    thread_limits::MAX_DEPTH,
-                    thread_limits::DEFAULT_DEPTH,
-                ),
-            )?,
-            threshold: score(
-                input,
-                "threshold",
-                (
-                    thread_limits::MIN_THRESHOLD,
-                    thread_limits::MAX_THRESHOLD,
-                    thread_limits::DEFAULT_THRESHOLD,
-                ),
-            )?,
-            limit: count(input, "limit", rows)?,
-        })),
+        "thread" => thread(input, scopes),
         #[cfg(feature = "entity-graph")]
         "about" => Ok(View::About(About {
             scopes,

@@ -134,13 +134,13 @@ pub fn time_of(key: &str, text: &str, day: jiff::civil::Time) -> Result<i64, Age
             .map_err(|e| refuse(format!("`{key}`: {e}")))?;
         return Ok(at.as_millisecond());
     }
-    let now = if day == jiff::civil::Time::MAX {
-        ", or now"
+    let date = if day == jiff::civil::Time::MAX {
+        "a date such as 2026-03-01, or now"
     } else {
-        ""
+        "or a date such as 2026-03-01"
     };
     Err(refuse(format!(
-        "`{key}` must be a time such as 2026-03-01T09:00:00Z, a date such as 2026-03-01{now}"
+        "`{key}` must be a time such as 2026-03-01T09:00:00Z, {date}"
     )))
 }
 

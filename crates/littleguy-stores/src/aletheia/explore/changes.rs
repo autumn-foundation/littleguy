@@ -62,7 +62,7 @@ pub struct Changes {
 }
 
 /// The rows of one list, the newest change first.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed<T> {
     /// The rows, at most the limit.
     pub rows: Vec<T>,
@@ -328,21 +328,21 @@ fn cut<T>(mut list: Vec<T>, limit: usize) -> (Vec<T>, usize) {
 
 impl AletheiaStores {
     /// What changed in the memory from `since_ms` to `until_ms` of
-    /// `changes`.
+    /// `asked`.
     ///
     /// # Errors
     ///
     /// Returns a `Tool` error when the first time is not before the second,
     /// and an error when the store cannot read.
-    pub async fn changes(&self, changes: &Changes) -> Result<Diff, AgentError> {
-        let (since, until) = (changes.since_ms, changes.until_ms);
+    pub async fn changes(&self, asked: &Changes) -> Result<Diff, AgentError> {
+        let (since, until) = (asked.since_ms, asked.until_ms);
         if since >= until {
             return Err(refuse("`since` must be before `until`"));
         }
         let scopes: Vec<(RecallKind, String)> = KINDS
             .iter()
             .map(|kind| {
-                let scope = scope_of(*kind, &changes.scopes);
+                let scope = scope_of(*kind, &asked.scopes);
                 (*kind, scope.as_str().to_owned())
             })
             .collect();
@@ -355,14 +355,14 @@ impl AletheiaStores {
             .map_err(|e| agent(&e))?;
         let count = |fate: Fate| found.versions.iter().filter(|v| v.fate == fate).count();
         let sorted = sort(&found.versions);
-        let (added, more_added) = cut(sorted.added, changes.limit);
-        let (ended, more_ended) = cut(sorted.ended, changes.limit);
-        let (changed, more_changed) = cut(sorted.changed, changes.limit);
+        let (added, more_added) = cut(sorted.added, asked.limit);
+        let (ended, more_ended) = cut(sorted.ended, asked.limit);
+        let (changed, more_changed) = cut(sorted.changed, asked.limit);
         let (old, new): (Vec<u64>, Vec<u64>) = changed.iter().copied().unzip();
         let went = [ended.clone(), old].concat();
         let came = [added.clone(), new].concat();
-        let mut then = self.versions_at(&went, since, &changes.scopes).await?;
-        let mut later = self.versions_at(&came, until, &changes.scopes).await?;
+        let mut then = self.versions_at(&went, since, &asked.scopes).await?;
+        let mut later = self.versions_at(&came, until, &asked.scopes).await?;
         Ok(Diff {
             held_since: found.stayed + count(Fate::Went),
             held_until: found.stayed + count(Fate::Came),

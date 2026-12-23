@@ -59,8 +59,9 @@ pub const fn fate(
     // mirror-end fate
 }
 
-/// The words of the fact `entry`: its text and its outside tag, with no
-/// date and no episode list. Two versions with the same words say the same
+/// The text and the outside tag of the fact `entry`.
+///
+/// It leaves out the date and the episode list. Two versions with the same words say the same
 /// thing. The pass can date a fact again, or cite one more episode for it.
 #[must_use]
 pub fn words(entry: &str) -> String {

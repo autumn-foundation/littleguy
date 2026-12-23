@@ -421,7 +421,7 @@ async fn a_tool_that_the_owner_named_writes_on_a_tick_unless_it_always_asks() {
             let answer = bench.run(&WRITES, TICK, tool, input).await;
             assert_eq!(
                 answer.is_err(),
-                ["api_send", "mail_send"].contains(&tool),
+                ["api_send", "mail_send", "calendar_invite"].contains(&tool),
                 "{} {tool}",
                 bench.mode
             );

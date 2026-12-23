@@ -180,7 +180,8 @@
 //! outside the `quiet` hours of `timezone`. It checks the goals that are due
 //! and researches open ideas. A tick with nothing to do costs no model call.
 //! `deliver` says where a tick that has news speaks: `web`, the chat of the
-//! web pages, for now.
+//! web pages, or a chat user, such as `discord:123` or `slack:U123`. The
+//! web chat keeps the news in any case.
 //!
 //! `max_request_bytes` caps one model request, in bytes. With no value the
 //! engine cap of 2 MiB applies. Set it under the context window of the
@@ -547,8 +548,10 @@ pub enum ConfigError {
     /// The heartbeat prompt is empty.
     #[error("heartbeat.prompt must not be empty")]
     HeartbeatPrompt,
-    /// The heartbeat delivers somewhere that this build cannot.
-    #[error("heartbeat.deliver `{0}` is not known. Use \"web\"; Discord and Slack come later")]
+    /// The heartbeat delivers to something that is no chat user.
+    #[error(
+        "heartbeat.deliver `{0}` is not known. Use \"web\", \"discord:<id>\" or \"slack:<id>\""
+    )]
     HeartbeatDeliver(String),
     /// The page size of the fetch tool is zero.
     #[error("tools.fetch_max_chars must be at least 1")]
@@ -2207,11 +2210,25 @@ pub const DEFAULT_HEARTBEAT_PROMPT: &str = "This is a heartbeat: no one is here,
      exactly HEARTBEAT_OK.";
 
 /// Where a heartbeat that has news speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum HeartbeatDelivery {
     /// The chat of the web pages. The answer waits in the conversation.
     #[default]
     Web,
+    /// A direct message to this chat user, on Discord or Slack. The answer
+    /// waits in the web chat too (ADR `heartbeat-news-reaches-a-chat`).
+    Chat(SenderId),
+}
+
+impl HeartbeatDelivery {
+    /// The chat user that gets the news, if any.
+    #[must_use]
+    pub const fn chat(&self) -> Option<&SenderId> {
+        match self {
+            Self::Web => None,
+            Self::Chat(user) => Some(user),
+        }
+    }
 }
 
 /// A daily window, in minutes after midnight. It can wrap past midnight.
@@ -2253,7 +2270,10 @@ struct RawHeartbeat {
     timezone: Option<String>,
     /// Research open ideas when no goal is due.
     research: Option<bool>,
-    /// Where a tick with news speaks.
+    /// Where a tick with news speaks: `web`, or a chat user, such as
+    /// `discord:123` or `slack:U123`. The web chat keeps the news in any
+    /// case.
+    #[schemars(regex(pattern = r"^(web|(discord:)?[0-9]{1,20}|slack:[UW][A-Z0-9]{1,31})$"))]
     deliver: Option<String>,
     /// The instruction that starts each tick.
     prompt: Option<String>,
@@ -2317,7 +2337,9 @@ fn heartbeat(raw: RawHeartbeat, memory_timezone: &str) -> Result<HeartbeatConfig
     }
     let deliver = match raw.deliver.as_deref() {
         None | Some("web") => HeartbeatDelivery::Web,
-        Some(other) => return Err(ConfigError::HeartbeatDeliver(other.to_owned())),
+        Some(user) => HeartbeatDelivery::Chat(
+            chat_user(user).map_err(|_| ConfigError::HeartbeatDeliver(user.to_owned()))?,
+        ),
     };
     Ok(HeartbeatConfig {
         every_minutes,
@@ -6565,6 +6587,44 @@ mod tests {
                 .is_none()
         );
         assert!(DEFAULT_HEARTBEAT_PROMPT.contains("HEARTBEAT_OK"));
+    }
+
+    #[test]
+    fn the_heartbeat_can_deliver_to_a_chat_user() {
+        let parse = |deliver: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[heartbeat]\ndeliver = \"{deliver}\""
+            ))
+        };
+        for (deliver, user) in [
+            ("discord:42", "discord:42"),
+            ("42", "discord:42"),
+            ("slack:U012AB3CD", "slack:U012AB3CD"),
+        ] {
+            let beat = parse(deliver).unwrap().heartbeat.unwrap();
+            assert_eq!(
+                beat.deliver.chat().map(SenderId::as_str),
+                Some(user),
+                "{deliver}"
+            );
+        }
+        assert_eq!(
+            parse("web").unwrap().heartbeat.unwrap().deliver.chat(),
+            None
+        );
+        // A name with no user, or a user that does not fit its service,
+        // names each form that works.
+        for bad in ["discord", "slack:42", "mail:me", ""] {
+            let error = parse(bad).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::HeartbeatDeliver(_)),
+                "{bad}: {error}"
+            );
+            let text = error.to_string();
+            for form in ["\"web\"", "\"discord:<id>\"", "\"slack:<id>\""] {
+                assert!(text.contains(form), "{text}");
+            }
+        }
     }
 
     #[test]

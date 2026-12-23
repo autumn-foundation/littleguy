@@ -84,6 +84,7 @@ pub mod task_skill;
 pub mod tenant_name;
 pub mod tick_calls;
 pub mod tick_model;
+pub mod tick_target;
 #[cfg(feature = "pq-tls")]
 pub mod tls;
 pub mod tool_args;

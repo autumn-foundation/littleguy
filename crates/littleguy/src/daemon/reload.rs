@@ -181,8 +181,8 @@ pub(super) struct Kit {
     pub(super) watch_every: Duration,
     /// The readers of live answers. Every harness sends its text there.
     pub(super) live: Arc<super::live::Live>,
-    /// Whether the wake plan armed a brief. The brief delivery reads it.
-    pub(super) brief_armed: Arc<std::sync::atomic::AtomicBool>,
+    /// The kind of the armed wake. The delivery of the assistant reads it.
+    pub(super) armed_kind: Arc<crate::wake::ArmedKind>,
     /// What the wake tools share with the daemon.
     #[cfg(feature = "followups")]
     pub(super) wake_links: crate::plans::WakeLinks,
@@ -1064,7 +1064,7 @@ impl Kit {
         let wake = Wake::new(
             config.brief.as_ref(),
             config.heartbeat.as_ref(),
-            Arc::clone(&self.brief_armed),
+            Arc::clone(&self.armed_kind),
             Timestamp::now(),
         )?;
         let runtime =
@@ -1100,13 +1100,19 @@ impl Kit {
                     settings,
                     Arc::clone(stores),
                     Arc::clone(chats),
-                    Arc::clone(&self.brief_armed),
                 ))
             });
         let approvals = stores.clone().filter(|_| asks);
         // The engine sends a notice for each call that waits, and the
         // delivery keeps it.
-        let delivery = crate::notices::Notices::new(brief, approvals.clone());
+        let delivery = crate::notices::Notices::new(brief, approvals.clone())
+            .armed_by(Arc::clone(&self.armed_kind));
+        #[cfg(feature = "heartbeat-chat")]
+        let delivery = delivery.with_heartbeat(crate::heartbeat_chat::HeartbeatChat::of(
+            config,
+            stores.as_ref(),
+            chats,
+        ));
         let calls = stores
             .clone()
             .and_then(|log| crate::ticks::TickCalls::new(&config.permissions.caps, log));
@@ -1114,7 +1120,7 @@ impl Kit {
             .is_some()
             .then(|| self.guard(config, flow, runtime, always));
         let approver = config.approvals.approver.clone();
-        warn_unreachable(approver.as_ref(), &self.services);
+        warn_unreachable(config, &self.services);
         refuse_left_out(config)?;
         #[cfg(any(feature = "heartbeat", feature = "reflection"))]
         let precheck = self.precheck(config, stores.as_ref());
@@ -1274,14 +1280,18 @@ fn can_ask_for_a_connect(config: &Config) -> bool {
     local && (config.api.is_some() || config.google.is_some())
 }
 
-/// Whether a load of `config` opens the memory store. The brief keeps its
-/// sent reports there, and the guard keeps its calls that wait, when `asks`.
+/// Whether a load of `config` opens the memory store. The brief and a
+/// heartbeat that writes to a chat keep their sent reports there, and the guard keeps its calls that wait, when `asks`.
 /// The tick rule counts the calls of named tools there too. So each opens
 /// the store even when memory is off.
 fn needs_stores(config: &Config, asks: bool) -> bool {
     config.memory.enabled
         || config.gate.is_some()
         || config.brief.is_some()
+        || config
+            .heartbeat
+            .as_ref()
+            .is_some_and(|beat| beat.deliver.chat().is_some())
         || asks
         || config.tools.plans
         || !config.permissions.caps.is_empty()

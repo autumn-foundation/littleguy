@@ -134,6 +134,50 @@ async fn an_inexact_execute_tool_call_runs_nothing() {
     assert_eq!(sends.load(Ordering::SeqCst), 0);
 }
 
+/// An overlay that guides a catalog tool shows it in the tool list. The
+/// meta tools then name the call that works (issue #273).
+#[cfg(feature = "refine")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_meta_tools_send_the_model_to_a_guided_tool_by_its_own_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let sends = Arc::new(AtomicUsize::new(0));
+    let mut config = config();
+    config.refine = Some(littleguy_core::RefineConfig::default());
+    let mut daemon = open_with_send(dir.path(), &config, &sends);
+    let overlay = String::from(r#"{"tool_guidance": {"send": "Ask first."}}"#);
+    let stored = daemon
+        .handle_request(UID, Request::OverlayPut { overlay })
+        .await;
+    assert!(matches!(stored, Response::OverlayStored { version: 1 }));
+    daemon
+        .handle_request(
+            UID,
+            Request::OverlayActivate {
+                version: 1,
+                expected: None,
+            },
+        )
+        .await;
+    let described = daemon
+        .handle_request(UID, request("c-1", r#"use describe_tool {"name": "send"}"#))
+        .await;
+    let text = reply_text(&described);
+    assert!(text.contains("`send` is in your tool list"), "{text}");
+    let found = daemon
+        .handle_request(
+            UID,
+            request("c-2", r#"use discover_tools {"query": "send"}"#),
+        )
+        .await;
+    let text = reply_text(&found);
+    assert!(text.contains("own name"), "{text}");
+    assert!(!text.contains("Sends a message"), "{text}");
+    let direct = daemon
+        .handle_request(UID, request("c-3", "use send {}"))
+        .await;
+    assert_eq!(reply_text(&direct), "got: done");
+}
+
 /// The tools that the mirror of `stores` holds for the owner of `config`,
 /// once the load of the config has mirrored `want` of them, or after a
 /// second.

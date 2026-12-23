@@ -6,7 +6,8 @@ use autumn_harvest_agent::{
     TokenUsage, ToolContext,
 };
 use littleguy_core::catalog::{
-    DEFAULT_LIMIT, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, MAX_LIMIT, META_TOOLS, marked,
+    DEFAULT_LIMIT, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, IN_TOOL_LIST, MAX_LIMIT,
+    META_TOOLS, marked, noted,
 };
 use serde_json::{Value, json};
 
@@ -565,12 +566,7 @@ fn the_provider_never_sees_a_mark() {
 
 #[test]
 fn a_guided_catalog_tool_stays_in_the_tool_list() {
-    let mut engine = request(Vec::new());
-    for tool in &mut engine.tools {
-        if tool.name == "mail_send" {
-            tool.description = String::from("Never paste private notes.");
-        }
-    }
+    let engine = guided_request(Vec::new());
     let seen = shown(&engine, &catalog()).unwrap();
     assert!(names(&seen).contains(&"mail_send"));
     assert!(!names(&seen).contains(&"run_log"));
@@ -581,6 +577,145 @@ fn a_guided_catalog_tool_stays_in_the_tool_list() {
         json!({"name": "mail_send", "arguments": {}}),
     );
     assert_eq!(unwrapped(vec![part.clone()], &engine, &catalog()), [part]);
+}
+
+/// The request with the description of `mail_send` guided by an overlay.
+fn guided_request(messages: Vec<ChatMessage>) -> ChatRequest {
+    let mut engine = request(messages);
+    for tool in &mut engine.tools {
+        if tool.name == "mail_send" {
+            tool.description = String::from("Never paste private notes.");
+        }
+    }
+    engine
+}
+
+/// The answer of the meta tool `name` to `input`, past the lens on a
+/// request that guides `mail_send`.
+async fn guided_answer(name: &str, input: Value) -> Result<Value, AgentError> {
+    let catalog = catalog();
+    let engine = guided_request(Vec::new());
+    let mut parts = unwrapped(vec![call("c1", name, input)], &engine, &catalog);
+    let Some(ContentPart::ToolCall { id, arguments, .. }) = parts.pop() else {
+        panic!("a call");
+    };
+    meta(&catalog, name)
+        .execute(arguments, &ToolContext::new(RunId::new("r"), id))
+        .await
+}
+
+#[tokio::test]
+async fn describe_tool_sends_the_model_to_a_guided_tool_by_its_own_name() {
+    let guided = guided_answer(DESCRIBE_TOOL, json!({"name": "mail_send"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        guided.contains("`mail_send` is in your tool list"),
+        "{guided}"
+    );
+    assert!(guided.contains("own name"), "{guided}");
+    // Another catalog tool keeps its answer.
+    let hidden = guided_answer(DESCRIBE_TOOL, json!({"name": "run_log"}))
+        .await
+        .unwrap();
+    assert!(hidden["call"].as_str().unwrap().contains(EXECUTE_TOOL));
+}
+
+#[tokio::test]
+async fn discover_tools_says_that_a_guided_tool_is_in_the_tool_list() {
+    let out = guided_answer(DISCOVER_TOOLS, json!({"query": "mail"}))
+        .await
+        .unwrap();
+    assert_eq!(out["tools"][0]["name"], "mail_send");
+    let said = out["tools"][0]["summary"].as_str().unwrap();
+    assert!(said.contains("own name"), "{said}");
+    assert!(!said.contains("Sends a mail"), "{said}");
+    assert_eq!(out["tools"][1]["summary"], "Reads mail.");
+    assert!(out["next"].as_str().unwrap().contains(EXECUTE_TOOL));
+    // With no other match, the hint does not name `execute_tool`.
+    let only = guided_answer(DISCOVER_TOOLS, json!({"query": "person"}))
+        .await
+        .unwrap();
+    assert_eq!(only["matches"], 1);
+    let next = only["next"].as_str().unwrap();
+    assert!(!next.contains(EXECUTE_TOOL), "{next}");
+}
+
+#[test]
+fn a_noted_call_reads_back_as_the_call_of_the_model() {
+    let catalog = catalog();
+    let engine = guided_request(Vec::new());
+    for (name, input) in [
+        (DISCOVER_TOOLS, json!({"query": "mail", "limit": 3})),
+        (DISCOVER_TOOLS, json!({})),
+        (DESCRIBE_TOOL, json!({"name": "mail_send"})),
+    ] {
+        let model_call = call("c1", name, input);
+        let noted_call = unwrapped(vec![model_call.clone()], &engine, &catalog);
+        assert_ne!(noted_call, std::slice::from_ref(&model_call));
+        // The note comes off with the lens on, with no overlay and with
+        // the lens off.
+        let turn = vec![assistant(noted_call), result(&noted("c1"))];
+        let mut off = request(turn.clone());
+        off.tools.retain(|tool| tool.name != DISCOVER_TOOLS);
+        for next in [guided_request(turn.clone()), request(turn), off] {
+            let seen = shown(&next, &catalog).unwrap();
+            assert_eq!(seen.messages[0].content, std::slice::from_ref(&model_call));
+            assert_eq!(seen.messages[1], result("c1"));
+        }
+    }
+}
+
+#[test]
+fn the_lens_notes_only_a_call_that_a_guided_tool_concerns() {
+    let catalog = catalog();
+    let guided = guided_request(Vec::new());
+    let mut off = guided_request(Vec::new());
+    off.tools.retain(|tool| tool.name != EXECUTE_TOOL);
+    let plain = request(Vec::new());
+    let send = || call("c1", DESCRIBE_TOOL, json!({"name": "mail_send"}));
+    for (engine, part) in [
+        // No overlay guides a tool.
+        (&plain, send()),
+        (&plain, call("c1", DISCOVER_TOOLS, json!({}))),
+        // The lens is off.
+        (&off, send()),
+        // Another tool, a bad input and a call that is not a meta call.
+        (
+            &guided,
+            call("c1", DESCRIBE_TOOL, json!({"name": "run_log"})),
+        ),
+        (&guided, call("c1", DESCRIBE_TOOL, json!({"name": 4}))),
+        (&guided, call("c1", DISCOVER_TOOLS, Value::Null)),
+        (
+            &guided,
+            call("c1", "read_file", json!({"name": "mail_send"})),
+        ),
+        // The history must show the key that the model sent.
+        (
+            &guided,
+            call("c1", DISCOVER_TOOLS, json!({IN_TOOL_LIST: []})),
+        ),
+    ] {
+        assert_eq!(
+            unwrapped(vec![part.clone()], engine, &catalog),
+            std::slice::from_ref(&part)
+        );
+    }
+}
+
+/// Only the lens gives a note. The key in a call of the model does nothing.
+#[tokio::test]
+async fn a_key_that_the_model_sent_is_not_a_note() {
+    let out = meta(&catalog(), DESCRIBE_TOOL)
+        .execute(
+            json!({"name": "mail_send", IN_TOOL_LIST: ["mail_send"]}),
+            &ctx(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out["name"], "mail_send");
 }
 
 /// The meta tools join an empty catalog too (ADR `skills-behind-a-catalog`).

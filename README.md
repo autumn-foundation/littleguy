@@ -1891,7 +1891,9 @@ over the keys. Each config reaches `lg run` as `LG_CONFIG_TOML`, so the
 Harbor agent must pass that variable through. You pay for the runs: it
 needs a model key, prints the estimate from `--price-in` and
 `--price-out`, and runs only with `--yes`. `--from <jobs>` makes the
-tables again from an earlier run. CI never runs it.
+tables again from an earlier run. It finds the job of each `--set` by its
+saved config, in any order, and refuses a `--set` or a base config that
+the run does not hold. CI never runs it.
 
 ## Web pages
 

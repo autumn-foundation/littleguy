@@ -738,8 +738,8 @@ impl Kit {
             return None;
         };
         let remote = config.san_mateo.as_ref()?.remote.as_ref()?;
-        let Some(token) = self.keys.get(&remote.bearer_env) else {
-            tracing::warn!(var = %remote.bearer_env, "the project tools are off: the token is unset");
+        let Some(token) = self.keys.get(&remote.token_env) else {
+            tracing::warn!(var = %remote.token_env, "the project tools are off: the token is unset");
             return None;
         };
         self.set_projects_dir(config);

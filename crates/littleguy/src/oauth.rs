@@ -19,12 +19,13 @@
 //! browser on the same machine. The REST API needs a secret key that the
 //! daemon makes at each start and never shows, so no other client uses it.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use littleguy_core::{Integration, RemoteSanMateo, SanMateoConfig};
+use littleguy_core::{IntegrationSettings, RemoteSettings, SanMateoConfig};
 use littleguy_stores::san_mateo::SanMateoStore;
 use san_mateo::store::ConnectionFilter;
 use san_mateo::{
@@ -206,9 +207,7 @@ impl Connections {
             builder = builder.catalog(catalog);
         }
         let san = builder.build().context("building San Mateo")?;
-        for integration in &config.integrations {
-            put_integration(&san, integration, &secret).await?;
-        }
+        put_integrations(&san, config, &secret).await?;
         let app = san_mateo::api::router(san.clone());
         let (stop, stopped) = oneshot::channel::<()>();
         let serving = tokio::spawn(async move {
@@ -262,12 +261,12 @@ impl Connections {
             .remote
             .as_ref()
             .context("the San Mateo section has no remote")?;
-        let token = secret(&remote.bearer_env)
+        let token = secret(&remote.token_env)
             .filter(|value| !value.trim().is_empty())
             .with_context(|| {
                 format!(
                     "set {}, the bearer token of the San Mateo remote",
-                    remote.bearer_env
+                    remote.token_env
                 )
             })?;
         let mut key = [0_u8; 32];
@@ -466,7 +465,7 @@ fn remote_provider(key: &str) -> String {
 /// the bearer token of the remote, and whose base URL is the proxy of the
 /// remote for that integration. The config checks the URL and each key,
 /// so neither one holds a quote.
-fn remote_catalog(remote: &RemoteSanMateo, integrations: &[Integration]) -> String {
+fn remote_catalog(remote: &RemoteSettings, integrations: &[IntegrationSettings]) -> String {
     use std::fmt::Write as _;
     let mut yaml = String::new();
     for integration in integrations {
@@ -487,7 +486,7 @@ fn remote_catalog(remote: &RemoteSanMateo, integrations: &[Integration]) -> Stri
 /// connection of `owner` that holds `token`.
 async fn add_remote(
     san: &SanMateo,
-    integration: &Integration,
+    integration: &IntegrationSettings,
     owner: &str,
     token: &str,
 ) -> Result<()> {
@@ -612,9 +611,26 @@ fn catalog(file: Option<&Path>, base: Option<Catalog>) -> Result<Option<Catalog>
         Some(base) => base,
         None => Catalog::builtin().context("reading the built-in San Mateo catalog")?,
     };
-    let added = Catalog::from_yaml_file(file)
+    let added = catalog_file(file)
         .with_context(|| format!("reading the San Mateo catalog {}", file.display()))?;
     Ok(Some(base.merge(added)))
+}
+
+/// Reads a catalog file. A `.toml` extension, in any case, gives TOML
+/// (san-mateo ADR 0043). Each other name gives YAML.
+///
+/// San Mateo 0.3 reads YAML only. JSON is YAML, so the TOML goes to it as
+/// JSON, with the same alias merge and the same schema. A later release
+/// has `Catalog::from_file`, which replaces this function.
+fn catalog_file(file: &Path) -> Result<Catalog> {
+    let is_toml = file
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("toml"));
+    if !is_toml {
+        return Ok(Catalog::from_yaml_file(file)?);
+    }
+    let json = littleguy_core::toml_as_json(&std::fs::read_to_string(file)?)?;
+    Ok(Catalog::from_yaml_str(&json.to_string())?)
 }
 
 /// The newest connection of `integration` for `owner` whose refresh still
@@ -695,66 +711,30 @@ pub async fn connection_or_ask(
     }
 }
 
-/// Adds `integration`, or updates it to match the config.
-async fn put_integration(
+/// Adds each integration of `config`, or updates it to match the config.
+/// San Mateo refuses a key that is stored with another provider, and an
+/// unset secret, before it changes that integration.
+async fn put_integrations(
     san: &SanMateo,
-    integration: &Integration,
+    config: &SanMateoConfig,
     secret: &(impl Fn(&str) -> Option<String> + Sync),
 ) -> Result<()> {
-    let client_secret = match &integration.client_secret_env {
-        Some(var) => Some(Secret::new(
-            secret(var)
-                .filter(|value| !value.trim().is_empty())
-                .with_context(|| {
-                    format!("set {var}, the client secret of `{}`", integration.key)
-                })?,
-        )),
-        None => None,
-    };
-    // A GitHub App keeps its public link in the custom config.
-    let custom = integration.app_link.as_ref().map(|link| {
-        std::collections::BTreeMap::from([(
-            String::from(san_mateo::service::APP_LINK),
-            link.clone(),
-        )])
-    });
-    match san.get_integration(ENVIRONMENT, &integration.key).await {
-        Ok(current) if current.provider != integration.provider => bail!(
-            "integration `{}` is stored with provider `{}`, not `{}`. Use a new key",
-            integration.key,
-            current.provider,
-            integration.provider
-        ),
-        Ok(_) => {
-            let patch = IntegrationPatch {
-                client_id: integration.client_id.clone(),
-                client_secret,
-                scopes: Some(integration.scopes.clone()),
-                custom,
-                ..IntegrationPatch::default()
-            };
-            san.update_integration(ENVIRONMENT, &integration.key, patch)
-                .await
-                .with_context(|| format!("updating integration `{}`", integration.key))?;
-        }
-        Err(san_mateo::Error::UnknownIntegration(_)) => {
-            let input = NewIntegration {
-                unique_key: integration.key.clone(),
-                provider: integration.provider.clone(),
-                client_id: integration.client_id.clone(),
-                client_secret,
-                scopes: integration.scopes.clone(),
-                custom: custom.unwrap_or_default(),
-                ..NewIntegration::default()
-            };
-            san.create_integration(ENVIRONMENT, input)
-                .await
-                .with_context(|| format!("adding integration `{}`", integration.key))?;
-        }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("reading integration `{}`", integration.key));
-        }
+    san.apply_integrations(ENVIRONMENT, &config.integrations, secret)
+        .await
+        .context("applying the integrations of [san_mateo]")?;
+    // San Mateo has no key for the public link of a GitHub App yet
+    // (san-mateo issue 130). The link goes into the custom config.
+    for (key, link) in &config.app_links {
+        let patch = IntegrationPatch {
+            custom: Some(BTreeMap::from([(
+                String::from(san_mateo::service::APP_LINK),
+                link.clone(),
+            )])),
+            ..IntegrationPatch::default()
+        };
+        san.update_integration(ENVIRONMENT, key, patch)
+            .await
+            .with_context(|| format!("setting the app link of `{key}`"))?;
     }
     Ok(())
 }
@@ -936,13 +916,12 @@ widgets:
         let file = dir.path().join("providers.yaml");
         std::fs::write(&file, OWNER_CATALOG).unwrap();
         let mut config = section("acme", None);
-        config.integrations.push(Integration {
+        config.integrations.push(IntegrationSettings {
             key: String::from("w"),
             provider: String::from("widgets"),
             client_id: Some(String::from("client-w")),
             client_secret_env: None,
             scopes: Vec::new(),
-            app_link: None,
         });
         config.catalog = Some(file);
         let fake = MemoryTransport::new();
@@ -1015,6 +994,94 @@ widgets:
         connections.stop().await;
     }
 
+    /// [`OWNER_CATALOG`] in TOML (san-mateo ADR 0043), with an alias, a
+    /// date and an escape.
+    const OWNER_CATALOG_TOML: &str = r#"
+[widgets]
+display_name = "Widgets \"é\" \u0001"
+auth_mode = "OAUTH2"
+authorization_url = "https://auth.widgets.example.com/authorize"
+token_url = "https://auth.widgets.example.com/token"
+docs = 1979-05-27T07:32:00Z
+authorization_params = { max_age = 3600, offline = true }
+
+[widgets.proxy]
+base_url = "https://api.widgets.example.com"
+
+[widgets-eu]
+alias = "widgets"
+proxy = { base_url = "https://eu.widgets.example.com" }
+"#;
+
+    /// Issue 537: a catalog in TOML joins the built-in one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_toml_catalog_joins_the_built_in_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["providers.toml", "providers.TOML"] {
+            let file = dir.path().join(name);
+            std::fs::write(&file, OWNER_CATALOG_TOML).unwrap();
+            let read = catalog(Some(&file), None).unwrap().unwrap();
+            let widgets = read.get("widgets").unwrap();
+            assert_eq!(widgets.display_name, "Widgets \"é\" \u{1}");
+            assert_eq!(widgets.base_url(), Some("https://api.widgets.example.com"));
+            let eu = read.get("widgets-eu").unwrap();
+            assert_eq!(eu.base_url(), Some("https://eu.widgets.example.com"));
+            assert_eq!(eu.token_url, widgets.token_url, "the alias merges");
+            assert!(read.get("github").is_some(), "the built-in ones stay");
+        }
+        // An integration of the TOML provider starts and connects.
+        let mut config = section("widgets", None);
+        config.catalog = Some(dir.path().join("providers.toml"));
+        let fake = MemoryTransport::new();
+        let connections = start(&dir.path().join("lg.db"), &config, &fake)
+            .await
+            .unwrap();
+        let link = connections.connect("acme").await.unwrap();
+        assert!(link.contains("/oauth/connect/acme?"), "{link}");
+        connections.stop().await;
+        // A file that does not parse names itself.
+        let bad = dir.path().join("bad.toml");
+        std::fs::write(&bad, "widgets:\n    auth_mode: OAUTH2\n").unwrap();
+        let error = catalog(Some(&bad), None).unwrap_err();
+        assert!(format!("{error:#}").contains("bad.toml"), "{error:#}");
+    }
+
+    /// San Mateo makes the stored integrations match the config at each
+    /// start. An unset secret stops the start before any change.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_makes_the_integrations_match_the_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let fake = MemoryTransport::new();
+        let mut config = section("acme", None);
+        let first = start(&db, &config, &fake).await.unwrap();
+        first.stop().await;
+
+        let link = String::from("https://github.com/apps/lg-patches");
+        config.app_links.insert(String::from("acme"), link.clone());
+        config.integrations[0].client_id = Some(String::from("client-2"));
+        config.integrations[0].scopes = vec![String::from("write")];
+        let second = start(&db, &config, &fake).await.unwrap();
+        let stored = second.san.get_integration(ENVIRONMENT, "acme").await;
+        let stored = stored.unwrap();
+        assert_eq!(stored.client_id.as_deref(), Some("client-2"));
+        assert_eq!(stored.scopes, ["write"]);
+        assert_eq!(stored.custom.get(san_mateo::service::APP_LINK), Some(&link));
+        second.stop().await;
+
+        let mut unset = section("acme", None);
+        let mut later = unset.integrations[0].clone();
+        later.key = String::from("later");
+        later.client_secret_env = Some(String::from("LG_UNSET_SECRET"));
+        unset.integrations.push(later);
+        let error = start(&db, &unset, &fake).await.unwrap_err();
+        assert!(format!("{error:#}").contains("LG_UNSET_SECRET"));
+        let third = start(&db, &config, &fake).await.unwrap();
+        let stored = third.san.list_integrations(ENVIRONMENT).await.unwrap();
+        assert_eq!(stored.len(), 1, "the refused start added nothing");
+        third.stop().await;
+    }
+
     #[cfg(feature = "api")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_catalog_file_that_does_not_read_stops_the_start() {
@@ -1042,14 +1109,14 @@ widgets:
         SanMateoConfig {
             remote: None,
             bind: "127.0.0.1:0".parse().unwrap(),
-            integrations: vec![Integration {
+            integrations: vec![IntegrationSettings {
                 key: String::from("acme"),
                 provider: provider.to_owned(),
                 client_id: Some(String::from("client-1")),
                 client_secret_env: secret_env.map(ToOwned::to_owned),
                 scopes: vec![String::from("read")],
-                app_link: None,
             }],
+            app_links: BTreeMap::new(),
             catalog: None,
         }
     }
@@ -1222,7 +1289,10 @@ widgets:
         config.integrations[0].key = String::from("littleguy-pr");
         config.integrations[0].client_id = Some(String::from("123456"));
         config.integrations[0].scopes = Vec::new();
-        config.integrations[0].app_link = Some(String::from("https://github.com/apps/lg-patches"));
+        config.app_links.insert(
+            String::from("littleguy-pr"),
+            String::from("https://github.com/apps/lg-patches"),
+        );
         let secret = |var: &str| (var == "LG_ACME_SECRET").then(|| String::from(CLIENT_SECRET));
         let hooks = Hooks {
             transport: Some(Arc::new(fake.clone())),
@@ -1352,7 +1422,7 @@ widgets:
         connections.stop().await;
         // The key is stored with provider acme. Another provider is refused.
         let moved = start(&db, &section("github", None), &fake).await;
-        assert!(format!("{:#}", moved.unwrap_err()).contains("Use a new key"));
+        assert!(format!("{:#}", moved.unwrap_err()).contains("stored with provider"));
     }
 
     /// A tenant file in WAL mode, and the connection of its keeper. The
@@ -1619,17 +1689,16 @@ widgets:
         let mut config = section("acme", None);
         config.integrations[0].client_id = None;
         config.integrations[0].scopes = Vec::new();
-        config.integrations.push(Integration {
+        config.integrations.push(IntegrationSettings {
             key: String::from("google"),
             provider: String::from("google"),
             client_id: None,
             client_secret_env: None,
             scopes: Vec::new(),
-            app_link: None,
         });
-        config.remote = Some(RemoteSanMateo {
+        config.remote = Some(RemoteSettings {
             url: String::from(REMOTE),
-            bearer_env: String::from("ZERG_MCP_TOKEN"),
+            token_env: String::from("ZERG_MCP_TOKEN"),
         });
         config
     }

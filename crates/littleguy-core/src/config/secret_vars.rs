@@ -45,7 +45,7 @@ impl Config {
         }
         if let Some(san_mateo) = &self.san_mateo {
             if let Some(remote) = &san_mateo.remote {
-                names.push(&remote.bearer_env);
+                names.push(&remote.token_env);
             }
             for integration in &san_mateo.integrations {
                 names.extend(integration.client_secret_env.as_deref());

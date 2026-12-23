@@ -393,7 +393,7 @@ bind = "127.0.0.1:3004"
 ## account with `lg connect <key>`.
 # [san_mateo]
 # bind = "127.0.0.1:3003"
-# catalog = "/home/mark/.config/littleguy/providers.yaml"  ## optional, your own providers
+# catalog = "/home/mark/.config/littleguy/providers.yaml"  ## optional, your own providers, or a .toml file
 
 # [[san_mateo.integration]]
 # key = "google"

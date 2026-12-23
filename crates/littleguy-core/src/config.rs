@@ -291,7 +291,8 @@
 //! the variable that holds it.
 //!
 //! `catalog` in `[san_mateo]` names a `providers.yaml` in the Nango
-//! format. Its providers join the built-in ones.
+//! format, or a `.toml` file with the same keys. Its providers join the
+//! built-in ones.
 //!
 //! The `[google]` section gives the assistant Gmail and Google Calendar
 //! tools on one San Mateo integration with the `google` provider. Each send
@@ -324,6 +325,7 @@ mod plan;
 mod projects;
 mod reversibility;
 mod run_env;
+mod san_mateo;
 mod schema;
 mod secret_vars;
 mod telemetry;
@@ -348,6 +350,7 @@ pub use projects::{
 };
 pub use reversibility::{ReversibilityConfig, ReversibilityMode};
 pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
+pub use san_mateo::{DEFAULT_SAN_MATEO_BIND, SanMateoConfig, SanMateoError, toml_as_json};
 pub use schema::{SCHEMA_FILE, config_schema};
 pub use telemetry::{
     DEFAULT_METRICS_SECS, DEFAULT_SERVICE_NAME, MIN_METRICS_SECS, TelemetryConfig,
@@ -712,38 +715,6 @@ impl From<IdError> for ConfigError {
     fn from(error: IdError) -> Self {
         Self::Id(error)
     }
-}
-
-/// A San Mateo setting is not valid.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum SanMateoError {
-    /// The bind address is not an IP address and port.
-    #[error("san_mateo.bind `{0}` is not an address such as 127.0.0.1:3003")]
-    Bind(String),
-    /// The bind address is not a loopback address.
-    #[error("san_mateo.bind `{0}` is not a loopback address: OAuth callbacks stay on this machine")]
-    NotLoopback(String),
-    /// An integration key is not 1 to 100 of `A-Z a-z 0-9 _ . -`.
-    #[error("`{0}` is not an integration key: use 1 to 100 of A-Z, a-z, 0-9, _, . and -")]
-    Key(String),
-    /// Two integrations have one key.
-    #[error("two san_mateo integrations have the key `{0}`")]
-    KeyTwice(String),
-    /// A variable name is not an environment variable name.
-    #[error("`{0}` is not an environment variable name")]
-    Variable(String),
-    /// The remote URL is not a plain https URL.
-    #[error("san_mateo.remote.url `{0}` is not an https URL")]
-    RemoteUrl(String),
-    /// A key of the local mode is set with `remote`.
-    #[error(
-        "san_mateo.{0} is set with san_mateo.remote: the remote keeps the connections, \
-         so remove it"
-    )]
-    RemoteLocalKey(String),
-    /// The link of a GitHub App is not `https://github.com/apps/<slug>`.
-    #[error("app_link `{0}` is not a GitHub App link such as https://github.com/apps/my-app")]
-    AppLink(String),
 }
 
 /// The address of the web pages when the config names none.
@@ -3247,9 +3218,6 @@ fn patches(
     })
 }
 
-/// The default San Mateo address.
-pub const DEFAULT_SAN_MATEO_BIND: &str = "127.0.0.1:3003";
-
 /// The camel components that a route may read from.
 pub const CAMEL_SCHEMES: [&str; 3] = ["file", "timer", "direct"];
 
@@ -4077,7 +4045,8 @@ struct Raw {
     #[serde(default)]
     camel: RawCamel,
     /// The San Mateo settings, when the config has the section.
-    san_mateo: Option<RawSanMateo>,
+    #[schemars(with = "Option<san_mateo::RawSanMateo>")]
+    san_mateo: Option<san_mateo::SanMateoTable>,
     /// The Gmail and Google Calendar tools, when the config has the section.
     google: Option<RawGoogle>,
     /// The API tools, when the config has the section.
@@ -4156,94 +4125,6 @@ struct Raw {
     telemetry: Option<telemetry::RawTelemetry>,
 }
 
-/// The San Mateo settings.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RawSanMateo {
-    /// A San Mateo proxy elsewhere, such as zerg, that keeps the
-    /// connections. Each call then goes there, and lg keeps no token.
-    remote: Option<RawRemote>,
-    /// The loopback address of the connect pages and the OAuth callback.
-    bind: Option<String>,
-    /// A `providers.yaml` whose providers join the built-in catalog.
-    catalog: Option<String>,
-    /// The OAuth integrations that San Mateo keeps tokens for.
-    #[serde(default)]
-    integration: Vec<RawIntegration>,
-}
-
-/// A San Mateo proxy elsewhere (littleguy ADR 0062, zerg ADR 0018).
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RawRemote {
-    /// The base URL of the proxy. A call goes to
-    /// `<url>/<integration>/proxy/<path>`.
-    url: String,
-    /// The variable that holds the bearer token of the proxy.
-    bearer_env: String,
-}
-
-/// One OAuth integration that San Mateo keeps tokens for.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RawIntegration {
-    /// The integration key, such as `google`.
-    key: String,
-    /// The provider name in the San Mateo catalog.
-    provider: String,
-    /// The OAuth client id.
-    client_id: Option<String>,
-    /// The variable that holds the OAuth client secret. For a GitHub App,
-    /// the variable holds the PEM private key of the app.
-    client_secret_env: Option<String>,
-    /// The scopes to ask for.
-    #[serde(default)]
-    scopes: Vec<String>,
-    /// The public link of a GitHub App, such as
-    /// `https://github.com/apps/my-app`, for the provider `github-app`. A
-    /// connect goes to the install page of the app.
-    app_link: Option<String>,
-}
-
-/// One OAuth integration that San Mateo keeps tokens for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Integration {
-    /// The integration key, such as `google`.
-    pub key: String,
-    /// The provider name in the San Mateo catalog.
-    pub provider: String,
-    /// The OAuth client id.
-    pub client_id: Option<String>,
-    /// The variable that holds the OAuth client secret.
-    pub client_secret_env: Option<String>,
-    /// The scopes to ask for.
-    pub scopes: Vec<String>,
-    /// The public link of a GitHub App, with no trailing slash.
-    pub app_link: Option<String>,
-}
-
-/// A San Mateo proxy elsewhere that keeps the connections.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteSanMateo {
-    /// The base URL of the proxy, with no trailing slash.
-    pub url: String,
-    /// The variable that holds the bearer token of the proxy.
-    pub bearer_env: String,
-}
-
-/// The San Mateo settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SanMateoConfig {
-    /// The proxy that keeps the connections, in the remote mode.
-    pub remote: Option<RemoteSanMateo>,
-    /// The loopback address of the connect pages and the OAuth callback.
-    pub bind: std::net::SocketAddr,
-    /// The integrations.
-    pub integrations: Vec<Integration>,
-    /// A `providers.yaml` whose providers join the built-in catalog.
-    pub catalog: Option<PathBuf>,
-}
-
 /// Whether `name` is a plain environment variable name.
 fn is_variable(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -4251,112 +4132,6 @@ fn is_variable(name: &str) -> bool {
         .next()
         .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// Checks the San Mateo section of a config.
-fn san_mateo(raw: RawSanMateo) -> Result<SanMateoConfig, SanMateoError> {
-    let remote = raw.remote.map(remote_san_mateo).transpose()?;
-    if remote.is_some() {
-        if raw.bind.is_some() {
-            return Err(SanMateoError::RemoteLocalKey(String::from("bind")));
-        }
-        if raw.catalog.is_some() {
-            return Err(SanMateoError::RemoteLocalKey(String::from("catalog")));
-        }
-        if let Some(i) = raw.integration.iter().find(|i| {
-            i.client_id.is_some() || i.client_secret_env.is_some() || i.app_link.is_some()
-        }) {
-            return Err(SanMateoError::RemoteLocalKey(format!(
-                "integration `{}` client_id, client_secret_env or app_link",
-                i.key
-            )));
-        }
-    }
-    let text = raw
-        .bind
-        .unwrap_or_else(|| String::from(DEFAULT_SAN_MATEO_BIND));
-    let bind: std::net::SocketAddr = text
-        .parse()
-        .map_err(|_| SanMateoError::Bind(text.clone()))?;
-    if !bind.ip().is_loopback() {
-        return Err(SanMateoError::NotLoopback(text));
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    let integrations = raw
-        .integration
-        .into_iter()
-        .map(|i| {
-            let plain = !i.key.is_empty()
-                && i.key.len() <= 100
-                && i.key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-            if !plain {
-                return Err(SanMateoError::Key(i.key));
-            }
-            if !seen.insert(i.key.clone()) {
-                return Err(SanMateoError::KeyTwice(i.key));
-            }
-            if let Some(var) = i.client_secret_env.as_deref().filter(|v| !is_variable(v)) {
-                return Err(SanMateoError::Variable(var.to_owned()));
-            }
-            let app_link = i.app_link.map(app_link).transpose()?;
-            Ok(Integration {
-                key: i.key,
-                provider: i.provider,
-                client_id: i.client_id.filter(|c| !c.is_empty()),
-                client_secret_env: i.client_secret_env,
-                scopes: i.scopes,
-                app_link,
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    Ok(SanMateoConfig {
-        remote,
-        bind,
-        integrations,
-        catalog: raw.catalog.map(PathBuf::from),
-    })
-}
-
-/// Checks the public link of a GitHub App: `https://github.com/apps/` and
-/// a slug. Returns it with no trailing slash.
-fn app_link(link: String) -> Result<String, SanMateoError> {
-    let trimmed = link.trim_end_matches('/');
-    let slug = trimmed.strip_prefix("https://github.com/apps/");
-    let plain = slug.is_some_and(|slug| {
-        !slug.is_empty()
-            && slug
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    });
-    if plain {
-        Ok(trimmed.to_owned())
-    } else {
-        Err(SanMateoError::AppLink(link))
-    }
-}
-
-/// Checks the remote of a San Mateo section.
-fn remote_san_mateo(raw: RawRemote) -> Result<RemoteSanMateo, SanMateoError> {
-    // San Mateo sends only to an https host that is not internal.
-    let rest = raw.url.strip_prefix("https://");
-    let plain = rest.is_some_and(|rest| {
-        !rest.is_empty()
-            && !rest.starts_with('/')
-            && !rest.contains(['@', '?', '#', '"', '\'', '\\'])
-            && !rest.chars().any(char::is_whitespace)
-    });
-    if !plain {
-        return Err(SanMateoError::RemoteUrl(raw.url));
-    }
-    if !is_variable(&raw.bearer_env) {
-        return Err(SanMateoError::Variable(raw.bearer_env));
-    }
-    Ok(RemoteSanMateo {
-        url: raw.url.trim_end_matches('/').to_owned(),
-        bearer_env: raw.bearer_env,
-    })
 }
 
 /// The camel routes of the assistant (ADR 0055).
@@ -5108,7 +4883,8 @@ impl Config {
         let slack_allowed = raw.slack.allowed.iter().map(|id| slack_sender(id));
         let slack_allowed = slack_allowed.collect::<Result<_, _>>()?;
         let memory = memory(raw.memory)?;
-        let san_mateo_section = raw.san_mateo.map(san_mateo).transpose()?;
+        let (san_mateo_section, san_mateo_note) =
+            raw.san_mateo.map(san_mateo::san_mateo).transpose()?.unzip();
         let google_section = raw
             .google
             .map(|raw| google(raw, san_mateo_section.as_ref()))
@@ -5127,12 +4903,13 @@ impl Config {
                 )
             })
             .transpose()?;
-        let (tools_section, projects_section, permissions_section, retired) = grants(
+        let (tools_section, projects_section, permissions_section, mut retired) = grants(
             &raw.tools,
             raw.projects,
             raw.permissions,
             san_mateo_section.as_ref(),
         )?;
+        retired.extend(san_mateo_note.flatten());
         let (brief, heartbeat) = timed(raw.brief, raw.heartbeat, &memory.timezone)?;
         let (sandbox_section, scripts_section, jobs_section) =
             sandbox_and_scripts(raw.sandbox, raw.scripts, raw.jobs.as_ref())?;
@@ -7751,161 +7528,6 @@ mod tests {
         assert_eq!(san_mateo_integration("file:/x"), None);
         assert_eq!(step_method("san-mateo:a?method=post&path=/x"), "POST");
         assert_eq!(step_method("san-mateo:a?path=/x"), "GET");
-    }
-
-    #[test]
-    fn the_san_mateo_section_is_read() {
-        assert_eq!(Config::parse("owner = \"m\"").unwrap().san_mateo, None);
-        let config = Config::parse("owner = \"m\"\n[san_mateo]\n").unwrap();
-        let section = config.san_mateo.unwrap();
-        assert_eq!(section.bind.to_string(), DEFAULT_SAN_MATEO_BIND);
-        assert_eq!(section.integrations, Vec::new());
-        let config = Config::parse(
-            "owner = \"m\"\n[san_mateo]\nbind = \"[::1]:4000\"\n\
-             [[san_mateo.integration]]\nkey = \"google\"\nprovider = \"google\"\n\
-             client_id = \"c\"\nclient_secret_env = \"LG_G_SECRET\"\nscopes = [\"s1\"]\n\
-             [[san_mateo.integration]]\nkey = \"gh.work\"\nprovider = \"github\"\nclient_id = \"\"\n",
-        )
-        .unwrap();
-        let section = config.san_mateo.unwrap();
-        assert_eq!(section.bind.port(), 4000);
-        assert_eq!(
-            section.integrations,
-            vec![
-                Integration {
-                    key: String::from("google"),
-                    provider: String::from("google"),
-                    client_id: Some(String::from("c")),
-                    client_secret_env: Some(String::from("LG_G_SECRET")),
-                    scopes: vec![String::from("s1")],
-                    app_link: None,
-                },
-                Integration {
-                    key: String::from("gh.work"),
-                    provider: String::from("github"),
-                    client_id: None,
-                    client_secret_env: None,
-                    scopes: Vec::new(),
-                    app_link: None,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_github_app_integration_keeps_its_link() {
-        let parse = |link: &str| {
-            Config::parse(&format!(
-                "owner = \"m\"\n[san_mateo]\n[[san_mateo.integration]]\nkey = \"pr\"\n\
-                 provider = \"github-app\"\nclient_id = \"123\"\n\
-                 client_secret_env = \"LG_APP_KEY\"\napp_link = \"{link}\"\n"
-            ))
-        };
-        let config = parse("https://github.com/apps/lg-patches/").unwrap();
-        let section = config.san_mateo.unwrap();
-        assert_eq!(
-            section.integrations[0].app_link.as_deref(),
-            Some("https://github.com/apps/lg-patches")
-        );
-        for bad in [
-            "http://github.com/apps/x",
-            "https://github.com/apps/",
-            "https://evil.example/apps/x",
-            "https://github.com/apps/x/../y",
-        ] {
-            assert!(parse(bad).is_err(), "{bad}");
-        }
-        let remote = Config::parse(
-            "owner = \"m\"\n[san_mateo]\nremote = { url = \"https://zerg.example\", \
-             bearer_env = \"ZERG_MCP_TOKEN\" }\n[[san_mateo.integration]]\nkey = \"pr\"\n\
-             provider = \"github-app\"\napp_link = \"https://github.com/apps/x\"\n",
-        );
-        assert!(remote.is_err(), "the remote keeps the app");
-    }
-
-    #[test]
-    fn a_remote_san_mateo_keeps_no_local_key() {
-        let parse =
-            |section: &str| Config::parse(&format!("owner = \"m\"\n[san_mateo]\n{section}"));
-        let remote =
-            "remote = { url = \"https://zerg.fly.dev/sm/\", bearer_env = \"ZERG_MCP_TOKEN\" }\n";
-        let config = parse(&format!(
-            "{remote}[[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n"
-        ))
-        .unwrap();
-        let section = config.san_mateo.unwrap();
-        assert_eq!(
-            section.remote,
-            Some(RemoteSanMateo {
-                url: String::from("https://zerg.fly.dev/sm"),
-                bearer_env: String::from("ZERG_MCP_TOKEN"),
-            })
-        );
-        assert_eq!(section.integrations.len(), 1);
-        let error = |section: &str| match parse(section) {
-            Err(ConfigError::SanMateo(error)) => error,
-            other => panic!("{other:?}"),
-        };
-        assert!(matches!(
-            error(&format!("{remote}bind = \"127.0.0.1:3003\"\n")),
-            SanMateoError::RemoteLocalKey(_)
-        ));
-        assert!(matches!(
-            error(&format!("{remote}catalog = \"p.yaml\"\n")),
-            SanMateoError::RemoteLocalKey(_)
-        ));
-        assert!(matches!(
-            error(&format!(
-                "{remote}[[san_mateo.integration]]\nkey = \"g\"\nprovider = \"g\"\nclient_id = \"x\"\n"
-            )),
-            SanMateoError::RemoteLocalKey(_)
-        ));
-        for url in [
-            "http://zerg.fly.dev/sm",
-            "https://",
-            "https://a@b/sm",
-            "ftp://x",
-        ] {
-            let text = format!("remote = {{ url = \"{url}\", bearer_env = \"T\" }}\n");
-            assert!(matches!(error(&text), SanMateoError::RemoteUrl(_)), "{url}");
-        }
-        assert!(matches!(
-            error("remote = { url = \"https://z/sm\", bearer_env = \"lower\" }\n"),
-            SanMateoError::Variable(_)
-        ));
-        assert!(matches!(
-            error("remote = { url = \"http://127.0.0.1:9/sm\", bearer_env = \"T\" }\n"),
-            SanMateoError::RemoteUrl(_)
-        ));
-    }
-
-    #[test]
-    fn a_bad_san_mateo_section_is_refused() {
-        let error = |section: &str| match Config::parse(&format!(
-            "owner = \"m\"\n[san_mateo]\n{section}"
-        )) {
-            Err(ConfigError::SanMateo(error)) => error,
-            other => panic!("{other:?}"),
-        };
-        assert!(matches!(error("bind = \"nope\"\n"), SanMateoError::Bind(_)));
-        assert!(matches!(
-            error("bind = \"0.0.0.0:3003\"\n"),
-            SanMateoError::NotLoopback(_)
-        ));
-        let one = |key: &str, extra: &str| {
-            format!("[[san_mateo.integration]]\nkey = \"{key}\"\nprovider = \"p\"\n{extra}")
-        };
-        assert!(matches!(error(&one("a b", "")), SanMateoError::Key(_)));
-        assert!(matches!(error(&one("", "")), SanMateoError::Key(_)));
-        let twice = format!("{}{}", one("a", ""), one("a", ""));
-        assert!(matches!(error(&twice), SanMateoError::KeyTwice(_)));
-        for var in ["lower", "1ABC", "A-B", ""] {
-            let extra = format!("client_secret_env = \"{var}\"\n");
-            assert!(
-                matches!(error(&one("a", &extra)), SanMateoError::Variable(_)),
-                "{var}"
-            );
-        }
     }
 
     #[test]

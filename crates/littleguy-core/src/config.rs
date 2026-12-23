@@ -353,7 +353,9 @@ pub use projects::{
     ProjectsConfig, is_project_name,
 };
 pub use reversibility::{ReversibilityConfig, ReversibilityMode};
-pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
+pub use run_env::{
+    EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal, is_rust_channel, rust_channel,
+};
 pub use san_mateo::{
     DEFAULT_SAN_MATEO_BIND, RemoteSanMateo, RemoteToken, SanMateoConfig, SanMateoError,
     toml_as_json,

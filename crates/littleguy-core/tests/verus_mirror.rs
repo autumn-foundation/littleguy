@@ -372,6 +372,14 @@ fn the_lately_proof_covers_the_shipped_kernel() -> TestResult {
 }
 
 #[test]
+fn the_changes_proof_covers_the_shipped_kernel() -> TestResult {
+    mirrors(
+        "crates/littleguy-core/src/changes.rs",
+        "formal/verus/src/changes.rs",
+    )
+}
+
+#[test]
 fn the_catalog_proof_covers_the_shipped_kernels() -> TestResult {
     mirrors(
         "crates/littleguy-core/src/catalog.rs",

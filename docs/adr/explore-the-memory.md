@@ -8,6 +8,11 @@ search and other tools of AletheiaDB in littleguy. Roadmap entry
 [ADR 0049](0049-connect-by-meaning.md), [ADR 0050](0050-more-than-memory-in-aletheiadb.md)
 and [ADR: memory is an entity graph](memory-is-an-entity-graph.md).
 
+Amended 2026-12-23 by
+[ADR: changes between two times](changes-between-two-times.md): that
+view shows ended versions, each as the memory held it at one of its two
+times.
+
 Amended 2026-12-18 by [ADR: drift of a topic](drift-of-a-topic.md): a
 view may count ended facts inside a centre or a count, though never
 show one as a row.

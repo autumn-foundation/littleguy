@@ -12,8 +12,8 @@ share neighbours with Prophet
 `drift` follows a topic over time with Kairos, Aura and Thermos
 ([drift-of-a-topic](drift-of-a-topic.md)). `unlinked` finds memories
 close in meaning that nothing ties, with Wormhole
-([unlinked-memories](unlinked-memories.md)). `changes` and `trail`
-remain, one per PR
-([ADR: explore through a copy](../adr/explore-through-a-copy.md)).
-`audit` needs no copy, and runs on the store
-([audit-the-ends](audit-the-ends.md)).
+([unlinked-memories](unlinked-memories.md)). `trail` remains, in its own
+PR ([ADR: explore through a copy](../adr/explore-through-a-copy.md)).
+`audit` and `changes` need no copy, and run on the store
+([audit-the-ends](audit-the-ends.md),
+[changes-between-two-times](changes-between-two-times.md)).

@@ -30,11 +30,11 @@ use std::collections::{HashMap, HashSet};
 use autumn_harvest_agent::AgentError;
 use autumn_plugin_aletheiadb::aletheiadb::{self, NodeId, PropertyValue};
 use autumn_plugin_aletheiadb::{AletheiaDbError, ErrorKind as DbErrorKind};
-use littleguy_core::changes::{Fate, fate, words};
+use littleguy_core::changes::{Fate, differ, fate, words};
 use littleguy_core::recall_window::Window;
 
 use super::super::graph::{int, text};
-use super::super::recall::{keep, scope_of};
+use super::super::recall::{NOTE_EXCERPT, keep, scope_of};
 use super::{AletheiaStores, Recall, RecallKind, Recalled, agent, refuse};
 
 /// The kinds that the view compares.
@@ -97,6 +97,25 @@ pub struct Changed {
     pub from: Recalled,
     /// The version held at the second time.
     pub to: Recalled,
+}
+
+/// A row of the store, before the answer picks its parts.
+#[derive(Debug)]
+struct Row {
+    ended: Ended,
+    /// The whole text. The row of a long note holds only its start.
+    full: String,
+}
+
+/// The two versions of one entry. A long text shows the part that differs,
+/// not its start, which both versions can share.
+fn pair(from: Row, to: Row) -> Changed {
+    let (old, new) = differ(&from.full, &to.full, NOTE_EXCERPT);
+    let (mut from, mut to) = (from.ended.entry, to.ended.entry);
+    if from.kind != RecallKind::Fact {
+        (from.text, to.text) = (old, new);
+    }
+    Changed { from, to }
 }
 
 /// The answer of `changes`.
@@ -372,23 +391,22 @@ impl AletheiaStores {
                 rows: added
                     .iter()
                     .filter_map(|id| later.remove(id))
-                    .map(|ended| ended.entry)
+                    .map(|row| row.ended.entry)
                     .collect(),
                 more: more_added,
             },
             ended: Listed {
-                rows: ended.iter().filter_map(|id| then.remove(id)).collect(),
+                rows: ended
+                    .iter()
+                    .filter_map(|id| then.remove(id))
+                    .map(|row| row.ended)
+                    .collect(),
                 more: more_ended,
             },
             changed: Listed {
                 rows: changed
                     .iter()
-                    .filter_map(|(old, new)| {
-                        Some(Changed {
-                            from: then.remove(old)?.entry,
-                            to: later.remove(new)?.entry,
-                        })
-                    })
+                    .filter_map(|(old, new)| Some(pair(then.remove(old)?, later.remove(new)?)))
                     .collect(),
                 more: more_changed,
             },
@@ -402,7 +420,7 @@ impl AletheiaStores {
         ids: &[u64],
         at: i64,
         scopes: &Recall,
-    ) -> Result<HashMap<u64, Ended>, AgentError> {
+    ) -> Result<HashMap<u64, Row>, AgentError> {
         let (ids, scopes) = (ids.to_vec(), scopes.clone());
         self.db
             .read(move |tx| {
@@ -419,7 +437,8 @@ impl AletheiaStores {
                             ended_ms: int(&node, "ended_ms"),
                             ended_by: text(&node, "ended_by"),
                         };
-                        rows.insert(id, ended);
+                        let full = text(&node, "text").unwrap_or_default();
+                        rows.insert(id, Row { ended, full });
                     }
                 }
                 Ok::<_, AletheiaDbError>(rows)

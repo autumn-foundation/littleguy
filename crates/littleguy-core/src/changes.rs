@@ -69,6 +69,38 @@ pub fn words(entry: &str) -> String {
     format!("{}{tag}", &text[..text.len() - date_len(text)])
 }
 
+/// The characters before a difference that [`differ`] keeps.
+const LEAD: usize = 80;
+
+/// The parts of `from` and `to` that show where they first differ.
+///
+/// Each part holds at most `most` characters. Both start at one place, a
+/// little before the first difference, so two long texts that share a
+/// start never read as the same. An ellipsis marks each side that the cut
+/// took text from. Two texts that both fit stay whole.
+#[must_use]
+pub fn differ(from: &str, to: &str, most: usize) -> (String, String) {
+    if from.chars().count() <= most && to.chars().count() <= most {
+        return (from.to_owned(), to.to_owned());
+    }
+    let same = from
+        .chars()
+        .zip(to.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = same.saturating_sub(LEAD.min(most / 2));
+    let part = |text: &str| {
+        let mut rest = text.chars().skip(start);
+        let mut part = String::from(if start > 0 { "…" } else { "" });
+        part.extend(rest.by_ref().take(most));
+        if rest.next().is_some() {
+            part.push('…');
+        }
+        part
+    };
+    (part(from), part(to))
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -110,7 +142,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_long_text_shows_where_it_differs() {
+        assert_eq!(
+            differ("soup", "salad", 400),
+            ("soup".to_owned(), "salad".to_owned())
+        );
+        let long = "é".repeat(1_000);
+        let (from, to) = differ(&format!("{long}soup"), &format!("{long}pie"), 400);
+        assert_eq!(from, format!("…{}soup", "é".repeat(80)));
+        assert_eq!(to, format!("…{}pie", "é".repeat(80)));
+        let (from, to) = differ(&format!("a{long}"), "b", 400);
+        assert_eq!(
+            from,
+            format!("a{}…", "é".repeat(399)),
+            "a change at the start"
+        );
+        assert_eq!(to, "b");
+    }
+
     proptest! {
+        #[test]
+        fn two_texts_that_differ_never_show_as_the_same(
+            start in "[a-c]{0,60}",
+            from in "[a-c]{0,60}",
+            to in "[a-c]{0,60}",
+            most in 1..40_usize,
+        ) {
+            let (from, to) = (format!("{start}{from}"), format!("{start}{to}"));
+            let (a, b) = differ(&from, &to, most);
+            prop_assert_eq!(a == b, from == to);
+            prop_assert!(a.chars().count() <= most + 2, "the two ellipses");
+        }
+
         #[test]
         fn the_counts_of_a_memory_add_up(
             entries in proptest::collection::vec(

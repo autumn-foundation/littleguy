@@ -202,6 +202,30 @@ async fn a_note_goes_by_its_name_and_a_closed_goal_ends() {
 }
 
 #[tokio::test]
+async fn a_change_far_into_a_long_note_shows_the_words_that_changed() {
+    let store = store().await;
+    let notes = MemoryScope::new("agent:assistant/mark:notes");
+    let write = async |end: &str| {
+        let text = format!("{}{end}", "packing list ".repeat(60));
+        let change = NoteChange {
+            name: String::from("trip"),
+            text: Some(text),
+        };
+        store.put_notes(&notes, vec![change]).await.unwrap();
+    };
+    write("two hats").await;
+    let since = mark().await;
+    write("one coat").await;
+    let diff = store.changes(&between(since, mark().await)).await.unwrap();
+    let (from, to) = changed(&diff)[0];
+    assert!(
+        from.starts_with('…') && from.ends_with("two hats"),
+        "{from}"
+    );
+    assert!(to.starts_with('…') && to.ends_with("one coat"), "{to}");
+}
+
+#[tokio::test]
 async fn an_ended_fact_names_the_fact_that_made_it_false() {
     let store = store().await;
     edit(&store, vec![add("Ana lives in Lisbon")]).await;

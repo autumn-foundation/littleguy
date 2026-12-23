@@ -71,6 +71,11 @@ a node only when it came, went or passed.
 | `passed` | Versions that came and went between the two times |
 | `undated` | Entries of `held_since` that may be newer: the move from `memory.db` recorded no add time for them |
 
+A long note, plan, skill or script shows at most 400 characters. In
+`added` and `ended` that is its start, as in `recall`. In `changed` both
+versions show the part around their first difference, since two long
+versions can share their start.
+
 Each list is newest first, with the count past the limit in `more`.
 
 ### 4. What makes two versions one entry

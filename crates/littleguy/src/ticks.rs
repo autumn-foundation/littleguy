@@ -163,6 +163,7 @@ impl Watched {
 
     /// Whether a person watches `run_id`. A run with no note of its own
     /// takes the note of the nearest run that started it.
+    #[cfg(any(feature = "api", feature = "google", test))]
     #[must_use]
     pub fn holds(&self, run_id: &str) -> bool {
         self.runs

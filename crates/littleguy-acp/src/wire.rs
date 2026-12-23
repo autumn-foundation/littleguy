@@ -80,6 +80,12 @@ pub enum Request {
     History,
     /// The conversations, for the one that goes on now.
     Conversations,
+    /// Whether the conversation that goes on holds a message of a thread
+    /// of the editor, for a load.
+    EditorThread {
+        /// The session id of the thread.
+        session: String,
+    },
 }
 
 impl Request {
@@ -326,13 +332,16 @@ enum Known {
         #[serde(default)]
         partial: bool,
     },
+    EditorThread {
+        joined: bool,
+    },
     Error {
         message: String,
     },
 }
 
 /// The kinds of [`Known`], as the wire spells them.
-const KNOWN: [&str; 13] = [
+const KNOWN: [&str; 14] = [
     "answered",
     "stopped",
     "reply",
@@ -345,6 +354,7 @@ const KNOWN: [&str; 13] = [
     "cleared",
     "history",
     "conversations",
+    "editor_thread",
     "error",
 ];
 
@@ -405,6 +415,12 @@ pub enum Response {
         /// keeps, so the first turns of the oldest conversation are gone.
         partial: bool,
     },
+    /// The answer to an [`Request::EditorThread`].
+    EditorThread {
+        /// Whether the conversation that goes on holds a message of the
+        /// thread.
+        joined: bool,
+    },
     /// The request failed.
     Error {
         /// What went wrong.
@@ -432,6 +448,7 @@ impl From<Known> for Response {
             Known::Stopped { stopped } => Self::Stopped { stopped },
             Known::History { turns } => Self::History { turns },
             Known::Conversations { entries, partial } => Self::Conversations { entries, partial },
+            Known::EditorThread { joined } => Self::EditorThread { joined },
             Known::Error { message } => Self::Error { message },
         }
     }

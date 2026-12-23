@@ -126,7 +126,7 @@ mod tests {
         assert_eq!(html.matches("data-empty=\"true\"").count(), 1);
         assert!(html.contains("<td>Thu 2026-12-10</td>"));
         assert!(html.contains("value=\"100\""));
-        assert!(html.contains("<td>$0.05</td>"));
+        assert!(html.contains("<td>$0.042</td>"));
         assert!(html.contains("the cost"));
         assert!(html.contains("in Europe/Paris"));
         assert!(html.contains("id=\"partial\""));

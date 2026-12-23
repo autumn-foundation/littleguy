@@ -9,6 +9,7 @@ use super::*;
 #[derive(Debug)]
 struct Fake {
     calls: Mutex<Vec<ApiCall>>,
+    reaches: Mutex<Vec<Reach>>,
     answer: ApiAnswer,
 }
 
@@ -16,6 +17,7 @@ impl Fake {
     fn new(status: u16, content_type: &str, body: &[u8]) -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
+            reaches: Mutex::default(),
             answer: ApiAnswer {
                 status,
                 headers: vec![
@@ -37,10 +39,37 @@ impl Fake {
 }
 
 impl ProviderApi for Fake {
-    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+    fn send_with(
+        &self,
+        call: ApiCall,
+        reach: Reach,
+    ) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
         self.calls.lock().unwrap().push(call);
+        self.reaches.lock().unwrap().push(reach);
         Box::pin(std::future::ready(Ok(self.answer.clone())))
     }
+}
+
+/// The reach that a test gives, with the runs and tools that asked.
+#[derive(Debug, Default)]
+struct Asked(Mutex<Vec<(String, String)>>);
+
+impl Reaches for Asked {
+    fn reach(&self, run_id: &str, tool: &str) -> Reach {
+        self.0
+            .lock()
+            .unwrap()
+            .push((run_id.to_owned(), tool.to_owned()));
+        if tool.ends_with("_send") {
+            Reach::Full
+        } else {
+            Reach::Read
+        }
+    }
+}
+
+fn reaches() -> Arc<dyn Reaches> {
+    Arc::new(Asked::default())
 }
 
 fn github() -> Vec<ApiIntegration> {
@@ -53,7 +82,7 @@ fn github() -> Vec<ApiIntegration> {
 
 fn tools_on(fake: &Arc<Fake>, max_chars: usize) -> (Arc<dyn Tool>, Arc<dyn Tool>) {
     let api: Arc<dyn ProviderApi> = Arc::clone(fake) as Arc<dyn ProviderApi>;
-    let mut tools = api_tools(&api, &github(), Some(max_chars)).into_iter();
+    let mut tools = api_tools(&api, &reaches(), &github(), Some(max_chars)).into_iter();
     (tools.next().unwrap(), tools.next().unwrap())
 }
 
@@ -83,7 +112,7 @@ fn a_read_is_untrusted_and_private_and_a_send_is_external() {
 #[test]
 fn no_integration_gives_no_tool() {
     let api: Arc<dyn ProviderApi> = Fake::new(200, "text/plain", b"");
-    assert!(api_tools(&api, &[], None).is_empty());
+    assert!(api_tools(&api, &reaches(), &[], None).is_empty());
 }
 
 #[tokio::test]
@@ -270,4 +299,20 @@ async fn a_call_that_could_leave_the_provider_is_refused_before_it_goes() {
     .await;
     assert!(both.is_err(), "a body and a form together are refused");
     assert!(fake.calls().is_empty(), "no refused call went out");
+}
+
+#[tokio::test]
+async fn each_call_asks_for_the_reach_of_its_run_and_tool() {
+    let fake = Fake::new(200, "application/json", b"{}");
+    let api: Arc<dyn ProviderApi> = Arc::clone(&fake) as Arc<dyn ProviderApi>;
+    let asked = Arc::new(Asked::default());
+    let reaches: Arc<dyn Reaches> = Arc::clone(&asked) as Arc<dyn Reaches>;
+    let tools = api_tools(&api, &reaches, &github(), None);
+    let input = json!({"integration": "github", "path": "/x", "method": "POST"});
+    for tool in &tools {
+        run(tool, input.clone()).await.unwrap();
+    }
+    let run = |tool: &str| (String::from("run-1"), tool.to_owned());
+    assert_eq!(*asked.0.lock().unwrap(), [run(GET_TOOL), run(SEND_TOOL)]);
+    assert_eq!(*fake.reaches.lock().unwrap(), [Reach::Read, Reach::Full]);
 }

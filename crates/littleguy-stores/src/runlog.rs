@@ -252,6 +252,23 @@ impl RunLog {
         })
     }
 
+    /// When the oldest model call that the ledger keeps ran, in epoch
+    /// milliseconds. `None` when it keeps none.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Tool` error when the file cannot be read.
+    pub fn first_call_ms(&self) -> Result<Option<i64>, AgentError> {
+        self.db.read(read_error, |conn| {
+            conn.query_row(
+                "SELECT min(recorded_at) FROM harvest_llm_ledger",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| read_error(&e))
+        })
+    }
+
     /// The model calls since `since_ms` in slots of `slot_ms`, the oldest
     /// first, one row for each slot with a call. The diary sums them into
     /// the days of the owner (ADR `the-owner-reads-the-diary`).
@@ -381,10 +398,12 @@ mod tests {
             )
             .unwrap();
         };
+        assert_eq!(RunLog::new(&db).first_call_ms().unwrap(), None);
         call(1, "openrouter:a/b", Some(300), 1000, 5_000);
         call(2, "openrouter:a/b", Some(200), 3000, 6_000);
         call(3, "littleguy-offline-1", None, 1, 7_000);
         call(4, "openrouter:a/b", Some(9_999), 1, 10);
+        assert_eq!(RunLog::new(&db).first_call_ms().unwrap(), Some(10));
         let usage = RunLog::new(&db).usage(1_000).unwrap();
         assert_eq!(
             usage,

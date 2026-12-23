@@ -11,7 +11,9 @@
 //!
 //! 1. The model list of OpenRouter, for `--model openrouter`. The daemon
 //!    reads it at start and keeps it in its data folder for a day, so a
-//!    restart reads no network.
+//!    restart reads no network. With `--base-url`, it asks that server
+//!    first. A relay may serve the model calls only, so when that server
+//!    has no such list, the daemon reads the list of OpenRouter itself.
 //! 2. The table of `littleguy_core::memory_room::window_tokens`.
 //!
 //! A model in neither place gets [`DEFAULT_WINDOW_TOKENS`], one million
@@ -27,6 +29,10 @@ use std::path::Path;
 #[cfg(feature = "openai")]
 use std::time::Duration;
 
+#[cfg(feature = "openai")]
+use littleguy_models::openai::OPENROUTER_BASE_URL;
+#[cfg(feature = "openai")]
+use littleguy_models::windows::fetch_openrouter;
 use littleguy_models::windows::window_in;
 #[cfg(feature = "openai")]
 use serde::{Deserialize, Serialize};
@@ -114,27 +120,38 @@ pub fn resolve(name: Option<&str>, listed: Option<&HashMap<String, u64>>) -> Opt
 struct Kept {
     /// When the list was read, in epoch milliseconds.
     read_ms: i64,
+    /// The base URL whose list this start asked for, as a digest: a base
+    /// URL may hold a secret. `None` is OpenRouter itself.
+    #[serde(default)]
+    base: Option<String>,
     /// The window of each model, by its id.
     windows: HashMap<String, u64>,
 }
 
 #[cfg(feature = "openai")]
-/// The kept list in `folder`, when it is younger than [`CACHE_FOR`] at
-/// `now_ms`.
-fn kept(folder: &Path, now_ms: i64) -> Option<HashMap<String, u64>> {
+/// The digest of the base URL `base`, as the kept list names it.
+fn base_digest(base: &str) -> String {
+    format!("{:016x}", crate::fnv::fnv1a(base))
+}
+
+#[cfg(feature = "openai")]
+/// The kept list in `folder` for `base`, when it is younger than
+/// [`CACHE_FOR`] at `now_ms`.
+fn kept(folder: &Path, base: Option<&str>, now_ms: i64) -> Option<HashMap<String, u64>> {
     let text = std::fs::read_to_string(folder.join(CACHE_FILE)).ok()?;
     let kept: Kept = serde_json::from_str(&text).ok()?;
     let age = now_ms.checked_sub(kept.read_ms)?;
     let fresh = i64::try_from(CACHE_FOR.as_millis()).unwrap_or(i64::MAX);
-    (0..fresh).contains(&age).then_some(kept.windows)
+    ((0..fresh).contains(&age) && kept.base == base.map(base_digest)).then_some(kept.windows)
 }
 
 #[cfg(feature = "openai")]
-/// Keeps `windows`, read at `now_ms`, in `folder`. A failed write only
-/// costs a read at the next start.
-fn keep(folder: &Path, windows: &HashMap<String, u64>, now_ms: i64) {
+/// Keeps `windows`, read for `base` at `now_ms`, in `folder`. A failed
+/// write only costs a read at the next start.
+fn keep(folder: &Path, base: Option<&str>, windows: &HashMap<String, u64>, now_ms: i64) {
     let kept = Kept {
         read_ms: now_ms,
+        base: base.map(base_digest),
         windows: windows.clone(),
     };
     let written = serde_json::to_vec(&kept)
@@ -148,30 +165,69 @@ fn keep(folder: &Path, windows: &HashMap<String, u64>, now_ms: i64) {
 /// The model list of OpenRouter: the kept one in `folder` when it is
 /// fresh, else a new read within [`FETCH_TIMEOUT`], kept in `folder`.
 /// `None` when neither works.
+///
+/// With a base URL `base`, that server answers first, with `key`. When it
+/// has no such list, OpenRouter itself answers, and never gets `key`.
 #[cfg(feature = "openai")]
-pub async fn openrouter_list(folder: Option<&Path>) -> Option<HashMap<String, u64>> {
+pub async fn openrouter_list(
+    folder: Option<&Path>,
+    base: Option<&str>,
+    key: Option<&str>,
+) -> Option<HashMap<String, u64>> {
+    list_from(folder, base, key, OPENROUTER_BASE_URL).await
+}
+
+/// [`openrouter_list`], with OpenRouter itself at `home`.
+#[cfg(feature = "openai")]
+async fn list_from(
+    folder: Option<&Path>,
+    base: Option<&str>,
+    key: Option<&str>,
+    home: &str,
+) -> Option<HashMap<String, u64>> {
     let now_ms = jiff::Timestamp::now().as_millisecond();
-    if let Some(windows) = folder.and_then(|folder| kept(folder, now_ms)) {
+    if let Some(windows) = folder.and_then(|folder| kept(folder, base, now_ms)) {
         return Some(windows);
     }
-    let read =
-        tokio::time::timeout(FETCH_TIMEOUT, littleguy_models::windows::fetch_openrouter()).await;
-    match read {
-        Ok(Ok(windows)) => {
+    // Two reads share the longest wait, so a base URL never makes a start
+    // slower.
+    let windows = match base {
+        None => read(home, None, FETCH_TIMEOUT).await,
+        Some(base) => match read(base, key, FETCH_TIMEOUT / 2).await {
+            Ok(windows) => Ok(windows),
+            Err(at_base) => {
+                tracing::debug!(error = %at_base, "the base URL has no model list, so OpenRouter answers");
+                read(home, None, FETCH_TIMEOUT / 2)
+                    .await
+                    .map_err(|at_home| format!("{at_home}; at the base URL: {at_base}"))
+            }
+        },
+    };
+    match windows {
+        Ok(windows) => {
             if let Some(folder) = folder {
-                keep(folder, &windows, now_ms);
+                keep(folder, base, &windows, now_ms);
             }
             Some(windows)
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             tracing::warn!(%error, "the model list of OpenRouter did not load");
             None
         }
-        Err(_) => {
-            tracing::warn!("the model list of OpenRouter did not load in time");
-            None
-        }
     }
+}
+
+/// The model list under `base`, within `wait`, or why there is none.
+#[cfg(feature = "openai")]
+async fn read(
+    base: &str,
+    key: Option<&str>,
+    wait: Duration,
+) -> Result<HashMap<String, u64>, String> {
+    tokio::time::timeout(wait, fetch_openrouter(base, key))
+        .await
+        .map_err(|_| String::from("no answer in time"))?
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -228,21 +284,25 @@ mod tests {
     fn a_kept_list_is_read_for_a_day() {
         let folder = tempfile::tempdir().unwrap();
         let windows = listed();
-        keep(folder.path(), &windows, 1_000);
-        assert_eq!(kept(folder.path(), 1_000), Some(windows.clone()));
+        keep(folder.path(), None, &windows, 1_000);
+        assert_eq!(kept(folder.path(), None, 1_000), Some(windows.clone()));
         let day = i64::try_from(CACHE_FOR.as_millis()).unwrap();
-        assert_eq!(kept(folder.path(), 1_000 + day - 1), Some(windows));
-        assert_eq!(kept(folder.path(), 1_000 + day), None, "a day old");
-        assert_eq!(kept(folder.path(), 999), None, "a clock that went back");
+        assert_eq!(kept(folder.path(), None, 1_000 + day - 1), Some(windows));
+        assert_eq!(kept(folder.path(), None, 1_000 + day), None, "a day old");
+        assert_eq!(
+            kept(folder.path(), None, 999),
+            None,
+            "a clock that went back"
+        );
     }
 
     #[cfg(feature = "openai")]
     #[test]
     fn a_missing_or_broken_list_is_not_kept() {
         let folder = tempfile::tempdir().unwrap();
-        assert_eq!(kept(folder.path(), 0), None);
+        assert_eq!(kept(folder.path(), None, 0), None);
         std::fs::write(folder.path().join(CACHE_FILE), "not json").unwrap();
-        assert_eq!(kept(folder.path(), 0), None);
+        assert_eq!(kept(folder.path(), None, 0), None);
     }
 
     #[cfg(feature = "openai")]
@@ -250,7 +310,101 @@ mod tests {
     async fn a_fresh_kept_list_reads_no_network() {
         let folder = tempfile::tempdir().unwrap();
         let now_ms = jiff::Timestamp::now().as_millisecond();
-        keep(folder.path(), &listed(), now_ms);
-        assert_eq!(openrouter_list(Some(folder.path())).await, Some(listed()));
+        keep(folder.path(), None, &listed(), now_ms);
+        assert_eq!(
+            openrouter_list(Some(folder.path()), None, None).await,
+            Some(listed())
+        );
+    }
+
+    /// A server that gives each connection `status` and `body`, and the
+    /// heads of the requests that it saw.
+    #[cfg(feature = "openai")]
+    async fn serve(
+        status: u16,
+        body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8(head).unwrap().to_lowercase());
+                let answer = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (base, seen)
+    }
+
+    #[cfg(feature = "openai")]
+    const LIST: &str = r#"{"data":[{"id":"fake/fake","context_length":4096}]}"#;
+
+    /// The base URL gets the read and the key, and OpenRouter gets
+    /// nothing (issue #522).
+    #[cfg(feature = "openai")]
+    #[tokio::test]
+    async fn the_base_url_gives_the_list() {
+        let (base, at_base) = serve(200, LIST).await;
+        let (home, at_home) = serve(200, LIST).await;
+        let folder = tempfile::tempdir().unwrap();
+        let list = || list_from(Some(folder.path()), Some(&base), Some("sk-1"), &home);
+        assert_eq!(list().await.unwrap().get("fake/fake").copied(), Some(4_096));
+        assert!(list().await.is_some(), "the kept list answers");
+        let heads = at_base.lock().unwrap().clone();
+        assert_eq!(heads.len(), 1);
+        assert!(heads[0].starts_with("get /v1/models "), "{heads:?}");
+        assert!(heads[0].contains("authorization: bearer sk-1"), "{heads:?}");
+        assert!(at_home.lock().unwrap().is_empty());
+    }
+
+    /// The relay of zerg refuses the list, and another server may list its
+    /// models with no window. OpenRouter then answers, with no key.
+    #[cfg(feature = "openai")]
+    #[tokio::test]
+    async fn openrouter_answers_for_a_base_url_with_no_list() {
+        for (status, body) in [(403, "no"), (200, r#"{"data":[{"id":"fake/fake"}]}"#)] {
+            let (base, _) = serve(status, body).await;
+            let (home, at_home) = serve(200, LIST).await;
+            let listed = list_from(None, Some(&base), Some("sk-1"), &home).await;
+            assert_eq!(listed.unwrap().get("fake/fake").copied(), Some(4_096));
+            let heads = at_home.lock().unwrap().clone();
+            assert!(!heads[0].contains("authorization"), "{heads:?}");
+        }
+        let (base, _) = serve(404, "").await;
+        assert_eq!(list_from(None, Some(&base), None, &base).await, None);
+    }
+
+    #[cfg(feature = "openai")]
+    #[test]
+    fn a_kept_list_serves_its_own_base_url() {
+        let folder = tempfile::tempdir().unwrap();
+        keep(folder.path(), Some("http://u:secret@a/v1"), &listed(), 0);
+        assert_eq!(
+            kept(folder.path(), Some("http://u:secret@a/v1"), 1),
+            Some(listed())
+        );
+        assert_eq!(kept(folder.path(), Some("http://b/v1"), 1), None);
+        assert_eq!(kept(folder.path(), None, 1), None);
+        let file = std::fs::read_to_string(folder.path().join(CACHE_FILE)).unwrap();
+        assert!(!file.contains("secret"), "{file}");
+        // The file of an older lg names no base URL: OpenRouter itself.
+        std::fs::write(
+            folder.path().join(CACHE_FILE),
+            r#"{"read_ms":0,"windows":{"m":1}}"#,
+        )
+        .unwrap();
+        assert!(kept(folder.path(), None, 1).is_some());
     }
 }

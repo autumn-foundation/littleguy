@@ -57,6 +57,25 @@ pub(super) fn listing(config: &Config, db: &RuntimeReads, assistant: &AgentId) -
     })
 }
 
+/// Whether the conversation that goes on holds a message of the editor
+/// thread `session`. The bridge keys each message by the session id, and a
+/// reopened thread adds a stamp after it, so the prefix finds both.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read.
+#[cfg(feature = "acp-load")]
+pub(super) fn editor_thread(db: &Path, assistant: &AgentId, session: &str) -> Result<Response> {
+    let prefix = format!("{}{session}-", littleguy_acp::bridge::MESSAGE_ID_PREFIX);
+    let thread = Agent {
+        key_prefix: &prefix,
+        ..agent(assistant)
+    };
+    Ok(Response::EditorThread {
+        joined: conversations::joined(db, thread)?,
+    })
+}
+
 /// The turns of conversation `id`.
 ///
 /// # Errors

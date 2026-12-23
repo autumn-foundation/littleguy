@@ -67,7 +67,7 @@ pub(super) fn answer(
         now_ms,
         days,
         // The read reaches back to `turns_ms`, so a purge of that day counts too.
-        partial: super::rhythm::lost(turns_ms, now_ms, config.runs.keep_days, found.first_ms),
+        partial: super::runs::lost(turns_ms, now_ms, config.runs.keep_days, found.first_ms),
         brief: Some(Brief {
             schedule: brief.schedule.clone(),
             zone,

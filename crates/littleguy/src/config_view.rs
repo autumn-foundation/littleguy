@@ -206,8 +206,13 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
             "quiet": beat.quiet.map(|quiet| format!("{}-{}", hhmm(quiet.start), hhmm(quiet.end))),
             "timezone": beat.timezone,
             "research": beat.research,
-            "deliver": match beat.deliver {
+            // The service with no user id, as the brief says only that it
+            // sends to a chat.
+            "deliver": match &beat.deliver {
                 HeartbeatDelivery::Web => "web",
+                HeartbeatDelivery::Chat(user) => {
+                    user.as_str().split_once(':').map_or("chat", |(service, _)| service)
+                }
             },
         })),
         "brief": config.brief.as_ref().map(|brief| json!({

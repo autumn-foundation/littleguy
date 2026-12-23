@@ -699,6 +699,9 @@ impl Daemon {
         // and the colleague rule.
         self.know_marks().await?;
         let id = self.routing.assistant().clone();
+        if let Some(state) = sqlite::state(&self.rt, &id).await? {
+            self.watch_the_waiting_run(&state);
+        }
         let run = self.drive_op(&id).await?;
         // A tick that ran in this drive can bring news. Keep it before an
         // early return.
@@ -734,6 +737,17 @@ impl Daemon {
                 .and_then(|s| s.last_answer.as_deref())
                 .unwrap_or_default(),
         ))
+    }
+
+    /// Notes that a person watches the run that waits, because the owner has
+    /// just answered it. It can be a heartbeat, and after a restart no
+    /// policy asked about it yet. Without the note, its approved write would
+    /// go through the read grant (ADR `calls-through-a-grant`). The policy
+    /// notes the run again at its next call.
+    fn watch_the_waiting_run(&self, state: &autumn_harvest_agent::AgentState) {
+        let run = super::run_id(state, state.segments);
+        let held = self.kit.presence.held.holds(&run);
+        self.kit.presence.watched.note(&run, !held);
     }
 
     /// `lg approve` and `lg deny`: decide, then drive the run on.

@@ -11354,8 +11354,10 @@ mod tests {
                     ),
                 )
                 .await;
-            let answer = reply_text(&copied);
-            assert!(answer.contains("Give the full text"), "{answer}");
+            assert!(
+                reply_text(&copied).contains("Give the full text"),
+                "the tool refuses the copy"
+            );
         }
 
         let failed = daemon

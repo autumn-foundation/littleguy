@@ -106,7 +106,7 @@ impl Preapproved {
 /// The tools that the engine adds to the harness itself, and `run_code`.
 /// None brings outside text that the mark counts. A sweep returns the
 /// answer of a quarantined run (ADR 0044).
-const ENGINE_TOOLS: [&str; 7] = [
+pub const ENGINE_TOOLS: [&str; 7] = [
     autumn_harvest_agent::memory::MEMORY_TOOL,
     autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
     autumn_harvest_agent::context_reset::SAVE_PROGRESS_TOOL,

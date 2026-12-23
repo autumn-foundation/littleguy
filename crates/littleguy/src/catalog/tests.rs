@@ -305,6 +305,14 @@ fn a_summary_is_the_first_sentence_and_short() {
     assert_eq!(summary(&long).chars().count(), MAX_SUMMARY_CHARS);
 }
 
+/// Issue #274: the cut never falls inside a word.
+#[test]
+fn a_long_summary_ends_at_a_whole_word() {
+    let cut = summary(&"abcdefghi ".repeat(40));
+    assert!(cut.chars().count() <= MAX_SUMMARY_CHARS, "{cut}");
+    assert!(cut.ends_with(" abcdefghi…"), "{cut}");
+}
+
 // The meta tools.
 
 #[test]
@@ -409,6 +417,26 @@ async fn describe_tool_refuses_a_tool_outside_the_catalog() {
     assert!(describe.execute(json!({}), &ctx()).await.is_err());
 }
 
+/// Issue #274: the engine adds `memory` itself, so it is in the tool list
+/// of the model and never in the catalog. The answer sends the model back
+/// to its tool list, not to a search that finds nothing.
+#[tokio::test]
+async fn a_tool_outside_the_catalog_that_the_run_can_have_goes_by_its_own_name() {
+    let catalog = catalog();
+    for name in ["memory", "load_skill", "run_code", DISCOVER_TOOLS] {
+        for meta_tool in [DESCRIBE_TOOL, EXECUTE_TOOL] {
+            let why = meta(&catalog, meta_tool)
+                .execute(json!({"name": name, "arguments": {}}), &ctx())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(why.contains(&format!("`{name}`")), "{meta_tool}: {why}");
+            assert!(why.contains("by its own name"), "{meta_tool}: {why}");
+            assert!(!why.contains("to find a tool"), "{meta_tool}: {why}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn execute_tool_runs_no_tool_and_says_why() {
     let catalog = catalog();
@@ -424,10 +452,11 @@ async fn execute_tool_runs_no_tool_and_says_why() {
         }
     };
     assert!(reason(json!({})).await.contains("`name`"));
+    let unknown = reason(json!({"name": "calendar", "arguments": {}})).await;
     assert!(
-        reason(json!({"name": "calendar", "arguments": {}}))
-            .await
-            .contains(DISCOVER_TOOLS)
+        unknown.contains("the catalog has no tool of that name")
+            && unknown.contains(DISCOVER_TOOLS),
+        "{unknown}"
     );
     for arguments in [json!(4), json!("{}"), Value::Null] {
         let why = reason(json!({"name": "mail_send", "arguments": arguments})).await;

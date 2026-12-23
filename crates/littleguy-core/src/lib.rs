@@ -92,6 +92,7 @@ pub mod tool_args;
 pub mod trace_context;
 pub mod unread;
 pub mod vet_verdict;
+pub mod word_cut;
 
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,

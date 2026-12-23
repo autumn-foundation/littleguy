@@ -48,14 +48,15 @@ const SYSTEM: &str = "You write a skill for one task, from a metaskill. The \
     instead of writing its steps again. Answer with the skill only, in \
     markdown, in 400 words or fewer.";
 
-/// The first sentence of `text`, cut at [`MAX_TOOL_CHARS`].
+/// The first sentence of `text`, cut after a whole word at
+/// [`MAX_TOOL_CHARS`].
 fn summary(text: &str) -> String {
     let first = text
         .split_inclusive(['.', '\n'])
         .next()
         .unwrap_or(text)
         .trim();
-    first.chars().take(MAX_TOOL_CHARS).collect()
+    littleguy_core::word_cut::cut(first, MAX_TOOL_CHARS)
 }
 
 /// The name and summary of each tool of `tools`, without the writer.

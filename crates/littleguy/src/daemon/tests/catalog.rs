@@ -213,3 +213,57 @@ async fn a_load_with_memory_off_mirrors_no_tool() {
         Vec::<String>::new()
     );
 }
+
+/// A log writer that keeps the text.
+#[cfg(feature = "self-debug")]
+#[derive(Clone, Default)]
+struct Kept(Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(feature = "self-debug")]
+impl std::io::Write for Kept {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Issue #274: the start line lists each tool that the catalog line lists.
+#[cfg(feature = "self-debug")]
+#[test]
+fn the_start_line_of_the_tools_names_config_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let kept = Kept::default();
+    let dispatch = || {
+        let writer = kept.clone();
+        tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    };
+    // With one subscriber alive, `tracing` asks only the thread that first
+    // reaches a log line. A test on another thread has no subscriber, so it
+    // would turn the line off for this one. A second subscriber makes
+    // `tracing` ask each of them.
+    let (reader, _second) = (dispatch(), dispatch());
+    tracing::dispatcher::with_default(&reader, || {
+        drop(open_with_send(
+            dir.path(),
+            &config(),
+            &Arc::new(AtomicUsize::new(0)),
+        ));
+    });
+    let log = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("the assistant tools"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains("config_summary"), "{}", lines[0]);
+    assert!(lines[0].contains("\"send\""), "{}", lines[0]);
+}

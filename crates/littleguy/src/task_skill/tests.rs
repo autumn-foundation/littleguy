@@ -54,6 +54,8 @@ fn the_request_holds_the_metaskill_the_task_the_tools_and_the_kept_names() {
 fn a_summary_is_the_first_sentence_cut_short() {
     assert_eq!(summary("Read a page. Then more."), "Read a page.");
     assert_eq!(summary(&"a".repeat(400)).chars().count(), MAX_TOOL_CHARS);
+    let long = summary(&"abcdefghi ".repeat(40));
+    assert!(long.ends_with(" abcdefghi…"), "{long}");
 }
 
 #[tokio::test]

@@ -435,7 +435,10 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
     let body = html! {
         (bar(csrf.token(), "/", count))
         main.chat {
-            div #scroller {
+            // The thread holds no control, so only Chromium lets the
+            // keyboard scroll it without a tab stop. The name says what
+            // the tab stop is.
+            div #scroller tabindex="0" role="region" aria-label="Conversation" {
                 div #thread aria-live="polite" {
                     @match &thread {
                         Answer::Thread { turns, earlier, .. } if turns.is_empty() && earlier.is_empty() => p.empty { "Say hi to littleguy." },
@@ -1084,7 +1087,8 @@ async fn past(
                 " · Read only. A new message goes to the "
                 a href="/" { "chat" } "."
             }
-            div #scroller {
+            // A tab stop, so the keyboard scrolls the thread, as on the chat.
+            div #scroller tabindex="0" role="region" aria-label="Conversation" {
                 div #thread {
                     @match &answer {
                         Answer::Conversation { turns, .. } => @for each in turns { (past_turn(each)) },

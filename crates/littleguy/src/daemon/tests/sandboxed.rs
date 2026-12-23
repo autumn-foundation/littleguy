@@ -761,6 +761,143 @@ async fn an_unpaired_requester_gets_no_answer_of_a_call_that_waited() {
     assert_eq!(kept_answers(&daemon), []);
 }
 
+/// A model that calls `run_code` two times for `twice`, then says `done`.
+/// It answers any other text with `ok: <text>`.
+#[cfg(feature = "discord")]
+#[derive(Debug)]
+struct Twice;
+
+#[cfg(feature = "discord")]
+impl AgentModel for Twice {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+    > {
+        use autumn_harvest_agent::{ChatRole, ContentPart, StopReason};
+        let messages = littleguy_core::op_plan::without_blocks(&request.messages);
+        let start = messages
+            .iter()
+            .rposition(|message| message.role == ChatRole::User)
+            .unwrap_or_default();
+        let user = MemoryModel::text(&messages[start]);
+        let calls = messages[start..]
+            .iter()
+            .filter(|message| message.role == ChatRole::Assistant)
+            .count();
+        let (content, stop_reason) = if user == "twice" && calls < 2 {
+            let call = ContentPart::ToolCall {
+                id: format!("twice-{calls}"),
+                name: String::from(crate::sandbox::TOOL),
+                arguments: serde_json::json!({"runtime": "sh", "code": "echo hi"}),
+            };
+            (call, StopReason::ToolUse)
+        } else if user == "twice" {
+            (ContentPart::Text(String::from("done")), StopReason::EndTurn)
+        } else {
+            (
+                ContentPart::Text(format!("ok: {user}")),
+                StopReason::EndTurn,
+            )
+        };
+        Box::pin(std::future::ready(Ok(autumn_harvest_agent::ChatResponse {
+            content: vec![content],
+            stop_reason,
+            usage: autumn_harvest_agent::TokenUsage::new(1, 1),
+        })))
+    }
+}
+
+/// The op of 43 waits two times. Between the two decisions it has no answer
+/// yet, and the newest answer is the answer to the owner.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_wait_of_an_op_sends_the_requester_no_older_answer() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(Some("42"), 3600);
+    config.discord.allowed = vec![discord_sender("42").unwrap(), discord_sender("43").unwrap()];
+    let runtime = crate::sandbox::runtime_on(
+        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        config.sandbox.as_ref().unwrap(),
+    )
+    .unwrap();
+    let extras = Extras {
+        sandbox: Some(runtime),
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Twice),
+        UID,
+        true,
+        extras,
+    )
+    .unwrap();
+    daemon
+        .chats
+        .set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+    daemon
+        .handle_request(UID, request("o-1", "PRIVATE-SENTINEL"))
+        .await;
+    daemon
+        .chat(Service::Discord, &of_43("7001", "twice"))
+        .await
+        .unwrap();
+    let approver = discord_sender("42").unwrap();
+    for press in ["lg:approve:1", "lg:approve:2"] {
+        let (_, record) = daemon.press(&approver, press);
+        daemon
+            .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+            .await;
+    }
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
+    let to_43: Vec<String> = fake
+        .sent()
+        .into_iter()
+        .filter(|sent| sent.channel_id == "dm43")
+        .map(|sent| sent.content)
+        .collect();
+    assert_eq!(to_43, ["done"]);
+}
+
+/// A sender leaves `allowed` while the daemon is down, with an answer that
+/// did not go out yet. The answer goes with the access.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_answer_goes_with_the_access_of_its_requester() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, backend, clock) = kept_rig(dir.path(), &fake, &["42", "43"]);
+    daemon
+        .chat(Service::Discord, &of_43("7001", "run echo hi"))
+        .await
+        .unwrap();
+    // The text that tells 43 to wait went out, so the store knows the chat.
+    daemon
+        .delivered(&discord_sender("43").unwrap(), "dm43", "7001")
+        .unwrap();
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    fake.fail_sends(1_000);
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    assert_eq!(kept_answers(&daemon).len(), 1);
+    drop(daemon);
+
+    fake.fail_sends(0);
+    let mut daemon = reopen_kept(dir.path(), &fake, &["42"], &backend, &clock);
+    advance(&clock, 600_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(sends_of(&fake, "ran: hi"), Vec::<String>::new());
+    assert_eq!(kept_answers(&daemon), []);
+}
+
 /// Issue #191: the tries of an answer stop after the last send.
 #[cfg(feature = "discord")]
 #[tokio::test(flavor = "multi_thread")]

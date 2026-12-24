@@ -56,9 +56,18 @@ fn add_refusal(shelf: &skills::Shelf, name: &str, taken: bool, replace: bool) ->
     }
 }
 
-/// Why skills are off in this daemon, or `None` when they work.
-fn off_reason(daemon: &Daemon) -> Option<String> {
-    off_for(daemon.skills_dir().is_some(), daemon.refine.is_some())
+/// Why `request` is off in this daemon, or `None` when it works.
+fn off_reason(daemon: &Daemon, request: &Request) -> Option<String> {
+    let (has_dir, has_refine) = (daemon.skills_dir().is_some(), daemon.refine.is_some());
+    match request {
+        Request::Skills
+        | Request::Metaskill
+        | Request::SetMetaskill { .. }
+        | Request::DecideMetaskillEdit { .. } => {
+            metaskill_off_for(has_dir, has_refine, daemon.kit.config.skills.mode)
+        }
+        _ => off_for(has_dir, has_refine),
+    }
 }
 
 /// Why skills are off with or without a folder and a refine section.
@@ -75,8 +84,23 @@ pub(super) fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
     })
 }
 
+/// Why the metaskill is off, or `None` when it works. A task skill goes
+/// into the turn, not into the overlay. So with `mode = "metaskill"` the
+/// metaskill works with no `[refine]` section (issue #383). In shelf mode
+/// it is off with the skills.
+fn metaskill_off_for(
+    has_dir: bool,
+    has_refine: bool,
+    mode: littleguy_core::config::SkillMode,
+) -> Option<String> {
+    let writes = mode == littleguy_core::config::SkillMode::Metaskill;
+    off_for(has_dir, has_refine || writes)
+}
+
 /// The answer to a listing of the skills: off, or the skills of `dir`
-/// and the drafts of `stores`.
+/// and the drafts of `stores`. In metaskill mode with no `[refine]`
+/// section, the listing carries the metaskill and says that no kept skill
+/// loads.
 ///
 /// # Errors
 ///
@@ -88,7 +112,12 @@ pub(super) fn listing_of(
     config: &SkillsConfig,
     consolidation_only: bool,
 ) -> Result<Response> {
-    if let Some(message) = off_for(dir.is_some(), has_refine) {
+    let off = if consolidation_only {
+        off_for(dir.is_some(), has_refine)
+    } else {
+        metaskill_off_for(dir.is_some(), has_refine, config.mode)
+    };
+    if let Some(message) = off {
         return Ok(Response::Off { message });
     }
     let listed = listing(dir, stores, config)?;
@@ -237,11 +266,26 @@ impl Daemon {
             .or_else(|| self.skills_default.clone())
     }
 
+    /// Why the skills of `dir` load nothing with no `[refine]` section, or
+    /// `None` when the folder has no skill or did not change since the last
+    /// note.
+    pub(super) fn unused_skills(&mut self, dir: &std::path::Path) -> Option<String> {
+        let stamp = skills::stamp(dir);
+        if self.skills_unused == stamp {
+            return None;
+        }
+        self.skills_unused = stamp;
+        (!self.skills_unused.is_empty())
+            .then(|| off_for(true, false))
+            .flatten()
+    }
+
     /// Puts the skills of the folder in the overlay, when the folder changed
     /// since the last sync. A failure goes to the log once: the next change
     /// of the folder tries again. The failure also stays in the skills
     /// listing until a sync succeeds. A log line alone hid a failed sync
-    /// for weeks (autumn-harvest issue #3163).
+    /// for weeks (autumn-harvest issue #3163). With no `[refine]` section,
+    /// no skill loads, and the log says so once for each change.
     pub(super) async fn sync_skills(&mut self) {
         // The skill tools read the folder of the config that runs now.
         self.kit.skills_dir.set(self.skills_dir());
@@ -250,9 +294,21 @@ impl Daemon {
             .set_consolidate(self.kit.config.skills.consolidate);
         self.kit.skills_dir.set_mode(self.kit.config.skills.mode);
         {
-            let (Some(dir), Some(refine)) = (self.skills_dir(), self.refine.as_deref()) else {
+            let Some(dir) = self.skills_dir() else {
                 return;
             };
+            let Some(refine) = self.refine.as_deref() else {
+                if let Some(reason) = self.unused_skills(&dir) {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        skills = self.skills_unused.len(),
+                        reason,
+                        "no skill of the folder loads"
+                    );
+                }
+                return;
+            };
+            self.skills_unused.clear();
             let stamp = skills::stamp(&dir);
             if self.skills_stamp.as_ref() == Some(&stamp) {
                 return;
@@ -311,7 +367,7 @@ impl Daemon {
         let scripts = self.scripts_request(Request::Scripts)?;
         Ok(with_sync_failure(
             with_chains(listed, Some(&scripts)),
-            self.skills_sync_failure.clone(),
+            unloaded(self.refine.is_some(), self.skills_sync_failure.as_deref()),
         ))
     }
 
@@ -354,7 +410,7 @@ impl Daemon {
     /// Handles one skills request of the owner. Each change answers with the
     /// listing after it, and syncs the overlay at once.
     pub(super) async fn skills_request(&mut self, request: Request) -> Result<Response> {
-        if let Some(message) = off_reason(self) {
+        if let Some(message) = off_reason(self, &request) {
             return Ok(
                 if matches!(request, Request::Skills | Request::SkillConsolidation) {
                     Response::Off { message }
@@ -1004,7 +1060,13 @@ fn listing(
     })
 }
 
-/// `listed` with `failure`, the reason the last sync failed. A listing of
+/// Why the kept skills of a listing do not load: no `[refine]` section, or
+/// `sync_failure`, the reason the last sync failed. `None` when they load.
+pub(super) fn unloaded(has_refine: bool, sync_failure: Option<&str>) -> Option<String> {
+    off_for(true, has_refine).or_else(|| sync_failure.map(str::to_owned))
+}
+
+/// `listed` with `failure`, the reason that the kept skills do not load. A listing of
 /// another kind stays as it is.
 pub(super) fn with_sync_failure(mut listed: Response, failure: Option<String>) -> Response {
     if let Response::Skills { sync_failure, .. } = &mut listed {

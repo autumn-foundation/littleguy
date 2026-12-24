@@ -323,4 +323,4 @@ impl ReplicaDestination for MemoryKeys {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -39,6 +39,8 @@ assistant read must not be able to plant one.
   with the folder's skills and every other part kept, and activates it.
   Nothing changes when the skills are already active. So skills need a
   `[refine]` section; without one, the listing is off and an action fails.
+  The log warns when the folder holds a skill, and `propose_skill` and
+  `record_skill` are not offered (issue #261).
 - **The engine's limits hold.** A file that the engine refuses (a bad
   name, a description that is not one line of at most 200 characters, a
   body over 32 KiB, more than 32 skills) does not load. The Skills tab and

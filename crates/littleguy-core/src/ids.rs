@@ -30,7 +30,7 @@ pub enum IdError {
     /// The text holds a byte that is not graphic ASCII.
     ///
     /// Graphic ASCII is `!` through `~`, so a space is refused too.
-    #[error("the {kind} holds a byte that is not graphic ASCII")]
+    #[error("the {kind} holds a space, a control byte or a byte that is not ASCII")]
     NotPrintable {
         /// The id type.
         kind: &'static str,
@@ -234,6 +234,10 @@ mod tests {
         assert_eq!(
             SenderId::new("a b"),
             Err(IdError::NotPrintable { kind: "sender id" })
+        );
+        assert_eq!(
+            OwnerName::new("a b").unwrap_err().to_string(),
+            "the owner name holds a space, a control byte or a byte that is not ASCII",
         );
         assert!(SenderId::new("x".repeat(MAX_ID_BYTES)).is_ok());
     }

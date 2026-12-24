@@ -38,6 +38,7 @@ use autumn_harvest_agent::{
 };
 use serde_json::{Value, json};
 
+use crate::empty_turn::{NO_ANSWER, is_blank};
 use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
 use crate::prefix::{CacheTtl, system_blocks};
 use crate::price::{UsageKey, usage_key};
@@ -483,6 +484,8 @@ pub fn wire_messages(request: &ChatRequest) -> Vec<Value> {
 }
 
 /// One assistant message. A turn with only tool calls has `null` content.
+/// A turn with no text and no call has [`NO_ANSWER`]: a provider behind
+/// OpenRouter can map the request to an API that refuses an empty message.
 fn assistant_message(parts: &[ContentPart]) -> Value {
     let text = text_of(parts);
     let calls: Vec<Value> = parts
@@ -500,11 +503,13 @@ fn assistant_message(parts: &[ContentPart]) -> Value {
             _ => None,
         })
         .collect();
-    let mut message = json!({"role": "assistant", "content": text});
+    let content = match (is_blank(&text), calls.is_empty()) {
+        (false, _) => json!(text),
+        (true, true) => json!(NO_ANSWER),
+        (true, false) => Value::Null,
+    };
+    let mut message = json!({"role": "assistant", "content": content});
     if !calls.is_empty() {
-        if text.is_empty() {
-            message["content"] = Value::Null;
-        }
         message["tool_calls"] = json!(calls);
     }
     message
@@ -736,6 +741,15 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
             Err(_) if stop_reason == StopReason::MaxTokens => {}
             Err(e) => return Err(e),
         }
+    }
+    // The engine runs no call of a capped turn, and it drops the whole turn
+    // when one is there. So the calls go, and the text reaches the person
+    // (issue #463). A turn with no text keeps its calls: an empty turn has
+    // no place in a transcript.
+    if stop_reason == StopReason::MaxTokens
+        && matches!(content.first(), Some(ContentPart::Text(text)) if !text.trim().is_empty())
+    {
+        content.truncate(1);
     }
     let count = |value: &Value| u32::try_from(value.as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
     let usage = &body["usage"];
@@ -1246,6 +1260,16 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
     }
 
+    // Issue #462: a provider behind OpenRouter can map the request to an API
+    // that refuses an empty assistant message.
+    #[test]
+    fn an_empty_answer_goes_back_with_a_note() {
+        for content in [vec![], vec![ContentPart::Text("\n".into())]] {
+            let message = assistant_message(&content);
+            assert_eq!(message, json!({"role": "assistant", "content": NO_ANSWER}));
+        }
+    }
+
     #[test]
     fn the_reasoning_effort_goes_in_the_field_of_each_provider() {
         let openrouter = |effort| {
@@ -1460,27 +1484,33 @@ mod tests {
 
     // Regression: a turn cut at the cap inside a call failed as a `Decode`
     // error. Now the cut call goes, as in the engine adapter, and the
-    // engine ends the turn as capped.
+    // engine ends the turn as capped. A whole call kept the engine from
+    // using the text of the turn (issue #463), so with text it goes too.
     #[test]
-    fn a_capped_turn_drops_a_cut_call() {
-        let body = json!({"choices": [{"finish_reason": "length", "message": {
-        "content": "Running it.",
-        "tool_calls": [
-            {"id": "a", "function": {"name": "now", "arguments": "{}"}},
-            {"id": "b", "function": {"name": "run_code", "arguments": "{\"code\": \"pri"}},
-        ]}}]});
-        let response = parse_response(&body).unwrap();
-        assert_eq!(response.stop_reason, StopReason::MaxTokens);
+    fn a_capped_turn_keeps_its_text_and_no_call() {
+        let capped = |text: &str| {
+            let body = json!({"choices": [{"finish_reason": "length", "message": {
+            "content": text,
+            "tool_calls": [
+                {"id": "a", "function": {"name": "now", "arguments": "{}"}},
+                {"id": "b", "function": {"name": "run_code", "arguments": "{\"code\": \"pri"}},
+            ]}}]});
+            let response = parse_response(&body).unwrap();
+            assert_eq!(response.stop_reason, StopReason::MaxTokens);
+            response.content
+        };
         assert_eq!(
-            response.content,
-            vec![
-                ContentPart::Text("Running it.".into()),
-                ContentPart::ToolCall {
-                    id: "a".into(),
-                    name: "now".into(),
-                    arguments: json!({}),
-                },
-            ]
+            capped("Running it."),
+            vec![ContentPart::Text("Running it.".into())]
+        );
+        // With no text, the whole call stays, so the turn is not empty.
+        assert_eq!(
+            capped(""),
+            vec![ContentPart::ToolCall {
+                id: "a".into(),
+                name: "now".into(),
+                arguments: json!({}),
+            }]
         );
     }
 

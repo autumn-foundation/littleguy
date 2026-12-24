@@ -77,7 +77,9 @@ The verified findings:
   request reads the findings of one sweep call that share its instruction
   and names each pair that contradicts. Each such pair gets a
   `CONTRADICTS` edge, and each finding of a pair gets `disputed: true`.
-  The judge never picks a winner.
+  The judge never picks a winner. A request that fails, or an answer
+  with no `pairs` array, leaves the findings of the call ungraded, so the
+  next pass asks again (issue #328).
 - **The judge is cheap and the owner's.** `[research] judge` names the
   model. With no value it is the model of the research kind. `[research]
   support = false` turns the support pass and the conflict pass off. Both
@@ -88,6 +90,8 @@ The verified findings:
 - **Recall shows the grade.** A finding hit of `recall` and `connect`
   carries `quote`, `support`, and `disputed` when set. A hit with `none`
   or `contradicted` support still shows, so the model sees the failure.
+  The owner's `recall` hit carries the same fields, and `lg recall` shows
+  the grade before the text (issue #328).
 - **Decompose on disagreement only.** The house prompt gains one
   paragraph: when two rows of a sweep, or two recalled findings, disagree
   on a fact, write out what each source says, what you held before, and

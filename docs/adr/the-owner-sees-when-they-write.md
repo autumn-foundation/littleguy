@@ -37,7 +37,8 @@ the owner, with the time it arrived, until the purge of its run (ADR
   length, the earlier start wins.
 - **The advice.** With quiet hours and a heartbeat, the answer names the
   `[heartbeat] quiet` line that keeps the heartbeat still then, and the
-  `timezone` line when the heartbeat runs in another zone. When the
+  `timezone` line when the heartbeat runs in another zone. It gives the
+  lines alone, not a section, so the other keys stay (issue #414). When the
   heartbeat already keeps exactly those hours, it says so. With no
   heartbeat, it names the hours alone.
 - **It changes nothing.** The owner reads the line, edits `lg.toml` and

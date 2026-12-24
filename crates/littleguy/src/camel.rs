@@ -963,7 +963,7 @@ mod tests {
             let long = format!("{}{}", "p".repeat(pad), "é".repeat(200));
             assert!(matches!(
                 agent_message_id("inbox", &long),
-                Err(MappingError::Deserialize(m)) if m.contains("graphic ASCII")
+                Err(MappingError::Deserialize(m)) if m.contains("not ASCII")
             ));
         }
     }

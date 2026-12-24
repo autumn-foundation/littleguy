@@ -724,8 +724,7 @@ fn read_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
         move |input| {
             let patches = Arc::clone(&shared);
             async move {
-                let id = input["id"]
-                    .as_i64()
+                let id = littleguy_core::tool_args::whole(&input["id"])
                     .ok_or_else(|| refuse("`id` must be a whole number"))?;
                 let patch = patches
                     .stores
@@ -793,8 +792,7 @@ fn withdraw_patch(patches: &Arc<Patches>) -> Arc<dyn Tool> {
         move |input| {
             let patches = Arc::clone(&shared);
             async move {
-                let id = input["id"]
-                    .as_i64()
+                let id = littleguy_core::tool_args::whole(&input["id"])
                     .ok_or_else(|| refuse("`id` must be a whole number"))?;
                 if patches.stores.withdraw_patch(id, now_ms())? {
                     Ok(json!({"patch": id, "status": "withdrawn"}))

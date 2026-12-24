@@ -234,7 +234,11 @@ impl FakeGithub {
 }
 
 impl ProviderApi for FakeGithub {
-    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+    fn send_with(
+        &self,
+        call: ApiCall,
+        _reach: littleguy_core::grant_reach::Reach,
+    ) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
         let answer = self.handle(&call);
         Box::pin(async move { Ok(answer) })
     }

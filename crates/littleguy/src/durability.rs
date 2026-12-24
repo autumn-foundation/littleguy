@@ -36,6 +36,7 @@
 #[cfg(feature = "aletheia")]
 mod memory;
 mod ownership;
+mod release;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -737,11 +738,38 @@ impl Durability {
                 if let Some(memory) = &memory {
                     memory.release_ownership().await;
                 }
-                if self.databases.release_ownership().await {
+                if self.release_slots().await {
                     tracing::info!("the host released its slots");
                 }
             }
         }
+        // The fleets keep their volume locks until the release is over.
+        #[cfg(feature = "aletheia")]
+        drop(memory);
+    }
+
+    /// Casts the release vote of the tenant fleet, the last vote. The
+    /// engine tries each volume lock once. A child that this process forks
+    /// at that moment makes the try fail, so the release then waits for the
+    /// locks itself (issue #366).
+    async fn release_slots(&self) -> bool {
+        if self.databases.release_ownership().await {
+            return true;
+        }
+        let Some(ownership) = self.databases.ownership() else {
+            return false;
+        };
+        let root = self.databases.root().to_path_buf();
+        // The memory fleet is there only when the claim has two members.
+        #[cfg(feature = "aletheia")]
+        let roots = if ownership.members() > 1 {
+            vec![root.join(MEMORY_DIR), root]
+        } else {
+            vec![root]
+        };
+        #[cfg(not(feature = "aletheia"))]
+        let roots = vec![root];
+        release::release_when_alone(ownership, roots).await
     }
 }
 

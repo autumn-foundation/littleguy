@@ -70,6 +70,7 @@ use autumn_harvest_agent::{
 };
 use serde_json::{Value, json};
 
+use crate::empty_turn::{NO_ANSWER, is_blank};
 pub use crate::prefix::{CacheTtl, MEMORY_HEAD, prefix_blocks, split_snapshot, system_blocks};
 use crate::price::{self, CacheWrites, UsageKey, usage_key};
 use crate::recent::Recent;
@@ -272,7 +273,8 @@ impl ClaudeModel {
         let response = parse_response(body)?;
         let context = turn_context(request, &self.model);
         if let Some(id) = body["id"].as_str() {
-            let key = answer_key(request, &self.model, &visible(&turn_blocks(body)));
+            let shown = or_note(visible(&turn_blocks(body)));
+            let key = answer_key(request, &self.model, &shown);
             self.ids.put(key, id.to_owned());
         }
         let messages = sent["messages"].as_array().map_or(&[][..], Vec::as_slice);
@@ -843,17 +845,37 @@ fn turn_key(before: &[Value], visible: &[Value]) -> String {
 /// After a fallback block, a model-internal block before the boundary
 /// belongs to the declined attempt, so it does not go back. A text block
 /// before the boundary does. The fallback block is an audit marker only.
+///
+/// A blank text block does not go back either: the API refuses it.
+///
+/// A cut turn with text ends at its last text and holds no call. The engine
+/// runs no call of a cut turn, and it drops the whole turn when one is
+/// there, so the person would not see the text (issue #463). The API takes
+/// no turn that ends in a thinking block, so what came after the text goes
+/// too. A cut turn with no text stays as it is.
 fn turn_blocks(body: &Value) -> Vec<Value> {
-    let blocks: Vec<Value> = body["content"].as_array().cloned().unwrap_or_default();
-    let Some(boundary) = blocks.iter().rposition(|b| b["type"] == "fallback") else {
-        return blocks;
-    };
-    blocks[..boundary]
-        .iter()
-        .filter(|b| b["type"] == "text")
-        .chain(&blocks[boundary + 1..])
+    let mut blocks: Vec<Value> = body["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] != "text" || !b["text"].as_str().is_some_and(is_blank))
         .cloned()
-        .collect()
+        .collect();
+    if let Some(boundary) = blocks.iter().rposition(|b| b["type"] == "fallback") {
+        blocks = blocks[..boundary]
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .chain(&blocks[boundary + 1..])
+            .cloned()
+            .collect();
+    }
+    if body["stop_reason"].as_str().is_some_and(capped)
+        && let Some(last) = blocks.iter().rposition(|b| b["type"] == "text")
+    {
+        blocks.truncate(last + 1);
+        blocks.retain(|block| block["type"] != "tool_use");
+    }
+    blocks
 }
 
 /// The text and tool-call blocks of `blocks`, as a request sends them.
@@ -873,8 +895,22 @@ fn visible(blocks: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// The `blocks` of an assistant message, or [`NO_ANSWER`] when it has none.
+/// The API refuses an empty message, and with it each later request of the
+/// conversation (issue #462).
+fn or_note(blocks: Vec<Value>) -> Vec<Value> {
+    if blocks.is_empty() {
+        vec![json!({"type": "text", "text": NO_ANSWER})]
+    } else {
+        blocks
+    }
+}
+
 /// The key and the raw turn of a response that holds more than text and
 /// tool calls, such as a thinking block. `None` when nothing needs a replay.
+///
+/// A turn with no text and no tool call also gives `None`. The API refuses
+/// a message of thinking alone, and a cut can leave the thinking unsigned.
 ///
 /// `before` is the [`turn_context`] of the request that got the response,
 /// `model` the model it asked for and `sent` the messages it sent. A body
@@ -896,7 +932,7 @@ pub fn replayable(
     }
     let blocks = turn_blocks(body);
     let shown = visible(&blocks);
-    (blocks.len() > shown.len()).then(|| {
+    (!shown.is_empty() && blocks.len() > shown.len()).then(|| {
         let raw = RawTurn {
             sent_before: sent_digest(sent),
             blocks,
@@ -1169,14 +1205,14 @@ pub fn wire_messages(request: &ChatRequest) -> Vec<Value> {
         .filter(|m| m.role != ChatRole::System)
         .map(|message| {
             // Tool results go back in a user turn.
-            let role = if message.role == ChatRole::Assistant {
-                "assistant"
-            } else {
-                "user"
-            };
+            let assistant = message.role == ChatRole::Assistant;
+            let role = if assistant { "assistant" } else { "user" };
             let content: Vec<Value> = message
                 .content
                 .iter()
+                .filter(|part| {
+                    !(assistant && matches!(part, ContentPart::Text(text) if is_blank(text)))
+                })
                 .map(|part| match part {
                     ContentPart::Text(text) => json!({"type": "text", "text": text}),
                     ContentPart::ToolCall {
@@ -1190,6 +1226,7 @@ pub fn wire_messages(request: &ChatRequest) -> Vec<Value> {
                     } => json!({"type": "tool_result", "tool_use_id": tool_call_id, "content": content}),
                 })
                 .collect();
+            let content = if assistant { or_note(content) } else { content };
             json!({"role": role, "content": content})
         })
         .collect()
@@ -1686,6 +1723,36 @@ mod tests {
         );
     }
 
+    // Regression for issue #463: a whole call in a cut turn kept the engine
+    // from using the text of the turn, so the person never saw it.
+    #[test]
+    fn a_capped_turn_ends_at_its_text_and_holds_no_call() {
+        let thinking = |text: &str| json!({"type": "thinking", "thinking": text, "signature": "s"});
+        let text = json!({"type": "text", "text": "Running it."});
+        let call = json!({"type": "tool_use", "id": "t", "name": "now", "input": {}});
+        let body = |stop: &str, content: Vec<Value>| {
+            json!({"type": "message", "stop_reason": stop, "content": content,
+                   "usage": {"input_tokens": 1, "output_tokens": 1}})
+        };
+        let blocks = vec![thinking("a"), text.clone(), thinking("b"), call.clone()];
+        for stop in ["max_tokens", "model_context_window_exceeded"] {
+            let cut = body(stop, blocks.clone());
+            assert_eq!(
+                parse_response(&cut).unwrap().content,
+                vec![ContentPart::Text("Running it.".into())],
+                "{stop}"
+            );
+            // The raw turn that a later request replays matches it.
+            let (_, raw) = replayable(&[], &cut, DEFAULT_MODEL, &[]).unwrap();
+            assert_eq!(raw.blocks, vec![thinking("a"), text.clone()], "{stop}");
+            // With no text, the call stays, so the turn is not empty.
+            let silent = body(stop, vec![call.clone()]);
+            assert_eq!(parse_response(&silent).unwrap().content.len(), 1, "{stop}");
+        }
+        let whole = body("tool_use", blocks);
+        assert_eq!(parse_response(&whole).unwrap().content.len(), 2);
+    }
+
     /// The events of a stream whose last tool input stops at `stop`, cut
     /// inside its JSON.
     fn cut_stream(stop: &str) -> Vec<Value> {
@@ -1723,6 +1790,112 @@ mod tests {
                 "{stop}"
             );
         }
+    }
+
+    /// `request` after the answer `content` and the next message.
+    fn after_answer(mut request: ChatRequest, content: Vec<ContentPart>) -> ChatRequest {
+        request.messages.push(ChatMessage {
+            role: ChatRole::Assistant,
+            content,
+        });
+        request
+            .messages
+            .push(ChatMessage::text(ChatRole::User, "next"));
+        request
+    }
+
+    // Regression for issue #462: a turn cut inside its only call is empty.
+    // The API refuses an empty message, so each later message failed.
+    #[test]
+    fn a_turn_cut_inside_its_only_call_goes_back_with_a_note() {
+        for stop in ["max_tokens", "model_context_window_exceeded"] {
+            // The first text block starts empty, so a cut can leave it blank.
+            for blank in [None, Some(""), Some("\n\n")] {
+                let mut events = cut_stream(stop);
+                match blank {
+                    None => drop(events.drain(1..4)),
+                    Some(text) => events[2]["delta"]["text"] = json!(text),
+                }
+                let (body, _) = streamed(&events).unwrap();
+                let response = parse_response(&body).unwrap();
+                assert_eq!(response.stop_reason, StopReason::MaxTokens);
+                assert_eq!(response.content, vec![], "{stop} {blank:?}");
+                let sent = wire_messages(&after_answer(request(), response.content));
+                assert_eq!(
+                    sent[sent.len() - 2],
+                    json!({"role": "assistant",
+                           "content": [{"type": "text", "text": NO_ANSWER}]})
+                );
+            }
+        }
+    }
+
+    // A stored transcript can hold a blank text block from an older release.
+    #[test]
+    fn a_blank_text_block_stays_off_the_wire() {
+        let call = ContentPart::ToolCall {
+            id: "t".into(),
+            name: "read_file".into(),
+            arguments: json!({}),
+        };
+        let sent = wire_messages(&after_answer(
+            request(),
+            vec![ContentPart::Text(" \n".into()), call],
+        ));
+        let blocks = sent[sent.len() - 2]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "tool_use");
+    }
+
+    // An assistant message cannot hold thinking alone. A cut can also leave
+    // the thinking with no signature.
+    #[test]
+    fn a_turn_with_thinking_alone_is_not_replayed() {
+        let turns = Turns::default();
+        let cut = json!({"type": "message", "model": DEFAULT_MODEL,
+            "stop_reason": "max_tokens",
+            "content": [{"type": "thinking", "thinking": "hm", "signature": ""}]});
+        ask_and_keep(&turns, &request(), &cut);
+        let content = parse_response(&cut).unwrap().content;
+        let next = replay_body(&turns, &after_answer(request(), content));
+        let messages = next["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[messages.len() - 2]["content"],
+            json!([{"type": "text", "text": NO_ANSWER}])
+        );
+    }
+
+    // The thinking of a turn still goes back when the turn has a blank text
+    // block, and the blank block does not.
+    #[test]
+    fn a_replayed_turn_loses_its_blank_text_block() {
+        let turns = Turns::default();
+        let answer = json!({"type": "message", "model": DEFAULT_MODEL,
+        "stop_reason": "end_turn",
+        "content": [
+            {"type": "thinking", "thinking": "hm", "signature": "s"},
+            {"type": "text", "text": "\n\n"},
+            {"type": "text", "text": "Done."},
+        ]});
+        ask_and_keep(&turns, &request(), &answer);
+        let content = parse_response(&answer).unwrap().content;
+        let next = replay_body(&turns, &after_answer(request(), content));
+        let messages = next["messages"].as_array().unwrap();
+        let blocks = messages[messages.len() - 2]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["signature"], "s");
+        assert_eq!(blocks[1]["text"], "Done.");
+    }
+
+    // The next request still names the response of an empty turn.
+    #[test]
+    fn an_empty_turn_keeps_its_response_id() {
+        let model = ClaudeModel::new("key").diagnostics(true);
+        let cut = json!({"type": "message", "id": "msg_cut", "model": DEFAULT_MODEL,
+            "stop_reason": "max_tokens", "content": []});
+        let content = finish(&model, &request(), &cut).content;
+        let next = model.body(&after_answer(request(), content));
+        assert_eq!(next["diagnostics"]["previous_message_id"], "msg_cut");
     }
 
     #[test]

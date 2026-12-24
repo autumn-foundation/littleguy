@@ -19,8 +19,11 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 /// to the owner, the run log and the trajectory carry it.
 pub const WINDOW_FULL: &str = "window_full";
 
-/// The model list of OpenRouter. It needs no key.
-pub const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
+/// The URL of the model list under the base URL `base`.
+#[must_use]
+pub fn models_url(base: &str) -> String {
+    format!("{}/models", base.trim_end_matches('/'))
+}
 
 /// The most models that a list may hold. The list of OpenRouter holds a
 /// few hundred, so this bound only stops a broken answer.
@@ -129,24 +132,43 @@ pub fn window_in<S: std::hash::BuildHasher>(
         .copied()
 }
 
-/// Reads the model list of OpenRouter.
+/// Reads the model list in the form of OpenRouter under the base URL
+/// `base`. The list of OpenRouter itself needs no `key`. A proxy may.
 ///
 /// # Errors
 ///
-/// Returns an error when the request fails or the answer is not a list.
+/// Returns an error when the request fails, or the answer is not a list
+/// or names no window. Another server may list its models with no window,
+/// and such a list helps no one.
 #[cfg(feature = "openai")]
-pub async fn fetch_openrouter() -> Result<HashMap<String, u64>, AgentError> {
-    let response = crate::http::client()?
-        .get(OPENROUTER_MODELS_URL)
-        .send()
-        .await
-        .map_err(|e| AgentError::new(ErrorKind::Transport, format!("the model list: {e}")))?;
+pub async fn fetch_openrouter(
+    base: &str,
+    key: Option<&str>,
+) -> Result<HashMap<String, u64>, AgentError> {
+    let mut call = crate::http::client()?.get(models_url(base));
+    if let Some(key) = key {
+        call = call.bearer_auth(key);
+    }
+    // A base URL may hold a secret, so the error leaves the URL out.
+    let response = call.send().await.map_err(|e| {
+        AgentError::new(
+            ErrorKind::Transport,
+            format!("the model list: {}", e.without_url()),
+        )
+    })?;
     let status = response.status().as_u16();
     let text = crate::http::read_body(response).await?;
     if !(200..300).contains(&status) {
         return Err(refusal(status, &text, crate::http::error_kind(status)));
     }
-    parse_openrouter(&text)
+    let windows = parse_openrouter(&text)?;
+    if windows.is_empty() {
+        return Err(AgentError::new(
+            ErrorKind::Decode,
+            "the model list names no window",
+        ));
+    }
+    Ok(windows)
 }
 
 #[cfg(test)]
@@ -226,6 +248,12 @@ mod tests {
             Some(200_000)
         );
         assert_eq!(window_in(&windows, "~other/model"), None);
+    }
+
+    #[test]
+    fn the_list_is_under_the_base_url() {
+        assert_eq!(models_url("http://h:1/v1/"), "http://h:1/v1/models");
+        assert_eq!(models_url("http://h:1/v1"), "http://h:1/v1/models");
     }
 
     #[test]

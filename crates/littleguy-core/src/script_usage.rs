@@ -67,9 +67,35 @@ pub struct Exit {
 /// The whole-match form of `pattern`. The pattern compiles alone first.
 /// So its groups balance, and it cannot close the wrapper group and add
 /// an alternative outside the anchors, as `a)|(?:b` would.
+///
+/// A pattern such as `(?x)a#` ends in a comment, and the comment takes in
+/// the end of the wrapper (issue 344). Then a line feed ends the comment.
+/// Under `(?x)` it matches nothing itself.
 fn anchored(pattern: &str) -> Result<regex::Regex, regex::Error> {
     regex::Regex::new(pattern)?;
     regex::Regex::new(&format!("^(?:{pattern})$"))
+        .or_else(|_| regex::Regex::new(&format!("^(?:{pattern}\n)$")))
+}
+
+/// Why the names of a new draft are refused, or `None` when each one
+/// reads as one argument in the usage [`line`] (issue 344).
+///
+/// It is apart from [`refusal`], because `run_script` applies that one to
+/// each accepted script. A script that the owner accepted with such a name
+/// still runs.
+#[must_use]
+pub fn name_refusal(usage: &Usage) -> Option<String> {
+    let at = usage.args.iter().position(|arg| {
+        let name = arg.name.trim();
+        name.contains(['<', '>', '[', ']'])
+            || name.chars().any(char::is_control)
+            || crate::code_text::hidden(name) > 0
+    })?;
+    Some(format!(
+        "the name of argument {} holds `<`, `>`, `[`, `]`, a line break or a character that does \
+         not show. The usage line puts each name in `<>` or `[]`, so use plain words",
+        at + 1
+    ))
 }
 
 /// Why `usage` is refused, or `None` when it is valid.

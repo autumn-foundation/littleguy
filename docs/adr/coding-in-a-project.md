@@ -242,8 +242,11 @@ PR is not a destructive action."
   with force, since the branch belongs to the agent, and refuses a range
   that changes `.github/`, adds a submodule or holds a house key. It
   writes the index as a tree and checks each file that the tree changes
-  from the fork point, with no cut. It reads each blob by its id. Then
-  it commits that tree and pushes that commit, so a later change to the
+  from the fork point, with no cut. It reads each blob by its id. It
+  also reads each earlier commit past the fork point for a house key: the
+  message, the file names and the files. A push sends each commit, so a
+  key that a later commit removes is refused too (issue #453). Then it
+  commits that tree and pushes that commit, so a later change to the
   checkout is not pushed. The result lists at most 200 files. Before it
   commits, it refuses a topic that clashes with a branch of the remote,
   such as the topic `a/b` when the branch of `a` exists. After a push, it removes

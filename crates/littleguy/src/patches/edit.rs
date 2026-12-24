@@ -67,7 +67,8 @@ pub enum EditError {
     /// A path is not one that a patch may write.
     #[error(
         "edit {index}: `{path}` is not a path that a patch may write. A path is relative, uses \
-         `/`, has no empty, `.`, `..` or `.git` segment, and is not under `.github/`"
+         `/`, has no empty, `.`, `..` or `.git` segment, and is not under `.github/`. \
+         A name that Windows reads as `.git` or `.github` counts too"
     )]
     Path {
         /// The 1-based number of the edit.
@@ -470,7 +471,14 @@ mod tests {
     fn a_bad_shape_is_refused_before_any_file_is_read() {
         let none: &[Edit] = &[];
         assert_eq!(check(none).unwrap_err(), EditError::Empty);
-        for path in [".github/workflows/ci.yml", "../x", "/etc/passwd", "a//b"] {
+        for path in [
+            ".github/workflows/ci.yml",
+            ".github./x",
+            "GIT~1/config",
+            "../x",
+            "/etc/passwd",
+            "a//b",
+        ] {
             assert!(matches!(
                 check(&[replace(path, "a", "b")]).unwrap_err(),
                 EditError::Path { index: 1, .. }

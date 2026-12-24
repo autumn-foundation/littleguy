@@ -48,6 +48,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_util::sync::CancellationToken;
 
+mod seatbelt;
 #[cfg(test)]
 mod tests;
 
@@ -261,6 +262,8 @@ pub struct HostBackend {
     scratch_root: PathBuf,
     /// The environment of the code, before `PATH`, `PWD` and the plan.
     env: Vec<(OsString, OsString)>,
+    /// The Seatbelt profile, when each command runs inside one.
+    seatbelt: Option<seatbelt::Policy>,
     /// The list of the calls that run.
     live: &'static Live,
 }
@@ -288,8 +291,46 @@ impl HostBackend {
             work_dir,
             scratch_root,
             env: child_env(parent, secrets),
+            seatbelt: None,
             live: &LIVE,
         }
+    }
+
+    /// A macOS backend with access only to the named folders and the
+    /// platform runtime. The child starts with no inherited variables.
+    #[cfg(target_os = "macos")]
+    pub(super) fn seatbelt(
+        work_dir: &Path,
+        read_only: &[PathBuf],
+        network: bool,
+    ) -> anyhow::Result<Self> {
+        use anyhow::Context as _;
+
+        let home =
+            std::env::var_os("HOME").and_then(|home| PathBuf::from(home).canonicalize().ok());
+        let resolve = |path: &Path| -> anyhow::Result<PathBuf> {
+            let dir = path
+                .canonicalize()
+                .with_context(|| format!("opening {} for Seatbelt", path.display()))?;
+            if !dir.is_dir()
+                || dir.parent().is_none()
+                || home.as_ref().is_some_and(|home| home.starts_with(&dir))
+            {
+                anyhow::bail!("Seatbelt needs a project folder, found {}", dir.display());
+            }
+            Ok(dir)
+        };
+        let work_dir = resolve(work_dir)?;
+        let roots = read_only
+            .iter()
+            .map(|dir| resolve(dir))
+            .collect::<anyhow::Result<_>>()?;
+        let scratch = std::env::temp_dir()
+            .canonicalize()
+            .context("opening the Seatbelt scratch root")?;
+        let mut backend = Self::with_env(work_dir, scratch, [], &[]);
+        backend.seatbelt = Some(seatbelt::Policy::new(roots, network));
+        Ok(backend)
     }
 
     /// This backend with its calls on `live` rather than the list of the
@@ -319,11 +360,14 @@ impl HostBackend {
         cancel: CancellationToken,
     ) -> Result<SandboxOutcome, SandboxError> {
         plan.validate()?;
-        // Only a namespace can take the network away, and this backend
-        // makes none. So it refuses rather than pretend.
-        if plan.network == NetworkPolicy::Deny {
+        if plan.network == NetworkPolicy::Deny && self.seatbelt.is_none() {
             return Err(SandboxError::Config(String::from(
                 "the host backend cannot take the network from the code",
+            )));
+        }
+        if plan.network == NetworkPolicy::Allow && !self.supports_network() {
+            return Err(SandboxError::Config(String::from(
+                "Seatbelt denies network access",
             )));
         }
         if cancel.is_cancelled() {
@@ -332,17 +376,21 @@ impl HostBackend {
         let scratch = Scratch::create(&self.scratch_root, run_id, self.live)?;
         write_files(scratch.path(), &plan)?;
         let argv = argv_in(&plan, scratch.path());
-        let ran = self.spawn_and_wait(&argv, &plan, &cancel).await;
+        let ran = self
+            .spawn_and_wait(&argv, scratch.path(), &plan, &cancel)
+            .await;
         let collected = match ran {
             Ok(ran) => {
                 let work_dir = self.work_dir.clone();
                 let collect_plan = plan.clone();
-                let outputs =
-                    tokio::task::spawn_blocking(move || collect_outputs(&work_dir, &collect_plan))
-                        .await
-                        .map_err(|e| {
-                            SandboxError::Unavailable(format!("the output collection failed: {e}"))
-                        });
+                let confined = self.seatbelt.is_some();
+                let outputs = tokio::task::spawn_blocking(move || {
+                    collect_outputs(&work_dir, &collect_plan, confined)
+                })
+                .await
+                .map_err(|e| {
+                    SandboxError::Unavailable(format!("the output collection failed: {e}"))
+                });
                 outputs.map(|outputs| (ran, outputs))
             }
             Err(error) => Err(error),
@@ -365,30 +413,32 @@ impl HostBackend {
         })
     }
 
-    /// Starts `command_line` in the work folder and waits for its end. Kills the
-    /// process group in each case.
-    async fn spawn_and_wait(
+    /// Builds the command and its environment for this call.
+    fn command(
         &self,
-        command_line: &[String],
+        program: &str,
+        args: &[String],
+        scratch: &Path,
         plan: &ExecPlan,
-        cancel: &CancellationToken,
-    ) -> Result<(RunStatus, CapturedText, CapturedText, Duration), SandboxError> {
-        let (program, args) = command_line
-            .split_first()
-            .ok_or_else(|| SandboxError::Denied(String::from("the plan has no command")))?;
+    ) -> tokio::process::Command {
         let path = if plan.path_env.is_empty() {
             std::env::var_os("PATH").unwrap_or_default()
         } else {
             OsString::from(&plan.path_env)
         };
-        let mut command = tokio::process::Command::new(program);
+        let mut command = self.seatbelt.as_ref().map_or_else(
+            || tokio::process::Command::new(program),
+            |seatbelt| seatbelt.command(&self.work_dir, scratch, program, plan.network),
+        );
         command
             .args(args)
             .env_clear()
             .envs(self.env.iter().map(|(name, value)| (name, value)))
             .env("PATH", path)
             .env("PWD", &self.work_dir)
-            .envs(&plan.env)
+            .envs(plan.env.iter().filter(|(name, _)| {
+                self.seatbelt.is_none() || !(name.starts_with("DYLD_") || name.starts_with("LD_"))
+            }))
             .current_dir(&self.work_dir)
             .stdin(if plan.stdin.is_empty() {
                 Stdio::null()
@@ -399,8 +449,32 @@ impl HostBackend {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
+        if self.seatbelt.is_some() {
+            command
+                .env("HOME", scratch)
+                .env("TMPDIR", scratch)
+                .env("PWD", &self.work_dir);
+        }
+        command
+    }
+
+    /// Starts `command_line` in the work folder and waits for its end. Kills the
+    /// process group in each case.
+    async fn spawn_and_wait(
+        &self,
+        command_line: &[String],
+        scratch: &Path,
+        plan: &ExecPlan,
+        cancel: &CancellationToken,
+    ) -> Result<(RunStatus, CapturedText, CapturedText, Duration), SandboxError> {
+        let (program, args) = command_line
+            .split_first()
+            .ok_or_else(|| SandboxError::Denied(String::from("the plan has no command")))?;
         let started = tokio::time::Instant::now();
-        let mut child = command.spawn().map_err(|e| spawn_error(program, &e))?;
+        let mut child = self
+            .command(program, args, scratch, plan)
+            .spawn()
+            .map_err(|e| spawn_error(program, &e))?;
         // The child leads a new group, so its pid is the group id. A
         // dropped future kills the group too.
         let mut group = Group::of(
@@ -486,9 +560,9 @@ impl Backend for HostBackend {
         IsolationLevel::Process
     }
 
-    /// The code has the network of `lg`, and nothing can take it away.
+    /// The plain host backend has network access. Seatbelt requires a grant.
     fn supports_network(&self) -> bool {
-        true
+        self.seatbelt.as_ref().is_none_or(seatbelt::Policy::network)
     }
 
     /// The inherited variables take their share of the OS exec allowance.
@@ -726,7 +800,11 @@ fn argv_in(plan: &ExecPlan, dir: &Path) -> Vec<String> {
 /// Reads each output of `plan` beneath `work_dir`, within the limit of
 /// one file and the budget of all. Each path comes once: as an output, or
 /// skipped with its reason.
-fn collect_outputs(work_dir: &Path, plan: &ExecPlan) -> (Vec<OutputFile>, Vec<SkippedOutput>) {
+fn collect_outputs(
+    work_dir: &Path,
+    plan: &ExecPlan,
+    confined: bool,
+) -> (Vec<OutputFile>, Vec<SkippedOutput>) {
     let mut outputs = Vec::new();
     let mut skipped = Vec::new();
     let mut budget = plan.max_output_files_total_bytes;
@@ -736,7 +814,12 @@ fn collect_outputs(work_dir: &Path, plan: &ExecPlan) -> (Vec<OutputFile>, Vec<Sk
         } else {
             (plan.max_output_file_bytes, "the limit")
         };
-        match read_output(&work_dir.join(path), max, cap) {
+        let content = if confined {
+            read_confined_output(work_dir, Path::new(path), max, cap)
+        } else {
+            read_output(&work_dir.join(path), max, cap)
+        };
+        match content {
             Ok(content) => {
                 budget = budget.saturating_sub(u64::try_from(content.len()).unwrap_or(u64::MAX));
                 outputs.push(OutputFile {
@@ -774,13 +857,60 @@ fn read_output(path: &Path, max: u64, cap: &str) -> Result<Vec<u8>, String> {
     if !meta.is_file() {
         return Err(String::from("the path is not a regular file"));
     }
-    if meta.len() > max {
+    read_bounded(|| std::fs::File::open(path), meta.len(), max, cap)
+}
+
+/// Opens each component relative to a directory descriptor. No component
+/// may be a symlink. Nonblocking open prevents a FIFO from holding the
+/// daemon while it checks the file type.
+fn read_confined_output(work: &Path, path: &Path, max: u64, cap: &str) -> Result<Vec<u8>, String> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let error = |e: rustix::io::Errno| match e {
+        rustix::io::Errno::NOENT => MISSING_OUTPUT_REASON.to_owned(),
+        rustix::io::Errno::NOTDIR => NOT_A_DIRECTORY_REASON.to_owned(),
+        _ => format!("the file cannot be read: {e}"),
+    };
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let dir_flags = flags | OFlags::DIRECTORY;
+    let mut dir = open(work, dir_flags, Mode::empty()).map_err(error)?;
+    let mut parts = path.components().peekable();
+    while let Some(std::path::Component::Normal(name)) = parts.next() {
+        if parts.peek().is_some() {
+            dir = openat(&dir, name, dir_flags, Mode::empty()).map_err(error)?;
+            continue;
+        }
+        let fd = openat(&dir, name, flags | OFlags::NONBLOCK, Mode::empty()).map_err(error)?;
+        let file = std::fs::File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("the file cannot be read: {e}"))?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(String::from(
+                "the path must be a regular file with one hard link",
+            ));
+        }
+        return read_bounded(|| Ok(file), meta.len(), max, cap);
+    }
+    Err(String::from(
+        "the output needs a relative path under the work folder",
+    ))
+}
+
+/// Reads the output from its open descriptor within the byte budget.
+fn read_bounded(
+    open: impl FnOnce() -> std::io::Result<std::fs::File>,
+    len: u64,
+    max: u64,
+    cap: &str,
+) -> Result<Vec<u8>, String> {
+    if len > max {
         return Err(format!(
-            "the file holds {} bytes, over {cap} of {max} bytes",
-            meta.len()
+            "the file holds {len} bytes, over {cap} of {max} bytes"
         ));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("the file cannot be read: {e}"))?;
+    let file = open().map_err(|e| format!("the file cannot be read: {e}"))?;
     let mut content = Vec::new();
     file.take(max.saturating_add(1))
         .read_to_end(&mut content)

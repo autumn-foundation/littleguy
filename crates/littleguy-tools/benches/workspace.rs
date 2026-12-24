@@ -7,8 +7,14 @@
 //! `cargo xtask profile bench workspace`.
 #![expect(
     missing_docs,
-    clippy::significant_drop_tightening,
-    reason = "the gungraun macros generate undocumented modules that hold a lock to the end"
+    reason = "the gungraun macros generate undocumented modules"
+)]
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::significant_drop_tightening,
+        reason = "the gungraun macros on Linux hold a profiling lock to the end"
+    )
 )]
 
 use std::fmt::Write as _;

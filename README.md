@@ -985,6 +985,27 @@ design.
 
 ### Native commands on macOS
 
+To isolate generated commands while the daemon keeps its network and stores,
+use the macOS Seatbelt backend. Name the persistent work folder. Add source
+directories under `read_only` when commands need to inspect them. Keep
+credentials outside these directories. Standard output and requested files
+go to the model.
+
+```toml
+[sandbox]
+backend = "seatbelt"
+work_dir = "/absolute/path/to/project"
+read_only = ["/absolute/path/to/source"]
+network = false
+approve = "always"
+```
+
+Launch `lg serve` directly. Each command inherits the Seatbelt policy, which
+allows writes in `work_dir` and its scratch folder. See
+[the Seatbelt ADR](docs/adr/seatbelt-runs-code-on-the-mac.md).
+Set `network = true` to allow IP connections from commands. The daemon's
+Unix socket stays outside the policy.
+
 The `host` backend runs native commands as the macOS user who starts `lg`.
 Commands have that user's file and network access. `work_dir` sets the
 starting folder. macOS still applies its privacy permissions.

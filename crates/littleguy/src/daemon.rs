@@ -1569,6 +1569,10 @@ pub struct Daemon {
     approver: Option<SenderId>,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
+    /// Where the assistant stood before the op of the last request that
+    /// waited. It tells the answer of that op from the answer of a tick or
+    /// of another person.
+    waited: Option<whose::Waited>,
     /// The words of the message whose op is in flight, for the reviewer of
     /// `approve = "auto"`. The state holds an op only once it ends.
     op_words: Option<String>,
@@ -1882,6 +1886,7 @@ impl Daemon {
             approver: built.approver,
             waiting,
             op_words: None,
+            waited: None,
             held: VecDeque::new(),
             #[cfg(feature = "chat-relay")]
             relay_held: false,
@@ -2751,8 +2756,11 @@ impl Daemon {
         let (mark, run) = run?;
         self.op_words = Some(inbound.text.clone());
         let Some(run) = run else {
+            // The newest answer can be the answer to another person, so the
+            // words of this message find its own.
             return Ok(Response::Duplicate {
-                last_answer: before.and_then(|state| state.last_answer),
+                last_answer: before
+                    .and_then(|state| whose::again(&state.transcript, &inbound.text)),
             });
         };
         let requester = Service::from_name(inbound.channel.as_str())
@@ -2788,9 +2796,7 @@ impl Daemon {
         // The state names the last op of the drive. When a tick ran after
         // this message, its answer, stop and failures are the tick's. Then
         // the answer of this message is in the transcript.
-        let alone = before.as_ref().map_or(state.segments == 1, |before| {
-            before.incarnation == state.incarnation && state.segments == before.segments + 1
-        });
+        let alone = whose::alone(before.as_ref().map(whose::Mark::of).as_ref(), &state);
         // The answer stands even when the ledger cannot be read. A tick
         // that ran after the op in the same drive counts in it too.
         let usage = usage::since(&self.rt, mark)
@@ -3219,8 +3225,29 @@ impl Daemon {
         Response::Pairs { entries }
     }
 
+    /// Whether an answer may go to the chat `channel` of `service`. It may
+    /// not when each sender that the store knows there lost its access, as
+    /// after an unpair or a change of `allowed` (ADR
+    /// `an-answer-goes-to-its-asker`). The approver keeps its answers.
+    fn may_answer(&self, service: Service, channel: &str) -> bool {
+        let mut known = self
+            .store
+            .entries()
+            .filter(|entry| entry.channel.as_str() == service.name() && entry.reply_to == channel)
+            .peekable();
+        known.peek().is_none()
+            || known.any(|entry| {
+                self.approver.as_ref() == Some(&entry.sender)
+                    || self
+                        .routing
+                        .allowed(&entry.channel)
+                        .any(|sender| *sender == entry.sender)
+            })
+    }
+
     /// Takes a paired chat sender off its channel. A sender that the config
-    /// file allows stays allowed.
+    /// file allows stays allowed. The answer of a request that waits then
+    /// does not go to that sender.
     fn unpair(&mut self, sender: &str) -> Result<Response> {
         let Ok(sender) = SenderId::new(sender) else {
             return Ok(Response::Unpaired { removed: false });
@@ -5808,6 +5835,7 @@ mod skills;
 #[cfg(feature = "sources")]
 mod sources;
 mod usage;
+mod whose;
 #[cfg(feature = "discord")]
 pub use discord::DiscordLink;
 #[cfg(feature = "chat-relay")]
@@ -13242,6 +13270,8 @@ mod tests {
     mod research;
     #[cfg(feature = "reversibility")]
     mod reversibility;
+    #[cfg(feature = "discord")]
+    mod right_person;
     #[cfg(feature = "camel-san-mateo")]
     mod routes;
     #[cfg(feature = "sandbox")]

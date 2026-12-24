@@ -1034,6 +1034,27 @@ backend, the backend still bounds the code, but nothing asks you first.
 [ADR: Code runs unasked on a throwaway box](docs/adr/code-runs-unasked-on-a-throwaway-box.md)
 explains the design.
 
+### Code in a cloned repository
+
+The workspace is a store of its own (`workspace/` beside `lg.db`), not a
+folder that you can clone into. `read_file`, `list_files` and
+`grep_files` read only that store. So they never see a repository on the
+disk, whoever cloned it. To work on one, give the assistant a tool that
+reaches its folder:
+
+- **Zed or another ACP editor.** Open the repository there and add
+  `lg acp`. `editor_read` and `editor_edit` work on its files, and
+  `editor_run` runs commands with `[editor] run = true`. It needs no
+  `[sandbox]`. See [In an editor](#in-an-editor).
+- **`backend = "host"`**, with `work_dir` as the folder of the clone. The
+  assistant reads and changes the files with `run_code`. The code runs as
+  you, with no isolation.
+- **`[projects]`**, for an agent behind zerg.
+
+With `backend = "process"`, `~` in a call is the work folder of that call,
+and it goes when the call ends. So a clone into `~` is not there in the
+next call.
+
 ## Saved scripts
 
 A heartbeat tick is read-only, so it cannot call `run_code`. With

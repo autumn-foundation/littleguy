@@ -1787,6 +1787,12 @@ such as a heartbeat, gets a grant that only reads, so San Mateo refuses its
 write. A tool that you name in `[permissions] tools` keeps its write. One
 that always asks, such as `api_send`, still waits for you
 ([ADR](docs/adr/calls-through-a-grant.md)).
+
+Each call also says why. The goal is the message that you sent, cut to 500
+characters, or the timer that woke the assistant, such as `heartbeat` or
+`follow-up on wake 3`. The intent is fixed for each tool, such as `read
+mail`. San Mateo writes both to the call log of the grant, on this machine
+or on the [remote](#any-api). They never go to Google.
 [ADR 0010](docs/adr/0010-mail-and-calendar.md) explains the design.
 
 ## Any API
@@ -1814,6 +1820,8 @@ integrations = ["github"]   # leave it out for every integration
 - `api_send` sends a `POST`, `PUT`, `PATCH` or `DELETE`. Each call waits
   for you, and you see the method, the path and the body first. A tick
   never sends one.
+- Both take an optional `intent`: a few words of the model on what the call
+  is for.
 
 The model names a path, never a host. San Mateo sends the call to the base
 URL of the provider in its catalog and adds the token, so no tool sees a
@@ -1833,6 +1841,28 @@ A call goes to `<url>/grant/proxy/<integration>/<path>`. With no connection,
 the call waits, and the notice and `lg connect` give the link of the remote.
 The older `bearer_env`, the MCP token of zerg with a URL that ends in `/sm`,
 works for one release more.
+
+Each call says why, and San Mateo writes it to the call log of the grant. In
+the remote mode, that log is on the remote. The purpose never goes to the
+provider.
+
+- The goal is what started the work: the first 500 characters of your
+  message, or the name of the timer. For a message from a colleague or a
+  camel route, it names the sender only. It never holds the text of a tool
+  result or of a wake.
+- The intent is the `intent` of the call, cut to 255 characters. With none,
+  it is `call api_get` or `call api_send`.
+
+To make the grant of lg refuse a call with no purpose, set the switch. lg
+says both on each tool call, so its tools still work. With `remote`, the
+remote mints the grant, so set it there.
+
+```toml
+[san_mateo]
+require_purpose = true   # off by default
+```
+
+[ADR](docs/adr/a-provider-call-says-why.md) explains the design.
 
 ### A call waits for a connect
 

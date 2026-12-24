@@ -2159,6 +2159,11 @@
             }
           ],
           "description": "A San Mateo elsewhere, such as zerg, that keeps the connections.\nEach call then goes there, and lg keeps no credential."
+        },
+        "require_purpose": {
+          "default": false,
+          "description": "Makes the grant that lg mints refuse a call that says no goal\nand no intent. lg says both on each tool call. Not allowed with\n`remote`, which mints its own grant. Off by default.",
+          "type": "boolean"
         }
       },
       "type": "object"

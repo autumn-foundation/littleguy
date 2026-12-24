@@ -747,3 +747,42 @@ fn each_number_bound_of_the_schema_is_the_bound_of_the_parse() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A config form offers what the schema takes. So the schema takes each
+/// destination of the heartbeat that the parse takes, and no other.
+#[test]
+fn the_schema_and_the_parse_take_the_same_heartbeat_destinations() {
+    let schema = config_schema();
+    let deliver = &schema["$defs"]["RawHeartbeat"]["properties"]["deliver"];
+    assert_eq!(deliver.get("enum"), None, "a chat user is no fixed choice");
+    let pattern = deliver["pattern"].as_str().expect("a pattern");
+    let pattern = regex::Regex::new(pattern).expect("the pattern compiles");
+    let long_slack = format!("slack:U{}", "A".repeat(31));
+    let longer_slack = format!("{long_slack}A");
+    for deliver in [
+        "web",
+        "42",
+        "discord:42",
+        "discord:12345678901234567890",
+        "slack:U012AB3CD",
+        "slack:W1",
+        &long_slack,
+        "",
+        "Web",
+        "discord",
+        "discord:",
+        "discord:123456789012345678901",
+        "slack:42",
+        "slack:U",
+        "slack:u012",
+        &longer_slack,
+        "mail:me",
+        "web ",
+    ] {
+        let parses = crate::Config::parse(&format!(
+            "owner = \"mark\"\n[heartbeat]\ndeliver = \"{deliver}\""
+        ))
+        .is_ok();
+        assert_eq!(pattern.is_match(deliver), parses, "{deliver}");
+    }
+}

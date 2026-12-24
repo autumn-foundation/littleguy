@@ -4,6 +4,9 @@
 
 Accepted, 2026-11-15.
 
+Amended by [calls through a grant](calls-through-a-grant.md): a tool call goes
+through a San Mateo grant.
+
 ## Context
 
 San Mateo keeps the OAuth connections of the owner (`[san_mateo]`, feature

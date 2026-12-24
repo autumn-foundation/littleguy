@@ -152,6 +152,8 @@ permissions.rs` proves:
 - With no grant, an unattended run may only read and keep notes, and
   contained code.
 - Each unattended allow names the grant that allows it.
+- A cap that the owner sets on a code tool binds each unattended code
+  call that runs, contained code too.
 
 The tick rule asks the kernel for each call of an unattended run. Each
 refusal names its reason and where the owner changes it, such as "the

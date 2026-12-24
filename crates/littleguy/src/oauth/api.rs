@@ -1,11 +1,15 @@
 //! The API of any connected provider, through the San Mateo proxy (ADR
 //! 0031). Feature `api`.
 
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind};
-use littleguy_tools::api::{ApiAnswer, ApiCall, ApiIntegration, ProviderApi};
-use san_mateo::{ProxyRequest, SanMateo};
+use std::sync::Arc;
 
-use super::{Connections, ENVIRONMENT};
+use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind};
+use littleguy_core::grant_reach::Reach;
+use littleguy_tools::api::{ApiAnswer, ApiCall, ApiIntegration, ProviderApi};
+use san_mateo::ProxyRequest;
+
+use super::Connections;
+use super::callers::Callers;
 
 impl Connections {
     /// The proxy for the integrations in `keys`, and what the tools tell
@@ -28,22 +32,21 @@ impl Connections {
             })
             .collect();
         let proxy = ApiProxy {
-            san: self.san.clone(),
+            callers: self.callers.clone(),
             keys: integrations.iter().map(|i| i.key.clone()).collect(),
-            owner: self.owner.clone(),
         };
         (proxy, integrations)
     }
 }
 
-/// Sends calls through the San Mateo proxy. San Mateo adds the credential
-/// of the owner and sends the call to the base URL of the provider, so no
-/// credential leaves San Mateo and the call cannot change the host.
+/// Sends calls through a San Mateo grant (ADR `calls-through-a-grant`). San
+/// Mateo adds the credential of the owner and sends the call to the base URL
+/// of the provider, so no credential leaves San Mateo and the call cannot
+/// change the host.
 #[derive(Clone)]
 pub struct ApiProxy {
-    san: SanMateo,
+    callers: Option<Arc<Callers>>,
     keys: Vec<String>,
-    owner: String,
 }
 
 impl std::fmt::Debug for ApiProxy {
@@ -60,28 +63,28 @@ fn tool_error(message: impl Into<String>) -> AgentError {
 }
 
 impl ApiProxy {
-    /// Sends `call` with the credential of the owner.
-    async fn call(&self, call: ApiCall) -> Result<ApiAnswer, AgentError> {
+    /// Sends `call` with the credential of the owner, through the grant for
+    /// `reach`.
+    async fn call(&self, call: ApiCall, reach: Reach) -> Result<ApiAnswer, AgentError> {
         // The tools check the key too. This check holds for any caller.
-        if !self.keys.contains(&call.integration) {
-            return Err(tool_error(format!(
-                "`{}` is not an integration of the API tools",
-                call.integration
-            )));
-        }
-        let key =
-            super::connection_or_ask(&self.san, &call.integration, &self.owner, "account").await?;
+        let callers = self
+            .callers
+            .as_ref()
+            .filter(|_| self.keys.contains(&call.integration))
+            .ok_or_else(|| {
+                tool_error(format!(
+                    "`{}` is not an integration of the API tools",
+                    call.integration
+                ))
+            })?;
         let mut proxy = ProxyRequest::new(&call.method, call.path);
         proxy.params = call.params;
         proxy.body = call.body;
         for (name, value) in call.headers {
             proxy = proxy.header(&name, value);
         }
-        let answer = self
-            .san
-            .proxy(ENVIRONMENT, &key, proxy)
-            .await
-            .map_err(|e| tool_error(format!("the call did not reach {}: {e}", call.integration)))?;
+        let place = call.integration.as_str();
+        let answer = callers.send(reach, place, proxy, "account", place).await?;
         Ok(ApiAnswer {
             status: answer.status,
             headers: answer.headers,
@@ -91,7 +94,11 @@ impl ApiProxy {
 }
 
 impl ProviderApi for ApiProxy {
-    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
-        Box::pin(self.call(call))
+    fn send_with(
+        &self,
+        call: ApiCall,
+        reach: Reach,
+    ) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+        Box::pin(self.call(call, reach))
     }
 }

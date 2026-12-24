@@ -19,7 +19,9 @@
 //! The owner runs it and pays for it. CI never runs it. It refuses to start
 //! with no model key in the environment, and it prints the cost estimate
 //! and stops until `--yes`. `--from` reads the jobs of an earlier run and
-//! runs nothing.
+//! runs nothing. It matches each `--set` to the job that ran the same
+//! config, so the order and the count of the `--set` arguments are free. It
+//! refuses a `--set` with no saved job.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -440,6 +442,106 @@ fn job_name(index: usize) -> String {
     format!("variant-{index}")
 }
 
+/// The file of the config that the job `job` of `jobs` ran on.
+fn config_file(jobs: &Path, job: &str) -> PathBuf {
+    jobs.join(format!("{job}.toml"))
+}
+
+/// The config that the job `job` of `jobs` ran on, or `None` when the run
+/// saved none.
+fn saved_config(jobs: &Path, job: &str) -> Result<Option<toml::Table>> {
+    let path = config_file(jobs, job);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&text)
+        .map(Some)
+        .with_context(|| format!("{} is not TOML", path.display()))
+}
+
+/// Refuses a job folder that holds the trials of another config.
+///
+/// The config goes to Harbor in the environment, so Harbor cannot see that
+/// it changed. The saved config must name the config of the trials, or a
+/// later `--from` puts them under the wrong label.
+///
+/// # Errors
+///
+/// Fails when the job exists and its saved config is not `config`.
+fn check_job_is_free(jobs: &Path, job: &str, config: &toml::Table) -> Result<()> {
+    if jobs.join(job).exists() && saved_config(jobs, job)?.as_ref() != Some(config) {
+        bail!(
+            "{} holds the trials of another config: move {} away, or read it with --from",
+            jobs.join(job).display(),
+            jobs.display()
+        );
+    }
+    Ok(())
+}
+
+/// The jobs of `jobs` that ran on `configs`, in the order of `configs`.
+///
+/// A job matches by its saved config. Its index is only the place of its
+/// `--set` in the run that made it, and says nothing about this command.
+///
+/// # Errors
+///
+/// Fails when the saved base config is not `base`, or a variant has no
+/// saved job. A run from before the base config was saved has no
+/// `base.toml`: its variants still hold every other key of the base.
+fn match_jobs(
+    jobs: &Path,
+    base: &toml::Table,
+    variants: &[Variant],
+    configs: &[toml::Table],
+) -> Result<Vec<String>> {
+    if saved_config(jobs, BASE)?.is_some_and(|saved| &saved != base) {
+        bail!(
+            "the base config is not the one of the run: see {}",
+            config_file(jobs, BASE).display()
+        );
+    }
+    let mut indexes = Vec::new();
+    for entry in std::fs::read_dir(jobs).with_context(|| format!("reading {}", jobs.display()))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let index = name
+            .strip_prefix("variant-")
+            .and_then(|rest| rest.strip_suffix(".toml"))
+            .and_then(|index| index.parse::<usize>().ok());
+        indexes.extend(index);
+    }
+    indexes.sort_unstable();
+    let mut saved = Vec::new();
+    for job in indexes.into_iter().map(job_name) {
+        // A run that stopped early leaves a config with no job.
+        if jobs.join(&job).is_dir()
+            && let Some(config) = saved_config(jobs, &job)?
+        {
+            saved.push((job, config));
+        }
+    }
+    variants
+        .iter()
+        .zip(configs)
+        .map(|(variant, config)| {
+            saved
+                .iter()
+                .find(|(_, saved)| saved == config)
+                .map(|(job, _)| job.clone())
+                .with_context(|| {
+                    format!(
+                        "no saved job of {} ran the base config with `{} = {}`",
+                        jobs.display(),
+                        variant.key,
+                        variant.value
+                    )
+                })
+        })
+        .collect()
+}
+
 /// The count of task folders of `tasks`, up to `limit`.
 fn task_count(tasks: &Path, limit: u32) -> Result<usize> {
     let mut count = 0usize;
@@ -507,6 +609,10 @@ pub fn run(args: &AblationArgs) -> Result<()> {
                 MODEL_KEYS.join(", ")
             );
         }
+        check_job_is_free(&jobs, BASE, &base)?;
+        for (index, config) in configs.iter().enumerate() {
+            check_job_is_free(&jobs, &job_name(index), config)?;
+        }
         let tasks = task_count(&args.tasks, args.limit)?;
         let usd = estimate(args, configs.len() + 1, tasks);
         println!(
@@ -523,16 +629,19 @@ pub fn run(args: &AblationArgs) -> Result<()> {
             return Ok(());
         }
         fs::create_dir_all(&jobs)?;
+        fs::write_string(config_file(&jobs, BASE), &base_text)?;
         run_harbor(args, &jobs, BASE, &base_text)?;
         for (index, config) in configs.iter().enumerate() {
             let text = toml::to_string(config).context("writing a variant config")?;
-            fs::write_string(jobs.join(format!("{}.toml", job_name(index))), &text)?;
+            fs::write_string(config_file(&jobs, &job_name(index)), &text)?;
             run_harbor(args, &jobs, &job_name(index), &text)?;
         }
     }
+    let matched = match_jobs(&jobs, &base, &variants, &configs)?;
     let base_trials = trials(&jobs.join(BASE))?;
-    let comparisons: Vec<Comparison> = (0..variants.len())
-        .map(|index| trials(&jobs.join(job_name(index))).map(|t| compare(&base_trials, &t)))
+    let comparisons: Vec<Comparison> = matched
+        .iter()
+        .map(|job| trials(&jobs.join(job)).map(|t| compare(&base_trials, &t)))
         .collect::<Result<_>>()?;
     let q = benjamini_hochberg(&comparisons.iter().map(|c| c.p).collect::<Vec<_>>());
     let tasks_name = args.tasks.file_name().map_or_else(
@@ -701,6 +810,96 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    const BASE_TEXT: &str = "owner = \"lg\"\n[plan]\nenabled = true\n";
+
+    /// The jobs folder of a run of `sets` on `BASE_TEXT`.
+    fn saved_run(sets: &[&str]) -> PathBuf {
+        let jobs = tempfile_dir();
+        std::fs::create_dir_all(jobs.join(BASE)).unwrap();
+        std::fs::write(config_file(&jobs, BASE), BASE_TEXT).unwrap();
+        for (index, set) in sets.iter().enumerate() {
+            let config = with_variant(&toml::from_str(BASE_TEXT).unwrap(), &variant(set).unwrap());
+            let text = toml::to_string(&config.unwrap()).unwrap();
+            std::fs::create_dir_all(jobs.join(job_name(index))).unwrap();
+            std::fs::write(config_file(&jobs, &job_name(index)), text).unwrap();
+        }
+        jobs
+    }
+
+    /// The jobs of `sets` on the base config `base`.
+    fn matched(jobs: &Path, base: &str, sets: &[&str]) -> Result<Vec<String>> {
+        let base: toml::Table = toml::from_str(base)?;
+        let variants: Vec<Variant> = sets.iter().map(|set| variant(set)).collect::<Result<_>>()?;
+        let configs: Vec<toml::Table> = variants
+            .iter()
+            .map(|variant| with_variant(&base, variant))
+            .collect::<Result<_>>()?;
+        match_jobs(jobs, &base, &variants, &configs)
+    }
+
+    #[test]
+    fn a_saved_job_matches_its_config_and_not_its_index() {
+        let (plan, window, tools) = (
+            "plan.enabled=false",
+            "model.window=32000",
+            "projects.tools=\"shell\"",
+        );
+        let jobs = saved_run(&[plan, window, tools]);
+        assert_eq!(
+            matched(&jobs, BASE_TEXT, &[plan, window, tools]).unwrap(),
+            ["variant-0", "variant-1", "variant-2"]
+        );
+        // Another order.
+        assert_eq!(
+            matched(&jobs, BASE_TEXT, &[tools, plan, window]).unwrap(),
+            ["variant-2", "variant-0", "variant-1"]
+        );
+        // Only a later variant.
+        assert_eq!(matched(&jobs, BASE_TEXT, &[window]).unwrap(), ["variant-1"]);
+        std::fs::remove_dir_all(&jobs).unwrap();
+    }
+
+    #[test]
+    fn a_variant_with_no_saved_job_is_refused() {
+        let jobs = saved_run(&["plan.enabled=false", "model.window=32000"]);
+        // The same key with another value is another variant.
+        let error = matched(&jobs, BASE_TEXT, &["model.window=64000"]).unwrap_err();
+        assert!(
+            error.to_string().contains("`model.window = 64000`"),
+            "{error}"
+        );
+        // A run that stopped early saved the config and no job.
+        std::fs::remove_dir_all(jobs.join("variant-1")).unwrap();
+        assert!(matched(&jobs, BASE_TEXT, &["model.window=32000"]).is_err());
+        std::fs::remove_dir_all(&jobs).unwrap();
+    }
+
+    #[test]
+    fn a_changed_base_config_is_refused() {
+        let jobs = saved_run(&["plan.enabled=false"]);
+        // The variant config is the same, so only the saved base can tell.
+        let changed = "owner = \"lg\"\n[plan]\n";
+        let error = matched(&jobs, changed, &["plan.enabled=false"]).unwrap_err();
+        assert!(error.to_string().contains("base config"), "{error}");
+        // A run from before the base config was saved still reads.
+        std::fs::remove_file(config_file(&jobs, BASE)).unwrap();
+        assert!(matched(&jobs, BASE_TEXT, &["plan.enabled=false"]).is_ok());
+        std::fs::remove_dir_all(&jobs).unwrap();
+    }
+
+    #[test]
+    fn a_run_does_not_reuse_the_job_of_another_config() {
+        let jobs = saved_run(&["plan.enabled=false"]);
+        let base: toml::Table = toml::from_str(BASE_TEXT).unwrap();
+        let same = with_variant(&base, &variant("plan.enabled=false").unwrap()).unwrap();
+        let other = with_variant(&base, &variant("model.window=32000").unwrap()).unwrap();
+        assert!(check_job_is_free(&jobs, BASE, &base).is_ok());
+        assert!(check_job_is_free(&jobs, "variant-0", &same).is_ok());
+        assert!(check_job_is_free(&jobs, "variant-0", &other).is_err());
+        assert!(check_job_is_free(&jobs, "variant-1", &other).is_ok());
+        std::fs::remove_dir_all(&jobs).unwrap();
     }
 
     #[test]

@@ -6,14 +6,15 @@
 //! tool policy also cannot tell a tick from an op, because `RunInfo` does
 //! not say that a run is unattended.
 //!
-//! So with `[tools] tick_writes = "workspace"`, the daemon lets the engine
+//! So with a grant of `[permissions]`, the daemon lets the engine
 //! run each tick with actions, and [`TickRuns`] narrows it again. The daemon
 //! names the run of each op of a person in [`Attended`] before the op
 //! runs. Every other run is a tick to the policy. A tick may read, keep its
 //! own notes (`Internal`), and call a `Write` tool that uses the workspace.
 //! The policy refuses each other call, save the tools that the owner names
-//! in `[tools.tick_calls]`. Each of those runs on a tick up to its cap of
-//! calls in a day ([`TickCalls`], ADR `a-tick-calls-named-tools`).
+//! in `[permissions] tools` (ADR `one-permission-model`). A tool with a cap
+//! in `[permissions.caps]` runs on a tick up to that many calls in a day
+//! ([`TickCalls`], ADR `a-tick-calls-named-tools`).
 //!
 //! An error goes the safe way. A run that the daemon did not name, such as
 //! an op that was in flight at a restart, gets the rules of a tick. It never
@@ -132,6 +133,78 @@ pub enum Attendance {
     Run(String),
 }
 
+/// The most runs that [`Watched`] keeps. A sweep starts many child runs,
+/// and each one that calls a tool takes a place.
+pub const MAX_WATCHED_RUNS: usize = 1_024;
+
+/// Whether a person watches each run (ADR `calls-through-a-grant`).
+///
+/// The outermost policy notes each run before its call runs, with what the
+/// engine says about it. [`Attended`] cannot answer this: the daemon names
+/// a run there only when an unattended run may act. A run that is not
+/// here is a run that no person watches, so an error goes the safe way.
+#[derive(Debug, Default)]
+pub struct Watched {
+    runs: Mutex<VecDeque<(String, bool)>>,
+}
+
+impl Watched {
+    /// Notes whether a person watches `run_id`.
+    pub fn note(&self, run_id: &str, watched: bool) {
+        let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        // The newest runs stay at the back, so a run that still calls tools
+        // keeps its place.
+        runs.retain(|(id, _)| id != run_id);
+        runs.push_back((run_id.to_owned(), watched));
+        while runs.len() > MAX_WATCHED_RUNS {
+            runs.pop_front();
+        }
+        drop(runs);
+    }
+
+    /// Whether a person watches `run_id`. A run with no note of its own
+    /// takes the note of the nearest run that started it.
+    #[cfg(any(feature = "api", feature = "google", test))]
+    #[must_use]
+    pub fn holds(&self, run_id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(id, _)| starts(id, run_id))
+            .max_by_key(|(id, _)| id.len())
+            .is_some_and(|(_, watched)| *watched)
+    }
+}
+
+/// The reach of each provider call (ADR `calls-through-a-grant`), from who
+/// watches its run and what the owner named in `[permissions]`.
+#[cfg(any(feature = "api", feature = "google"))]
+#[derive(Debug)]
+pub struct CallReach {
+    /// Whether a person watches each run.
+    pub watched: Arc<Watched>,
+    /// What the owner grants to unattended runs.
+    pub grants: PermissionsConfig,
+}
+
+/// The tools whose each call waits for the owner. A run that no person
+/// watches writes through one only after the owner approved that call.
+#[cfg(any(feature = "api", feature = "google"))]
+const ALWAYS_ASK: [&str; 3] = ["api_send", "mail_send", "calendar_invite"];
+
+#[cfg(any(feature = "api", feature = "google"))]
+impl littleguy_tools::Reaches for CallReach {
+    fn reach(&self, run_id: &str, tool: &str) -> littleguy_core::grant_reach::Reach {
+        let grants = self.grants.grants(tool);
+        littleguy_core::grant_reach::reach(
+            self.watched.holds(run_id),
+            grants.named || grants.capped,
+            ALWAYS_ASK.contains(&tool),
+        )
+    }
+}
+
 /// What the daemon knows about who watches each run.
 #[derive(Debug, Clone, Default)]
 pub struct Presence {
@@ -139,6 +212,8 @@ pub struct Presence {
     pub held: Arc<crate::guard::Unattended>,
     /// The runs of the ops of a person.
     pub attended: Arc<Attended>,
+    /// Whether a person watches each run that called a tool.
+    pub watched: Arc<Watched>,
 }
 
 /// Whether `named` is `run_id`, or a run that started it. The engine names
@@ -424,6 +499,26 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_run_is_watched_only_with_a_note_of_its_nearest_run() {
+        let watched = Watched::default();
+        assert!(!watched.holds("1:s0"), "a run with no note");
+        watched.note("1:s0", true);
+        assert!(watched.holds("1:s0"));
+        assert!(watched.holds("1:s0:helper"), "a child of a watched run");
+        assert!(!watched.holds("1:s01"), "another run");
+        watched.note("1:s0:helper", false);
+        assert!(!watched.holds("1:s0:helper"));
+        assert!(watched.holds("1:s0"));
+        watched.note("1:s0", false);
+        assert!(!watched.holds("1:s0"));
+        watched.note("1:s1", true);
+        for n in 0..MAX_WATCHED_RUNS {
+            watched.note(&format!("2:s{n}"), true);
+        }
+        assert!(!watched.holds("1:s1"), "the oldest run loses its place");
+    }
+
     fn tool(name: &str, effect: ToolEffect, workspace: bool) -> Arc<dyn Tool> {
         let tool = FnTool::new(name, "A test tool.", json!({}), |_| async {
             Ok(serde_json::Value::Null)
@@ -630,6 +725,7 @@ mod tests {
             mutants: littleguy_core::MutantsConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example/git"),
+            git_token_env: String::from("ZERG_MCP_TOKEN"),
             tools: littleguy_core::ProjectTools::Typed,
             projects: vec![project("on", true), project("off", false)],
         })
@@ -866,6 +962,19 @@ mod tests {
         assert!(matches!(
             decide_in(&policy, &code, "r:s1", "on").await,
             ToolDecision::Deny { reason } if reason.contains("cap")
+        ));
+    }
+
+    /// Contained code needs no grant, but the cap of the owner still
+    /// counts it (issue #362).
+    #[tokio::test]
+    async fn an_owner_cap_binds_contained_code() {
+        let policy = named_policy(Arc::new(AllowAll), &[("run_code", 1)]);
+        let code = tool("run_code", ToolEffect::Internal, true);
+        assert_eq!(decide(&policy, &code, "r:s1").await, ToolDecision::Allow);
+        assert!(matches!(
+            decide(&policy, &code, "r:s2").await,
+            ToolDecision::Deny { reason } if reason.contains("1 calls of run_code")
         ));
     }
 

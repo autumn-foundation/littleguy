@@ -264,7 +264,8 @@ impl View {
         match request {
             Request::Diary { days } => self.diary(*days).await,
             Request::Spend { since_ms } => {
-                spend(&self.runtime, self.stores.as_deref(), *since_ms).await
+                let keep_days = self.config.runs.keep_days;
+                spend(&self.runtime, self.stores.as_deref(), *since_ms, keep_days).await
             }
             _ => Ok(Response::Error {
                 message: String::from("this read cannot be answered"),
@@ -458,6 +459,16 @@ impl View {
             Request::Conversation { .. } => Some(Ok(Response::Error {
                 message: crate::features::missing("past conversations", "history"),
             })),
+            #[cfg(feature = "acp-load")]
+            Request::EditorThread { session } => Some(super::history::editor_thread(
+                &self.runtime,
+                &self.assistant,
+                session,
+            )),
+            #[cfg(not(feature = "acp-load"))]
+            Request::EditorThread { .. } => Some(Ok(Response::Error {
+                message: crate::features::missing("reopening an editor thread", "acp-load"),
+            })),
             Request::FindPast { words } => Some(self.find_past(words)),
             Request::Rhythm { days } => Some(self.rhythm(*days)),
             Request::BriefWait { days } => Some(self.brief_wait(*days)),
@@ -494,6 +505,7 @@ impl View {
             }
             Request::Conversations
             | Request::Conversation { .. }
+            | Request::EditorThread { .. }
             | Request::FindPast { .. }
             | Request::Rhythm { .. }
             | Request::BriefWait { .. } => {
@@ -849,18 +861,23 @@ fn decode_snapshot(text: &str) -> Result<Committed> {
 }
 
 /// What the assistant spent since `since_ms`. The ledger read blocks,
-/// so it runs on a blocking thread.
+/// so it runs on a blocking thread. The purge of `[runs] keep_days` takes
+/// the calls of an old run, so an older window says that it is partial.
 #[cfg(feature = "self-debug")]
 async fn spend(
     runtime: &std::path::Path,
     stores: Option<&littleguy_stores::SqliteStores>,
     since_ms: i64,
+    keep_days: u32,
 ) -> Result<Response> {
     let log = littleguy_stores::runlog::RunLog::new(runtime);
-    let rows = tokio::task::spawn_blocking(move || log.usage(since_ms))
-        .await
-        .context("the spend read stopped")?
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let (rows, first_ms) = tokio::task::spawn_blocking(move || {
+        Ok::<_, autumn_harvest_agent::AgentError>((log.usage(since_ms)?, log.first_call_ms()?))
+    })
+    .await
+    .context("the spend read stopped")?
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let now_ms = jiff::Timestamp::now().as_millisecond();
     let count = |n: i64| u64::try_from(n).unwrap_or(0);
     let models = rows
         .into_iter()
@@ -874,7 +891,11 @@ async fn spend(
         })
         .chain(trial_spend(stores, since_ms)?)
         .collect();
-    Ok(Response::Spend { since_ms, models })
+    Ok(Response::Spend {
+        since_ms,
+        models,
+        partial: super::runs::lost(since_ms, now_ms, keep_days, first_ms),
+    })
 }
 
 /// The model calls of the eval trials of skills since `since_ms`, one row
@@ -973,6 +994,7 @@ async fn spend(
     _runtime: &std::path::Path,
     _stores: Option<&littleguy_stores::SqliteStores>,
     _since_ms: i64,
+    _keep_days: u32,
 ) -> Result<Response> {
     Ok(Response::Off {
         message: crate::features::missing("the spend read", "self-debug"),

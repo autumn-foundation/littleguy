@@ -797,7 +797,7 @@ every_minutes = 60              # the default
 quiet = "22:00-08:00"           # no ticks in these hours; optional
 timezone = "America/Chicago"    # of `quiet`; the default is the memory time zone
 research = true                 # research open ideas when no goal is due
-deliver = "web"                 # where news goes: the web chat, for now
+deliver = "web"                 # the default; or "discord:<id>" or "slack:<id>" for a direct message too
 # prompt = "..."                # the instruction of each tick
 ```
 
@@ -815,9 +815,9 @@ tick cannot act outside or write anything that people see, save a tool
 that you name in `[permissions] tools`. A coordinator can then ask its
 children how the work goes on each heartbeat, and a heartbeat can post to
 the board. A mail or another send still waits for you. There is no cap
-unless you set one in `[permissions.caps]`. The old keys
-`[tools] tick_writes`, `[tools.tick_calls]` and a project's `ticks` still
-load, with a note at start. When it has news, the answer waits in the web chat, labelled
+unless you set one in `[permissions.caps]`.
+The old keys `[tools] tick_writes`, `[tools.tick_calls]` and a project's
+`ticks` still load, with a note at start. When it has news, the answer waits in the web chat, labelled
 "littleguy, on its own". Each page then shows a badge on **Chat**, and
 the tab title gets a `(n)` prefix
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the
@@ -827,6 +827,14 @@ the timer has a key that names what it sets, so a second arm at the same
 wake is never dropped quietly. A reflection runs only while its pass is
 pending, so one pass costs one reflection at most
 ([ADR 0045](docs/adr/0045-a-wake-key-names-what-the-arm-sets.md)).
+
+With `deliver = "discord:123456789012345678"` or `"slack:U012AB3CD"`, the
+news also comes to you as a direct message, once, and the web chat keeps
+it. A tick with nothing to say sends nothing, and so does a tick that
+fails. A reload applies a change. A brief and a heartbeat can write to the
+same user: each tick sends one message
+([ADR](docs/adr/heartbeat-news-reaches-a-chat.md)). A build without the
+`heartbeat-chat` feature refuses a chat user here.
 
 The heartbeat comes with the `heartbeat` feature, which is on by default
 and needs `plans`. A build without it refuses a `[heartbeat]` section at
@@ -1435,6 +1443,12 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   request open, so another channel can still decide it.
 - **Commands.** `/new`, `/approvals`, `/ahead`, `/lately`, `/spend` and
   `/recall` run as `lg` runs them, and answer with the same text.
+- **Restarts.** After Zed or `lg serve` restarts, the last thread reopens
+  with its turns, and your next message goes on in it. That needs the
+  thread to be in the conversation that goes on now. A thread that a
+  `/new` left behind, or one where you typed nothing since the `/new`,
+  does not reopen. Start a new thread then: it goes on with the current
+  conversation. The older turns stay in `lg history`.
 - **Cancel.** A cancel ends the prompt in the editor at once, and the
   bridge sends `editor_stop`. An editor call that waits ends, the op
   runs no more tools, and a call of the op that waits for an approval
@@ -1611,6 +1625,10 @@ same name replaces the built-in one:
 catalog = "/etc/littleguy/providers.yaml"
 ```
 
+A catalog can also be TOML. Give the file a `.toml` name, such as
+`providers.toml`. It has one table for each provider, with the same keys, so
+the `proxy:` of `widgets` becomes `[widgets.proxy]`.
+
 The catalog decides where a token can go, so only you write it.
 
 A provider that takes an API key, such as `openai` or `airtable-pat`,
@@ -1649,16 +1667,25 @@ scopes = [
 [google]
 integration = "google"   # the key of the integration above
 mail = true              # mail_search, mail_read, mail_draft, mail_send
-calendar = true          # calendar_events, calendar_create
+calendar = true          # calendar_events, calendar_create, calendar_invite
 ```
 
 Run `lg connect google` once to connect the account.
 
-Each send waits for a person, and so does each event that invites someone.
+Each send waits for a person, and so does each `calendar_invite`.
+`calendar_create` adds an event with no guests, and `mail_draft` and
+`calendar_create` can take back their own write
+([ADR](docs/adr/a-draft-and-an-event-take-back-their-own-write.md)).
 The approver sees the addresses, the subject and the whole body before
 anything goes out. Mail and events count as untrusted input and private
 data, so after a read the Rule of Two also holds each draft. Tokens stay in
 San Mateo, and no tool sees one.
+
+Each call goes through a San Mateo grant of lg. A run that you do not watch,
+such as a heartbeat, gets a grant that only reads, so San Mateo refuses its
+write. A tool that you name in `[permissions] tools` keeps its write. One
+that always asks, such as `api_send`, still waits for you
+([ADR](docs/adr/calls-through-a-grant.md)).
 [ADR 0010](docs/adr/0010-mail-and-calendar.md) explains the design.
 
 ## Any API
@@ -1692,6 +1719,19 @@ URL of the provider in its catalog and adds the token, so no tool sees a
 token and no call can carry one elsewhere.
 [ADR 0031](docs/adr/0031-api-calls-through-san-mateo.md) explains the
 design.
+
+San Mateo can also run elsewhere, such as in zerg. Then lg keeps no
+connection, and each call takes the grant token of the remote:
+
+```toml
+[san_mateo]
+remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
+```
+
+A call goes to `<url>/grant/proxy/<integration>/<path>`. With no connection,
+the call waits, and the notice and `lg connect` give the link of the remote.
+The older `bearer_env`, the MCP token of zerg with a URL that ends in `/sm`,
+works for one release more.
 
 ## Patches that littleguy proposes
 
@@ -1779,15 +1819,16 @@ repository integration, and list the repositories on its role.
 
 ```toml
 [san_mateo]
-remote = { url = "https://zerg.example/sm", bearer_env = "ZERG_MCP_TOKEN" }
+remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
 
 [[san_mateo.integration]]
 key = "github"
 provider = "github"
 
 [projects]
+git_url = "https://zerg.example/git"
+git_token_env = "ZERG_MCP_TOKEN"           # the git proxy takes no grant token
 # dir = "projects"                         # next to lg.toml; ~ works as in [skills]
-# git_url = "https://zerg.example/git"     # from the remote, by default
 # tools = "typed"                          # "shell" waits for run_code in a project
 
 [[projects.project]]
@@ -1853,7 +1894,9 @@ over the keys. Each config reaches `lg run` as `LG_CONFIG_TOML`, so the
 Harbor agent must pass that variable through. You pay for the runs: it
 needs a model key, prints the estimate from `--price-in` and
 `--price-out`, and runs only with `--yes`. `--from <jobs>` makes the
-tables again from an earlier run. CI never runs it.
+tables again from an earlier run. It finds the job of each `--set` by its
+saved config, in any order, and refuses a `--set` or a base config that
+the run does not hold. CI never runs it.
 
 ## Web pages
 
@@ -2158,7 +2201,8 @@ too long". A model also refuses a request over its own window. lg then
 ends the op with `window_full` in its reason. So the request cap follows
 the window of the model: three bytes for each token. At start, lg reads
 the window from the model list of OpenRouter, for provider `openrouter`,
-or from its own table. It keeps the list in the data folder for a day.
+or from its own table. With `--base-url`, lg asks that server for the list
+first, and OpenRouter when that server has none. It keeps the list in the data folder for a day.
 `max_request_bytes` wins over it. `config_summary` shows the cap, the
 window and where the window came from. A model that neither knows gets one
 million tokens, so the engine cap of 2 MiB applies. Set

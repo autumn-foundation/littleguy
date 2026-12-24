@@ -29,6 +29,9 @@
 //! (`littleguy-stores/examples/skills_fixture.rs`). Each view of the
 //! goals, skills, patches and scripts tabs reads that listing.
 //!
+//! With `--scripts`, the run profiles the scripts listing alone, on a
+//! library of that many kept scripts (`sql/scripts.rs`).
+//!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
 //! per statement: runs, VM steps, full-scan steps, sorts and rows of an
@@ -50,6 +53,8 @@ use smop::prelude::*;
 
 use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
+mod scripts;
+
 /// Arguments of `cargo xtask profile sql`.
 #[derive(Debug, Args)]
 pub struct SqlArgs {
@@ -66,8 +71,12 @@ pub struct SqlArgs {
     pub answers: Option<std::path::PathBuf>,
     /// Profile the skills listing alone, with this many kept skills and no
     /// history. The engine takes at most 32.
-    #[arg(long, conflicts_with = "turns")]
+    #[arg(long, conflicts_with_all = ["turns", "scripts"])]
     pub skills: Option<u32>,
+    /// Profile the scripts listing alone, with this many kept scripts and
+    /// no history.
+    #[arg(long, conflicts_with = "turns")]
+    pub scripts: Option<u32>,
 }
 
 /// The lengths of the conversations, in turns, in a fixed cycle. Most
@@ -741,6 +750,9 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     fresh(&home)?;
     if let Some(skills) = args.skills {
         return skills_run(root, &lg_bin, &home, &log, skills, args);
+    }
+    if let Some(scripts) = args.scripts {
+        return scripts::run(root, &lg_bin, &home, &log, scripts, args);
     }
     seed_plans(root, &home, args.turns)?;
     seed_news(root, &home, args.turns)?;

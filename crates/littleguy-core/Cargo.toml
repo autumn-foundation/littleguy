@@ -12,6 +12,9 @@ autumn-harvest = { version = "0.12.0", default-features = false }
 autumn-harvest-agent = { version = "0.12.0", default-features = false }
 serde = { workspace = true }
 schemars = "1.2"
+# The shared `[san_mateo]` table (ADR `the-shared-san-mateo-table`). Only the
+# portable core with a signature backend: no HTTP client and no server.
+san-mateo = { version = "0.3", default-features = false, features = ["aws-lc"] }
 serde_json = { workspace = true }
 sha2 = "0.11"
 thiserror = { workspace = true }

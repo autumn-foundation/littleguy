@@ -7,6 +7,11 @@ Accepted, 2026-12-06. Milestone M5.17. Asked for by zerg ([zerg ADR
 Mark: "we have the callback in zerg, and then that gets fed into the
 littleguys".
 
+Amended 2026-12-23: San Mateo parses the table ([ADR
+the-shared-san-mateo-table](the-shared-san-mateo-table.md)). A tool call goes
+through a San Mateo grant, and `token_env` names its token ([ADR
+calls-through-a-grant](calls-through-a-grant.md)).
+
 ## Context
 
 `lg serve` embeds San Mateo (ADR 0004). The connect pages and the OAuth

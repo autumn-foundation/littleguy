@@ -161,6 +161,15 @@ pub enum Request {
         /// The line, with its slash.
         line: String,
     },
+    /// Whether the conversation that goes on holds a message of a thread
+    /// of an editor. The bridge asks it to reopen a thread whose id names
+    /// no conversation, or an older one (ADR
+    /// `an-editor-thread-outlives-a-restart`). It changes nothing. Only the
+    /// owner may.
+    EditorThread {
+        /// The session id of the thread.
+        session: String,
+    },
     /// A message for the assistant from a colleague: an agent that is not
     /// the owner, such as the agent that raised this one on zerg. The
     /// daemon frames the text with the name of the colleague. While it is
@@ -394,7 +403,9 @@ pub enum Request {
     /// The entries that a newer fact ended in the last 30 days, newest
     /// first (ADR `a-fact-ends-what-it-makes-false`). Only the owner may.
     MemoryEnded,
-    /// Write the ended entry `id` into its block again. Only the owner may.
+    /// Write the ended entry `id` into its block again, with its old date.
+    /// A newer fact with the same subject and relation ends, and the answer
+    /// lists it. Only the owner may.
     MemoryRestore {
         /// The end, from `memory_ended`.
         id: i64,
@@ -2668,6 +2679,12 @@ pub enum Response {
     },
     /// The editor call took the answer.
     Answered,
+    /// The answer to an [`Request::EditorThread`].
+    EditorThread {
+        /// Whether the conversation that goes on holds a message of the
+        /// thread.
+        joined: bool,
+    },
     /// The answer to an [`Request::EditorStop`].
     Stopped {
         /// Whether the op of the message ran and now stops.
@@ -2720,6 +2737,10 @@ pub enum Response {
         since_ms: i64,
         /// One row for each model that the window called.
         models: Vec<ModelSpend>,
+        /// Whether the window starts before the calls that the ledger
+        /// keeps, so older calls may be gone.
+        #[serde(default)]
+        partial: bool,
     },
     /// What wakes the assistant in a window, the soonest first.
     Ahead {
@@ -3748,9 +3769,20 @@ mod tests {
                 cost_usd_micros: 40,
                 unpriced_calls: 0,
             }],
+            partial: true,
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+        // An answer of an older daemon names no `partial`.
+        assert_eq!(
+            serde_json::from_str::<Response>(r#"{"kind":"spend","since_ms":1,"models":[]}"#)
+                .unwrap(),
+            Response::Spend {
+                since_ms: 1,
+                models: Vec::new(),
+                partial: false,
+            }
+        );
     }
 
     #[test]

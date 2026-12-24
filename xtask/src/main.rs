@@ -259,18 +259,26 @@ fn exe_of(target: &str) -> &'static str {
 }
 
 /// Runs the tests of the Windows build. The repository checks and clippy
-/// run on Linux, where every test runs too.
+/// run on Linux, where every test runs too. The build has no debug info
+/// and links with the linker of Rust: the linker of MSVC writes a large
+/// debug file for each test binary, and took the first run past 50 minutes.
 fn windows() -> Result<()> {
-    cargo(&[
-        "test",
-        "--workspace",
-        "--exclude",
-        "xtask",
-        "--features",
-        "littleguy/full",
-        "--locked",
-        "--no-fail-fast",
-    ])
+    sh::cargo()
+        .args([
+            "test",
+            "--workspace",
+            "--exclude",
+            "xtask",
+            "--features",
+            "littleguy/full",
+            "--locked",
+            "--no-fail-fast",
+        ])
+        .dir(repo_root())
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .env("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "rust-lld")
+        .echo()
+        .run()
 }
 
 /// The features of the release binary. zerg installs one binary on every

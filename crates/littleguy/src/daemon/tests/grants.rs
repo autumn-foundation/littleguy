@@ -416,3 +416,101 @@ async fn a_followup_that_came_due_while_lg_was_down_names_its_wake() {
         stop(daemon).await;
     }
 }
+
+/// A one-way camel route that reads the folder `in` of `home`.
+#[cfg(feature = "camel")]
+fn inbox_route(home: &Home) -> littleguy_core::CamelRoute {
+    let inbox = home.dir.path().join("in");
+    littleguy_core::CamelRoute {
+        id: String::from("inbox"),
+        from: format!(
+            "file:{}?initialDelay=0&delay=100&noop=true",
+            inbox.display()
+        ),
+        prompt: None,
+        reply: None,
+        to: Vec::new(),
+        tool: None,
+    }
+}
+
+/// Sends each of `files` to the assistant through a one-way camel route.
+#[cfg(feature = "camel")]
+async fn send_files(daemon: &mut Daemon, home: &Home, files: &[(&str, &str)]) {
+    let inbox = home.dir.path().join("in");
+    std::fs::create_dir_all(&inbox).unwrap();
+    for (name, body) in files {
+        std::fs::write(inbox.join(name), body).unwrap();
+    }
+    let mapper = daemon.camel_mapper(&home.config);
+    let camel = Camel::start(mapper, &home.db(), jobs(UID).1.asker())
+        .await
+        .unwrap();
+    let mut left = files.len();
+    while left > 0 {
+        let (batch, senders) = camel.inbound().receive(WAIT).await.unwrap();
+        assert!(!batch.is_empty(), "no file came");
+        assert_eq!(batch.len(), senders.len());
+        left -= batch.len();
+        let (reply, applied) = oneshot::channel();
+        daemon
+            .camel(crate::camel::Apply {
+                batch,
+                senders,
+                reply,
+            })
+            .await;
+        // The route reads its next file once this one is settled.
+        camel.inbound().settle(applied.await.unwrap()).await;
+    }
+    camel.stop().await;
+}
+
+/// How long a test waits for a file of a camel route.
+#[cfg(feature = "camel")]
+const WAIT: Duration = Duration::from_secs(15);
+
+/// A route with no reply applies its messages with no op of the daemon.
+/// Each run still names the route, and never the body.
+#[cfg(feature = "camel")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_of_a_one_way_camel_route_names_its_sender() {
+    for mut home in Home::each().await {
+        home.config.heartbeat = None;
+        home.config.camel = vec![inbox_route(&home)];
+        let mut daemon = home.open(&noon()).await;
+        home.connect(daemon.connections.as_ref().unwrap()).await;
+        send_files(&mut daemon, &home, &[("a.txt", GET), ("b.txt", GET)]).await;
+        let logged = home.purposes(daemon.connections.as_ref()).await;
+        let goals: Vec<_> = logged.iter().map(|(goal, _)| goal.as_str()).collect();
+        assert_eq!(goals, ["a message from camel:inbox"; 2]);
+        stop(daemon).await;
+    }
+}
+
+/// A camel message that comes while a run waits for a decision runs after
+/// the decision, and still names its route.
+#[cfg(feature = "camel")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camel_message_behind_a_decision_keeps_its_goal() {
+    for mut home in Home::each().await {
+        home.config.heartbeat = None;
+        home.config.camel = vec![inbox_route(&home)];
+        let mut daemon = home.open(&noon()).await;
+        let waiting = daemon.handle_request(UID, request("c-1", GET)).await;
+        assert!(matches!(waiting, Response::Waiting { .. }), "{waiting:?}");
+        send_files(&mut daemon, &home, &[("a.txt", GET)]).await;
+        assert_eq!(home.sent("GET"), 0);
+        home.connect(daemon.connections.as_ref().unwrap()).await;
+        daemon.tick().await.unwrap();
+        let logged = home.purposes(daemon.connections.as_ref()).await;
+        // The try before the connect is in the log too.
+        let (camel, chat) = logged.split_last().unwrap();
+        assert_eq!(camel.0, "a message from camel:inbox");
+        assert!(
+            !chat.is_empty() && chat.iter().all(|(goal, _)| goal == GET),
+            "{chat:?}"
+        );
+        stop(daemon).await;
+    }
+}

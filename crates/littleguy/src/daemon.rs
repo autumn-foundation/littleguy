@@ -2120,9 +2120,15 @@ impl Daemon {
             tracing::warn!(error = %format!("{error:#}"), "reading the marks failed");
         }
         self.kit.untrusted.see();
+        self.kit.presence.goals.expect_batch(apply.senders);
         if let Err(error) = self.tick().await {
             tracing::warn!(error = %format!("{error:#}"), "driving after a camel batch failed");
             return;
+        }
+        // Behind a run that waits for a decision, the ops of the batch run
+        // after the decision. They keep their goal until then.
+        if self.waiting.is_none() {
+            self.kit.presence.goals.end_batch();
         }
         match sqlite::state(&self.rt, self.routing.assistant()).await {
             Ok(Some(state)) => tracing::debug!(

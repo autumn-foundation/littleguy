@@ -128,3 +128,29 @@ fn a_followup_names_its_wakes() {
     assert_eq!(followup(&[3]), "follow-up on wake 3");
     assert_eq!(followup(&[3, 5]), "follow-up on wakes 3, 5");
 }
+
+#[cfg(feature = "camel")]
+#[test]
+fn each_run_of_a_camel_batch_names_its_senders() {
+    let sender = |id: &str| SenderId::new(id).unwrap();
+    let goals = Goals::default();
+    goals.expect(Some(String::from("1:s1")), String::from("find tea"));
+    goals.expect_batch(vec![sender("inbox"), sender("inbox")]);
+    goals.note("1:s1", false);
+    goals.note("1:s2", true);
+    goals.note("1:s3", false);
+    assert_eq!(goals.of("1:s1").unwrap(), "find tea", "a later try");
+    assert_eq!(goals.of("1:s2").unwrap(), TIMER);
+    assert_eq!(goals.of("1:s3").unwrap(), "a message from inbox");
+    goals.expect_batch(vec![sender("mail")]);
+    goals.note("1:s4", false);
+    assert_eq!(goals.of("1:s4").unwrap(), "messages from inbox, mail");
+    goals.end_batch();
+    goals.note("1:s5", false);
+    assert_eq!(goals.of("1:s5").unwrap(), UNKNOWN);
+    goals.expect_batch(vec![sender("mail")]);
+    goals.expect(None, String::from("find milk"));
+    goals.end_first();
+    goals.note("1:s6", false);
+    assert_eq!(goals.of("1:s6").unwrap(), UNKNOWN, "another op ends it");
+}

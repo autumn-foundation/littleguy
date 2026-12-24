@@ -12,6 +12,8 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 use littleguy_core::Inbound;
+#[cfg(feature = "camel")]
+use littleguy_core::SenderId;
 use littleguy_core::call_purpose::{MAX_GOAL_CHARS, Source, line, source};
 
 use crate::ticks::{MAX_WATCHED_RUNS, starts};
@@ -37,12 +39,37 @@ struct Expected {
 #[derive(Debug, Default)]
 struct Known {
     expected: Option<Expected>,
+    /// The senders of the camel messages that wait for their runs. One
+    /// batch can start more than one run.
+    #[cfg(feature = "camel")]
+    batch: Vec<SenderId>,
     tick: Option<String>,
     /// The goal of each run, the newest at the back.
     runs: VecDeque<(String, String)>,
 }
 
 impl Known {
+    /// The goal of the attended run `run_id`, or `None` when no op that lg
+    /// sent takes it.
+    fn ask(&mut self, run_id: &str) -> Option<String> {
+        let ours = self.expected.as_ref().filter(|expected| {
+            expected
+                .run
+                .as_deref()
+                .is_none_or(|named| starts(named, run_id))
+        });
+        if let Some(expected) = ours {
+            let ask = expected.ask.clone();
+            self.expected.take_if(|expected| expected.run.is_none());
+            return Some(ask);
+        }
+        #[cfg(feature = "camel")]
+        if !self.batch.is_empty() {
+            return Some(from_senders(&self.batch));
+        }
+        None
+    }
+
     fn keep(&mut self, run_id: &str, goal: String) {
         self.runs.push_back((run_id.to_owned(), goal));
         while self.runs.len() > MAX_WATCHED_RUNS {
@@ -65,7 +92,32 @@ impl Goals {
     /// The op of a message with the goal `ask` takes `run`. With `None`,
     /// the first attended run that calls a tool is the run of the op.
     pub fn expect(&self, run: Option<String>, ask: String) {
-        self.known().expected = Some(Expected { run, ask });
+        let mut known = self.known();
+        known.expected = Some(Expected { run, ask });
+        #[cfg(feature = "camel")]
+        known.batch.clear();
+        drop(known);
+    }
+
+    /// The attended runs from now on answer the camel messages of
+    /// `senders`, until [`Self::end_batch`] or the op of another message.
+    /// Nobody can know which message a run takes, so with more than one
+    /// sender the goal names each of them.
+    #[cfg(feature = "camel")]
+    pub fn expect_batch(&self, senders: Vec<SenderId>) {
+        let mut known = self.known();
+        for sender in senders {
+            if !known.batch.contains(&sender) {
+                known.batch.push(sender);
+            }
+        }
+        drop(known);
+    }
+
+    /// Ends the wait of [`Self::expect_batch`], when each run ended.
+    #[cfg(feature = "camel")]
+    pub fn end_batch(&self) {
+        self.known().batch.clear();
     }
 
     /// Ends the wait for the first run, when the op ended. A named run
@@ -92,20 +144,11 @@ impl Goals {
             }
             return;
         }
-        let ours = known.expected.as_ref().is_some_and(|expected| {
-            expected
-                .run
-                .as_deref()
-                .is_none_or(|named| starts(named, run_id))
-        });
-        let goal = match source(unattended, ours) {
+        // A tick never takes the ask of a message.
+        let ask = if unattended { None } else { known.ask(run_id) };
+        let goal = match source(unattended, ask.is_some()) {
             Source::Timer => known.tick.clone().unwrap_or_else(|| String::from(TIMER)),
-            Source::Ask => {
-                let ask = known.expected.as_ref().map(|e| e.ask.clone());
-                known.expected.take_if(|expected| expected.run.is_none());
-                ask.unwrap_or_else(|| String::from(UNKNOWN))
-            }
-            Source::Unknown => String::from(UNKNOWN),
+            Source::Ask | Source::Unknown => ask.unwrap_or_else(|| String::from(UNKNOWN)),
         };
         known.keep(run_id, goal);
         drop(known);
@@ -138,7 +181,7 @@ impl Goals {
 pub fn ask_of(inbound: &Inbound) -> String {
     #[cfg(feature = "camel")]
     if inbound.channel.as_str() == crate::camel::CAMEL_CHANNEL {
-        return fit(&format!("a message from {}", inbound.sender));
+        return from_senders(std::slice::from_ref(&inbound.sender));
     }
     if crate::guard::is_colleague_text(&inbound.text) {
         return littleguy_core::colleague::sender(crate::clock::unstamped(
@@ -154,6 +197,16 @@ pub fn ask_of(inbound: &Inbound) -> String {
     #[cfg(not(feature = "acp"))]
     let words = inbound.text.as_str();
     fit(words)
+}
+
+/// The goal of a run on camel messages from `senders`.
+#[cfg(feature = "camel")]
+fn from_senders(senders: &[SenderId]) -> String {
+    let names: Vec<_> = senders.iter().map(ToString::to_string).collect();
+    match names.as_slice() {
+        [one] => fit(&format!("a message from {one}")),
+        many => fit(&format!("messages from {}", many.join(", "))),
+    }
 }
 
 fn fit(text: &str) -> String {

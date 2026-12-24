@@ -26,7 +26,7 @@ its first call:
 |---|---|
 | A message of the owner | The words of the message |
 | A message of a colleague | `a message from the colleague <id>` |
-| A message of a camel route | `a message from <sender>` |
+| A message of a camel route | `a message from <sender>`. When a batch holds messages of more routes, it names each sender |
 | A timer | Its name: `heartbeat`, `brief` or `reflection` |
 | A booked wake | `follow-up on wake <number>` |
 | Not known, such as after a crash | `a task that lg did not see start` |

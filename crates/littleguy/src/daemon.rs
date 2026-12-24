@@ -2454,7 +2454,7 @@ impl Daemon {
             }
         };
         if let Some(approval) = self.waiting {
-            return Ok(Response::Busy { approval });
+            return Ok(self.busy_response(approval));
         }
         // A person wrote, so a new chain of wakes starts. The store keeps
         // the mark, so a restart does not lose it (#131).
@@ -2548,7 +2548,7 @@ impl Daemon {
             {
                 self.kit.gate_waiting = Some((routed, inbound.text.clone()));
             }
-            return Ok(Response::Waiting { approval });
+            return Ok(self.waiting_response(approval));
         }
         let state = self.op_state(&id).await?;
         #[cfg(feature = "gate")]
@@ -2651,7 +2651,7 @@ impl Daemon {
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
             Response::Pairing { code } => (pairing_text(code.as_deref()), false),
-            Response::Waiting { approval } => (self.waiting_text(approval), true),
+            Response::Waiting { approval, .. } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
         Ok(Some(Outgoing {
@@ -2893,7 +2893,7 @@ impl Daemon {
 
     async fn new_conversation(&mut self) -> Result<Response> {
         if let Some(approval) = self.waiting {
-            return Ok(Response::Busy { approval });
+            return Ok(self.busy_response(approval));
         }
         let id = self.assistant().clone();
         // A due tick runs before the clear, so its news is in the state.

@@ -2441,6 +2441,23 @@ after a start, and after each reload that applies a section, the daemon
 tells the engine to read the profile again (`Control::ReloadProfile`).
 The next message uses the new profile. A paused assistant stays paused
 (ADR 0035).
+
+A larger `window` does not bring older messages back. The engine keeps
+only the messages of the old window, so the conversation grows to the new
+size from there. `lg history` still shows the older turns that you wrote.
+
+A message that waits for your decision finishes on the old profile. After
+a reload in that wait, `lg reload` names each section that the message
+does not see:
+
+```sh
+lg reload
+# applied: system
+# from the next message: system. Request #3 waits for you, and its message finishes with the old values
+```
+
+`user`, `window`, `mask_tool_results_over` and `steady_window` reach each
+next model call, also in that message.
 [ADR 0018](docs/adr/0018-reload-the-config.md) explains the design.
 
 ## Who can talk to it

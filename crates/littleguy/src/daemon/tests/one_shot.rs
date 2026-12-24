@@ -343,7 +343,10 @@ async fn a_slow_catch_up_goes_on_beside_the_op_and_stops_with_the_daemon() {
     let mut daemon = open_on(&dir, &stores);
     daemon.catch_up_within(Duration::from_millis(200)).await;
     let reply = daemon.handle_request(UID, request("k-1", "hello")).await;
-    assert!(matches!(reply, Response::Reply { .. }), "{reply:?}");
+    assert!(
+        matches!(reply, Response::Reply { .. }),
+        "the op has a reply"
+    );
     assert_eq!(fills.load(Ordering::SeqCst), 1, "the pass goes on");
     drop(daemon);
     for _ in 0..200 {

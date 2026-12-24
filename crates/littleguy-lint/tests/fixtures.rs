@@ -193,3 +193,51 @@ fn a_project_file_and_a_skill_have_other_bounds() {
     let found = lint_text(Kind::Project, "AGENTS.md", &"word ".repeat(6001));
     assert_eq!(ids(&found), BTreeSet::from(["STRUCT001"]));
 }
+
+/// The words of a prohibition say nothing about what to do instead.
+#[test]
+fn a_prohibition_is_not_its_own_alternative() {
+    let fires = |sentence: &str| {
+        let text = format!("{sentence}\n\n").repeat(5);
+        ids(&lint_text(Kind::Charter, "charter", &text)).contains("STRUCT003")
+    };
+    for bare in [
+        "You must not delete files.",
+        "You must never delete files.",
+        "Do not use tables.",
+        "Never write long replies.",
+    ] {
+        assert!(fires(bare), "{bare}");
+    }
+    for paired in [
+        "You must not delete files; move them.",
+        "Do not use tables, use lists.",
+        "Never guess, always check.",
+        "You must ask, never guess.",
+    ] {
+        assert!(!fires(paired), "{paired}");
+    }
+}
+
+/// A composed schema can require or define a property in another part.
+#[test]
+fn a_composed_object_can_hold_its_requirements_elsewhere() {
+    let messages = |schema: &str| -> Result<Vec<String>> {
+        let bundle = format!(r#"{{"tools":[{{"name":"find","input_schema":{schema}}}]}}"#);
+        let bundle: PromptBundle = serde_json::from_str(&bundle)?;
+        Ok(lint(&bundle).into_iter().map(|f| f.message).collect())
+    };
+    let text = r#""q":{"type":"string","description":"Required query"}"#;
+    for schema in [
+        format!(r#"{{"properties":{{{text}}},"allOf":[{{"required":["q"]}}]}}"#),
+        format!(r##"{{"properties":{{{text}}},"$ref":"#/$defs/base"}}"##),
+        r#"{"properties":{"a":{}},"required":["q"],"allOf":[{"properties":{"q":{}}}]}"#.to_owned(),
+        format!(
+            r#"{{"properties":{{"in":{{"properties":{{{text}}}}}}},"allOf":[{{"properties":{{"in":{{"required":["q"]}}}}}}]}}"#
+        ),
+    ] {
+        assert_eq!(messages(&schema).unwrap(), Vec::<String>::new(), "{schema}");
+    }
+    let plain = messages(&format!(r#"{{"properties":{{{text}}}}}"#)).unwrap();
+    assert_eq!(plain.len(), 1, "{plain:?}");
+}

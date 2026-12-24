@@ -36,6 +36,19 @@ static PROHIBITION: Pattern = LazyLock::new(|| {
     .ok()
 });
 
+/// A prohibition with the words that belong to it: the "must" before it and
+/// the verb after it. None of them says what to do instead.
+static PROHIBITED: Pattern = LazyLock::new(|| {
+    Regex::new(
+        r"(?ix)
+        (?:\b(?:must|always)\s+)*
+        \b(?:do\ not|don['’]t|never|avoid|must\ not|mustn['’]t|should\ not|shouldn['’]t)\b
+        (?:\s+(?:ever|only|always))*
+        (?:\s+(?:use|prefer|ask|write|keep)\b)?",
+    )
+    .ok()
+});
+
 /// A sign that a sentence also says what to do.
 static ALTERNATIVE: Pattern = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:instead|rather than|use|prefer|only|ask|write|keep|always|must)\b|;").ok()
@@ -125,7 +138,7 @@ fn prohibitions(
     let bare = sentences
         .iter()
         .map(|range| &prose[range.clone()])
-        .filter(|sentence| is_in(&PROHIBITION, sentence) && !is_in(&ALTERNATIVE, sentence))
+        .filter(|sentence| is_in(&PROHIBITION, sentence) && !has_alternative(sentence))
         .count();
     if bare >= MIN_PROHIBITIONS && bare * 100 > sentences.len() * MAX_PROHIBITION_PERCENT {
         found.push(Diagnostic::new(
@@ -138,6 +151,13 @@ fn prohibitions(
             ),
         ));
     }
+}
+
+/// Whether a sentence says what to do, apart from its prohibitions.
+fn has_alternative(sentence: &str) -> bool {
+    PROHIBITED
+        .as_ref()
+        .is_some_and(|regex| is_in(&ALTERNATIVE, &regex.replace_all(sentence, "")))
 }
 
 /// `STRUCT005`. A section with a step that checks is left alone. So is
@@ -198,6 +218,7 @@ pub const PATTERNS: &[&Pattern] = &[
     &CONDITION,
     &EXCEPTION,
     &PROHIBITION,
+    &PROHIBITED,
     &ALTERNATIVE,
     &LITERAL,
     &CHECK,

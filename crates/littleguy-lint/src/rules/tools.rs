@@ -35,6 +35,20 @@ static NAMED: Pattern = LazyLock::new(|| Regex::new(r"(?i)`([a-z]+(?:_[a-z]+)+)`
 static CALLED: Pattern =
     LazyLock::new(|| Regex::new(r"(?i)\bcall\s+(?:the\s+)?`([a-z]+(?:_[a-z]+)+)`").ok());
 
+/// The keys that put a part of a schema elsewhere.
+const COMPOSED: [&str; 10] = [
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "not",
+    "if",
+    "$ref",
+    "$dynamicRef",
+    "dependentRequired",
+    "dependentSchemas",
+    "patternProperties",
+];
+
 /// Checks the schema of each tool.
 pub fn schemas(tools: &[Tool], found: &mut Vec<Diagnostic>) {
     for tool in tools {
@@ -43,12 +57,15 @@ pub fn schemas(tools: &[Tool], found: &mut Vec<Diagnostic>) {
             let span = Span::of("", 0, 0);
             found.push(Diagnostic::new(Rule::Tool001, &origin, span, message));
         };
-        object(&tool.schema(), "", &mut report);
+        object(&tool.schema(), "", false, &mut report);
     }
 }
 
-/// Checks one object schema and the objects inside it.
-fn object(schema: &Value, path: &str, report: &mut impl FnMut(String)) {
+/// Checks one object schema and the objects inside it. Another part of a
+/// composed schema can require or define a property at any depth, so the
+/// check of `required` skips it.
+fn object(schema: &Value, path: &str, in_composed: bool, report: &mut impl FnMut(String)) {
+    let in_composed = in_composed || is_composed(schema);
     let empty = serde_json::Map::new();
     let properties = schema["properties"].as_object().unwrap_or(&empty);
     let required: BTreeSet<&str> = schema["required"]
@@ -58,7 +75,7 @@ fn object(schema: &Value, path: &str, report: &mut impl FnMut(String)) {
         .filter_map(Value::as_str)
         .collect();
     for name in &required {
-        if !properties.contains_key(*name) && !properties.is_empty() {
+        if !in_composed && !properties.contains_key(*name) && !properties.is_empty() {
             report(format!(
                 "`{path}{name}` is required, but no property has that name"
             ));
@@ -66,7 +83,7 @@ fn object(schema: &Value, path: &str, report: &mut impl FnMut(String)) {
     }
     for (name, property) in properties {
         let description = property["description"].as_str().unwrap_or_default();
-        if is_in(&REQUIRED, description) && !required.contains(name.as_str()) {
+        if !in_composed && is_in(&REQUIRED, description) && !required.contains(name.as_str()) {
             report(format!(
                 "the text says `{path}{name}` is required, but the schema does not"
             ));
@@ -79,20 +96,29 @@ fn object(schema: &Value, path: &str, report: &mut impl FnMut(String)) {
                 "the text lists the choices of `{path}{name}`, but the schema takes any string"
             ));
         }
-        object(property, &format!("{path}{name}."), report);
-        object(&property["items"], &format!("{path}{name}[]."), report);
+        object(property, &format!("{path}{name}."), in_composed, report);
+        object(
+            &property["items"],
+            &format!("{path}{name}[]."),
+            in_composed || is_composed(property),
+            report,
+        );
     }
 }
 
-/// Whether `property` takes any string. A composed schema or a reference
-/// can hold the choices elsewhere, so it does not count.
+/// Whether a part of `schema` can be elsewhere.
+fn is_composed(schema: &Value) -> bool {
+    COMPOSED.iter().any(|key| schema.get(key).is_some())
+}
+
+/// Whether `property` takes any string. A composed schema can hold the
+/// choices elsewhere, so it does not count.
 fn is_free_string(property: &Value) -> bool {
     property["type"] == "string"
-        && [
-            "enum", "const", "pattern", "format", "anyOf", "oneOf", "allOf", "not", "if", "$ref",
-        ]
-        .iter()
-        .all(|key| property.get(key).is_none())
+        && !is_composed(property)
+        && ["enum", "const", "pattern", "format"]
+            .iter()
+            .all(|key| property.get(key).is_none())
 }
 
 /// Finds the name of a tool that the catalog does not have. A bundle with

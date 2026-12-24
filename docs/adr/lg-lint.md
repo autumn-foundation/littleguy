@@ -83,7 +83,7 @@ in them: 14 texts. "Others" is 52 skills of another vendor.
 |---|---|---|---|
 | `STRUCT001` | 0 | 0 | No |
 | `STRUCT002` | 0 | 1, right | It fired on three conditions: 4 findings, 2 of them wrong. It needs four now |
-| `STRUCT003` | 0 | 0. The highest share is 19% | No |
+| `STRUCT003` | 0 | 0. The highest share is 21% | No |
 | `STRUCT005` | 2, right | 0 | It fired on each version: 22 findings on ours, about 20 of them wrong, such as "since 0.7.0". It reads a claim about now, and no code, quote or front matter |
 | `SEC001`, `CACHE001` in a text | 0 | 0 | No |
 

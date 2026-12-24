@@ -192,7 +192,11 @@ pub async fn op(db: &std::path::Path, id: &str, skills: Vec<&'static str>) {
         text: String::from("Ship the site."),
     };
     let reply = daemon.handle_request(UID, request).await;
-    assert!(matches!(reply, Response::Reply { .. }), "{reply:?}");
+    // A response can hold an OAuth request, so no failure prints it.
+    assert!(
+        matches!(reply, Response::Reply { .. }),
+        "the op gave no reply"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -101,6 +101,8 @@ pub mod skill_drafts;
 #[cfg(feature = "skills")]
 pub mod skill_evals;
 #[cfg(feature = "skills")]
+mod skill_listing;
+#[cfg(feature = "skills")]
 pub mod skill_vets;
 pub mod sql_profile;
 #[cfg(feature = "skills")]

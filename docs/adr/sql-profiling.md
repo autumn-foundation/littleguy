@@ -123,6 +123,15 @@ schema version. Four reads change:
   gains the `harvest_entity_state` projection on SQLite in
   autumn-harvest#3088. littleguy reads it after the engine upgrade.
 
+- **The skills listing.** Each view of the goals, skills, patches and
+  scripts tabs reads it. It read the vet, the accepted drafts, the eval
+  run and the trials of each skill, each draft and each run alone: 211
+  statements for 32 kept skills. On a tenant database each of those reads
+  opened its own connection. Now `skill_listing` reads each kind once for
+  every item, by a JSON list of keys, so the count does not grow with the
+  library. `cargo xtask profile sql --skills 32` measures it, and
+  `docs/sql-profiles/skills-listing/` keeps the counters.
+
 ## Consequences
 
 - The profile lives in memory and starts again at each restart.

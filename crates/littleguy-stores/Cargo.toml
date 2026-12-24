@@ -123,6 +123,10 @@ required-features = ["plans"]
 [[example]]
 name = "news_fixture"
 
+[[example]]
+name = "skills_fixture"
+required-features = ["skills"]
+
 [[test]]
 name = "conversation_open"
 required-features = ["history"]

@@ -251,7 +251,7 @@ pub struct Ending<'a> {
     pub note: Option<&'a str>,
 }
 
-const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trials, margin, \
+pub(crate) const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trials, margin, \
                            with_mean, without_mean, note, created_ms, finished_ms, \
                            (SELECT d.status FROM skill_drafts d \
                             WHERE d.id = skill_eval_runs.draft), \
@@ -297,7 +297,7 @@ const STANDING_LESSONS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
      WHERE r.state <> 'superseded' AND r.subject = 'lesson' \
      GROUP BY r.name";
 
-fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
+pub(crate) fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
     Ok(EvalRun {
         id: row.get(0)?,
         subject: row.get(1)?,
@@ -321,6 +321,26 @@ fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
         trial_meta: row
             .get::<_, Option<String>>(17)?
             .and_then(|text| serde_json::from_str(&text).ok()),
+    })
+}
+
+/// The columns of a trial, in the order that [`trial_of`] reads them.
+pub(crate) const TRIAL_COLUMNS: &str =
+    "case_no, arm, score, status, rounds, tokens, ms, started_ms";
+
+/// Reads a trial from a row of [`TRIAL_COLUMNS`].
+pub(crate) fn trial_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trial> {
+    let arm: String = row.get(1)?;
+    let unsigned = |n: Option<i64>| n.map(|n| u64::try_from(n).unwrap_or(0));
+    Ok(Trial {
+        case_no: row.get(0)?,
+        arm: Arm::parse(&arm),
+        score: row.get(2)?,
+        status: row.get(3)?,
+        rounds: unsigned(row.get(4)?),
+        tokens: unsigned(row.get(5)?),
+        ms: unsigned(row.get(6)?).unwrap_or(0),
+        started_ms: row.get(7)?,
     })
 }
 
@@ -922,24 +942,11 @@ impl SqliteStores {
     /// Returns an error when the store fails.
     pub fn eval_run_trials(&self, run: i64) -> Result<Vec<Trial>, AgentError> {
         self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT case_no, arm, score, status, rounds, tokens, ms, started_ms \
-                 FROM skill_trials WHERE run = ?1 ORDER BY case_no, arm, id",
-            )?;
-            let rows = statement.query_map(params![run], |row| {
-                let arm: String = row.get(1)?;
-                let unsigned = |n: Option<i64>| n.map(|n| u64::try_from(n).unwrap_or(0));
-                Ok(Trial {
-                    case_no: row.get(0)?,
-                    arm: Arm::parse(&arm),
-                    score: row.get(2)?,
-                    status: row.get(3)?,
-                    rounds: unsigned(row.get(4)?),
-                    tokens: unsigned(row.get(5)?),
-                    ms: unsigned(row.get(6)?).unwrap_or(0),
-                    started_ms: row.get(7)?,
-                })
-            })?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT {TRIAL_COLUMNS} FROM skill_trials WHERE run = ?1 \
+                 ORDER BY case_no, arm, id"
+            ))?;
+            let rows = statement.query_map(params![run], trial_of)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }

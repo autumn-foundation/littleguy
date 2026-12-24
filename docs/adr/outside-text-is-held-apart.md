@@ -143,6 +143,16 @@ follows the window and clears with a new conversation.
   ends as `superseded`. A keep that finds its old entry gone from the
   block ends the edit as `stale`, and says so. Before this, a keep of
   one copy left each other copy to fail as "no entry contains".
+- **Amended 2026-12-24: two different edits of one entry both wait**
+  (issue 573). Only a copy of the same change takes the place of an older
+  waiting edit: the same kind of edit of the same old entry, with a new
+  text that says the same. The date, the outside tag and the episode list
+  of the text do not count, because each pass can write them anew. Before
+  this, any newer edit of the entry ended the older one, and the owner was
+  not told. So a remove from a page could end a correction that waited.
+  When the owner keeps one of two edits, the other ends as `stale` at its
+  own keep, once its old entry is gone. The cost: a pass that words the
+  same change in another way adds one more held edit.
 - **Amended 2026-12-23: an edit that can never apply is refused, not
   held** (issue 332). An `old` that no entry or more than one entry holds,
   an empty text, and a text longer than the whole block give the model the

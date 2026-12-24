@@ -213,12 +213,10 @@ async fn typical_puts_the_odd_node_among_the_outliers() {
         .unwrap();
     assert_eq!(shape.pool, 5);
     assert_eq!(shape.core.len(), 2);
-    assert_eq!(shape.outliers.len(), 2);
+    // The side holds two, but only one node stands apart.
     assert_eq!(
-        shape.outliers[0].text,
-        "the tea shop in Lisbon closes early",
-        "the least pure first: {:?}",
-        texts(&shape.outliers)
+        texts(&shape.outliers),
+        ["the tea shop in Lisbon closes early"]
     );
     for hit in &shape.core {
         assert!(
@@ -231,7 +229,7 @@ async fn typical_puts_the_odd_node_among_the_outliers() {
 }
 
 #[tokio::test]
-async fn typical_of_a_small_pool_splits_it_and_of_nothing_is_empty() {
+async fn typical_of_a_small_pool_has_no_outliers_and_of_nothing_is_empty() {
     let store = store().await;
     assert_eq!(
         store.typical(&typical("tea", 20, 3)).await.unwrap(),
@@ -247,7 +245,34 @@ async fn typical_of_a_small_pool_splits_it_and_of_nothing_is_empty() {
     facts_in(&store, &other(), &["Ruth drinks green tea"]).await;
     let shape = store.typical(&typical("tea", 20, 3)).await.unwrap();
     assert_eq!(shape.pool, 2);
-    assert_eq!((shape.core.len(), shape.outliers.len()), (1, 1));
+    assert_eq!((shape.core.len(), shape.outliers.len()), (2, 0));
+}
+
+#[tokio::test]
+async fn typical_of_an_even_pool_has_no_outliers() {
+    let store = store().await;
+    facts_in(
+        &store,
+        &scope(),
+        &[
+            "Mark drinks green tea at one",
+            "Mark drinks green tea at two",
+            "Mark drinks green tea at six",
+            "Mark drinks green tea at ten",
+            "Mark drinks green tea at noon",
+            "Mark drinks green tea at night",
+        ],
+    )
+    .await;
+    let shape = store
+        .typical(&typical("Mark drinks green tea", 20, 10))
+        .await
+        .unwrap();
+    assert_eq!(
+        (shape.core.len(), shape.outliers.len()),
+        (6, 0),
+        "{shape:?}"
+    );
 }
 
 #[tokio::test]
@@ -613,6 +638,66 @@ mod about {
             store.about(&about("Lisbon", None)).await.unwrap(),
             Known::NoEntity
         );
+    }
+
+    fn named(known: &Known) -> Option<&str> {
+        match known {
+            Known::Entity { name, .. } => Some(name),
+            Known::NoEntity => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn about_finds_a_name_typed_without_its_accents() {
+        let store = store().await;
+        facts_in(
+            &store,
+            &scope(),
+            &[
+                "Mark | visited | São Paulo",
+                "Mark | knows | Zoë",
+                "Mark | met | René",
+                "Mark | wrote | Rene",
+                "Mark | likes | Noël",
+                "Mark | dislikes | Noèl",
+                "Some Page | names | Zoé [outside]",
+                "Some Page | names | Chloé [outside]",
+            ],
+        )
+        .await;
+        for (asked, found) in [
+            ("sao paulo", Some("São Paulo")),
+            ("SÃO PAULO", Some("São Paulo")),
+            // The name in decomposed form.
+            ("Sa\u{0303}o Paulo", Some("São Paulo")),
+            // A clean entity goes before one that only a page names.
+            ("Zoe", Some("Zoë")),
+            ("Zoé", Some("Zoé")),
+            ("Chloe", Some("Chloé")),
+            // The exact name goes first.
+            ("Rene", Some("Rene")),
+            ("René", Some("René")),
+            // Two things fit, so the view does not guess.
+            ("Noel", None),
+            ("Lisboa", None),
+        ] {
+            let known = store.about(&about(asked, None)).await.unwrap();
+            assert_eq!(named(&known), found, "{asked}");
+        }
+        // The owner says that the two are one, so there is no guess left.
+        // A merge itself takes only the exact names.
+        assert!(
+            store
+                .merge_entities(&scope(), "Noel", "Mark")
+                .await
+                .is_err()
+        );
+        store
+            .merge_entities(&scope(), "Noël", "Noèl")
+            .await
+            .unwrap();
+        let known = store.about(&about("Noel", None)).await.unwrap();
+        assert_eq!(rows(&known).len(), 2, "{known:?}");
     }
 
     #[tokio::test]

@@ -94,6 +94,9 @@ The research behind this ADR:
 - Two names with one key in one scope are one entity. This is a lookup,
   not a merge. It cannot split: for two people called Mark, the owner
   writes another subject, such as "Mark (plumber)".
+- The key keeps its accents, so "Zoë" and "Zoé" are two entities. A read
+  that finds no exact key looks for the one entity whose key differs only
+  in accents (issue #471). No write does.
 - Other names of one thing ("Mark" and "the owner") join only by an owner
   request: `memory_merge` writes a `SAME_AS` edge. `memory_unmerge` ends
   each `SAME_AS` edge of one entity. Nothing else changes, so an unmerge

@@ -35,8 +35,38 @@ pub fn bound(value: u64, low: u64, high: u64) -> (r: u64)
     // mirror-end bound
 }
 
+pub const MIN_SHAPE: usize = 4;
+
+pub const MIN_GAP: u16 = 10;
+
+// mirror: crates/littleguy-core/src/explore.rs far
+pub fn far(distance: u16, median: u16) -> (r: bool)
+    ensures
+        // Far is one and a half times the median, and the least gap past it.
+        r == (distance * 2 >= median * 3 && distance >= median + MIN_GAP),
+        // The median row itself is never far.
+        r ==> distance > median,
+{
+    // mirror-begin far
+    distance as u32 * 2 >= median as u32 * 3 && distance as u32 >= median as u32 + MIN_GAP as u32
+    // mirror-end far
+}
+
+/// A row farther out than a far row is far too, so the far rows are the end
+/// of the ranked pool.
+pub proof fn lemma_far_is_monotone(distance: u16, farther: u16, median: u16)
+    requires
+        distance <= farther,
+        distance * 2 >= median * 3 && distance >= median + MIN_GAP,
+    ensures
+        farther * 2 >= median * 3 && farther >= median + MIN_GAP,
+{
+}
+
 // mirror: crates/littleguy-core/src/explore.rs split
-pub fn split(len: usize, limit: usize) -> (r: (usize, usize))
+pub fn split(len: usize, apart: usize, limit: usize) -> (r: (usize, usize))
+    requires
+        apart <= len,
     ensures
         // No row is both core and outlier, and the outliers stay in the pool.
         r.0 <= r.1,
@@ -44,16 +74,19 @@ pub fn split(len: usize, limit: usize) -> (r: (usize, usize))
         // Each side holds at most its limit.
         r.0 <= limit,
         len - r.1 <= limit,
-        // A pool of twice the limit or more fills both sides.
-        len >= 2 * limit ==> r.0 == limit && len - r.1 == limit,
-        // A smaller pool puts each row on one side: the core takes its first
-        // half, rounded up, and the outliers the rest.
-        len < 2 * limit ==> r.0 == r.1 && r.0 == len - len / 2,
+        // Only a row that stands apart is an outlier, and none is core.
+        len - r.1 <= apart,
+        len >= MIN_SHAPE ==> r.0 <= len - apart,
+        // A pool too small for a shape has no outliers.
+        len < MIN_SHAPE ==> r.1 == len,
+        // A side is short of its limit only when it holds each of its rows.
+        len >= MIN_SHAPE && r.0 < limit ==> r.0 == len - apart,
+        len >= MIN_SHAPE && len - r.1 < limit ==> len - r.1 == apart,
 {
     // mirror-begin split
-    let half = len / 2;
-    let core = if limit < len - half { limit } else { len - half };
-    let outliers = if limit < half { limit } else { half };
+    let tail = if len < MIN_SHAPE { 0 } else { apart };
+    let core = if limit < len - tail { limit } else { len - tail };
+    let outliers = if limit < tail { limit } else { tail };
     (core, len - outliers)
     // mirror-end split
 }

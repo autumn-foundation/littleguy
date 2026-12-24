@@ -76,8 +76,7 @@ fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
 
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 fn id(input: &Value, name: &str) -> Result<i64, AgentError> {
-    input[name]
-        .as_i64()
+    littleguy_core::tool_args::whole(&input[name])
         .ok_or_else(|| refuse(format!("`{name}` must be a whole number")))
 }
 

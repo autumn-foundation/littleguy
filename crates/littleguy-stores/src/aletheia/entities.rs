@@ -26,7 +26,9 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{
     AletheiaDbError, EdgeView, ErrorKind as DbErrorKind, ReadTx, WriteTx, aletheiadb,
 };
-use littleguy_core::entity::{Needle, Text, episode_ids, hop_score, key, triple, weigh};
+use littleguy_core::entity::{
+    Needle, Text, episode_ids, hop_score, key, triple, unaccented, weigh,
+};
 use serde_json::{Map, Value};
 
 use super::edges::{episodes_of, link, paged, touch_meta};
@@ -433,6 +435,42 @@ pub(super) fn lookup(
         Some(node) => Ok(Some((node.id, group(tx, node.id)?))),
         None => Ok(None),
     }
+}
+
+/// The entity that a read means by `name` in `scope` and its group, or
+/// `None`. The exact key goes first. With no such key, it is the entity
+/// whose key is `name` but for the accents (issue #471).
+///
+/// Outside text cannot take the place of a clean entity: an outside entity
+/// counts only when no clean one fits. When the entities that fit are not
+/// one group, the read does not guess, and gives `None`.
+///
+/// A write, such as a merge, uses [`lookup`]: a guess must not join two
+/// entities.
+pub(super) fn lookup_read(
+    tx: &impl Reads,
+    scope: &str,
+    name: &str,
+) -> Result<Option<(u64, Vec<u64>)>, AletheiaDbError> {
+    if let Some(found) = lookup(tx, scope, name)? {
+        return Ok(Some(found));
+    }
+    let Some(asked) = key(name).map(|key| unaccented(&key)) else {
+        return Ok(None);
+    };
+    let (outside, clean): (Vec<_>, Vec<_>) = find_all(tx, ENTITY, "scope", scope)?
+        .into_iter()
+        .filter(|node| text(node, "key").is_some_and(|key| unaccented(&key) == asked))
+        .partition(|node| flag(node, "outside"));
+    let fits = if clean.is_empty() { outside } else { clean };
+    let Some(first) = fits.first() else {
+        return Ok(None);
+    };
+    let members = group(tx, first.id)?;
+    Ok(fits
+        .iter()
+        .all(|node| members.contains(&node.id))
+        .then_some((first.id, members)))
 }
 
 /// A score from 0 to 1 in thousandths.

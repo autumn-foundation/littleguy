@@ -121,8 +121,7 @@ fn count(
 ) -> Result<usize, AgentError> {
     let value = match &input[key] {
         Value::Null => default,
-        value => value
-            .as_u64()
+        value => littleguy_core::tool_args::whole_u64(value)
             .filter(|n| *n > 0)
             .ok_or_else(|| refuse(format!("`{key}` must be a whole number from 1")))?,
     };
@@ -835,8 +834,8 @@ fn description() -> String {
     }
     text.push_str(
         "`duplicates` finds facts that say the same thing twice, near an optional `topic` or \
-         among your newest. `typical` gives the `core` and the `outliers` of a `topic`, by \
-         `purity`. `stale` gives how many days a fact lasts before you change or drop it \
+         among your newest. `typical` gives the `core` of a `topic`, by `purity`, and the \
+         `outliers` that stand apart from it, if any. `stale` gives how many days a fact lasts before you change or drop it \
          (`half_life_days`), and your oldest current facts with the chance that a fact of that \
          age still stands. `audit` checks the links between your entries: a fact that ended or \
          replaced another, and two findings marked as a dispute. It lists each link whose two \

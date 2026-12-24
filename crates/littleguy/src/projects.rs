@@ -825,7 +825,7 @@ fn project_read(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     )));
                 }
                 let path = input["path"].as_str().unwrap_or_default().trim_matches('/');
-                let offset = input["offset"].as_u64().unwrap_or(0);
+                let offset = littleguy_core::tool_args::whole_u64(&input["offset"]).unwrap_or(0);
                 #[cfg(feature = "project-sprite")]
                 if projects.on_sprite(project, None)? {
                     return sprite::read(&projects, project, path, offset).await;

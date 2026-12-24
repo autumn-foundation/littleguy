@@ -163,7 +163,8 @@ impl Tool for SearchTool {
             if query.trim().is_empty() {
                 return Err(refuse("the query is empty"));
             }
-            let count = input["count"].as_u64().unwrap_or(DEFAULT_COUNT);
+            let count =
+                littleguy_core::tool_args::whole_u64(&input["count"]).unwrap_or(DEFAULT_COUNT);
             self.search(query, count).await
         })
     }

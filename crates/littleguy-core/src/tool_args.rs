@@ -20,6 +20,39 @@ pub const fn kind_of(value: &Value) -> &'static str {
     }
 }
 
+/// The largest float that [`whole`] reads: 2 to the power of 53. Past it, a
+/// float cannot name each whole number.
+const MAX_WHOLE_FLOAT: f64 = 9_007_199_254_740_992.0;
+
+/// The whole number `value`, or `None`.
+///
+/// JSON Schema has no float type: an `integer` is any number with no
+/// fraction, so `2.0` is one (issue #471). serde keeps `2.0` as a float, and
+/// its `as_i64` drops it. Each tool reads its whole numbers here, so a call
+/// that fits its schema is never refused.
+#[must_use]
+pub fn whole(value: &Value) -> Option<i64> {
+    value.as_i64().or_else(|| {
+        let float = value.as_f64()?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the filter keeps a value with no fraction in the range of i64"
+        )]
+        let whole = (value.is_f64() && float.fract() == 0.0 && float.abs() <= MAX_WHOLE_FLOAT)
+            .then_some(float as i64);
+        whole
+    })
+}
+
+/// The whole number `value` of zero or more, or `None`. It reads `2.0` as
+/// [`whole`] does.
+#[must_use]
+pub fn whole_u64(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| whole(value).and_then(|n| u64::try_from(n).ok()))
+}
+
 /// The string field `name` of `input`.
 ///
 /// # Errors
@@ -52,8 +85,7 @@ pub fn count(input: &Value, name: &str, default: u32, max: u32) -> Result<u32, S
         None | Some(Value::Null) => return Ok(default),
         Some(given) => given,
     };
-    given
-        .as_u64()
+    whole_u64(given)
         .and_then(|count| u32::try_from(count).ok())
         .filter(|count| (1..=max).contains(count))
         .ok_or_else(|| {
@@ -111,6 +143,31 @@ mod tests {
             let input = json!({"limit": in_range});
             assert_eq!(count(&input, "limit", 10, 50), Ok(in_range));
         }
+    }
+
+    #[test]
+    fn a_whole_number_reads_as_the_schema_does() {
+        for (given, is) in [
+            (json!(2), Some(2)),
+            (json!(2.0), Some(2)),
+            (json!(-3.0), Some(-3)),
+            (json!(-0.0), Some(0)),
+            (json!(i64::MIN), Some(i64::MIN)),
+            (json!(9_007_199_254_740_992.0), Some(9_007_199_254_740_992)),
+            (json!(9_007_199_254_740_994.0), None),
+            (json!(1e300), None),
+            (json!(u64::MAX), None),
+            (json!(2.5), None),
+            (json!("2"), None),
+            (json!(null), None),
+        ] {
+            assert_eq!(whole(&given), is, "{given}");
+        }
+        assert_eq!(whole_u64(&json!(u64::MAX)), Some(u64::MAX));
+        assert_eq!(whole_u64(&json!(7.0)), Some(7));
+        assert_eq!(whole_u64(&json!(-1.0)), None);
+        assert_eq!(whole_u64(&json!(-1)), None);
+        assert_eq!(count(&json!({"limit": 7.0}), "limit", 10, 50), Ok(7));
     }
 
     #[test]

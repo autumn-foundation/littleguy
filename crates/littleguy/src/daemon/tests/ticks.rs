@@ -537,3 +537,41 @@ async fn a_tick_cap_holds_through_execute_tool() {
         assert!(outcome.contains("which is its cap"), "{outcome}");
     }
 }
+
+/// A tick under `enforce`: the notes and a read ask nothing new, because
+/// each read tool has a waiver (ADR `the-owner-undoes-a-step`). A second
+/// read asks until autumn-harvest#3191 changes the pivot rule.
+#[cfg(all(feature = "reversibility", feature = "notes"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_under_enforce_writes_and_reads_notes_without_an_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let mut config = tick_config(TickWrites::Workspace, "tidy the notes");
+    config.tools.catalog = Some(false);
+    config.reversibility = Some(littleguy_core::ReversibilityConfig {
+        mode: littleguy_core::ReversibilityMode::Enforce,
+    });
+    let model = undo::Scripted::new([
+        // The op of `noon_on`.
+        undo::done(),
+        undo::write("n1", "coffee"),
+        undo::call("r1", "read_note", serde_json::json!({"name": "drinks"})),
+        undo::done(),
+    ]);
+    let (mut daemon, clock) = noon_on(
+        dir.path(),
+        &config,
+        &outside,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+    )
+    .await;
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    // An open idea gives the heartbeat work.
+    stores.add_idea("k", "Docs", "Links rot.", 1).unwrap();
+    run_the_tick(&mut daemon, &clock).await;
+    assert_eq!(stores.open_approvals().unwrap(), Vec::new(), "no new wait");
+    assert_eq!(stores.note("drinks").unwrap().unwrap().text, "coffee");
+    assert_eq!(model.asked(), 4, "each call of the tick ran");
+    assert!(!model.answered("denied"), "no call was refused");
+    assert!(model.answered("coffee"), "the read got the note");
+}

@@ -116,7 +116,7 @@ fn errors(found: Vec<Diagnostic>) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_request_of_a_daemon_passes_the_prompt_linter() {
-    let (first, second) = two_requests().await;
+    let (first, second) = Box::pin(two_requests()).await;
     assert!(!second.tools.is_empty() && second.segments.len() > first.segments.len());
     let found = errors(littleguy_lint::lint(&second));
     assert!(found.is_empty(), "{}", found.join("\n"));

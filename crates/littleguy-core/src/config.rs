@@ -201,8 +201,9 @@
 //! `mask_tool_results_over` hides the tool results of earlier messages from
 //! each model call (ADR `old-tool-results-are-masked`). A result of more
 //! than that many characters becomes a short placeholder once the model
-//! answered the message that called it. The default is 1000. Set it to 0 to
-//! send each result in full.
+//! answered the message that called it. A string of that size in the
+//! arguments of the call does too. The default is 1000. Set it to 0 to send
+//! each result and argument in full.
 //!
 //! `steady_window` keeps the head of the window still for several messages
 //! (ADR `the-window-moves-in-halves`). The engine drops the oldest messages
@@ -4031,9 +4032,9 @@ struct Raw {
     /// agent that lives in another time, such as a character of a story.
     clock: Option<bool>,
     /// Hide a tool result of more than this many characters once the model
-    /// answered the message that called it (ADR
-    /// `old-tool-results-are-masked`). When unset, it is 1000. 0 sends each
-    /// result in full.
+    /// answered the message that called it, and each string of that size in
+    /// the arguments of the call (ADR `old-tool-results-are-masked`). When
+    /// unset, it is 1000. 0 sends each result and argument in full.
     mask_tool_results_over: Option<u32>,
     /// Keep the head of the window still, and move it by about half the
     /// window at a time, so the provider cache of the conversation holds
@@ -4573,8 +4574,8 @@ pub struct Config {
     /// default, which is on. A build without the `clock` feature refuses
     /// `Some(true)`.
     pub clock: Option<bool>,
-    /// The size in characters over which a tool result of an earlier
-    /// message is masked (ADR `old-tool-results-are-masked`). `None` is
+    /// The size in characters over which a tool result or an argument of an
+    /// earlier message is masked (ADR `old-tool-results-are-masked`). `None` is
     /// [`DEFAULT_MASK_OVER`]. `Some(0)` masks nothing. A build without the
     /// `masking` feature refuses any other value.
     pub mask_tool_results_over: Option<u32>,

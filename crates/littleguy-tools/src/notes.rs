@@ -166,17 +166,17 @@ pub fn rank<'a>(
 }
 
 /// The most matches that `input` asks for.
-#[must_use]
-pub fn limit_of(input: &Value) -> usize {
-    input["limit"]
-        .as_u64()
-        .and_then(|limit| usize::try_from(limit).ok())
-        .unwrap_or(DEFAULT_MATCHES)
-        .max(1)
+///
+/// # Errors
+///
+/// Returns a `Tool` error when `limit` is not a whole number of at least 1.
+pub fn limit_of(input: &Value) -> Result<usize, AgentError> {
+    crate::limit_or(input, DEFAULT_MATCHES)
 }
 
 fn search(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
     let query = text_field(input, "query")?;
+    let limit = limit_of(input)?;
     let workspace = ctx
         .workspace
         .as_ref()
@@ -189,7 +189,7 @@ fn search(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
             .filter_map(|(path, file)| Some((path.as_str(), std::str::from_utf8(&file.data).ok()?)))
             .collect();
         let searched = texts.len();
-        rank(texts, query, limit_of(input)).map(|(hits, more)| (hits, more, searched))
+        rank(texts, query, limit).map(|(hits, more)| (hits, more, searched))
     })?;
     Ok(json!({
         "query": query,

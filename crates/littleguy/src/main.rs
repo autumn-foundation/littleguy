@@ -189,6 +189,8 @@ mod tool_pairs;
 mod tools;
 #[cfg(feature = "self-debug")]
 mod trace;
+#[cfg(feature = "masking")]
+mod uncopied;
 mod unread;
 mod wake;
 #[cfg(feature = "research")]

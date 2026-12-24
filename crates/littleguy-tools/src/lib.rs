@@ -95,6 +95,19 @@ fn text_field<'a>(input: &'a serde_json::Value, name: &str) -> Result<&'a str, A
         .ok_or_else(|| refuse(format!("the input needs a string `{name}`")))
 }
 
+/// The `limit` of `input`, or `default` when it gives none.
+///
+/// # Errors
+///
+/// Returns a `Tool` error when `limit` is not a whole number of at least 1.
+#[cfg(any(feature = "search-notes", feature = "grep-files"))]
+fn limit_or(input: &serde_json::Value, default: usize) -> Result<usize, AgentError> {
+    let default = u32::try_from(default).unwrap_or(u32::MAX);
+    littleguy_core::tool_args::count(input, "limit", default, u32::MAX)
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+        .map_err(refuse)
+}
+
 /// The first `max` characters of `text`, and whether it was longer.
 fn clip(text: &str, max: usize) -> (String, bool) {
     match text.char_indices().nth(max) {

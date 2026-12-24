@@ -203,7 +203,8 @@ stale-notes = []
 clock = []
 # Old tool results leave each model call: a result of more than
 # `mask_tool_results_over` characters becomes a placeholder once the model
-# answered its message (ADR `old-tool-results-are-masked`).
+# answered its message, and so does a string of that size in the arguments
+# of the call (ADR `old-tool-results-are-masked`).
 masking = []
 # The head of the window moves in jumps of about half the window, not one
 # message at a time, so the provider cache of the conversation holds across

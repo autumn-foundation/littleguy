@@ -2992,7 +2992,7 @@
       "description": "The jobs that run outside a turn, when the config has the section."
     },
     "mask_tool_results_over": {
-      "description": "Hide a tool result of more than this many characters once the model\nanswered the message that called it (ADR\n`old-tool-results-are-masked`). When unset, it is 1000. 0 sends each\nresult in full.",
+      "description": "Hide a tool result of more than this many characters once the model\nanswered the message that called it, and each string of that size in\nthe arguments of the call (ADR `old-tool-results-are-masked`). When\nunset, it is 1000. 0 sends each result and argument in full.",
       "format": "uint32",
       "minimum": 0,
       "type": [

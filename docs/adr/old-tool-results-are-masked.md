@@ -5,7 +5,8 @@
 Accepted, 2026-12-09. Mark asked for it after ADR
 `a-frozen-prefix-for-the-cache`, which left it open. The research behind
 that ADR measures 51 to 57% less cost when an agent hides old tool output,
-and less context rot.
+and less context rot. Amended 2026-12-23 (issue #261): the mask also hides
+the long arguments of earlier calls.
 
 ## Context
 
@@ -39,9 +40,24 @@ request, and the provider bills the whole window again each time.
   because a placeholder costs about as much. The default is 1000.
 - **The call and its result keep their places.** Only the text changes, so
   each provider still pairs each call with its result.
+- **A long argument becomes a placeholder too.** A note or a file that the
+  assistant wrote is an argument of its call, so a 3,000-character write
+  cost its size in each later call. Once the message ended, each string of
+  more than `mask_tool_results_over` characters in the arguments becomes one
+  line with its size. The keys, the short values and the shape stay, so the
+  model still sees which note or file it wrote.
+- **The soft mark leaves the arguments.** Inside an op, the mask of ADR
+  `the-window-of-the-model-bounds-the-op` hides results only. The model
+  still works from what it wrote in this task.
+- **No tool takes a placeholder as a text.** A model can copy a placeholder
+  from an earlier call into a new one, and a write would then put it over
+  the real text. So each tool of lg refuses a call with a string that is
+  only a placeholder. A text that quotes one in a longer text passes. The
+  engine tools, such as `memory`, have no such check.
 - **Two tools stay in full.** A `load_skill` body is know-how for the whole
   window, so the recipe keeps it out of compaction. The restored
-  `save_progress` notes are the memory of a context reset.
+  `save_progress` notes are the memory of a context reset. Their arguments
+  stay too.
 - **A placeholder names only a plain tool name.** A name with other
   characters reads as "a tool", so a placeholder carries no other words.
 - **The wrapper wraps the live model and the batch model** of the

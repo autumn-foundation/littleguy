@@ -24,7 +24,7 @@ use autumn_plugin_aletheiadb::aletheiadb::query::Predicate;
 use autumn_plugin_aletheiadb::{AletheiaDbError, ErrorKind as DbErrorKind, ReadTx};
 use littleguy_core::recall_window::Window;
 
-use super::super::entities::{lookup, outside_of};
+use super::super::entities::{lookup_read, outside_of};
 use super::super::graph::{MENTIONS, OBJECT, SUBJECT, text};
 use super::super::recall::{MAX_SEARCH, keep};
 use super::{AletheiaStores, Recall, RecallKind, Recalled, agent, words};
@@ -134,7 +134,7 @@ impl AletheiaStores {
         let found = self
             .db
             .read(move |tx| {
-                let Some((id, members)) = lookup(tx, &scope, &entity)? else {
+                let Some((id, members)) = lookup_read(tx, &scope, &entity)? else {
                     return Ok::<_, AletheiaDbError>(None);
                 };
                 let name = text(&tx.get_node(id)?, "name").unwrap_or(entity);

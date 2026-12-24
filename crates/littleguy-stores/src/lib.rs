@@ -470,7 +470,8 @@ CREATE TABLE IF NOT EXISTS note_priors (
     name     TEXT NOT NULL,
     text     TEXT,
     until_ms INTEGER NOT NULL,
-    undone   INTEGER
+    undone   INTEGER,
+    before   INTEGER
 );
 CREATE TABLE IF NOT EXISTS patches (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1657,6 +1658,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 37 (issue 331): the newer fact that a restore replaces, so
     // it gets an end of its own after a crash too.
     ("fact_ends", "displaced", "TEXT"),
+    // Version 39 (ADR `the-owner-undoes-a-step`): the version before each
+    // guarded write, so an undo of two writes of one note reaches both.
+    ("note_priors", "before", "INTEGER"),
     // Version 40 (issue 566): the text that a record describes. None says
     // that a file from before this version does not know it.
     ("skill_records", "description", "TEXT"),

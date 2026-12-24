@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use littleguy_core::code_text;
+use littleguy_core::plural::{counted, noun};
 use std::fmt::Write as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -327,7 +328,9 @@ fn render_recalled(
 )]
 pub fn render(response: &Response) -> (String, bool) {
     match response {
-        Response::Reply { text, .. } | Response::MemoryMerged { text } => (text.clone(), true),
+        Response::Reply { text, .. }
+        | Response::MemoryMerged { text }
+        | Response::Noted { text } => (text.clone(), true),
         Response::Duplicate { last_answer } => (
             format!(
                 "(already delivered) {}",
@@ -554,9 +557,14 @@ pub fn render(response: &Response) -> (String, bool) {
             render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
             true,
         ),
-        Response::Reversibility { mode, counters } => {
-            (render_reversibility(mode, counters.as_deref()), true)
-        }
+        Response::Reversibility {
+            mode,
+            counters,
+            demoted,
+        } => (
+            render_reversibility(mode, counters.as_deref(), demoted),
+            true,
+        ),
         Response::Shelf {
             now_ms,
             days,
@@ -1277,20 +1285,6 @@ fn render_lately(
     lines.join("\n")
 }
 
-/// The regular noun `one` for `count` things: `call` for 1, else `calls`.
-fn noun(count: u64, one: &str) -> String {
-    if count == 1 {
-        one.to_owned()
-    } else {
-        format!("{one}s")
-    }
-}
-
-/// `count` with its noun, such as `1 call` or `2 calls`.
-fn counted(count: u64, one: &str) -> String {
-    format!("{count} {}", noun(count, one))
-}
-
 /// The diary (ADR `the-owner-reads-the-diary`): one line for each day,
 /// today first, with a bar of up to ten blocks for its share of the
 /// busiest day.
@@ -1317,6 +1311,11 @@ fn render_diary(zone: &str, partial: bool, days: &[littleguy_core::diary::Day]) 
     lines.join("\n")
 }
 
+/// `n` as the count of a noun.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
 /// The rhythm (ADR `the-owner-sees-when-they-write`): one row of 24
 /// hours for each weekday, a mark for the turns of each hour, then the
 /// advice on the quiet hours of the heartbeat.
@@ -1333,8 +1332,9 @@ fn render_rhythm(
     const MARKS: [char; 5] = ['.', '-', '+', '*', '#'];
     let mut lines = vec![
         format!(
-            "{} turns of the web and the CLI in the last {days} days, by hour in {zone}",
-            rhythm.turns
+            "{} of the web and the CLI in the last {}, by hour in {zone}",
+            counted(rhythm.turns, "turn"),
+            counted(days.into(), "day")
         ),
         String::from("     0         1         2"),
         String::from("     012345678901234567890123"),
@@ -1363,20 +1363,29 @@ fn render_rhythm(
 }
 
 /// The reversibility counters (ADR `write-reversibility-in-shadow`): the
-/// mode, the share of the calls that `enforce` would have stopped, then
-/// each cell and rule that would have stopped one.
+/// mode, each demoted tool with its clear, the share of the calls that
+/// `enforce` stops, then each cell and rule that stops one.
 fn render_reversibility(
     mode: &str,
     counters: Option<&autumn_harvest_agent::reversibility::RevCounters>,
+    demoted: &[crate::protocol::DemotedTool],
 ) -> String {
     use littleguy_core::reversibility::{Tally, cell_name};
 
     let mut lines = vec![format!("reversibility: {mode}")];
+    lines.extend(demoted.iter().map(|entry| {
+        format!(
+            "`{tool}` broke its class {count} times, so no call of it can be undone. Trust it \
+             again with `lg reversibility clear {tool}`",
+            tool = entry.tool,
+            count = entry.violations
+        )
+    }));
     let Some(counters) = counters else {
         lines.push(String::from(if mode == "off" {
             "no counters: set [reversibility] mode = \"shadow\" to count what enforce would do"
         } else {
-            "no counters yet: they start with the first op in shadow"
+            "no counters yet: they start with the next op"
         }));
         return lines.join("\n");
     };
@@ -1432,8 +1441,9 @@ fn render_shelf(
         return String::from("no kept skill");
     }
     let mut lines = vec![format!(
-        "{} kept skills, the last {days} days: {} idle",
-        shelf.rows.len(),
+        "{}, the last {}: {} idle",
+        counted(count(shelf.rows.len()), "kept skill"),
+        counted(days.into(), "day"),
         shelf.idle
     )];
     if partial {
@@ -1476,7 +1486,8 @@ fn render_sources(
     use littleguy_core::lately::ago;
 
     let mut lines = vec![format!(
-        "the last {days} days: {}. {}",
+        "the last {}: {}. {}",
+        counted(days.into(), "day"),
         sources.verdict.word(),
         littleguy_core::sources::advice(sources)
     )];
@@ -1497,14 +1508,14 @@ fn render_sources(
             ""
         };
         lines.push(format!(
-            "{:<32} {} pages{thin}, last {}{mostly}",
+            "{:<32} {}{thin}, last {}{mostly}",
             host.host,
-            host.pages,
+            counted(host.pages, "page"),
             ago(host.last_ms, now_ms)
         ));
     }
     if sources.more_hosts > 0 {
-        lines.push(format!("and {} more hosts", sources.more_hosts));
+        lines.push(format!("and {}", counted(sources.more_hosts, "more host")));
     }
     if !sources.reasons.is_empty() {
         let reasons: Vec<String> = sources
@@ -1530,21 +1541,27 @@ fn render_brief_wait(
     let mut lines = Vec::new();
     if let Some(brief) = brief {
         lines.push(format!(
-            "the brief at \"{}\" in {}, the last {days} days: {} mornings, \
-             you wrote after it on {}, before it on {}, not at all on {}",
+            "the brief at \"{}\" in {}, the last {}: {}, \
+             you wrote after it on {}, before it on {}, not at all on {}{}",
             brief.schedule,
             brief.zone,
-            wait.mornings.len(),
+            counted(days.into(), "day"),
+            counted(count(wait.mornings.len()), "morning"),
             wait.after,
             wait.before,
-            wait.silent
+            wait.silent,
+            if wait.open.is_some() {
+                ", not yet today"
+            } else {
+                ""
+            }
         ));
         if let Some(median) = wait.median_wait {
             lines.push(format!("median wait {}", span(median)));
         }
         for morning in &wait.mornings {
             let first = morning.first.map_or_else(
-                || String::from("no turn"),
+                || String::from(wait.no_turn(morning)),
                 |first| {
                     morning.waited().map_or_else(
                         || format!("first turn {}, before the brief", clock(first)),
@@ -1964,7 +1981,7 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
     entries
         .iter()
         .map(|e| {
-            e.connect.as_ref().map_or_else(
+            let text = e.connect.as_ref().map_or_else(
                 || format!("#{} {}\n{}", e.id, e.tool, e.text),
                 |need| {
                     format!(
@@ -1975,7 +1992,11 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
                         connect_steps(e.id, need)
                     )
                 },
-            )
+            );
+            match crate::approvals::Extras::of(e).text(e.id, usize::MAX) {
+                Some(more) => format!("{text}\n{more}"),
+                None => text,
+            }
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -2382,14 +2403,19 @@ mod tests {
         use autumn_harvest_agent::reversibility::RevCounters;
 
         assert_eq!(
-            render_reversibility("off", None),
+            render_reversibility("off", None, &[]),
             "reversibility: off\n\
              no counters: set [reversibility] mode = \"shadow\" to count what enforce would do"
         );
-        assert!(
-            render_reversibility("shadow", None)
-                .ends_with("they start with the first op in shadow")
-        );
+        assert!(render_reversibility("shadow", None, &[]).ends_with("they start with the next op"));
+
+        let demoted = [crate::protocol::DemotedTool {
+            tool: String::from("note"),
+            violations: 2,
+        }];
+        let text = render_reversibility("enforce", None, &demoted);
+        assert!(text.contains("`note` broke its class 2 times"), "{text}");
+        assert!(text.contains("`lg reversibility clear note`"), "{text}");
 
         let mut counters = RevCounters::default();
         counters.calls.declared.write_irreversible = 3;
@@ -2400,7 +2426,7 @@ mod tests {
         counters.units = 2;
         counters.unknown.rerun = 1;
         counters.shadow_starts = 2;
-        let text = render_reversibility("shadow", Some(&counters));
+        let text = render_reversibility("shadow", Some(&counters), &[]);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "reversibility: shadow");
         assert_eq!(
@@ -2546,6 +2572,19 @@ mod tests {
             render_brief_wait(28, true, None, &tally(&[])),
             "old runs or old briefs are gone, so mornings of the window may miss turns or be missing\n\
              lg.toml has no [brief], so no brief waits. Add one to get a morning brief."
+        );
+        // Issue 415: 1 takes no plural, and today is not silent yet.
+        let today = tally(&days[6..]).on("2026-12-07");
+        let text = render_brief_wait(1, false, Some(&brief), &today);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "the brief at \"30 7 * * *\" in UTC, the last 1 day: 1 morning, \
+             you wrote after it on 0, before it on 0, not at all on 0, not yet today"
+        );
+        assert_eq!(
+            lines[1],
+            "2026-12-07  brief 07:15 (not the slot of today)  no turn yet"
         );
     }
 
@@ -3631,6 +3670,9 @@ mod tests {
                 tool: String::from("api_get"),
                 text: String::from("Connect `acme`, then the call goes on."),
                 connect: need(),
+                undo: Vec::new(),
+                approval_ends_undo: false,
+                happened: Vec::new(),
             }],
         };
         for (response, succeeds) in [(waiting, true), (busy, false), (listed, true)] {

@@ -84,6 +84,19 @@ impl Daemon {
         listing(&self.kit.config, Some(&record))
     }
 
+    /// Ends the entry `text` of `block` for the owner, then lists the ends.
+    #[cfg(feature = "fact-conflicts")]
+    pub(super) async fn end_entry(&mut self, block: &str, text: &str) -> Result<Response> {
+        let Some(stores) = self.memory_stores()? else {
+            return Ok(Response::Error { message: off() });
+        };
+        let scope = crate::memory::assistant_scope(self.kit.config.owner.as_str());
+        if let Err(message) = crate::conflicts::end_for_owner(&stores, &scope, block, text).await {
+            return Ok(Response::Error { message });
+        }
+        listing(&self.kit.config, Some(&stores.record()))
+    }
+
     /// Starts one batch of the conflict check beside the loop, when a pass
     /// put new facts in the backlog and no batch runs. The batch holds the
     /// Sprite while it runs (ADR `background-work-holds-the-sprite`).
@@ -176,12 +189,12 @@ impl Daemon {
     }
 }
 
-/// A build without the check restores nothing.
+/// A build without the check ends and restores nothing.
 #[cfg(not(feature = "fact-conflicts"))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "the build with the check can fail on the store"
 )]
-pub(super) fn refused(_id: i64) -> Result<Response> {
+pub(super) fn refused<T>(_asked: &T) -> Result<Response> {
     Ok(Response::Error { message: off() })
 }

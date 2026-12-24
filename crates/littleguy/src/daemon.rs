@@ -2431,7 +2431,14 @@ impl Daemon {
                 #[cfg(feature = "fact-conflicts")]
                 let response = self.restore_end(id).await;
                 #[cfg(not(feature = "fact-conflicts"))]
-                let response = conflicts::refused(id);
+                let response = conflicts::refused(&id);
+                response
+            }
+            Request::MemoryEnd { block, text } => {
+                #[cfg(feature = "fact-conflicts")]
+                let response = self.end_entry(&block, &text).await;
+                #[cfg(not(feature = "fact-conflicts"))]
+                let response = conflicts::refused(&(block, text));
                 response
             }
             request @ (Request::MemoryMerge { .. } | Request::MemoryUnmerge { .. }) => {

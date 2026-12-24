@@ -253,3 +253,88 @@ async fn a_restore_lists_the_newer_fact_that_it_ends() {
         (OSLO, ROME)
     );
 }
+
+/// The owner ends one wrong entry by its whole text. The list of ends keeps
+/// it, and a restore brings it back (ADR `the-elder-brain`).
+#[cfg(feature = "fact-conflicts")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_ends_a_wrong_entry_and_restores_it() {
+    use autumn_harvest_agent::memory::{MemoryScope, MemoryStore as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let mut daemon =
+        Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
+    daemon
+        .handle_request(UID, request("m-1", "remember Mark lives in Rome"))
+        .await;
+    daemon
+        .handle_request(
+            UID,
+            request("m-2", "remember Mark lives in Rome with a cat"),
+        )
+        .await;
+    let end = |text: &str| Request::MemoryEnd {
+        block: String::from("memory"),
+        text: text.to_owned(),
+    };
+    // A part of an entry ends nothing.
+    let part = daemon.handle_request(UID, end("Mark lives")).await;
+    assert!(matches!(part, Response::Error { .. }), "a part ended it");
+    assert_eq!(notes(&db).len(), 2);
+
+    let stores = littleguy_stores::SqliteStores::open(crate::memory::path_for(&db)).unwrap();
+    let blocks = stores
+        .load(&MemoryScope::new("agent:assistant/mark"))
+        .await
+        .unwrap();
+    let whole = blocks
+        .iter()
+        .find(|block| block.label == "memory")
+        .map(|block| block.entries[0].clone())
+        .unwrap();
+    let answer = daemon.handle_request(UID, end(&whole)).await;
+    let Response::MemoryEnded { ends } = answer else {
+        panic!("the entry did not end");
+    };
+    assert_eq!(
+        (ends[0].entry.as_str(), ends[0].ended_by.as_str()),
+        (whole.as_str(), crate::conflicts::BY_OWNER)
+    );
+    assert_eq!(notes(&db), ["Mark lives in Rome with a cat"]);
+    let again = daemon.handle_request(UID, end(&whole)).await;
+    assert!(matches!(again, Response::Error { .. }), "it is gone");
+
+    daemon
+        .handle_request(UID, Request::MemoryRestore { id: ends[0].id })
+        .await;
+    assert_eq!(notes(&db).len(), 2);
+
+    // An entry of an older build has no date, so a longer entry can hold all
+    // of its text.
+    for (key, text) in [
+        ("old-1", "Mark likes tea"),
+        ("old-2", "Mark likes tea with a cat"),
+    ] {
+        let add = autumn_harvest_agent::memory::MemoryOp::Add {
+            block: String::from("memory"),
+            text: text.to_owned(),
+        };
+        stores
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                add,
+                &autumn_harvest_agent::memory::EditKey::new(key),
+            )
+            .await
+            .unwrap();
+    }
+    let answer = daemon.handle_request(UID, end("Mark likes tea")).await;
+    assert!(
+        matches!(answer, Response::MemoryEnded { .. }),
+        "the entry did not end"
+    );
+    let left = notes(&db);
+    assert!(!left.contains(&String::from("Mark likes tea")), "{left:?}");
+    assert!(left.contains(&String::from("Mark likes tea with a cat")));
+}

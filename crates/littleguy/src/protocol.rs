@@ -438,6 +438,16 @@ pub enum Request {
         /// The end, from `memory_ended`.
         id: i64,
     },
+    /// End the entry `text` of the block `block`, because the owner says that
+    /// it is wrong (ADR `the-elder-brain`). It is an exact match. The entry
+    /// joins the ended entries, so a restore brings it back. Only the owner
+    /// may.
+    MemoryEnd {
+        /// The label of the block.
+        block: String,
+        /// The whole entry, with its date and its episode list.
+        text: String,
+    },
     /// Record that the names `a` and `b` of the memory are one thing: a
     /// merge of two entities (ADR `memory-is-an-entity-graph`). Only the
     /// owner may.
@@ -3697,6 +3707,10 @@ mod tests {
             Request::MemoryDrop { id: 6 },
             Request::MemoryEnded,
             Request::MemoryRestore { id: 7 },
+            Request::MemoryEnd {
+                block: String::from("memory"),
+                text: String::from("Mark lives in Rome"),
+            },
             Request::MemoryMerge {
                 a: String::from("Mark"),
                 b: String::from("the owner"),
@@ -3711,6 +3725,17 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
             serde_json::json!({"kind": "memory_drop", "id": 6})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::MemoryEnd {
+                block: String::from("memory"),
+                text: String::from("Mark lives in Rome"),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "kind": "memory_end", "block": "memory", "text": "Mark lives in Rome"
+            }),
+            "zerg sends this from the Elder Brain page"
         );
         assert_eq!(
             serde_json::to_value(Request::MemoryUnmerge {

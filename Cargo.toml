@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/littleguy",
     "crates/littleguy-acp",
+    "crates/littleguy-brain",
     "crates/littleguy-channels",
     "crates/littleguy-core",
     "crates/littleguy-lint",

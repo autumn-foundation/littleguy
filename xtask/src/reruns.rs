@@ -246,7 +246,7 @@ fn build(root: &Path, package: Option<&str>) -> Result<Vec<Binary>> {
     let mut args = vec!["test", "--all-features", "--locked", "--no-run"];
     match package {
         Some(name) => args.extend(["-p", name]),
-        None => args.push("--workspace"),
+        None => args.extend(["--workspace", "--exclude", crate::BRAIN]),
     }
     args.push("--message-format=json");
     let text = sh::cargo().args(args).dir(root).output()?;

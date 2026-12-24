@@ -54,3 +54,10 @@ its blocks.
   decode. The rebuild cannot see that.
 - Remove `crates/littleguy-stores/src/aletheia/rebuild.rs` when the
   engine keeps each stored string.
+
+## Amended 2026-12-24
+
+AletheiaDB 0.5.0 keeps each stored string (AletheiaDB#4022). The rebuild
+stays for one more step: 0.5.0 opens a directory that 0.4.0 wrote, and
+that directory can hold a changed string already. The first start on 0.5.0
+writes the repair. Remove the rebuild when each memory made that start.

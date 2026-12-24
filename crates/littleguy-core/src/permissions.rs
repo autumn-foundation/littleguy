@@ -29,7 +29,8 @@ pub enum Capability {
     Notes,
     /// A tool that writes the workspace of the assistant.
     Workspace,
-    /// `run_code`, `start_job` and `run_script`.
+    /// `run_code` and `start_job`. `run_script` runs a script that the owner
+    /// accepted, so it is a `Read` ([`CODE_TOOLS`]).
     Code,
     /// A tool that works in a project checkout: sync, edit, push a branch.
     Project,
@@ -78,13 +79,19 @@ pub const PR_TOOL: &str = "open_pr";
 /// script that the owner accepted, so it only reads (ADR 0046).
 pub const CODE_TOOLS: [&str; 2] = ["run_code", "start_job"];
 
-/// The tools that work in a project checkout, less [`PR_TOOL`] (ADR
-/// `coding-in-a-project`). Each names its project in `project`.
-pub const PROJECT_TOOLS: [&str; 4] = [
+/// The tools that work in a project checkout, less [`PR_TOOL`].
+///
+/// Each names its project in `project` (ADR `coding-in-a-project`). The
+/// checkpoint and the restore of a project Sprite are project writes too
+/// (ADR `a-project-runs-on-its-own-sprite`). `run_code` with `project`
+/// stays a code call: the tick rule needs the switch of that project.
+pub const PROJECT_TOOLS: [&str; 6] = [
     "project_sync",
     "project_edit",
     "propose_branch",
     "project_drop",
+    "project_checkpoint",
+    "project_restore",
 ];
 
 /// The capability of a call of the tool `name`, whose effect is `effect`.
@@ -250,6 +257,8 @@ pub const fn decide(capability: Capability, attended: bool, g: Grants) -> (Answe
                     CodeAsk::Never => {
                         if attended {
                             (Answer::Allow, Why::CodeUnasked)
+                        } else if g.capped {
+                            (Answer::Capped, Why::CodeContained)
                         } else {
                             (Answer::Allow, Why::CodeContained)
                         }
@@ -319,8 +328,8 @@ pub const fn decide(capability: Capability, attended: bool, g: Grants) -> (Answe
 pub enum Unattended {
     /// Change the files of the own workspace.
     Workspace,
-    /// Run code with `run_code`, `start_job` and `run_script`, even outside
-    /// a project.
+    /// Run code with `run_code` and `start_job`, even outside a project. A
+    /// saved script needs no grant: `run_script` runs one that you accepted.
     Code,
 }
 
@@ -361,13 +370,16 @@ impl PermissionsConfig {
     }
 }
 
-/// The reason for a refused call of an unattended run. The model reads it.
+/// The reason for a refused call of an unattended run. The model reads it,
+/// and tells the owner. So each one names the key that the owner changes,
+/// and none names a grant that the owner may not have given.
 #[must_use]
 pub const fn refusal(why: Why) -> &'static str {
     match why {
         Why::WorkspaceOff => {
             "no one is present on this run, and the owner has not let unattended runs change \
-             the workspace. Leave this for when the owner writes"
+             the workspace. The owner adds \"workspace\" to [permissions] unattended. Leave \
+             this for when the owner writes"
         }
         Why::CodeOff => {
             "no one is present on this run, and the owner has not let unattended runs run \
@@ -375,9 +387,15 @@ pub const fn refusal(why: Why) -> &'static str {
              [permissions] unattended. Leave this for when the owner writes"
         }
         Why::ProjectOff => {
-            "the owner has not turned on unattended coding for this project. Leave it for \
-             when the owner writes, or ask the owner to turn it on"
+            "no one is present on this run, and the owner has not turned on unattended coding \
+             for this project. The owner sets unattended = true on the project. Leave this for \
+             when the owner writes"
         }
+        Why::Unnamed => {
+            "no one is present on this run, and the owner has not named this tool. The \
+             owner adds it to [permissions] tools. Leave this for when the owner writes"
+        }
+        // The kernel never refuses a call for one of these.
         Why::Reads
         | Why::OwnNotes
         | Why::MemoryHeld
@@ -390,10 +408,9 @@ pub const fn refusal(why: Why) -> &'static str {
         | Why::CodeOn
         | Why::CodeContained
         | Why::SendAsks
-        | Why::Named
-        | Why::Unnamed => {
-            "no one is present on this tick, so it may only read, keep notes and change the \
-             files of its workspace. Leave this for when the owner writes"
+        | Why::Named => {
+            "no one is present on this run, and the owner has not granted this call. Leave \
+             this for when the owner writes"
         }
     }
 }

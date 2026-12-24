@@ -6,7 +6,8 @@
 //! episode id, so a consolidation pass knows whether it read outside text.
 
 use autumn_harvest_agent::AgentError;
-use rusqlite::{OptionalExtension, params};
+use littleguy_core::held::same_text;
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::SqliteStores;
 
@@ -124,6 +125,10 @@ pub enum HeldState {
     Dropped,
     /// Nobody answered in [`EXPIRE_DAYS`].
     Expired,
+    /// A newer held edit of the same entry took its place.
+    Superseded,
+    /// A keep found the entry that it changes gone from the block.
+    Stale,
 }
 
 impl HeldState {
@@ -135,6 +140,8 @@ impl HeldState {
             Self::Kept => "kept",
             Self::Dropped => "dropped",
             Self::Expired => "expired",
+            Self::Superseded => "superseded",
+            Self::Stale => "stale",
         }
     }
 
@@ -143,6 +150,8 @@ impl HeldState {
             "kept" => Self::Kept,
             "dropped" => Self::Dropped,
             "expired" => Self::Expired,
+            "superseded" => Self::Superseded,
+            "stale" => Self::Stale,
             _ => Self::Waiting,
         }
     }
@@ -206,6 +215,14 @@ pub struct HeldStats {
     pub dropped: u32,
     /// The edits that nobody answered.
     pub expired: u32,
+    /// The edits that a newer edit of the same entry replaced. A daemon
+    /// from before this count leaves it out, so it reads as 0.
+    #[serde(default)]
+    pub superseded: u32,
+    /// The edits whose entry was gone when the owner kept them. A daemon
+    /// from before this count leaves it out, so it reads as 0.
+    #[serde(default)]
+    pub stale: u32,
 }
 
 const COLUMNS: &str = "id, scope, block, op, old, text, labels, source, edit_key, at_ms, state, \
@@ -229,6 +246,40 @@ fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HeldEntry> {
         decided_ms: row.get(11)?,
         attempt: row.get::<_, Option<i64>>(12)?.map(i64::cast_unsigned),
     })
+}
+
+/// Ends each older waiting copy of `held`, the new row `id`, as superseded.
+fn end_copies(tx: &Connection, id: i64, held: &NewHeld) -> rusqlite::Result<()> {
+    let mut statement = tx.prepare_cached(
+        "SELECT id, text FROM held_entries WHERE state = 'waiting' AND id <> ?1 \
+         AND scope = ?2 AND block = ?3 AND op = ?4 AND old IS ?5",
+    )?;
+    let waiting = statement
+        .query_map(
+            params![
+                id,
+                held.scope,
+                held.block,
+                held.edit.name(),
+                held.edit.old()
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (older, text) in waiting {
+        let copy = match &held.edit {
+            HeldEdit::Add { text: new } => text == *new,
+            HeldEdit::Replace { text: new, .. } => same_text(&text, new),
+            HeldEdit::Remove { .. } => true,
+        };
+        if copy {
+            tx.execute(
+                "UPDATE held_entries SET state = 'superseded', decided_ms = ?2 WHERE id = ?1",
+                params![older, held.at_ms],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 impl SqliteStores {
@@ -274,13 +325,24 @@ impl SqliteStores {
 
     /// Records `held`, once for its scope and edit key. Returns its id.
     ///
+    /// A new edit takes the place of each older waiting copy of the same
+    /// change: the same scope, block and kind of edit, the same old entry,
+    /// and a new text that says the same (`littleguy_core::held::same_text`).
+    /// An add takes the place of an add with the same text. Each nightly
+    /// pass can hold the same change again. Without this, a keep of one copy
+    /// leaves the others to fail.
+    ///
+    /// Two different edits of one entry both wait. Otherwise a later edit
+    /// from a page ends a change that the owner did not decide yet, and
+    /// nothing tells the owner (issue 573).
+    ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn hold(&self, held: &NewHeld) -> Result<i64, AgentError> {
         let labels = serde_json::to_string(&held.labels).unwrap_or_else(|_| String::from("[]"));
         self.write(|tx| {
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT INTO held_entries \
                  (scope, block, op, old, text, labels, source, edit_key, at_ms, state) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting') \
@@ -300,11 +362,16 @@ impl SqliteStores {
                     held.at_ms
                 ],
             )?;
-            Ok(tx.query_row(
+            let id: i64 = tx.query_row(
                 "SELECT id FROM held_entries WHERE scope = ?1 AND edit_key = ?2",
                 params![held.scope, held.key],
                 |row| row.get(0),
-            )?)
+            )?;
+            // A replay of the same key inserts nothing, so it ends nothing.
+            if inserted > 0 {
+                end_copies(tx, id, held)?;
+            }
+            Ok(id)
         })
     }
 
@@ -433,6 +500,8 @@ impl SqliteStores {
                     HeldState::Kept => stats.kept = count,
                     HeldState::Dropped => stats.dropped = count,
                     HeldState::Expired => stats.expired = count,
+                    HeldState::Superseded => stats.superseded = count,
+                    HeldState::Stale => stats.stale = count,
                 }
             }
             Ok(stats)

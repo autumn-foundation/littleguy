@@ -12,23 +12,19 @@
 //! - **The id.** The id of a conversation is the `signal_seq` of its first
 //!   turn. It never changes, and no later row reuses it.
 //!
-//! Each read opens the file read only, as the run log does.
+//! Each read is read only, as the run log is. The daemon keeps one
+//! connection for them ([`crate::runtime_reads`]).
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
-use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::sql_profile::{DbName, Profiled};
+use crate::runtime_reads::RuntimeFile;
 
 #[cfg(feature = "history-find")]
 pub mod find;
 pub mod times;
-
-/// How long a read waits for a lock before it fails.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The name of the signal that carries an entity op.
 const OP_SIGNAL: &str = "harvest.entity.op";
@@ -67,6 +63,9 @@ pub struct PastOp {
     pub seq: i64,
     /// The text of the user message.
     pub text: String,
+    /// How many ops of the agent failed before this one, when the history
+    /// holds the state before it.
+    pub failures_before: Option<u64>,
     /// The JSON of the state that the engine recorded after the op, when
     /// the history holds it.
     pub after: Option<String>,
@@ -100,20 +99,6 @@ fn json_error(error: &serde_json::Error) -> AgentError {
         ErrorKind::Tool,
         format!("the keys of a read do not encode: {error}"),
     )
-}
-
-/// A connection to `db` that cannot write. The SQL profile records it
-/// under the caller (ADR sql-profiling).
-#[track_caller]
-fn open(db: &Path) -> Result<Profiled, AgentError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(db, flags).map_err(|e| read_error(&e))?;
-    let conn = Profiled::new(conn, DbName::Runtime).map_err(|e| read_error(&e))?;
-    conn.busy_timeout(BUSY_TIMEOUT)
-        .map_err(|e| read_error(&e))?;
-    conn.pragma_update(None, "query_only", true)
-        .map_err(|e| read_error(&e))?;
-    Ok(conn)
 }
 
 /// The `LIKE` pattern of the keys that start with `prefix`.
@@ -194,17 +179,25 @@ const LISTING: &str = "\
 /// # Errors
 ///
 /// Returns a `Tool` error when the file cannot be read.
-pub fn conversations(db: &Path, agent: Agent<'_>) -> Result<Listing, AgentError> {
-    if !db.exists() {
+pub fn conversations(
+    db: &(impl RuntimeFile + ?Sized),
+    agent: Agent<'_>,
+) -> Result<Listing, AgentError> {
+    if !db.path().exists() {
         return Ok(Listing {
             conversations: Vec::new(),
             partial: false,
         });
     }
-    let conn = open(db)?;
+    db.read(read_error, |conn| listing(conn, agent))
+}
+
+/// The conversations of `agent` over `conn`. The connection keeps each
+/// statement for the next read.
+fn listing(conn: &Connection, agent: Agent<'_>) -> Result<Listing, AgentError> {
     let sql =
         format!("WITH clears AS MATERIALIZED (SELECT s.signal_seq AS seq {CLEARS}), {LISTING}");
-    let mut statement = conn.prepare(&sql).map_err(|e| read_error(&e))?;
+    let mut statement = conn.prepare_cached(&sql).map_err(|e| read_error(&e))?;
     let rows = statement
         .query_map(
             params![agent.workflow, agent.id, like(agent.key_prefix), OP_SIGNAL],
@@ -226,13 +219,13 @@ pub fn conversations(db: &Path, agent: Agent<'_>) -> Result<Listing, AgentError>
     // The oldest run that the file keeps started with turns that it does
     // not hold: a purge took the runs before it.
     let partial: bool = conn
-        .query_row(
+        .prepare_cached(
             "SELECT coalesce(json_array_length(input_json, '$.state.transcript'), 0) > 0 \
              FROM harvest_executions WHERE workflow_name = ?1 AND workflow_id = ?2 \
              ORDER BY rowid LIMIT 1",
-            params![agent.workflow, agent.id],
-            |row| row.get(0),
         )
+        .map_err(|e| read_error(&e))?
+        .query_row(params![agent.workflow, agent.id], |row| row.get(0))
         .optional()
         .map_err(|e| read_error(&e))?
         .unwrap_or(false);
@@ -251,6 +244,45 @@ const CLEARS: &str = "\
     CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
     WHERE s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
     AND coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript'";
+
+/// Whether the conversation of `agent` that goes on holds a turn of its
+/// prefix. A file with no run holds none.
+///
+/// The search for the last clear walks back from the newest signal and
+/// stops there, and the second walk starts at it. So the read grows with
+/// the conversation and not with the history. The plan names the first walk
+/// a scan, because no bound tells where it stops.
+///
+/// # Errors
+///
+/// Returns a `Tool` error when the file cannot be read.
+pub fn joined(db: &(impl RuntimeFile + ?Sized), agent: Agent<'_>) -> Result<bool, AgentError> {
+    if !db.path().exists() {
+        return Ok(false);
+    }
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 \
+         FROM harvest_signals AS s \
+         CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
+         WHERE s.signal_seq >= coalesce( \
+             (SELECT s.signal_seq {CLEARS} \
+              ORDER BY s.signal_seq DESC LIMIT 1), \
+             -9223372036854775808) \
+         AND +s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
+         AND json_extract(s.payload_json, '$.op.type') = 'user_message' \
+         AND s.idempotency_key LIKE ?3 ESCAPE '\\') \
+         /* scan: from the newest signal back to the last clear, where it stops */"
+    );
+    db.read(read_error, |conn| {
+        conn.prepare_cached(&sql)
+            .map_err(|e| read_error(&e))?
+            .query_row(
+                params![agent.workflow, agent.id, like(agent.key_prefix), OP_SIGNAL],
+                |row| row.get(0),
+            )
+            .map_err(|e| read_error(&e))
+    })
+}
 
 /// One turn of a part: its `signal_seq`, its text, its run and its key.
 type PartTurn = (i64, String, String, Option<String>);
@@ -288,7 +320,7 @@ fn part_turns(
          AND s.idempotency_key LIKE ?3 ESCAPE '\\' \
          ORDER BY s.signal_seq"
     );
-    let mut statement = conn.prepare(&sql).map_err(|e| read_error(&e))?;
+    let mut statement = conn.prepare_cached(&sql).map_err(|e| read_error(&e))?;
     let turns = statement
         .query_map(
             params![
@@ -320,39 +352,71 @@ fn part_turns(
 ///
 /// Returns a `Tool` error when the file cannot be read.
 pub fn conversation(
-    db: &Path,
+    db: &(impl RuntimeFile + ?Sized),
     agent: Agent<'_>,
     id: i64,
 ) -> Result<Option<Vec<PastOp>>, AgentError> {
-    if !db.exists() {
+    if !db.path().exists() {
         return Ok(None);
     }
-    let conn = open(db)?;
-    let Some(turns) = part_turns(&conn, agent, id)? else {
+    db.read(read_error, |conn| past_ops(conn, agent, id))
+}
+
+/// The turns of conversation `id` of `agent` over `conn`.
+fn past_ops(
+    conn: &Connection,
+    agent: Agent<'_>,
+    id: i64,
+) -> Result<Option<Vec<PastOp>>, AgentError> {
+    let Some(turns) = part_turns(conn, agent, id)? else {
         return Ok(None);
     };
     let runs = snapshots(
-        &conn,
+        conn,
         turns.iter().map(|turn| turn.2.as_str()),
         agent.snapshot,
     )?;
-    // The snapshot that each turn shows: its run and its seq.
-    let at: Vec<Option<(&str, i64)>> = turns
+    // The snapshots around each turn: its run and their seqs.
+    let around: Vec<Option<(&str, (i64, i64))>> = turns
         .iter()
         .map(|(_, _, exec, key)| {
-            let after = runs.get(exec.as_str())?.after(key.as_deref()?)?;
-            Some((exec.as_str(), after))
+            let around = runs.get(exec.as_str())?.around(key.as_deref()?)?;
+            Some((exec.as_str(), around))
         })
         .collect();
-    let states = states_at(&conn, at.iter().flatten().copied())?;
-    let after: Vec<Option<String>> = at
+    let known = || around.iter().flatten().copied();
+    let failures: HashMap<_, i64> = values_at(
+        conn,
+        known().map(|(exec, (before, _))| (exec, before)),
+        "$.data.value.state.failures",
+    )?;
+    let states: HashMap<_, String> = values_at(
+        conn,
+        known().map(|(exec, (_, after))| (exec, after)),
+        "$.data.value.state",
+    )?;
+    let states: Vec<(Option<u64>, Option<String>)> = around
         .iter()
-        .map(|at| at.and_then(|at| states.get(&at).cloned()))
+        .map(|at| {
+            at.map_or((None, None), |(exec, (before, after))| {
+                (
+                    failures
+                        .get(&(exec, before))
+                        .and_then(|count| u64::try_from(*count).ok()),
+                    states.get(&(exec, after)).cloned(),
+                )
+            })
+        })
         .collect();
     let ops = turns
         .into_iter()
-        .zip(after)
-        .map(|((seq, text, _, _), after)| PastOp { seq, text, after })
+        .zip(states)
+        .map(|((seq, text, _, _), (failures_before, after))| PastOp {
+            seq,
+            text,
+            failures_before,
+            after,
+        })
         .collect();
     Ok(Some(ops))
 }
@@ -369,13 +433,16 @@ struct Snapshots {
 
 impl Snapshots {
     /// The seq of the first snapshot after the op with `key` arrived, and
-    /// after the snapshot that opens the run.
-    fn after(&self, key: &str) -> Option<i64> {
+    /// after the snapshot that opens the run. With it, the seq of the
+    /// snapshot before that one.
+    fn around(&self, key: &str) -> Option<(i64, i64)> {
         let got = *self.got.get(key)?;
         let opening = *self.states.first()?;
         let bound = got.max(opening);
         let at = self.states.partition_point(|&seq| seq <= bound);
-        self.states.get(at).copied()
+        let after = *self.states.get(at)?;
+        let before = *self.states.get(at.checked_sub(1)?)?;
+        Some((before, after))
     }
 }
 
@@ -394,7 +461,7 @@ fn snapshots<'a>(
     let execs: BTreeSet<&str> = execs.into_iter().collect();
     let execs = serde_json::to_string(&execs).map_err(|e| json_error(&e))?;
     let mut statement = conn
-        .prepare(
+        .prepare_cached(
             "SELECT exec_id, seq, json_extract(event_json, '$.type'), \
                     json_extract(event_json, '$.data.name'), \
                     json_extract(event_json, '$.data.payload.op.message_id') \
@@ -432,15 +499,16 @@ fn snapshots<'a>(
     Ok(runs)
 }
 
-/// The JSON of the state of each snapshot in `at`, by its run and its
-/// seq. A snapshot with no state has no entry.
+/// The value at the JSON path `path` of each snapshot in `at`, by its run
+/// and its seq. A snapshot with no value there has no entry.
 ///
 /// One statement reads them all. Each pair finds its event by the primary
 /// key of the events.
-fn states_at<'a>(
+fn values_at<'a, T: rusqlite::types::FromSql>(
     conn: &Connection,
     at: impl IntoIterator<Item = (&'a str, i64)>,
-) -> Result<HashMap<(&'a str, i64), String>, AgentError> {
+    path: &str,
+) -> Result<HashMap<(&'a str, i64), T>, AgentError> {
     let at: Vec<(&str, i64)> = at
         .into_iter()
         .collect::<BTreeSet<_>>()
@@ -451,8 +519,8 @@ fn states_at<'a>(
     }
     let pairs = serde_json::to_string(&at).map_err(|e| json_error(&e))?;
     let mut statement = conn
-        .prepare(
-            "SELECT j.key, json_extract(e.event_json, '$.data.value.state') \
+        .prepare_cached(
+            "SELECT j.key, json_extract(e.event_json, ?2) \
              FROM json_each(?1) AS j \
              CROSS JOIN harvest_events AS e \
              ON e.exec_id = json_extract(j.value, '$[0]') \
@@ -460,24 +528,24 @@ fn states_at<'a>(
         )
         .map_err(|e| read_error(&e))?;
     let rows = statement
-        .query_map(params![pairs], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        .query_map(params![pairs, path], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<T>>(1)?))
         })
         .map_err(|e| read_error(&e))?;
-    let mut states = HashMap::new();
+    let mut values = HashMap::new();
     for row in rows {
-        let (index, state) = row.map_err(|e| read_error(&e))?;
+        let (index, value) = row.map_err(|e| read_error(&e))?;
         let pair = usize::try_from(index).ok().and_then(|index| at.get(index));
-        if let (Some(&pair), Some(state)) = (pair, state) {
-            states.insert(pair, state);
+        if let (Some(&pair), Some(value)) = (pair, value) {
+            values.insert(pair, value);
         }
     }
-    Ok(states)
+    Ok(values)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
@@ -531,6 +599,71 @@ mod tests {
         );
     }
 
+    /// Makes the change `pick` at `at`: a turn of the owner, a turn of
+    /// another source, a clear, a purge of the oldest op, a checkpoint of
+    /// the WAL, or a new index, which changes the schema.
+    fn change(conn: &Connection, pick: u8, at: i64) {
+        match pick {
+            0 | 1 => say(conn, &format!("cli-{at}"), &format!("tea {at}"), at),
+            2 => say(conn, &format!("slack:{at}"), "tea", at),
+            3 => clear(conn, &format!("new-conversation:{at}"), at),
+            4 => {
+                conn.execute(
+                    "DELETE FROM harvest_signals \
+                     WHERE signal_seq = (SELECT min(signal_seq) FROM harvest_signals)",
+                    [],
+                )
+                .unwrap();
+            }
+            5 => conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap(),
+            _ => conn
+                .execute_batch(&format!(
+                    "CREATE INDEX extra_{at} ON harvest_timers (exec_id)"
+                ))
+                .unwrap(),
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(12))]
+
+        /// The kept connection answers what a new connection answers,
+        /// after each change of the writer.
+        #[test]
+        fn a_kept_connection_reads_what_a_new_one_reads(
+            picks in proptest::collection::vec(0u8..7, 1..12),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, conn) = database(dir.path());
+            let kept = crate::runtime_reads::RuntimeReads::new(&db);
+            for (at, pick) in (1..).zip(picks) {
+                change(&conn, pick, at);
+                let listing = conversations(&db, AGENT).unwrap();
+                proptest::prop_assert_eq!(&conversations(&kept, AGENT).unwrap(), &listing);
+                proptest::prop_assert_eq!(
+                    times::since(&kept, AGENT, 3).unwrap(),
+                    times::since(&db, AGENT, 3).unwrap()
+                );
+                for found in &listing.conversations {
+                    proptest::prop_assert_eq!(
+                        conversation(&kept, AGENT, found.id).unwrap(),
+                        conversation(&db, AGENT, found.id).unwrap()
+                    );
+                }
+                #[cfg(feature = "history-find")]
+                {
+                    let tea = |text: &str| text.contains("tea").then(|| text.to_owned());
+                    proptest::prop_assert_eq!(
+                        find::find(&kept, AGENT, "tea", 3, tea).unwrap(),
+                        find::find(&db, AGENT, "tea", 3, tea).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_clear_splits_the_turns_and_other_sources_count_as_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -568,6 +701,35 @@ mod tests {
         // Only the first turn of a conversation is its id.
         assert_eq!(conversation(&db, AGENT, ops[1].seq).unwrap(), None);
         assert_eq!(conversation(&db, AGENT, 999).unwrap(), None);
+    }
+
+    /// Issue #516: only a turn after the last clear counts, and the prefix
+    /// is no pattern.
+    #[test]
+    fn a_thread_joined_only_the_conversation_that_holds_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let joined = |key_prefix| {
+            let thread = Agent {
+                key_prefix,
+                ..AGENT
+            };
+            joined(&db, thread).unwrap()
+        };
+        assert!(!joined("cli-acp-a-"), "no turn at all");
+        say(&conn, "cli-acp-a-0", "one", 10);
+        assert!(joined("cli-acp-a-"), "no clear yet");
+        clear(&conn, "new-conversation:1", 20);
+        assert!(!joined("cli-acp-a-"), "a clear ended its conversation");
+        say(&conn, "cli-acp-b-0", "two", 30);
+        assert!(joined("cli-acp-b-"));
+        assert!(!joined("cli-acp-a-"));
+        assert!(!joined("cli-acp-_-"), "`_` is no wildcard");
+        // A thread that ran the clear itself goes on in the next one.
+        say(&conn, "cli-acp-a-1", "three", 40);
+        assert!(joined("cli-acp-a-"));
+        let missing = dir.path().join("none.db");
+        assert!(!super::joined(&missing, AGENT).unwrap());
     }
 
     /// Adds the event `event` at `seq` of the run `exec`.
@@ -1001,7 +1163,7 @@ mod tests {
             }
             let state = key
                 .as_deref()
-                .and_then(|key| run.after(key))
+                .and_then(|key| run.around(key).map(|(_, after)| after))
                 .and_then(|at| {
                     conn.query_row(
                         "SELECT json_extract(event_json, '$.data.value.state') FROM harvest_events \

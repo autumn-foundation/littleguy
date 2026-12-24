@@ -21,6 +21,8 @@ pub mod chatgpt_plan;
 pub mod claude;
 #[cfg(feature = "openai")]
 pub mod embeddings;
+#[cfg(any(feature = "claude", feature = "openai"))]
+mod empty_turn;
 #[cfg(any(feature = "claude", feature = "openai", feature = "jev"))]
 mod http;
 #[cfg(feature = "jev")]
@@ -30,7 +32,7 @@ pub mod offline;
 pub mod openai;
 pub mod prefix;
 pub mod price;
-#[cfg(feature = "claude")]
+#[cfg(any(feature = "claude", feature = "openai"))]
 mod recent;
 #[cfg(feature = "claude")]
 mod turn_store;

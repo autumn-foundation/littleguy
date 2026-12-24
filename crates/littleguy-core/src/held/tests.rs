@@ -4,7 +4,7 @@ use super::*;
 use crate::fact_key;
 
 const POLICIES: [OutsidePolicy; 3] = [OutsidePolicy::Hold, OutsidePolicy::Tag, OutsidePolicy::Off];
-const EDITS: [Edit; 3] = [Edit::Add, Edit::Replace, Edit::Remove];
+const EDITS: [Edit; 4] = [Edit::Add, Edit::Replace, Edit::Remove, Edit::Supersede];
 
 #[test]
 fn a_clean_write_always_goes_in() {
@@ -38,6 +38,16 @@ fn tag_never_lets_a_page_end_a_clean_entry() {
     assert_eq!(choose(tag, true, true, Edit::Remove, false), Choice::Hold);
     assert_eq!(choose(tag, true, true, Edit::Replace, true), Choice::Tag);
     assert_eq!(choose(tag, true, true, Edit::Remove, true), Choice::Write);
+}
+
+#[test]
+fn tag_writes_a_fact_of_the_pass_with_the_tag() {
+    for old in [false, true] {
+        assert_eq!(
+            choose(OutsidePolicy::Tag, true, true, Edit::Supersede, old),
+            Choice::Tag
+        );
+    }
 }
 
 #[test]
@@ -122,4 +132,27 @@ fn the_tag_holds_after_text_that_follows_an_episode_list() {
         with_tag(clean),
         "Mark | likes | tea [outside] [episodes: r1, r2]"
     );
+}
+
+#[test]
+fn a_date_a_tag_and_episodes_do_not_make_another_text() {
+    let fact = "mark | lives in | Peru";
+    for same in [
+        "mark | lives in | Peru [episodes: 1:s2]",
+        "mark | lives in | Peru (2026-12-24) [episodes: 1:s2, 1:s3]",
+        "mark | lives in | Peru (2026-12-23) [outside] [episodes: 1:s4]",
+        " mark | lives in | Peru ",
+    ] {
+        assert!(same_text(fact, same), "{same}");
+        assert!(same_text(same, fact), "{same}");
+    }
+    for other in [
+        "",
+        "mark | lives in | Chile [episodes: 1:s2]",
+        "mark | lives in | peru",
+        "mark | lives in | Peru (2026)",
+        "mark | lives in | Peru [episodes: 1:s2] for now",
+    ] {
+        assert!(!same_text(fact, other), "{other}");
+    }
 }

@@ -152,7 +152,10 @@ async fn rig_extras(
         #[cfg(feature = "chat-relay")]
         relay,
     };
-    let mut app = TestApp::new().config(settings(&plan)).routes(routes(&plan));
+    let mut app = TestApp::new()
+        .config(settings(&plan))
+        .routes(routes(&plan))
+        .layer(edge(&plan));
     if plan.pages {
         app = app.plugin(pages::Assets);
     }
@@ -563,6 +566,31 @@ async fn a_fresh_daemon_shows_no_red_on_the_manage_page() {
     manage.assert_selector_count("section#connections p.off", 1);
 }
 
+/// Issue 493: a memory that did not open shows on each main page, with the
+/// cause. A memory that works shows no alert.
+#[cfg(feature = "aletheia")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_that_did_not_open_shows_on_each_main_page() {
+    let mut config = config(false);
+    config.memory.enabled = true;
+    let extras = daemon::Extras {
+        memory_down: Some(String::from("the move stopped at the commit")),
+        ..daemon::Extras::default()
+    };
+    let down = rig_extras(&config, None, Arc::new(OfflineModel::new()), extras).await;
+    let up = rig(&config).await;
+    sign_in(&down).await;
+    sign_in(&up).await;
+    for path in ["/", "/workspace", "/history", "/manage"] {
+        let page = down.client.get(path).send().await;
+        page.assert_status(200);
+        page.assert_selector_count("#memory-down[role=alert]", 1);
+        page.assert_body_contains("the move stopped at the commit");
+        let page = up.client.get(path).send().await;
+        page.assert_selector_count("#memory-down", 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_gets_a_link_from_the_daemon() {
     let rig = rig(&config(false)).await;
@@ -766,6 +794,132 @@ async fn a_loopback_hook_serves_the_pages_too() {
         .send()
         .await
         .assert_status(200);
+}
+
+#[test]
+fn the_edge_admits_only_the_hooks_on_a_public_bind() {
+    let public = Edge::of(&Plan::of(&hooked("0.0.0.0:8080")));
+    assert!(public.admits("/hooks/tick"));
+    assert!(public.admits("/hooks/slack/events"));
+    for path in [
+        "/",
+        "/hooks",
+        "/actuator/metrics",
+        "/health/x",
+        "/_autumn/csrf",
+    ] {
+        assert!(!public.admits(path), "{path}");
+    }
+    for path in PROBES {
+        assert!(public.admits(path), "{path}");
+    }
+    // The probes of the edge are the probes of the app.
+    let probes = settings(&Plan::of(&hooked("0.0.0.0:8080"))).health;
+    let paths = [
+        probes.path,
+        probes.live_path,
+        probes.ready_path,
+        probes.startup_path,
+    ];
+    assert_eq!(PROBES.map(String::from), paths);
+    for plan in [
+        Plan::of(&hooked("127.0.0.1:8080")),
+        Plan::of(&config(false)),
+    ] {
+        let loopback = Edge::of(&plan);
+        for path in [
+            "/",
+            "/hooks/tick",
+            "/approvals",
+            "/_autumn/csrf",
+            "/actuators",
+        ] {
+            assert!(loopback.admits(path), "{path}");
+        }
+        for path in [
+            "/actuator",
+            "/actuator/metrics",
+            "/%41ctuator/info",
+            "//Actuator/health",
+        ] {
+            assert!(!loopback.admits(path), "{path}");
+        }
+    }
+}
+
+/// The routes that autumn-web mounts on its own besides the probes: the
+/// actuator and the CSRF token. lg serves none of them on a public bind.
+const FRAMEWORK_PATHS: [&str; 6] = [
+    "/actuator/health",
+    "/actuator/info",
+    "/actuator/metrics",
+    "/actuator/prometheus",
+    "/actuator/a11y",
+    "/_autumn/csrf",
+];
+
+/// A caller with no token reaches no route but a hook or a bare probe on a
+/// public bind (ADR 0015). The actuator of autumn-web counted each hook call by route
+/// and status, so anyone could read when the owner's Slack, relay, wakes
+/// and ticks arrived.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_public_bind_answers_a_stranger_on_no_framework_route() {
+    let rig = rig(&hooked("0.0.0.0:0")).await;
+    rig.client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .assert_status(200);
+    for path in
+        FRAMEWORK_PATHS
+            .into_iter()
+            .chain(["/hooks/../actuator/metrics", "/", "/login?token=x"])
+    {
+        let answer = rig.client.get(path).send().await;
+        assert_eq!(answer.status, 404, "{path} answers a caller with no token");
+        assert!(
+            !answer.text().contains("/hooks/tick"),
+            "{path} shows the calls of the tick hook"
+        );
+    }
+    // The probes say only that the app is up, as ADR 0015 decides.
+    for probe in ["/health", "/live", "/ready", "/startup"] {
+        let answer = rig.client.get(probe).send().await;
+        answer.assert_status(200);
+        assert_eq!(answer.text(), r#"{"status":"ok"}"#, "{probe}");
+    }
+    // The hooks still serve.
+    rig.client
+        .post("/hooks/tick")
+        .header("Authorization", &format!("Bearer {TOKEN}"))
+        .send()
+        .await
+        .assert_status(200);
+}
+
+/// Another user of the machine reaches a loopback address too. The pages
+/// need a session, and the telemetry of autumn-web needs one as much: it
+/// counted each page and hook call by route.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loopback_bind_shows_no_telemetry_to_a_caller_with_no_session() {
+    let rig = rig(&hooked("127.0.0.1:0")).await;
+    sign_in(&rig).await;
+    for path in [
+        "/actuator/metrics",
+        "/actuator/prometheus",
+        "/actuator/info",
+        "/actuator/health",
+        "/%61ctuator/metrics",
+        "/ACTUATOR/metrics",
+        "//actuator/metrics",
+        "/actuator",
+    ] {
+        let answer = rig.client.get(path).send().await;
+        assert_eq!(answer.status, 404, "{path} answers on a loopback bind");
+    }
+    // The pages still serve.
+    rig.client.get("/").send().await.assert_status(200);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1041,7 +1195,7 @@ async fn each_hook_answer_says_what_waits_for_the_owner() {
     asked.assert_status(200);
     assert_eq!(
         asked.header(hooks::WAITING_HEADER),
-        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0")
+        Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0;metaskill=0")
     );
     let ticked = rig
         .client
@@ -1258,6 +1412,43 @@ async fn the_pages_load_their_script_and_style_from_the_binary() {
     home.assert_selector_count("script[type=module][src*='markstream']", 1);
 }
 
+/// Whether a rule of `css` for exactly `selector` holds `declaration`.
+fn declares(css: &str, selector: &str, declaration: &str) -> bool {
+    css.split('}').any(|rule| {
+        let mut parts = rule.rsplitn(2, '{');
+        let body = parts.next().unwrap_or_default();
+        // The head can follow a comment or the brace of a media query.
+        let head = parts.next().unwrap_or_default();
+        let head = head.rsplit("*/").next().unwrap_or_default();
+        let head = head.rsplit('{').next().unwrap_or_default();
+        head.split(',').any(|one| one.trim() == selector)
+            && body.split(';').any(|one| one.trim() == declaration)
+    })
+}
+
+/// A page is as narrow as 320 px on a phone, or at 400% zoom. No page may
+/// scroll sideways there, because that hides Manage and Sign out (issue
+/// #559). The tests have no browser, so this test holds the rules that a
+/// browser measured.
+#[test]
+fn the_style_fits_each_page_in_a_narrow_window() {
+    let css = include_str!("assets/lg.css");
+    for (selector, declaration) in [
+        (".bar", "flex-wrap: wrap"),
+        (".bar nav", "flex-wrap: wrap"),
+        (".workspace", "grid-template-columns: minmax(0, 1fr)"),
+        (".workspace .tabs", "flex-wrap: wrap"),
+        // A wide table scrolls in its own box on every page.
+        (".table-wrap", "overflow-x: auto"),
+        ("#sql", "width: 100%"),
+    ] {
+        assert!(
+            declares(css, selector, declaration),
+            "`{selector}` has no `{declaration}`"
+        );
+    }
+}
+
 #[cfg(feature = "ahead")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
@@ -1296,11 +1487,10 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
         "{}",
         page.text()
     );
-    rig.client
-        .get("/ahead?hours=abc")
-        .send()
-        .await
-        .assert_status(400);
+    // Issue 415: a value that is no count is the default window too.
+    let page = rig.client.get("/ahead?hours=abc").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=48\"]", 1);
 }
 
 #[cfg(feature = "ahead-ics")]
@@ -1351,6 +1541,55 @@ async fn the_lately_page_shows_what_the_assistant_did_on_its_own() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=24\"]", 1);
 }
 
+/// Issue 415: a stray window on a link still shows the page, with its bar
+/// and the default window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_that_is_no_count_is_the_default_window() {
+    /// Each page with a window: whether the build has it, its path and the
+    /// name of its count.
+    const PAGES: [(bool, &str, &str); 7] = [
+        (cfg!(feature = "ahead"), "/ahead", "hours"),
+        (cfg!(feature = "lately"), "/lately", "hours"),
+        (cfg!(feature = "diary"), "/diary", "days"),
+        (cfg!(feature = "rhythm"), "/rhythm", "days"),
+        (cfg!(feature = "shelf"), "/shelf", "days"),
+        (cfg!(feature = "sources"), "/sources", "days"),
+        (cfg!(feature = "brief-wait"), "/brief-wait", "days"),
+    ];
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    // The window bar of a page. The Shelf page has none here: the config
+    // has no skills.
+    let current = |text: &str| {
+        let at = text
+            .find("aria-label=\"Days\"")
+            .or_else(|| text.find("aria-label=\"Window\""))?;
+        let nav = &text[at..];
+        Some(nav[..nav.find("</nav>")?].to_owned())
+    };
+    for (built, path, name) in PAGES {
+        if !built {
+            continue;
+        }
+        let plain = rig.client.get(path).send().await;
+        plain.assert_status(200);
+        let bar = current(&plain.text());
+        assert!(
+            bar.is_some() || path == "/shelf",
+            "{path} has no window bar"
+        );
+        for value in ["", "abc", "-1", "1.5", "4294967296"] {
+            let stray = rig
+                .client
+                .get(&format!("{path}?{name}={value}"))
+                .send()
+                .await;
+            assert_eq!(stray.status, 200, "{path}?{name}={value}");
+            assert_eq!(current(&stray.text()), bar, "{path} {value}");
+        }
+    }
+}
+
 #[cfg(feature = "diary")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_diary_page_shows_each_day() {
@@ -1387,6 +1626,71 @@ async fn the_rhythm_page_shows_a_week_of_hours() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/rhythm?days=28\"]", 1);
 }
 
+#[cfg(feature = "reversibility")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reversibility_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client
+        .get("/reversibility")
+        .send()
+        .await
+        .assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/reversibility\"]", 1);
+    let page = rig.client.get("/reversibility").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#reversibility[data-mode=\"off\"]", 1);
+}
+
+/// The undo, the answer about an unknown outcome and the clear of a tool
+/// need the session of the owner and its CSRF token (ADR
+/// `the-owner-undoes-a-step`).
+#[cfg(feature = "reversibility")]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_presses_an_undo_an_answer_or_a_clear() {
+    let paths = [
+        "/approvals/7/undo/1:0",
+        "/approvals/7/happened/ran",
+        "/chat/approvals/7/undo/1:0",
+        "/chat/approvals/7/happened/not-run",
+        "/reversibility/clear",
+    ];
+    let rig = rig(&config(false)).await;
+    let token = sign_in(&rig).await;
+    for path in paths {
+        let forged = rig.client.post(path).form("tool=note").send().await;
+        forged.assert_status(403);
+        let pressed = rig
+            .client
+            .post(path)
+            .header("X-CSRF-Token", &token)
+            .form("tool=note")
+            .send()
+            .await;
+        pressed.assert_status(200);
+        assert_eq!(pressed.selector_count("p.error"), 1, "{path}");
+    }
+    let unknown = rig
+        .client
+        .post("/approvals/7/happened/maybe")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    unknown.assert_status(404);
+    rig.client.log_out();
+    for path in paths {
+        let refused = rig
+            .client
+            .post(path)
+            .header("X-CSRF-Token", &token)
+            .form("tool=note")
+            .send()
+            .await;
+        assert!(matches!(refused.status.as_u16(), 401 | 403), "{path}");
+    }
+}
+
 #[cfg(feature = "shelf")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shelf_page_answers_the_owner() {
@@ -1398,6 +1702,19 @@ async fn the_shelf_page_answers_the_owner() {
     let page = rig.client.get("/shelf?days=7").send().await;
     page.assert_status(200);
     page.assert_selector_count("main#shelf", 1);
+}
+
+#[cfg(feature = "sources")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_sources_page_answers_the_owner() {
+    let rig = rig(&config(false)).await;
+    rig.client.get("/sources").send().await.assert_status(401);
+    sign_in(&rig).await;
+    let manage = rig.client.get("/manage").send().await;
+    manage.assert_selector_count("a[href=\"/sources\"]", 1);
+    let page = rig.client.get("/sources?days=7").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("main#sources", 1);
 }
 
 #[cfg(feature = "brief-wait")]
@@ -1859,6 +2176,17 @@ async fn flag_tap_on_an_unflagged_draft_waits(rig: &Rig, token: &str) {
     unflagged.assert_text_contains("#plan-view .error", "its evals still run");
 }
 
+/// The eval case of a draft shows its task, and how the task differs from
+/// the skill (ADR `a-skill-proves-its-gain`).
+#[cfg(feature = "skills")]
+fn shows_the_do_no_harm_case(page: &autumn_web::test::TestResponse) {
+    page.assert_text_contains("#file .doc .eval-case", "Write the digest.");
+    page.assert_text_contains(
+        "#file .doc .eval-case",
+        "Checks that the skill does no harm: It asks for <i>one</i> line.",
+    );
+}
+
 #[cfg(feature = "skills")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
@@ -1875,7 +2203,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .ask(Request::Chat {
             message_id: String::from("k-1"),
             text: String::from(
-                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
+                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}], "differs": "It asks for <i>one</i> line."}]}"#,
             ),
         })
         .await
@@ -1890,7 +2218,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
     let skills = rig.client.get("/workspace?tab=skills").send().await;
     skills.assert_text_contains("#file .doc .tag", "measuring");
     skills.assert_text_contains("#file .doc", "I wrote it by hand.");
-    skills.assert_text_contains("#file .doc .eval-case", "Write the digest.");
+    shows_the_do_no_harm_case(&skills);
     skills.assert_selector_count("#file button[hx-post='/skills/accept/1']", 0);
     skills.assert_selector_count("#file button[hx-post='/skills/decline/1']", 1);
     skills.assert_selector_count("#file button[hx-post='/skills/rerun-draft/1']", 0);
@@ -2684,7 +3012,7 @@ async fn an_owner_read_answers_while_a_run_holds_the_loop() {
         asked.assert_status(200);
         assert_eq!(
             asked.header(hooks::WAITING_HEADER),
-            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0"),
+            Some("approvals=0;goals=0;skills=0;scripts=0;patches=0;prompts=0;memory=0;metaskill=0"),
             "the {kind} read says what waits"
         );
     }
@@ -2745,6 +3073,57 @@ async fn the_history_lists_past_conversations_and_opens_one_read_only() {
 
     let missing = rig.client.get("/history/99999").send().await;
     missing.assert_body_contains("no past conversation has the id 99999");
+}
+
+/// The thread scrolls by keyboard in every browser (Wayfinder, 2026-12-21).
+/// Only Chromium lets the keyboard into a scroll box that holds no control.
+/// In Firefox and Safari a reader without a mouse could not scroll back
+/// through a long thread, and axe counts that as a serious violation
+/// (`scrollable-region-focusable`). The scroll box takes a tab stop, and a
+/// name, so a screen reader says what the tab stop is.
+const NAMED_THREAD: &str = "#scroller[tabindex='0'][role='region'][aria-label='Conversation']";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_thread_takes_a_named_tab_stop_so_the_keyboard_can_scroll_it() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    let home = rig.client.get("/").send().await;
+    home.assert_selector_count(NAMED_THREAD, 1);
+}
+
+/// A past conversation scrolls by keyboard too, as the chat does.
+#[cfg(feature = "history")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_past_thread_takes_a_named_tab_stop_so_the_keyboard_can_scroll_it() {
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    for (id, text) in [("cli-1-1", "green tea"), ("cli-2-1", "oolong")] {
+        rig.handle
+            .ask(Request::Chat {
+                message_id: String::from(id),
+                text: String::from(text),
+            })
+            .await
+            .unwrap();
+    }
+    rig.handle.ask(Request::NewConversation).await.unwrap();
+    rig.handle
+        .ask(Request::Chat {
+            message_id: String::from("cli-3-1"),
+            text: String::from("coffee"),
+        })
+        .await
+        .unwrap();
+    let listing = rig.client.get("/history").send().await;
+    let old: Vec<String> = listing
+        .selector_attr("ul.conversations a", "href")
+        .into_iter()
+        .flatten()
+        .filter(|link| link.starts_with("/history/"))
+        .collect();
+    let past = rig.client.get(&old[0]).send().await;
+    past.assert_status(200);
+    past.assert_selector_count(NAMED_THREAD, 1);
 }
 
 #[cfg(feature = "history-find")]
@@ -3126,7 +3505,7 @@ fn a_variant_shows_its_record_its_diff_and_a_way_to_keep_it_apart() {
 fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
     let found = serde_json::from_value::<crate::protocol::SkillConsolidation>(serde_json::json!({
         "on": true,
-        "cluster_at": 450,
+        "cluster_at": 550,
         "cluster_min": 3,
         "per_category": 5,
         "clusters": [{
@@ -3142,6 +3521,11 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
         }],
         "over_cap": [{"category": "ci", "kept": 6}],
         "unrecorded": ["old-one"],
+        "asks": [
+            {"id": 1, "digest": "a1", "sources": ["ana/mail", "bo/post"]},
+            {"id": 2, "digest": "a2", "sources": ["ana/log", "bo/logs"], "draft": 12},
+            {"id": 3, "digest": "a3", "sources": ["ana/x", "bo/y"], "draft": 13, "failed": true}
+        ],
         "merges": [{
             "draft": 9, "name": "mend-ci-all", "evals": "no_gain",
             "trigger": "CI is red", "boundary": "not for flaky tests",
@@ -3160,6 +3544,17 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
     assert!(page.contains("mend-ci (draft)"), "{page}");
     assert!(page.contains("merge due"));
     assert!(page.contains("/skills/keep-merge-apart/d1"), "{page}");
+    assert!(page.contains("ana/mail, bo/post"), "{page}");
+    assert!(page.contains("/skills/keep-merge-apart/a1"), "{page}");
+    assert!(page.contains("ana/log, bo/logs"));
+    assert!(
+        !page.contains("/skills/keep-merge-apart/a2"),
+        "a draft answers it"
+    );
+    assert!(page.contains("id=12"), "{page}");
+    assert!(!page.contains("id=13"), "a closed draft has no page");
+    assert!(page.contains("/skills/accept-anyway/13"), "{page}");
+    assert!(page.contains("/skills/decline/13"), "{page}");
     assert!(page.contains("Merges that wait"));
     assert!(
         page.contains(r#"<tr class="regressed"><td>fix-ci</td>"#),
@@ -3223,4 +3618,80 @@ fn the_chains_doc_names_each_step_and_its_ops() {
     assert!(page.contains("<code>reads_secret@3</code>"));
     assert!(page.contains(" → "));
     assert!(page.contains("<strong>post</strong>"));
+}
+
+/// The paths of the pages that need no owner session, each with its reason.
+/// `/login` redeems a link of the owner, and refuses any other token.
+/// `/logout` only ends the session of the caller.
+const OPEN_PAGES: [&str; 2] = ["/login", "/logout"];
+
+/// A query with each field that a page reads, so the handler of each GET
+/// route runs, and not only its extractor.
+const QUERY: &str = "before=1&key=x&turns=1&tail=1&kept=1&hidden=1&days=7";
+
+/// A form with each field that a page reads, so the handler of each POST
+/// route runs, and not only its extractor.
+const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
+
+/// `pattern` with each `{name}` part as `1`, as a caller would send it.
+fn filled(pattern: &str) -> String {
+    pattern
+        .split('/')
+        .map(|part| {
+            if part.starts_with('{') && part.ends_with('}') {
+                "1"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The value of the CSRF cookie that `answer` sets.
+fn csrf_cookie(answer: &autumn_web::test::TestResponse) -> Option<String> {
+    answer
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("set-cookie"))
+        .find_map(|(_, cookie)| cookie.strip_prefix("autumn-csrf="))
+        .and_then(|rest| rest.split(';').next())
+        .map(str::to_owned)
+}
+
+/// Another user of the machine reaches a loopback address too, and the
+/// CSRF cookie goes to any caller. So each route of the pages must ask
+/// for the owner session itself. This walks every route of the build, so
+/// a new page that forgets `signed` fails here (ADR 0014).
+#[tokio::test(flavor = "multi_thread")]
+async fn every_page_route_refuses_a_caller_with_no_owner_session() {
+    let config = config(true);
+    let rig = rig(&config).await;
+    let home = rig.client.get("/").send().await;
+    home.assert_status(401);
+    let csrf = csrf_cookie(&home).unwrap();
+    let mut checked = 0;
+    for route in routes(&Plan::of(&config)) {
+        if OPEN_PAGES.contains(&route.path) {
+            continue;
+        }
+        let path = filled(route.path);
+        let answer = if route.method == autumn_web::reexports::axum::http::Method::GET {
+            rig.client.get(&format!("{path}?{QUERY}")).send().await
+        } else {
+            rig.client
+                .post(&path)
+                .header("X-CSRF-Token", &csrf)
+                .form(FORM)
+                .send()
+                .await
+        };
+        assert_eq!(
+            answer.status, 401,
+            "{} {path} answers a caller with no owner session",
+            route.method
+        );
+        checked += 1;
+    }
+    assert!(checked >= 20, "only {checked} routes were checked");
 }

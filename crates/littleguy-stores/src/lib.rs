@@ -76,6 +76,9 @@ pub mod metaskill_edits;
 pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
+pub mod off_ledger;
+#[cfg(feature = "skills")]
+pub mod outside_merges;
 #[cfg(feature = "patches")]
 pub mod patches;
 #[cfg(feature = "plans")]
@@ -84,9 +87,12 @@ pub mod plans;
 pub mod prompt_evals;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
+pub mod runtime_reads;
 pub mod runtime_state;
 #[cfg(feature = "oauth")]
 pub mod san_mateo;
+#[cfg(feature = "scripts")]
+mod script_listing;
 #[cfg(feature = "scripts")]
 pub mod scripts;
 pub mod seen;
@@ -95,6 +101,8 @@ pub mod skill_drafts;
 #[cfg(feature = "skills")]
 pub mod skill_evals;
 #[cfg(feature = "skills")]
+mod skill_listing;
+#[cfg(feature = "skills")]
 pub mod skill_vets;
 pub mod sql_profile;
 #[cfg(feature = "skills")]
@@ -102,6 +110,8 @@ pub mod task_skills;
 pub mod tick_calls;
 #[cfg(feature = "self-debug")]
 pub mod tick_log;
+#[cfg(feature = "verdicts")]
+pub mod verdicts;
 pub mod waiting;
 #[cfg(feature = "followups")]
 pub mod wakes;
@@ -111,7 +121,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 34;
+pub const SCHEMA_VERSION: i64 = 40;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -237,7 +247,8 @@ CREATE TABLE IF NOT EXISTS skill_eval_runs (
     finished_ms  INTEGER,
     basis        TEXT,
     model        TEXT,
-    text_digest  TEXT
+    text_digest  TEXT,
+    trial_meta   TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -249,7 +260,8 @@ CREATE TABLE IF NOT EXISTS skill_trials (
     rounds     INTEGER,
     tokens     INTEGER,
     ms         INTEGER NOT NULL,
-    started_ms INTEGER NOT NULL
+    started_ms INTEGER NOT NULL,
+    skill_load TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trial_usage (
     trial           INTEGER NOT NULL,
@@ -334,6 +346,14 @@ CREATE TABLE IF NOT EXISTS skill_merge_declines (
     members     TEXT NOT NULL,
     declined_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS outside_merges (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    key        TEXT NOT NULL UNIQUE,
+    sources    TEXT NOT NULL,
+    digest     TEXT NOT NULL,
+    state      TEXT NOT NULL DEFAULT 'open',
+    created_ms INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS skill_evals_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -398,6 +418,7 @@ CREATE TABLE IF NOT EXISTS tick_log (
     seen_ms INTEGER NOT NULL,
     outcome TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS tick_log_kind ON tick_log (kind);
 CREATE TABLE IF NOT EXISTS fetch_log (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     at_ms INTEGER NOT NULL,
@@ -443,6 +464,18 @@ CREATE TABLE IF NOT EXISTS notes (
     text       TEXT NOT NULL,
     updated_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS note_marks (
+    name    TEXT PRIMARY KEY,
+    version INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS note_priors (
+    key      TEXT PRIMARY KEY,
+    name     TEXT NOT NULL,
+    text     TEXT,
+    until_ms INTEGER NOT NULL,
+    undone   INTEGER,
+    before   INTEGER
+);
 CREATE TABLE IF NOT EXISTS patches (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     title      TEXT NOT NULL,
@@ -487,6 +520,20 @@ CREATE TABLE IF NOT EXISTS mutant_runs (
     opened_by  TEXT,
     tries      INTEGER NOT NULL DEFAULT 0
 );
+-- Version 35 (ADR `no-change-is-a-pass`): the no-change verdicts.
+CREATE TABLE IF NOT EXISTS verdicts (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    project      TEXT NOT NULL,
+    subject_kind TEXT NOT NULL,
+    subject_id   TEXT NOT NULL,
+    reason       TEXT NOT NULL,
+    evidence     TEXT NOT NULL,
+    head         TEXT NOT NULL,
+    summary      TEXT NOT NULL,
+    run_id       TEXT NOT NULL,
+    at_ms        INTEGER NOT NULL,
+    superseded   INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS mutant_gate_fired (
     project    TEXT PRIMARY KEY,
     fired      INTEGER NOT NULL DEFAULT 0
@@ -529,6 +576,15 @@ CREATE TABLE IF NOT EXISTS script_runs (
     key         TEXT UNIQUE,
     runs        INTEGER NOT NULL DEFAULT 0
 );
+-- The exit codes of each script (issue 341). `script_runs` keeps few rows,
+-- so a code would age out of it. `at_ms` is the start of the newest run
+-- that returned the code.
+CREATE TABLE IF NOT EXISTS script_exits (
+    name  TEXT NOT NULL,
+    code  INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (name, code)
+);
 CREATE TABLE IF NOT EXISTS wakes (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     at_ms      INTEGER NOT NULL,
@@ -540,6 +596,10 @@ CREATE TABLE IF NOT EXISTS wakes (
 CREATE TABLE IF NOT EXISTS wake_chain (
     id        INTEGER PRIMARY KEY CHECK (id = 1),
     last_wake INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS calendar_ids (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    calendar TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS seen_marks (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
@@ -633,7 +693,8 @@ CREATE TABLE IF NOT EXISTS fact_ends (
     ended_by    TEXT NOT NULL,
     at_ms       INTEGER NOT NULL,
     restored_ms INTEGER,
-    attempt     INTEGER
+    attempt     INTEGER,
+    displaced   TEXT
 );
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE UNIQUE INDEX IF NOT EXISTS approvals_notice ON approvals (notice);
@@ -641,6 +702,7 @@ CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
 CREATE INDEX IF NOT EXISTS goals_status ON goals (status, next_check_ms);
 CREATE INDEX IF NOT EXISTS goal_notes_goal ON goal_notes (goal, id);
+CREATE INDEX IF NOT EXISTS note_priors_until ON note_priors (until_ms);
 CREATE INDEX IF NOT EXISTS skill_drafts_status ON skill_drafts (status, name);
 CREATE INDEX IF NOT EXISTS skill_eval_runs_state ON skill_eval_runs (state, id);
 CREATE INDEX IF NOT EXISTS skill_eval_runs_draft ON skill_eval_runs (draft, id);
@@ -662,7 +724,9 @@ CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_trial ON prompt_trial_usage (trial);
 CREATE INDEX IF NOT EXISTS script_drafts_status ON script_drafts (status, name);
-CREATE INDEX IF NOT EXISTS script_runs_name ON script_runs (name, outcome, at_ms);
+-- Version 38 reads the exit codes from `script_exits`, so this index
+-- serves no read.
+DROP INDEX IF EXISTS script_runs_name;
 CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
@@ -670,6 +734,8 @@ CREATE INDEX IF NOT EXISTS tick_calls_at ON tick_calls (at_ms);
 CREATE INDEX IF NOT EXISTS mutant_runs_state ON mutant_runs (state, id);
 CREATE INDEX IF NOT EXISTS mutant_runs_branch ON mutant_runs (project, branch, id);
 CREATE INDEX IF NOT EXISTS mutant_run_starts_at ON mutant_run_starts (started_ms);
+CREATE INDEX IF NOT EXISTS verdicts_run ON verdicts (run_id, project);
+CREATE INDEX IF NOT EXISTS verdicts_project ON verdicts (project, id);
 CREATE INDEX IF NOT EXISTS wakes_status ON wakes (status, at_ms);
 -- Version 29 counts a wake chain by id, so this index serves no read.
 DROP INDEX IF EXISTS wakes_created;
@@ -706,7 +772,7 @@ impl From<rusqlite::Error> for StoreError {
 /// The tables of the stores, in the order an import copies them.
 ///
 /// Some rows change after a copy, such as the one row of `seen_marks` or
-/// of `wake_chain`, and the rows of `kept_news`.
+/// of `wake_chain`, and the rows of `kept_news` and `script_exits`.
 /// Then [`holds_rows`] is false, and the daemon keeps the old file.
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
@@ -719,7 +785,11 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
-const TABLES: [&str; 39] = [
+/// `note_marks` and `note_priors` are not copied. A prior only serves the
+/// undo of a write in the op that runs it (ADR
+/// `a-note-takes-back-its-own-write`), and a move runs before any op. The
+/// version of each moved note starts again at 0.
+const TABLES: &[&str] = &[
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -732,12 +802,14 @@ const TABLES: [&str; 39] = [
     "goal_notes",
     "wakes",
     "wake_chain",
+    "calendar_ids",
     "skill_drafts",
     "skill_eval_runs",
     "skill_trials",
     "skill_evals",
     "skill_records",
     "skill_merge_declines",
+    "outside_merges",
     "skill_vets",
     "vet_queue",
     "task_skills",
@@ -750,6 +822,7 @@ const TABLES: [&str; 39] = [
     "script_drafts",
     "scripts",
     "script_runs",
+    "script_exits",
     "seen_marks",
     "kept_news",
     "camel_replies",
@@ -759,6 +832,7 @@ const TABLES: [&str; 39] = [
     "held_entries",
     "fact_checks",
     "fact_ends",
+    "verdicts",
 ];
 
 /// Where the stores get a connection.
@@ -782,6 +856,12 @@ pub struct SqliteStores {
     source: Source,
     /// The blocks of a new scope. [`SqliteStores::set_limits`] sizes them.
     template: Mutex<Vec<MemoryBlock>>,
+    /// The last keyed settle of the kept news that changed nothing
+    /// ([`SqliteStores::settle_news_keyed`]).
+    news: Mutex<Option<seen::Settled>>,
+    /// The kept news rows of the last read, served again while the rows
+    /// stay the same ([`SqliteStores::kept_news`]).
+    kept: Mutex<Option<seen::Read>>,
 }
 
 impl std::fmt::Debug for SqliteStores {
@@ -830,6 +910,8 @@ impl SqliteStores {
         Ok(Self {
             source: Source::Shared(path),
             template: Mutex::new(MemoryBlock::defaults()),
+            news: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 
@@ -866,6 +948,8 @@ impl SqliteStores {
         Ok(Self {
             source: Source::Held(Mutex::new(conn)),
             template: Mutex::new(MemoryBlock::defaults()),
+            news: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 
@@ -882,12 +966,12 @@ impl SqliteStores {
     /// the copy fails.
     pub fn import(&self, old: &Path) -> Result<bool, StoreError> {
         // A store with rows takes nothing, so it does not open `old`.
-        if !self.connected(|conn| tables_empty(conn, &TABLES))? {
+        if !self.connected(|conn| tables_empty(conn, TABLES))? {
             return Ok(false);
         }
         // The open brings an older file up to the current schema.
         drop(Self::open(old)?);
-        self.connected(|conn| import_tables(conn, old, &TABLES))
+        self.connected(|conn| import_tables(conn, old, TABLES))
     }
 
     /// Whether these stores hold each row of the stores in the file at
@@ -901,7 +985,7 @@ impl SqliteStores {
     pub fn holds(&self, old: &Path) -> Result<bool, StoreError> {
         // The open brings an older file up to the current schema.
         drop(Self::open(old)?);
-        self.connected(|conn| holds_rows(conn, old, &TABLES))
+        self.connected(|conn| holds_rows(conn, old, TABLES))
     }
 
     /// The memory rows of the file: the blocks, the edit keys, the episode
@@ -1460,6 +1544,17 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
     if found < 34 {
         drop_policy_records(conn)?;
     }
+    if found < 38 {
+        // Version 38 (issue 341): the codes that the run log still holds.
+        // The compare skips an outcome that is no code.
+        conn.execute(
+            "INSERT OR IGNORE INTO script_exits (name, code, at_ms) \
+             SELECT name, CAST(substr(outcome, 8) AS INTEGER) AS code, MAX(at_ms) \
+             FROM script_runs WHERE outcome = 'exited ' || CAST(substr(outcome, 8) AS INTEGER) \
+             GROUP BY name, code /* scan: the upgrade reads the run log once */",
+            [],
+        )?;
+    }
     #[cfg(feature = "plans")]
     plans::repair_goals(conn, sql_profile::now_ms())?;
     // A current file takes no write, so a start does not wait for a lock.
@@ -1551,6 +1646,18 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("approvals", "notice", "TEXT"),
     ("approvals", "execution", "TEXT"),
     ("approvals", "truncated", "INTEGER NOT NULL DEFAULT 0"),
+    // Version 35 (ADR `lessons-prove-their-gain`): the null hypothesis
+    // and the `_meta` fields of each arm of a lesson run, as JSON.
+    ("skill_eval_runs", "trial_meta", "TEXT"),
+    // Version 40 (ADR `a-trial-says-whether-it-loaded-the-skill`): whether
+    // a trial loaded the measured skill. An old trial makes no claim.
+    ("skill_trials", "skill_load", "TEXT"),
+    // Version 37 (issue 331): the newer fact that a restore replaces, so
+    // it gets an end of its own after a crash too.
+    ("fact_ends", "displaced", "TEXT"),
+    // Version 39 (ADR `the-owner-undoes-a-step`): the version before each
+    // guarded write, so an undo of two writes of one note reaches both.
+    ("note_priors", "before", "INTEGER"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

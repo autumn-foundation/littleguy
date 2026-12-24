@@ -71,6 +71,17 @@ pub trait FetchLog: Send + Sync + std::fmt::Debug {
     fn fetched(&self, host: &str, thin: Option<&'static str>);
 }
 
+/// Says how far the provider calls of a tool call may reach (ADR
+/// `calls-through-a-grant`).
+///
+/// The daemon knows which runs a person watches, and which tools the owner
+/// named for the other runs.
+#[cfg(any(feature = "api", feature = "google"))]
+pub trait Reaches: Send + Sync + std::fmt::Debug {
+    /// The reach of a call of `tool` in the run `run_id`.
+    fn reach(&self, run_id: &str, tool: &str) -> littleguy_core::grant_reach::Reach;
+}
+
 /// A tool failure that the model reads and can act on. It never retries.
 fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
@@ -82,6 +93,19 @@ fn text_field<'a>(input: &'a serde_json::Value, name: &str) -> Result<&'a str, A
         .get(name)
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| refuse(format!("the input needs a string `{name}`")))
+}
+
+/// The `limit` of `input`, or `default` when it gives none.
+///
+/// # Errors
+///
+/// Returns a `Tool` error when `limit` is not a whole number of at least 1.
+#[cfg(any(feature = "search-notes", feature = "grep-files"))]
+fn limit_or(input: &serde_json::Value, default: usize) -> Result<usize, AgentError> {
+    let default = u32::try_from(default).unwrap_or(u32::MAX);
+    littleguy_core::tool_args::count(input, "limit", default, u32::MAX)
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+        .map_err(refuse)
 }
 
 /// The first `max` characters of `text`, and whether it was longer.
@@ -111,8 +135,7 @@ fn window(text: &str, offset: usize, max: usize) -> (String, bool, usize) {
 fn offset_field(input: &serde_json::Value) -> Result<usize, AgentError> {
     match input.get("offset") {
         None | Some(serde_json::Value::Null) => Ok(0),
-        Some(value) => value
-            .as_u64()
+        Some(value) => littleguy_core::tool_args::whole_u64(value)
             .and_then(|offset| usize::try_from(offset).ok())
             .ok_or_else(|| refuse("`offset` must be a whole number of characters, from 0")),
     }
@@ -139,7 +162,59 @@ fn tls() {
 
 #[cfg(test)]
 mod unit {
+    use std::sync::Arc;
+
+    use autumn_harvest_agent::Tool;
+
     use super::*;
+
+    /// `tool` as the harness takes it.
+    #[cfg(feature = "web")]
+    fn shared(tool: impl Tool) -> Arc<dyn Tool> {
+        Arc::new(tool)
+    }
+
+    /// Each tool of this crate says whether a call that a restart starts
+    /// again may run again (issue #474). A new tool picks a row.
+    #[test]
+    fn each_tool_says_whether_a_repeat_changes_nothing() {
+        let tools: Vec<Arc<dyn Tool>> = file_tools()
+            .into_iter()
+            .chain([
+                #[cfg(feature = "grep-files")]
+                grep_files_tool(),
+                #[cfg(feature = "search-notes")]
+                search_notes_tool(),
+                #[cfg(feature = "web")]
+                shared(SearchTool::new("k")),
+                #[cfg(feature = "web")]
+                shared(FetchTool::new(1_000)),
+            ])
+            .collect();
+        let table: Vec<(&str, bool)> = tools
+            .iter()
+            .map(|tool| (tool.name(), tool.idempotent()))
+            .collect();
+        let want = [
+            ("read_file", true),
+            ("write_file", true),
+            ("list_files", true),
+            ("delete_file", true),
+            #[cfg(feature = "grep-files")]
+            ("grep_files", true),
+            #[cfg(feature = "search-notes")]
+            ("search_notes", true),
+            #[cfg(feature = "web")]
+            ("web_search", true),
+            // A fetch logs its page again.
+            #[cfg(feature = "web")]
+            ("web_fetch", false),
+        ];
+        assert_eq!(table, want);
+        for tool in &tools {
+            assert!(!tool.retriable(), "{} is never retriable", tool.name());
+        }
+    }
 
     #[test]
     fn clip_cuts_on_a_character_boundary() {

@@ -12,12 +12,11 @@
 //! chat had them. An op that adds more messages than the window keeps
 //! loses its start, and then only the answer shows.
 
-use std::path::Path;
-
 use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, ChatMessage, ChatRole, ContentPart};
 use littleguy_core::Config;
 use littleguy_stores::conversations::{self, Agent, PastOp};
+use littleguy_stores::runtime_reads::RuntimeReads;
 
 use crate::protocol::{ConversationEntry, PastCall, PastTurn, Response, Speaker};
 
@@ -37,7 +36,7 @@ pub(super) fn agent(id: &AgentId) -> Agent<'_> {
 /// # Errors
 ///
 /// Returns an error when the file cannot be read.
-pub(super) fn listing(config: &Config, db: &Path, assistant: &AgentId) -> Result<Response> {
+pub(super) fn listing(config: &Config, db: &RuntimeReads, assistant: &AgentId) -> Result<Response> {
     let found = conversations::conversations(db, agent(assistant))?;
     Ok(Response::Conversations {
         entries: found
@@ -55,6 +54,30 @@ pub(super) fn listing(config: &Config, db: &Path, assistant: &AgentId) -> Result
             .collect(),
         keep_days: config.runs.keep_days,
         partial: found.partial,
+        owner: Some(config.owner.as_str().to_owned()),
+    })
+}
+
+/// Whether the conversation that goes on holds a message of the editor
+/// thread `session`. The bridge keys each message by the session id, and a
+/// reopened thread adds a stamp after it, so the prefix finds both.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read.
+#[cfg(feature = "acp-load")]
+pub(super) fn editor_thread(
+    db: &RuntimeReads,
+    assistant: &AgentId,
+    session: &str,
+) -> Result<Response> {
+    let prefix = format!("{}{session}-", littleguy_acp::bridge::MESSAGE_ID_PREFIX);
+    let thread = Agent {
+        key_prefix: &prefix,
+        ..agent(assistant)
+    };
+    Ok(Response::EditorThread {
+        joined: conversations::joined(db, thread)?,
     })
 }
 
@@ -64,16 +87,15 @@ pub(super) fn listing(config: &Config, db: &Path, assistant: &AgentId) -> Result
 ///
 /// Returns an error when the file cannot be read or a snapshot does not
 /// decode.
-pub(super) fn conversation(db: &Path, assistant: &AgentId, id: i64) -> Result<Response> {
+pub(super) fn conversation(db: &RuntimeReads, assistant: &AgentId, id: i64) -> Result<Response> {
     let Some(ops) = conversations::conversation(db, agent(assistant), id)? else {
         return Ok(Response::Error {
             message: format!("no past conversation has the id {id}"),
         });
     };
     let mut turns = Vec::new();
-    let mut failures = None;
     for op in ops {
-        turns.extend(op_turns(&op, &mut failures)?);
+        turns.extend(op_turns(&op)?);
     }
     Ok(Response::Conversation { id, turns })
 }
@@ -88,7 +110,7 @@ pub(super) fn conversation(db: &Path, assistant: &AgentId, id: i64) -> Result<Re
 ///
 /// Returns an error when the file cannot be read.
 #[cfg(feature = "history-find")]
-pub(super) fn find(db: &Path, assistant: &AgentId, words: &str) -> Result<Response> {
+pub(super) fn find(db: &RuntimeReads, assistant: &AgentId, words: &str) -> Result<Response> {
     use littleguy_core::find::{self, Hit, MAX_HITS, MAX_PHRASE_CHARS};
     let Some(phrase) = find::phrase(words) else {
         return Ok(Response::Error {
@@ -125,9 +147,8 @@ pub(super) fn find(db: &Path, assistant: &AgentId, words: &str) -> Result<Respon
     })
 }
 
-/// The turns of one op. `failures` is the failure count of the state
-/// before it, when known.
-fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
+/// The turns of one op.
+pub(super) fn op_turns(op: &PastOp) -> Result<Vec<PastTurn>> {
     // The person wrote the text, not the clock line (ADR 0065).
     let said = crate::clock::unstamped(&op.text).trim();
     let mut turns = vec![PastTurn {
@@ -140,22 +161,27 @@ fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
         return Ok(turns);
     };
     let state: AgentState = serde_json::from_str(after).context("decoding a state snapshot")?;
-    let before = failures.replace(state.failures);
-    let start = state.transcript.iter().rposition(|message| {
-        message.role == ChatRole::User && super::message_text(message) == said
-    });
-    match start {
-        Some(start) => turns.extend(answer_turns(&state.transcript[start + 1..])),
-        // A failed op keeps the state before it, so its message is not in
-        // the transcript, and the failure count grew.
-        None if before.is_some_and(|before| state.failures > before) => turns.push(PastTurn {
+    // A failed op keeps the state before it, so its message is not in the
+    // transcript. An earlier turn can hold the same words.
+    if op
+        .failures_before
+        .is_some_and(|before| state.failures > before)
+    {
+        turns.push(PastTurn {
             from: Speaker::Assistant,
             text: state
                 .last_error
                 .unwrap_or_else(|| String::from("this message failed")),
             calls: Vec::new(),
             failed: true,
-        }),
+        });
+        return Ok(turns);
+    }
+    let start = state.transcript.iter().rposition(|message| {
+        message.role == ChatRole::User && super::message_text(message) == said
+    });
+    match start {
+        Some(start) => turns.extend(answer_turns(&state.transcript[start + 1..])),
         // The window dropped the start of the op. The answer stays.
         None => turns.extend(state.last_answer.map(|text| PastTurn {
             from: Speaker::Assistant,
@@ -208,6 +234,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn answers_keep_literal_daemon_headers() {
+        let clock = "[littleguy clock] example";
+        let context = "[littleguy context] demo\nbody";
+        let turns = answer_turns(&[
+            ChatMessage::text(ChatRole::Assistant, clock),
+            ChatMessage::text(ChatRole::Assistant, context),
+        ]);
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].text, clock);
+        assert_eq!(turns[1].text, context);
+    }
 
     #[test]
     fn a_turn_folds_each_call_with_its_result() {

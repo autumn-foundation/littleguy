@@ -958,12 +958,12 @@ mod tests {
     fn a_long_id_that_is_not_ascii_is_an_error_not_a_panic() {
         // Each "é" is 2 bytes. With a pad of 0 or 1, one cut falls on a
         // character boundary and one falls inside an "é". An id holds only
-        // printable ASCII, so both are errors.
+        // graphic ASCII, so both are errors.
         for pad in 0..2 {
             let long = format!("{}{}", "p".repeat(pad), "é".repeat(200));
             assert!(matches!(
                 agent_message_id("inbox", &long),
-                Err(MappingError::Deserialize(m)) if m.contains("printable ASCII")
+                Err(MappingError::Deserialize(m)) if m.contains("not ASCII")
             ));
         }
     }

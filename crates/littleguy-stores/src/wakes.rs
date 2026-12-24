@@ -77,7 +77,8 @@ fn chain_start(tx: &Transaction<'_>) -> Result<i64, Failure> {
 }
 
 impl SqliteStores {
-    /// Books a wake at `at_ms` for the call `key`. Returns its id.
+    /// Books a wake at `at_ms` for the call `key`. Returns its id. A
+    /// retried call gets the id of its wake back before any check.
     /// The chain counts from the mark that [`Self::mark_person`] writes. A
     /// restart does not change this mark (#131).
     ///
@@ -94,16 +95,9 @@ impl SqliteStores {
         now_ms: i64,
     ) -> Result<i64, AgentError> {
         let about = about.trim();
-        if about.is_empty() {
-            return Err(refuse("say what to look at"));
-        }
-        if at_ms < now_ms.saturating_add(MIN_AHEAD_MS) {
-            return Err(refuse("a wake is at least one minute ahead"));
-        }
-        if at_ms > now_ms.saturating_add(MAX_AHEAD_MS) {
-            return Err(refuse(format!("a wake is at most {MAX_AHEAD} ahead")));
-        }
         self.write(|tx| {
+            // A retried call booked its wake already, so it answers before
+            // the checks: its time can be nearer than a minute by now.
             if let Some(id) = tx
                 .query_row("SELECT id FROM wakes WHERE key = ?1", params![key], |row| {
                     row.get(0)
@@ -111,6 +105,15 @@ impl SqliteStores {
                 .optional()?
             {
                 return Ok(Ok(id));
+            }
+            if about.is_empty() {
+                return Ok(Err(refuse("say what to look at")));
+            }
+            if at_ms < now_ms.saturating_add(MIN_AHEAD_MS) {
+                return Ok(Err(refuse("a wake is at least one minute ahead")));
+            }
+            if at_ms > now_ms.saturating_add(MAX_AHEAD_MS) {
+                return Ok(Err(refuse(format!("a wake is at most {MAX_AHEAD} ahead"))));
             }
             let pending: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM wakes WHERE status = 'pending'",
@@ -242,6 +245,24 @@ impl SqliteStores {
         })
     }
 
+    /// The id and the time of the wake that the call `key` booked, if
+    /// any. A retried call answers with them (issue #474).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn wake_by_key(&self, key: &str) -> Result<Option<(i64, i64)>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, at_ms FROM wakes WHERE key = ?1",
+                    params![key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+    }
+
     /// The pending wakes, the first due first.
     ///
     /// # Errors
@@ -262,6 +283,73 @@ impl SqliteStores {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+
+    /// The cancelled wakes with a time after `after_ms` and no later than
+    /// `until_ms`, the first due first, at most `max`. A calendar that
+    /// holds one of them must drop it (issue #353).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn cancelled_wakes(
+        &self,
+        after_ms: i64,
+        until_ms: i64,
+        max: usize,
+    ) -> Result<Vec<PendingWake>, AgentError> {
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, at_ms, about FROM wakes \
+                 WHERE status = 'cancelled' AND at_ms > ?1 AND at_ms <= ?2 \
+                 ORDER BY at_ms, id LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![after_ms, until_ms, max], |row| {
+                Ok(PendingWake {
+                    id: row.get(0)?,
+                    at_ms: row.get(1)?,
+                    about: row.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The id of the calendar of this store: 32 random hex digits. It
+    /// keeps the events of two daemons apart in one calendar (issue #353).
+    ///
+    /// The first call makes the id, and the store keeps it. The id lives
+    /// beside the wakes, as a new store counts its wakes from 1 again. A
+    /// new id then keeps the new wakes off the old events. The id is not
+    /// made at the open: an import copies into empty tables only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn calendar_id(&self) -> Result<String, AgentError> {
+        if let Some(id) = self.read(|conn| Ok(calendar_id_in(conn)?))? {
+            return Ok(id);
+        }
+        self.write(|tx| {
+            // Another call may make the id first. Then its id stays.
+            tx.execute(
+                "INSERT OR IGNORE INTO calendar_ids (id, calendar) \
+                 VALUES (1, lower(hex(randomblob(16))))",
+                [],
+            )?;
+            Ok(calendar_id_in(tx)?.unwrap_or_default())
+        })
+    }
+}
+
+/// The id of the calendar, from `conn`.
+fn calendar_id_in(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT calendar FROM calendar_ids WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 #[cfg(test)]
@@ -333,11 +421,66 @@ mod tests {
         assert_eq!(stores.pending_wakes().unwrap(), []);
     }
 
+    /// Issue #353: a calendar drops a wake that the assistant cancelled.
+    #[test]
+    fn the_cancelled_wakes_of_a_window_are_listed() {
+        let stores = stores();
+        let mut ids = Vec::new();
+        for (key, at) in [("a", 10), ("b", 20), ("c", 30), ("d", 40)] {
+            ids.push(stores.add_wake(key, at * MINUTE, key, 0).unwrap());
+        }
+        for id in &ids[..3] {
+            assert!(stores.cancel_wake(*id, 0).unwrap());
+        }
+        let listed = |after: i64, until: i64, max| -> Vec<i64> {
+            let wakes = stores
+                .cancelled_wakes(after * MINUTE, until * MINUTE, max)
+                .unwrap();
+            wakes.iter().map(|wake| wake.id).collect()
+        };
+        assert_eq!(listed(0, 60, 9), ids[..3], "a pending wake is not in it");
+        assert_eq!(listed(10, 20, 9), [ids[1]], "after 10 and up to 20");
+        assert_eq!(listed(0, 60, 2), ids[..2]);
+    }
+
+    /// Issue #353: each store has a calendar id of its own, and keeps it.
+    #[test]
+    fn each_store_keeps_a_calendar_id_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let first = SqliteStores::open(&path).unwrap().calendar_id().unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let again = SqliteStores::open(&path).unwrap();
+        assert_eq!(again.calendar_id().unwrap(), first);
+        // The id moves with the wakes into another file.
+        let moved = stores();
+        assert!(moved.import(&path).unwrap());
+        assert_eq!(moved.calendar_id().unwrap(), first);
+        assert!(moved.holds(&path).unwrap());
+        assert_ne!(stores().calendar_id().unwrap(), first);
+    }
+
     #[test]
     fn a_retried_call_books_one_wake() {
         let stores = stores();
         let first = stores.add_wake("k", 5 * MINUTE, "x", 0).unwrap();
         assert_eq!(stores.add_wake("k", 5 * MINUTE, "x", 0).unwrap(), first);
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+    }
+
+    // A restart can start a call again later, when its time is nearer than
+    // a minute (issue #474). The key answers first.
+    #[test]
+    fn a_retried_call_finds_its_wake_after_its_time_draws_near() {
+        let stores = stores();
+        let first = stores.add_wake("k", 5 * MINUTE, "x", 0).unwrap();
+        assert_eq!(
+            stores
+                .add_wake("k", 5 * MINUTE, "x", 4 * MINUTE + 30_000)
+                .unwrap(),
+            first
+        );
         assert_eq!(stores.pending_wakes().unwrap().len(), 1);
     }
 

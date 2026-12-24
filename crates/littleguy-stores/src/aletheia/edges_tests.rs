@@ -488,6 +488,7 @@ async fn each_mirrored_kind_links_its_versions() {
         Mirrored::Goal,
         Mirrored::Skill,
         Mirrored::Script,
+        Mirrored::Tool,
     ] {
         for text in ["first", "second"] {
             let change = NoteChange {
@@ -501,7 +502,7 @@ async fn each_mirrored_kind_links_its_versions() {
         let new = id(&store, label, "text", &format!("second {kind:?}")).await;
         assert_eq!(out(&store, new, REPLACES).await, vec![old], "{kind:?}");
     }
-    assert_eq!(edges(&store).await, 5);
+    assert_eq!(edges(&store).await, 6);
 }
 
 #[tokio::test]

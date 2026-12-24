@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 69] = [
+pub const ALL: [Feature; 76] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -51,6 +51,10 @@ pub const ALL: [Feature; 69] = [
     Feature {
         name: "batch",
         on: cfg!(feature = "batch"),
+    },
+    Feature {
+        name: "tick-model",
+        on: cfg!(feature = "tick-model"),
     },
     Feature {
         name: "web",
@@ -101,6 +105,14 @@ pub const ALL: [Feature; 69] = [
         on: cfg!(feature = "shelf"),
     },
     Feature {
+        name: "reversibility",
+        on: cfg!(feature = "reversibility"),
+    },
+    Feature {
+        name: "sources",
+        on: cfg!(feature = "sources"),
+    },
+    Feature {
         name: "aletheia",
         on: cfg!(feature = "aletheia"),
     },
@@ -121,6 +133,10 @@ pub const ALL: [Feature; 69] = [
         on: cfg!(feature = "explore-copy"),
     },
     Feature {
+        name: "explore-history",
+        on: cfg!(feature = "explore-history"),
+    },
+    Feature {
         name: "refine",
         on: cfg!(feature = "refine"),
     },
@@ -135,6 +151,10 @@ pub const ALL: [Feature; 69] = [
     Feature {
         name: "heartbeat",
         on: cfg!(feature = "heartbeat"),
+    },
+    Feature {
+        name: "heartbeat-chat",
+        on: cfg!(feature = "heartbeat-chat"),
     },
     Feature {
         name: "followups",
@@ -163,6 +183,10 @@ pub const ALL: [Feature; 69] = [
     Feature {
         name: "acp",
         on: cfg!(feature = "acp"),
+    },
+    Feature {
+        name: "acp-load",
+        on: cfg!(feature = "acp-load"),
     },
     Feature {
         name: "disk",
@@ -297,9 +321,27 @@ pub const ALL: [Feature; 69] = [
         on: cfg!(feature = "mutants"),
     },
     Feature {
+        name: "project-sprite",
+        on: cfg!(feature = "project-sprite"),
+    },
+    Feature {
         name: "durability",
         on: cfg!(feature = "durability"),
     },
+];
+
+/// The opt-in features: what `full` adds to `default` in `Cargo.toml`. A
+/// default feature can still turn one on, as `acp` does with `patches`.
+const OPT_IN: [&str; 9] = [
+    "camel",
+    "camel-san-mateo",
+    "google",
+    "api",
+    "patches",
+    "projects",
+    "mutants",
+    "project-sprite",
+    "durability",
 ];
 
 /// Whether this build has the feature `name`.
@@ -314,21 +356,40 @@ pub fn missing(what: &str, feature: &str) -> String {
     format!("{what} needs the `{feature}` feature, and this lg is built without it")
 }
 
+/// The value of `--features` that builds an `lg` for `needs`: each feature
+/// that this build lacks, and each opt-in one that the config uses. A build
+/// drops an opt-in feature that its command does not name, so a command
+/// with only the missing one would break the next section.
+fn build_features(needs: &[(bool, &'static str, &'static str)]) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    for &(used, _, feature) in needs {
+        if used && (!has(feature) || OPT_IN.contains(&feature)) && !names.contains(&feature) {
+            names.push(feature);
+        }
+    }
+    names.join(",")
+}
+
 /// Checks that this build has each feature that `config` needs.
 ///
 /// # Errors
 ///
-/// Returns an error that names each section and its missing feature.
+/// Returns an error that names each section and its missing feature, and
+/// the command that builds them in.
 pub fn check(config: &Config) -> Result<()> {
-    let problems: Vec<String> = needs(config)
-        .into_iter()
+    let needs = needs(config);
+    let problems: Vec<String> = needs
+        .iter()
         .filter(|(used, _, feature)| *used && !has(feature))
         .map(|(_, section, feature)| missing(section, feature))
         .collect();
     if !problems.is_empty() {
         bail!(
-            "{}. Build lg with those features, or remove the sections",
-            problems.join("; ")
+            "{}. Build it in with `cargo install --path crates/littleguy --features {features}`, \
+             or from the repository with `cargo run --bin lg --features {features} -- serve`. \
+             Or remove the section from the config. docs/features.md lists each feature",
+            problems.join("; "),
+            features = build_features(&needs)
         );
     }
     log_switched_off(config);
@@ -363,6 +424,14 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[projects.mutants]",
             "mutants",
         ),
+        (
+            config
+                .projects
+                .as_ref()
+                .is_some_and(littleguy_core::ProjectsConfig::any_sprite),
+            "sprite = true in [[projects.project]]",
+            "project-sprite",
+        ),
         (config.editor.is_some(), "[editor]", "acp"),
         (!config.mcp.is_empty(), "[[mcp.server]]", "mcp"),
         (config.sandbox.is_some(), "[sandbox]", "sandbox"),
@@ -396,8 +465,17 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[model] reviewer_name",
             "auto-approve",
         ),
+        (
+            config.model.tick_name.is_some(),
+            "[model] tick_name",
+            "tick-model",
+        ),
+        (
+            config.model.tick_reasoning.is_some(),
+            "[model] tick_reasoning",
+            "tick-model",
+        ),
         (config.refine.is_some(), "[refine]", "refine"),
-        (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
         (
@@ -411,10 +489,29 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "op-plan",
         ),
         (config.research.is_some(), "[research]", "research"),
+        (
+            config.reversibility.is_some(),
+            "[reversibility]",
+            "reversibility",
+        ),
     ]
     .into_iter()
+    .chain(heartbeat_needs(config))
     .chain(context_needs(config))
     .collect()
+}
+
+/// The parts of `[heartbeat]` that need a feature, as [`needs`] lists them.
+fn heartbeat_needs(config: &Config) -> [(bool, &'static str, &'static str); 2] {
+    let beat = config.heartbeat.as_ref();
+    [
+        (beat.is_some(), "[heartbeat]", "heartbeat"),
+        (
+            beat.is_some_and(|beat| beat.deliver.chat().is_some()),
+            "[heartbeat] deliver",
+            "heartbeat-chat",
+        ),
+    ]
 }
 
 /// The parts of `config` that shape the context or the memory and need a
@@ -565,6 +662,48 @@ mod tests {
     }
 
     #[test]
+    fn the_opt_in_list_is_what_full_adds_to_the_default() {
+        let manifest = include_str!("../Cargo.toml");
+        let full = manifest
+            .lines()
+            .find_map(|line| line.strip_prefix("full = ["))
+            .unwrap();
+        let mut added: Vec<&str> = full
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|name| *name != "default")
+            .collect();
+        added.sort_unstable();
+        let mut listed = OPT_IN.to_vec();
+        listed.sort_unstable();
+        assert_eq!(added, listed);
+    }
+
+    /// Two opt-in sections: whichever one the build lacks, the command
+    /// names both, so the next build does not drop the other.
+    #[test]
+    fn the_command_keeps_each_opt_in_feature_of_the_config() {
+        let config = parse(
+            "owner = \"mark\"\n[[camel.route]]\nid = \"inbox\"\nfrom = \"file:/tmp/in\"\n\
+             [durability]\n[durability.replica]\npath = \"/tmp/replica\"",
+        );
+        assert_eq!(build_features(&needs(&config)), "camel,durability");
+        if has("camel") && has("durability") {
+            check(&config).unwrap();
+        } else {
+            let error = check(&config).unwrap_err().to_string();
+            for part in [
+                "cargo install --path crates/littleguy --features camel,durability`",
+                "cargo run --bin lg --features camel,durability -- serve`",
+                "docs/features.md",
+            ] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn a_config_without_sections_fits_every_build() {
         let config = Config::for_owner(OwnerName::new("mark").unwrap());
         check(&config).unwrap();
@@ -604,7 +743,22 @@ mod tests {
             "[model] reviewer_name",
             "auto-approve",
         ),
+        (
+            "owner = \"mark\"\n[model]\ntick_name = \"vendor/cheap\"",
+            "[model] tick_name",
+            "tick-model",
+        ),
+        (
+            "owner = \"mark\"\n[model]\ntick_reasoning = \"low\"",
+            "[model] tick_reasoning",
+            "tick-model",
+        ),
         ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),
+        (
+            "owner = \"mark\"\n[heartbeat]\ndeliver = \"discord:42\"",
+            "[heartbeat] deliver",
+            "heartbeat-chat",
+        ),
         (
             "owner = \"mark\"\n[skills]\ndir = \"/tmp/skills\"",
             "[skills]",
@@ -664,6 +818,11 @@ mod tests {
             "[gate]",
             "gate",
         ),
+        (
+            "owner = \"mark\"\n[reversibility]\nmode = \"shadow\"",
+            "[reversibility]",
+            "reversibility",
+        ),
     ];
 
     #[test]
@@ -676,6 +835,7 @@ mod tests {
                 let error = result.unwrap_err().to_string();
                 assert!(error.contains(section), "{error}");
                 assert!(error.contains(&format!("`{feature}`")), "{error}");
+                assert!(error.contains(" --features "), "{error}");
             }
         }
     }
@@ -699,6 +859,27 @@ mod tests {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("[projects.mutants]"), "{error}");
             assert!(error.contains("`mutants`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_project_sprite_needs_its_feature() {
+        if !has("projects") {
+            return;
+        }
+        let projects = "owner = \"mark\"\n[san_mateo]\nremote = { url = \"https://z.dev/sm\", \
+                        bearer_env = \"T\" }\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                        provider = \"github\"\n[projects]\n[[projects.project]]\nname = \"app\"\n\
+                        integration = \"github\"\nrepo = \"a/b\"\n";
+        // A project on the Sprite of the agent needs no more.
+        check(&parse(projects)).unwrap();
+        let result = check(&parse(&format!("{projects}sprite = true\n")));
+        if has("project-sprite") {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("sprite = true"), "{error}");
+            assert!(error.contains("`project-sprite`"), "{error}");
         }
     }
 

@@ -54,8 +54,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
         .ok_or_else(|| refuse("`query` must be the words to search by"))?;
     let limit = match &input["limit"] {
         Value::Null => DEFAULT_LIMIT,
-        value => value
-            .as_u64()
+        value => littleguy_core::tool_args::whole_u64(value)
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n > 0)
             .ok_or_else(|| refuse("`limit` must be a whole number from 1"))?,
@@ -81,7 +80,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
     let window = match input["as_of"].as_str().map(str::trim) {
         None => Window::Ever,
         Some(text) if text.eq_ignore_ascii_case("now") => Window::Now,
-        Some(text) => Window::Then(as_of(text)?),
+        Some(text) => Window::Then(time_of("as_of", text, jiff::civil::Time::MAX)?),
     };
     Ok(Recall {
         query: query.to_owned(),
@@ -115,23 +114,33 @@ pub fn scopes(scope: &MemoryScope) -> Recall {
     }
 }
 
-/// The epoch milliseconds of an RFC 3339 time, or of the end of a date.
-fn as_of(text: &str) -> Result<i64, AgentError> {
+/// The epoch milliseconds of `text`: an RFC 3339 time, or a date at the
+/// time `day` in UTC. A date means the whole day, so a caller that asks for
+/// its end gives `Time::MAX`. Such a caller takes `now` too, before it asks
+/// here. An error names the argument `key`.
+///
+/// # Errors
+///
+/// Returns a `Tool` error for text that is not a time and not a date.
+pub fn time_of(key: &str, text: &str, day: jiff::civil::Time) -> Result<i64, AgentError> {
     let text = text.trim();
     if let Ok(at) = text.parse::<jiff::Timestamp>() {
         return Ok(at.as_millisecond());
     }
     if let Ok(date) = text.parse::<jiff::civil::Date>() {
-        // A date means the whole day, so search as of its last moment.
-        let end = jiff::tz::TimeZone::UTC
-            .to_timestamp(date.to_datetime(jiff::civil::Time::MAX))
-            .map_err(|e| refuse(format!("`as_of`: {e}")))?;
-        return Ok(end.as_millisecond());
+        let at = jiff::tz::TimeZone::UTC
+            .to_timestamp(date.to_datetime(day))
+            .map_err(|e| refuse(format!("`{key}`: {e}")))?;
+        return Ok(at.as_millisecond());
     }
-    Err(refuse(
-        "`as_of` must be a time such as 2026-03-01T09:00:00Z, a date such as 2026-03-01, \
-         or now",
-    ))
+    let date = if day == jiff::civil::Time::MAX {
+        "a date such as 2026-03-01, or now"
+    } else {
+        "or a date such as 2026-03-01"
+    };
+    Err(refuse(format!(
+        "`{key}` must be a time such as 2026-03-01T09:00:00Z, {date}"
+    )))
 }
 
 /// The reply for `hits`.
@@ -546,6 +555,13 @@ pub fn hit(found: &Recalled) -> RecallHit {
         name,
         at: text("at"),
         undated: found.undated,
+        quote: text("quote"),
+        support: text("support"),
+        missing: text("missing"),
+        disputed: found
+            .grounding
+            .as_ref()
+            .is_some_and(|grounding| grounding.disputed),
         via: found.via.as_ref().map(|via| crate::protocol::RecallVia {
             entity: via.entity.clone(),
             seed: via.seed.clone(),
@@ -676,6 +692,7 @@ pub fn tool(
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -1246,6 +1263,29 @@ mod tests {
             grounding: None,
             via: None,
         }
+    }
+
+    /// Issue 328: the owner hit carries the grade that the tool row shows.
+    #[test]
+    fn an_owner_hit_carries_the_grade_of_a_finding() {
+        let graded = Recalled {
+            kind: RecallKind::Finding,
+            grounding: Some(littleguy_stores::aletheia::Grounding {
+                quote: Some(String::from("High tide is at noon.")),
+                support: Some(String::from("partial")),
+                missing: Some(String::from("the floods")),
+                disputed: true,
+            }),
+            ..found("The cove floods at noon.", 0.5)
+        };
+        let owner = hit(&graded);
+        assert_eq!(owner.quote.as_deref(), Some("High tide is at noon."));
+        assert_eq!(owner.support.as_deref(), Some("partial"));
+        assert_eq!(owner.missing.as_deref(), Some("the floods"));
+        assert!(owner.disputed);
+        let fact = hit(&found("tea", 0.5));
+        assert_eq!((fact.quote, fact.support, fact.missing), (None, None, None));
+        assert!(!fact.disputed);
     }
 
     /// A hit that the entity graph reached from a fact of the vectors.

@@ -206,8 +206,13 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
             "quiet": beat.quiet.map(|quiet| format!("{}-{}", hhmm(quiet.start), hhmm(quiet.end))),
             "timezone": beat.timezone,
             "research": beat.research,
-            "deliver": match beat.deliver {
+            // The service with no user id, as the brief says only that it
+            // sends to a chat.
+            "deliver": match &beat.deliver {
                 HeartbeatDelivery::Web => "web",
+                HeartbeatDelivery::Chat(user) => {
+                    user.as_str().split_once(':').map_or("chat", |(service, _)| service)
+                }
             },
         })),
         "brief": config.brief.as_ref().map(|brief| json!({
@@ -277,6 +282,8 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
             "reasoning": config.model.reasoning.map(|reasoning| format!("{reasoning:?}").to_lowercase()),
             "council_name": config.model.council_name,
             "reviewer_name": config.model.reviewer_name,
+            "tick_name": config.model.tick_name,
+            "tick_reasoning": config.model.tick_reasoning.map(|reasoning| format!("{reasoning:?}").to_lowercase()),
             "batch": config.model.batches(),
             "batch_wait_minutes": config.model.batch_wait_minutes,
             "prefix_cache_ttl": config.model.prefix_cache_ttl.map(|ttl| match ttl {
@@ -410,6 +417,7 @@ pub fn config_tool(summary: Value) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .shared()
 }
 

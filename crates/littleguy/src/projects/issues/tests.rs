@@ -44,7 +44,11 @@ impl Remote {
 }
 
 impl ProviderApi for Remote {
-    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+    fn send_with(
+        &self,
+        call: ApiCall,
+        _reach: littleguy_core::grant_reach::Reach,
+    ) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
         let (status, body) = self
             .script
             .lock()
@@ -73,6 +77,7 @@ fn rig() -> Rig {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.test/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
@@ -80,6 +85,7 @@ fn rig() -> Rig {
             repo: String::from("acme/app"),
             base: String::from("main"),
             unattended: false,
+            sprite: false,
         }],
     };
     let api = Arc::new(Remote::default());

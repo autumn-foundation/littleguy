@@ -73,6 +73,16 @@ once an hour or less
 `name` (`--model-name`), `reasoning` and `prefix_cache_ttl`. A setting in
 `[model]` wins over its flag and its variable. So each agent of a fleet can
 run its own model ([ADR 0060](docs/adr/0060-the-model-in-the-config.md)).
+
+`tick_name` (`--tick-model-name` or `LG_TICK_MODEL_NAME`) names a cheaper
+model of the same provider for each heartbeat tick, reflection and memory
+pass. A chat, the brief and a booked wake keep the main model. `reasoning`
+sets the main model only, and a tick model with no effort of its own thinks
+as much as its default. A cheap reasoning model can then spend more than
+you meant to save, so set `tick_reasoning` (`--tick-reasoning` or
+`LG_TICK_REASONING`) for it
+([ADR](docs/adr/a-tick-runs-on-a-cheaper-model.md)).
+
 The API key never goes in `lg.toml`. A change applies at the next start of
 `lg serve`:
 
@@ -81,6 +91,8 @@ The API key never goes in `lg.toml`. A change applies at the next start of
 provider = "openrouter"       # offline, claude, openai, openrouter or chatgpt-plan
 name = "vendor/model"
 reasoning = "low"             # openai and openrouter only
+tick_name = "vendor/small"    # heartbeat ticks, reflections and memory passes
+tick_reasoning = "low"        # openai and openrouter only
 ```
 
 ### Use a ChatGPT plan
@@ -114,7 +126,7 @@ cargo install --path crates/littleguy --no-default-features --features discord,c
 ```
 
 A config section of a feature that the build leaves out stops `lg serve`
-at start, and the error names the feature.
+at start, and the error gives the command that builds it in.
 [`docs/features.md`](docs/features.md) lists each feature and the crates
 it adds. CI renders that table from the manifests, so it cannot drift.
 [ADR 0012](docs/adr/0012-feature-flags.md) explains the design.
@@ -493,6 +505,10 @@ got. Set the old model back to roll back a move that has not switched yet
 what it removes, so `recall` no longer finds it now. The history stays, as
 AletheiaDB keeps it immutable.
 
+AletheiaDB 0.5 opens a directory of 0.4 in place, but 0.4 cannot open it
+again. To keep a way back to an older `lg`, stop `lg serve` and copy
+`memory.aletheia` before the upgrade.
+
 `history` under `[memory]` turns on the temporal vector index of AletheiaDB.
 A recall with `as_of` then also finds what a clear removed after that time,
 as far back as the snapshots reach. Each write that changes a vector takes a
@@ -526,39 +542,66 @@ and turns on the `semantic-reasoning` cohort of AletheiaDB.
 ### Explore the memory
 
 `explore` looks at the memory in ways that `recall` and `connect` cannot.
-Each call picks one `view`, and each view runs an engine of AletheiaDB:
+Each call picks one `view`, and most views run an engine of AletheiaDB:
 
 | View | Engine | What it answers |
 |---|---|---|
 | `thread` | Horizon | How far a `topic` reaches through the episodes and facts, and where it turns into something else |
 | `about` | The hybrid query | What the memory holds about one `entity`, as subject, object or mention, best first for an optional `topic` |
 | `duplicates` | The filtered vector search | Which current facts say the same thing twice |
-| `typical` | Archetype | The `core` and the `outliers` of a `topic` |
+| `typical` | Archetype | The `core` of a `topic`, and the `outliers` that stand apart |
 | `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
+| `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning, so a fact may have left the memory by mistake |
 | `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |
+| `related` | Prophet, on a copy of the entity graph | The entities that share neighbours with one `entity` but no fact with it, with the facts that bridge them |
+| `unlinked` | Wormhole, on an indexed copy | Pairs of facts and episodes close in meaning that no entity or run ties together |
+| `drift` | Kairos, Aura and Thermos, on a copy that rebuilds a history | How what the memory held about a `topic` moved over time, with the facts that came in at each jump |
+| `changes` | None: it compares what the store recorded | What came, went and changed in the memory between `since` and `until`, with the old words beside the new. The last 7 days by default |
 
 ```text
 explore {"view": "thread", "topic": "the trip to Lisbon"}
 explore {"view": "about", "entity": "zerg", "topic": "deploys"}
 explore {"view": "duplicates"}
+explore {"view": "audit"}
 explore {"view": "themes", "count": 5}
+explore {"view": "related", "entity": "zerg"}
+explore {"view": "unlinked", "threshold": 0.8}
+explore {"view": "drift", "topic": "the garden", "buckets": 4}
+explore {"view": "changes", "since": "2026-12-01"}
 ```
 
-It only reads, and it shows current entries of your own memory only. A
+It only reads, and it shows current entries of your own memory only; an
+`audit` flag also shows the entry that ended, and `changes` shows what
+left. A row of `duplicates` or
+`audit` can carry a `suggest`: the input of one `memory` call that fixes
+it. The assistant sends it with the `memory` tool, so the held writes
+apply to it as to any edit. A
 search that runs inside the index filters by kind, scope and end, so an
 ended version or another kind never takes a place. The `explore` feature holds it, on by
-default. It needs `aletheia` and turns on the `semantic-search` and
-`semantic-characterization` cohorts. The `about` view needs
-`entity-graph`. [ADR: explore the memory](docs/adr/explore-the-memory.md)
-explains which engines fit.
+default. It needs `aletheia` and turns on the `semantic-search`,
+`semantic-characterization` and `semantic-diagnostics` cohorts. The
+`about` view needs `entity-graph`.
+[ADR: explore the memory](docs/adr/explore-the-memory.md) explains which
+engines fit, and [ADR: audit the ends](docs/adr/audit-the-ends.md) the
+`audit` view.
 
 Some engines read every node of their database, ended versions and every
 kind included. They run on a copy: a throwaway AletheiaDB that holds only
 the nodes that the view asks for, and that goes away when the call ends. A copy holds at most the cap of its
 view, and past the cap the call is refused whole. The `explore-copy`
-feature holds these views, on by default.
+feature holds these views, on by default. `related` and `unlinked` also
+need `entity-graph`, and `explore-history` holds `drift`, whose centres count
+ended facts too, though no ended fact shows as a row, and `changes`,
+which needs no copy. Facts from outside text never count in `drift` or
+`related`. The other views show them with `"outside": true`.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
-explains the copy and the views that come next.
+explains the copy and the views that come next,
+[ADR: related through shared entities](docs/adr/related-through-shared-entities.md)
+the `related` view, [ADR: unlinked memories](docs/adr/unlinked-memories.md)
+the `unlinked` view, [ADR: drift of a topic](docs/adr/drift-of-a-topic.md)
+the `drift` view, and
+[ADR: changes between two times](docs/adr/changes-between-two-times.md)
+the `changes` view.
 
 ## Morning brief
 
@@ -617,7 +660,8 @@ tools = []                      # more tools, such as "fleet__fleet_chat"
   Seal the key as `LG_BRAVE_API_KEY` (see [House keys](#house-keys)), or
   set it in the environment; without it there is no search tool.
 - The workspace keeps its files in `workspace/`, next to `lg.db`, and they
-  survive a restart. A path stays inside the workspace. `search_notes`
+  survive a restart. With `LG_SAN_MATEO_KEY` they are encrypted on disk
+  (see [House keys](#house-keys)). A path stays inside the workspace. `search_notes`
   finds the files that hold some words, so littleguy can find a file
   whose path it forgot. It reads no note: `read_note` with a query
   searches those. It only reads, so a heartbeat may use it. It comes
@@ -681,7 +725,7 @@ and tells you only what you should know. It can book at most 10 wakes after
 your last message. The count does not start again after a restart, and a
 cancelled wake does not count. The
 `wakes` view of `run_log` shows each time it woke on its own (heartbeats,
-briefs, reflections and booked wakes) and how it went: the tools it called and the start of its answer;
+briefs, reflections and booked wakes) and how it went: the tools it called, the calls that it was refused and the start of its answer;
 [ADR 0025](docs/adr/0025-the-tick-log.md) and [ADR 0028](docs/adr/0028-the-tick-log-says-what-a-tick-did.md). [ADR 0023](docs/adr/0023-wakes-that-the-assistant-books.md)
 explains the design. Booked wakes come with the `followups` feature, which
 is on by default.
@@ -737,6 +781,12 @@ of a waiting draft revises it, and a name close to another one, such as
 `read-a-web-page` next to `read-a-page`, is refused unless littleguy says
 that the two differ. Skills reach the
 assistant through the refine overlay, so they need a `[refine]` section.
+Without one, no skill loads and littleguy drafts none, and the log of
+`lg serve` says so when the folder holds a skill.
+With `[skills] mode = "metaskill"`, task skills need no `[refine]` section:
+each one goes into its own turn. `lg skills metaskill` and the Skills tab
+then show the metaskill, its edits and its task skills, and the listing
+says that no kept skill loads.
 [ADR 0024](docs/adr/0024-skills.md) explains the design. Skills come with
 the `skills` feature, which is on by default and needs `refine`.
 
@@ -777,7 +827,7 @@ every_minutes = 60              # the default
 quiet = "22:00-08:00"           # no ticks in these hours; optional
 timezone = "America/Chicago"    # of `quiet`; the default is the memory time zone
 research = true                 # research open ideas when no goal is due
-deliver = "web"                 # where news goes: the web chat, for now
+deliver = "web"                 # the default; or "discord:<id>" or "slack:<id>" for a direct message too
 # prompt = "..."                # the instruction of each tick
 ```
 
@@ -795,9 +845,9 @@ tick cannot act outside or write anything that people see, save a tool
 that you name in `[permissions] tools`. A coordinator can then ask its
 children how the work goes on each heartbeat, and a heartbeat can post to
 the board. A mail or another send still waits for you. There is no cap
-unless you set one in `[permissions.caps]`. The old keys
-`[tools] tick_writes`, `[tools.tick_calls]` and a project's `ticks` still
-load, with a note at start. When it has news, the answer waits in the web chat, labelled
+unless you set one in `[permissions.caps]`.
+The old keys `[tools] tick_writes`, `[tools.tick_calls]` and a project's
+`ticks` still load, with a note at start. When it has news, the answer waits in the web chat, labelled
 "littleguy, on its own". Each page then shows a badge on **Chat**, and
 the tab title gets a `(n)` prefix
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the
@@ -807,6 +857,14 @@ the timer has a key that names what it sets, so a second arm at the same
 wake is never dropped quietly. A reflection runs only while its pass is
 pending, so one pass costs one reflection at most
 ([ADR 0045](docs/adr/0045-a-wake-key-names-what-the-arm-sets.md)).
+
+With `deliver = "discord:123456789012345678"` or `"slack:U012AB3CD"`, the
+news also comes to you as a direct message, once, and the web chat keeps
+it. A tick with nothing to say sends nothing, and so does a tick that
+fails. A reload applies a change. A brief and a heartbeat can write to the
+same user: each tick sends one message
+([ADR](docs/adr/heartbeat-news-reaches-a-chat.md)). A build without the
+`heartbeat-chat` feature refuses a chat user here.
 
 The heartbeat comes with the `heartbeat` feature, which is on by default
 and needs `plans`. A build without it refuses a `[heartbeat]` section at
@@ -1136,6 +1194,12 @@ sandbox at the next start. A reload keeps the toolchain of the start,
 and names `sandbox.toolchains` as a part that waits.
 [ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
 
+The sandbox gets the `rustup default` of the host, not the toolchain that
+a project names in its `rust-toolchain.toml`. `lg serve` logs a warning at
+start for a `read_only` project that names another one. To build with it,
+make it the default (`rustup default 1.99.1`) and restart `lg serve`, or
+name it with the long form below.
+
 The long form names each path itself. With `files = "private"`,
 `read_only` mounts host folders in the new root of each call. `path` puts
 folders before the `PATH` of each call, and `[sandbox.env]` gives each
@@ -1163,7 +1227,10 @@ RUSTFLAGS = "-Clinker-features=-lld"
 ```
 
 The code then runs `cargo build --offline --locked --manifest-path
-/home/sprite/src/myproject/Cargo.toml --target-dir target`. The new root
+/home/sprite/src/myproject/Cargo.toml --target-dir target`. A read-only
+project needs its `Cargo.lock`: with none, cargo tries to write one and
+fails, with `Read-only file system (os error 30)` when `--locked` is off.
+Run `cargo generate-lockfile` in the project on the host first. The new root
 has no `/proc`, so three parts of the toolchain need help:
 
 - The rustup proxies in `~/.cargo/bin` do not start. `path` names the
@@ -1287,6 +1354,11 @@ lg run "summarize the files in this folder"
 echo "fix the failing test" | lg run -    # `-` reads the task from stdin
 ```
 
+A task is one message, and one message holds at most 256 KiB, counted as
+JSON, where a line break takes two bytes. The lines that `lg` puts over
+the task, such as the time, count too. A longer task fails and says so.
+Put the long part in a file, and name the file in the task.
+
 It reads the config as `lg serve` does (`--config`, `LG_CONFIG_TOML` or
 the default file) and takes the same model flags: `--model`,
 `--model-name`, `--base-url`, `--reasoning` and the rest. When the
@@ -1313,7 +1385,10 @@ the op, as the first tick of
   `--message-id` on it runs nothing again. A run of an earlier version
   does not count: its key had no `cli-id-` prefix. `LG_DB` does not
   apply: only `--db` names a database, so a task never lands in the
-  conversation of `lg serve` by accident.
+  conversation of `lg serve` by accident. An op is durable, so a task
+  that `--timeout` or a signal cut in a model call is not lost on a kept
+  `--db`: the next task there finishes it first. That takes time, which
+  counts toward the `--timeout` of the next task, and tokens.
 - **Flags of its own.** `--message-id` names the task, and the session of
   its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
   tool rounds and wins over `max_steps` of the config.
@@ -1330,11 +1405,12 @@ the op, as the first tick of
   and the time.
 - **Exit status.** `0` when the op completed with an answer. `1` when it
   did not: no answer, an error of the model, an early stop such as
-  `--max-steps` (the part of the answer still goes to stdout), a call that
+  `--max-steps` (the part of the answer still goes to stdout: the last
+  text that the model wrote beside a tool round that ran, if any), a call that
   waits for an approval (`lg run` cannot approve one), `--timeout`, or an
   answer that cannot be written to stdout. `2` when the task could not
-  start, such as a bad config, a missing key or a database that another
-  `lg` holds. `SIGINT`, `SIGTERM` and `SIGHUP` stop the task as
+  start, such as a bad config, a missing key, a task too long for one
+  message or a database that another `lg` holds. `SIGINT`, `SIGTERM` and `SIGHUP` stop the task as
   `--timeout` does, and the status is 128 and the number of the signal,
   such as `143` for `SIGTERM`.
 - **Processes.** Before it exits, `lg run` kills each process that it
@@ -1352,6 +1428,10 @@ the op, as the first tick of
   or `[council]`, rather than ignore it. The Discord and Slack tokens in
   the environment are not read. A heartbeat, a brief and the nightly
   memory pass act on ticks, so they never run in a task.
+- **The memory.** Before the op, `lg run` links the entities and fills the
+  vectors that wait in the memory, such as after a move from `memory.db`.
+  It waits at most five seconds for that. A longer pass goes on beside the
+  op, and the next run on the same `--db` does the rest.
 - **Retries.** The engine retries a model call that fails with a rate
   limit, an outage or a timeout. `lg run` waits out the backoff and
   drives the op on, so a task does not end on one bad answer.
@@ -1391,7 +1471,8 @@ files = false                      # the files are in /app: run_code reads and w
 
 The command line, as the manifest of the Harness Leaderboard would run it,
 with the key of the meter in `OPENAI_API_KEY`. The task comes on stdin,
-because Linux caps one argument at 128 KiB:
+because Linux caps one argument at 128 KiB. On stdin, the 256 KiB of one
+message is the cap:
 
 ```sh
 lg run --config /installed-agent/lg.toml \
@@ -1435,6 +1516,13 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   request open, so another channel can still decide it.
 - **Commands.** `/new`, `/approvals`, `/ahead`, `/lately`, `/spend` and
   `/recall` run as `lg` runs them, and answer with the same text.
+- **Restarts.** After Zed or `lg serve` restarts, the last thread reopens
+  with its last 200 turns, and your next message goes on in it. A longer
+  thread first says how many older turns stay in `lg history`. That needs the
+  thread to be in the conversation that goes on now. A thread that a
+  `/new` left behind, or one where you typed nothing since the `/new`,
+  does not reopen. Start a new thread then: it goes on with the current
+  conversation. The older turns stay in `lg history`.
 - **Cancel.** A cancel ends the prompt in the editor at once, and the
   bridge sends `editor_stop`. An editor call that waits ends, the op
   runs no more tools, and a call of the op that waits for an approval
@@ -1453,8 +1541,9 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each
   mode. No answer in 4 minutes counts as a refusal. The bridge stops a
-  command 8 minutes after the assistant asks for it. It is off by
-  default, and an editor that offers no terminal never gets one.
+  command 8 minutes after the assistant asks for it, or earlier when the
+  assistant gives up on the call. It is off by default, and an editor
+  that offers no terminal never gets one.
 - **Modes.** In `Ask` mode, the default, each edit shows its diff and
   waits for your permission in the editor. No answer in 4 minutes counts
   as a refusal. In `Edit` mode, edits go at once, and the editor still
@@ -1611,6 +1700,13 @@ same name replaces the built-in one:
 catalog = "/etc/littleguy/providers.yaml"
 ```
 
+A relative path starts at the folder of `lg.toml`, and `~` is your home
+folder.
+
+A catalog can also be TOML. Give the file a `.toml` name, such as
+`providers.toml`. It has one table for each provider, with the same keys, so
+the `proxy:` of `widgets` becomes `[widgets.proxy]`.
+
 The catalog decides where a token can go, so only you write it.
 
 A provider that takes an API key, such as `openai` or `airtable-pat`,
@@ -1649,16 +1745,27 @@ scopes = [
 [google]
 integration = "google"   # the key of the integration above
 mail = true              # mail_search, mail_read, mail_draft, mail_send
-calendar = true          # calendar_events, calendar_create
+calendar = true          # calendar_events, calendar_create, calendar_invite
 ```
 
-Run `lg connect google` once to connect the account.
+Run `lg connect google` once to connect the account. You can also wait
+until a tool needs it: the call then [waits for the
+connect](#a-call-waits-for-a-connect).
 
-Each send waits for a person, and so does each event that invites someone.
+Each send waits for a person, and so does each `calendar_invite`.
+`calendar_create` adds an event with no guests, and `mail_draft` and
+`calendar_create` can take back their own write
+([ADR](docs/adr/a-draft-and-an-event-take-back-their-own-write.md)).
 The approver sees the addresses, the subject and the whole body before
 anything goes out. Mail and events count as untrusted input and private
 data, so after a read the Rule of Two also holds each draft. Tokens stay in
 San Mateo, and no tool sees one.
+
+Each call goes through a San Mateo grant of lg. A run that you do not watch,
+such as a heartbeat, gets a grant that only reads, so San Mateo refuses its
+write. A tool that you name in `[permissions] tools` keeps its write. One
+that always asks, such as `api_send`, still waits for you
+([ADR](docs/adr/calls-through-a-grant.md)).
 [ADR 0010](docs/adr/0010-mail-and-calendar.md) explains the design.
 
 ## Any API
@@ -1692,6 +1799,40 @@ URL of the provider in its catalog and adds the token, so no tool sees a
 token and no call can carry one elsewhere.
 [ADR 0031](docs/adr/0031-api-calls-through-san-mateo.md) explains the
 design.
+
+San Mateo can also run elsewhere, such as in zerg. Then lg keeps no
+connection, and each call takes the grant token of the remote:
+
+```toml
+[san_mateo]
+remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
+```
+
+A call goes to `<url>/grant/proxy/<integration>/<path>`. With no connection,
+the call waits, and the notice and `lg connect` give the link of the remote.
+The older `bearer_env`, the MCP token of zerg with a URL that ends in `/sm`,
+works for one release more.
+
+### A call waits for a connect
+
+When a chat needs an account that you have not connected, the call waits
+and the assistant tells you which one. This holds for the API tools and
+for mail and calendar.
+
+```sh
+lg approvals              # what waits, and the account that it needs
+lg connect github         # connect it, and the call goes on by itself
+lg deny 3                 # or go on without it: the model reads why
+```
+
+You do not run `lg approve`. With no connection, it only makes the call
+ask again, and after three retries the call ends. With an `approver`, the
+chat notice carries a fresh connect link and the buttons **Connected** and
+**Skip**. While the call waits, the assistant takes no new message. After
+`[approvals] timeout_secs`, the wait ends and the model reads that no
+answer came. A heartbeat or a follow-up never waits: its call fails, and
+the model reads which account to connect.
+[ADR](docs/adr/a-call-waits-for-a-connect.md) explains the design.
 
 ## Patches that littleguy proposes
 
@@ -1779,15 +1920,16 @@ repository integration, and list the repositories on its role.
 
 ```toml
 [san_mateo]
-remote = { url = "https://zerg.example/sm", bearer_env = "ZERG_MCP_TOKEN" }
+remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
 
 [[san_mateo.integration]]
 key = "github"
 provider = "github"
 
 [projects]
+git_url = "https://zerg.example/git"
+git_token_env = "ZERG_MCP_TOKEN"           # the git proxy takes no grant token
 # dir = "projects"                         # next to lg.toml; ~ works as in [skills]
-# git_url = "https://zerg.example/git"     # from the remote, by default
 # tools = "typed"                          # "shell" waits for run_code in a project
 
 [[projects.project]]
@@ -1796,6 +1938,7 @@ integration = "github"
 repo = "acme/app"
 # base = "main"
 # unattended = false   # true lets a heartbeat code here, builds included
+# sprite = false       # zerg writes true when the project has a project Sprite
 ```
 
 The tools: `project_status`, `project_sync` (clone or fetch, then move a
@@ -1824,11 +1967,24 @@ approval and no cap (ADR `one-permission-model`). On the `host` backend
 that code runs as `lg`, with no isolation. `run_code` in an isolated
 checkout waits for the next engine release (ADR `coding-in-a-project`).
 
-`tools = "shell"` will hide `project_read` and `project_edit` and leave
+With `sprite = true` (feature `project-sprite`), the work tree of the
+project lives on a project Sprite of its own, which zerg makes and holds
+([ADR](docs/adr/a-project-runs-on-its-own-sprite.md)). It holds no key,
+no store and no token, and its network reaches the package registries
+only. lg keeps only the git folder of the project and every check:
+`project_sync` sends a git bundle, `project_read` and `project_edit` go
+through zerg, and `project_status` and `propose_branch` build the tree
+from the files that changed there. `run_code` with `project` runs on the
+project Sprite with no approval wait; a colleague's ask still waits for
+you. `project_checkpoint`, `project_checkpoints` and `project_restore`
+checkpoint it. `project_drop` removes only the git folder: the project
+Sprite stays until you remove it on the Projects page of zerg.
+
+`tools = "shell"` hides `project_read` and `project_edit` and leaves
 `run_code` in the checkout. A strong model can do better with fewer,
 larger calls, and a weak one much worse, so `typed` stays the default.
-The config refuses `shell` until `run_code` runs in a project
-(autumn-harvest issue #2952).
+`run_code` reaches a checkout only on a project Sprite, so `shell` needs
+`sprite = true` on each project. The config refuses it otherwise.
 
 `cargo xtask harness-ablation` measures such a choice on your model. It
 runs the base config and one variant per `--set`, such as
@@ -1839,7 +1995,9 @@ over the keys. Each config reaches `lg run` as `LG_CONFIG_TOML`, so the
 Harbor agent must pass that variable through. You pay for the runs: it
 needs a model key, prints the estimate from `--price-in` and
 `--price-out`, and runs only with `--yes`. `--from <jobs>` makes the
-tables again from an earlier run. CI never runs it.
+tables again from an earlier run. It finds the job of each `--set` by its
+saved config, in any order, and refuses a `--set` or a base config that
+the run does not hold. CI never runs it.
 
 ## Web pages
 
@@ -1861,7 +2019,7 @@ opens each one read only, with its tool calls folded away. A message that
 ([ADR](docs/adr/a-named-message-is-a-turn.md)). A Slack or
 Discord message is not in it. Past conversations stay as long as the runs
 that hold them, `[runs] keep_days`, and the page says so. `lg history`
-lists them too, and `lg history <id>` prints one
+lists them too, under the name of the owner, and `lg history <id>` prints one
 ([ADR 0039](docs/adr/0039-past-conversations.md)). The find box of the
 page and `lg history --find WORDS` find a phrase in the turns that you
 wrote. Letters match in either case, and the phrase also matches inside a
@@ -1879,8 +2037,8 @@ own, earlier"
 the browser to notify you while the tab is hidden
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the
-calls that wait for approval, who can talk to the assistant, the refine
-overlays and the OAuth connections. An Approve or Deny button answers at
+calls that wait for an approval or a connect, who can talk to the
+assistant, the refine overlays and the OAuth connections. An Approve or Deny button answers at
 once: the run goes on behind it, and its answer shows in the section when
 the next model turn ends. It links to the SQL page, `/sql`: the time of
 each statement and store call, the slow ones and the query plans. A
@@ -1944,6 +2102,8 @@ refine overlays and the OAuth connections live in a tenant database,
 beside it. Both ship their WAL to a replica, and come back on a new disk:
 
 ```toml
+owner = "mark"             # required here: the owner names the tenant files
+
 [durability]
 root = "/data/fleet"       # the default is `fleet` next to the database
 restore_missing = true     # a new volume restores the files from the replica
@@ -1989,6 +2149,8 @@ zerg control plane before it opens a file, and each file ships under the
 epoch of the claim:
 
 ```toml
+owner = "mark"                  # as above
+
 [durability.replica]
 path = "/mnt/replica"           # as above
 
@@ -2144,7 +2306,8 @@ too long". A model also refuses a request over its own window. lg then
 ends the op with `window_full` in its reason. So the request cap follows
 the window of the model: three bytes for each token. At start, lg reads
 the window from the model list of OpenRouter, for provider `openrouter`,
-or from its own table. It keeps the list in the data folder for a day.
+or from its own table. With `--base-url`, lg asks that server for the list
+first, and OpenRouter when that server has none. It keeps the list in the data folder for a day.
 `max_request_bytes` wins over it. `config_summary` shows the cap, the
 window and where the window came from. A model that neither knows gets one
 million tokens, so the engine cap of 2 MiB applies. Set
@@ -2239,7 +2402,7 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | none | `DISCORD_BOT_TOKEN` | unset: no Discord |
 | none | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | unset: no Slack |
 | none | `SLACK_SIGNING_SECRET` | unset: Slack over Socket Mode, if at all |
-| none | `LG_SAN_MATEO_KEY` | required with `[san_mateo]` or a `house-keys.json` |
+| none | `LG_SAN_MATEO_KEY` | required with a local `[san_mateo]` or a `house-keys.json`. It also encrypts the workspace |
 | none | `LG_SAN_MATEO_KEY_ID`, `LG_SAN_MATEO_KEY_RETIRED` | `k1`, unset: only for a rotation |
 | none | `LG_HOOK_TOKEN` | required with `[hooks]` |
 | none | `LG_REPLICA_ACCESS_KEY_ID`, `LG_REPLICA_SECRET_ACCESS_KEY` | required with `[durability.replica.s3]` |
@@ -2276,6 +2439,17 @@ setup with no file works as before. A value never comes from an argument.
 `lg serve` reads the file at start, so a change applies at the next start.
 A sealed key that does not open stops the start and names the key.
 
+The ring also encrypts the workspace. The first start with
+`LG_SAN_MATEO_KEY` makes a data key and seals it in `house-keys.json` as
+`workspace-key`. Each new snapshot in `workspace/` is then encrypted, and
+an older plain one is encrypted when a file tool first reads it. So keep
+`house-keys.json` and `workspace/` together in a backup: without the key,
+the files are lost. `lg keys remove workspace-key` refuses while
+`workspace/` exists or an `lg` runs. An `lg` from before this change cannot read an
+encrypted workspace. With no `LG_SAN_MATEO_KEY`, the snapshots stay plain
+and the log says so
+([ADR](docs/adr/the-workspace-is-encrypted-at-rest.md)).
+
 To rotate the ring, keep the old key as retired under its id, set a new
 key with a new id, and seal each key again:
 
@@ -2302,6 +2476,9 @@ lg reload
 # at the next start of `lg serve`: ui
 ```
 
+When the file still sets a retired key, it also prints what to write
+instead.
+
 A new camel route starts, and a removed one stops. The chat allow lists,
 the memory and brief schedules, the approvals, the flow rules, the
 `[permissions]` grants and the
@@ -2318,6 +2495,23 @@ after a start, and after each reload that applies a section, the daemon
 tells the engine to read the profile again (`Control::ReloadProfile`).
 The next message uses the new profile. A paused assistant stays paused
 (ADR 0035).
+
+A larger `window` does not bring older messages back. The engine keeps
+only the messages of the old window, so the conversation grows to the new
+size from there. `lg history` still shows the older turns that you wrote.
+
+A message that waits for your decision finishes on the old profile. After
+a reload in that wait, `lg reload` names each section that the message
+does not see:
+
+```sh
+lg reload
+# applied: system
+# from the next message: system. Request #3 waits for you, and its message finishes with the old values
+```
+
+`user`, `window`, `mask_tool_results_over` and `steady_window` reach each
+next model call, also in that message.
 [ADR 0018](docs/adr/0018-reload-the-config.md) explains the design.
 
 ## Who can talk to it
@@ -2325,6 +2519,17 @@ The next message uses the new profile. A paused assistant stays paused
 The socket has mode 0600. The daemon also reads the peer credentials of each
 connection. Only the user who runs the daemon reaches the assistant from the
 socket, and only that user may pair, list or unpair.
+
+The files keep the same rule. A data folder that `lg serve` makes has mode
+0700. The databases (`lg.db`, `memory.db`, `san-mateo.db`, each with its
+`-wal` and `-shm`) have mode 0600, and the memory folder `memory.aletheia`
+has mode 0700. With [durability](#durability), so do the tenant database,
+the runtime and the memory in the root, and
+`<prefix>/tenants/<owner>` in a folder replica has mode 0700. The raw
+turns of Claude, `claude-turns`, have mode 0700 too. A start takes these
+modes back from a file that an older daemon left open to other users. A folder that the owner made keeps its
+mode, so keep `workspace/` and other files of yours there private
+yourself.
 
 A request is one JSON line of at most 64 KiB (65536 bytes), with its
 newline. The daemon refuses a longer line with an `error`, and closes the
@@ -2336,8 +2541,11 @@ a longer text, such as a log, put it in a file in `workspace/`, next to
 
 A `reply` on the socket carries the `usage` of its op: the model calls that
 its drive recorded in the cost ledger, their tokens, the cost of the priced
-calls in millionths of a dollar, and the count of unpriced calls. A program
-that drives the assistant over the socket can cap its spend with it. A
+calls in millionths of a dollar, and the count of unpriced calls. A Claude
+call is priced from the rate table of littleguy, and an OpenRouter call from
+the `usage.cost` that OpenRouter reports. A call to OpenAI or a local server
+has no price. A program that drives the assistant over the socket can cap
+its spend with it. A
 `duplicate` ran nothing, so it has no usage. A reply after an approval spans
 two drives, so it leaves the usage out.
 

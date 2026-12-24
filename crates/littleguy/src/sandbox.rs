@@ -43,7 +43,6 @@ use autumn_harvest::sandbox::{
     NetworkPolicy, SandboxBackend as Backend, SandboxLimits as EngineLimits, SandboxPolicy,
     SandboxRuntime,
 };
-use autumn_harvest_agent::AgentHarness;
 #[cfg(feature = "sandbox")]
 use autumn_harvest_agent::sandbox::SandboxTool;
 #[cfg(feature = "sandbox")]
@@ -109,6 +108,63 @@ pub fn is_code(name: &str) -> bool {
     name == TOOL || name == JOB_TOOL
 }
 
+/// Why the call of the code tool `name` with `input` cannot run, when it
+/// has no `runtime` or no `code`. `None` for a whole call.
+///
+/// A turn cut at the output cap or at the context window can leave a call
+/// with no input. A model then tends to send the same empty call again,
+/// and a plain parse error does not stop it. So the text names what the
+/// call needs, the likely cause and what to send instead. `tool` gives the
+/// runtimes, from its input schema.
+///
+/// The engine tool runs a call with no `code` as an empty program and
+/// reports a success. The policy asks this before the approval gate, so no
+/// person gets a card for a call that has nothing to run (issue #463).
+#[must_use]
+pub fn empty_call(
+    name: &str,
+    input: &serde_json::Value,
+    tool: Option<&dyn autumn_harvest_agent::Tool>,
+) -> Option<String> {
+    let given = |key: &str| {
+        input
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
+    let missing = match (given("runtime"), given("code")) {
+        (true, true) => return None,
+        (false, false) => "`runtime` and `code`",
+        (false, true) => "`runtime`",
+        (true, false) => "`code`",
+    };
+    let runtimes = tool
+        .map(|tool| tool.input_schema()["properties"]["runtime"]["enum"].take())
+        .and_then(|names| {
+            let names: Vec<&str> = names
+                .as_array()?
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect();
+            (!names.is_empty()).then(|| format!(", one of {}", names.join(", ")))
+        })
+        .unwrap_or_default();
+    // A tool that mounts the workspace starts each call clean, so a file of
+    // an earlier call is not there. The other tools keep a work folder.
+    let parts = if tool.is_some_and(|tool| !tool.uses_workspace()) {
+        " Or write a long program in parts: each short call appends one part to a file in \
+         the work folder, and a last call runs the file."
+    } else {
+        ""
+    };
+    Some(format!(
+        "{name} got no {missing}, so nothing ran. Each call needs `runtime`{runtimes}, and \
+         `code`, the program to run. A call with no input usually means that a limit cut \
+         the turn while it wrote the code. Do not send this call again as it is. Send a \
+         shorter program.{parts}"
+    ))
+}
+
 /// The reason that a `run_code` call waits, for the approver.
 pub const ASK_REASON: &str = "the assistant wants to run code";
 
@@ -165,36 +221,35 @@ pub fn host_dir(config: Option<&SandboxConfig>) -> Option<PathBuf> {
     }
 }
 
-/// Gives `harness` the `run_code` tool on `runtime`, if any. With `host`,
-/// the work folder of the `host` backend, the tool says what the host does
-/// and returns each stream whole ([`host_code::HostCode`]).
+/// The `run_code` tool on `runtime`, if any. With `host`, the work folder
+/// of the `host` backend, it is [`host_code::HostCode`].
 #[cfg(feature = "sandbox")]
 #[must_use]
-pub fn give(harness: AgentHarness, runtime: Option<Runtime>, host: Option<&Path>) -> AgentHarness {
-    let Some(runtime) = runtime else {
-        return harness;
-    };
+pub fn tool(
+    runtime: Option<Runtime>,
+    host: Option<&Path>,
+) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
+    let runtime = runtime?;
     #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
     if let Some(dir) = host {
-        return harness.tool(host_code::HostCode::new(runtime, dir).shared());
+        return Some(host_code::HostCode::new(runtime, dir).shared());
     }
     #[cfg(not(all(feature = "host-code", any(target_os = "linux", target_os = "macos"))))]
     let _ = host;
-    harness.tool(SandboxTool::new(runtime).shared())
+    Some(SandboxTool::new(runtime).shared())
 }
 
-/// Gives `harness` the `run_code` tool on `runtime`. This build has no
-/// runtime, so `harness` stays as it is.
+/// The `run_code` tool on `runtime`. This build has no sandbox, so there
+/// is none.
 #[cfg(not(feature = "sandbox"))]
 #[must_use]
-pub const fn give(
-    harness: AgentHarness,
+pub const fn tool(
     runtime: Option<Runtime>,
     _host: Option<&Path>,
-) -> AgentHarness {
+) -> Option<std::sync::Arc<dyn autumn_harvest_agent::Tool>> {
     match runtime {
         Some(runtime) => match runtime {},
-        None => harness,
+        None => None,
     }
 }
 
@@ -225,6 +280,7 @@ pub fn runtime(
     secrets: &[String],
     toolchains: &ToolchainWatch,
 ) -> Result<Arc<SandboxRuntime>> {
+    toolchains.warn_of_other_pins(config);
     let config = &toolchains.apply(config);
     if config.approve == SandboxApprove::Dangerous {
         tracing::warn!(

@@ -99,6 +99,8 @@ async fn a_reload_applies_the_system_prompt_to_the_next_chat() {
         Response::Reloaded {
             applied: vec![String::from("system")],
             restart: vec![String::from("ui")],
+            notes: Vec::new(),
+            held: None,
         }
     );
     assert!(daemon.config().system.contains("the new prompt"));
@@ -115,8 +117,36 @@ async fn a_reload_applies_the_system_prompt_to_the_next_chat() {
         Response::Reloaded {
             applied: Vec::new(),
             restart: vec![String::from("ui")],
+            notes: Vec::new(),
+            held: None,
         }
     );
+}
+
+/// An owner who adds an old key and reloads reads what to write instead,
+/// and the grant of the old key applies (issue #370).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_names_each_retired_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "");
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default()) as Arc<dyn AgentModel>;
+    let mut daemon = Daemon::open(&dir.path().join("lg.db"), &config, model, UID, false)
+        .unwrap()
+        .with_config_file(file.clone(), None);
+    write(&file, "[tools]\ntick_writes = \"workspace\"");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    let Response::Reloaded { applied, notes, .. } = answer else {
+        panic!("no reload");
+    };
+    assert!(
+        applied.contains(&String::from("permissions")),
+        "the old key granted nothing"
+    );
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("[permissions] unattended"));
+    assert!(daemon.config().permissions.workspace);
 }
 
 /// The engine reloads the profile of a paused assistant. The assistant
@@ -258,6 +288,8 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
     let unchanged = Response::Reloaded {
         applied: Vec::new(),
         restart: Vec::new(),
+        notes: Vec::new(),
+        held: None,
     };
     assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
 
@@ -268,6 +300,8 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
         Response::Reloaded {
             applied: Vec::new(),
             restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            notes: Vec::new(),
+            held: None,
         }
     );
     assert_eq!(daemon.config(), &config);
@@ -284,6 +318,8 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
         Response::Reloaded {
             applied: vec![String::from("approvals")],
             restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            notes: Vec::new(),
+            held: None,
         }
     );
     assert_eq!(daemon.config().approvals.timeout_secs, 120);
@@ -357,6 +393,8 @@ async fn a_file_without_owner_reloads_with_the_default_owner() {
         Response::Reloaded {
             applied: vec![String::from("system")],
             restart: Vec::new(),
+            notes: Vec::new(),
+            held: None,
         }
     );
     assert_eq!(daemon.config().owner.as_str(), "snag");
@@ -543,12 +581,14 @@ async fn a_reload_turns_the_catalog_off_and_on() {
 fn the_answer_names_each_section() {
     let current = Config::parse("owner = \"mark\"").unwrap();
     let next = Config::parse("owner = \"mark\"\nwindow = 9\n[hooks]").unwrap();
-    let answer = reloaded(&merge(&current, next));
+    let answer = reloaded(&merge(&current, next), None);
     assert_eq!(
         answer,
         Response::Reloaded {
             applied: vec![String::from("window")],
             restart: vec![String::from("hooks")],
+            notes: Vec::new(),
+            held: None,
         }
     );
 }
@@ -799,6 +839,8 @@ async fn the_owner_profile_reaches_the_model_and_a_reload_changes_it() {
         Response::Reloaded {
             applied: vec![String::from("user")],
             restart: Vec::new(),
+            notes: Vec::new(),
+            held: None,
         }
     );
     daemon.handle_request(UID, chat("m2")).await;
@@ -955,7 +997,7 @@ async fn each_tool_that_a_built_in_prompt_names_stays_in_the_call() {
         #[cfg(feature = "followups")]
         crate::wake::FOLLOWUP_PROMPT,
         #[cfg(feature = "reflection")]
-        crate::wake::REFLECT_PROMPT,
+        crate::wake::reflect_prompt(true),
     ];
     let named: BTreeSet<String> = prompts.iter().flat_map(|p| named_tools(p)).collect();
     // The check finds the tools that the tick prompts call.
@@ -1105,4 +1147,31 @@ async fn plans_off_with_nothing_else_planned_stops_the_timer() {
     assert_eq!(daemon.wake.as_ref().and_then(Wake::armed_at), None);
     assert_eq!(daemon.next_wake_ms(), None, "the timer stops");
     assert_eq!(stores.pending_wakes().unwrap().len(), 1, "the wake stays");
+}
+
+/// With projects, `run_log` opens the store for the view of the verdicts,
+/// even with memory and plans off: `no_change_needed` keeps verdicts there
+/// either way (ADR `no-change-is-a-pass`).
+#[cfg(feature = "self-debug")]
+#[test]
+fn run_log_opens_the_store_for_the_verdicts_of_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "");
+    let mut config = Config::load(&file).unwrap();
+    config.memory.enabled = false;
+    config.tools.plans = false;
+    assert!(!run_log_opens_store(&config));
+    config.projects = Some(littleguy_core::ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
+        dir: None,
+        git_url: String::from("https://zerg.example/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
+        tools: littleguy_core::ProjectTools::Typed,
+        projects: Vec::new(),
+    });
+    assert!(run_log_opens_store(&config));
+    config.projects = None;
+    config.memory.enabled = true;
+    assert!(run_log_opens_store(&config));
 }

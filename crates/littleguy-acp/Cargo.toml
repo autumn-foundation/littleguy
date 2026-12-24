@@ -25,6 +25,12 @@ rustls = { version = "0.23.46", optional = true, default-features = false, featu
 # `an-editor-reaches-an-agent`). `lg acp` needs none of it.
 zerg = ["dep:reqwest", "dep:rustls", "tokio/rt-multi-thread"]
 
+# `session/load`: a thread of the editor reopens after a restart of the
+# editor or of `lg serve`, while its conversation goes on (ADR
+# `an-editor-thread-outlives-a-restart`). `lg acp` turns it on with the
+# feature `acp-load` of `littleguy`.
+load = []
+
 [[bin]]
 name = "lg-acp"
 path = "src/bin/lg-acp.rs"

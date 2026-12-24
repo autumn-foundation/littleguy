@@ -65,6 +65,7 @@ pub const IMPORTED_FILE: &str = "memory.db.imported";
 pub fn open(db: &Path, tenant: Option<&Path>) -> Result<Arc<SqliteStores>> {
     let Some(tenant) = tenant else {
         let path = path_for(db);
+        crate::paths::private_database(&path)?;
         return Ok(Arc::new(
             SqliteStores::open(&path).with_context(|| format!("opening {}", path.display()))?,
         ));
@@ -255,6 +256,19 @@ pub fn written(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::mem
     }
 }
 
+/// The memory store below [`crate::facts::Superseding`]: an edit keeps its
+/// text and its date, and replaces only what it names. A restore of an end
+/// writes here (issue 331).
+#[cfg(feature = "fact-conflicts")]
+#[must_use]
+pub fn undated(stores: &Stores) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    match stores {
+        Stores::Sqlite(stores) => recorded(stores.clone(), stores),
+        #[cfg(feature = "aletheia")]
+        Stores::Aletheia(stores, log) => recorded(stores.clone(), log),
+    }
+}
+
 /// The memory and the episode stores of the harness. The hold wraps the
 /// memory store, and [`crate::tidy`] wraps the hold, so the hold sees the
 /// tidy edit.
@@ -426,10 +440,16 @@ pub async fn open_aletheia(
 ) -> Result<Arc<littleguy_stores::aletheia::AletheiaStores>> {
     use littleguy_stores::aletheia::{self, AletheiaStores};
     let dir = aletheia::path_for(db);
+    crate::paths::private_store_folder(&dir)?;
     let stores = AletheiaStores::open(&dir, embedder(config, key)?, config.history)
         .await
         .with_context(|| format!("opening {}", dir.display()))?;
+    // The open settles a move first, so the folder it made or promoted is
+    // private only now.
+    crate::paths::private_store_folder(&dir)?;
     let old = path_for(db);
+    // The rows stay in the file after the move, so it stays private too.
+    crate::paths::close_database(&old)?;
     let rows = if old.exists() {
         Some(SqliteStores::open(&old).with_context(|| format!("opening {}", old.display()))?)
     } else {
@@ -496,7 +516,14 @@ async fn import_once(
         return Ok(Moved::Marked);
     };
     let digest = source.memory_digest()?;
-    if stores.import(source.memory_rows()?).await? {
+    let rows = source.memory_rows()?;
+    let imported = stores.import(rows).await.with_context(|| {
+        format!(
+            "moving the memory rows of {} into AletheiaDB",
+            from.display()
+        )
+    })?;
+    if imported {
         tracing::info!(from = %from.display(), to = %to.display(), "the memory moved into AletheiaDB");
     }
     stores.set_moved_digest(&digest).await?;
@@ -622,27 +649,16 @@ async fn open_on_fleet(
         Err(error) if data.exists() => {
             tracing::info!(error = %format!("{error:#}"), "the memory opens again without its temporal vector index");
             AletheiaStores::forget_history(data)?;
-            durability.open_memory(template.clone()).await?
+            durability.open_memory(template).await?
         }
         Err(error) => return Err(error),
     };
-    // A full replay of the log sometimes counts a version two times (issue
-    // #228). The recount persists the indexes, then closes the memory and
-    // opens it again. The close also ships one generation.
-    let started = std::time::Instant::now();
-    let db = aletheia::open_counted(opened.db, |db| async {
-        drop(db);
-        durability.close_memory().await;
-        anyhow::Ok(durability.open_memory(template.clone()).await?.db)
-    })
-    .await?;
-    let recount_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(AletheiaStores::on_fleet(
-        db,
+        opened.db,
         &opened.data,
         Arc::clone(embedder),
         history,
-        opened.open_millis.saturating_add(recount_millis),
+        opened.open_millis,
     )
     .await)
 }
@@ -697,16 +713,23 @@ pub const FILL_EVERY: std::time::Duration = std::time::Duration::from_mins(5);
 /// again.
 #[cfg(feature = "aletheia")]
 pub async fn fill_forever(stores: Arc<littleguy_stores::aletheia::AletheiaStores>) {
-    let settings = littleguy_stores::aletheia::reembed::Settings::default();
     let mut ticker = tokio::time::interval(FILL_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         // A pause in the middle of a pass froze its read, and the read
         // timed out at the next wake (issue #289).
-        if let Err(error) = crate::sprite_task::while_busy(stores.fill(&settings)).await {
-            tracing::warn!(%error, "the vectors that wait fill at the next tick");
-        }
+        crate::sprite_task::while_busy(fill_once(&stores)).await;
+    }
+}
+
+/// Runs one pass of the fill. A failed pass only logs, and the next pass
+/// tries again.
+#[cfg(feature = "aletheia")]
+pub async fn fill_once(stores: &littleguy_stores::aletheia::AletheiaStores) {
+    let settings = littleguy_stores::aletheia::reembed::Settings::default();
+    if let Err(error) = stores.fill(&settings).await {
+        tracing::warn!(%error, "the vectors that wait fill at the next pass");
     }
 }
 
@@ -921,6 +944,25 @@ mod tests {
         conn.execute_batch("CREATE TABLE keeper (x INTEGER)")
             .unwrap();
         conn
+    }
+
+    /// AletheiaDB is the default memory. The rows of an older daemon stay in
+    /// `memory.db`, so a start takes that file back from the other users.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test]
+    async fn a_start_on_aletheia_takes_back_an_open_memory_db() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        drop(open(&db, None).unwrap());
+        let old = path_for(&db);
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let stores = open_aletheia(&db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&old).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        drop(stores);
     }
 
     #[cfg(feature = "aletheia")]
@@ -1381,13 +1423,13 @@ mod tests {
             .unwrap()
     }
 
-    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[cfg(feature = "aletheia")]
     fn hashing(dimensions: u32) -> Arc<dyn littleguy_core::embed::Embedder> {
         Arc::new(littleguy_core::embed::HashingEmbedder::new(dimensions))
     }
 
     /// The entries of the `memory` block of `mark` in `stores`.
-    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[cfg(feature = "aletheia")]
     async fn mark_entries(stores: &dyn autumn_harvest_agent::memory::MemoryStore) -> Vec<String> {
         let scope = autumn_harvest_agent::memory::MemoryScope::new("agent:assistant/mark");
         stores
@@ -1400,7 +1442,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[cfg(feature = "aletheia")]
     async fn add_fact(stores: &dyn autumn_harvest_agent::memory::MemoryStore, fact: &str) {
         use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope};
         let add = MemoryOp::Add {
@@ -1572,10 +1614,10 @@ mod tests {
     }
 
     /// Issue #228: a crash leaves a durable memory with its WAL alone. The
-    /// open replays it in full and recounts, so the health answers.
+    /// open replays it in full and counts each version one time.
     #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_durable_memory_recounts_after_a_full_replay() {
+    async fn a_durable_memory_counts_each_version_once_after_a_full_replay() {
         use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
         let dir = tempfile::tempdir().unwrap();
         let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
@@ -1617,23 +1659,10 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         std::fs::rename(&wal, data.join("wal")).unwrap();
-        // The replay counts a version two times. So the test shows the bug.
-        let template = littleguy_stores::aletheia::fleet_template(16, 0);
-        let opened = durability.open_memory(template).await.unwrap();
-        assert!(
-            !littleguy_stores::aletheia::counters_agree(&opened.db)
-                .await
-                .unwrap()
-        );
-        drop(opened);
-        durability.close_memory().await;
-        std::fs::remove_dir_all(data.join("indexes")).unwrap();
-
         let stores = open_durable_with(&durability, &db, 0, hashing(16))
             .await
             .unwrap();
         let versions = stores.health().await.unwrap().versions;
-        assert!(!versions.miscounted, "{versions:?}");
         assert_eq!(
             versions.anchors + versions.deltas,
             versions.node_versions + versions.edge_versions,
@@ -1804,5 +1833,49 @@ mod tests {
         assert!(!reembed::next_path(&old).exists());
         drop(stores);
         durability.close().await;
+    }
+
+    /// A move to new embeddings that stopped after the retire and before
+    /// the promote finishes at the next start. The private mode of the
+    /// memory folder must not make the folder before the move settles.
+    #[cfg(feature = "aletheia")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_start_finishes_a_move_that_stopped_before_its_promote() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use littleguy_stores::aletheia::{AletheiaStores, reembed};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let old = littleguy_stores::aletheia::path_for(&db);
+        {
+            let stores = AletheiaStores::open(&old, hashing(16), 0).await.unwrap();
+            stores.mark_imported().await.unwrap();
+            add_fact(&stores, "Mark drinks tea").await;
+        }
+        // A move to the embedder of the default config.
+        drop(
+            open_aletheia(&db, &MemoryConfig::default(), |_| None)
+                .await
+                .unwrap(),
+        );
+        // A crash after the retire and before the promote.
+        let mut journal = reembed::status(&old).unwrap().unwrap();
+        journal.phase = littleguy_core::reembed::Phase::Ready;
+        std::fs::write(
+            reembed::journal_path(&old),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(&old, reembed::next_path(&old)).unwrap();
+        let stores = open_aletheia(&db, &MemoryConfig::default(), |_| None)
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert!(!reembed::next_path(&old).exists());
+        let mode = std::fs::metadata(&old).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "the promoted folder is private");
     }
 }

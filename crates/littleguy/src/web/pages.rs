@@ -35,13 +35,27 @@ mod find;
 #[cfg(feature = "lately")]
 mod lately;
 mod metaskill;
+#[cfg(feature = "reversibility")]
+mod reversibility;
 #[cfg(feature = "rhythm")]
 mod rhythm;
 mod scripts;
 #[cfg(feature = "shelf")]
 mod shelf;
+#[cfg(feature = "sources")]
+mod sources;
 mod sql;
 mod unread;
+#[cfg(any(
+    feature = "ahead",
+    feature = "brief-wait",
+    feature = "diary",
+    feature = "lately",
+    feature = "rhythm",
+    feature = "shelf",
+    feature = "sources",
+))]
+mod window;
 use crate::client::render;
 use crate::protocol::{
     ApprovalEntry, ConnectionEntry, OverlayEntry, PairEntry, PastTurn, PatchEntry, Request,
@@ -113,6 +127,8 @@ pub fn routes() -> Vec<autumn_web::Route> {
         chat_pending,
         chat_decide,
         chat_decided,
+        chat_extra,
+        extra,
         approvals,
         approve,
         deny,
@@ -137,6 +153,8 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(rhythm_routes())
     .chain(brief_wait_routes())
     .chain(shelf_routes())
+    .chain(reversibility_routes())
+    .chain(sources_routes())
     .collect()
 }
 
@@ -216,6 +234,35 @@ fn shelf_routes() -> Vec<autumn_web::Route> {
 /// No Shelf page in a build without the shelf.
 #[cfg(not(feature = "shelf"))]
 const fn shelf_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Reversibility page (ADR
+/// `write-reversibility-in-shadow`).
+#[cfg(feature = "reversibility")]
+fn reversibility_routes() -> Vec<autumn_web::Route> {
+    routes![
+        reversibility::reversibility_page,
+        reversibility::reversibility_clear
+    ]
+}
+
+/// No Reversibility page in a build without reversibility.
+#[cfg(not(feature = "reversibility"))]
+const fn reversibility_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
+}
+
+/// The route of the Sources page (ADR
+/// `the-owner-sees-what-the-assistant-reads`).
+#[cfg(feature = "sources")]
+fn sources_routes() -> Vec<autumn_web::Route> {
+    routes![sources::sources_page]
+}
+
+/// No Sources page in a build without the sources.
+#[cfg(not(feature = "sources"))]
+const fn sources_routes() -> Vec<autumn_web::Route> {
     Vec::new()
 }
 
@@ -330,6 +377,24 @@ fn bar(csrf: &str, current: &str, count: u64) -> Markup {
     }
 }
 
+/// The alert that the memory is off although the config turns it on (ADR
+/// `a-memory-that-does-not-open`). It shows nothing when the memory works.
+/// Without it, the owner chats with an assistant that forgets, and only the
+/// log says so (issue #493).
+fn memory_alert(web: &Owner) -> Markup {
+    let down = web.handle.memory_down();
+    html! {
+        @if let Some(why) = down {
+            div #memory-down.alert role="alert" {
+                strong { "The memory is off." }
+                " It did not open at the start, so the assistant remembers nothing new. \
+                 Fix the cause, then start lg again."
+                p.error { (why) }
+            }
+        }
+    }
+}
+
 /// One turn of the thread. The assistant writes markdown, so its turn
 /// renders as markdown, and raw HTML in it shows as text. A person's turn
 /// shows as it was typed.
@@ -402,8 +467,12 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
     let pending = pending(&web).await;
     let body = html! {
         (bar(csrf.token(), "/", count))
+        (memory_alert(&web))
         main.chat {
-            div #scroller {
+            // The thread holds no control, so only Chromium lets the
+            // keyboard scroll it without a tab stop. The name says what
+            // the tab stop is.
+            div #scroller tabindex="0" role="region" aria-label="Conversation" {
                 div #thread aria-live="polite" {
                     @match &thread {
                         Answer::Thread { turns, earlier, .. } if turns.is_empty() && earlier.is_empty() => p.empty { "Say hi to littleguy." },
@@ -531,6 +600,99 @@ async fn thread(
     }
 }
 
+/// One read-only page that Manage links to.
+struct ManageLink {
+    /// Whether the build has the page.
+    on: bool,
+    /// The heading of its section.
+    heading: &'static str,
+    /// The path of the page.
+    href: &'static str,
+    /// The text of the link.
+    link: &'static str,
+    /// The rest of the line, after the link.
+    rest: &'static str,
+}
+
+/// The read-only pages that Manage links to, in the order it shows them.
+const MANAGE_LINKS: [ManageLink; 9] = [
+    ManageLink {
+        on: cfg!(feature = "ahead"),
+        heading: "Ahead",
+        href: "/ahead",
+        link: "What wakes littleguy next",
+        rest: ": the booked wakes, the goal checks, the brief and the heartbeat.",
+    },
+    ManageLink {
+        on: cfg!(feature = "lately"),
+        heading: "Lately",
+        href: "/lately",
+        link: "What littleguy did on its own",
+        rest: ": each tick of the heartbeat, the brief and the booked wakes, and which ones spent a model call.",
+    },
+    ManageLink {
+        on: cfg!(feature = "diary"),
+        heading: "Diary",
+        href: "/diary",
+        link: "What each day cost",
+        rest: ": the model calls and their cost for each day, beside the ticks that ran on their own.",
+    },
+    ManageLink {
+        on: cfg!(feature = "rhythm"),
+        heading: "Rhythm",
+        href: "/rhythm",
+        link: "When you write",
+        rest: ": your turns by weekday and hour, and the quiet hours that the heartbeat could keep.",
+    },
+    ManageLink {
+        on: cfg!(feature = "shelf"),
+        heading: "Shelf",
+        href: "/shelf",
+        link: "Which skills earn their place",
+        rest: ": each kept skill beside the conversations that read it, and what the idle ones cost each prompt.",
+    },
+    ManageLink {
+        on: cfg!(feature = "sources"),
+        heading: "Sources",
+        href: "/sources",
+        link: "What the assistant reads on the web",
+        rest: ": each host that web_fetch read, the pages that came back thin, and whether a browser would help.",
+    },
+    ManageLink {
+        on: cfg!(feature = "reversibility"),
+        heading: "Reversibility",
+        href: "/reversibility",
+        link: "What enforce would stop",
+        rest: ": each tool call by its class, and the calls that a stricter gate would have asked or denied, counted in shadow.",
+    },
+    ManageLink {
+        on: cfg!(feature = "brief-wait"),
+        heading: "Brief wait",
+        href: "/brief-wait",
+        link: "How long the brief waits",
+        rest: ": each morning, the brief beside your first turn, and the time that has it ready just before you.",
+    },
+    ManageLink {
+        on: true,
+        heading: "SQL",
+        href: "/sql",
+        link: "SQL profile",
+        rest: ": the slow queries and the query plans of this littleguy.",
+    },
+];
+
+/// The sections of Manage that link to each read-only page of the build.
+fn manage_links() -> Markup {
+    html! {
+        @for view in MANAGE_LINKS.iter().filter(|view| view.on) {
+            section {
+                h2 { (view.heading) }
+                p { a href=(view.href) { (view.link) } (view.rest) }
+            }
+        }
+    }
+}
+
 /// The page of approvals, pairing, refine and connections.
 #[get("/manage")]
 async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
@@ -545,77 +707,13 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/manage", count))
+        (memory_alert(&web))
         main.manage {
             (approvals)
             (pairs)
             (overlays)
             (connections)
-            @if cfg!(feature = "ahead") {
-                section {
-                    h2 { "Ahead" }
-                    p {
-                        a href="/ahead" { "What wakes littleguy next" }
-                        ": the booked wakes, the goal checks, the brief and the heartbeat."
-                    }
-                }
-            }
-            @if cfg!(feature = "lately") {
-                section {
-                    h2 { "Lately" }
-                    p {
-                        a href="/lately" { "What littleguy did on its own" }
-                        ": each tick of the heartbeat, the brief and the booked wakes, and \
-                         which ones spent a model call."
-                    }
-                }
-            }
-            @if cfg!(feature = "diary") {
-                section {
-                    h2 { "Diary" }
-                    p {
-                        a href="/diary" { "What each day cost" }
-                        ": the model calls and their cost for each day, beside the ticks \
-                         that ran on their own."
-                    }
-                }
-            }
-            @if cfg!(feature = "rhythm") {
-                section {
-                    h2 { "Rhythm" }
-                    p {
-                        a href="/rhythm" { "When you write" }
-                        ": your turns by weekday and hour, and the quiet hours that the \
-                         heartbeat could keep."
-                    }
-                }
-            }
-            @if cfg!(feature = "shelf") {
-                section {
-                    h2 { "Shelf" }
-                    p {
-                        a href="/shelf" { "Which skills earn their place" }
-                        ": each kept skill beside the conversations that read it, and \
-                         what the idle ones cost each prompt."
-                    }
-                }
-            }
-            @if cfg!(feature = "brief-wait") {
-                section {
-                    h2 { "Brief wait" }
-                    p {
-                        a href="/brief-wait" { "How long the brief waits" }
-                        ": each morning, the brief beside your first turn, and the time \
-                         that has it ready just before you."
-                    }
-                }
-            }
-            section {
-                h2 { "SQL" }
-                p {
-                    a href="/sql" { "SQL profile" }
-                    ": the slow queries and the query plans of this littleguy."
-                }
-            }
+            (manage_links())
         }
     };
     page(&unread::titled("Manage", count), Some(csrf.token()), &body).into_response()
@@ -827,6 +925,7 @@ async fn workspace(
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/workspace", count))
+        (memory_alert(&web))
         main.workspace {
             (tabs(tab, &counts, false))
             (view)
@@ -917,6 +1016,7 @@ async fn history(
     if let Some(found) = found_past(&web, words.as_deref()).await {
         let body = html! {
             (bar(csrf.token(), "/history", count))
+            (memory_alert(&web))
             main.history { (found) }
         };
         return page(&unread::titled("History", count), Some(csrf.token()), &body).into_response();
@@ -924,10 +1024,11 @@ async fn history(
     let listing = ask(&web, Request::Conversations).await;
     let body = html! {
         (bar(csrf.token(), "/history", count))
+        (memory_alert(&web))
         main.history {
             (find_box(None))
             @match &listing {
-                Answer::Conversations { entries, keep_days, partial } => {
+                Answer::Conversations { entries, keep_days, partial, .. } => {
                     p.note.keep { (crate::client::keep_line(*keep_days)) }
                     @if entries.is_empty() {
                         p.empty { "No conversation yet." }
@@ -1018,13 +1119,15 @@ async fn past(
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/history", count))
+        (memory_alert(&web))
         main.chat.past {
             p.note.past-head {
                 a href="/history" { "← All conversations" }
                 " · Read only. A new message goes to the "
                 a href="/" { "chat" } "."
             }
-            div #scroller {
+            // A tab stop, so the keyboard scrolls the thread, as on the chat.
+            div #scroller tabindex="0" role="region" aria-label="Conversation" {
                 div #thread {
                     @match &answer {
                         Answer::Conversation { turns, .. } => @for each in turns { (past_turn(each)) },
@@ -1467,6 +1570,17 @@ fn share(score: Option<u32>) -> String {
     )
 }
 
+/// What a trial says about the measured skill, in words. A word that this
+/// build does not know makes no claim.
+fn load_words(seen: &str) -> Option<&'static str> {
+    match seen {
+        "not_seen" => Some("no request for the skill seen"),
+        "requested" => Some("asked for the skill, no load confirmed"),
+        "succeeded" => Some("loaded the skill"),
+        _ => None,
+    }
+}
+
 /// One row of trials as dots, with the mean, the lowest and the highest.
 fn trial_row(label: &str, trials: &[crate::protocol::TrialEntry]) -> Markup {
     let scores: Vec<u32> = trials.iter().map(|trial| trial.score).collect();
@@ -1482,7 +1596,8 @@ fn trial_row(label: &str, trials: &[crate::protocol::TrialEntry]) -> Markup {
                     span class={"trial " (kind)}
                         title={ "score " (share(Some(trial.score))) ", exit " (trial.status)
                             @if let Some(rounds) = trial.rounds { ", " (rounds) " rounds" }
-                            ", " (trial.ms / 1000) " s" } {}
+                            ", " (trial.ms / 1000) " s"
+                            @if let Some(words) = trial.skill_load.as_deref().and_then(load_words) { ", " (words) } } {}
                 }
             }
             span.spread {
@@ -1517,6 +1632,9 @@ fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
             @for (index, case) in run.evals.iter().enumerate() {
                 div.eval-case {
                     p { strong { "Case " (index + 1) ": " } (case.task) }
+                    @if let Some(differs) = &case.differs {
+                        p.meta { "Checks that the skill does no harm: " (differs) }
+                    }
                     p.meta {
                         @for check in &case.checks {
                             @match check {
@@ -1642,7 +1760,7 @@ pub(super) fn consolidation_doc(found: &crate::protocol::SkillConsolidation) -> 
             }
             p {
                 "Skills that call the same tools in the same order confuse the choice of a skill. "
-                "A cluster links each pair whose overlap is at or above the link."
+                "In a cluster, every two skills overlap at or above the link."
             }
             @if found.clusters.is_empty() { p.note { "No two skills overlap enough to cluster." } }
             @for cluster in &found.clusters {
@@ -1664,6 +1782,10 @@ pub(super) fn consolidation_doc(found: &crate::protocol::SkillConsolidation) -> 
                         }
                     }
                 }
+            }
+            @if !found.asks.is_empty() {
+                h3 { "Merges you asked for across agents" }
+                @for ask in &found.asks { (merge_ask(ask, found.on)) }
             }
             @if !found.merges.is_empty() {
                 h3 { "Merges that wait" }
@@ -1702,6 +1824,36 @@ fn merge_state(cluster: &crate::protocol::SkillCluster) -> Markup {
                 span.tag { "kept apart" }
                 " No merge is proposed until one of these skills changes."
             },
+        }
+    }
+}
+
+/// An open ask for a merge across agents. Keep apart closes one that no
+/// draft answers. The owner decides any other on its draft. A draft that
+/// the gate closed has no page of its own, so its buttons are here.
+fn merge_ask(ask: &crate::protocol::OpenMergeAsk, on: bool) -> Markup {
+    html! {
+        section.merge {
+            h4 { (ask.sources.join(", ")) }
+            @if let (Some(draft), true) = (ask.draft, ask.failed) {
+                p {
+                    span.tag { "no gain" } " The merge draft " (draft) " waits for your decision. "
+                    (skill_button("accept-anyway", &draft.to_string(), "Accept anyway"))
+                    (skill_button("decline", &draft.to_string(), "Decline"))
+                }
+            } @else if let Some(draft) = ask.draft {
+                p {
+                    span.tag { "merge drafted" } " "
+                    a href=(format!("{}&id={draft}", Tab::Skills.url(None))) { "Read the draft" }
+                }
+            } @else {
+                p {
+                    span.tag.active { "merge due" }
+                    @if on { " littleguy drafts the merge at a later turn. " }
+                    @else { " It waits while the consolidation is off. " }
+                    (skill_button("keep-merge-apart", &ask.digest, "Keep apart"))
+                }
+            }
         }
     }
 }
@@ -2103,6 +2255,7 @@ fn skills_view(
         consolidation,
         chains,
         metaskill,
+        sync_failure,
     } = skills
     else {
         return html! {
@@ -2166,6 +2319,7 @@ fn skills_view(
                 }
             }
             section #file {
+                @if let Some(failure) = sync_failure { p.error { (failure) } }
                 @if let Some(notice) = notice { (notice) }
                 @match (form, open.and_then(|index| items.get(index))) {
                     (Some(form), _) => (skill_form(form)),
@@ -2775,9 +2929,15 @@ async fn chat_stream(
 /// The calls that wait, as cards under the thread of the chat. The chat
 /// script asks for them again after each answer.
 async fn pending(web: &Owner) -> Markup {
+    pending_with(web, None).await
+}
+
+/// The calls that wait, under `notice`.
+async fn pending_with(web: &Owner, notice: Option<Markup>) -> Markup {
     let answer = ask(web, Request::Approvals).await;
     html! {
         div #pending aria-live="polite" {
+            @if let Some(notice) = notice { (notice) }
             @match &answer {
                 Answer::Approvals { entries } => @for entry in entries { (card(entry)) },
                 // A daemon with no approvals has nothing to show here.
@@ -2788,23 +2948,116 @@ async fn pending(web: &Owner) -> Markup {
     }
 }
 
+/// The labels of the two buttons of `entry`. A connect request takes the
+/// labels of its chat notice.
+const fn choices(entry: &ApprovalEntry) -> (&'static str, &'static str) {
+    if entry.connect.is_some() {
+        ("Connected", "Skip")
+    } else {
+        ("Approve", "Deny")
+    }
+}
+
 /// One call that waits, with its buttons, in the chat.
 fn card(entry: &ApprovalEntry) -> Markup {
     let base = format!("/chat/approvals/{}", entry.id);
+    let (yes, no) = choices(entry);
+    let verb = if entry.connect.is_some() {
+        "needs an account for"
+    } else {
+        "asks to use"
+    };
     html! {
         div.msg.lg.approval {
             div.body {
-                p { "littleguy asks to use " strong { (entry.tool) } " (request #" (entry.id) ")" }
+                p { "littleguy " (verb) " " strong { (entry.tool) } " (request #" (entry.id) ")" }
                 pre { (entry.text) }
+                (extras(entry, "/chat/approvals", "#pending"))
                 div.actions {
                     button.approve hx-post={ (base) "/approve" } hx-target="closest .approval"
-                        hx-swap="outerHTML" { "Approve" }
+                        hx-swap="outerHTML" { (yes) }
                     button hx-post={ (base) "/deny" } hx-target="closest .approval"
-                        hx-swap="outerHTML" { "Deny" }
+                        hx-swap="outerHTML" { (no) }
                 }
             }
         }
     }
+}
+
+/// What the owner can do on `entry` beside the decision (ADR
+/// `the-owner-undoes-a-step`): answer about an unknown outcome, and undo
+/// an earlier step. Each button posts under `base` and renders `target`
+/// again, so the request keeps its decision buttons.
+fn extras(entry: &ApprovalEntry, base: &str, target: &str) -> Markup {
+    let press = |kind: &str, value: &str, label: &str| {
+        html! {
+            button.extra hx-post={ (base) "/" (entry.id) "/" (kind) "/" (value) }
+                hx-target=(target) hx-swap="outerHTML" { (label) }
+        }
+    };
+    html! {
+        @if !entry.happened.is_empty() {
+            div.happened {
+                p { "An earlier call of this tool ended with an unknown outcome. Say what \
+                     happened, then decide this request." }
+                @for happened in &entry.happened {
+                    (press("happened", happened.word(), happened.label()))
+                }
+            }
+        }
+        @if !entry.undo.is_empty() {
+            div.undo {
+                p { "Undo back to a step. It also undoes each step above it." }
+                ul {
+                    @for step in &entry.undo {
+                        li {
+                            strong { (step.tool) } " " span.muted { (step.text) } " "
+                            (press("undo", &step.call, "Undo back to here"))
+                        }
+                    }
+                }
+                @if entry.approval_ends_undo {
+                    p.note { "Nobody can take the call of this request back, so an approval \
+                              ends the undo of these steps. To undo, ask for the undo, then \
+                              deny this request." }
+                }
+            }
+        }
+    }
+}
+
+/// The request of an extra button on request `id`.
+fn extra_request(id: i64, kind: &str, value: &str) -> Option<Request> {
+    match kind {
+        "undo" => Some(Request::Undo {
+            id: Some(id),
+            call: value.to_owned(),
+        }),
+        "happened" => Some(Request::Reconcile {
+            id,
+            happened: crate::protocol::Happened::from_word(value)?,
+        }),
+        _ => None,
+    }
+}
+
+/// Sends an undo or an answer about an unknown outcome from a card in the
+/// chat. The request still waits, so the cards show again.
+#[post("/chat/approvals/{id}/{kind}/{value}")]
+async fn chat_extra(
+    State(state): State<AppState>,
+    session: Session,
+    Path((id, kind, value)): Path<(i64, String, String)>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let Some(request) = extra_request(id, &kind, &value) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let done = note(&ask(&web, request).await);
+    pending_with(&web, Some(done)).await.into_response()
 }
 
 /// The calls that wait, for the chat.
@@ -2893,7 +3146,7 @@ async fn approvals_section(web: &Owner, notice: Option<Markup>) -> Markup {
             h2 { "Approvals" }
             @if let Some(notice) = notice { (notice) }
             @match &answer {
-                Answer::Approvals { entries } if entries.is_empty() => p.note { "No call waits for approval." },
+                Answer::Approvals { entries } if entries.is_empty() => p.note { "No call waits for an approval or a connect." },
                 Answer::Approvals { entries } => ul { @for entry in entries { (approval(entry)) } },
                 other => (note(other)),
             }
@@ -2903,12 +3156,14 @@ async fn approvals_section(web: &Owner, notice: Option<Markup>) -> Markup {
 
 /// One call that waits, with its buttons.
 fn approval(entry: &ApprovalEntry) -> Markup {
+    let (yes, no) = choices(entry);
     html! {
         li {
             strong { "#" (entry.id) " " (entry.tool) }
             pre { (entry.text) }
-            button hx-post={ "/approvals/" (entry.id) "/approve" } hx-target="#approvals" hx-swap="outerHTML" { "Approve" }
-            button hx-post={ "/approvals/" (entry.id) "/deny" } hx-target="#approvals" hx-swap="outerHTML" { "Deny" }
+            (extras(entry, "/approvals", "#approvals"))
+            button hx-post={ "/approvals/" (entry.id) "/approve" } hx-target="#approvals" hx-swap="outerHTML" { (yes) }
+            button hx-post={ "/approvals/" (entry.id) "/deny" } hx-target="#approvals" hx-swap="outerHTML" { (no) }
         }
     }
 }
@@ -2930,6 +3185,27 @@ async fn approve(State(state): State<AppState>, session: Session, Path(id): Path
 async fn deny(State(state): State<AppState>, session: Session, Path(id): Path<i64>) -> Response {
     let request = Request::Deny { id, reason: None };
     decide(&state, &session, id, request, "Denied").await
+}
+
+/// Sends an undo or an answer about an unknown outcome from the approvals
+/// section. The request still waits, so the section shows again.
+#[post("/approvals/{id}/{kind}/{value}")]
+async fn extra(
+    State(state): State<AppState>,
+    session: Session,
+    Path((id, kind, value)): Path<(i64, String, String)>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let Some(request) = extra_request(id, &kind, &value) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let done = note(&ask(&web, request).await);
+    render_section(&web, Section::Approvals, Some(done))
+        .await
+        .into_response()
 }
 
 /// How often a decided call asks for its result.
@@ -3217,6 +3493,89 @@ async fn act(state: &AppState, session: &Session, request: Request, section: Sec
 mod tests {
     use super::*;
     use crate::protocol::PastCall;
+
+    /// ADR `a-trial-says-whether-it-loaded-the-skill`: the title of a dot
+    /// says what the trial did with the skill. An old trial and an unknown
+    /// word say nothing about it.
+    #[test]
+    fn a_trial_dot_says_whether_it_loaded_the_skill() {
+        let row = |seen: Option<&str>| {
+            let wire = seen.map_or_else(
+                || String::from(r#"{"score":500,"status":0,"ms":3000}"#),
+                |seen| format!(r#"{{"score":500,"status":0,"ms":3000,"skill_load":"{seen}"}}"#),
+            );
+            let trial: crate::protocol::TrialEntry = serde_json::from_str(&wire).unwrap();
+            trial_row("with", &[trial]).into_string()
+        };
+        assert!(row(Some("succeeded")).contains("3 s, loaded the skill\""));
+        assert!(row(Some("requested")).contains("3 s, asked for the skill, no load confirmed\""));
+        assert!(row(Some("not_seen")).contains("3 s, no request for the skill seen\""));
+        assert!(row(None).contains("3 s\""));
+        assert!(row(Some("later")).contains("3 s\""));
+    }
+
+    /// ADR `the-owner-undoes-a-step`: a card shows a button for each step
+    /// and each answer, and escapes the words of a tool call.
+    #[test]
+    fn a_card_shows_its_undo_steps_and_its_answers() {
+        use crate::protocol::{Happened, UndoStep};
+        let mut entry = ApprovalEntry {
+            id: 7,
+            tool: String::from("send"),
+            text: String::from("send it"),
+            undo: Vec::new(),
+            approval_ends_undo: false,
+            happened: Vec::new(),
+            connect: None,
+        };
+        let plain = extras(&entry, "/approvals", "#approvals").into_string();
+        assert_eq!(plain, "", "shadow and off show nothing");
+        entry.undo.push(UndoStep {
+            call: String::from("6:0"),
+            tool: String::from("note"),
+            text: String::from("<b>drinks</b>"),
+        });
+        entry.happened.push(Happened::NotRun);
+        let card = extras(&entry, "/approvals", "#approvals").into_string();
+        assert!(card.contains("hx-post=\"/approvals/7/undo/6:0\""), "{card}");
+        assert!(
+            card.contains("hx-post=\"/approvals/7/happened/not-run\""),
+            "{card}"
+        );
+        assert!(card.contains("&lt;b&gt;drinks"), "{card}");
+        assert!(!card.contains("deny this request"), "{card}");
+        entry.approval_ends_undo = true;
+        let ends = extras(&entry, "/approvals", "#approvals").into_string();
+        assert!(ends.contains("deny this request"), "{ends}");
+    }
+
+    /// Issue #501: a connect request does not show as an approval.
+    #[test]
+    fn a_connect_request_shows_connected_and_skip() {
+        let entry = |connect| ApprovalEntry {
+            id: 7,
+            tool: String::from("api_get"),
+            text: String::from("Connect `acme`, then the call goes on."),
+            connect,
+            undo: Vec::new(),
+            approval_ends_undo: false,
+            happened: Vec::new(),
+        };
+        let connect = entry(Some(crate::protocol::ConnectNeed {
+            integration: Some(String::from("acme")),
+        }));
+        for shown in [card(&connect), approval(&connect)] {
+            let shown = shown.into_string();
+            assert!(shown.contains(">Connected<"), "{shown}");
+            assert!(shown.contains(">Skip<"), "{shown}");
+            assert!(!shown.contains(">Approve<"), "{shown}");
+        }
+        for shown in [card(&entry(None)), approval(&entry(None))] {
+            let shown = shown.into_string();
+            assert!(shown.contains(">Approve<"), "{shown}");
+            assert!(shown.contains(">Deny<"), "{shown}");
+        }
+    }
 
     /// Issue 141: a note name shows its hidden characters as marks, in
     /// its own `bdi`, also for a name that an older store holds.

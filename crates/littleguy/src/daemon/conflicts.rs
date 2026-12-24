@@ -68,15 +68,16 @@ pub(super) fn listing(_config: &Config, _stores: Option<&SqliteStores>) -> Resul
 }
 
 impl Daemon {
-    /// Writes the ended entry `id` into its block again, below the hold,
-    /// then lists the ends.
+    /// Writes the ended entry `id` into its block again, with the date that
+    /// it had, then lists the ends. A newer fact that the restore replaced is
+    /// one of them.
     #[cfg(feature = "fact-conflicts")]
     pub(super) async fn restore_end(&mut self, id: i64) -> Result<Response> {
         let Some(stores) = self.memory_stores()? else {
             return Ok(Response::Error { message: off() });
         };
         let record = stores.record();
-        let store = crate::memory::written(&stores, &self.kit.config.memory.timezone);
+        let store = crate::memory::undated(&stores);
         if let Err(message) = crate::conflicts::restore(&record, store.as_ref(), id).await {
             return Ok(Response::Error { message });
         }

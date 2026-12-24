@@ -2,10 +2,10 @@
 //!
 //! A note is text under a name in `memory.db`, beside the ideas and goals.
 //! A tick is refused `write_file` and `delete_file`, unless the owner sets
-//! `[tools] tick_writes = "workspace"`. Then a note in the workspace cannot
-//! be fixed unattended. These notes can: `note` writes and deletes, is
-//! `Internal`, as `plan` is, and persists on a tick. `read_note` reads one
-//! note, or lists them. A note can hold what a page said, so it carries the
+//! `[permissions] unattended = ["workspace"]`. Then a note in the
+//! workspace cannot be fixed unattended. These notes can: `note` writes
+//! and deletes, is `Internal`, as `plan` is, and persists on a tick.
+//! `read_note` reads one note, or lists them. A note can hold what a page said, so it carries the
 //! `untrusted_input` label, as `list_plans` does. Reads and changes stay
 //! in two tools, so a run that may only read keeps `read_note` (ADR
 //! `one-tool-per-family`).
@@ -20,11 +20,14 @@ use std::sync::Arc;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
-use jiff::Timestamp;
 use littleguy_stores::SqliteStores;
 use serde_json::{Value, json};
 
 use crate::tool_input::optional_text;
+
+mod undo;
+
+pub use undo::NoteTool;
 
 /// Where a note change goes after it lands in `memory.db` (ADR 0050).
 pub trait NoteMirror: Send + Sync {
@@ -139,7 +142,7 @@ fn list_notes(stores: &SqliteStores, input: &Value) -> Result<Value, AgentError>
     let docs = notes
         .iter()
         .map(|note| (note.name.as_str(), note.text.as_str()));
-    let (hits, more) = littleguy_tools::rank(docs, query, littleguy_tools::limit_of(input))?;
+    let (hits, more) = littleguy_tools::rank(docs, query, littleguy_tools::limit_of(input)?)?;
     let matches = hits.iter().map(|hit| {
         let entry = json!({
             "note": hit.name,
@@ -164,55 +167,9 @@ pub fn tools(
     stores: &Arc<SqliteStores>,
     mirror: Option<Arc<dyn NoteMirror>>,
 ) -> Vec<Arc<dyn Tool>> {
-    let change = Arc::clone(stores);
     let read = Arc::clone(stores);
     vec![
-        FnTool::new(
-            "note",
-            "Write or delete one of your notes. action=write saves `text` under `name`: \
-             what you learned and will need again. It replaces a note of the same name. \
-             action=delete deletes the note `name`, for example one that you joined into \
-             another. Notes are your own, so this works on a heartbeat too, where \
-             write_file and delete_file are refused unless the owner lets a heartbeat \
-             change the workspace. Fix a note as soon as you learn it is wrong.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["write", "delete"]},
-                    "name": {"type": "string", "description": "A short name, such as ui-punchlist."},
-                    "text": {"type": "string", "description": "For write: the whole note, in markdown."},
-                },
-                "required": ["action", "name"],
-            }),
-            move |input| {
-                let stores = Arc::clone(&change);
-                let mirror = mirror.clone();
-                async move {
-                    let name = text(&input, "name")?;
-                    match text(&input, "action")? {
-                        "write" => {
-                            let body = text(&input, "text")?;
-                            let new =
-                                stores.write_note(name, body, Timestamp::now().as_millisecond())?;
-                            mirror_quietly(mirror.as_ref(), name.trim(), Some(body)).await;
-                            Ok(json!({"note": name.trim(), "new": new, "chars": body.chars().count()}))
-                        }
-                        "delete" => {
-                            let deleted = stores.delete_note(name)?;
-                            if deleted {
-                                mirror_quietly(mirror.as_ref(), name.trim(), None).await;
-                            }
-                            Ok(json!({"note": name.trim(), "deleted": deleted}))
-                        }
-                        other => Err(refuse(format!(
-                            "there is no action `{other}`. Use write or delete"
-                        ))),
-                    }
-                }
-            },
-        )
-        .effect(ToolEffect::Internal)
-        .shared(),
+        Arc::new(NoteTool::new(Arc::clone(stores), mirror)),
         FnTool::new(
             "read_note",
             "Read one of your notes by its `name`, with when it last changed. With no name, \
@@ -248,6 +205,7 @@ pub fn tools(
             },
         )
         .effect(ToolEffect::ReadOnly)
+        .idempotent()
         .label(labels::UNTRUSTED_INPUT)
         .shared(),
     ]
@@ -269,6 +227,62 @@ mod tests {
         let said = write.description();
         assert!(!said.contains("read-only"), "{said}");
         assert!(said.contains("write_file"), "{said}");
+    }
+
+    /// One call of `name` with `arguments` through a harness of the note
+    /// tools, wrapped as the daemon wraps them, after `earlier_starts`
+    /// starts that a restart cut short.
+    async fn call_after_starts(
+        stores: &Arc<SqliteStores>,
+        name: &str,
+        arguments: serde_json::Value,
+        earlier_starts: u32,
+    ) -> autumn_harvest_agent::ToolOutcome {
+        let harness = autumn_harvest_agent::AgentHarness::new(Arc::new(
+            littleguy_models::OfflineModel::new(),
+        ))
+        .tools(
+            tools(stores, None)
+                .into_iter()
+                .map(crate::telemetry::SpannedTool::wrap),
+        );
+        let request = serde_json::from_value(json!({
+            "run_id": "run-1",
+            "step": 0,
+            "call": {"id": "c1", "name": name, "arguments": arguments},
+        }))
+        .unwrap();
+        harness
+            .tool_call_with_starts(
+                request,
+                tokio_util::sync::CancellationToken::new(),
+                None,
+                earlier_starts,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Issue #474: a restart starts a call that was in flight again. A read
+    /// answers, and a write that can land twice is refused as unknown.
+    #[tokio::test]
+    async fn a_read_that_a_restart_starts_again_answers_and_a_write_does_not_run() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        stores.write_note("drinks", "green tea", 1).unwrap();
+        let read = call_after_starts(&stores, "read_note", json!({"name": "drinks"}), 1).await;
+        assert!(!read.is_error, "{}", read.content);
+        assert!(read.content.contains("green tea"), "{}", read.content);
+        let change = json!({"action": "write", "name": "drinks", "text": "coffee"});
+        let wrote = call_after_starts(&stores, "note", change, 1).await;
+        assert!(wrote.is_error, "{}", wrote.content);
+        assert!(
+            wrote
+                .content
+                .contains(autumn_harvest_agent::reversibility::OUTCOME_UNKNOWN),
+            "{}",
+            wrote.content
+        );
+        assert_eq!(stores.note("drinks").unwrap().unwrap().text, "green tea");
     }
 
     #[tokio::test]

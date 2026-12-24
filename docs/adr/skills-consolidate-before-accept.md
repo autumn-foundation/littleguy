@@ -96,7 +96,8 @@ revision. The owner can still split it with "Keep as a new skill",
 which records the choice.
 
 **The cluster gate.** lg groups the kept skills and waiting drafts by
-overlap, with single-link clustering at `cluster_at` (default 450). A
+overlap, with complete-link clustering at `cluster_at` (default 550):
+every two members of a cluster overlap at or above the line. A
 cluster of three or more queues a merge proposal on its own:
 
 1. One model call writes the merged skill and its record. The prompt
@@ -163,7 +164,7 @@ their matrices. zerg renders it (zerg ADR `skills-merge-with-evidence`).
 |---|---|---|---|
 | `on` | `true` | | Off: no gates, no merges, drafts as today |
 | `distinct_below` | `600` | 0 to 1000 | Above this, a draft is a variant |
-| `cluster_at` | `450` | 0 to 1000 | The link of a cluster |
+| `cluster_at` | `550` | 0 to 1000 | The least overlap of each two members of a cluster |
 | `cluster_min` | `3` | 2 to 10 | A merge needs this many members |
 | `per_category` | `5` | 1 to 32 | Kept skills per category |
 
@@ -174,7 +175,8 @@ their matrices. zerg renders it (zerg ADR `skills-merge-with-evidence`).
   construction.
 - A merge costs one model call and the eval trials of up to 15 cases.
   The trials are charged to the agent, as all eval trials are.
-- The thresholds are guesses. The cheap first experiment is to take an
+- `distinct_below` is a guess, and `cluster_at` is checked on synthetic
+  skills only (see the build notes). The cheap first experiment is to take an
   agent's accepted skills, cluster them, and run the route evals of the
   context gate (`gate_log`) before and after the merge. That is about 20
   queries, not a power study. lg exposes it as `lg skills cluster
@@ -220,6 +222,9 @@ the merges:
   of a kept skill that it does not absorb.
 - The `with` arm of its eval run is the folder without the sources and
   with the merged skill. The `without` arm is the folder as it is.
+- A case with the kept mean of its source counts for the verdict also
+  when every trial of both arms scores the same. A good merge ties with
+  its sources, and the floor is what it could have failed.
 - A `gain` that breaks the per-source rule ends as `no_gain`, with a note
   that names the source. The owner may still accept it anyway.
 - An accept retires each source into `.retired/` with a `MERGED_INTO`
@@ -228,8 +233,31 @@ the merges:
   records the digest of the cluster: each kept name and its record. A
   changed record makes a new digest, and the merge is due again.
 - The council accepts and declines a merge draft the same way.
-- `propose_merge`, the owner request for a cluster across agents, comes
-  with the zerg side.
+- `propose_merge`, the owner request for a cluster across agents, ships
+  in its own PR, before the zerg side. Its build notes follow step 4.
+
+The cluster rule changed after the build (issue #560). It was a single
+link at 450. On synthetic libraries of 39 skills over lg's own tools, one
+chance link joined two procedures in 50 of 50 libraries, and each such
+cluster queued a merge:
+
+- **Each two members must overlap at the line.** One skill between two
+  procedures no longer joins them. The nearest clusters join first.
+- **The kept skills cluster first, and the waiting drafts then join.** So
+  a draft never splits a cluster of kept skills. A merge draft is near all
+  of its sources, and it must not take one from the others.
+- **The line is 550.** At 450 the new rule still mixed 7 of 50 libraries
+  of a second corpus, over the limit of 5. The line of 550 was then fixed
+  before the first score on a third corpus. It mixed 4 of 50 with traces
+  and 5 of 50 without. The test `skill_clusters` holds all three.
+- The mixes that stay are skills with the same tools, such as a news
+  digest and a fact check that lost its last step. The score reads tools
+  only, so it cannot tell them apart. The eval gate and the owner still
+  check each merge.
+- The cost is a merge that comes later: about one procedure in four keeps
+  its three variants in two clusters. The old rule split or mixed more.
+- `distinct_below` stays at 600. The assay left it undetermined, with a
+  recall of 0.76 and almost no false variant.
 
 Step 3 ships in two parts. Part 3a adds `usage` to scripts:
 
@@ -238,6 +266,9 @@ Step 3 ships in two parts. Part 3a adds `usage` to scripts:
   each code. Required arguments come first. A pattern must match the
   whole argument. `littleguy_core::script_usage` checks the declaration
   and each call.
+- A new draft names each argument with no `<`, `>`, `[`, `]`, line break
+  or hidden character, so the usage line shows one argument for each name.
+  A script accepted before this rule still runs (issue 344).
 - The digest of a draft covers its usage, so an accept reads what the
   owner saw. Accept copies the usage to the script.
 - `run_script` checks the arguments before the sandbox starts. A call
@@ -247,7 +278,9 @@ Step 3 ships in two parts. Part 3a adds `usage` to scripts:
   says so.
 - The run log keeps each exit code. The listing, `lg scripts` and the
   Scripts tab name each code since the accept that the usage does not
-  declare.
+  declare. The run log keeps its newest 500 rows only, so a small table,
+  `script_exits`, keeps each code of a script with its newest run (issue
+  341). A retire of the script drops its codes.
 
 Part 3b writes the generated script sections into skills:
 
@@ -291,3 +324,86 @@ Step 4 stores `validated_on` on the kept evals:
   <model>", "not validated on <model>: last validated on <other>", or
   "before its cases changed" when the kept cases differ from the validated
   ones. The model never sees it.
+
+`propose_merge` ships the owner request for a merge across agents:
+
+- The Skills listing gives each kept skill its record, its kept cases and
+  its kept mean. zerg scores the overlap across agents and builds an ask
+  from them, with no new request.
+- `propose_merge {key, sources}` takes 2 to 8 sources. Each has its agent,
+  name, description, body, record, kept mean and kept cases, and `here`
+  when it is a kept skill of this agent. A source is named `agent/name`,
+  since two agents may keep skills of one name. Each source passes the
+  checks of a skill here: the engine check, the record check and the
+  case check. An ask of only this agent's skills is refused, since its own
+  consolidation merges those. An ask needs the consolidation on.
+- lg keeps the ask in `outside_merges` (schema 35). A retry with the same
+  key, or an open ask of the same digest, keeps one ask. Closed asks keep
+  the newest 20.
+- An accepted ask stands for a later ask of its key or digest while its
+  merge is in place, since no draft could answer a second ask. The merge
+  is in place while the merged skill is kept. It is undone once the owner
+  retires that skill, or writes back the source text that had its name.
+  A declined or undone ask frees its key, so the owner may ask again.
+- `skill_consolidation` lists each open ask in `asks`, with its number,
+  digest, sources and draft, also while the consolidation is off. The
+  Skills tab shows Keep apart on an ask that no draft answers (issue 545).
+- `list_plans` lists each open ask that no draft answers in
+  `merges_due`, the oldest 5 at once, with the text of each source, since
+  `load_skill` reads only this agent's folder. The assistant answers with
+  `propose_skill` and a `merge` whose `outside` is the number of the ask.
+- The merge is measured like a merge here. Its cases are the kept cases
+  of the ask, one of each source first. Each case of a source keeps the
+  floor of that source's kept mean, from the agent that keeps it. The
+  trials run on this agent's model.
+- The review shows each source with its agent, trigger and boundary.
+  An accept retires only the sources of this agent and closes the ask as
+  accepted. zerg retires the others on the owner's tap. A decline of the
+  draft closes the ask, and so does `decline_skill_merge` with the digest
+  of an ask that no draft answers yet. A merge draft that ends `no_gain`
+  holds its ask: the owner decides on that draft, and no new draft is
+  asked for.
+- A source may carry up to 15 kept cases, since a source that is itself
+  a merge keeps a merge's cases. Each case takes the case check.
+- At the accept, lg checks that each source of this agent is still kept
+  with the text that the ask carried, so a revision after the ask stops
+  the merge. The others live on other agents: zerg shows them, and offers to
+  retire each one after the accept.
+
+The Skills listing names the sources of a kept merge:
+
+- A kept skill gives `merged_from`, each source that its accepted merge
+  absorbed, by its name on its agent, with the agent for a merge across
+  agents. zerg reads it when the owner promotes the merge to the shared
+  library, and offers to demote the shared copies of its sources (zerg
+  ADR `skills-merge-with-evidence`).
+- It reads the newest accepted draft of the name whose text is the kept
+  text, with each script section written the same way. The owner may
+  accept an older draft over a newer one, so the id alone does not say
+  which draft wrote the file. A skill of another author is an add over
+  the merge, so it names no sources. Neither does text that no accepted
+  draft wrote.
+
+The record of a kept skill with none is derived:
+
+- lg has no model call outside an op, so the derivation is the
+  assistant's turn, as a merge is. `list_plans` lists up to 5 kept skills
+  with no record that reads in `records_due`, while the consolidation is
+  on. An owner add, a skill that zerg pushed and a skill from before
+  records have none.
+- Each due skill comes with the digest of its text. The assistant reads
+  each with `load_skill` and answers with `record_skill {name, text,
+  record}`. A text that changed since the listing, such as an owner add
+  over the skill, is refused, so a record never describes another text.
+  The refusal gives the new digest, since `records_due` lists a few skills
+  at a time and may leave this one out. A skill that has a record says so.
+  The record passes the record check of a draft. It has no trace, since
+  the turn that derives it did not use the skill.
+- `record_skill` and `propose_skill` refuse a step that names a tool that
+  the assistant does not have, and list the tools with a close name. The
+  overlap compares tool names, so a mistyped name hides a duplicate. The
+  tools of the engine count, such as `load_skill` and `memory`. A merge
+  across agents may also name the tools of its sources.
+- A kept record stays: only an accepted draft replaces it, and an owner
+  add forgets it, so the skill is due again. The same record again
+  answers as the first call did, since a restart may run the call again.

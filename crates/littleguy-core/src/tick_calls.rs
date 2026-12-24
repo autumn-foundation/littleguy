@@ -1,20 +1,22 @@
 //! The tick call kernel (ADR `a-tick-calls-named-tools`): whether a tick
 //! may make one call.
 //!
-//! A tick has no person watching. With `[tools] tick_writes = "workspace"`
-//! it may read, keep its notes and change its own workspace. The owner may
-//! also name a few tools in `[tools] tick_calls`, each with a cap of calls
-//! in a day. A coordinator then nudges its children on a tick, and a
-//! heartbeat posts to the board.
+//! A tick has no person watching. With `[permissions] unattended =
+//! ["workspace"]` it may read, keep its notes and change its own workspace.
+//! The owner may also name a few tools in `[permissions] tools`, and give
+//! each a cap of calls in a day in `[permissions.caps]` (ADR
+//! `one-permission-model`). A coordinator then nudges its children on a
+//! tick, and a heartbeat posts to the board.
 //!
 //! A call passes when the plain tick rule allows it. Otherwise it passes
 //! only when the owner named its tool, the cap is at most
 //! [`MAX_TICK_CALLS`], and fewer calls than the cap ran in the last day.
 //!
-//! `formal/verus/src/tick_calls.rs` proves that a call of a tool that the
-//! owner did not name never passes. It also proves that the calls that pass
-//! never take the count of a day past its cap. Each body between the mirror
-//! markers matches the proof. `verus_mirror` fails when they drift.
+//! `formal/verus/src/tick_calls.rs` proves that when the plain rule refuses
+//! a call, only a listed tool can pass and the call fits under its cap.
+//! The proof takes `used` as input. The daemon sets the rolling window and
+//! the store counts the calls. Neither step is part of the proof.
+//! `verus_mirror` checks that the marked bodies match.
 
 /// The window of a cap: one day, in milliseconds.
 pub const DAY_MS: i64 = 86_400_000;
@@ -25,7 +27,7 @@ pub const MAX_TICK_CALLS: u32 = 1_000;
 /// Whether a tick may make a call.
 ///
 /// - `plain`: the plain tick rule allows the call.
-/// - `listed`: the owner named its tool in `[tools] tick_calls`.
+/// - `listed`: the owner gave its tool a cap in `[permissions.caps]`.
 /// - `used`: the calls of that tool that ticks made in the last day.
 /// - `cap`: the cap of that tool.
 #[must_use]

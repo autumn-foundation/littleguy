@@ -41,6 +41,7 @@ fn case(task: &str) -> EvalCase {
     EvalCase {
         task: task.to_owned(),
         checks: vec![Check::Contains(String::from("green"))],
+        differs: None,
     }
 }
 
@@ -82,6 +83,7 @@ fn ask() -> MergeAsk {
                 from: vec![String::from("mend-ci")],
             },
         ],
+        outside: None,
     }
 }
 
@@ -104,6 +106,7 @@ fn context(found: crate::protocol::SkillConsolidation) -> MergeContext {
         kept_means: vec![(String::from("fix-ci"), 800)],
         waiting: Vec::new(),
         measuring: Vec::new(),
+        asks: Vec::new(),
     }
 }
 
@@ -214,12 +217,40 @@ fn each_source_keeps_its_first_case_before_the_own_cases() {
         ..MergeContext::default()
     };
     let own: Vec<EvalCase> = (0..5).map(|n| case(&format!("o{n}"))).collect();
-    let (cases, from) = super::cases_of(&sources, &own, &context);
+    let mut own = own;
+    own[4].differs = Some(String::from("It asks for one line."));
+    let (cases, from) = super::cases_of(&super::kept_cases_of(&sources, &context), &own);
     assert_eq!(cases.len(), MAX_MERGE_CASES);
+    assert_eq!(
+        cases[11], own[4],
+        "the do-no-harm case comes before the other own cases"
+    );
     for at in 0..sources.len() {
         assert!(from.contains(&Some(at)), "source {at} has no case");
     }
     assert_eq!(from.iter().filter(|s| s.is_none()).count(), 4);
+}
+
+/// The sources fill the cap, so no case of the assistant runs. A merge that
+/// loses its only do-no-harm case is refused rather than left unchecked.
+#[test]
+fn a_merge_that_would_lose_its_do_no_harm_case_is_refused() {
+    let sources: Vec<EvalCase> = (0..MAX_MERGE_CASES)
+        .map(|n| case(&format!("s{n}")))
+        .collect();
+    let mut harm = case("o");
+    harm.differs = Some(String::from("It asks for one line."));
+    let kept: Vec<&[EvalCase]> = sources.iter().map(std::slice::from_ref).collect();
+    let own = [harm.clone()];
+    let (full, _) = super::cases_of(&kept, &own);
+    let refused = super::keeps_harm_case(&own, &full).unwrap_err();
+    assert!(refused.contains("no room"), "{refused}");
+    let (room, _) = super::cases_of(&kept[1..], &own);
+    assert_eq!(super::keeps_harm_case(&own, &room), Ok(()));
+    // The do-no-harm case of a source counts too.
+    let mut with_source = full;
+    with_source[0] = harm;
+    assert_eq!(super::keeps_harm_case(&own, &with_source), Ok(()));
 }
 
 #[test]
@@ -310,14 +341,17 @@ fn merge_of() -> MergeOf {
             MergeSource {
                 name: String::from("fix-ci"),
                 kept_mean: Some(800),
+                ..MergeSource::default()
             },
             MergeSource {
                 name: String::from("heal-ci"),
                 kept_mean: None,
+                ..MergeSource::default()
             },
         ],
         case_sources: vec![Some(0), Some(1), None],
         sections: Vec::new(),
+        outside: None,
     }
 }
 
@@ -384,10 +418,12 @@ fn a_merge_that_found_no_gain_keeps_its_evidence_while_its_sources_stand() {
             .map(|name| MergeSource {
                 name: (*name).to_owned(),
                 kept_mean: None,
+                ..MergeSource::default()
             })
             .collect(),
         case_sources: vec![None],
         sections: Vec::new(),
+        outside: None,
     })
     .unwrap();
     let draft = stores

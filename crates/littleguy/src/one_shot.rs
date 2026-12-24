@@ -17,9 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{AgentState, AgentStop};
 use littleguy_core::Config;
+use littleguy_core::mcp_meta::McpMeta;
 
 use crate::paths::Env;
-use crate::protocol::{Request, Response};
+use crate::protocol::{ConnectNeed, Request, Response};
 use crate::{ServeArgs, client, daemon, house_keys};
 
 /// The owner of a task with no config file and no `USER`.
@@ -90,6 +91,35 @@ pub struct RunArgs {
     #[cfg(feature = "prompt-optimizer")]
     #[arg(long)]
     pub overlay: Option<PathBuf>,
+    /// Add `KEY=VALUE` to the `_meta` of each MCP tool call of the task,
+    /// beside the trace context. It repeats. A trial of a lesson draft of
+    /// zerg uses it, and the gateway of zerg reads it (ADR
+    /// `lessons-prove-their-gain`). It needs `--trial`. A key of the trace
+    /// context, such as `traceparent`, is refused.
+    #[arg(
+        long = "mcp-meta",
+        value_name = "KEY=VALUE",
+        requires = "trial",
+        value_parser = meta_pair
+    )]
+    pub mcp_meta: Vec<String>,
+}
+
+/// Checks one `--mcp-meta` field, so a bad one fails the parse.
+fn meta_pair(text: &str) -> Result<String, String> {
+    McpMeta::from_pairs([text])
+        .map(|_| text.to_owned())
+        .map_err(|error| error.to_string())
+}
+
+/// The fields of each `--mcp-meta` of `args`.
+///
+/// # Errors
+///
+/// Returns an error when a key comes twice, or a field is refused.
+fn mcp_meta_of(args: &RunArgs) -> Result<McpMeta> {
+    McpMeta::from_pairs(args.mcp_meta.iter().map(String::as_str))
+        .map_err(|error| anyhow::anyhow!("--mcp-meta: {error}"))
 }
 
 /// Runs one task. Returns whether the op ended with an answer.
@@ -112,6 +142,9 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let task = task_text(&args.task, std::io::stdin().lock())?;
     // A bad id fails the start, not the op.
     let key = client::message_key(args.message_id.clone())?;
+    // So does a task that no message holds.
+    crate::message_cap::check(&task, &key)?;
+    let mcp_meta = mcp_meta_of(&args)?;
     // `apply_flags` runs after `run_config`. So a relative `--skills-dir`
     // starts at the working folder.
     let RunConfig { mut config, folder } = run_config(
@@ -136,7 +169,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args), overlay.as_deref()) => opened,
+        opened = open_caught_up(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args, mcp_meta), overlay.as_deref()) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -170,7 +203,8 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         done.outcome.as_ref(),
         done.state.as_ref(),
         done.call.as_deref(),
-    );
+    )
+    .advise(place.made.is_none());
     #[cfg(feature = "trajectory")]
     if let Some(path) = args.trajectory {
         if ran_no_op(done.outcome.as_ref()) {
@@ -258,25 +292,29 @@ fn apply_flags(config: &mut Config, args: &RunArgs) {
     }
 }
 
-/// The trial mode of `args`.
-const fn trial_of(args: &RunArgs) -> Trial {
+/// The trial mode of `args`, whose MCP calls carry `mcp_meta`.
+const fn trial_of(args: &RunArgs, mcp_meta: McpMeta) -> Trial {
     Trial {
         held: args.trial,
         #[cfg(feature = "skills")]
         task_skill: args.task_skill,
         #[cfg(not(feature = "skills"))]
         task_skill: false,
+        mcp_meta,
     }
 }
 
 /// How a task runs as an eval trial.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Trial {
     /// Every run may only read (ADR `a-skill-proves-its-gain`).
     pub held: bool,
     /// Each op gets a task skill from the metaskill of the skills folder,
     /// with no gate to ask (ADR `a-metaskill-writes-the-skill`).
     pub task_skill: bool,
+    /// The `_meta` fields of each MCP call (ADR
+    /// `lessons-prove-their-gain`).
+    pub mcp_meta: McpMeta,
 }
 
 /// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
@@ -298,13 +336,13 @@ pub async fn open(
     overlay: Option<&str>,
 ) -> Result<daemon::Daemon> {
     crate::check_free(db)?;
-    let keys = Arc::new(house_keys::HouseKeys::load(db, house_keys::process_env())?);
+    let keys = Arc::new(house_keys::HouseKeys::open(db, &house_keys::process_env())?);
     let model = crate::build_model(serve, db, |var| keys.get(var))?;
     #[cfg_attr(
         not(feature = "skills"),
         expect(unused_mut, reason = "only skills sets a field")
     )]
-    let mut extras = crate::shared_extras(config, serve, db, &keys, None).await?;
+    let mut extras = crate::shared_extras(config, serve, db, &keys, None, &trial.mcp_meta).await?;
     #[cfg(feature = "skills")]
     {
         extras.task_always = trial.task_skill;
@@ -330,6 +368,31 @@ pub async fn open(
     }
     #[cfg(not(feature = "prompt-optimizer"))]
     let _ = overlay;
+    Ok(daemon)
+}
+
+/// [`open`], then the memory catches up (issue #507). The fresh assistant
+/// of an editor calls [`open`] alone: its loop runs the upkeep itself.
+///
+/// # Errors
+///
+/// As [`open`].
+async fn open_caught_up(
+    config: &Config,
+    folder: Option<&Path>,
+    serve: &ServeArgs,
+    db: &Path,
+    uid: u32,
+    trial: Trial,
+    overlay: Option<&str>,
+) -> Result<daemon::Daemon> {
+    #[cfg_attr(
+        not(feature = "aletheia"),
+        expect(unused_mut, reason = "only a memory in AletheiaDB catches up")
+    )]
+    let mut daemon = open(config, folder, serve, db, uid, trial, overlay).await?;
+    #[cfg(feature = "aletheia")]
+    daemon.catch_up_memory().await;
     Ok(daemon)
 }
 
@@ -378,8 +441,9 @@ async fn finish(
     alarm: &mut stop::Alarm,
 ) -> Done {
     let op = tokio::spawn(async move {
+        let before = daemon.state().await;
         let response = daemon.handle_request(uid, request).await;
-        (daemon, response)
+        (daemon, before, response)
     });
     let cap = async {
         match timeout {
@@ -397,7 +461,7 @@ async fn finish(
         () = cap => return cut(Cut::Timeout(timeout.unwrap_or_default())),
         signal = alarm.next() => return cut(Cut::Signal(signal)),
     };
-    let (mut daemon, response) = match joined {
+    let (mut daemon, before, response) = match joined {
         Ok(joined) => joined,
         Err(error) => {
             return Done {
@@ -417,8 +481,17 @@ async fn finish(
         })
         .ok()
         .flatten();
+    // An op that a bound ended can leave text beside its tool calls. With
+    // no state from before the op, nobody can tell whose text it is.
+    let part = match (&response, &before, &state) {
+        (Response::NoAnswer { .. }, Ok(before), Some(after)) => {
+            daemon::part_of_answer(before.as_ref(), after)
+        }
+        _ => None,
+    };
+    let response = part.unwrap_or(response);
     let call = match &response {
-        Response::Waiting { approval } | Response::Busy { approval } => {
+        Response::Waiting { approval, .. } | Response::Busy { approval, .. } => {
             waiting_call(&mut daemon, uid, *approval).await
         }
         _ => None,
@@ -720,8 +793,15 @@ impl Ending {
                 .filter(|stop| *stop != AgentStop::Completed)
                 .map_or_else(|| word.to_owned(), stop_name),
         };
-        let waits = |approval: i64, what: &str| {
+        let waits = |approval: i64, connect: Option<&ConnectNeed>, what: &str| {
             let call = call.unwrap_or("a call");
+            if let Some(need) = connect {
+                return format!(
+                    "{call} waits for an account as request #{approval}, and lg run cannot \
+                     connect it. Run `{}` while `lg serve` runs, then run the task again",
+                    need.command()
+                );
+            }
             format!(
                 "{call} {what} as request #{approval}, and lg run cannot approve it. \
                  Set the approve mode of [sandbox] so that no call waits"
@@ -760,11 +840,16 @@ impl Ending {
                     stop: stop_name(early),
                 },
             },
-            Response::Waiting { approval } => {
-                failed(waits(*approval, "waits for an approval"), "waiting")
-            }
-            Response::Busy { approval } => failed(
-                waits(*approval, "from an earlier op waits for an approval"),
+            Response::Waiting { approval, connect } => failed(
+                waits(*approval, connect.as_ref(), "waits for an approval"),
+                "waiting",
+            ),
+            Response::Busy { approval, connect } => failed(
+                waits(
+                    *approval,
+                    connect.as_ref(),
+                    "from an earlier op waits for an approval",
+                ),
                 "busy",
             ),
             Response::NoAnswer { reason } => failed(format!("no answer: {reason}"), "failed"),
@@ -776,6 +861,36 @@ impl Ending {
             ),
             other => failed(format!("an unexpected answer: {other:?}"), "failed"),
         }
+    }
+
+    /// This ending with a hint for the caller of `lg run` in place of
+    /// [`daemon::GO_ON`], the hint for a person in a chat. With `kept`, the
+    /// database stays, so a new task can go on from this one. A fresh
+    /// database goes at the end, and nothing can.
+    fn advise(mut self, kept: bool) -> Self {
+        let mut out_of_rounds = false;
+        // The hint ends the note that the daemon puts under a partial
+        // answer. The same words of the model stay.
+        let tail = format!("{}.)", daemon::GO_ON);
+        if let Some(answer) = &mut self.answer
+            && let Some(rest) = answer.strip_suffix(&tail)
+        {
+            *answer = format!("{rest}.)");
+            out_of_rounds = true;
+        }
+        if let Some(failure) = &mut self.failure {
+            if let Some(rest) = failure.strip_suffix(daemon::GO_ON) {
+                *failure = rest.to_owned();
+                out_of_rounds = true;
+            }
+            if out_of_rounds {
+                failure.push_str(". Raise --max-steps to give the task more");
+                if kept {
+                    failure.push_str(", or run a new task on the same --db to go on");
+                }
+            }
+        }
+        self
     }
 }
 

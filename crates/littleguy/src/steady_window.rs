@@ -22,7 +22,7 @@
 //! another system prompt keeps its own. The wrapper
 //! changes only what the provider sees. The engine keeps its window.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest_agent::{
@@ -30,6 +30,8 @@ use autumn_harvest_agent::{
     ContentPart, TokenUsage,
 };
 use sha2::{Digest as _, Sha256};
+
+use crate::window_cap::{cut, places};
 
 /// The most anchors that the wrapper keeps, one per Tier 0. A few agents
 /// with different system prompts can share a model.
@@ -109,28 +111,10 @@ fn candidates(messages: &[ChatMessage]) -> Vec<(usize, Digest)> {
     let Some(end) = boundary(messages) else {
         return Vec::new();
     };
-    let mut open: HashSet<&str> = HashSet::new();
-    let mut found = Vec::new();
-    for (index, message) in messages[..end].iter().enumerate() {
-        for part in &message.content {
-            match part {
-                ContentPart::ToolCall { id, .. } => {
-                    open.insert(id.as_str());
-                }
-                ContentPart::ToolResult { tool_call_id, .. } => {
-                    open.remove(tool_call_id.as_str());
-                }
-                ContentPart::Text(_) => {}
-            }
-        }
-        if message.role != ChatRole::User || !open.is_empty() || message.content.is_empty() {
-            continue;
-        }
-        if let Some(texts) = texts(message) {
-            found.push((index, digest(texts)));
-        }
-    }
-    found
+    places(&messages[..end])
+        .into_iter()
+        .filter_map(|at| texts(&messages[at]).map(|texts| (at, digest(texts))))
+        .collect()
 }
 
 /// What the wrapper does with one request.
@@ -200,17 +184,6 @@ fn plan(messages: &[ChatMessage], half: usize, stored: Option<Digest>) -> Plan {
         })
 }
 
-/// `messages` cut at `at`: each system message before it, in order, then
-/// each message from `at` on.
-fn cut(messages: &[ChatMessage], at: usize) -> Vec<ChatMessage> {
-    messages[..at]
-        .iter()
-        .filter(|message| message.role == ChatRole::System)
-        .chain(&messages[at..])
-        .cloned()
-        .collect()
-}
-
 /// `model` with the head of the window moving in halves of `window`. With
 /// `None`, the switch is off and the model is returned as it is.
 #[must_use]
@@ -261,10 +234,8 @@ impl Steady {
     fn steadied(&self, request: &ChatRequest) -> Option<ChatRequest> {
         let at = self.plan(&request.messages).cut?;
         let messages = cut(&request.messages, at);
-        (messages != request.messages).then(|| ChatRequest {
-            messages,
-            ..request.clone()
-        })
+        (messages != request.messages)
+            .then(|| crate::request_parts::with_messages(request, messages))
     }
 }
 

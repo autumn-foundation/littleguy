@@ -25,6 +25,10 @@ pub struct Merge {
     /// A part of a section that changed on the host waits too. Its name is
     /// `<section>.<part>`, such as `sandbox.toolchains`.
     pub restart: Vec<&'static str>,
+    /// A note for each retired key of the new config
+    /// ([`Config::retired_notes`]). An owner who adds an old key and reloads
+    /// reads it then, not only at the next start.
+    pub notes: Vec<String>,
 }
 
 impl Merge {
@@ -68,7 +72,10 @@ impl Merge {
 /// `chat_relay` builds the relay client and its hooks.
 /// `google` needs the San Mateo connections. `sandbox`, `scripts` and `jobs` start a backend,
 /// `mcp` starts the servers, `durability` opens the tenant database, and
-/// `telemetry` starts the exporters.
+/// `telemetry` starts the exporters. `reversibility` sets the ceiling of
+/// the worker, which the engine reads only at start.
+///
+/// `retired` is no section. Its notes go into [`Merge::notes`].
 ///
 /// Two keys wait inside a live section: `[skills.vet] model` and
 /// `[research] judge`. Each one names a side model, and the daemon builds
@@ -76,6 +83,8 @@ impl Merge {
 /// next start, so the running model always matches the config.
 #[must_use]
 pub fn merge(current: &Config, mut next: Config) -> Merge {
+    // Read before the merge: `model` keeps its old value, with its old notes.
+    let notes = next.retired_notes();
     let mut applied = Vec::new();
     let mut restart = Vec::new();
     macro_rules! live {
@@ -112,14 +121,42 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     live!(tools);
     keep!(sandbox, scripts, jobs);
     live!(approvals, flow);
+    // `patches` and `api` name San Mateo integrations and shape the tools,
+    // so they apply at once with `tools`. The others shape a turn or a
+    // sweep and apply at once too.
+    live!(research, patches, api, editor, gate, plan, disk);
     keep!(mcp);
     live!(refine, council, runs);
-    keep!(ui, hooks, chat_relay, durability, telemetry);
+    keep!(ui, hooks, chat_relay, durability, telemetry, reversibility);
     Merge {
         config: next,
         applied,
         restart,
+        notes,
     }
+}
+
+/// The profile sections that differ between `read` and `now`, in file
+/// order: the ones that the engine reads once per run.
+///
+/// An op that waits for a decision finishes on the profile of its start.
+/// So a reload can name what that op does not see yet. `user`, `window`,
+/// `mask_tool_results_over` and `steady_window` are not here. They wrap
+/// the model, so they reach each next model call, also of that op. `clock`
+/// is not here either. It stamps a message as it arrives, so it is no part
+/// of the profile.
+#[must_use]
+pub fn profile_changes(read: &Config, now: &Config) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    macro_rules! profile {
+        ($($field:ident),*) => {
+            $(if read.$field != now.$field {
+                changed.push(stringify!($field));
+            })*
+        };
+    }
+    profile!(system, max_steps, max_request_bytes, compaction, tools);
+    changed
 }
 
 /// Keeps the side model names of `current` in `next`, and names each
@@ -161,6 +198,7 @@ pub const RESTART_SECTIONS: &[&str] = &[
     "chat_relay",
     "durability",
     "telemetry",
+    "reversibility",
 ];
 
 /// The text of the config that runs after a reload.
@@ -188,6 +226,69 @@ pub fn running_text(started: &str, reloaded: &str) -> Result<String, toml::de::E
     }
     Ok(running.to_string())
 }
+
+/// Fails to build when a field is added to [`Config`] and left out of the
+/// lists in [`merge`].
+///
+/// A field in neither `keep!` nor `live!` takes its new value with no
+/// record: `applied` and `restart` stay empty, so the
+/// reload reports that nothing changed while the running daemon has already
+/// taken the value. The destructure below names every field and uses no
+/// `..`, so a new field stops the build here. Add it to a list in [`merge`],
+/// then add it below.
+const _: () = {
+    #[expect(dead_code, reason = "the destructure is the check")]
+    const fn every_field_is_classified(config: &Config) {
+        let Config {
+            owner: _,
+            system: _,
+            user: _,
+            window: _,
+            max_steps: _,
+            max_request_bytes: _,
+            clock: _,
+            mask_tool_results_over: _,
+            steady_window: _,
+            compaction: _,
+            research: _,
+            discord: _,
+            slack: _,
+            chat_relay: _,
+            camel: _,
+            san_mateo: _,
+            google: _,
+            api: _,
+            patches: _,
+            projects: _,
+            editor: _,
+            memory: _,
+            brief: _,
+            heartbeat: _,
+            skills: _,
+            gate: _,
+            plan: _,
+            tools: _,
+            permissions: _,
+            retired: _,
+            sandbox: _,
+            scripts: _,
+            jobs: _,
+            disk: _,
+            reversibility: _,
+            approvals: _,
+            flow: _,
+            mcp: _,
+            model: _,
+            refine: _,
+            council: _,
+            runs: _,
+            ui: _,
+            hooks: _,
+            durability: _,
+            telemetry: _,
+        } = config;
+    }
+};
 
 #[cfg(test)]
 mod tests {
@@ -230,6 +331,54 @@ mod tests {
     fn a_part_of_a_live_section_is_refused() {
         let config = parse("");
         merge(&config, config.clone()).restart_in("memory", "memory.x");
+    }
+
+    #[test]
+    fn the_profile_changes_leave_out_what_wraps_the_model() {
+        let old = parse("");
+        assert_eq!(profile_changes(&old, &old), [] as [&str; 0]);
+        let new = parse(
+            "system = \"new\"\nwindow = 7\nmax_steps = 3\nclock = false\n\
+             steady_window = false\nmask_tool_results_over = 0\n[user]\nabout = \"me\"\n\
+             [compaction]\nenabled = false\n[tools]\nfiles = false\n[runs]\nkeep_days = 3",
+        );
+        assert_eq!(
+            profile_changes(&old, &new),
+            ["system", "max_steps", "compaction", "tools"]
+        );
+    }
+
+    #[test]
+    fn a_research_and_api_change_applies_at_once() {
+        // Both were in no list: the reload reported nothing and the running
+        // daemon took the value anyway.
+        let merge = merge(&parse(""), parse("[research]\nconcurrency = 4"));
+        assert!(!merge.is_empty(), "the owner is told that it changed");
+        assert_eq!(merge.applied, ["research"]);
+        assert_eq!(merge.restart, [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_reload_carries_the_note_of_each_retired_key() {
+        let old = "[tools]\ntick_writes = \"workspace\"\n[model]\nwindow = 8000";
+        let added = merge(&parse(""), parse(old));
+        assert_eq!(added.notes.len(), 2, "{:?}", added.notes);
+        assert!(added.notes[0].contains("[permissions] unattended"));
+        assert!(added.notes[1].contains("[model] window"));
+        assert_eq!(added.config.model.window, None, "`model` waits");
+        // The same file again still sets the keys, so it still says so.
+        assert_eq!(merge(&parse(old), parse(old)).notes, added.notes);
+        assert_eq!(merge(&parse(old), parse("")).notes, [] as [&str; 0]);
+    }
+
+    /// The new name of a key gives the same grant, so nothing that runs
+    /// changes, and no section with the name `retired` applies.
+    #[test]
+    fn a_retired_key_is_no_section() {
+        let old = parse("[tools]\ntick_writes = \"workspace\"");
+        let new = parse("[permissions]\nunattended = [\"workspace\"]");
+        assert_eq!(merge(&new, old.clone()).applied, [] as [&str; 0]);
+        assert_eq!(merge(&old, new).applied, [] as [&str; 0]);
     }
 
     #[test]
@@ -436,6 +585,16 @@ mod tests {
         assert_eq!(merge.applied, ["skills"]);
         assert_eq!(merge.restart, [] as [&str; 0]);
         assert!(!merge.config.skills.vet.on);
+    }
+
+    #[test]
+    fn a_new_reversibility_mode_waits_for_a_restart() {
+        let current = parse("");
+        let next = parse("[reversibility]\nmode = \"shadow\"\n");
+        let merge = merge(&current, next);
+        assert_eq!(merge.applied, [] as [&str; 0]);
+        assert_eq!(merge.restart, ["reversibility"]);
+        assert_eq!(merge.config.reversibility, None);
     }
 
     #[test]

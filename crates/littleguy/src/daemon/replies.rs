@@ -125,7 +125,7 @@ impl Daemon {
                 stores.camel_run_of(key)?.as_deref(),
                 inbound,
             ),
-            Response::Waiting { approval } | Response::Busy { approval } => {
+            Response::Waiting { approval, .. } | Response::Busy { approval, .. } => {
                 // The answer comes after the decision. A redelivery then
                 // gets it.
                 return Ok(Err(format!(

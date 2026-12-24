@@ -92,6 +92,7 @@ async fn a_child_server_gives_its_tools_and_only_the_named_variables() -> Outcom
                 "kid__env",
                 "kid__fail",
                 "kid__has_space",
+                "kid__meta",
                 "kid__picture",
                 "kid__structured",
             ],

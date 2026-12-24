@@ -109,11 +109,11 @@ fn by_words(fact: &str, entries: &[(String, String)]) -> Vec<Candidate> {
         .collect()
 }
 
-/// Whether `entries` still hold the fact of `check` in its block.
-fn holds(entries: &[(String, String)], check: &FactCheck) -> bool {
+/// Whether the block `block` still holds the entry `text` in `entries`.
+fn holds(entries: &[(String, String)], block: &str, text: &str) -> bool {
     entries
         .iter()
-        .any(|(block, text)| *block == check.block && *text == check.fact)
+        .any(|(label, entry)| label == block && entry == text)
 }
 
 /// Whether `candidate` may be older than `fact`, so the fact may end it.
@@ -168,7 +168,7 @@ impl Checker {
     /// as it was.
     async fn check(&self, check: &FactCheck, report: &mut Report) -> Result<(), AgentError> {
         let entries = self.entries().await?;
-        if !holds(&entries, check) {
+        if !holds(&entries, &check.block, &check.fact) {
             // A later edit ended the fact, so there is nothing to check.
             return Ok(());
         }
@@ -195,10 +195,17 @@ impl Checker {
         for place in named {
             // The check runs beside the loop, so a write may end the fact
             // during the call. A fact that is gone ends nothing.
-            if !holds(&self.entries().await?, check) {
+            let entries = self.entries().await?;
+            if !holds(&entries, &check.block, &check.fact) {
                 return Ok(());
             }
             let candidate = &candidates[place];
+            // A write may change the candidate during the call too. The
+            // engine removes any entry that contains the text, so the
+            // remove would end a newer entry (issue 571).
+            if !holds(&entries, &candidate.block, &candidate.text) {
+                continue;
+            }
             // The key names the candidate, not its rank. A check that runs
             // again after a restart may rank another entry in that place.
             let identity = crate::fnv::fnv1a(&format!("{}\n{}", candidate.block, candidate.text));
@@ -421,7 +428,12 @@ async fn meaning(
 }
 
 /// Writes the ended entry `id` into its block again, in `store`, the
-/// memory store below the hold. Returns the end.
+/// memory store below `facts::Superseding`. Returns the end.
+///
+/// The entry keeps the date that it had, so it never looks as new as the
+/// fact that ended it. A block holds one current fact for each key. So a
+/// newer fact with the key of the entry ends, and gets an end of its own
+/// that the owner can restore (issue 331).
 ///
 /// # Errors
 ///
@@ -437,18 +449,38 @@ pub async fn restore(
         Some(_) => return Err(format!("end {id} is restored already")),
         None => return Err(format!("{id} is not an end of a fact")),
     };
-    let add = MemoryOp::Add {
-        block: end.block.clone(),
-        text: conflict::without_date(&end.entry),
-    };
     let scope = MemoryScope::new(end.scope.clone());
+    // A saved attempt may be in the block already, so its row names the fact
+    // that it replaces.
+    let displaced = if end.attempt.is_some() {
+        end.displaced.clone()
+    } else {
+        store
+            .load(&scope)
+            .await
+            .map_err(|error| format!("end {id} did not restore: {error}"))?
+            .iter()
+            .find(|block| block.label == end.block)
+            .and_then(|block| crate::facts::replaced(&block.entries, &end.entry).cloned())
+    };
+    let op = match &displaced {
+        Some(old) => MemoryOp::Replace {
+            block: end.block.clone(),
+            old: old.clone(),
+            text: end.entry.clone(),
+        },
+        None => MemoryOp::Add {
+            block: end.block.clone(),
+            text: end.entry.clone(),
+        },
+    };
     crate::held::apply_once(
         store,
         &scope,
-        add,
+        op,
         &format!("restore:{id}"),
         end.attempt,
-        |state| record.save_end_attempt(id, state),
+        |state| record.save_end_attempt(id, state, displaced.as_deref()),
     )
     .await
     .map_err(|error| format!("end {id} did not restore: {error}"))?;

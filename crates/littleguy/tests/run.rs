@@ -124,6 +124,34 @@ fn a_dash_reads_the_task_from_stdin() -> TestResult {
     Ok(())
 }
 
+/// A task over the cap of one message fails the start, in words that name
+/// the size and the way out (issue #578).
+#[test]
+fn a_task_too_long_for_one_message_fails_the_start() -> TestResult {
+    let place = Place::new()?;
+    let mut child = place
+        .lg()
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("no stdin")?
+        .write_all("a".repeat(300_000).as_bytes())?;
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let text = stderr(&output);
+    assert!(text.contains("too long"), "{text}");
+    assert!(text.contains("262144"), "{text}");
+    assert!(text.contains("file"), "{text}");
+    assert!(!text.contains("signal_payload"), "{text}");
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
 #[test]
 fn a_task_runs_with_no_home_and_no_user() -> TestResult {
     let place = Place::new()?;
@@ -320,6 +348,8 @@ mod on_a_provider {
     enum Canned {
         /// A call of `run_code` with these arguments.
         Code(Value),
+        /// The text, and beside it a call of `run_code` with the arguments.
+        Said(&'static str, Value),
         /// A plain answer.
         Text(&'static str),
         /// An HTTP error.
@@ -399,6 +429,11 @@ mod on_a_provider {
     /// The message and finish reason of `canned`, as one choice.
     fn choice(canned: &Canned, n: usize) -> (Value, &'static str) {
         match canned {
+            Canned::Said(text, arguments) => {
+                let (mut message, finish) = choice(&Canned::Code(arguments.clone()), n);
+                message["content"] = json!(text);
+                (message, finish)
+            }
             Canned::Code(arguments) => (
                 json!({"role": "assistant", "content": null, "tool_calls": [{
                     "index": 0,
@@ -514,6 +549,37 @@ mod on_a_provider {
         check_trajectory(&trajectory)?;
         #[cfg(not(feature = "trajectory"))]
         assert!(!trajectory.exists());
+        Ok(())
+    }
+
+    /// A task that used its rounds names the flag that gives more. Its
+    /// fresh database goes, so there is nothing to go on from. A `--db`
+    /// that stays can go on (issue #578).
+    #[test]
+    fn a_task_out_of_rounds_names_the_flag_and_only_a_kept_db_goes_on() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Code(
+            json!({"runtime": "sh", "code": "echo hi"}),
+        )])?;
+        let config = place.config(&coding_config(&place.path("work")))?;
+        let task = || {
+            let mut command = on_provider(&place, &provider.base, &config);
+            command.args(["--max-steps", "1", "make the file"]);
+            command
+        };
+        let fresh = task().output()?;
+        assert_eq!(fresh.status.code(), Some(1), "{fresh:?}");
+        let text = stderr(&fresh);
+        assert!(text.contains("--max-steps"), "{text}");
+        assert!(!text.contains("go on"), "{text}");
+        assert!(!stdout(&fresh)?.contains("go on"), "{fresh:?}");
+
+        let kept = task().arg("--db").arg(place.path("kept.db")).output()?;
+        assert_eq!(kept.status.code(), Some(1), "{kept:?}");
+        let text = stderr(&kept);
+        assert!(text.contains("--max-steps"), "{text}");
+        assert!(text.contains("on the same --db to go on"), "{text}");
+        assert!(!text.contains("Ask me"), "{text}");
         Ok(())
     }
 
@@ -805,6 +871,68 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// A call of `run_code` that prints `n`, so no two calls repeat.
+    fn echo(n: usize) -> Value {
+        json!({"runtime": "sh", "code": format!("echo {n}")})
+    }
+
+    #[test]
+    fn a_task_past_its_tool_rounds_prints_the_part_of_its_answer() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![
+            Canned::Said("A first look.", echo(1)),
+            Canned::Said("Half of the answer.", echo(2)),
+            // This turn meets the cap, so its call never runs.
+            Canned::Said("All tests pass now.", echo(3)),
+        ])?;
+        let work = place.path("work");
+        std::fs::create_dir_all(&work)?;
+        let config = place.config(&coding_config(&work))?;
+        let output = on_provider(&place, &provider.base, &config)
+            .args(["--max-steps", "2", "go"])
+            .output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let answer = stdout(&output)?;
+        assert!(answer.starts_with("Half of the answer."), "{output:?}");
+        assert!(answer.contains("I stopped early"), "{output:?}");
+        assert!(!answer.contains("All tests pass"), "{output:?}");
+        // The database is gone, so there is nothing to go on from (#578).
+        assert!(!answer.contains("go on"), "{output:?}");
+        let log = stderr(&output);
+        assert!(log.contains("Raise --max-steps"), "{log}");
+        assert!(log.contains("lg run: steps_exhausted, 2 rounds"), "{log}");
+        assert_eq!(provider.requests()?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_that_fails_never_prints_the_part_of_an_earlier_task() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![
+            Canned::Said("Half of the answer.", echo(1)),
+            Canned::Said("More to do.", echo(2)),
+            Canned::Status(400),
+        ])?;
+        let work = place.path("work");
+        std::fs::create_dir_all(&work)?;
+        let config = place.config(&coding_config(&work))?;
+        let db = place.path("kept.db");
+        let task = || {
+            on_provider(&place, &provider.base, &config)
+                .arg("--db")
+                .arg(&db)
+                .args(["--max-steps", "1", "go"])
+                .output()
+        };
+        let first = task()?;
+        assert!(stdout(&first)?.starts_with("Half of"), "{first:?}");
+        let second = task()?;
+        assert_eq!(second.status.code(), Some(1), "{second:?}");
+        assert_eq!(stdout(&second)?, "", "{second:?}");
+        assert_eq!(provider.requests()?.len(), 3);
+        Ok(())
+    }
+
     #[test]
     fn a_model_that_refuses_each_call_fails_the_task() -> TestResult {
         let place = Place::new()?;
@@ -1049,4 +1177,41 @@ mod with_a_silent_collector {
         assert!(took < Duration::from_secs(3), "{took:?}");
         Ok(())
     }
+}
+
+/// Issue 507: `lg run` on a database whose memory moves from `memory.db`
+/// fills the vectors and links the entities, so a search finds it.
+#[cfg(feature = "entity-graph")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_that_moves_under_lg_run_is_searchable() -> TestResult {
+    use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
+    use littleguy_stores::aletheia::AletheiaStores;
+    let place = Place::new()?;
+    let db = place.path("work/lg.db");
+    {
+        let old = littleguy_stores::SqliteStores::open(place.path("work/memory.db"))?;
+        let op = MemoryOp::Add {
+            block: String::from("memory"),
+            text: String::from("bob | knows | carol"),
+        };
+        let scope = MemoryScope::new("agent:assistant/tester");
+        old.apply(&scope, op, &EditKey::new("k1")).await?;
+    }
+    let output = place.lg().arg("--db").arg(&db).arg("hello").output()?;
+    assert!(output.status.success(), "{output:?}");
+    let embedder = std::sync::Arc::new(littleguy_core::embed::HashingEmbedder::default());
+    let stores = AletheiaStores::open(place.path("work/memory.aletheia"), embedder, 0).await?;
+    // Nothing waits: the task did both passes.
+    assert_eq!(stores.link_entities().await?, 0);
+    let settings = littleguy_stores::aletheia::reembed::Settings::default();
+    assert_eq!(stores.fill(&settings).await?, 0);
+    assert!(
+        stores
+            .health()
+            .await?
+            .labels
+            .iter()
+            .any(|label| label.label == "Entity")
+    );
+    Ok(())
 }

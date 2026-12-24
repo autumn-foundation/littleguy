@@ -7,13 +7,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use littleguy_core::code_text;
+use littleguy_core::plural::{counted, noun};
 use std::fmt::Write as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::protocol::{
-    ApprovalEntry, ConnectionEntry, GoalEntry, IdeaEntry, MAX_REQUEST_BYTES, OverlayEntry,
-    PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
+    ApprovalEntry, ConnectNeed, ConnectionEntry, GoalEntry, HeldSections, IdeaEntry,
+    MAX_REQUEST_BYTES, OverlayEntry, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry,
+    too_long,
 };
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
@@ -247,7 +249,25 @@ fn render_ended(ends: &[crate::protocol::EndItem]) -> String {
         .join("\n")
 }
 
-/// What `lg recall` prints: one line per hit, best first.
+/// The lines under a recalled finding: what its quote leaves out, and its
+/// quote when `text` does not show it. The support pass can keep a better
+/// quote than the one in the text. Both are outside text, so each stays on
+/// one line and shows each control character as a mark.
+fn grounding_lines(hit: &crate::protocol::RecallHit) -> String {
+    let shown = littleguy_core::quote::split(&hit.text).quote;
+    let quote = hit.quote.as_ref().filter(|_| hit.quote != shown);
+    [("missing", hit.missing.as_ref()), ("quote", quote)]
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let value = one_line(value?);
+            Some(format!("\n  {name}: {value}"))
+        })
+        .collect()
+}
+
+/// What `lg recall` prints: one line per hit, best first. A finding shows
+/// its support grade before its text, so a weak one does not read as an
+/// ordinary hit (issue #328).
 fn render_recalled(
     hits: &[crate::protocol::RecallHit],
     dropped: Option<&crate::protocol::RecallDropped>,
@@ -286,7 +306,15 @@ fn render_recalled(
                 .via
                 .as_ref()
                 .map_or_else(String::new, |via| format!(" (through {})", via.entity));
-            format!("[{}{at}{old}] {}{through}", hit.kind, hit.text)
+            let support = hit.support.as_deref().map_or_else(String::new, |support| {
+                format!(" (support: {})", code_text::text(support))
+            });
+            let disputed = if hit.disputed { " (disputed)" } else { "" };
+            let grounding = grounding_lines(hit);
+            format!(
+                "[{}{at}{old}{support}{disputed}] {}{through}{grounding}",
+                hit.kind, hit.text
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -301,7 +329,9 @@ fn render_recalled(
 )]
 pub fn render(response: &Response) -> (String, bool) {
     match response {
-        Response::Reply { text, .. } | Response::MemoryMerged { text } => (text.clone(), true),
+        Response::Reply { text, .. }
+        | Response::MemoryMerged { text }
+        | Response::Noted { text } => (text.clone(), true),
         Response::Duplicate { last_answer } => (
             format!(
                 "(already delivered) {}",
@@ -328,14 +358,40 @@ pub fn render(response: &Response) -> (String, bool) {
             String::from("no paired sender has that id. A sender from the config file stays"),
             false,
         ),
-        Response::Waiting { approval } => (
+        Response::Waiting {
+            approval,
+            connect: Some(need),
+        } => (
+            format!(
+                "request #{approval} waits for an account. {}",
+                connect_steps(*approval, need)
+            ),
+            true,
+        ),
+        Response::Busy {
+            approval,
+            connect: Some(need),
+        } => (
+            format!(
+                "the assistant waits for an account on request #{approval}. {}",
+                connect_steps(*approval, need)
+            ),
+            false,
+        ),
+        Response::Waiting {
+            approval,
+            connect: None,
+        } => (
             format!(
                 "waiting for approval of request #{approval}. Run `lg approvals` to read it, \
                  then `lg approve {approval}` or `lg deny {approval}`"
             ),
             true,
         ),
-        Response::Busy { approval } => (
+        Response::Busy {
+            approval,
+            connect: None,
+        } => (
             format!(
                 "the assistant waits for a decision on request #{approval}. Decide it first \
                  with `lg approve {approval}` or `lg deny {approval}`"
@@ -423,19 +479,38 @@ pub fn render(response: &Response) -> (String, bool) {
             ),
             false,
         ),
-        Response::Reloaded { applied, restart } => (render_reload(applied, restart), true),
-        Response::History { turns } => (render_history(turns), true),
+        Response::Reloaded {
+            applied,
+            restart,
+            notes,
+            held,
+        } => (render_reload(applied, restart, notes, held.as_ref()), true),
+        Response::History { turns } | Response::EditorReplay { turns, .. } => {
+            (render_history(turns), true)
+        }
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
         Response::Answered => (String::from("the editor answer is in"), true),
+        Response::EditorThread { joined: true } => (
+            String::from("the thread is in the conversation that goes on"),
+            true,
+        ),
+        Response::EditorThread { joined: false } => (
+            String::from("the thread has no message in the conversation that goes on"),
+            true,
+        ),
         Response::Stopped { stopped: true } => (String::from("the op stops"), true),
         Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
         Response::Conversations {
             entries,
             keep_days,
             partial,
-        } => (render_conversations(entries, *keep_days, *partial), true),
+            owner,
+        } => (
+            render_conversations(entries, *keep_days, *partial, owner.as_deref()),
+            true,
+        ),
         Response::Conversation { turns, .. } => (render_past(turns), true),
         Response::FoundPast { phrase, hits, more } => (render_found(phrase, hits, *more), true),
         Response::Workspace { files } => (render_workspace(files), true),
@@ -445,13 +520,16 @@ pub fn render(response: &Response) -> (String, bool) {
             answered,
         } => (render_plans(goals, ideas, answered), true),
         Response::SqlProfile { profile } => (render_sql(profile), true),
-        Response::Spend { models, .. } => (render_spend(models), true),
+        Response::Spend {
+            models, partial, ..
+        } => (render_spend(models, *partial), true),
         Response::Ahead {
             now_ms,
             hours,
             timer_ms,
             heartbeat,
             entries,
+            ..
         } => (
             render_ahead(*now_ms, *hours, *timer_ms, heartbeat.as_ref(), entries),
             true,
@@ -483,6 +561,14 @@ pub fn render(response: &Response) -> (String, bool) {
             render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
             true,
         ),
+        Response::Reversibility {
+            mode,
+            counters,
+            demoted,
+        } => (
+            render_reversibility(mode, counters.as_deref(), demoted),
+            true,
+        ),
         Response::Shelf {
             now_ms,
             days,
@@ -493,6 +579,12 @@ pub fn render(response: &Response) -> (String, bool) {
             render_shelf(*now_ms, *days, *partial, *catalog, shelf),
             true,
         ),
+        Response::Sources {
+            now_ms,
+            days,
+            partial,
+            sources,
+        } => (render_sources(*now_ms, *days, *partial, sources), true),
         Response::BriefWait {
             days,
             partial,
@@ -536,13 +628,19 @@ pub fn render(response: &Response) -> (String, bool) {
             gate,
             chains,
             metaskill,
+            sync_failure,
             ..
         } => {
             let listed = render_skills(skills, invalid, drafts, gate.as_deref());
-            // Each risky path of the kept library comes after the skills,
-            // one per line (ADR `a-skill-is-vetted-for-its-use`). The
-            // metaskill line goes last.
-            let lines: Vec<String> = std::iter::once(listed)
+            // A failed sync goes first: the assistant runs on an older
+            // skill set until it clears. Each risky path of the kept
+            // library comes after the skills, one per line (ADR
+            // `a-skill-is-vetted-for-its-use`). The metaskill line goes
+            // last.
+            let lines: Vec<String> = sync_failure
+                .iter()
+                .map(|failure| format!("error: {failure}"))
+                .chain(std::iter::once(listed))
                 .filter(|listed| !listed.is_empty())
                 .chain(
                     chains
@@ -555,6 +653,7 @@ pub fn render(response: &Response) -> (String, bool) {
         }
         Response::Metaskill { metaskill } => (render_metaskill(metaskill), true),
         Response::KeptVets { vets, unread } => (render_kept_vets(vets, unread), true),
+        Response::LessonEvals { runs } => (render_lesson_runs(runs), true),
         Response::SkillConsolidation { consolidation } => {
             (render_consolidation(consolidation), true)
         }
@@ -621,6 +720,21 @@ fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
         for link in &cluster.links {
             let _ = writeln!(out, "  {} ~ {}: {}", link.a, link.b, link.score);
         }
+    }
+    for ask in &found.asks {
+        let state = ask.draft.map_or_else(
+            || String::from("no draft"),
+            |id| {
+                let gain = if ask.failed { ", no gain" } else { "" };
+                format!("draft {id}{gain}")
+            },
+        );
+        let _ = writeln!(
+            out,
+            "ask {} across agents ({state}): {}",
+            ask.id,
+            ask.sources.join(", ")
+        );
     }
     for merge in &found.merges {
         let _ = writeln!(
@@ -726,6 +840,29 @@ fn metaskill_line(metaskill: &crate::protocol::MetaskillEntry) -> String {
     )
 }
 
+/// The answer to a command that changes the metaskill, as the CLI prints
+/// it: `done` and the version line in place of the skills listing. A
+/// failed sync still goes first, as in the listing. Any other answer, such
+/// as a refusal, prints as [`render`] does.
+#[must_use]
+pub fn render_metaskill_done(response: &Response, done: &str) -> (String, bool) {
+    let Response::Skills {
+        metaskill,
+        sync_failure,
+        ..
+    } = response
+    else {
+        return render(response);
+    };
+    let lines: Vec<String> = sync_failure
+        .iter()
+        .map(|failure| format!("error: {failure}"))
+        .chain(std::iter::once(done.to_owned()))
+        .chain(metaskill.iter().map(|metaskill| metaskill_line(metaskill)))
+        .collect();
+    (lines.join("\n"), true)
+}
+
 /// The metaskill, its version line first, and each problem of a refused
 /// file last.
 fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
@@ -798,6 +935,34 @@ fn render_metaskill(metaskill: &crate::protocol::MetaskillEntry) -> String {
         );
     }
     out
+}
+
+/// One line per eval run of a lesson draft, newest first: its number, its
+/// state, its means and why it ran (ADR `lessons-prove-their-gain`).
+fn render_lesson_runs(runs: &[crate::protocol::EvalRunEntry]) -> String {
+    if runs.is_empty() {
+        return String::from("no eval run of this lesson");
+    }
+    let mean = |value: Option<u32>| value.map_or_else(|| String::from("-"), |n| n.to_string());
+    runs.iter()
+        .map(|run| {
+            let note = run
+                .note
+                .as_deref()
+                .map(|note| format!(": {note}"))
+                .unwrap_or_default();
+            format!(
+                "run {} {} {}, with {} without {} ({}){note}",
+                run.id,
+                run.name,
+                run.state,
+                mean(run.with_mean),
+                mean(run.without_mean),
+                run.reason
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The dry-run vet of each kept item, with each operation and the answer
@@ -1147,12 +1312,13 @@ fn render_diary(zone: &str, partial: bool, days: &[littleguy_core::diary::Day]) 
     for day in days {
         let blocks = usize::try_from(day.bar.div_ceil(10)).unwrap_or(10);
         lines.push(format!(
-            "{}  {:<10} {:>4} calls  {:>9}  {} ticks, {} with a model call",
+            "{}  {:<10} {:>4} {:<5}  {:>11}  {}, {} with a model call",
             day.label,
             "#".repeat(blocks),
             day.calls,
+            noun(day.calls, "call"),
             day.cost(),
-            day.ticks,
+            counted(day.ticks, "tick"),
             day.spent_ticks()
         ));
     }
@@ -1162,6 +1328,11 @@ fn render_diary(zone: &str, partial: bool, days: &[littleguy_core::diary::Day]) 
         ));
     }
     lines.join("\n")
+}
+
+/// `n` as the count of a noun.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// The rhythm (ADR `the-owner-sees-when-they-write`): one row of 24
@@ -1180,8 +1351,9 @@ fn render_rhythm(
     const MARKS: [char; 5] = ['.', '-', '+', '*', '#'];
     let mut lines = vec![
         format!(
-            "{} turns of the web and the CLI in the last {days} days, by hour in {zone}",
-            rhythm.turns
+            "{} of the web and the CLI in the last {}, by hour in {zone}",
+            counted(rhythm.turns, "turn"),
+            counted(days.into(), "day")
         ),
         String::from("     0         1         2"),
         String::from("     012345678901234567890123"),
@@ -1209,6 +1381,73 @@ fn render_rhythm(
     lines.join("\n")
 }
 
+/// The reversibility counters (ADR `write-reversibility-in-shadow`): the
+/// mode, each demoted tool with its clear, the share of the calls that
+/// `enforce` stops, then each cell and rule that stops one.
+fn render_reversibility(
+    mode: &str,
+    counters: Option<&autumn_harvest_agent::reversibility::RevCounters>,
+    demoted: &[crate::protocol::DemotedTool],
+) -> String {
+    use littleguy_core::reversibility::{OLD_COUNTS, Tally, cell_name};
+
+    let mut lines = vec![format!("reversibility: {mode}")];
+    lines.extend(demoted.iter().map(|entry| {
+        format!(
+            "`{tool}` broke its class {count} times, so no call of it can be undone. Trust it \
+             again with `lg reversibility clear {tool}`",
+            tool = entry.tool,
+            count = entry.violations
+        )
+    }));
+    let Some(counters) = counters else {
+        lines.push(String::from(if mode == "off" {
+            "no counters: set [reversibility] mode = \"shadow\" to count what enforce would do"
+        } else {
+            "no counters yet: they start with the next op"
+        }));
+        return lines.join("\n");
+    };
+    if mode == "off" {
+        lines.push(String::from(OLD_COUNTS));
+    }
+    let tally = Tally::of(counters);
+    lines.push(tally.headline());
+    if tally.calls > 0 {
+        lines.push(format!(
+            "{} calls ran while a person watched, over {} ops in shadow",
+            tally.attended, tally.shadow_starts
+        ));
+    }
+    for (cell, count) in &tally.would_ask {
+        lines.push(format!("  would ask   {:<24} {count}", cell_name(*cell)));
+    }
+    for (cell, count) in &tally.would_deny {
+        lines.push(format!("  would deny  {:<24} {count}", cell_name(*cell)));
+    }
+    if tally.pivot_asks > 0 {
+        lines.push(format!("  pivot asks  {:<24} {}", "", tally.pivot_asks));
+    }
+    if tally.other_rules > 0 {
+        lines.push(format!("  other rules {:<24} {}", "", tally.other_rules));
+    }
+    if tally.units > 0 || tally.violations > 0 {
+        lines.push(format!(
+            "units {}, violations {}",
+            tally.units, tally.violations
+        ));
+    }
+    if !tally.unknown.is_empty() {
+        let causes: Vec<String> = tally
+            .unknown
+            .iter()
+            .map(|(cause, count)| format!("{cause} {count}"))
+            .collect();
+        lines.push(format!("unknown outcomes: {}", causes.join(", ")));
+    }
+    lines.join("\n")
+}
+
 /// The shelf (ADR `the-owner-sees-which-skills-earn-their-place`): one
 /// line for each kept skill, the idle ones first, then the advice.
 fn render_shelf(
@@ -1224,8 +1463,9 @@ fn render_shelf(
         return String::from("no kept skill");
     }
     let mut lines = vec![format!(
-        "{} kept skills, the last {days} days: {} idle",
-        shelf.rows.len(),
+        "{}, the last {}: {} idle",
+        counted(count(shelf.rows.len()), "kept skill"),
+        counted(days.into(), "day"),
         shelf.idle
     )];
     if partial {
@@ -1256,6 +1496,60 @@ fn render_shelf(
     lines.join("\n")
 }
 
+/// The sources (ADR `the-owner-sees-what-the-assistant-reads`): the
+/// verdict, one line for each host, the most pages first, then the thin
+/// reasons.
+fn render_sources(
+    now_ms: i64,
+    days: u32,
+    partial: bool,
+    sources: &littleguy_core::sources::Sources,
+) -> String {
+    use littleguy_core::lately::ago;
+
+    let mut lines = vec![format!(
+        "the last {}: {}. {}",
+        counted(days.into(), "day"),
+        sources.verdict.word(),
+        littleguy_core::sources::advice(sources)
+    )];
+    if partial {
+        lines.push(String::from(
+            "the fetch log keeps its newest rows only, so older pages of the window are gone",
+        ));
+    }
+    for host in &sources.hosts {
+        let thin = if host.thin > 0 {
+            format!(", {} thin", host.thin)
+        } else {
+            String::new()
+        };
+        let mostly = if host.mostly_thin {
+            "  [mostly thin]"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{:<32} {}{thin}, last {}{mostly}",
+            host.host,
+            counted(host.pages, "page"),
+            ago(host.last_ms, now_ms)
+        ));
+    }
+    if sources.more_hosts > 0 {
+        lines.push(format!("and {}", counted(sources.more_hosts, "more host")));
+    }
+    if !sources.reasons.is_empty() {
+        let reasons: Vec<String> = sources
+            .reasons
+            .iter()
+            .map(|(reason, n)| format!("{reason} {n}"))
+            .collect();
+        lines.push(format!("thin, by reason: {}", reasons.join(", ")));
+    }
+    lines.join("\n")
+}
+
 /// The brief wait (ADR `the-brief-meets-the-owner`): one line for each
 /// morning, the newest first, then the advice on the time of the brief.
 fn render_brief_wait(
@@ -1269,21 +1563,27 @@ fn render_brief_wait(
     let mut lines = Vec::new();
     if let Some(brief) = brief {
         lines.push(format!(
-            "the brief at \"{}\" in {}, the last {days} days: {} mornings, \
-             you wrote after it on {}, before it on {}, not at all on {}",
+            "the brief at \"{}\" in {}, the last {}: {}, \
+             you wrote after it on {}, before it on {}, not at all on {}{}",
             brief.schedule,
             brief.zone,
-            wait.mornings.len(),
+            counted(days.into(), "day"),
+            counted(count(wait.mornings.len()), "morning"),
             wait.after,
             wait.before,
-            wait.silent
+            wait.silent,
+            if wait.open.is_some() {
+                ", not yet today"
+            } else {
+                ""
+            }
         ));
         if let Some(median) = wait.median_wait {
             lines.push(format!("median wait {}", span(median)));
         }
         for morning in &wait.mornings {
             let first = morning.first.map_or_else(
-                || String::from("no turn"),
+                || String::from(wait.no_turn(morning)),
                 |first| {
                     morning.waited().map_or_else(
                         || format!("first turn {}, before the brief", clock(first)),
@@ -1291,8 +1591,13 @@ fn render_brief_wait(
                     )
                 },
             );
+            let moved = if morning.moved {
+                " (not the slot of today)"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{}  brief {}  {first}",
+                "{}  brief {}{moved}  {first}",
                 morning.date,
                 clock(morning.brief)
             ));
@@ -1300,7 +1605,7 @@ fn render_brief_wait(
     }
     if partial {
         lines.push(String::from(
-            "the runtime purged old runs, so older turns of the window are gone",
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing",
         ));
     }
     let advice = advice(wait, brief);
@@ -1374,43 +1679,42 @@ fn render_ahead(
     lines.join("\n")
 }
 
-/// One line per goal and per idea, with its number.
-/// The SQL profile as lines: the slowest statements by total time, each
-/// with its runs and the flags of its plan (ADR sql-profiling).
 /// One line for each model, then the total. A cost with unpriced calls is
-/// a floor, so it carries a `+`.
-fn render_spend(models: &[crate::protocol::ModelSpend]) -> String {
-    if models.is_empty() {
-        return String::from("no model calls");
-    }
-    let dollars = |micros: u64, floor: bool| {
-        let cents = micros.div_ceil(10_000);
-        format!(
-            "${}.{:02}{}",
-            cents / 100,
-            cents % 100,
-            if floor { "+" } else { "" }
-        )
-    };
+/// a floor, so it carries a `+`. A `partial` window starts before the
+/// oldest call that the ledger keeps, and a last line says so.
+fn render_spend(models: &[crate::protocol::ModelSpend], partial: bool) -> String {
+    use littleguy_core::diary::dollars;
+
     let mut lines: Vec<String> = models
         .iter()
         .map(|row| {
             format!(
-                "{}: {} calls, {} in, {} out, {}",
+                "{}: {}, {} in, {} out, {}",
                 row.model,
-                row.calls,
+                counted(row.calls, "call"),
                 row.input_tokens,
                 row.output_tokens,
                 dollars(row.cost_usd_micros, row.unpriced_calls > 0)
             )
         })
         .collect();
-    let total: u64 = models.iter().map(|row| row.cost_usd_micros).sum();
-    let floor = models.iter().any(|row| row.unpriced_calls > 0);
-    lines.push(format!("total: {}", dollars(total, floor)));
+    if models.is_empty() {
+        lines.push(String::from("no model calls in this window"));
+    } else {
+        let total: u64 = models.iter().map(|row| row.cost_usd_micros).sum();
+        let floor = models.iter().any(|row| row.unpriced_calls > 0);
+        lines.push(format!("total: {}", dollars(total, floor)));
+    }
+    if partial {
+        lines.push(String::from(
+            "the ledger keeps the runs of [runs] keep_days only, so older calls may be gone",
+        ));
+    }
     lines.join("\n")
 }
 
+/// The SQL profile as lines: the slowest statements by total time, each
+/// with its runs and the flags of its plan (ADR sql-profiling).
 fn render_sql(profile: &littleguy_stores::sql_profile::Snapshot) -> String {
     use littleguy_stores::sql_profile::millis;
     let mut lines = vec![format!(
@@ -1505,9 +1809,20 @@ fn render_history(turns: &[Turn]) -> String {
         .join("\n\n")
 }
 
-/// The past conversations, one line each, under the retention window.
-fn render_conversations(entries: &[ConversationEntry], keep_days: u32, partial: bool) -> String {
-    let mut lines = vec![keep_line(keep_days)];
+/// The past conversations, one line each, under the owner and the
+/// retention window. The owner line shows why a history is empty after a
+/// start under another `$USER` (issue #424).
+fn render_conversations(
+    entries: &[ConversationEntry],
+    keep_days: u32,
+    partial: bool,
+    owner: Option<&str>,
+) -> String {
+    let mut lines: Vec<String> = owner
+        .map(|owner| format!("owner: {owner}"))
+        .into_iter()
+        .collect();
+    lines.push(keep_line(keep_days));
     if entries.is_empty() {
         lines.push(String::from("no conversation yet"));
     }
@@ -1621,19 +1936,35 @@ fn render_past(turns: &[PastTurn]) -> String {
         .join("\n\n")
 }
 
-/// The sections a reload applied, and the sections that wait.
-fn render_reload(applied: &[String], restart: &[String]) -> String {
+/// The sections a reload applied, the sections that an op in a wait does
+/// not see yet, the sections that wait for a start, and what to write for
+/// each retired key.
+fn render_reload(
+    applied: &[String],
+    restart: &[String],
+    notes: &[String],
+    held: Option<&HeldSections>,
+) -> String {
     let mut lines = vec![if applied.is_empty() {
         String::from("the config changed nothing that runs")
     } else {
         format!("applied: {}", applied.join(", "))
     }];
+    if let Some(held) = held {
+        lines.push(format!(
+            "from the next message: {}. Request #{} waits for you, and its \
+             message finishes with the old values",
+            held.sections.join(", "),
+            held.approval
+        ));
+    }
     if !restart.is_empty() {
         lines.push(format!(
             "at the next start of `lg serve`: {}",
             restart.join(", ")
         ));
     }
+    lines.extend(notes.iter().map(|note| format!("note: {note}")));
     lines.join("\n")
 }
 
@@ -1666,14 +1997,43 @@ fn render_overlay_line(entry: &OverlayEntry) -> String {
     )
 }
 
-/// Each call that waits, with what it does.
+/// What the owner does about request `approval`, which waits for a
+/// connect. It never names `lg approve`: an approval with no connection
+/// only makes the call ask again, and a call asks a few times at most.
+fn connect_steps(approval: i64, need: &ConnectNeed) -> String {
+    format!(
+        "Run `{}`, and the call goes on by itself. `lg history` then shows the answer. \
+         To go on without the account, run `lg deny {approval}`",
+        need.command()
+    )
+}
+
+/// Each call that waits, with what it does. A call that waits for a
+/// connect says how to connect.
 fn render_approvals(entries: &[ApprovalEntry]) -> String {
     if entries.is_empty() {
-        return String::from("no calls wait for approval");
+        return String::from("no calls wait for an approval or a connect");
     }
     entries
         .iter()
-        .map(|e| format!("#{} {}\n{}", e.id, e.tool, e.text))
+        .map(|e| {
+            let text = e.connect.as_ref().map_or_else(
+                || format!("#{} {}\n{}", e.id, e.tool, e.text),
+                |need| {
+                    format!(
+                        "#{} {} (waits for a connect)\n{}\n{}",
+                        e.id,
+                        e.tool,
+                        e.text,
+                        connect_steps(e.id, need)
+                    )
+                },
+            );
+            match crate::approvals::Extras::of(e).text(e.id, usize::MAX) {
+                Some(more) => format!("{text}\n{more}"),
+                None => text,
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -1718,23 +2078,170 @@ mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
 
+    /// Issue 545: the owner reads each open ask for a merge across agents.
+    #[test]
+    fn the_consolidation_lists_each_open_ask() {
+        let ask = |id, draft| crate::protocol::OpenMergeAsk {
+            id,
+            digest: String::from("d"),
+            sources: vec![String::from("ana/mail"), String::from("bo/post")],
+            draft,
+            failed: draft.is_some(),
+        };
+        let text = render_consolidation(&crate::protocol::SkillConsolidation {
+            asks: vec![ask(1, None), ask(2, Some(9))],
+            ..Default::default()
+        });
+        assert!(
+            text.contains("ask 1 across agents (no draft): ana/mail, bo/post"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ask 2 across agents (draft 9, no gain)"),
+            "{text}"
+        );
+    }
+
+    /// autumn-harvest issue #3163: a failed skill sync leads the listing.
+    #[test]
+    fn a_failed_skill_sync_leads_the_skills_listing() {
+        let listing = |sync_failure: Option<String>| Response::Skills {
+            skills: Vec::new(),
+            invalid: Vec::new(),
+            drafts: Vec::new(),
+            gate: None,
+            eval_runs: Vec::new(),
+            kept_evals: Vec::new(),
+            consolidation: None,
+            chains: Vec::new(),
+            metaskill: None,
+            sync_failure,
+        };
+        let (text, _) = render(&listing(Some(
+            "the skills did not reach the assistant: x".into(),
+        )));
+        assert!(
+            text.starts_with("error: the skills did not reach the assistant: x"),
+            "{text}"
+        );
+        let (text, _) = render(&listing(None));
+        assert!(!text.contains("error:"), "{text}");
+    }
+
+    #[test]
+    fn the_runs_of_a_lesson_render_one_per_line() {
+        let run = |id, state: &str, with_mean, note: Option<&str>| crate::protocol::EvalRunEntry {
+            id,
+            subject: String::from("lesson"),
+            draft: None,
+            name: String::from("lesson:l"),
+            reason: String::from("draft 3"),
+            state: state.to_owned(),
+            trials: 5,
+            margin: 200,
+            with_mean,
+            without_mean: with_mean.map(|_| 500),
+            note: note.map(str::to_owned),
+            created_ms: 1,
+            finished_ms: None,
+            evals: Vec::new(),
+            draft_status: None,
+            keeps_apart_as: None,
+            cases: Vec::new(),
+        };
+        let (text, ok) = render(&Response::LessonEvals {
+            runs: vec![
+                run(2, "gain", Some(900), None),
+                run(1, "superseded", None, Some("waits for the daily trial cap")),
+            ],
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "run 2 lesson:l gain, with 900 without 500 (draft 3)\n\
+             run 1 lesson:l superseded, with - without - (draft 3): waits for the daily trial cap"
+        );
+        let (text, _) = render(&Response::LessonEvals { runs: Vec::new() });
+        assert_eq!(text, "no eval run of this lesson");
+    }
+
     #[test]
     fn a_reload_names_the_applied_and_the_waiting_sections() {
         let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
         let (text, ok) = render(&Response::Reloaded {
             applied: names(&["system", "camel"]),
             restart: names(&["ui"]),
+            notes: names(&["[tools] tick_writes is retired"]),
+            held: None,
         });
         assert!(ok);
         assert_eq!(
             text,
-            "applied: system, camel\nat the next start of `lg serve`: ui"
+            "applied: system, camel\nat the next start of `lg serve`: ui\n\
+             note: [tools] tick_writes is retired"
         );
         let (text, _) = render(&Response::Reloaded {
             applied: Vec::new(),
             restart: Vec::new(),
+            notes: Vec::new(),
+            held: None,
         });
         assert_eq!(text, "the config changed nothing that runs");
+    }
+
+    #[test]
+    fn the_history_names_its_owner() {
+        let (text, ok) = render(&Response::Conversations {
+            entries: Vec::new(),
+            keep_days: 30,
+            partial: false,
+            owner: Some(String::from("bob")),
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            format!("owner: bob\n{}\nno conversation yet", keep_line(30))
+        );
+    }
+
+    #[test]
+    fn a_history_of_an_older_daemon_has_no_owner_line() {
+        let line = r#"{"kind":"conversations","entries":[],"keep_days":30,"partial":false}"#;
+        let answer: Response = serde_json::from_str(line).unwrap();
+        let (text, _) = render(&answer);
+        assert_eq!(text, format!("{}\nno conversation yet", keep_line(30)));
+    }
+
+    #[test]
+    fn a_reload_of_a_profile_section_has_no_empty_applied_line() {
+        let (text, _) = render(&Response::Reloaded {
+            applied: Vec::new(),
+            restart: vec![String::from("ui")],
+            notes: Vec::new(),
+            held: None,
+        });
+        assert!(!text.contains("applied:"), "{text}");
+    }
+
+    /// Issue 487: an op that waits for a decision finishes on the old
+    /// profile, and the answer of the reload says so.
+    #[test]
+    fn a_reload_names_what_a_waiting_message_does_not_see() {
+        let (text, ok) = render(&Response::Reloaded {
+            applied: vec![String::from("system"), String::from("camel")],
+            restart: Vec::new(),
+            notes: Vec::new(),
+            held: Some(HeldSections {
+                approval: 3,
+                sections: vec![String::from("system")],
+            }),
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "applied: system, camel\nfrom the next message: system. Request #3 \
+             waits for you, and its message finishes with the old values"
+        );
     }
 
     #[test]
@@ -1746,6 +2253,8 @@ mod tests {
             Response::Reloaded {
                 applied: Vec::new(),
                 restart: Vec::new(),
+                notes: Vec::new(),
+                held: None,
             }
         );
     }
@@ -1778,6 +2287,34 @@ mod tests {
             kept: 1,
         });
         assert_eq!(text, "littleguy (on its own, earlier): The build broke.");
+    }
+
+    /// Issue #384: a write of the metaskill says so, and prints no list
+    /// of the skills. A failed sync and a refusal still show.
+    #[test]
+    fn a_metaskill_command_says_what_it_did() {
+        let mut listing = serde_json::json!({
+            "kind": "skills", "skills": [], "invalid": [], "drafts": [],
+            "metaskill": {"text": "# Metaskill\n", "shipped": false,
+                          "digest": "0123456789abcdef", "sections": [],
+                          "max_section_chars": 1500},
+        });
+        let read = |value: &serde_json::Value| serde_json::from_value::<Response>(value.clone());
+        let done = render_metaskill_done(&read(&listing).unwrap(), "the metaskill is written");
+        let line = "the metaskill is written\n\
+                    metaskill · edited · version 0123456789ab · mode shelf";
+        assert_eq!(done, (line.to_owned(), true));
+
+        listing["sync_failure"] = "no space".into();
+        let (text, ok) =
+            render_metaskill_done(&read(&listing).unwrap(), "the metaskill is written");
+        assert!(ok);
+        assert_eq!(text, format!("error: no space\n{line}"));
+
+        let refused = Response::Error {
+            message: String::from("the metaskill is not written: x"),
+        };
+        assert_eq!(render_metaskill_done(&refused, "done"), render(&refused));
     }
 
     #[test]
@@ -1908,6 +2445,10 @@ mod tests {
             name: None,
             at: Some(String::from("2026-12-08T09:00:00Z")),
             undated: false,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: None,
         };
         assert_eq!(
@@ -1930,13 +2471,96 @@ mod tests {
         let mut yesterday = Day::new(String::from("Wed 2026-12-09"), 0, 1);
         yesterday.calls = 1;
         yesterday.cost_usd_micros = 1;
+        yesterday.ticks = 1;
+        yesterday.quiet_ticks = 1;
         yesterday.bar = 1;
         assert_eq!(
             render_diary("UTC", true, &[today, yesterday]),
             "days in UTC, today first\n\
-             Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
-             Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
+             Thu 2026-12-10  ##########   12 calls      $0.042+  24 ticks, 4 with a model call\n\
+             Wed 2026-12-09  #             1 call     $0.000001  1 tick, 0 with a model call\n\
              the tick log keeps its newest rows only, so older ticks are gone"
+        );
+    }
+
+    #[test]
+    fn the_reversibility_counters_show_the_share_and_each_cell() {
+        use autumn_harvest_agent::reversibility::RevCounters;
+
+        assert_eq!(
+            render_reversibility("off", None, &[]),
+            "reversibility: off\n\
+             no counters: set [reversibility] mode = \"shadow\" to count what enforce would do"
+        );
+        assert!(render_reversibility("shadow", None, &[]).ends_with("they start with the next op"));
+
+        let demoted = [crate::protocol::DemotedTool {
+            tool: String::from("note"),
+            violations: 2,
+        }];
+        let text = render_reversibility("enforce", None, &demoted);
+        assert!(text.contains("`note` broke its class 2 times"), "{text}");
+        assert!(text.contains("`lg reversibility clear note`"), "{text}");
+
+        let mut counters = RevCounters::default();
+        counters.calls.declared.write_irreversible = 3;
+        counters.calls.harness_verified.internal_clean = 5;
+        counters.attended_calls.declared.write_irreversible = 3;
+        counters.would_ask.write_irreversible = 3;
+        counters.pivot_asks = 1;
+        counters.units = 2;
+        counters.unknown.rerun = 1;
+        counters.shadow_starts = 2;
+        let off = render_reversibility("off", Some(&counters), &[]);
+        assert_eq!(
+            off.lines().nth(1),
+            Some("the mode is off: these counts are from earlier ops, and no new call counts")
+        );
+        let text = render_reversibility("shadow", Some(&counters), &[]);
+        assert!(!text.contains("earlier ops"), "{text}");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "reversibility: shadow");
+        assert_eq!(
+            lines[1],
+            "4 of 8 calls would have stopped under enforce (50.0%)"
+        );
+        assert_eq!(
+            lines[2],
+            "3 calls ran while a person watched, over 2 ops in shadow"
+        );
+        assert!(lines[3].starts_with("  would ask   write, irreversible"));
+        assert!(lines[3].ends_with(" 3"));
+        assert!(lines[4].starts_with("  pivot asks"));
+        assert_eq!(lines[5], "units 2, violations 0");
+        assert_eq!(lines[6], "unknown outcomes: rerun 1");
+    }
+
+    #[test]
+    fn the_sources_list_each_host_with_the_verdict() {
+        use littleguy_core::sources::{DAY_MS, HostReads, tally};
+
+        let now = 1_797_422_400_000;
+        let host = |name: &str, pages, thin| HostReads {
+            host: name.to_owned(),
+            pages,
+            thin,
+            last_ms: now - 2 * DAY_MS,
+        };
+        let sources = tally(
+            &[host("arxiv.org", 18, 0), host("notion.site", 3, 3)],
+            vec![(String::from("empty_root"), 3)],
+        );
+        let text = render_sources(now, 14, true, &sources);
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].starts_with("the last 14 days: a browser would help. 3 of 21 pages"));
+        assert!(lines[1].starts_with("the fetch log keeps its newest rows only"));
+        assert!(lines[2].starts_with("arxiv.org") && lines[2].contains("18 pages, last 2 d ago"));
+        assert!(lines[3].contains("3 thin") && lines[3].ends_with("[mostly thin]"));
+        assert_eq!(lines[4], "thin, by reason: empty_root 3");
+        assert_eq!(
+            render_sources(now, 14, false, &tally(&[], Vec::new())),
+            "the last 14 days: too few pages. 0 pages read in this window: too few to judge. \
+             A verdict needs 20 pages or more."
         );
     }
 
@@ -1988,17 +2612,20 @@ mod tests {
             .map(|n| Day {
                 date: format!("2026-12-0{n}"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             })
             .collect();
         days.push(Day {
             date: String::from("2026-12-06"),
             brief: 450,
+            moved: false,
             turns: vec![400],
         });
         days.push(Day {
             date: String::from("2026-12-07"),
-            brief: 450,
+            brief: 435,
+            moved: true,
             turns: Vec::new(),
         });
         let brief = Brief {
@@ -2013,7 +2640,10 @@ mod tests {
              you wrote after it on 5, before it on 1, not at all on 1"
         );
         assert_eq!(lines[1], "median wait 1h 40m");
-        assert_eq!(lines[2], "2026-12-07  brief 07:30  no turn");
+        assert_eq!(
+            lines[2],
+            "2026-12-07  brief 07:15 (not the slot of today)  no turn"
+        );
         assert_eq!(
             lines[3],
             "2026-12-06  brief 07:30  first turn 06:40, before the brief"
@@ -2022,12 +2652,30 @@ mod tests {
             lines[4],
             "2026-12-05  brief 07:30  first turn 09:10 (+1h 40m)"
         );
-        assert_eq!(lines[lines.len() - 2], "[brief]");
+        assert!(
+            lines[lines.len() - 2].ends_with(
+                "set this in the [brief] section of lg.toml, keep its other keys, and run lg reload:"
+            ),
+            "{text}"
+        );
         assert_eq!(lines[lines.len() - 1], "schedule = \"55 8 * * *\"");
         assert_eq!(
             render_brief_wait(28, true, None, &tally(&[])),
-            "the runtime purged old runs, so older turns of the window are gone\n\
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing\n\
              lg.toml has no [brief], so no brief waits. Add one to get a morning brief."
+        );
+        // Issue 415: 1 takes no plural, and today is not silent yet.
+        let today = tally(&days[6..]).on("2026-12-07");
+        let text = render_brief_wait(1, false, Some(&brief), &today);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            "the brief at \"30 7 * * *\" in UTC, the last 1 day: 1 morning, \
+             you wrote after it on 0, before it on 0, not at all on 0, not yet today"
+        );
+        assert_eq!(
+            lines[1],
+            "2026-12-07  brief 07:15 (not the slot of today)  no turn yet"
         );
     }
 
@@ -2046,7 +2694,7 @@ mod tests {
         };
         assert_eq!(
             render_rhythm("UTC", 28, true, &rhythm, Some(&beat)),
-            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, put this in lg.toml and run lg reload:\n[heartbeat]\nquiet = \"23:00-07:00\""
+            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, set this in the [heartbeat] section of lg.toml, keep its other keys, and run lg reload:\nquiet = \"23:00-07:00\""
         );
     }
 
@@ -2190,6 +2838,7 @@ mod tests {
                 at_ms: now + hour,
                 reason: Reason::Heartbeat,
                 id: None,
+                slot: None,
                 about: String::new(),
                 spends: Some(false),
             },
@@ -2197,6 +2846,7 @@ mod tests {
                 at_ms: now + 3 * hour,
                 reason: Reason::Booked,
                 id: Some(4),
+                slot: None,
                 about: String::from("the deploy"),
                 spends: None,
             },
@@ -2220,6 +2870,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("check \u{202e}ih\u{200b}"),
             spends: None,
         }];
@@ -2241,6 +2892,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("a\nb\tc\rd"),
             spends: None,
         }];
@@ -2281,7 +2933,7 @@ mod tests {
 
     #[test]
     fn the_spend_lists_each_model_and_a_total() {
-        assert_eq!(render_spend(&[]), "no model calls");
+        assert_eq!(render_spend(&[], false), "no model calls in this window");
         let row = |model: &str, cost, unpriced| crate::protocol::ModelSpend {
             model: model.to_owned(),
             calls: 3,
@@ -2291,15 +2943,28 @@ mod tests {
             unpriced_calls: unpriced,
         };
         assert_eq!(
-            render_spend(&[row("sonnet", 1_234_567, 0), row("haiku", 5_000, 0)]),
-            "sonnet: 3 calls, 900 in, 120 out, $1.24\n\
-             haiku: 3 calls, 900 in, 120 out, $0.01\n\
-             total: $1.24"
+            render_spend(
+                &[row("sonnet", 1_234_567, 0), row("haiku", 5_000, 0)],
+                false
+            ),
+            "sonnet: 3 calls, 900 in, 120 out, $1.234567\n\
+             haiku: 3 calls, 900 in, 120 out, $0.005\n\
+             total: $1.239567"
         );
         // An unpriced call makes the cost a floor.
         assert_eq!(
-            render_spend(&[row("free", 0, 2)]),
+            render_spend(&[row("free", 0, 2)], false),
             "free: 3 calls, 900 in, 120 out, $0.00+\ntotal: $0.00+"
+        );
+        let one = crate::protocol::ModelSpend {
+            calls: 1,
+            ..row("one", 1, 0)
+        };
+        assert_eq!(
+            render_spend(&[one], true),
+            "one: 1 call, 900 in, 120 out, $0.000001\n\
+             total: $0.000001\n\
+             the ledger keeps the runs of [runs] keep_days only, so older calls may be gone"
         );
     }
 
@@ -2477,6 +3142,10 @@ mod tests {
     fn the_skills_listing_names_the_model_of_each_validation() {
         let skill = SkillEntry {
             vet: None,
+            record: None,
+            kept_cases: Vec::new(),
+            kept_mean: None,
+            merged_from: Vec::new(),
             name: String::from("deploy"),
             description: String::from("Ship."),
             body: String::new(),
@@ -2657,6 +3326,10 @@ mod tests {
             name: None,
             at: None,
             undated: false,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: Some(crate::protocol::RecallVia {
                 entity: String::from("littleguy"),
                 seed: String::from("zerg | depends on | littleguy"),
@@ -2666,6 +3339,55 @@ mod tests {
         assert_eq!(
             render_recalled(&[hit], None),
             "[fact] littleguy | runs on | AletheiaDB (through littleguy)"
+        );
+    }
+
+    /// Issue 328: `lg recall` shows the grade of a finding before its text.
+    #[test]
+    fn a_recalled_finding_shows_its_grade() {
+        let hit = |support: Option<&str>, disputed| crate::protocol::RecallHit {
+            kind: String::from("finding"),
+            text: String::from("It floods.\n> High tide is at noon."),
+            score_permille: 500,
+            current: true,
+            block: None,
+            name: Some(String::from("cove")),
+            at: Some(String::from("2026-12-08T09:00:00Z")),
+            undated: false,
+            quote: Some(String::from("High tide is at noon.")),
+            support: support.map(str::to_owned),
+            missing: None,
+            disputed,
+            via: None,
+        };
+        let text = "It floods.\n> High tide is at noon.";
+        assert_eq!(
+            render_recalled(&[hit(Some("none"), false)], None),
+            format!("[finding 2026-12-08T09:00:00Z (support: none)] {text}")
+        );
+        assert_eq!(
+            render_recalled(&[hit(Some("full"), true)], None),
+            format!("[finding 2026-12-08T09:00:00Z (support: full) (disputed)] {text}")
+        );
+        assert_eq!(
+            render_recalled(&[hit(None, false)], None),
+            format!("[finding 2026-12-08T09:00:00Z] {text}"),
+            "the support pass has not read it"
+        );
+        // The better quote of the support pass is not in the text. Both
+        // fields are outside text, so each stays on its line with no
+        // control character.
+        let better = crate::protocol::RecallHit {
+            quote: Some(String::from("The cove floods\u{1b}[2J.")),
+            missing: Some(String::from("the\nday")),
+            ..hit(Some("partial"), false)
+        };
+        assert_eq!(
+            render_recalled(&[better], None),
+            format!(
+                "[finding 2026-12-08T09:00:00Z (support: partial)] {text}\n  \
+                 missing: the<U+000A>day\n  quote: The cove floods<U+001B>[2J."
+            )
         );
     }
 
@@ -2681,6 +3403,10 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: true,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: None,
         };
         let (text, ok) = render(&Response::Recalled {
@@ -3010,6 +3736,67 @@ mod tests {
             render(&Response::Pairs { entries }).0,
             "cli\tuid:1\towner\ndiscord\tdiscord:2\tpaired"
         );
+    }
+
+    /// Issue #501: `lg approve` on a connect request is a false
+    /// "connected", so no text of the CLI names it.
+    #[test]
+    fn a_wait_for_a_connect_names_the_connect_and_not_the_approval() {
+        let need = || {
+            Some(ConnectNeed {
+                integration: Some(String::from("acme")),
+            })
+        };
+        let waiting = Response::Waiting {
+            approval: 7,
+            connect: need(),
+        };
+        let busy = Response::Busy {
+            approval: 7,
+            connect: need(),
+        };
+        let listed = Response::Approvals {
+            entries: vec![ApprovalEntry {
+                id: 7,
+                tool: String::from("api_get"),
+                text: String::from("Connect `acme`, then the call goes on."),
+                connect: need(),
+                undo: Vec::new(),
+                approval_ends_undo: false,
+                happened: Vec::new(),
+            }],
+        };
+        for (response, succeeds) in [(waiting, true), (busy, false), (listed, true)] {
+            let (text, ok) = render(&response);
+            assert_eq!(ok, succeeds, "{text}");
+            assert!(text.contains("#7"), "{text}");
+            assert!(text.contains("`lg connect acme`"), "{text}");
+            assert!(text.contains("`lg deny 7`"), "{text}");
+            assert!(!text.contains("lg approve"), "{text}");
+        }
+        let (unnamed, _) = render(&Response::Waiting {
+            approval: 7,
+            connect: Some(ConnectNeed { integration: None }),
+        });
+        assert!(unnamed.contains("`lg connect <integration>`"), "{unnamed}");
+    }
+
+    #[test]
+    fn a_wait_for_an_approval_names_the_approval() {
+        for response in [
+            Response::Waiting {
+                approval: 7,
+                connect: None,
+            },
+            Response::Busy {
+                approval: 7,
+                connect: None,
+            },
+        ] {
+            let (text, _) = render(&response);
+            assert!(text.contains("`lg approve 7`"), "{text}");
+            assert!(!text.contains("lg connect"), "{text}");
+        }
     }
 
     #[test]

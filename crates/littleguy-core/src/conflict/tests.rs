@@ -104,3 +104,22 @@ proptest! {
         prop_assert!(backlog == 0 || n >= 1);
     }
 }
+
+/// Issue 332: `lg.toml.example` says that the hashing embedder scores a
+/// changed fact under the default floor, and over 0.35.
+#[test]
+fn the_hashing_embedder_needs_a_lower_floor_than_the_default() {
+    use crate::embed::{HashingEmbedder, cosine};
+    let embedder = HashingEmbedder::default();
+    let older = "snag | lives in | Berlin (2026-12-12) [episodes: 1:s1]";
+    for newer in [
+        "snag lives in Paris",
+        "snag | lives in | Paris [episodes: 1:s2]",
+    ] {
+        let score = f64::from(cosine(&embedder.vector(newer), &embedder.vector(older)));
+        let floor = f64::from(super::DEFAULT_FLOOR_PERMILLE) / 1000.0;
+        assert!(score < floor, "{newer}: {score}");
+        assert!(score > 0.35, "{newer}: {score}");
+        assert!(super::word_overlap(newer, older) > floor, "{newer}");
+    }
+}

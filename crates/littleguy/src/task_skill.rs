@@ -48,14 +48,15 @@ const SYSTEM: &str = "You write a skill for one task, from a metaskill. The \
     instead of writing its steps again. Answer with the skill only, in \
     markdown, in 400 words or fewer.";
 
-/// The first sentence of `text`, cut at [`MAX_TOOL_CHARS`].
+/// The first sentence of `text`, cut after a whole word at
+/// [`MAX_TOOL_CHARS`].
 fn summary(text: &str) -> String {
     let first = text
         .split_inclusive(['.', '\n'])
         .next()
         .unwrap_or(text)
         .trim();
-    first.chars().take(MAX_TOOL_CHARS).collect()
+    littleguy_core::word_cut::cut(first, MAX_TOOL_CHARS)
 }
 
 /// The name and summary of each tool of `tools`, without the writer.
@@ -69,7 +70,8 @@ pub fn listed(tools: &[Arc<dyn Tool>]) -> Vec<(String, String)> {
 }
 
 /// The request of the writer: the metaskill, the task, the tools and the
-/// names of the kept skills.
+/// names of the kept skills. The metaskill goes under the heading of the
+/// request, so its own title is cut.
 #[must_use]
 pub fn request(metaskill: &str, task: &str, tools: &[(String, String)], kept: &[String]) -> String {
     let task: String = task.trim().chars().take(MAX_TASK_CHARS).collect();
@@ -90,7 +92,7 @@ pub fn request(metaskill: &str, task: &str, tools: &[(String, String)], kept: &[
     };
     format!(
         "# Metaskill\n\n{}\n\n# Task\n\n{task}\n\n# Tools\n\n{tools}\n\n# Kept skills\n\n{kept}\n",
-        metaskill.trim()
+        littleguy_core::metaskill::untitled(metaskill)
     )
 }
 
@@ -151,6 +153,7 @@ pub struct Writer {
     model: Arc<dyn AgentModel>,
     stores: Arc<SqliteStores>,
     skills: SkillsDir,
+    kept_load: bool,
     tools: Arc<std::sync::RwLock<Vec<(String, String)>>>,
 }
 
@@ -165,13 +168,21 @@ impl std::fmt::Debug for Writer {
 
 impl Writer {
     /// A writer that asks `model`, keeps its rows in `stores`, and reads the
-    /// metaskill and the kept skills of `skills`.
+    /// metaskill and the kept skills of `skills`. It names the kept skills
+    /// only when `kept_load`: with no `[refine]` section the run has no
+    /// `load_skill`, so a task skill must not send the assistant to one.
     #[must_use]
-    pub fn new(model: Arc<dyn AgentModel>, stores: Arc<SqliteStores>, skills: SkillsDir) -> Self {
+    pub fn new(
+        model: Arc<dyn AgentModel>,
+        stores: Arc<SqliteStores>,
+        skills: SkillsDir,
+        kept_load: bool,
+    ) -> Self {
         Self {
             model,
             stores,
             skills,
+            kept_load,
             tools: Arc::default(),
         }
     }
@@ -222,9 +233,13 @@ impl Writer {
             .get()
             .ok_or_else(|| String::from("the agent has no skills folder"))?;
         let metaskill = crate::metaskill::load(&dir).map_err(|error| format!("{error:#}"))?;
-        let kept: Vec<String> = crate::skills::load(&dir)
-            .map(|shelf| shelf.skills.into_iter().map(|skill| skill.name).collect())
-            .unwrap_or_default();
+        let kept: Vec<String> = if self.kept_load {
+            crate::skills::load(&dir)
+                .map(|shelf| shelf.skills.into_iter().map(|skill| skill.name).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let user = request(metaskill.in_use(), task, &self.tools(), &kept);
         let written = ask(self.model.as_ref(), user).await?;
         let digest = format!("{:016x}", crate::fnv::fnv1a(task.trim()));
@@ -242,6 +257,17 @@ impl Writer {
             .map_err(|error| error.to_string())?;
         Ok(written.text)
     }
+}
+
+/// The key of the task skill that the call `ctx` writes: its run, then
+/// its call key.
+///
+/// A retry finds its row by this key. The op settles the rows of its tool
+/// calls by the run that each key starts with. The call key of the engine
+/// is a hash that holds no run, so the run goes first (issue #474).
+#[must_use]
+pub fn row_key(ctx: &autumn_harvest_agent::ToolContext) -> String {
+    format!("{}:{}", ctx.run_id.as_str(), littleguy_core::call_key(ctx))
 }
 
 /// `write_task_skill`: a skill for the task at hand, from the metaskill.
@@ -275,7 +301,7 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
                         "`task` is empty: name the task",
                     ));
                 }
-                let key = littleguy_core::call_key(&ctx);
+                let key = row_key(&ctx);
                 let at_ms = jiff::Timestamp::now().as_millisecond();
                 let text = writer
                     .write(&key, littleguy_stores::task_skills::FROM_TOOL, task, at_ms)
@@ -286,6 +312,9 @@ pub fn tool(writer: &Writer) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // The store keys each write by the call key, so a call that a
+    // restart starts again lands once (issue #474).
+    .idempotent()
     .shared()
 }
 
@@ -384,10 +413,8 @@ struct Dropping {
 impl Dropping {
     /// `request` without old task skills, or `None` when nothing changes.
     fn dropped(request: &ChatRequest) -> Option<ChatRequest> {
-        dropped(&request.messages).map(|messages| ChatRequest {
-            messages,
-            ..request.clone()
-        })
+        dropped(&request.messages)
+            .map(|messages| crate::request_parts::with_messages(request, messages))
     }
 }
 

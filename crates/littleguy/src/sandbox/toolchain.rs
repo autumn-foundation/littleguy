@@ -22,7 +22,7 @@
 //! A toolchain that is not on the host is a warning, not a failed start.
 //! The other code of the sandbox still runs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -52,6 +52,9 @@ const CARGO_HOME_PARTS: [&str; 4] = ["registry", "git", "config.toml", "config"]
 
 /// The bytes of an ELF file that hold its program headers, in practice.
 const ELF_HEAD_BYTES: u64 = 64 * 1024;
+
+/// The most bytes that a toolchain file of a project needs, in practice.
+const TOOLCHAIN_FILE_BYTES: u64 = 64 * 1024;
 
 /// What a toolchain adds to a sandbox.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -159,6 +162,68 @@ impl Watch {
         config
     }
 
+    /// Logs a warning for each project in `read_only` whose toolchain file
+    /// names another toolchain than the sandbox has. The probe runs from
+    /// `/`, so the sandbox has the default of the host. A shell in the
+    /// project gets the toolchain of the file (issue #269).
+    pub fn warn_of_other_pins(&self, config: &SandboxConfig) {
+        for pin in self.other_pins(config) {
+            tracing::warn!(
+                file = %pin.file.display(),
+                names = pin.channel,
+                sandbox = pin.sandbox,
+                "a project names another Rust toolchain than the sandbox has; the sandbox takes the default of the host (`rustup default`)"
+            );
+        }
+    }
+
+    /// The projects in `read_only` of `config` that name another toolchain.
+    ///
+    /// It reads the file and never asks `rustc` in the project. A
+    /// toolchain file can name a `path`, so that probe could run a program
+    /// of the project outside the sandbox. With `RUSTC` in `[sandbox.env]`,
+    /// the owner chose the compiler, so there is no pin to name.
+    fn other_pins(&self, config: &SandboxConfig) -> Vec<OtherPin> {
+        let SandboxFiles::Private { read_only } = &config.files else {
+            return Vec::new();
+        };
+        if config.env.vars.contains_key("RUSTC") {
+            return Vec::new();
+        }
+        let Some(sandbox) = self.rustup_toolchain() else {
+            return Vec::new();
+        };
+        let files: BTreeSet<PathBuf> = read_only
+            .iter()
+            .filter_map(|dir| toolchain_file(dir))
+            .collect();
+        files
+            .into_iter()
+            .filter_map(|file| {
+                let channel = channel_of(&file)?;
+                (!littleguy_core::is_rust_channel(sandbox, &channel)).then(|| OtherPin {
+                    file,
+                    channel,
+                    sandbox: sandbox.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// The name of the rustup toolchain that the sandbox got at start.
+    /// `None` for a Rust that rustup did not install, since its folder
+    /// does not name its version.
+    fn rustup_toolchain(&self) -> Option<&str> {
+        self.started
+            .iter()
+            .filter(|(toolchain, _)| *toolchain == Toolchain::Rust)
+            .find_map(|(_, found)| {
+                let sysroot = &found.as_ref().ok()?.sysroot;
+                (sysroot.parent()?.file_name()? == "toolchains").then_some(())?;
+                sysroot.file_name()?.to_str()
+            })
+    }
+
     /// Whether the host now gives a different toolchain from the one at
     /// start. It compares only the sysroots, so a new folder of the cargo
     /// home is no change. Each toolchain costs one probe of at most
@@ -173,6 +238,37 @@ impl Watch {
             now.as_ref() != then
         })
     }
+}
+
+/// A project whose toolchain file names another toolchain than the sandbox
+/// has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OtherPin {
+    /// The toolchain file.
+    file: PathBuf,
+    /// The channel that it names.
+    channel: String,
+    /// The toolchain folder that the sandbox has.
+    sandbox: String,
+}
+
+/// The toolchain file that rustup takes for `dir`: the nearest one, from
+/// `dir` up. In one folder, `rust-toolchain` wins.
+fn toolchain_file(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .flat_map(|dir| ["rust-toolchain", "rust-toolchain.toml"].map(|name| dir.join(name)))
+        .find(|file| file.is_file())
+}
+
+/// The channel that the toolchain file `file` names.
+fn channel_of(file: &Path) -> Option<String> {
+    let mut text = String::new();
+    std::fs::File::open(file)
+        .ok()?
+        .take(TOOLCHAIN_FILE_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    littleguy_core::rust_channel(&text)
 }
 
 /// Adds `found` to `config`. The owner keeps the last word.
@@ -532,6 +628,123 @@ mod tests {
         let watch = rustup.watch(Some(&named));
         rustup.set_default("stable");
         assert!(watch.changed(), "a toolchain that the start did not have");
+    }
+
+    /// A sandbox on `rustup` that reads `project`.
+    fn reads(project: &Path) -> SandboxConfig {
+        config(
+            SandboxFiles::Private {
+                read_only: vec![project.to_owned()],
+            },
+            RunEnv {
+                toolchains: vec![Toolchain::Rust],
+                ..RunEnv::default()
+            },
+        )
+    }
+
+    /// Issue 269: the sandbox takes the default of the host, so a project
+    /// that names another toolchain gets a hint.
+    #[test]
+    fn a_project_that_names_another_toolchain_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let rustup = fake::Rustup::new(dir.path());
+        rustup.set_default("stable-x86_64-unknown-linux-gnu");
+        let project = tempfile::tempdir().unwrap();
+        let file = project.path().join("rust-toolchain.toml");
+        let mut config = reads(project.path());
+        let watch = rustup.watch(Some(&config));
+        assert_eq!(watch.other_pins(&config), [], "no toolchain file");
+
+        std::fs::write(&file, "[toolchain]\nchannel = \"1.99.1\"\n").unwrap();
+        let pin = |file: &Path, channel: &str| OtherPin {
+            file: file.to_owned(),
+            channel: channel.to_owned(),
+            sandbox: String::from("stable-x86_64-unknown-linux-gnu"),
+        };
+        assert_eq!(watch.other_pins(&config), [pin(&file, "1.99.1")]);
+
+        // A crate below the file takes the file, and one file is one hint.
+        let member = project.path().join("crates/a");
+        std::fs::create_dir_all(&member).unwrap();
+        config.files = SandboxFiles::Private {
+            read_only: vec![project.path().to_owned(), member],
+        };
+        assert_eq!(watch.other_pins(&config), [pin(&file, "1.99.1")]);
+
+        // `rust-toolchain` wins in one folder.
+        let old = project.path().join("rust-toolchain");
+        std::fs::write(&old, "beta\n").unwrap();
+        assert_eq!(watch.other_pins(&config), [pin(&old, "beta")]);
+        std::fs::write(&old, "stable\n").unwrap();
+        assert_eq!(watch.other_pins(&config), [], "the same toolchain");
+    }
+
+    /// The warning names the file, its channel and the toolchain of the
+    /// sandbox.
+    #[test]
+    fn the_warning_names_both_toolchains() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("rust-toolchain"), "1.99.1").unwrap();
+        let config = reads(project.path());
+        let dir = tempfile::tempdir().unwrap();
+        let rustup = fake::Rustup::new(dir.path());
+        rustup.set_default("stable");
+        let watch = rustup.watch(Some(&config));
+
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(log.reopen().unwrap()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || watch.warn_of_other_pins(&config));
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert!(text.contains("WARN"), "{text}");
+        for part in [
+            project.path().join("rust-toolchain").to_str().unwrap(),
+            "names=\"1.99.1\"",
+            "sandbox=\"stable\"",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_pin_needs_a_rustup_toolchain_and_no_rustc_of_the_owner() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("rust-toolchain"), "1.99.1").unwrap();
+        let mut config = reads(project.path());
+        let dir = tempfile::tempdir().unwrap();
+        let rustup = fake::Rustup::new(dir.path());
+        assert_eq!(
+            rustup.watch(Some(&config)).other_pins(&config),
+            [],
+            "no toolchain on the host"
+        );
+        rustup.set_default("stable");
+        let watch = rustup.watch(Some(&config));
+        assert_eq!(watch.other_pins(&config).len(), 1);
+
+        let distro = Watch {
+            host: Host::default(),
+            started: vec![(
+                Toolchain::Rust,
+                Ok(Found {
+                    sysroot: PathBuf::from("/usr"),
+                    ..Found::default()
+                }),
+            )],
+        };
+        assert_eq!(distro.other_pins(&config), [], "a Rust of the distribution");
+
+        config
+            .env
+            .vars
+            .insert(String::from("RUSTC"), String::from("/opt/rustc"));
+        assert_eq!(watch.other_pins(&config), [], "the owner chose rustc");
+        config.env.vars.clear();
+        config.files = SandboxFiles::Shared;
+        assert_eq!(watch.other_pins(&config), [], "no folder is named");
     }
 
     #[test]

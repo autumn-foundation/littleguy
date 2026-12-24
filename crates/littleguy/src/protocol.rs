@@ -15,6 +15,8 @@
 //! [`Piece`] line for each piece of text while the model writes, then the
 //! response line (issue #67).
 
+use std::collections::BTreeMap;
+
 use littleguy_core::MessageId;
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
@@ -159,6 +161,23 @@ pub enum Request {
         /// The line, with its slash.
         line: String,
     },
+    /// Whether the conversation that goes on holds a message of a thread
+    /// of an editor. The bridge asks it to reopen a thread whose id names
+    /// no conversation, or an older one (ADR
+    /// `an-editor-thread-outlives-a-restart`). It changes nothing. Only the
+    /// owner may.
+    EditorThread {
+        /// The session id of the thread.
+        session: String,
+    },
+    /// The last turns of the conversation that goes on, for a thread of an
+    /// editor that reopens. It also holds the turns that the window
+    /// dropped (issue #590). It changes nothing. Only the owner may.
+    EditorReplay {
+        /// The id of that conversation in the listing, if it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<i64>,
+    },
     /// A message for the assistant from a colleague: an agent that is not
     /// the owner, such as the agent that raised this one on zerg. The
     /// daemon frames the text with the name of the colleague. While it is
@@ -212,6 +231,26 @@ pub enum Request {
         id: i64,
         /// Why, for the assistant.
         reason: Option<String>,
+    },
+    /// Undo an earlier step of the op that waits, and each step after it
+    /// (ADR `the-owner-undoes-a-step`). The undo runs before the next turn
+    /// of the assistant, so the call that waits still needs its decision.
+    /// Only the owner may.
+    Undo {
+        /// The request number. `None` takes the call that waits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<i64>,
+        /// The step: its `round:position` from the approval, or its call id.
+        call: String,
+    },
+    /// Say what happened to an earlier call whose outcome nobody knows. It
+    /// lifts the hold on its tool, and the call that waits still needs its
+    /// decision (ADR `the-owner-undoes-a-step`). Only the owner may.
+    Reconcile {
+        /// The request number of the call that waits.
+        id: i64,
+        /// What happened.
+        happened: Happened,
     },
     /// Ask the model for a profile overlay from the assistant transcript.
     /// Only the owner may.
@@ -392,7 +431,9 @@ pub enum Request {
     /// The entries that a newer fact ended in the last 30 days, newest
     /// first (ADR `a-fact-ends-what-it-makes-false`). Only the owner may.
     MemoryEnded,
-    /// Write the ended entry `id` into its block again. Only the owner may.
+    /// Write the ended entry `id` into its block again, with its old date.
+    /// A newer fact with the same subject and relation ends, and the answer
+    /// lists it. Only the owner may.
     MemoryRestore {
         /// The end, from `memory_ended`.
         id: i64,
@@ -510,6 +551,27 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         days: Option<u32>,
     },
+    /// The reversibility counters of the assistant: each tool call that ran
+    /// in shadow, and what the gate of `enforce` would have asked or denied
+    /// (ADR `write-reversibility-in-shadow`). It changes nothing. Only the
+    /// owner may.
+    Reversibility,
+    /// Trust the class of `tool` again. The engine stops trusting it when
+    /// the tool did more than its class says (ADR `the-owner-undoes-a-step`).
+    /// Only the owner may.
+    ReversibilityClear {
+        /// The tool.
+        tool: String,
+    },
+    /// The pages that `web_fetch` read in the last `days` days, host by
+    /// host, and whether the thin ones call for a browser (ADR
+    /// `the-owner-sees-what-the-assistant-reads`). It changes nothing.
+    /// Only the owner may.
+    Sources {
+        /// The days. `None` takes two weeks. Ninety days at most.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days: Option<u32>,
+    },
     /// The clusters of the skills that do the same thing, and the
     /// categories over their cap. It reads only. Only the owner may (ADR
     /// `skills-consolidate-before-accept`).
@@ -569,8 +631,23 @@ pub enum Request {
     /// is proposed again until one of them changes (ADR
     /// `skills-consolidate-before-accept`). Only the owner may.
     DeclineSkillMerge {
-        /// The digest of the cluster, from `skill_consolidation`.
+        /// The digest of the cluster, or of an open ask that no draft
+        /// answers, from `skill_consolidation`.
         digest: String,
+    },
+    /// Ask the assistant to merge kept skills of several agents into one
+    /// skill of this agent (ADR `skills-consolidate-before-accept`). zerg
+    /// sends the source texts, records and kept cases. `list_plans` lists
+    /// the ask in `merges_due`, and the merged draft waits for the owner
+    /// like any merge. A retry with the same `key` keeps one ask, also
+    /// after the owner accepted its merge. It answers with the skills
+    /// listing. Only the owner may.
+    ProposeMerge {
+        /// The key of the call, such as the digest of the cluster in zerg.
+        /// It has no control character.
+        key: String,
+        /// The skills to merge, 2 to 8.
+        sources: Vec<OutsideSource>,
     },
     /// Write a skill that the owner wrote as a `SKILL.md` (ADR 0067). It
     /// refuses a name that a skill has, unless `replace` is set. Only the
@@ -632,6 +709,44 @@ pub enum Request {
     /// comparison that is open already is not queued again. Answers with
     /// the skills listing. Only the owner may.
     CompareSkillModes,
+    /// Run evals of the lesson draft `lesson` of zerg (ADR
+    /// `lessons-prove-their-gain`). The trials of both arms read the same
+    /// skills. Each MCP call of a `with` trial carries `with_meta` in its
+    /// `_meta`, and each of a `without` trial `without_meta`. The gateway
+    /// of zerg serves the lesson by them. lg never reads them. A new run
+    /// of a lesson supersedes its open run. Answers with
+    /// [`Response::LessonEvals`]. Only the owner may.
+    RunLessonEvals {
+        /// zerg's key of the lesson draft: 1 to 64 bytes of `[a-z0-9-]`.
+        lesson: String,
+        /// What the agent did before the lesson, and what changes with it.
+        null_hypothesis: String,
+        /// The eval cases, as `propose_skill` takes them.
+        evals: Vec<littleguy_core::skill_gate::EvalCase>,
+        /// The `_meta` fields of each MCP `tools/call` of a `with` trial.
+        #[serde(default)]
+        with_meta: BTreeMap<String, String>,
+        /// The `_meta` fields of each MCP `tools/call` of a `without` trial.
+        #[serde(default)]
+        without_meta: BTreeMap<String, String>,
+        /// Why, for the log.
+        reason: String,
+    },
+    /// The eval runs of the lesson draft `lesson` of zerg, newest first
+    /// (ADR `lessons-prove-their-gain`). It changes nothing. Answers with
+    /// [`Response::LessonEvals`]. Only the owner may.
+    LessonEvals {
+        /// zerg's key of the lesson draft.
+        lesson: String,
+    },
+    /// Supersede the open eval run of the lesson draft `lesson` of zerg
+    /// (ADR `lessons-prove-their-gain`). Answers with
+    /// [`Response::LessonEvals`] after the change. A lesson with no run
+    /// answers with no runs. Only the owner may.
+    CancelLessonEvals {
+        /// zerg's key of the lesson draft.
+        lesson: String,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -755,6 +870,63 @@ pub struct SkillEntry {
     /// it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vet: Option<VetEntry>,
+    /// The record of its structure, when the store keeps one. zerg scores
+    /// the overlap of skills across agents with it (ADR
+    /// `skills-consolidate-before-accept`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<littleguy_core::skill_overlap::Record>,
+    /// Its kept eval cases, when it keeps evals. A merge across agents
+    /// measures the merged skill on them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_cases: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// The mean of its own kept run, the floor of its cases in a merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_mean: Option<u32>,
+    /// The kept skills that its text absorbed, when an accepted merge
+    /// wrote it. zerg offers to demote their shared copies when the owner
+    /// promotes the merge (ADR `skills-consolidate-before-accept`). An
+    /// owner add over the merge, or an older daemon, sends none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged_from: Vec<MergedSource>,
+}
+
+/// One kept skill that an accepted merge absorbed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergedSource {
+    /// Its name on the agent that kept it.
+    pub name: String,
+    /// The agent that kept it, for a merge across agents. `None` for a
+    /// skill of this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// One kept skill of another agent, or of this one, that a merge across
+/// agents absorbs (ADR `skills-consolidate-before-accept`). zerg sends it
+/// with `propose_merge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutsideSource {
+    /// The agent that keeps it.
+    pub agent: String,
+    /// Its name on that agent.
+    pub name: String,
+    /// When to load it.
+    pub description: String,
+    /// The know-how, in markdown.
+    pub body: String,
+    /// The record of its structure.
+    pub record: littleguy_core::skill_overlap::Record,
+    /// The mean of its kept run on that agent, the floor of its cases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_mean: Option<u32>,
+    /// Its kept eval cases, 1 to 5. A source with none adds no case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cases: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// Whether it is a kept skill of this agent, so that an accept of the
+    /// merge retires it here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here: bool,
 }
 
 /// The run that last showed the gain of a kept skill (ADR
@@ -837,6 +1009,11 @@ pub struct TrialEntry {
     pub tokens: Option<u64>,
     /// How long it took, in milliseconds.
     pub ms: u64,
+    /// Whether it loaded the measured skill: `not_seen`, `requested` or
+    /// `succeeded`. Absent when nobody knows. No verdict reads it (ADR
+    /// `a-trial-says-whether-it-loaded-the-skill`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_load: Option<String>,
 }
 
 /// The trials of one eval case.
@@ -942,7 +1119,7 @@ pub struct PromptEstimate {
 pub struct EvalRunEntry {
     /// Its number.
     pub id: i64,
-    /// `draft` or `skill`.
+    /// `draft`, `skill`, `modes`, `metaskill` or `lesson`.
     pub subject: String,
     /// The draft, for a run of a draft.
     #[serde(default)]
@@ -1346,7 +1523,8 @@ pub struct SectionChange {
 pub struct SkillConsolidation {
     /// Whether the gates run.
     pub on: bool,
-    /// The overlap, from 0 to 1000, that links two skills.
+    /// The overlap, from 0 to 1000, that every two skills of a cluster have
+    /// at least.
     pub cluster_at: u32,
     /// The members that a cluster needs before a merge.
     pub cluster_min: u32,
@@ -1364,6 +1542,32 @@ pub struct SkillConsolidation {
     /// Each merge draft that waits, with its evidence.
     #[serde(default)]
     pub merges: Vec<PendingMerge>,
+    /// Each open ask of the owner for a merge across agents, the oldest
+    /// first. The owner closes one that no draft answers by its digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<OpenMergeAsk>,
+}
+
+/// An open ask of the owner for a merge across agents, which
+/// `propose_merge` sent (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenMergeAsk {
+    /// Its number, the `outside` of the merge that answers it.
+    pub id: i64,
+    /// The digest of its sources. `decline_skill_merge` with it closes an
+    /// ask that no draft answers.
+    pub digest: String,
+    /// Each source, as `agent/name`.
+    pub sources: Vec<String>,
+    /// The merge draft that answers it: one that waits, or one that the
+    /// gate closed as `no_gain`. A decline of that draft closes the ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<i64>,
+    /// Whether the gate closed that draft as `no_gain`. It is then not
+    /// among the waiting drafts of the listing, and the owner may still
+    /// accept it anyway or decline it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// Where a cluster stands with its merge.
@@ -1397,6 +1601,9 @@ pub struct PendingMerge {
     pub boundary: String,
     /// One row per absorbed skill.
     pub rows: Vec<MergeRow>,
+    /// The ask of the owner, for a merge across agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<i64>,
 }
 
 /// One absorbed skill of a merge.
@@ -1404,6 +1611,9 @@ pub struct PendingMerge {
 pub struct MergeRow {
     /// The kept skill.
     pub name: String,
+    /// The agent that keeps it, for a merge across agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// When it applies.
     pub trigger: String,
     /// When not to use it.
@@ -1422,12 +1632,12 @@ pub struct MergeRow {
     pub sections: Vec<String>,
 }
 
-/// Skills that link through an overlap at or above `cluster_at`.
+/// Skills that all overlap each other at or above `cluster_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillCluster {
     /// The members, in name order.
     pub members: Vec<ClusterMember>,
-    /// Each pair of members that links, with its overlap.
+    /// Each pair of members, with its overlap.
     pub links: Vec<ClusterLink>,
     /// Whether the cluster has `cluster_min` members.
     pub mergeable: bool,
@@ -1833,6 +2043,21 @@ pub struct RecallHit {
     /// `memory.db` wrote it, so it was added at or before `at`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undated: bool,
+    /// The verbatim quote of a finding (ADR `a-finding-quotes-its-source`).
+    /// It can differ from the quote in `text`: the support pass keeps a
+    /// better one here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// How well the quote backs a finding: `full`, `partial`, `none`,
+    /// `contradicted` or `unchecked`. `None` before the support pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<String>,
+    /// What the quote leaves out, for a `partial` grade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// Whether another finding of the same sweep contradicts it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disputed: bool,
     /// How the entity graph reached the hit. `None` for a hit of the
     /// vectors (ADR `memory-is-an-entity-graph`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1983,7 +2208,27 @@ pub struct ConnectionEntry {
     pub refresh_exhausted: bool,
 }
 
-/// One call that waits for an approval.
+/// The connected account that a call waits for (ADR
+/// `a-call-waits-for-a-connect`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectNeed {
+    /// The integration key. A wait can name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<String>,
+}
+
+impl ConnectNeed {
+    /// The command that connects the account.
+    #[must_use]
+    pub fn command(&self) -> String {
+        format!(
+            "lg connect {}",
+            self.integration.as_deref().unwrap_or("<integration>")
+        )
+    }
+}
+
+/// One call that waits for an approval or for a connect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalEntry {
     /// The request number.
@@ -1992,6 +2237,85 @@ pub struct ApprovalEntry {
     pub tool: String,
     /// What the call does, as the approver sees it.
     pub text: String,
+    /// The earlier steps of the op that the owner can undo, newest first
+    /// (ADR `the-owner-undoes-a-step`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo: Vec<UndoStep>,
+    /// Whether an approval ends the undo of those steps, because nobody
+    /// can take the call back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_ends_undo: bool,
+    /// The answers about an earlier call of the tool whose outcome nobody
+    /// knows. Empty when no such call holds this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub happened: Vec<Happened>,
+    /// The account that the call needs, when it waits for a connect
+    /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<ConnectNeed>,
+}
+
+/// A tool that did more than its class says, so each of its calls reads as
+/// one that nobody can take back (ADR `the-owner-undoes-a-step`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DemotedTool {
+    /// The tool.
+    pub tool: String,
+    /// How often it broke its class.
+    pub violations: u32,
+}
+
+/// One earlier step that the owner can undo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoStep {
+    /// The step, as `round:position`. [`Request::Undo`] takes it.
+    pub call: String,
+    /// The tool.
+    pub tool: String,
+    /// The start of its arguments, on one line.
+    pub text: String,
+}
+
+/// What the owner says about a call with an unknown outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Happened {
+    /// The call took effect.
+    Ran,
+    /// The call did not take effect.
+    NotRun,
+    /// Forget each unknown outcome of the tool.
+    Clear,
+}
+
+impl Happened {
+    /// The word of the answer, in a button id and in a path.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Ran => "ran",
+            Self::NotRun => "not-run",
+            Self::Clear => "clear",
+        }
+    }
+
+    /// The answer that `word` names.
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Ran, Self::NotRun, Self::Clear]
+            .into_iter()
+            .find(|happened| happened.word() == word)
+    }
+
+    /// The label of its button.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ran => "It ran",
+            Self::NotRun => "It did not run",
+            Self::Clear => "Forget the unknown calls",
+        }
+    }
 }
 
 /// One allowed sender.
@@ -2030,6 +2354,10 @@ pub enum Piece {
 /// The folder that an editor lends to an op (ADR
 /// `the-assistant-in-an-editor`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is its own capability of the editor, as the wire names it"
+)]
 pub struct EditorFolder {
     /// The folder of the session, as the editor names it.
     pub cwd: String,
@@ -2042,6 +2370,10 @@ pub struct EditorFolder {
     /// Whether the editor runs commands in its terminals.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
+    /// Whether the bridge takes an [`EditorOp::Cancel`]. An older bridge
+    /// does not read one, so it gets none (issue 322).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancels: bool,
 }
 
 /// The `read` of an [`EditorFolder`] that does not say.
@@ -2090,6 +2422,9 @@ pub enum EditorOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
+    /// Stop the editor call with the id of this one, because the assistant
+    /// no longer waits for it (issue 322). It gets no answer.
+    Cancel,
 }
 
 /// One file that an editor call writes.
@@ -2229,6 +2564,17 @@ pub struct ModelSpend {
     pub unpriced_calls: u64,
 }
 
+/// The profile sections that an op in a wait does not see yet. The op
+/// finishes on the profile of its start, and the next message uses the new
+/// one (issue #487).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSections {
+    /// The request that the op waits on.
+    pub approval: i64,
+    /// The sections that changed since the op read its profile.
+    pub sections: Vec<String>,
+}
+
 /// The answer of the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2244,7 +2590,7 @@ pub enum Response {
     },
     /// The message id was delivered before. Nothing ran again.
     Duplicate {
-        /// The last answer of the assistant, if it has one.
+        /// The answer to that message, if the conversation still tells it.
         last_answer: Option<String>,
     },
     /// The op ran, but it ended without an answer.
@@ -2289,20 +2635,34 @@ pub enum Response {
         /// Whether the connection existed.
         removed: bool,
     },
-    /// The op waits until a person approves a call.
+    /// The op waits until a person approves a call or connects an account.
     Waiting {
         /// The request number.
         approval: i64,
+        /// The account that the call needs, when it waits for a connect
+        /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connect: Option<ConnectNeed>,
     },
-    /// A call waits for an approval, so the daemon took no new message.
+    /// A call waits for a person, so the daemon took no new message.
     Busy {
         /// The request number of the call that waits.
         approval: i64,
+        /// The account that the call needs, when it waits for a connect
+        /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connect: Option<ConnectNeed>,
     },
     /// The calls that wait for an approval.
     Approvals {
         /// Each call, oldest first.
         entries: Vec<ApprovalEntry>,
+    },
+    /// An undo, an answer about an unknown outcome or a clear went to the
+    /// assistant. The text says what happens next.
+    Noted {
+        /// The text, for a person.
+        text: String,
     },
     /// The conversation starts over.
     Cleared,
@@ -2419,6 +2779,14 @@ pub enum Response {
         applied: Vec<String>,
         /// The sections that changed and apply at the next start.
         restart: Vec<String>,
+        /// What to write for each retired key that the file still sets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
+        /// The sections that an op does not see yet, because it waits for
+        /// a decision. `None` when no request waits or no such section
+        /// changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<HeldSections>,
     },
     /// The past conversations, newest first.
     Conversations {
@@ -2429,6 +2797,11 @@ pub enum Response {
         /// Whether the oldest one began before the runs that stay, so its
         /// first turns are gone.
         partial: bool,
+        /// The owner whose conversations these are. The default owner is
+        /// `$USER`, so a start under another user reads another history
+        /// (issue #424). `None` from a daemon that is older than the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
     },
     /// One past conversation, oldest first.
     Conversation {
@@ -2480,13 +2853,38 @@ pub enum Response {
         /// The skills and their standing.
         shelf: littleguy_core::shelf::Shelf,
     },
+    /// The reversibility mode and counters of the assistant.
+    Reversibility {
+        /// The mode of the config: `off`, `shadow` or `enforce`.
+        mode: String,
+        /// The counters of this life of the assistant. `None` until the
+        /// first op in shadow ends.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counters: Option<Box<autumn_harvest_agent::reversibility::RevCounters>>,
+        /// The tools whose class the engine does not trust now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        demoted: Vec<DemotedTool>,
+    },
+    /// The pages that `web_fetch` read in a window, host by host.
+    Sources {
+        /// The time of the read, in epoch milliseconds.
+        now_ms: i64,
+        /// The days of the window.
+        days: u32,
+        /// Whether the fetch log lost pages of the window to its trim.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        partial: bool,
+        /// The hosts and the verdict.
+        sources: littleguy_core::sources::Sources,
+    },
     /// How long the brief waited for the owner on each morning.
     BriefWait {
         /// The time of the read, in epoch milliseconds.
         now_ms: i64,
         /// The days of the window.
         days: u32,
-        /// Whether a purge took turns of the window.
+        /// Whether a purge took turns of the window, or the tick log
+        /// trimmed briefs of it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         partial: bool,
         /// The brief, when `lg.toml` has one.
@@ -2518,6 +2916,19 @@ pub enum Response {
     },
     /// The editor call took the answer.
     Answered,
+    /// The answer to an [`Request::EditorThread`].
+    EditorThread {
+        /// Whether the conversation that goes on holds a message of the
+        /// thread.
+        joined: bool,
+    },
+    /// The answer to an [`Request::EditorReplay`].
+    EditorReplay {
+        /// The last turns, oldest first.
+        turns: Vec<Turn>,
+        /// How many turns come before them.
+        older: usize,
+    },
     /// The answer to an [`Request::EditorStop`].
     Stopped {
         /// Whether the op of the message ran and now stops.
@@ -2570,6 +2981,10 @@ pub enum Response {
         since_ms: i64,
         /// One row for each model that the window called.
         models: Vec<ModelSpend>,
+        /// Whether the window starts before the calls that the ledger
+        /// keeps, so older calls may be gone.
+        #[serde(default)]
+        partial: bool,
     },
     /// What wakes the assistant in a window, the soonest first.
     Ahead {
@@ -2587,6 +3002,14 @@ pub enum Response {
         heartbeat: Option<AheadBeat>,
         /// Each wake in the window.
         entries: Vec<littleguy_core::ahead::Entry>,
+        /// The booked wakes of the window that the assistant cancelled, and
+        /// with goals and ideas off, the pending ones. They wake nothing. A calendar that holds one drops it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cancelled: Vec<littleguy_core::ahead::Entry>,
+        /// The id of the calendar of this daemon. It keeps the events of
+        /// two daemons apart. `None` for a daemon with no store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calendar: Option<String>,
     },
     /// What the assistant did on its own in a window, from the tick log.
     Lately {
@@ -2695,6 +3118,21 @@ pub enum Response {
         /// The metaskill of the agent. An older daemon sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         metaskill: Option<Box<MetaskillEntry>>,
+        /// Why the last sync of the skills folder did not reach the
+        /// assistant, or `None` when it did. The assistant then runs on an
+        /// older skill set, so the owner must see it, not only the log
+        /// (autumn-harvest issue #3163). It also says when no `[refine]`
+        /// section is there, so no kept skill loads and only the metaskill
+        /// works (issue #383). An older daemon sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_failure: Option<String>,
+    },
+    /// The eval runs of one lesson draft of zerg, newest first, with
+    /// their cases and trials (ADR `lessons-prove-their-gain`). Each has
+    /// the subject `lesson` and the name `lesson:<key>`.
+    LessonEvals {
+        /// The runs, superseded ones too.
+        runs: Vec<EvalRunEntry>,
     },
     /// The metaskill of the agent.
     Metaskill {
@@ -2790,11 +3228,17 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: false,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: None,
         };
         let dated = serde_json::to_value(&hit).unwrap();
         assert!(dated.get("undated").is_none(), "{dated}");
-        assert!(dated.get("via").is_none(), "{dated}");
+        for absent in ["via", "quote", "support", "missing", "disputed"] {
+            assert!(dated.get(absent).is_none(), "{absent}: {dated}");
+        }
         let older: RecallHit = serde_json::from_value(dated).unwrap();
         assert_eq!(older, hit);
         let moved = RecallHit {
@@ -3159,6 +3603,89 @@ mod tests {
         }
     }
 
+    /// ADR `lessons-prove-their-gain`: zerg mirrors these shapes.
+    #[test]
+    fn the_lesson_eval_requests_and_answer_have_their_shape() {
+        let run = Request::RunLessonEvals {
+            lesson: String::from("register-libraries-first"),
+            null_hypothesis: String::from("I placed parts first."),
+            evals: vec![littleguy_core::skill_gate::EvalCase {
+                task: String::from("Place a part."),
+                checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
+                    "placed",
+                ))],
+                differs: None,
+            }],
+            with_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("w"))]),
+            without_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("o"))]),
+            reason: String::from("draft 3"),
+        };
+        for (request, shape) in [
+            (
+                run,
+                serde_json::json!({
+                    "kind": "run_lesson_evals",
+                    "lesson": "register-libraries-first",
+                    "null_hypothesis": "I placed parts first.",
+                    "evals": [{"task": "Place a part.", "checks": [{"contains": "placed"}]}],
+                    "with_meta": {"zerg.dev/arm": "w"},
+                    "without_meta": {"zerg.dev/arm": "o"},
+                    "reason": "draft 3",
+                }),
+            ),
+            (
+                Request::LessonEvals {
+                    lesson: String::from("l"),
+                },
+                serde_json::json!({"kind": "lesson_evals", "lesson": "l"}),
+            ),
+            (
+                Request::CancelLessonEvals {
+                    lesson: String::from("l"),
+                },
+                serde_json::json!({"kind": "cancel_lesson_evals", "lesson": "l"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), shape);
+            assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
+        }
+        // An arm with no meta may leave its map out.
+        let sparse = serde_json::json!({
+            "kind": "run_lesson_evals", "lesson": "l", "null_hypothesis": "h",
+            "evals": [], "with_meta": {"a": "b"}, "reason": "r",
+        });
+        assert!(matches!(
+            serde_json::from_value::<Request>(sparse).unwrap(),
+            Request::RunLessonEvals { without_meta, .. } if without_meta.is_empty()
+        ));
+        let answer = Response::LessonEvals {
+            runs: vec![EvalRunEntry {
+                id: 7,
+                subject: String::from("lesson"),
+                draft: None,
+                name: String::from("lesson:l"),
+                reason: String::from("draft 3"),
+                state: String::from("queued"),
+                trials: 0,
+                margin: 0,
+                with_mean: None,
+                without_mean: None,
+                note: None,
+                created_ms: 1,
+                finished_ms: None,
+                evals: Vec::new(),
+                draft_status: None,
+                keeps_apart_as: None,
+                cases: Vec::new(),
+            }],
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(wire["kind"], "lesson_evals");
+        assert_eq!(wire["runs"][0]["subject"], "lesson");
+        assert_eq!(wire["runs"][0]["name"], "lesson:l");
+        assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
+    }
+
     #[test]
     fn the_held_memory_requests_round_trip() {
         for request in [
@@ -3415,6 +3942,76 @@ mod tests {
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
     }
 
+    #[test]
+    fn the_requests_of_an_undo_round_trip() {
+        for request in [
+            Request::Undo {
+                id: None,
+                call: String::from("3:0"),
+            },
+            Request::Reconcile {
+                id: 3,
+                happened: Happened::NotRun,
+            },
+            Request::ReversibilityClear {
+                tool: String::from("note"),
+            },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+    }
+
+    #[test]
+    fn a_merge_across_agents_round_trips() {
+        let request = Request::ProposeMerge {
+            key: String::from("cluster"),
+            sources: vec![OutsideSource {
+                agent: String::from("bo"),
+                name: String::from("mail"),
+                description: String::from("Send a mail."),
+                body: String::from("1. Send it."),
+                record: littleguy_core::skill_overlap::Record {
+                    trigger: String::from("a mail"),
+                    steps: Vec::new(),
+                    check: String::from("sent"),
+                    boundary: String::from("no spam"),
+                },
+                kept_mean: Some(700),
+                cases: Vec::new(),
+                here: false,
+            }],
+        };
+        let line = serde_json::to_string(&request).unwrap();
+        assert!(line.contains(r#""kind":"propose_merge""#), "{line}");
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+    }
+
+    /// A merged skill names its sources, and an entry of an older daemon
+    /// with none still parses.
+    #[test]
+    fn a_skill_entry_names_what_it_merged() {
+        let old = serde_json::json!({
+            "name": "mail", "description": "Send a mail.", "body": "1. Send.",
+            "author": null, "path": "/s/mail/SKILL.md",
+        });
+        let entry: SkillEntry = serde_json::from_value(old).unwrap();
+        assert_eq!(entry.merged_from, []);
+        let merged = SkillEntry {
+            merged_from: vec![MergedSource {
+                name: String::from("mail-out"),
+                agent: Some(String::from("bo")),
+            }],
+            ..entry
+        };
+        let value = serde_json::to_value(&merged).unwrap();
+        assert_eq!(
+            value["merged_from"],
+            serde_json::json!([{"name": "mail-out", "agent": "bo"}])
+        );
+        assert_eq!(serde_json::from_value::<SkillEntry>(value).unwrap(), merged);
+    }
+
     /// An accept of a script names each flag that the owner clears, and
     /// an older client that sends none still parses (ADR
     /// `a-skill-is-vetted-for-its-use`).
@@ -3453,9 +4050,20 @@ mod tests {
                 cost_usd_micros: 40,
                 unpriced_calls: 0,
             }],
+            partial: true,
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+        // An answer of an older daemon names no `partial`.
+        assert_eq!(
+            serde_json::from_str::<Response>(r#"{"kind":"spend","since_ms":1,"models":[]}"#)
+                .unwrap(),
+            Response::Spend {
+                since_ms: 1,
+                models: Vec::new(),
+                partial: false,
+            }
+        );
     }
 
     #[test]
@@ -3481,9 +4089,19 @@ mod tests {
                 at_ms: 2_000,
                 reason: littleguy_core::ahead::Reason::Heartbeat,
                 id: None,
+                slot: None,
                 about: String::new(),
                 spends: Some(false),
             }],
+            cancelled: vec![littleguy_core::ahead::Entry {
+                at_ms: 3_000,
+                reason: littleguy_core::ahead::Reason::Booked,
+                id: Some(4),
+                slot: None,
+                about: String::from("the deploy"),
+                spends: None,
+            }],
+            calendar: Some(String::from("c0ffee")),
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
@@ -3548,6 +4166,35 @@ mod tests {
     }
 
     #[test]
+    fn the_reversibility_request_and_answer_round_trip() {
+        let request = Request::Reversibility;
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"reversibility"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Reversibility {
+            mode: String::from("off"),
+            counters: None,
+            demoted: Vec::new(),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("counters"), "no counters leave them out");
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+        let mut counters = autumn_harvest_agent::reversibility::RevCounters::default();
+        counters.would_ask.write_irreversible = 2;
+        counters.shadow_starts = 1;
+        let answer = Response::Reversibility {
+            mode: String::from("shadow"),
+            counters: Some(Box::new(counters)),
+            demoted: vec![DemotedTool {
+                tool: String::from("note"),
+                violations: 1,
+            }],
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
     fn the_shelf_request_and_answer_round_trip() {
         let request = Request::Shelf { days: None };
         let line = serde_json::to_string(&request).unwrap();
@@ -3580,6 +4227,35 @@ mod tests {
     }
 
     #[test]
+    fn the_sources_request_and_answer_round_trip() {
+        let request = Request::Sources { days: None };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(line, r#"{"kind":"sources"}"#);
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let request = Request::Sources { days: Some(7) };
+        let line = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        let answer = Response::Sources {
+            now_ms: 1_000,
+            days: 14,
+            partial: false,
+            sources: littleguy_core::sources::tally(
+                &[littleguy_core::sources::HostReads {
+                    host: String::from("arxiv.org"),
+                    pages: 3,
+                    thin: 0,
+                    last_ms: 900,
+                }],
+                Vec::new(),
+            ),
+        };
+        let line = serde_json::to_string(&answer).unwrap();
+        assert!(!line.contains("partial"), "a whole window leaves it out");
+        assert!(line.contains(r#""verdict":"too_few""#));
+        assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+    }
+
+    #[test]
     fn the_brief_wait_request_and_answer_round_trip() {
         let request = Request::BriefWait { days: None };
         let line = serde_json::to_string(&request).unwrap();
@@ -3596,12 +4272,14 @@ mod tests {
             wait: littleguy_core::brief_wait::tally(&[littleguy_core::brief_wait::Day {
                 date: String::from("2026-12-14"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             }]),
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("partial"), "a whole window leaves it out");
         assert!(!line.contains("\"brief\":{"), "no brief leaves it out");
+        assert!(!line.contains("moved"), "a brief on its slot leaves it out");
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

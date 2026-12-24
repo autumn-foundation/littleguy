@@ -1069,14 +1069,106 @@ fn a_lease_that_lapses_in_a_pause_renews_and_the_host_serves_on() {
     });
     drop(runtime);
     // A host that served on releases its slots at close. The log says why
-    // a close let the lease lapse instead. The engine skips the release
-    // when it cannot take the volume lock alone at that moment. A child
-    // that another test forks holds the lock file until it execs, so a
-    // busy test run hits this. That skip is no lapse of this host.
+    // a close let the lease lapse instead.
     let log = captured.text();
-    let busy_volume = log.contains("another process on this volume serves; not released");
-    assert!(live.is_empty() || busy_volume, "{live:?}\n{log}");
-    assert!(!log.contains("the ranges lapse instead"), "{log}");
+    assert!(live.is_empty(), "{live:?}\n{log}");
+}
+
+/// The engine line of a close that finds the volume lock busy.
+const SKIPPED: &str = "another process on this volume serves; not released";
+
+/// Opens a host with a lease that outlives the test. Slots that are free
+/// after the close were then released, and did not lapse.
+async fn open_long_lease(volume: &Path, replica: &Path, table: &Arc<Table>) -> Durability {
+    let mut config = owned(volume, replica, "lg-a");
+    config.ownership.as_mut().unwrap().lease_secs = 600;
+    let store: Arc<dyn SlotOwnershipStore> = Arc::clone(table) as Arc<dyn SlotOwnershipStore>;
+    Durability::open_with(&config, &volume.join("lg.db"), &mark(), Some(store))
+        .await
+        .unwrap()
+}
+
+/// Holds the volume lock of the fleet in `root` shared, as a forked child
+/// that has not reached its exec does.
+fn hold_volume(root: &Path) -> std::fs::File {
+    let lock = std::fs::File::open(root.join(release::VOLUME_LOCK)).unwrap();
+    lock.lock_shared().unwrap();
+    lock
+}
+
+/// Closes a host while another holder has the volume lock of the fleet in
+/// `<volume>/fleet/<part>`. The holder lets go once the engine skipped the
+/// release, when `lets_go`. Returns the live leases and the log.
+fn close_with_a_busy_volume(part: &str, lets_go: bool) -> (Vec<String>, String) {
+    let captured = Captured::default();
+    let (runtime, dispatch) = logged_runtime(&captured);
+    let _logged = tracing::dispatcher::set_default(&dispatch);
+    let live = runtime.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let volume = dir.path().join("volume");
+        let table = Arc::new(Table::default());
+        let fleet = open_long_lease(&volume, &dir.path().join("replica"), &table).await;
+        #[cfg(feature = "aletheia")]
+        drop(memory::tests::open_store(&fleet).await);
+        let lock = hold_volume(&volume.join("fleet").join(part));
+        let log = captured.clone();
+        let holder = tokio::spawn(async move {
+            while !(lets_go && log.text().contains(SKIPPED)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(lock);
+        });
+        fleet.close().await;
+        holder.abort();
+        table.live()
+    });
+    drop(runtime);
+    (live, captured.text())
+}
+
+/// Issue #366. A child that another thread forks holds the volume lock
+/// until it execs. The close waits for it, and releases the slots.
+#[test]
+fn a_volume_lock_that_a_child_holds_for_a_moment_does_not_keep_the_slots() {
+    let (live, log) = close_with_a_busy_volume("", true);
+    assert!(log.contains(SKIPPED), "{log}");
+    assert!(live.is_empty(), "{live:?}\n{log}");
+}
+
+/// The memory fleet has a volume lock of its own.
+#[cfg(feature = "aletheia")]
+#[test]
+fn a_memory_lock_that_a_child_holds_for_a_moment_does_not_keep_the_slots() {
+    let (live, log) = close_with_a_busy_volume(MEMORY_DIR, true);
+    assert!(log.contains(SKIPPED), "{log}");
+    assert!(live.is_empty(), "{live:?}\n{log}");
+}
+
+/// A new `lg serve` on the volume holds the same slots under the same host
+/// name. The old process must not release them.
+#[test]
+fn a_process_that_serves_the_volume_keeps_the_slots() {
+    let (live, log) = close_with_a_busy_volume("", false);
+    assert_eq!(live, vec![String::from("lg-a")], "{log}");
+}
+
+/// zerg reads a release as the proof of the last ship. Writes that did not
+/// ship keep the slots, though nobody else holds the volume lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_that_did_not_ship_keep_the_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+    let table = Arc::new(Table::default());
+    let fleet = open_long_lease(&volume, &replica, &table).await;
+    let tenant = fleet.tenant().unwrap().path().to_path_buf();
+    // The replica goes away: a file stands in the place of its folder.
+    if replica.exists() {
+        std::fs::remove_dir_all(&replica).unwrap();
+    }
+    std::fs::write(&replica, b"gone").unwrap();
+    write_runtime(&tenant, "not shipped");
+    fleet.close().await;
+    assert_eq!(table.live(), vec![String::from("lg-a")]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1196,7 +1288,13 @@ async fn the_oauth_connections_come_back_from_the_replica() {
                 params: Vec::new(),
                 body: None,
             };
-            assert_eq!(api.send(request).await.unwrap().status, 200);
+            assert_eq!(
+                api.send_with(request, littleguy_core::grant_reach::Reach::Full)
+                    .await
+                    .unwrap()
+                    .status,
+                200
+            );
         }
         for url in [&mail, &calendar] {
             let sent = fake.requests_to(url);
@@ -1324,4 +1422,35 @@ fn a_slow_checkpoint_goes_on_the_slow_page() {
     // A ship that did not checkpoint adds nothing.
     note_ship(&owner, &TickReport::default(), took);
     assert_eq!(ours(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn startup_keeps_the_opening_epoch_when_the_lease_lapses() {
+    // Stall the single runtime thread after store preparation so no renewal
+    // can run before startup records the epoch. The test lease lasts 3s.
+    static STALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    struct Stall;
+    impl std::io::Write for Stall {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(bytes).contains("the tenant database is open") {
+                std::thread::sleep(Duration::from_secs(4));
+                STALLED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log = tracing_subscriber::fmt().with_writer(|| Stall).finish();
+    let _guard = tracing::subscriber::set_default(log);
+    let dir = tempfile::tempdir().unwrap();
+    let volume = dir.path().join("volume");
+    let replica = dir.path().join("replica");
+    let table = Arc::new(Table::default());
+    let fleet = open_owned(&volume, &replica, "lg-a", &table).await.unwrap();
+    let epoch = fleet.tenant().unwrap().epoch;
+    assert!(STALLED.load(std::sync::atomic::Ordering::Relaxed));
+    fleet.close().await;
+    assert_eq!(epoch, Some(1));
 }

@@ -93,11 +93,36 @@ fn an_answer_reads_as_lg_prints_it_and_an_error_stays() {
     assert_eq!(answer(&error), error);
 }
 
+/// One folder that lends all, as the bridge and as the daemon spell it.
+fn one_folder() -> (
+    littleguy_acp::wire::EditorFolder,
+    crate::protocol::EditorFolder,
+) {
+    let cwd = String::from("C:\\w");
+    (
+        littleguy_acp::wire::EditorFolder {
+            cwd: cwd.clone(),
+            read: true,
+            write: true,
+            terminal: true,
+            cancels: true,
+        },
+        crate::protocol::EditorFolder {
+            cwd,
+            read: true,
+            write: true,
+            terminal: true,
+            cancels: true,
+        },
+    )
+}
+
 /// The bridge keeps its own copy of the wire. Each request that it writes
 /// reads as the same request here.
 #[test]
 fn each_request_of_the_bridge_reads_in_the_daemon() {
     use littleguy_acp::wire::Request as Wire;
+    let (wire_folder, folder) = one_folder();
     let cases = [
         (
             Wire::EditorChat {
@@ -115,22 +140,12 @@ fn each_request_of_the_bridge_reads_in_the_daemon() {
             Wire::EditorChat {
                 message_id: String::from("m"),
                 text: String::from("t"),
-                editor: Some(littleguy_acp::wire::EditorFolder {
-                    cwd: String::from("C:\\w"),
-                    read: true,
-                    write: true,
-                    terminal: true,
-                }),
+                editor: Some(wire_folder),
             },
             Request::EditorChat {
                 message_id: String::from("m"),
                 text: String::from("t"),
-                editor: Some(crate::protocol::EditorFolder {
-                    cwd: String::from("C:\\w"),
-                    read: true,
-                    write: true,
-                    terminal: true,
-                }),
+                editor: Some(folder),
             },
         ),
         (
@@ -229,11 +244,17 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
     );
     assert_eq!(read(&Response::Dropped), WireResponse::Dropped);
     assert_eq!(
-        read(&Response::Waiting { approval: 2 }),
+        read(&Response::Waiting {
+            approval: 2,
+            connect: None
+        }),
         WireResponse::Waiting { approval: 2 }
     );
     assert_eq!(
-        read(&Response::Busy { approval: 2 }),
+        read(&Response::Busy {
+            approval: 2,
+            connect: None
+        }),
         WireResponse::Busy { approval: 2 }
     );
     assert_eq!(read(&Response::Cleared), WireResponse::Cleared);
@@ -247,22 +268,6 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
         }),
         WireResponse::Error {
             message: String::from("e")
-        }
-    );
-    assert_eq!(
-        read(&Response::Approvals {
-            entries: vec![ApprovalEntry {
-                id: 1,
-                tool: String::from("run_code"),
-                text: String::from("x"),
-            }],
-        }),
-        WireResponse::Approvals {
-            entries: vec![WireEntry {
-                id: 1,
-                tool: String::from("run_code"),
-                text: String::from("x"),
-            }],
         }
     );
     assert_eq!(
@@ -291,6 +296,46 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
     assert_eq!(Line::parse(&line).unwrap(), Line::Piece(WirePiece::Restart));
 }
 
+/// The bridge shows the text and the connect of a request, and drops the
+/// undo steps that it does not know.
+#[test]
+fn a_listing_of_the_daemon_reads_in_the_bridge() {
+    let read = |response: &Response| {
+        let line = serde_json::to_string(response).unwrap();
+        WireResponse::parse(&line).unwrap()
+    };
+    assert_eq!(
+        read(&Response::Approvals {
+            entries: vec![ApprovalEntry {
+                id: 1,
+                tool: String::from("run_code"),
+                text: String::from("x"),
+                // An editor of an older `lg-acp` drops the undo steps.
+                undo: vec![crate::protocol::UndoStep {
+                    call: String::from("1:0"),
+                    tool: String::from("note"),
+                    text: String::new(),
+                }],
+                approval_ends_undo: true,
+                happened: vec![crate::protocol::Happened::Ran],
+                connect: Some(crate::protocol::ConnectNeed {
+                    integration: Some(String::from("acme"))
+                }),
+            }],
+        }),
+        WireResponse::Approvals {
+            entries: vec![WireEntry {
+                id: 1,
+                tool: String::from("run_code"),
+                text: String::from("x"),
+                connect: Some(littleguy_acp::wire::ConnectNeed {
+                    integration: Some(String::from("acme"))
+                }),
+            }],
+        }
+    );
+}
+
 #[test]
 fn an_editor_message_says_which_files_the_tools_reach() {
     use crate::protocol::EditorFolder;
@@ -300,6 +345,7 @@ fn an_editor_message_says_which_files_the_tools_reach() {
         read: true,
         write: true,
         terminal: false,
+        cancels: true,
     };
     let text = framed("fix it", Some(&folder));
     // The words of the owner come first, so a title and a find snippet
@@ -407,6 +453,7 @@ fn each_editor_call_of_the_daemon_reads_in_the_bridge() {
             command: String::from("cargo"),
             args: vec![String::from("test")],
         },
+        crate::protocol::EditorOp::Cancel,
         crate::protocol::EditorOp::Write {
             files: vec![crate::protocol::FileWrite {
                 path: String::from("b.rs"),
@@ -479,4 +526,135 @@ async fn a_refusal_comes_back_when_the_daemon_closes_early() {
             message: crate::protocol::too_long()
         })
     );
+}
+
+/// The bridge reads the conversation that goes on and its turns, to
+/// reopen a thread of the editor (ADR
+/// `an-editor-thread-outlives-a-restart`). Each request and each answer
+/// reads the same on both sides.
+#[cfg(feature = "acp-load")]
+#[test]
+fn the_reads_of_a_load_read_the_same_in_the_bridge_and_the_daemon() {
+    use littleguy_acp::wire::{ConversationEntry as WireEntry, Request as Wire, Speaker, Turn};
+
+    use crate::protocol::{ConversationEntry, Speaker as Who, Turn as DaemonTurn};
+    for (wire, daemon) in [
+        (Wire::History, Request::History),
+        (Wire::Conversations, Request::Conversations),
+        (
+            Wire::EditorReplay {
+                conversation: Some(9),
+            },
+            Request::EditorReplay {
+                conversation: Some(9),
+            },
+        ),
+        (
+            Wire::EditorReplay { conversation: None },
+            Request::EditorReplay { conversation: None },
+        ),
+        (
+            Wire::EditorThread {
+                session: String::from("s"),
+            },
+            Request::EditorThread {
+                session: String::from("s"),
+            },
+        ),
+    ] {
+        let line = serde_json::to_string(&wire).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), daemon);
+    }
+    let read = |response: &Response| {
+        let line = serde_json::to_string(response).unwrap();
+        WireResponse::parse(&line).unwrap()
+    };
+    for joined in [true, false] {
+        assert_eq!(
+            read(&Response::EditorThread { joined }),
+            WireResponse::EditorThread { joined }
+        );
+    }
+    let turns = [Who::Person, Who::Assistant, Who::Unprompted]
+        .into_iter()
+        .map(|from| DaemonTurn {
+            from,
+            text: String::from("t"),
+        })
+        .collect();
+    assert_eq!(
+        read(&Response::EditorReplay {
+            turns: vec![DaemonTurn {
+                from: Who::Person,
+                text: String::from("t"),
+            }],
+            older: 40,
+        }),
+        WireResponse::EditorReplay {
+            turns: vec![Turn {
+                from: Speaker::Person,
+                text: String::from("t"),
+            }],
+            older: 40,
+        }
+    );
+    assert_eq!(
+        read(&Response::History { turns }),
+        WireResponse::History {
+            turns: [Speaker::Person, Speaker::Assistant, Speaker::Unprompted]
+                .into_iter()
+                .map(|from| Turn {
+                    from,
+                    text: String::from("t"),
+                })
+                .collect()
+        }
+    );
+    let entry = |id, live| ConversationEntry {
+        id,
+        started_ms: 1,
+        last_ms: 2,
+        turns: 3,
+        first_text: String::from("hi"),
+        live,
+    };
+    assert_eq!(
+        read(&Response::Conversations {
+            entries: vec![entry(9, true), entry(4, false)],
+            keep_days: 30,
+            partial: true,
+            owner: Some(String::from("mark")),
+        }),
+        WireResponse::Conversations {
+            entries: vec![
+                WireEntry { id: 9, live: true },
+                WireEntry { id: 4, live: false },
+            ],
+            partial: true,
+        }
+    );
+}
+
+/// A reopened thread shows the words of the owner without the line that
+/// the daemon adds to an editor message.
+#[cfg(feature = "acp-load")]
+#[test]
+fn a_reopened_thread_drops_each_frame_that_the_daemon_adds() {
+    use crate::protocol::EditorFolder;
+    for (read, write, terminal) in [
+        (true, true, false),
+        (true, false, false),
+        (false, false, true),
+        (false, false, false),
+    ] {
+        let folder = EditorFolder {
+            cwd: String::from("C:\\w [x]"),
+            read,
+            write,
+            terminal,
+            cancels: true,
+        };
+        let text = framed("fix [it]\nnow", Some(&folder));
+        assert_eq!(littleguy_acp::load::unframed(&text), "fix [it]\nnow");
+    }
 }

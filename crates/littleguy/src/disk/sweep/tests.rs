@@ -443,6 +443,30 @@ fn a_pass_with_the_sweep_off_only_measures() {
     assert!(!target.exists());
 }
 
+#[tokio::test]
+async fn an_asked_no_op_sweep_publishes_its_report_and_stops_running() {
+    // An empty root keeps the sweep a no-op even on a nearly full disk.
+    let root = tempfile::tempdir().unwrap();
+    let disk = Disk::new(settings(vec![root.path().into()], root.path()));
+    disk.ask(SweepScope::Stale);
+    assert!(disk.health().unwrap().running);
+    let worker = tokio::spawn(Arc::clone(&disk).run_forever());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while disk.health().unwrap().running {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the requested sweep must finish");
+    worker.abort();
+    let last = disk.health().unwrap().last_sweep.unwrap();
+    assert_eq!(last.asked, Some(SweepScope::Stale));
+    assert_eq!(last.removed, Vec::<Removed>::new());
+    assert_eq!(last.errors, Vec::<String>::new());
+    assert_eq!(last.freed_bytes, 0);
+    assert_eq!(last.kept_busy, 0);
+}
+
 #[test]
 fn the_process_scan_reads_this_machine() {
     // The test starts its own builder: `sleep` through a link named

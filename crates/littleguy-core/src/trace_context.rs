@@ -12,6 +12,11 @@ use std::sync::OnceLock;
 /// `traceparent` and `tracestate`.
 pub type Reader = fn() -> Vec<(String, String)>;
 
+/// The names of the fields that a reader gives: those of the W3C trace
+/// context propagator. A `_meta` field of a run may not take one (ADR
+/// `lessons-prove-their-gain`).
+pub const FIELDS: [&str; 2] = ["traceparent", "tracestate"];
+
 static READER: OnceLock<Reader> = OnceLock::new();
 
 /// Installs `reader`. The first install of a process wins.

@@ -4,7 +4,8 @@
 
 Accepted, 2026-11-11. ADR 0035 makes a profile change reach the next
 message. Amended, 2026-12-17: the profile sections apply now, through the
-engine profile reload.
+engine profile reload. Amended, 2026-12-24: a reload in an approval wait
+names the sections that the waiting message does not see.
 
 ## Context
 
@@ -59,6 +60,17 @@ profile again and ends the run, so the next run uses the new profile.
 - **Two triggers.** A watch reads the size and the modification time of
   the file every 2 s and sends a reload when either changes. `lg reload`
   sends one at once and prints the answer. Only the owner may reload.
+- **A retired key gets a note.** Each reload logs what to write instead of
+  each retired key that the file still sets, and `lg reload` prints it.
+- **A reload in a wait names what waits.** An op that waits for a decision
+  finishes on the profile that it started with. `reload::profile_changes`
+  compares that profile with the config that runs now, so the answer also
+  names a change that the watch took before `lg reload`. The answer names
+  `system`, `max_steps`, `max_request_bytes`, `compaction` and `tools`.
+  `user`, `window`, `mask_tool_results_over` and `steady_window` wrap the
+  model, so they reach the op at its next model call (ADR
+  `a-smaller-window-binds-the-next-call`). `clock` stamps a message as it
+  arrives (issue #487).
 
 ```mermaid
 flowchart LR

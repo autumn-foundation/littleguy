@@ -36,7 +36,11 @@ impl Remote {
 }
 
 impl ProviderApi for Remote {
-    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+    fn send_with(
+        &self,
+        call: ApiCall,
+        _reach: littleguy_core::grant_reach::Reach,
+    ) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
         // A page past the first has its own script entry, `<path>?page=N`.
         let paged = call
             .params
@@ -78,8 +82,11 @@ pub struct Rig {
     pub api: Arc<Remote>,
     tools: Vec<Arc<dyn Tool>>,
     #[cfg_attr(
-        not(feature = "mutants"),
-        expect(dead_code, reason = "the tests of the mutant gate read it")
+        not(any(feature = "mutants", feature = "project-sprite")),
+        expect(
+            dead_code,
+            reason = "the tests of the mutant gate and of a project Sprite read it"
+        )
     )]
     pub projects: Arc<Projects>,
 }
@@ -154,6 +161,7 @@ pub fn rig_with(
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: format!("file://{}", temp.path().join("proxy").display()),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
@@ -161,6 +169,7 @@ pub fn rig_with(
             repo: String::from("acme/app"),
             base: String::from("main"),
             unattended: ticks,
+            sprite: false,
         }],
     });
     let api = Arc::new(Remote::default());
@@ -198,6 +207,11 @@ impl Rig {
         self.call(name, input)
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    /// Whether the rig offers the tool `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool.name() == name)
     }
 
     pub async fn refused(&self, name: &str, input: Value) -> String {
@@ -662,20 +676,22 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
         .await;
     assert!(refusal.contains("house key"), "{refusal}");
     assert!(rig.remote_branch("lg/mark/key").is_none());
-    // The scan reads whole files: a key past the cut of display output,
-    // and the token that display output redacts, are both found.
+    // The scan reads every byte: a key past the cut of display output, a
+    // key that two parts of the stream share, and the token that display
+    // output redacts, are all found.
     let named = format!("{SECRET}.txt");
     for (file, tail) in [
         ("big.txt", SECRET),
+        ("shared.txt", SECRET),
         ("token.txt", TOKEN),
         (named.as_str(), ""),
     ] {
         rig.ok("project_sync", json!({"project": "app", "discard": true}))
             .await;
-        let filler = if file == "big.txt" {
-            5 * 1024 * 1024
-        } else {
-            0
+        let filler = match file {
+            "big.txt" => 5 * 1024 * 1024,
+            "shared.txt" => 64 * 1024 - 5,
+            _ => 0,
         };
         let text = format!("{}{tail}\n", "a".repeat(filler));
         std::fs::write(rig.checkout().join(file), text).unwrap();
@@ -805,6 +821,126 @@ async fn the_scan_reads_the_blob_of_each_name() {
     }
 }
 
+/// Runs plain git on the checkout of `rig`, past the checks of the tools.
+fn local_git(rig: &Rig, args: &[&str]) -> String {
+    let meta = rig.dir.join(".git/app");
+    let checkout = rig.checkout();
+    let mut all = vec![
+        "--git-dir",
+        meta.to_str().unwrap(),
+        "--work-tree",
+        checkout.to_str().unwrap(),
+    ];
+    all.extend(args);
+    sh_git(&checkout, &all)
+}
+
+/// Commits every change of the checkout, past the checks of the tools.
+fn local_commit(rig: &Rig, message: &str) -> String {
+    local_git(rig, &["add", "-A"]);
+    local_git(rig, &["commit", "-q", "--allow-empty", "-m", message]);
+    local_git(rig, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+/// A push sends each commit past the fork point, so a key that a later
+/// commit removes still reaches the remote (issue #453).
+#[tokio::test]
+async fn a_key_that_a_later_commit_removes_is_refused() {
+    let named = format!("{SECRET}.txt");
+    let in_message = format!("use {SECRET}");
+    for (file, text, message) in [
+        ("key.txt", SECRET, "add"),
+        (named.as_str(), "clean", "add"),
+        ("clean.txt", "clean", in_message.as_str()),
+    ] {
+        let rig = rig(false);
+        rig.ok("project_sync", json!({"project": "app"})).await;
+        std::fs::write(rig.checkout().join(file), text).unwrap();
+        let bad = local_commit(&rig, message);
+        std::fs::remove_file(rig.checkout().join(file)).unwrap();
+        local_commit(&rig, "remove");
+        // One push makes a new commit, and one sends HEAD as it is.
+        for new_change in [true, false] {
+            std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+            if !new_change {
+                local_commit(&rig, "note");
+            }
+            let refusal = rig
+                .refused(
+                    "propose_branch",
+                    json!({"project": "app", "topic": "key", "message": "x"}),
+                )
+                .await;
+            assert!(refusal.contains("house key"), "{file}: {refusal}");
+            assert!(refusal.contains(&bad), "{file}: {refusal}");
+            assert!(!refusal.contains(SECRET), "{file}: {refusal}");
+            assert!(rig.remote_branch("lg/mark/key").is_none());
+        }
+        // The way out that the refusal names works.
+        rig.ok("project_sync", json!({"project": "app", "discard": true}))
+            .await;
+        std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+        rig.ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "key", "message": "x"}),
+        )
+        .await;
+    }
+}
+
+/// A merge of the base brings files that the remote has. Only what the
+/// merge itself adds is new.
+#[tokio::test]
+async fn a_merge_is_checked_for_what_it_adds_and_not_for_the_base() {
+    let rig = rig_with(
+        false,
+        &[("fixture.txt", SECRET)],
+        |config| config,
+        |projects| projects,
+    );
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let base = local_git(&rig, &["rev-parse", "HEAD"]).trim().to_owned();
+    // The history of the topic has another root, without the fixture.
+    let blank = local_git(&rig, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
+    let root = local_git(&rig, &["commit-tree", blank.trim(), "-m", "root"]);
+    let tree = format!("{base}^{{tree}}");
+    let merge = local_git(
+        &rig,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            root.trim(),
+            "-p",
+            &base,
+            "-m",
+            "merge",
+        ],
+    );
+    local_git(&rig, &["reset", "-q", "--hard", merge.trim()]);
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "merged", "message": "x"}),
+    )
+    .await;
+    // The same merge with a key of its own is refused.
+    local_git(&rig, &["reset", "-q", "--hard", merge.trim()]);
+    std::fs::write(rig.checkout().join("own.txt"), SECRET).unwrap();
+    local_git(&rig, &["add", "-A"]);
+    local_git(&rig, &["commit", "-q", "--amend", "-m", "merge"]);
+    std::fs::remove_file(rig.checkout().join("own.txt")).unwrap();
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    let refusal = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "own", "message": "x"}),
+        )
+        .await;
+    assert!(refusal.contains("house key"), "{refusal}");
+    assert!(rig.remote_branch("lg/mark/own").is_none());
+}
+
 #[tokio::test]
 async fn a_branch_never_holds_a_submodule_even_one_that_git_ignores() {
     let rig = rig(false);
@@ -857,6 +993,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: Vec::new(),
     };
@@ -878,6 +1015,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
             mutants: littleguy_core::MutantsConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example.com/git"),
+            git_token_env: String::from("ZERG_MCP_TOKEN"),
             tools: littleguy_core::ProjectTools::Typed,
             projects: Vec::new(),
         },
@@ -972,6 +1110,7 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
@@ -979,6 +1118,7 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
             repo: String::from("acme/app"),
             base: String::from("main"),
             unattended: false,
+            sprite: false,
         }],
     };
     let dir = super::Dir::new(PathBuf::from("projects"));
@@ -1085,6 +1225,7 @@ fn the_shell_mode_hides_the_typed_file_tools() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools,
         projects: Vec::new(),
     };

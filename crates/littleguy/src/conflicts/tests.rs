@@ -306,12 +306,12 @@ fn a_later_date_is_newer() {
     assert!(!older(ROME, &candidate(GYM), &queued));
 }
 
-/// A model that removes the fact under check while it answers, as an
-/// owner edit beside the loop does.
+/// A model that makes `edit` while it answers, as a write beside the check
+/// does.
 #[derive(Debug)]
 struct Editing {
     store: Arc<InMemoryMemoryStore>,
-    fact: String,
+    edit: MemoryOp,
 }
 
 impl AgentModel for Editing {
@@ -320,12 +320,9 @@ impl AgentModel for Editing {
         _request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let remove = MemoryOp::Remove {
-                block: String::from("memory"),
-                old: self.fact.clone(),
-            };
+            let edit = self.edit.clone();
             self.store
-                .apply(&MemoryScope::new(SCOPE), remove, &EditKey::new("owner:1"))
+                .apply(&MemoryScope::new(SCOPE), edit, &EditKey::new("owner:1"))
                 .await?;
             Ok(ChatResponse {
                 content: vec![ContentPart::Text(String::from("[\"c1\"]"))],
@@ -343,7 +340,10 @@ async fn a_fact_that_ends_during_the_call_ends_nothing() {
     let mut checker = kit.checker(&Scripted::answering("[]"));
     checker.model = Arc::new(Editing {
         store: Arc::clone(&kit.store),
-        fact: String::from(ROME),
+        edit: MemoryOp::Remove {
+            block: String::from("memory"),
+            old: String::from(ROME),
+        },
     });
     checker.floor = 0.1;
     let report = checker.run().await.unwrap();
@@ -354,6 +354,34 @@ async fn a_fact_that_ends_during_the_call_ends_nothing() {
         "the gym entry stays"
     );
     assert_eq!(kit.backlog(), 0);
+}
+
+/// Issue 571: a write puts more text around the candidate during the call.
+/// The model never read that text, so the check must not end it or hold
+/// its end.
+#[tokio::test]
+async fn a_candidate_that_grows_during_the_call_stays() {
+    let tagged = "mark | lives in | Rome (2026-12-11) [outside] [episodes: 1:s2]";
+    for fact in [ROME, tagged] {
+        let kit = Kit::with(&[GYM, fact]).await;
+        kit.enqueue(fact);
+        let grown = format!("On Mondays: {GYM}");
+        let mut checker = kit.checker(&Scripted::answering("[]"));
+        checker.model = Arc::new(Editing {
+            store: Arc::clone(&kit.store),
+            edit: MemoryOp::Replace {
+                block: String::from("memory"),
+                old: String::from(GYM),
+                text: grown.clone(),
+            },
+        });
+        checker.floor = 0.1;
+        let report = checker.run().await.unwrap();
+        assert_eq!(kit.entries().await, vec![grown, String::from(fact)]);
+        assert_eq!(report.ended, Vec::new());
+        assert_eq!(report.held, 0);
+        assert_eq!(kit.record.held_waiting().unwrap(), Vec::new());
+    }
 }
 
 #[tokio::test]
@@ -417,8 +445,11 @@ async fn a_restore_after_a_crash_writes_the_entry_once() {
             .restored_ms
             .is_some()
     );
-    let gym = conflict::without_date(GYM);
-    assert_eq!(kit.entries().await, vec![TEA.to_owned(), gym]);
+    assert_eq!(
+        kit.entries().await,
+        vec![TEA.to_owned(), GYM.to_owned()],
+        "a restored entry keeps its date"
+    );
 }
 
 #[tokio::test]
@@ -491,4 +522,57 @@ async fn a_restore_that_broke_before_the_commit_keeps_its_state_and_applies_late
         kit.entries().await,
         vec![TEA.to_owned(), String::from("gym")]
     );
+}
+
+/// A later move, with the key of `ROME`.
+const OSLO: &str = "mark | lives in | Oslo (2026-12-12) [episodes: 1:s3]";
+const MOVED: &str = "mark | moved | away from Rome (2026-12-11) [episodes: 1:s2]";
+
+/// The block holds one fact for each key. So a restore ends the newer fact
+/// of the key, and the owner can take that back (issue 331).
+#[tokio::test]
+async fn a_restore_ends_the_newer_fact_of_its_key_and_that_end_restores_too() {
+    let kit = Kit::with(&[TEA, OSLO]).await;
+    let rome = kit
+        .record
+        .record_end(SCOPE, "memory", ROME, MOVED, 1)
+        .unwrap();
+    restore(&kit.record, kit.store.as_ref(), rome)
+        .await
+        .unwrap();
+    assert_eq!(kit.entries().await, vec![TEA.to_owned(), ROME.to_owned()]);
+    let ends = kit.record.ends_since(2).unwrap();
+    assert_eq!(ends.len(), 1, "the owner sees the end of the newer fact");
+    assert_eq!(
+        (ends[0].entry.as_str(), ends[0].ended_by.as_str()),
+        (OSLO, ROME)
+    );
+    assert_eq!(ends[0].block, "memory");
+    assert_eq!(ends[0].restored_ms, None);
+
+    restore(&kit.record, kit.store.as_ref(), ends[0].id)
+        .await
+        .unwrap();
+    assert_eq!(kit.entries().await, vec![TEA.to_owned(), OSLO.to_owned()]);
+}
+
+#[tokio::test]
+async fn a_restore_after_a_crash_still_records_the_newer_fact_that_it_ended() {
+    let kit = Kit::with(&[OSLO]).await;
+    let rome = kit
+        .record
+        .record_end(SCOPE, "memory", ROME, MOVED, 1)
+        .unwrap();
+    let crashing = crate::held::crash::AfterCommit {
+        inner: Arc::clone(&kit.store) as Arc<dyn MemoryStore>,
+    };
+    restore(&kit.record, &crashing, rome).await.unwrap_err();
+    assert_eq!(kit.record.ends_since(2).unwrap(), Vec::new());
+    restore(&kit.record, kit.store.as_ref(), rome)
+        .await
+        .unwrap();
+    assert_eq!(kit.entries().await, vec![ROME.to_owned()]);
+    let ends = kit.record.ends_since(2).unwrap();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].entry, OSLO);
 }

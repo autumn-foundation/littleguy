@@ -50,6 +50,10 @@ pub struct FactEnd {
     /// The block state of the last restore attempt, unless the store
     /// refused it. A retry uses it again (`littleguy_core::edit_attempt`).
     pub attempt: Option<u64>,
+    /// The current fact of the same key that the last restore attempt
+    /// replaces, if any. After a crash the block no longer shows it, so the
+    /// row keeps it with the attempt.
+    pub displaced: Option<String>,
 }
 
 fn check(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactCheck> {
@@ -73,10 +77,12 @@ fn end(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactEnd> {
         at_ms: row.get(5)?,
         restored_ms: row.get(6)?,
         attempt: row.get::<_, Option<i64>>(7)?.map(i64::cast_unsigned),
+        displaced: row.get(8)?,
     })
 }
 
-const END_COLUMNS: &str = "id, scope, block, entry, ended_by, at_ms, restored_ms, attempt";
+const END_COLUMNS: &str =
+    "id, scope, block, entry, ended_by, at_ms, restored_ms, attempt, displaced";
 
 impl SqliteStores {
     /// Puts `fact` of `block` in `scope` in the backlog, once.
@@ -237,33 +243,52 @@ impl SqliteStores {
     }
 
     /// Saves `attempt`, the block state of a restore, on the end `id`
-    /// while it waits. `None` clears the attempt. Returns false when the
-    /// end is restored or not there.
+    /// while it waits, with the fact `displaced` that the restore replaces.
+    /// `None` clears both. Returns false when the end is restored or not
+    /// there.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn save_end_attempt(&self, id: i64, attempt: Option<u64>) -> Result<bool, AgentError> {
+    pub fn save_end_attempt(
+        &self,
+        id: i64,
+        attempt: Option<u64>,
+        displaced: Option<&str>,
+    ) -> Result<bool, AgentError> {
+        let displaced = attempt.and(displaced);
         self.write(|tx| {
             Ok(tx.execute(
-                "UPDATE fact_ends SET attempt = ?2 WHERE id = ?1 AND restored_ms IS NULL",
-                params![id, attempt.map(u64::cast_signed)],
+                "UPDATE fact_ends SET attempt = ?2, displaced = ?3 \
+                 WHERE id = ?1 AND restored_ms IS NULL",
+                params![id, attempt.map(u64::cast_signed), displaced],
             )? > 0)
         })
     }
 
-    /// Marks the end `id` restored. Returns false when it was restored
-    /// already or is not there.
+    /// Marks the end `id` restored. The fact that the restore replaced gets
+    /// an end of its own in the same transaction, so the owner can restore
+    /// it too. Returns false when the end was restored already or is not
+    /// there.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn restore_end(&self, id: i64, now_ms: i64) -> Result<bool, AgentError> {
         self.write(|tx| {
-            Ok(tx.execute(
+            let restored = tx.execute(
                 "UPDATE fact_ends SET restored_ms = ?2 WHERE id = ?1 AND restored_ms IS NULL",
                 params![id, now_ms],
-            )? > 0)
+            )? > 0;
+            if restored {
+                tx.execute(
+                    "INSERT INTO fact_ends (scope, block, entry, ended_by, at_ms) \
+                     SELECT scope, block, displaced, entry, ?2 FROM fact_ends \
+                     WHERE id = ?1 AND displaced IS NOT NULL",
+                    params![id, now_ms],
+                )?;
+            }
+            Ok(restored)
         })
     }
 }

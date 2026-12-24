@@ -30,6 +30,11 @@
 //! finds the same crossings and hides the same results. The cache misses
 //! once for each crossing, not for each request.
 //!
+//! A call has a cost too: a note or a file that the assistant wrote is an
+//! argument of its call (issue #261). So the mask of an ended message also
+//! hides each long string in the arguments of its calls. The soft mask
+//! leaves the arguments, because the model still works from them.
+//!
 //! The wrapper changes only what the provider sees. The engine keeps each
 //! result in its history, its transcript and its replay. A skill body and
 //! the restored progress notes stay, because the model needs them for the
@@ -41,6 +46,8 @@ use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole,
     ContentPart, TokenUsage,
 };
+
+use serde_json::Value;
 
 use crate::tool_pairs::Pairs;
 
@@ -75,6 +82,103 @@ fn op_placeholder(name: Option<&str>, chars: usize) -> String {
         "[littleguy hid this result of {tool} from earlier in this task to save room: \
          {chars} characters. Call the tool again if you need it.]"
     )
+}
+
+/// The start of the placeholder of an argument.
+const ARGUMENT_START: &str = "[littleguy hid this text from an earlier call to save room: ";
+
+/// The end of the placeholder of an argument, after the size.
+const ARGUMENT_END: &str = " characters. The call had the full text.]";
+
+/// The placeholder of a string of `chars` characters in the arguments of a
+/// call.
+fn argument_placeholder(chars: usize) -> String {
+    format!("{ARGUMENT_START}{chars}{ARGUMENT_END}")
+}
+
+/// Whether `text` is the placeholder of an argument and nothing else. A
+/// text that only quotes one, such as this source file, is not.
+fn is_argument_placeholder(text: &str) -> bool {
+    text.trim()
+        .strip_prefix(ARGUMENT_START)
+        .and_then(|rest| rest.strip_suffix(ARGUMENT_END))
+        .is_some_and(|chars| !chars.is_empty() && chars.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a string in `arguments` is the placeholder of an argument. The
+/// model copied it from an earlier call, and the text that it stands for is
+/// not there.
+#[must_use]
+pub fn copies_placeholder(arguments: &Value) -> bool {
+    match arguments {
+        Value::String(text) => is_argument_placeholder(text),
+        Value::Array(items) => items.iter().any(copies_placeholder),
+        Value::Object(fields) => fields.values().any(copies_placeholder),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// `arguments` with each string of more than `over` characters replaced by
+/// a placeholder, or `None` when no string is that long. The keys and the
+/// shape stay.
+fn hidden_arguments(arguments: &Value, over: usize) -> Option<Value> {
+    match arguments {
+        Value::String(text) => {
+            let chars = text.chars().count();
+            (chars > over).then(|| Value::String(argument_placeholder(chars)))
+        }
+        Value::Array(items) => {
+            let mut out: Option<Vec<Value>> = None;
+            for (index, item) in items.iter().enumerate() {
+                if let Some(item) = hidden_arguments(item, over) {
+                    out.get_or_insert_with(|| items.clone())[index] = item;
+                }
+            }
+            out.map(Value::Array)
+        }
+        Value::Object(fields) => {
+            let mut out = None;
+            for (key, field) in fields {
+                if let Some(field) = hidden_arguments(field, over) {
+                    out.get_or_insert_with(|| fields.clone())
+                        .insert(key.clone(), field);
+                }
+            }
+            out.map(Value::Object)
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+    }
+}
+
+/// The assistant message `message` with the long strings in the arguments
+/// of its calls hidden, or `None` when nothing changes. A call of a kept
+/// tool stays as it is.
+fn hidden_calls(message: &ChatMessage, over: usize) -> Option<ChatMessage> {
+    if message.role != ChatRole::Assistant {
+        return None;
+    }
+    let mut out: Option<ChatMessage> = None;
+    for (slot, part) in message.content.iter().enumerate() {
+        let ContentPart::ToolCall {
+            id,
+            name,
+            arguments,
+        } = part
+        else {
+            continue;
+        };
+        if KEPT_TOOLS.contains(&name.as_str()) {
+            continue;
+        }
+        if let Some(arguments) = hidden_arguments(arguments, over) {
+            out.get_or_insert_with(|| message.clone()).content[slot] = ContentPart::ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                arguments,
+            };
+        }
+    }
+    out
 }
 
 /// The soft mark of a long op (ADR `the-window-of-the-model-bounds-the-op`).
@@ -150,6 +254,18 @@ fn hidden(
     out
 }
 
+/// Whether the current op of `messages` holds a tool message. The op
+/// starts after the last answer. Only a tool message crosses the soft
+/// mark, so without one [`soft_masked`] changes nothing. The check costs a
+/// walk of the roles, where the sizes cost an encode of the request.
+#[must_use]
+pub fn op_has_results(messages: &[ChatMessage]) -> bool {
+    let start = boundary(messages).map_or(0, |end| end + 1);
+    messages[start..]
+        .iter()
+        .any(|message| message.role == ChatRole::Tool)
+}
+
 /// `messages` with the large results of the current op hidden at each
 /// crossing of the soft mark, or `None` when no result changes.
 ///
@@ -162,6 +278,20 @@ fn hidden(
 /// smaller size. A crossing depends only on the messages up to it.
 #[must_use]
 pub fn soft_masked(
+    messages: &[ChatMessage],
+    over: usize,
+    extra: u64,
+    soft: Soft,
+) -> Option<Vec<ChatMessage>> {
+    if !op_has_results(messages) {
+        return None;
+    }
+    soft_walk(messages, over, extra, soft)
+}
+
+/// The walk of [`soft_masked`] over each message of the op. It encodes each
+/// message to count the size of the request.
+fn soft_walk(
     messages: &[ChatMessage],
     over: usize,
     extra: u64,
@@ -232,18 +362,20 @@ fn boundary(messages: &[ChatMessage]) -> Option<usize> {
 }
 
 /// `messages` with each tool result of more than `over` characters before
-/// the last answer replaced by a placeholder, or `None` when no result
-/// changes.
+/// the last answer replaced by a placeholder, and each string of that size
+/// in the arguments of a call. `None` when nothing changes.
 ///
-/// Only the text of a result changes. Each message keeps its place, its
-/// role and its call id, so the API still pairs each call with its result.
+/// Only those texts change. Each message keeps its place, its role and its
+/// call id, so the API still pairs each call with its result.
 #[must_use]
 pub fn masked(messages: &[ChatMessage], over: usize) -> Option<Vec<ChatMessage>> {
     let end = boundary(messages)?;
     let pairs = Pairs::of(&messages[..end]);
     let mut out: Option<Vec<ChatMessage>> = None;
     for (index, message) in messages[..end].iter().enumerate() {
-        if let Some(message) = hidden(index, message, &pairs, over, placeholder) {
+        let masked = hidden(index, message, &pairs, over, placeholder)
+            .or_else(|| hidden_calls(message, over));
+        if let Some(message) = masked {
             out.get_or_insert_with(|| messages.to_vec())[index] = message;
         }
     }
@@ -285,13 +417,14 @@ impl Masked {
     fn masked(&self, request: &ChatRequest) -> Option<ChatRequest> {
         let ended = masked(&request.messages, self.over);
         let base = ended.as_deref().unwrap_or(&request.messages);
+        // The bytes of the tools cost an encode of each schema. Only an op
+        // with a tool message can cross the mark, so only it pays them.
         let long = self
             .soft
+            .filter(|_| op_has_results(base))
             .and_then(|soft| soft_masked(base, self.over, bytes(&request.tools), soft));
-        long.or(ended).map(|messages| ChatRequest {
-            messages,
-            ..request.clone()
-        })
+        long.or(ended)
+            .map(|messages| crate::request_parts::with_messages(request, messages))
     }
 }
 
@@ -355,6 +488,24 @@ mod tests {
         }
     }
 
+    fn call_with(id: &str, name: &str, arguments: Value) -> ChatMessage {
+        ChatMessage {
+            role: ChatRole::Assistant,
+            content: vec![ContentPart::ToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments,
+            }],
+        }
+    }
+
+    fn arguments_of(message: &ChatMessage) -> &Value {
+        match &message.content[0] {
+            ContentPart::ToolCall { arguments, .. } => arguments,
+            other => panic!("not a call: {other:?}"),
+        }
+    }
+
     fn result(id: &str, content: &str) -> ChatMessage {
         ChatMessage {
             role: ChatRole::Tool,
@@ -405,6 +556,76 @@ mod tests {
         let mut kept = out;
         kept[3] = two_messages(&page)[3].clone();
         assert_eq!(kept, two_messages(&page), "only that result changes");
+    }
+
+    /// Issue #261: a note that the assistant wrote cost its size in each
+    /// later call.
+    #[test]
+    fn a_long_argument_of_an_ended_message_becomes_a_placeholder() {
+        let body = "é".repeat(3000);
+        let write = json!({"action": "write", "name": "trip", "text": body, "tags": ["a", body]});
+        let window = vec![
+            ChatMessage::text(ChatRole::User, "Keep this."),
+            call_with("c1", "note", write.clone()),
+            result("c1", "saved"),
+            ChatMessage::text(ChatRole::Assistant, "Kept."),
+            ChatMessage::text(ChatRole::User, "And this."),
+            call_with("c2", "note", write.clone()),
+            result("c2", "saved"),
+        ];
+        let out = masked(&window, 1000).expect("the first write is hidden");
+        let hidden = "[littleguy hid this text from an earlier call to save room: \
+                      3000 characters. The call had the full text.]";
+        assert_eq!(
+            arguments_of(&out[1]),
+            &json!({"action": "write", "name": "trip", "text": hidden, "tags": ["a", hidden]}),
+            "the short fields and the shape stay"
+        );
+        assert_eq!(
+            arguments_of(&out[5]),
+            &write,
+            "the current message keeps it"
+        );
+        assert_eq!(out[2..], window[2..], "nothing else changes");
+        assert!(masked(&window, 3000).is_none(), "3000 is not over 3000");
+    }
+
+    #[test]
+    fn the_arguments_of_a_kept_tool_and_of_the_current_op_stay() {
+        let notes = json!({"notes": "x".repeat(3000)});
+        let kept = vec![
+            call_with("n1", "save_progress", notes),
+            result("n1", "saved"),
+            ChatMessage::text(ChatRole::Assistant, "Done."),
+        ];
+        assert!(masked(&kept, 1000).is_none());
+        // The soft mask hides results only.
+        let write = json!({"path": "a.rs", "content": "x".repeat(3000)});
+        let mut op = vec![ChatMessage::text(ChatRole::User, "Work.")];
+        for _ in 0..4 {
+            op.push(call_with("w", "write_file", write.clone()));
+            op.push(result("w", &"y".repeat(2000)));
+        }
+        let out = soft_masked(&op, 1000, 0, Soft { mark: 1, recent: 0 }).unwrap();
+        assert_ne!(out[2], op[2], "the old result is hidden");
+        assert_eq!(arguments_of(&out[1]), &write);
+    }
+
+    #[test]
+    fn only_a_whole_placeholder_is_a_copy() {
+        let copy = argument_placeholder(3000);
+        assert!(copies_placeholder(&json!({"text": copy})));
+        assert!(copies_placeholder(
+            &json!({"edits": [{"new": format!(" {copy}\n")}]})
+        ));
+        assert!(!copies_placeholder(
+            &json!({"text": format!("It said {copy}")})
+        ));
+        assert!(!copies_placeholder(
+            &json!({"text": "plain", "n": 3, "on": true})
+        ));
+        let no_size = format!("{ARGUMENT_START}{ARGUMENT_END}");
+        assert!(!copies_placeholder(&json!({"text": no_size})));
     }
 
     #[test]
@@ -815,7 +1036,11 @@ mod tests {
         let ids = prop::sample::select(vec!["a", "b", "c"]);
         let names = prop::sample::select(vec!["web_fetch", "load_skill", "save_progress"]);
         prop_oneof![
-            (ids.clone(), names).prop_map(|(id, name)| call(id, name)),
+            (ids.clone(), names, 0..40usize).prop_map(|(id, name, size)| call_with(
+                id,
+                name,
+                json!({"text": "x".repeat(size), "n": 1})
+            )),
             (ids, 0..40usize).prop_map(|(id, size)| result(id, &"x".repeat(size))),
             Just(ChatMessage::text(ChatRole::Assistant, "answer")),
             Just(ChatMessage::text(ChatRole::User, "ask")),
@@ -824,7 +1049,8 @@ mod tests {
 
     proptest::proptest! {
         /// Masking keeps the shape of the window, changes only large
-        /// results before the last answer, and does nothing a second time.
+        /// results and arguments before the last answer, and does nothing a
+        /// second time.
         #[test]
         fn masking_keeps_the_shape_and_is_stable(
             window in proptest::collection::vec(any_message(), 0..16),
@@ -841,16 +1067,42 @@ mod tests {
                 proptest::prop_assert_eq!(got.content.len(), was.content.len());
                 for (part, before) in got.content.iter().zip(&was.content) {
                     if part != before {
-                        let ContentPart::ToolResult { content, .. } = before else {
-                            return Err(proptest::test_runner::TestCaseError::fail("not a result"));
+                        let text = match before {
+                            ContentPart::ToolResult { content, .. } => content.as_str(),
+                            ContentPart::ToolCall { arguments, .. } => {
+                                arguments["text"].as_str().unwrap_or_default()
+                            }
+                            other @ ContentPart::Text(_) => {
+                                return Err(proptest::test_runner::TestCaseError::fail(format!(
+                                    "a changed part: {other:?}"
+                                )));
+                            }
                         };
-                        proptest::prop_assert!(content.chars().count() > over);
+                        proptest::prop_assert!(text.chars().count() > over);
                     }
                 }
             }
             // A placeholder is over `over` only when it is masked again.
             let again = masked(&out, over.max(200));
             proptest::prop_assert!(again.is_none());
+        }
+
+        /// The check of the roles gives the walk's answer: an op without
+        /// a tool message changes nothing, whatever the size of the rest.
+        #[test]
+        fn the_check_of_the_roles_gives_the_answer_of_the_walk(
+            window in proptest::collection::vec(any_message(), 0..16),
+            over in 0..30usize,
+            extra in proptest::prop_oneof![0..2_000u64, proptest::strategy::Just(u64::MAX)],
+            mark in 0..2_000u64,
+            recent in 0..400u64,
+        ) {
+            let soft = Soft { mark, recent };
+            let walked = soft_walk(&window, over, extra, soft);
+            if !op_has_results(&window) {
+                proptest::prop_assert!(walked.is_none());
+            }
+            proptest::prop_assert_eq!(soft_masked(&window, over, extra, soft), walked);
         }
 
         /// The soft mask keeps the shape of the window and never touches

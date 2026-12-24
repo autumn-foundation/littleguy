@@ -12,13 +12,21 @@ tools and one binary, `lg`.
 - One milestone or issue per PR. Write the spec and the failing test first,
   then the code (SPEC, PROOF, RED, GREEN, REFACTOR).
 - Run `cargo xtask ci` before you push. CI runs the same commands.
+- The roadmap is one file per entry in `docs/roadmap/`. Add a file for a
+  new entry, and change `status` in its own file when it ships. Never
+  add a row to `docs/roadmap.md`. `cargo xtask roadmap` prints the table.
+- A new roadmap entry and a new ADR take a name, never a number:
+  `docs/roadmap/<name>.md` and `docs/adr/<name>.md`. Numbers collide
+  across parallel branches. Read [the roadmap guide](docs/roadmap.md).
 
 ## Automation
 
 Every gate runs through `cargo xtask`, built on
 [smop](https://crates.io/crates/smop). Do not add a shell or Python script.
-Add a command to `xtask/src/main.rs`. [`docs/xtask.md`](docs/xtask.md) lists
-each command.
+Add a command to `xtask/src/main.rs`, with its doc comment as its help.
+`cargo xtask --help` lists each command. Do not keep a list of commands,
+such as a Markdown table, that each new command must edit: it conflicts
+across parallel branches.
 
 ## Features
 
@@ -60,10 +68,13 @@ each command.
 `formal/verus` proves the kernels. Each proved function mirrors a Rust
 function between `// mirror-begin` and `// mirror-end` markers. The test
 `verus_mirror` fails when the two drift. Change both in the same commit.
+A new proof module gets a row in `formal/verus/README.md`, in name order,
+with the files of its `// mirror:` lines.
+`cargo xtask mirror` fails without it.
 
 ## Engine facts that bind this repository
 
-- Depend on the published autumn-harvest crates (0.11 today). Work around a
+- Depend on the published autumn-harvest crates (0.12 today). Work around a
   missing engine piece here, and adopt the engine version at a later upgrade.
 - The SQLite runtime is a single writer. It takes `<db>.lock`, so a second
   daemon on one database fails to open it.

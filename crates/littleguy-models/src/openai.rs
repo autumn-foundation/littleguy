@@ -26,6 +26,11 @@
 //! A live request carries a key that routes it to the machine that holds
 //! its cache: `session_id` on OpenRouter, and `prompt_cache_key` at the URL
 //! of OpenAI (ADR `requests-stick-to-a-warm-cache`). A batch carries none.
+//!
+//! OpenRouter reports what each call cost in `usage.cost`. The model keeps
+//! that cost by the token counts of the call, so the cost ledger of the
+//! engine records it (ADR `openrouter-reports-its-cost`). A server that
+//! reports no cost, such as OpenAI, leaves the call unpriced.
 
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
@@ -33,8 +38,11 @@ use autumn_harvest_agent::{
 };
 use serde_json::{Value, json};
 
+use crate::empty_turn::{NO_ANSWER, is_blank};
 use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
 use crate::prefix::{CacheTtl, system_blocks};
+use crate::price::{UsageKey, usage_key};
+use crate::recent::Recent;
 
 mod sticky;
 
@@ -108,7 +116,14 @@ pub struct OpenAiModel {
     client: Http,
     /// How long a route that takes a `ttl` keeps Tier 0 in its cache.
     ttl: CacheTtl,
+    /// The cost that the server reported for each recent call, by its
+    /// token counts. Clones share it.
+    costs: Recent<UsageKey, u64>,
 }
+
+/// The most calls whose cost the model keeps. The engine asks for the
+/// cost right after the call, so a few suffice.
+const KEPT_COSTS: usize = 256;
 
 /// The key stays out of every log line.
 impl std::fmt::Debug for OpenAiModel {
@@ -118,6 +133,7 @@ impl std::fmt::Debug for OpenAiModel {
             .field("api_key", &"<redacted>")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("reasoning", &self.reasoning)
             .finish_non_exhaustive()
     }
 }
@@ -148,6 +164,7 @@ impl OpenAiModel {
             reasoning: None,
             client: Http::new(),
             ttl: CacheTtl::default(),
+            costs: Recent::new(KEPT_COSTS),
         }
     }
 
@@ -254,6 +271,29 @@ impl OpenAiModel {
     pub(crate) const fn provider(&self) -> Provider {
         self.provider
     }
+
+    /// The answer in the response `body`. The cost that `body` reports
+    /// stays under the token counts of the answer, for
+    /// [`AgentModel::cost_usd_micros`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`parse_response`].
+    pub(crate) fn finish(&self, body: &Value) -> Result<ChatResponse, AgentError> {
+        let response = parse_response(body)?;
+        self.keep_cost(&response.usage, reported_cost(&body["usage"]));
+        Ok(response)
+    }
+
+    /// Keeps `cost` for the call with `usage`. With no cost, an earlier
+    /// call with the same counts keeps no price: the newest call wins.
+    pub(crate) fn keep_cost(&self, usage: &TokenUsage, cost: Option<u64>) {
+        let key = usage_key(usage);
+        match cost {
+            Some(cost) => self.costs.put(key, cost),
+            None => self.costs.forget(&key),
+        }
+    }
 }
 
 /// The suffix of a model name that names the batch price on OpenRouter.
@@ -305,7 +345,7 @@ impl AgentModel for OpenAiModel {
             let text = read_body(self.send(&body).await?).await?;
             let body: Value = serde_json::from_str(&text)
                 .map_err(|e| AgentError::new(ErrorKind::Decode, format!("not JSON: {e}")))?;
-            parse_response(&body)
+            self.finish(&body)
         })
     }
 
@@ -339,29 +379,61 @@ impl AgentModel for OpenAiModel {
             for data in frames.end() {
                 stream.event(&data, on_delta)?;
             }
-            parse_response(&stream.finish()?)
+            self.finish(&stream.finish()?)
         })
     }
 
     fn model_id(&self) -> Option<&str> {
         Some(&self.id)
     }
+
+    /// The cost that the server reported for the call with `usage`. A
+    /// call with no reported cost, or one the model no longer keeps, has
+    /// no price.
+    fn cost_usd_micros(&self, usage: &TokenUsage) -> Option<u64> {
+        self.costs.get(&usage_key(usage))
+    }
 }
 
-/// The id of `model` of `provider`, in the characters that the engine cost
-/// ledger accepts.
+/// The cost of a call in millionths of a US dollar, from the `usage` of
+/// its response, or `None` when the response names no cost.
 ///
-/// OpenRouter names a moving alias with a leading `~`, such as
-/// `~google/gemini-neon-latest`. The engine ledger of autumn-harvest 0.11
-/// refuses `~`, so it records each such turn as "unknown". The id spells the
-/// alias as `alias:` instead. The engine accepts `~` from its next release
-/// on. Drop this mapping when littleguy adopts that release.
+/// OpenRouter puts the charge of the call in `usage.cost`, in US dollars.
+/// With a key of the owner at the vendor (`is_byok`), that charge is only
+/// the fee of OpenRouter, and the vendor bills
+/// `cost_details.upstream_inference_cost` on top. Such a call with no
+/// upstream cost has no price, so the sum stays a floor.
+#[must_use]
+pub fn reported_cost(usage: &Value) -> Option<u64> {
+    let charged = usd_micros(&usage["cost"])?;
+    if usage["is_byok"].as_bool() != Some(true) {
+        return Some(charged);
+    }
+    let upstream = usd_micros(&usage["cost_details"]["upstream_inference_cost"])?;
+    Some(charged.saturating_add(upstream))
+}
+
+/// `value`, a count of US dollars, in millionths of a dollar, rounded to
+/// the nearest. A value that is not a finite number of zero or more is
+/// `None`.
+fn usd_micros(value: &Value) -> Option<u64> {
+    let usd = value
+        .as_f64()
+        .filter(|usd| usd.is_finite() && *usd >= 0.0)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the value is finite and not negative, and a float cast saturates at u64::MAX"
+    )]
+    let micros = (usd * 1_000_000.0).round() as u64;
+    Some(micros)
+}
+
+/// The id of `model` of `provider` for the engine cost ledger. A moving
+/// OpenRouter alias keeps its `~`, such as `~google/gemini-neon-latest`.
+/// The ledger accepts it since autumn-harvest 0.12 (autumn-harvest#2933).
 fn ledger_id(provider: Provider, model: &str) -> String {
-    let label = provider.label();
-    model.strip_prefix('~').map_or_else(
-        || format!("{label}:{model}"),
-        |alias| format!("{label}:alias:{alias}"),
-    )
+    format!("{}:{model}", provider.label())
 }
 
 /// The text parts of `parts`, joined.
@@ -413,6 +485,8 @@ pub fn wire_messages(request: &ChatRequest) -> Vec<Value> {
 }
 
 /// One assistant message. A turn with only tool calls has `null` content.
+/// A turn with no text and no call has [`NO_ANSWER`]: a provider behind
+/// OpenRouter can map the request to an API that refuses an empty message.
 fn assistant_message(parts: &[ContentPart]) -> Value {
     let text = text_of(parts);
     let calls: Vec<Value> = parts
@@ -430,11 +504,13 @@ fn assistant_message(parts: &[ContentPart]) -> Value {
             _ => None,
         })
         .collect();
-    let mut message = json!({"role": "assistant", "content": text});
+    let content = match (is_blank(&text), calls.is_empty()) {
+        (false, _) => json!(text),
+        (true, true) => json!(NO_ANSWER),
+        (true, false) => Value::Null,
+    };
+    let mut message = json!({"role": "assistant", "content": content});
     if !calls.is_empty() {
-        if text.is_empty() {
-            message["content"] = Value::Null;
-        }
         message["tool_calls"] = json!(calls);
     }
     message
@@ -667,6 +743,15 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
             Err(e) => return Err(e),
         }
     }
+    // The engine runs no call of a capped turn, and it drops the whole turn
+    // when one is there. So the calls go, and the text reaches the person
+    // (issue #463). A turn with no text keeps its calls: an empty turn has
+    // no place in a transcript.
+    if stop_reason == StopReason::MaxTokens
+        && matches!(content.first(), Some(ContentPart::Text(text)) if !text.trim().is_empty())
+    {
+        content.truncate(1);
+    }
     let count = |value: &Value| u32::try_from(value.as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
     let usage = &body["usage"];
     // The prompt count holds the cached tokens already.
@@ -878,6 +963,39 @@ mod tests {
     use autumn_harvest_agent::{ChatMessage, ToolDefinition};
 
     use super::*;
+
+    #[test]
+    fn the_reported_cost_is_in_millionths_of_a_dollar() {
+        // What OpenRouter sent for a short call of `google/gemini-4-neon`.
+        let usage = json!({"prompt_tokens": 36, "completion_tokens": 5, "cost": 0.000_183,
+            "is_byok": false, "cost_details": {"upstream_inference_cost": 0.000_183}});
+        assert_eq!(reported_cost(&usage), Some(183));
+        assert_eq!(reported_cost(&json!({"cost": 0})), Some(0));
+        assert_eq!(
+            reported_cost(&json!({"cost": 12.345_678_9})),
+            Some(12_345_679)
+        );
+        assert_eq!(reported_cost(&json!({"cost": 1e30})), Some(u64::MAX));
+    }
+
+    #[test]
+    fn a_missing_or_odd_cost_has_no_price() {
+        assert_eq!(reported_cost(&json!({"prompt_tokens": 3})), None);
+        assert_eq!(reported_cost(&Value::Null), None);
+        assert_eq!(reported_cost(&json!({"cost": -0.5})), None);
+        assert_eq!(reported_cost(&json!({"cost": "0.5"})), None);
+    }
+
+    #[test]
+    fn a_byok_call_adds_the_upstream_cost_or_has_no_price() {
+        let byok = json!({"cost": 0.000_1, "is_byok": true,
+            "cost_details": {"upstream_inference_cost": 0.002}});
+        assert_eq!(reported_cost(&byok), Some(2_100));
+        assert_eq!(
+            reported_cost(&json!({"cost": 0.000_1, "is_byok": true})),
+            None
+        );
+    }
 
     #[test]
     fn a_batch_name_calls_the_base_model() {
@@ -1143,6 +1261,16 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
     }
 
+    // Issue #462: a provider behind OpenRouter can map the request to an API
+    // that refuses an empty assistant message.
+    #[test]
+    fn an_empty_answer_goes_back_with_a_note() {
+        for content in [vec![], vec![ContentPart::Text("\n".into())]] {
+            let message = assistant_message(&content);
+            assert_eq!(message, json!({"role": "assistant", "content": NO_ANSWER}));
+        }
+    }
+
     #[test]
     fn the_reasoning_effort_goes_in_the_field_of_each_provider() {
         let openrouter = |effort| {
@@ -1357,27 +1485,33 @@ mod tests {
 
     // Regression: a turn cut at the cap inside a call failed as a `Decode`
     // error. Now the cut call goes, as in the engine adapter, and the
-    // engine ends the turn as capped.
+    // engine ends the turn as capped. A whole call kept the engine from
+    // using the text of the turn (issue #463), so with text it goes too.
     #[test]
-    fn a_capped_turn_drops_a_cut_call() {
-        let body = json!({"choices": [{"finish_reason": "length", "message": {
-        "content": "Running it.",
-        "tool_calls": [
-            {"id": "a", "function": {"name": "now", "arguments": "{}"}},
-            {"id": "b", "function": {"name": "run_code", "arguments": "{\"code\": \"pri"}},
-        ]}}]});
-        let response = parse_response(&body).unwrap();
-        assert_eq!(response.stop_reason, StopReason::MaxTokens);
+    fn a_capped_turn_keeps_its_text_and_no_call() {
+        let capped = |text: &str| {
+            let body = json!({"choices": [{"finish_reason": "length", "message": {
+            "content": text,
+            "tool_calls": [
+                {"id": "a", "function": {"name": "now", "arguments": "{}"}},
+                {"id": "b", "function": {"name": "run_code", "arguments": "{\"code\": \"pri"}},
+            ]}}]});
+            let response = parse_response(&body).unwrap();
+            assert_eq!(response.stop_reason, StopReason::MaxTokens);
+            response.content
+        };
         assert_eq!(
-            response.content,
-            vec![
-                ContentPart::Text("Running it.".into()),
-                ContentPart::ToolCall {
-                    id: "a".into(),
-                    name: "now".into(),
-                    arguments: json!({}),
-                },
-            ]
+            capped("Running it."),
+            vec![ContentPart::Text("Running it.".into())]
+        );
+        // With no text, the whole call stays, so the turn is not empty.
+        assert_eq!(
+            capped(""),
+            vec![ContentPart::ToolCall {
+                id: "a".into(),
+                name: "now".into(),
+                arguments: json!({}),
+            }]
         );
     }
 
@@ -1453,9 +1587,17 @@ mod tests {
         let alias = OpenAiModel::new(Provider::OpenRouter, "k", "~google/gemini-neon-latest");
         assert_eq!(
             alias.model_id(),
-            Some("openrouter:alias:google/gemini-neon-latest"),
-            "the engine ledger of 0.11 refuses `~`"
+            Some("openrouter:~google/gemini-neon-latest"),
+            "the ledger takes the alias as it is"
         );
+        let id = alias.model_id().unwrap_or_default();
+        assert!(
+            autumn_harvest::llm_ledger::LlmCall::new(id, 0, 0)
+                .validate()
+                .is_ok(),
+            "the engine ledger accepts `~`"
+        );
+
         assert_eq!(
             alias.model, "~google/gemini-neon-latest",
             "the request keeps the alias"

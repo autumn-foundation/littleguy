@@ -98,11 +98,11 @@ pub struct KeptRecord {
 }
 
 /// The columns of a draft, in the order that [`draft_of`] reads them.
-const DRAFT_COLUMNS: &str = "id, name, description, body, created_ms, null_hypothesis, evals, \
+pub(crate) const DRAFT_COLUMNS: &str = "id, name, description, body, created_ms, null_hypothesis, evals, \
                              record, trace, variant_of, proposed_name, merge_of, scope";
 
 /// Reads a draft from a row of [`DRAFT_COLUMNS`].
-fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
+pub(crate) fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
     Ok(SkillDraft {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -412,6 +412,40 @@ impl SqliteStores {
         })
     }
 
+    /// Every accepted draft of `name`, newest id first. The owner may
+    /// accept an older draft over a newer one, so the id does not say
+    /// which one the skill file holds: the caller compares the text.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn accepted_skill_drafts(&self, name: &str) -> Result<Vec<SkillDraft>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {DRAFT_COLUMNS} FROM skill_drafts \
+                 WHERE status = 'accepted' AND name = ?1 ORDER BY id DESC"
+            ))?;
+            let rows = statement.query_map(params![name], draft_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The accepted merge drafts, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn accepted_skill_merges(&self) -> Result<Vec<SkillDraft>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {DRAFT_COLUMNS} FROM skill_drafts \
+                 WHERE status = 'accepted' AND merge_of <> '' ORDER BY id DESC"
+            ))?;
+            let rows = statement.query_map([], draft_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The draft `id`, if it waits.
     ///
     /// # Errors
@@ -436,6 +470,27 @@ impl SqliteStores {
             let closed = tx.execute(
                 "UPDATE skill_drafts SET status = ?2 WHERE id = ?1 AND status = 'draft'",
                 params![id, status],
+            )? == 1;
+            if closed {
+                crate::skill_evals::supersede_draft_runs(tx, id)?;
+            }
+            Ok(closed)
+        })
+    }
+
+    /// Declines the merge draft `id` that the gate closed as `no_gain`, so
+    /// the owner can close a merge that showed no gain. Returns whether it
+    /// closed. A draft that is no merge keeps its `no_gain` status.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn decline_failed_merge(&self, id: i64) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            let closed = tx.execute(
+                "UPDATE skill_drafts SET status = 'declined' \
+                 WHERE id = ?1 AND status = 'no_gain' AND merge_of <> ''",
+                params![id],
             )? == 1;
             if closed {
                 crate::skill_evals::supersede_draft_runs(tx, id)?;
@@ -534,6 +589,30 @@ impl SqliteStores {
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Keeps `record` as the structure of the kept skill `name`, when it has
+    /// none: an owner add, a shared skill or a skill from before records
+    /// (ADR `skills-consolidate-before-accept`). The assistant derives it
+    /// from the text, outside the turn that used the skill, so it has no
+    /// trace. A record that is kept stays. Returns whether it was kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn fill_skill_record(
+        &self,
+        name: &str,
+        record: &str,
+        now_ms: i64,
+    ) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "INSERT INTO skill_records (name, record, trace, kept_ms) \
+                 VALUES (?1, ?2, '[]', ?3) ON CONFLICT (name) DO NOTHING",
+                params![name, record, now_ms],
+            )? > 0)
         })
     }
 
@@ -720,6 +799,48 @@ mod tests {
         assert_eq!(kept[0].record, "{\"r\":1}");
         assert!(stores.forget_skill_record("deploy").unwrap());
         assert_eq!(stores.skill_records().unwrap(), Vec::<KeptRecord>::new());
+    }
+
+    /// ADR `skills-consolidate-before-accept`: a derived record fills a
+    /// skill with none, with no trace, and never replaces a kept one.
+    #[test]
+    fn a_derived_record_fills_only_a_skill_with_none() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let id = stores
+            .add_shaped_skill_draft(
+                "k1",
+                "deploy",
+                "Ship the site.",
+                "1. Build.",
+                DraftEvals::NONE,
+                shape("{\"r\":1}", "", ""),
+                1,
+            )
+            .unwrap();
+        assert!(stores.accept_skill_draft(id, 2).unwrap());
+        assert!(!stores.fill_skill_record("deploy", "{\"r\":2}", 3).unwrap());
+        assert!(stores.fill_skill_record("tidy", "{\"r\":3}", 3).unwrap());
+        let kept: Vec<(String, String, String)> = stores
+            .skill_records()
+            .unwrap()
+            .into_iter()
+            .map(|kept| (kept.name, kept.record, kept.trace))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (
+                    String::from("deploy"),
+                    String::from("{\"r\":1}"),
+                    String::from("[\"fetch\"]")
+                ),
+                (
+                    String::from("tidy"),
+                    String::from("{\"r\":3}"),
+                    String::from("[]")
+                ),
+            ]
+        );
     }
 
     /// ADR `a-metaskill-writes-the-skill`, step 4: the scope of a name is

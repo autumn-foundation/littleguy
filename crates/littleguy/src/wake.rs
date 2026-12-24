@@ -42,13 +42,13 @@
 //! `run_script` is `ReadOnly`, so a script that the owner accepted keeps
 //! what it changes (ADR 0046).
 //!
-//! With `[tools] tick_writes = "workspace"`, each arm lets the tick act
+//! With a grant of `[permissions]`, each arm lets the tick act
 //! ([`tick`]). The engine then keeps the workspace of the tick. The tick
 //! rule of [`crate::ticks`] refuses each other tool that writes or acts
 //! outside (ADR `a-tick-writes-its-workspace`).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -62,6 +62,7 @@ use jiff::Timestamp;
 use autumn_harvest::schedule_plan::next_fire_after;
 #[cfg(feature = "heartbeat")]
 use littleguy_core::QuietHours;
+use littleguy_core::tick_target::TickKind;
 use littleguy_core::{BriefConfig, HeartbeatConfig};
 #[cfg(feature = "heartbeat")]
 use littleguy_stores::SqliteStores;
@@ -98,7 +99,7 @@ pub const FOLLOWUP_PROMPT: &str = "A wake that you booked with wake is due. Call
 /// What a reflection tick does with the facts that its prompt lists. The
 /// prompt says what the pass did first ([`crate::reflection`]).
 #[cfg(all(feature = "reflection", feature = "skills"))]
-pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning or \
+pub const REFLECT_WITH_SKILLS: &str = "Call list_plans. For anything worth planning or \
      researching that is not an idea yet, file one with plan action add_idea. Add what \
      you now know to a related open idea with action research_idea. Do not file an idea \
      that exists. Propose a goal only when an idea is clearly worth doing. When what you \
@@ -107,8 +108,22 @@ pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning o
      doing something that you will need again, draft a skill with propose_skill. Reply \
      with exactly HEARTBEAT_OK unless the owner should know something now.";
 
-/// What a reflection tick does, in a build without skills.
-#[cfg(all(feature = "reflection", not(feature = "skills")))]
+/// What a reflection tick does: with a skill draft when `skills` are on.
+#[cfg(feature = "reflection")]
+#[must_use]
+pub const fn reflect_prompt(skills: bool) -> &'static str {
+    #[cfg(feature = "skills")]
+    if skills {
+        return REFLECT_WITH_SKILLS;
+    }
+    #[cfg(not(feature = "skills"))]
+    let _ = skills;
+    REFLECT_PROMPT
+}
+
+/// What a reflection tick does when the assistant has no skills: in a build
+/// without them, or with no `[refine]` section.
+#[cfg(feature = "reflection")]
 pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning or \
      researching that is not an idea yet, file one with plan action add_idea. Add what \
      you now know to a related open idea with action research_idea. Do not file an idea \
@@ -138,6 +153,42 @@ pub fn is_tick(text: &str) -> bool {
     [BRIEF_MARK, HEARTBEAT_MARK, REFLECT_MARK, FOLLOWUP_MARK]
         .iter()
         .any(|mark| text.starts_with(mark))
+}
+
+/// The kind of the wake that `held`, the setting of the engine timer, runs.
+/// Its prompt starts with the mark of its kind.
+#[must_use]
+pub fn held_kind(held: &HeartbeatSetting) -> TickKind {
+    match held {
+        HeartbeatSetting::Custom { heartbeat } if heartbeat.prompt.starts_with(BRIEF_MARK) => {
+            TickKind::Brief
+        }
+        HeartbeatSetting::Custom { heartbeat } if heartbeat.prompt.starts_with(HEARTBEAT_MARK) => {
+            TickKind::Heartbeat
+        }
+        _ => TickKind::Other,
+    }
+}
+
+/// The kind of the plan that `held` runs, or `None` when no plan of this
+/// build arms it.
+fn planned_kind(held: &HeartbeatSetting) -> Option<Kind> {
+    let HeartbeatSetting::Custom { heartbeat } = held else {
+        return None;
+    };
+    let marks = [
+        (BRIEF_MARK, Kind::Brief),
+        #[cfg(feature = "heartbeat")]
+        (HEARTBEAT_MARK, Kind::Heartbeat),
+        #[cfg(feature = "reflection")]
+        (REFLECT_MARK, Kind::Reflection),
+        #[cfg(feature = "followups")]
+        (FOLLOWUP_MARK, Kind::Followup),
+    ];
+    marks
+        .into_iter()
+        .find(|(mark, _)| heartbeat.prompt.starts_with(mark))
+        .map(|(_, kind)| kind)
 }
 
 /// The prompt of a tick: the mark, then the instruction.
@@ -347,12 +398,55 @@ impl Kind {
             Self::Followup => "follow-up",
         }
     }
+
+    /// The kind that a delivery reads.
+    const fn delivered(self) -> TickKind {
+        match self {
+            Self::Brief => TickKind::Brief,
+            #[cfg(feature = "heartbeat")]
+            Self::Heartbeat => TickKind::Heartbeat,
+            #[cfg(feature = "reflection")]
+            Self::Reflection => TickKind::Other,
+            #[cfg(feature = "followups")]
+            Self::Followup => TickKind::Other,
+        }
+    }
+}
+
+/// The kind of the wake that is armed now. The plan sets it, and the
+/// delivery of the assistant reads it when a tick answers.
+#[derive(Debug, Default)]
+pub struct ArmedKind(AtomicU8);
+
+impl ArmedKind {
+    const BRIEF: u8 = 1;
+    const HEARTBEAT: u8 = 2;
+
+    /// Keeps `kind`.
+    pub fn set(&self, kind: TickKind) {
+        let value = match kind {
+            TickKind::Other => 0,
+            TickKind::Brief => Self::BRIEF,
+            TickKind::Heartbeat => Self::HEARTBEAT,
+        };
+        self.0.store(value, Ordering::SeqCst);
+    }
+
+    /// The kind that was set last, or [`TickKind::Other`].
+    #[must_use]
+    pub fn get(&self) -> TickKind {
+        match self.0.load(Ordering::SeqCst) {
+            Self::BRIEF => TickKind::Brief,
+            Self::HEARTBEAT => TickKind::Heartbeat,
+            _ => TickKind::Other,
+        }
+    }
 }
 
 /// What the precheck decided for the last heartbeat tick, for the tick log.
 #[cfg(feature = "heartbeat")]
 #[derive(Debug, Default)]
-pub struct Verdict(std::sync::atomic::AtomicU8);
+pub struct Verdict(AtomicU8);
 
 #[cfg(feature = "heartbeat")]
 impl Verdict {
@@ -386,6 +480,9 @@ struct Armed {
     at: Timestamp,
     kind: Kind,
     ticks: u64,
+    /// When the wait for the tick starts: `at`, or the start of a daemon
+    /// that found the wake overdue. [`GRACE`] counts from here.
+    since: Timestamp,
     /// Whether the plan held a booked wake at the arm. Only then does the
     /// tick end the booked wakes up to its time.
     #[cfg(feature = "followups")]
@@ -477,14 +574,14 @@ pub struct Wake {
     #[cfg(feature = "followups")]
     followup: Option<Timestamp>,
     armed: Option<Armed>,
-    /// Whether a change to the booked wakes replaced the armed wake. The
-    /// next call to [`arm`](Self::arm) arms again. It stops the timer when
-    /// the plan holds nothing else.
-    #[cfg(feature = "followups")]
+    /// Whether a planned reflection or a change to the booked wakes
+    /// replaced the armed wake. The next call to [`arm`](Self::arm) arms
+    /// again. It stops the timer when the plan holds nothing else. A due
+    /// wake keeps its arm until its tick ends (issue #584).
     replaced: bool,
-    /// Whether a brief is armed now. The brief delivery reads it, so a
+    /// The kind of the wake that is armed now. The deliveries read it, so a
     /// heartbeat answer never goes out as a brief.
-    brief_armed: Arc<AtomicBool>,
+    armed_kind: Arc<ArmedKind>,
     /// The time zone of the clock line of each tick (ADR 0065). With
     /// `None`, a tick has no clock line.
     #[cfg(feature = "clock")]
@@ -501,7 +598,7 @@ pub struct Wake {
 
 impl Wake {
     /// The plan of `brief` and `beat`, or `None` with neither. Nothing is
-    /// armed yet. `brief_armed` is shared with the brief delivery.
+    /// armed yet. `armed_kind` is shared with the deliveries.
     ///
     /// # Errors
     ///
@@ -510,7 +607,7 @@ impl Wake {
     pub fn new(
         brief: Option<&BriefConfig>,
         beat: Option<&HeartbeatConfig>,
-        brief_armed: Arc<AtomicBool>,
+        armed_kind: Arc<ArmedKind>,
         now: Timestamp,
     ) -> Result<Option<Self>> {
         let brief = brief
@@ -576,9 +673,8 @@ impl Wake {
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
-            #[cfg(feature = "followups")]
             replaced: false,
-            brief_armed,
+            armed_kind,
             #[cfg(feature = "clock")]
             zone: Some(jiff::tz::TimeZone::UTC),
             #[cfg(feature = "clock")]
@@ -591,11 +687,10 @@ impl Wake {
         }))
     }
 
-    /// A plan with no brief and no heartbeat, for a reflection or a booked
-    /// wake alone.
-    #[cfg(any(feature = "reflection", feature = "followups"))]
+    /// A plan with no brief and no heartbeat, for a reflection, a booked
+    /// wake or an overdue wake alone.
     #[must_use]
-    pub const fn idle(brief_armed: Arc<AtomicBool>) -> Self {
+    pub const fn idle(armed_kind: Arc<ArmedKind>) -> Self {
         Self {
             brief: None,
             #[cfg(feature = "heartbeat")]
@@ -607,9 +702,8 @@ impl Wake {
             #[cfg(feature = "followups")]
             followup: None,
             armed: None,
-            #[cfg(feature = "followups")]
             replaced: false,
-            brief_armed,
+            armed_kind,
             #[cfg(feature = "clock")]
             zone: Some(jiff::tz::TimeZone::UTC),
             #[cfg(feature = "clock")]
@@ -620,6 +714,62 @@ impl Wake {
             },
             unattended: None,
         }
+    }
+
+    /// The kind and the time of the wake in `held`, when the engine timer
+    /// booked it for `due_ms` and that time has passed at `now`. Its tick
+    /// did not end yet: the end of a tick books a later time.
+    #[must_use]
+    pub fn overdue(
+        held: &HeartbeatSetting,
+        due_ms: Option<i64>,
+        now: Timestamp,
+    ) -> Option<(Kind, Timestamp)> {
+        let at = crate::stamp::from_millis(due_ms?)?;
+        let kind = planned_kind(held)?;
+        (at <= now).then_some((kind, at))
+    }
+
+    /// Takes the overdue wake of `kind` at `at` from the engine timer, at
+    /// the start of a daemon. An earlier daemon armed it. The plan then
+    /// waits for its tick as if it had armed the wake itself, so
+    /// [`ran`](Self::ran) reports it (issue #585). `ticks` is the tick
+    /// count of the assistant, which a tick that is still open did not
+    /// move in the state.
+    ///
+    /// The wait counts from `now`, because the time while the daemon was
+    /// down says nothing about the tick.
+    ///
+    /// Only a follow-up ends booked wakes here, and only with `plans` on.
+    /// The arm of another kind may have held none. With plans off, the tick
+    /// has no tool that reads the wakes. A wake that nobody looked at must
+    /// stay.
+    pub fn take_over(
+        &mut self,
+        kind: Kind,
+        at: Timestamp,
+        now: Timestamp,
+        ticks: u64,
+        plans: bool,
+    ) {
+        #[cfg(not(feature = "followups"))]
+        let _ = plans;
+        self.armed = Some(Armed {
+            at,
+            kind,
+            ticks,
+            since: now,
+            #[cfg(feature = "followups")]
+            booked: plans && kind == Kind::Followup,
+        });
+        self.armed_kind.set(kind.delivered());
+    }
+
+    /// Whether an earlier daemon armed the wake that this plan waits for.
+    #[cfg(all(feature = "reflection", feature = "self-debug"))]
+    #[must_use]
+    pub fn taken_over(&self) -> bool {
+        self.armed.is_some_and(|armed| armed.since > armed.at)
     }
 
     /// Lets each tick that this plan arms from now on change its workspace
@@ -709,13 +859,14 @@ impl Wake {
         self.replaced |= replace;
     }
 
-    /// The armed wake, unless a change to the booked wakes replaced it.
-    const fn waiting(&self) -> Option<Armed> {
-        #[cfg(feature = "followups")]
-        if self.replaced {
-            return None;
+    /// Takes over the arm of `old`, the plan before a reload, when its wake
+    /// is due at `now`. Its tick can still be open, for example while it
+    /// waits to ask the model again. The new plan then arms the next wake
+    /// after that tick, so the answer keeps its kind (issue #584).
+    pub fn keep_due(&mut self, old: &Self, now: Timestamp) {
+        if let Some(armed) = old.armed.filter(|armed| armed.at <= now) {
+            self.armed = Some(armed);
         }
-        self.armed
     }
 
     /// The time and the kind of the armed wake, when its tick ran: it
@@ -745,7 +896,8 @@ impl Wake {
 
     /// Plans one reflection on the consolidation pass `pass` with `prompt`,
     /// as the next wake. It replaces the arm that waits, which the next arm
-    /// books again. `pending` is what the reflection precheck reads.
+    /// books again. A due wake ends its tick first. `pending` is what the
+    /// reflection precheck reads.
     #[cfg(all(test, feature = "reflection"))]
     pub fn reflect(&mut self, pass: &str, prompt: &str, pending: &PendingPass) {
         self.reflect_with(pass, prompt, pending, false);
@@ -759,7 +911,15 @@ impl Wake {
         self.reflect = Some((pass.to_owned(), prompt.to_owned()));
         self.reflect_writes = writes;
         pending.set(pass);
-        self.armed = None;
+        // The answer of a reflection goes to no chat, so its arm can go. Any
+        // other arm stays until the next call to `arm`.
+        if self
+            .armed
+            .is_some_and(|armed| armed.kind == Kind::Reflection)
+        {
+            self.armed = None;
+        }
+        self.replaced = true;
     }
 
     /// Forgets the arm that waits, so the next [`arm`](Self::arm) arms
@@ -777,29 +937,60 @@ impl Wake {
     }
 
     /// Whether the daemon must read the tick count before the next
-    /// [`arm`](Self::arm): the armed wake has passed.
+    /// [`arm`](Self::arm): the armed wake has passed, or nothing is armed
+    /// and the plan holds a wake. Without the count of a first arm, each
+    /// earlier tick of the assistant would read as the tick of that arm.
     #[must_use]
-    pub fn waits_for_tick(&self, now: Timestamp) -> bool {
-        self.armed.is_some_and(|armed| armed.at <= now)
+    pub fn needs_ticks(&self, now: Timestamp) -> bool {
+        self.armed
+            .map_or_else(|| self.plans_a_wake(), |armed| armed.at <= now)
+    }
+
+    /// Whether the plan holds any wake.
+    const fn plans_a_wake(&self) -> bool {
+        #[cfg(feature = "heartbeat")]
+        if self.beat.is_some() {
+            return true;
+        }
+        #[cfg(feature = "reflection")]
+        if self.reflect.is_some() {
+            return true;
+        }
+        #[cfg(feature = "followups")]
+        if self.followup.is_some() {
+            return true;
+        }
+        self.brief.is_some()
     }
 
     /// The arm of the next wake, when the engine timer needs one. `ticks`
     /// is the tick count of the assistant.
     ///
     /// - With nothing armed, it arms the first wake after `now`.
-    /// - Before the armed wake, it arms nothing.
+    /// - Before the armed wake, it arms nothing, unless another wake
+    ///   replaced it.
     /// - After the wake, it arms the next one once the tick ran, or once
     ///   [`GRACE`] passed. So a wake that passes while the daemon is busy
     ///   still runs one tick, not one per missed wake.
     ///
     /// A brief slot wins a tie with a heartbeat.
     pub fn arm(&mut self, now: Timestamp, ticks: u64) -> Option<Arm> {
-        if let Some(armed) = self.waiting() {
+        if let Some(armed) = self.armed {
             let ran = ticks > armed.ticks;
-            if now < armed.at || (!ran && now < armed.at + GRACE) {
+            // The engine takes a new arm after the open tick. The kind of the
+            // open tick must hold until then, so nothing replaces a due wake.
+            let waits = if now < armed.at {
+                !self.replaced
+            } else {
+                !ran && now < armed.since + GRACE
+            };
+            if waits {
                 return self.rezoned(armed, now);
             }
         }
+        // Before the armed wake, the daemon reads no count. No tick ran since
+        // that arm, so its count holds.
+        let ticks = self.armed.map_or(ticks, |armed| armed.ticks.max(ticks));
         // A reflection comes as soon as the engine allows. Its arm names that
         // time, so the daemon reads no state before the tick can run.
         #[cfg(any(feature = "reflection", feature = "followups"))]
@@ -829,10 +1020,7 @@ impl Wake {
             .into_iter()
             .flatten()
             .reduce(|first, other| if other.0 < first.0 { other } else { first });
-        #[cfg(feature = "followups")]
-        {
-            self.replaced = false;
-        }
+        self.replaced = false;
         let Some((at, kind)) = next else {
             // A wake ran or the owner cancelled it, and the plan holds
             // nothing else: stop the timer once.
@@ -842,11 +1030,11 @@ impl Wake {
             at,
             kind,
             ticks,
+            since: at,
             #[cfg(feature = "followups")]
             booked: self.followup.is_some(),
         });
-        self.brief_armed
-            .store(kind == Kind::Brief, Ordering::SeqCst);
+        self.armed_kind.set(kind.delivered());
         Some(self.build(kind, at, now))
     }
 
@@ -1029,7 +1217,7 @@ pub mod tests {
         #[cfg(feature = "followups")]
         let prompts = [prompts.as_slice(), &[FOLLOWUP_PROMPT]].concat();
         #[cfg(feature = "reflection")]
-        let prompts = [prompts.as_slice(), &[REFLECT_PROMPT]].concat();
+        let prompts = [prompts.as_slice(), &[REFLECT_PROMPT, reflect_prompt(true)]].concat();
         for prompt in prompts {
             for retired in RETIRED_TOOLS {
                 assert!(!prompt.contains(retired), "{retired} in {prompt}");
@@ -1077,7 +1265,7 @@ pub mod tests {
     }
 
     fn plan(brief: Option<&BriefConfig>, beat: Option<&HeartbeatConfig>, now: Timestamp) -> Wake {
-        Wake::new(brief, beat, Arc::new(AtomicBool::new(false)), now)
+        Wake::new(brief, beat, Arc::<ArmedKind>::default(), now)
             .unwrap()
             .unwrap()
     }
@@ -1154,7 +1342,7 @@ pub mod tests {
 
     #[test]
     fn nothing_to_plan_is_no_plan() {
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::<ArmedKind>::default();
         assert!(
             Wake::new(None, None, flag, Timestamp::now())
                 .unwrap()
@@ -1181,7 +1369,7 @@ pub mod tests {
         assert_eq!(set(&arm).every_secs, (2 * 24 + 23) * 3600 + 30 * 60);
         assert!(!set(&arm).precheck, "a brief always runs");
         assert!(set(&arm).prompt.starts_with(BRIEF_MARK));
-        assert!(!wake.waits_for_tick(at("2026-11-09T07:29:59Z")));
+        assert!(!wake.needs_ticks(at("2026-11-09T07:29:59Z")));
         assert_eq!(wake.arm(at("2026-11-09T07:29:59Z"), 0), None);
     }
 
@@ -1191,7 +1379,7 @@ pub mod tests {
         let mut wake = plan(Some(&brief("0 8 * * *", "UTC")), None, start);
         assert!(wake.arm(start, 3).is_some());
         let after = at("2026-11-02T08:00:01Z");
-        assert!(wake.waits_for_tick(after));
+        assert!(wake.needs_ticks(after));
         assert_eq!(wake.arm(after, 3), None, "the tick has not run yet");
         let arm = wake.arm(after, 4).unwrap();
         assert_eq!(base(&arm.key), "brief:2026-11-03T08:00:00+00:00");
@@ -1207,7 +1395,8 @@ pub mod tests {
     #[test]
     fn a_heartbeat_asks_the_precheck_and_beats_from_its_last_arm() {
         let now = at("2026-11-14T12:00:00Z");
-        let flag = Arc::new(AtomicBool::new(true));
+        let flag = Arc::<ArmedKind>::default();
+        flag.set(TickKind::Brief);
         let mut wake = Wake::new(None, Some(&beat(30, None)), Arc::clone(&flag), now)
             .unwrap()
             .unwrap();
@@ -1221,7 +1410,11 @@ pub mod tests {
             "a tick writes no memory with no notes to keep"
         );
         assert!(set(&arm).prompt.starts_with(HEARTBEAT_MARK));
-        assert!(!flag.load(Ordering::SeqCst), "a heartbeat is not a brief");
+        assert_eq!(
+            flag.get(),
+            TickKind::Heartbeat,
+            "a heartbeat is not a brief"
+        );
         // The tick ran a little late. The next beat counts from the arm.
         let arm = wake.arm(at("2026-11-14T12:31:00Z"), 1).unwrap();
         assert_eq!(base(&arm.key), "heartbeat:2026-11-14T13:01:00+00:00");
@@ -1229,9 +1422,9 @@ pub mod tests {
 
     #[cfg(feature = "heartbeat")]
     #[test]
-    fn the_brief_wins_when_it_comes_first_and_sets_the_flag() {
+    fn the_brief_wins_when_it_comes_first_and_sets_the_kind() {
         let now = at("2026-11-02T07:00:00Z");
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::<ArmedKind>::default();
         let mut wake = Wake::new(
             Some(&brief("30 7 * * *", "UTC")),
             Some(&beat(60, None)),
@@ -1242,11 +1435,16 @@ pub mod tests {
         .unwrap();
         let arm = wake.arm(now, 0).unwrap();
         assert_eq!(base(&arm.key), "brief:2026-11-02T07:30:00+00:00");
-        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(flag.get(), TickKind::Brief);
+        // A new process reads the same kind from the setting that the
+        // engine holds.
+        assert_eq!(held_kind(arm.setting().unwrap()), TickKind::Brief);
         // After the brief, the heartbeat is next.
         let arm = wake.arm(at("2026-11-02T07:30:05Z"), 1).unwrap();
         assert_eq!(base(&arm.key), "heartbeat:2026-11-02T08:30:05+00:00");
-        assert!(!flag.load(Ordering::SeqCst));
+        assert_eq!(flag.get(), TickKind::Heartbeat);
+        assert_eq!(held_kind(arm.setting().unwrap()), TickKind::Heartbeat);
+        assert_eq!(held_kind(&HeartbeatSetting::Off), TickKind::Other);
     }
 
     #[cfg(feature = "heartbeat")]
@@ -1300,7 +1498,7 @@ pub mod tests {
     #[test]
     fn a_bad_schedule_or_zone_is_refused() {
         let now = at("2026-11-09T00:00:00Z");
-        let flag = || Arc::new(AtomicBool::new(false));
+        let flag = || Arc::<ArmedKind>::default();
         let error = Wake::new(
             Some(&brief("30 7 * * *", "Mars/Olympus")),
             None,
@@ -1316,7 +1514,7 @@ pub mod tests {
     #[test]
     fn a_bad_heartbeat_zone_is_refused() {
         let now = at("2026-11-09T00:00:00Z");
-        let flag = || Arc::new(AtomicBool::new(false));
+        let flag = || Arc::<ArmedKind>::default();
         let mut martian = beat(60, Some((60, 120)));
         martian.timezone = String::from("Mars/Olympus");
         let error = Wake::new(None, Some(&martian), flag(), now).unwrap_err();
@@ -1327,7 +1525,7 @@ pub mod tests {
     #[test]
     fn a_reflection_goes_by_batch() {
         let now = at("2026-11-14T03:05:00Z");
-        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        let mut wake = Wake::idle(Arc::<ArmedKind>::default());
         wake.set_unattended(Some(crate::batch::BATCH_MODEL));
         wake.reflect("pass-7", "Two facts.", &PendingPass::default());
         let arm = wake.arm(now, 0).unwrap();
@@ -1341,7 +1539,7 @@ pub mod tests {
         let mut wake = Wake::new(
             Some(&brief("0 7 * * *", "UTC")),
             None,
-            Arc::new(AtomicBool::new(false)),
+            Arc::<ArmedKind>::default(),
             now,
         )
         .unwrap()
@@ -1356,7 +1554,7 @@ pub mod tests {
     #[test]
     fn only_a_clean_up_arm_writes_the_memory_blocks() {
         let now = at("2026-11-14T03:05:00Z");
-        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        let mut wake = Wake::idle(Arc::<ArmedKind>::default());
         wake.reflect("pass-7", "Two facts.", &PendingPass::default());
         assert!(!set(&wake.arm(now, 0).unwrap()).allow_memory_writes);
         wake.reflect_with("pass-8", "Make room.", &PendingPass::default(), true);
@@ -1375,7 +1573,8 @@ pub mod tests {
     #[test]
     fn a_reflection_comes_first_runs_once_and_the_timer_stops_after_it() {
         let now = at("2026-11-14T03:05:00Z");
-        let flag = Arc::new(AtomicBool::new(true));
+        let flag = Arc::<ArmedKind>::default();
+        flag.set(TickKind::Brief);
         let mut wake = Wake::idle(Arc::clone(&flag));
         let pending = PendingPass::default();
         assert_eq!(wake.arm(now, 0), None, "nothing planned, nothing armed");
@@ -1399,8 +1598,8 @@ pub mod tests {
             "a reflection asks whether its pass waits"
         );
         assert!(set(&arm).prompt.starts_with(REFLECT_MARK));
-        assert!(!flag.load(Ordering::SeqCst), "a reflection is not a brief");
-        assert!(!wake.waits_for_tick(at("2026-11-14T03:05:59Z")));
+        assert_eq!(flag.get(), TickKind::Other, "a reflection is not a brief");
+        assert!(!wake.needs_ticks(at("2026-11-14T03:05:59Z")));
         // The tick ran. Nothing else is planned, so the timer stops, once.
         let later = at("2026-11-14T03:06:01Z");
         let stop = wake.arm(later, 1).unwrap();
@@ -1588,13 +1787,117 @@ pub mod tests {
         assert_eq!(base(&arm.key), "heartbeat:2026-11-14T13:20:30+00:00");
     }
 
+    /// Issue #585: the plan of a new daemon takes the overdue wake of the
+    /// engine, and waits for its tick from its own start.
+    #[cfg(feature = "followups")]
+    #[test]
+    fn an_overdue_wake_of_an_earlier_daemon_is_waited_for() {
+        let due = at("2026-11-14T00:00:00Z");
+        let now = at("2026-11-14T08:00:00Z");
+        let mut wake = Wake::idle(Arc::<ArmedKind>::default());
+        wake.take_over(Kind::Followup, due, now, 4, true);
+        wake.set_followup(Some(due), now);
+        // The tick is open, also long after its time. Nothing arms.
+        let open = now + jiff::SignedDuration::from_mins(59);
+        assert_eq!(wake.arm(open, 4), None);
+        assert_eq!(wake.ran(open, 4), None);
+        assert_eq!(wake.ran(open, 5), Some((due, Kind::Followup, true)));
+        // A tick that never comes holds the plan for the grace time only.
+        let late = wake.clone().arm(now + GRACE, 4).unwrap();
+        assert!(late.key.starts_with(FOLLOWUP_KEY), "{}", late.key);
+        // The wake is done, so the timer stops.
+        wake.set_followup(None, open);
+        assert!(wake.arm(open, 5).unwrap().key.starts_with(OFF_KEY));
+    }
+
+    /// The arm of a brief may have held no booked wake, so its tick ends
+    /// none after a restart. Its answer still goes out as a brief.
+    #[cfg(any(feature = "followups", feature = "self-debug"))]
+    #[test]
+    fn an_overdue_brief_keeps_its_kind_and_ends_no_booked_wake() {
+        let due = at("2026-11-14T07:30:00Z");
+        let now = at("2026-11-14T08:00:00Z");
+        let kind = Arc::<ArmedKind>::default();
+        let mut wake = Wake::idle(Arc::clone(&kind));
+        wake.take_over(Kind::Brief, due, now, 0, true);
+        assert_eq!(kind.get(), TickKind::Brief);
+        assert_eq!(wake.ran(now, 1), Some((due, Kind::Brief, false)));
+    }
+
+    #[test]
+    fn only_a_passed_wake_of_a_plan_is_overdue() {
+        let due = at("2026-11-14T07:30:00Z");
+        let due_ms = Some(due.as_millisecond());
+        let held = |prompt: &str| HeartbeatSetting::Custom {
+            heartbeat: heartbeat(prompt, Duration::from_hours(1)),
+        };
+        let brief = held(&marked(BRIEF_MARK, "Morning."));
+        assert_eq!(Wake::overdue(&brief, due_ms, due), Some((Kind::Brief, due)));
+        let before = due - jiff::SignedDuration::from_secs(1);
+        assert_eq!(Wake::overdue(&brief, due_ms, before), None);
+        assert_eq!(Wake::overdue(&brief, None, due), None);
+        assert_eq!(Wake::overdue(&held("Morning."), due_ms, due), None);
+        assert_eq!(Wake::overdue(&HeartbeatSetting::Off, due_ms, due), None);
+    }
+
+    /// Issue #584: a reflection replaces a wake that waits, and never one
+    /// whose tick is open. The kind of the open tick holds until it ends.
+    #[cfg(feature = "reflection")]
+    #[test]
+    fn a_reflection_waits_for_the_open_tick_of_a_due_wake() {
+        let now = at("2026-11-14T06:00:00Z");
+        let kind = Arc::<ArmedKind>::default();
+        let brief = brief("0 7 * * *", "UTC");
+        let mut wake = Wake::new(Some(&brief), None, Arc::clone(&kind), now)
+            .unwrap()
+            .unwrap();
+        assert!(wake.needs_ticks(now), "the first arm counts the old ticks");
+        wake.arm(now, 4).unwrap();
+        let mut early = wake.clone();
+
+        let due = at("2026-11-14T07:00:01Z");
+        wake.reflect("pass-1", "A fact.", &PendingPass::default());
+        assert_eq!(wake.arm(due, 4), None, "the tick is open");
+        assert_eq!(kind.get(), TickKind::Brief);
+        assert!(wake.arm(due, 5).unwrap().key.starts_with(REFLECT_KEY));
+        assert_eq!(kind.get(), TickKind::Other);
+
+        // Before the slot, the reflection goes first. The daemon reads no
+        // tick count then, so the count of the first arm holds.
+        let before = at("2026-11-14T06:30:00Z");
+        assert!(!early.needs_ticks(before));
+        early.reflect("pass-1", "A fact.", &PendingPass::default());
+        assert!(early.arm(before, 0).unwrap().key.starts_with(REFLECT_KEY));
+        assert_eq!(early.arm(at("2026-11-14T06:31:01Z"), 4), None);
+    }
+
+    /// Issue #584: the plan after a reload takes over a due wake, and no
+    /// other one.
+    #[test]
+    fn a_new_plan_keeps_only_a_due_wake_of_the_old_one() {
+        let now = at("2026-11-14T06:00:00Z");
+        let slot = at("2026-11-14T07:00:00Z");
+        let mut old = plan(Some(&brief("0 7 * * *", "UTC")), None, now);
+        old.arm(now, 4).unwrap();
+        let next = || plan(Some(&brief("0 9 * * *", "UTC")), None, now);
+        let mut early = next();
+        early.keep_due(&old, slot - jiff::SignedDuration::from_secs(1));
+        assert_eq!(early.armed_at(), None);
+        let mut late = next();
+        late.keep_due(&old, slot);
+        assert_eq!(late.armed_at(), Some((slot, Kind::Brief)));
+        assert_eq!(late.arm(slot, 4), None, "the tick is open");
+        let arm = late.arm(slot, 5).unwrap();
+        assert_eq!(base(&arm.key), "brief:2026-11-14T09:00:00+00:00");
+    }
+
     /// Issue 237: a booked wake that the owner cancels, with nothing else in
     /// the plan, stops the timer. Before, the timer still fired at its time.
     #[cfg(feature = "followups")]
     #[test]
     fn a_dropped_wake_with_nothing_else_planned_stops_the_timer() {
         let now = at("2026-11-14T12:00:00Z");
-        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        let mut wake = Wake::idle(Arc::<ArmedKind>::default());
         wake.set_followup(Some(at("2026-11-14T12:20:00Z")), now);
         assert!(wake.arm(now, 0).unwrap().key.starts_with(FOLLOWUP_KEY));
         let later = at("2026-11-14T12:05:00Z");
@@ -1630,7 +1933,7 @@ pub mod tests {
     fn a_due_wake_keeps_the_armed_reflection() {
         let now = at("2026-11-14T12:00:00Z");
         let pending = PendingPass::default();
-        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        let mut wake = Wake::idle(Arc::<ArmedKind>::default());
         wake.reflect("pass-1", "Reflect.", &pending);
         let first = wake.arm(now, 0).unwrap();
         assert!(first.key.starts_with(REFLECT_KEY), "{}", first.key);
@@ -1646,7 +1949,7 @@ pub mod tests {
     #[test]
     fn a_wake_due_now_waits_the_engine_minimum() {
         let now = at("2026-11-14T12:00:00Z");
-        let mut wake = Wake::idle(Arc::new(AtomicBool::new(false)));
+        let mut wake = Wake::idle(Arc::<ArmedKind>::default());
         wake.set_followup(Some(now), now);
         let arm = wake.arm(now, 0).unwrap();
         assert_eq!(base(&arm.key), "followup:2026-11-14T12:01:00+00:00");

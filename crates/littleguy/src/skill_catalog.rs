@@ -11,11 +11,17 @@
 //! `load_skill`, as before, so the catalog needs no other tool. A new skill
 //! that is not core then leaves the system prompt byte for byte as it was.
 //!
-//! The lens acts only when the request offers `discover_skills`. A run
-//! without that tool sees the whole listing. A run without `load_skill`
+//! The lens hides a skill only when the request offers `discover_skills`. A
+//! run without that tool sees the whole listing. Each listing says that the
+//! request wins over a skill (ADR `a-skill-proves-its-gain`). A run without `load_skill`
 //! has no skill, so the lens removes `discover_skills` from it. The kernel
 //! `littleguy_core::catalog::lists_skill` decides each line, and Verus
 //! proves it.
+//!
+//! `discover_skills` ranks by the words of the name and the description.
+//! With memory on, the mirror of AletheiaDB holds each skill (ADR 0050),
+//! and the call ranks by the meaning too (ADR
+//! `catalogs-search-by-meaning`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -29,7 +35,7 @@ use littleguy_core::catalog::{self as kernel, DISCOVER_SKILLS};
 use littleguy_models::prefix::split_snapshot;
 use serde_json::{Value, json};
 
-use crate::discover::{Ask, discover_schema, more_hint};
+use crate::discover::{Ask, ByMeaning, discover_schema, more_hint};
 use crate::plans::SkillsDir;
 
 /// The sentence of the engine listing after its heading.
@@ -45,6 +51,12 @@ fn lens_sentence() -> String {
          read a skill."
     )
 }
+
+/// The rule after the listing sentence. `SkillNet` (arXiv 2603.04448) saw
+/// skills override what the task asked for: a wrong output format or a
+/// skipped step. It is the same for every set of skills.
+const REQUEST_WINS: &str = "A skill says how you do a task by default. The request wins over \
+     it: when the person asks for another format, step or result, do what they ask.";
 
 /// The head of the engine listing: the heading, a blank line and the
 /// sentence.
@@ -71,15 +83,17 @@ fn listing_lines(text: &str) -> Option<Vec<(&str, &str)>> {
     Some(lines)
 }
 
-/// The system text `text` with only the skills of `keep` in its skill
-/// listing, or `None` when it holds no engine listing.
+/// The system text `text` with its skill listing rewritten, or `None` when
+/// it holds no engine listing. The new listing says that the request wins
+/// over a skill. With `keep`, it holds only those skills and names
+/// `discover_skills`. With `None`, it holds each skill.
 ///
 /// The engine builds the system prompt as the system text, the listing,
 /// then the memory snapshot. So the listing is the last part before the
 /// snapshot. The lens looks there alone: a heading that the system text or
 /// a note quotes stays as it is.
 #[must_use]
-pub fn shown_text(text: &str, keep: &BTreeSet<String>) -> Option<String> {
+pub fn shown_text(text: &str, keep: Option<&BTreeSet<String>>) -> Option<String> {
     let (before_snapshot, _) = split_snapshot(text);
     let head = engine_head();
     // The last head after a blank line is the listing. A text that starts
@@ -91,10 +105,16 @@ pub fn shown_text(text: &str, keep: &BTreeSet<String>) -> Option<String> {
         None => return None,
     };
     let lines = listing_lines(&before_snapshot[start..])?;
-    let mut listing = format!("{SKILLS_HEADING}\n\n{}", lens_sentence());
+    let sentence = keep.map_or_else(engine_sentence, |_| lens_sentence());
+    let mut listing = format!("{SKILLS_HEADING}\n\n{sentence} {REQUEST_WINS}");
     let kept: Vec<&str> = lines
         .iter()
-        .filter(|(name, _)| kernel::lists_skill(true, keep.contains(*name)))
+        .filter(|(name, _)| {
+            kernel::lists_skill(
+                keep.is_some(),
+                keep.is_some_and(|keep| keep.contains(*name)),
+            )
+        })
         .map(|(_, line)| *line)
         .collect();
     if !kept.is_empty() {
@@ -117,29 +137,22 @@ pub fn shown_text(text: &str, keep: &BTreeSet<String>) -> Option<String> {
 /// A run with no `load_skill` has no skill, such as a research source run.
 /// The lens then removes `discover_skills`, because the run cannot read
 /// what it finds. The engine adds `load_skill` with the first skill.
+///
+/// A run with `load_skill` alone keeps each skill in its listing, such as a
+/// run with the skill catalog off. Its listing gets the rule only.
 #[must_use]
 pub fn shown(request: &ChatRequest, keep: &BTreeSet<String>) -> Option<ChatRequest> {
-    if !request
-        .tools
-        .iter()
-        .any(|tool| tool.name == DISCOVER_SKILLS)
-    {
-        return None;
-    }
-    if !request
-        .tools
-        .iter()
-        .any(|tool| tool.name == LOAD_SKILL_TOOL)
-    {
-        return Some(ChatRequest {
-            tools: request
-                .tools
-                .iter()
-                .filter(|tool| tool.name != DISCOVER_SKILLS)
-                .cloned()
-                .collect(),
-            ..request.clone()
-        });
+    let offers = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+    let keep = offers(DISCOVER_SKILLS).then_some(keep);
+    if !offers(LOAD_SKILL_TOOL) {
+        keep?;
+        let tools = request
+            .tools
+            .iter()
+            .filter(|tool| tool.name != DISCOVER_SKILLS)
+            .cloned()
+            .collect();
+        return Some(crate::request_parts::with_tools(request, tools));
     }
     let mut changed = false;
     let messages: Vec<ChatMessage> = request
@@ -168,14 +181,11 @@ pub fn shown(request: &ChatRequest, keep: &BTreeSet<String>) -> Option<ChatReque
             }
         })
         .collect();
-    changed.then(|| ChatRequest {
-        messages,
-        ..request.clone()
-    })
+    changed.then(|| crate::request_parts::with_messages(request, messages))
 }
 
-/// `model` behind the skill lens: each request lists only the skills of
-/// `keep`.
+/// `model` behind the skill lens: each request that offers
+/// `discover_skills` lists only the skills of `keep`.
 #[must_use]
 pub fn wrap(model: Arc<dyn AgentModel>, keep: &[String]) -> Arc<dyn AgentModel> {
     Arc::new(SkillLens {
@@ -233,25 +243,29 @@ impl AgentModel for SkillLens {
     }
 }
 
-/// The `discover_skills` tool over the skills folder of `skills`.
+/// The `discover_skills` tool over the skills folder of `skills`. With
+/// `meaning`, it ranks by the meaning too.
 #[must_use]
-pub fn tool(skills: &SkillsDir) -> Arc<dyn Tool> {
+pub fn tool(skills: &SkillsDir, meaning: Option<ByMeaning>) -> Arc<dyn Tool> {
     Arc::new(Discover {
         skills: skills.clone(),
+        meaning,
     })
 }
 
-/// `discover_skills`: find skills by words.
+/// `discover_skills`: find skills by words and by meaning.
 #[derive(Debug)]
 struct Discover {
     /// The skills folder of the config that runs now.
     skills: SkillsDir,
+    /// The meaning search over the mirror of the skills.
+    meaning: Option<ByMeaning>,
 }
 
 impl Discover {
-    fn run(&self, input: &Value) -> Result<Value, AgentError> {
+    async fn run(&self, input: &Value) -> Result<Value, AgentError> {
         let ask = Ask::parse(input)?;
-        let mut known: Vec<(String, String)> = self
+        let mut loaded: Vec<(String, String, String)> = self
             .skills
             .get()
             .and_then(|dir| crate::skills::load(&dir).ok())
@@ -259,18 +273,37 @@ impl Discover {
                 shelf
                     .skills
                     .into_iter()
-                    .map(|skill| (skill.name, skill.description))
+                    .map(|skill| (skill.name, skill.description, skill.body))
                     .collect()
             })
             .unwrap_or_default();
         // The engine lists skills in name order. The tool does too.
-        known.sort();
-        let found = kernel::rank(
-            ask.query,
-            known
+        loaded.sort();
+        // The mirror embeds the description and the body, so a change to
+        // either asks the meaning search again.
+        let digest = crate::fnv::fnv1a(
+            &loaded
                 .iter()
-                .map(|(name, about)| (name.as_str(), about.as_str())),
+                .map(|(name, about, body)| format!("{name}\0{about}\0{body}"))
+                .collect::<Vec<_>>()
+                .join("\0"),
         );
+        let known: Vec<(String, String)> = loaded
+            .into_iter()
+            .map(|(name, about, _)| (name, about))
+            .collect();
+        let items: Vec<(&str, &str)> = known
+            .iter()
+            .map(|(name, about)| (name.as_str(), about.as_str()))
+            .collect();
+        let meaning = match &self.meaning {
+            Some(meaning) => {
+                let names: Vec<&str> = items.iter().map(|(name, _)| *name).collect();
+                meaning.order(ask.query, &names, digest).await
+            }
+            None => Vec::new(),
+        };
+        let found = kernel::fuse(ask.query, &items, &meaning);
         let (start, end) = ask.page(found.len());
         let listed: Vec<Value> = found
             .get(start..end)
@@ -309,7 +342,8 @@ impl Tool for Discover {
     fn description(&self) -> &'static str {
         "Find a skill: know-how that you read with load_skill. The skill list in \
          your prompt shows only the core skills. Look here before a task that a \
-         skill may cover. Give words to find in the name and the description. \
+         skill may cover. Give words to find in the name and the description, \
+         or say what the task is. \
          Give no query to list all skills, up to 100 a call. When `more` is \
          above 0, call again with the offset that `next` names."
     }
@@ -323,11 +357,16 @@ impl Tool for Discover {
         input: Value,
         _ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
-        Box::pin(std::future::ready(self.run(&input)))
+        Box::pin(async move { self.run(&input).await })
     }
 
     fn effect(&self) -> ToolEffect {
         ToolEffect::ReadOnly
+    }
+
+    /// A read changes nothing, so a repeat changes nothing (issue #474).
+    fn idempotent(&self) -> bool {
+        true
     }
 
     fn interruptible(&self) -> bool {

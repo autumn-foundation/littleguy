@@ -1,9 +1,12 @@
 //! How long the brief waits for the owner (ADR `the-brief-meets-the-owner`).
 //!
-//! The `[brief]` schedule says when the morning brief lands. The history
-//! knows when each turn of the owner arrived. This read walks the brief
-//! slots of a window, the first of each local day in the zone of the
-//! brief, and sets each beside the first turn of the owner that morning.
+//! The tick log knows when each morning brief ran. The history knows when
+//! each turn of the owner arrived. This read takes the briefs of a window,
+//! the first of each local day in the zone of the brief, and sets each
+//! beside the first turn of the owner that morning. A day with no brief has
+//! no row, so a day with the daemon off is not a silent morning. The
+//! `[brief]` schedule only tells which briefs ran at another time than it
+//! has now: they keep their rows and do not count in the advice.
 //! It names the median wait, and the schedule that would have the brief
 //! ready a quarter hour before the owner. It changes nothing: the owner
 //! decides, edits `lg.toml` and reloads.
@@ -11,7 +14,6 @@
 //! The rhythm reads the same turns, so this read shares its purge check.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use anyhow::Result;
 use autumn_harvest::policy::Schedule;
@@ -22,7 +24,10 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use littleguy_core::Config;
 use littleguy_core::brief_wait::{Brief, DEFAULT_DAYS, Day, MAX_DAYS, tally};
+use littleguy_stores::SqliteStores;
 use littleguy_stores::conversations::times;
+use littleguy_stores::runtime_reads::RuntimeReads;
+use littleguy_stores::tick_log::MAX_BRIEFS;
 
 use crate::protocol::Response;
 
@@ -30,14 +35,16 @@ use crate::protocol::Response;
 const DAY_MS: i64 = 86_400_000;
 
 /// The brief wait of the last `days` days at `now`, read from the runtime
-/// database `db`.
+/// database `db` and the tick log of `stores`. A daemon with no stores has
+/// no tick log, so it has no mornings.
 ///
 /// # Errors
 ///
-/// Returns an error when the file cannot be read.
+/// Returns an error when the file or the tick log cannot be read.
 pub(super) fn answer(
     config: &Config,
-    db: &Path,
+    db: &RuntimeReads,
+    stores: Option<&SqliteStores>,
     assistant: &AgentId,
     days: Option<u32>,
     now: Timestamp,
@@ -56,40 +63,79 @@ pub(super) fn answer(
     };
     let tz = TimeZone::get(&brief.timezone).unwrap_or(TimeZone::UTC);
     let zone = tz.iana_name().unwrap_or("UTC").to_owned();
-    let slots = first_slots(&brief.schedule, &zone, &tz, since_ms, now);
+    let due = stores.map_or_else(|| Ok(Vec::new()), SqliteStores::briefs_due)?;
+    let briefs = first_briefs(&due, since_ms, &tz);
     // The window may start between 04:00 and the first brief it keeps,
     // so the read takes the turns of one more day. A turn of that day
     // counts only on the date of a kept brief.
     let turns_ms = since_ms.saturating_sub(DAY_MS);
+    // The slots also start a day early, so the first date has its first slot.
+    let slots = first_slots(&brief.schedule, &zone, &tz, turns_ms, now);
     let found = times::since(db, super::history::agent(assistant), turns_ms)?;
-    let mornings = mornings(slots, &found.at_ms, &tz);
+    let mornings = mornings(briefs, &slots, &found.at_ms, &tz);
+    let today = now.to_zoned_datetime(tz).date();
+    let wait = tally(&mornings).on(&today.to_string());
     Ok(Response::BriefWait {
         now_ms,
         days,
         // The read reaches back to `turns_ms`, so a purge of that day counts too.
-        partial: super::rhythm::lost(turns_ms, now_ms, config.runs.keep_days, found.first_ms),
+        partial: super::runs::lost(turns_ms, now_ms, config.runs.keep_days, found.first_ms)
+            || trimmed(&due, since_ms),
         brief: Some(Brief {
             schedule: brief.schedule.clone(),
             zone,
         }),
-        wait: tally(&mornings),
+        wait,
     })
 }
 
-/// The mornings of the brief `slots`, each with the turns at `at_ms` on
-/// its local date in `tz`. A turn on a date with no slot counts nowhere.
-fn mornings(slots: BTreeMap<Date, u32>, at_ms: &[i64], tz: &TimeZone) -> Vec<Day> {
+/// Whether the log trimmed briefs of the window from `since_ms`: it is full
+/// of the briefs `due`, newest first, and the oldest is in the window.
+fn trimmed(due: &[i64], since_ms: i64) -> bool {
+    i64::try_from(due.len()).is_ok_and(|len| len >= MAX_BRIEFS)
+        && due.last().is_some_and(|&oldest| oldest >= since_ms)
+}
+
+/// The first brief that ran on each local day in `tz`, from the times `due`
+/// of the briefs in the log. A day counts when its first brief came at or
+/// after `since_ms`.
+fn first_briefs(due: &[i64], since_ms: i64, tz: &TimeZone) -> BTreeMap<Date, u32> {
+    let mut sorted = due.to_vec();
+    sorted.sort_unstable();
+    let mut first: BTreeMap<Date, (i64, u32)> = BTreeMap::new();
+    for at_ms in sorted {
+        if let Some((date, minute)) = local(at_ms, tz) {
+            first.entry(date).or_insert((at_ms, minute));
+        }
+    }
+    first
+        .into_iter()
+        .filter(|(_, (at_ms, _))| *at_ms >= since_ms)
+        .map(|(date, (_, minute))| (date, minute))
+        .collect()
+}
+
+/// The mornings of the `briefs` that ran, each with the turns at `at_ms` on
+/// its local date in `tz`. A turn on a date with no brief counts nowhere. A
+/// brief at another minute than the slot of its date in `slots` has moved.
+fn mornings(
+    briefs: BTreeMap<Date, u32>,
+    slots: &BTreeMap<Date, u32>,
+    at_ms: &[i64],
+    tz: &TimeZone,
+) -> Vec<Day> {
     let mut turns: BTreeMap<Date, Vec<u32>> = BTreeMap::new();
     for &at_ms in at_ms {
         if let Some((date, minute)) = local(at_ms, tz) {
             turns.entry(date).or_default().push(minute);
         }
     }
-    slots
+    briefs
         .into_iter()
         .map(|(date, minute)| Day {
             date: date.to_string(),
             brief: minute,
+            moved: slots.get(&date) != Some(&minute),
             turns: turns.remove(&date).unwrap_or_default(),
         })
         .collect()
@@ -195,10 +241,15 @@ mod tests {
         // before. The turn at 05:00 that day is older than the window, and
         // it is still the first turn of that morning.
         let since = NOW - DAY_MS;
-        let slots = first_slots("30 7 * * *", "UTC", &tz, since, at(NOW));
-        assert_eq!(slots.len(), 1);
+        let briefs = first_briefs(&[since + 90 * 60_000], since, &tz);
+        assert_eq!(briefs.len(), 1);
         let turn = since - 3_600_000;
-        let wait = tally(&mornings(slots, &[turn, NOW - 60_000], &tz));
+        let wait = tally(&mornings(
+            briefs,
+            &BTreeMap::new(),
+            &[turn, NOW - 60_000],
+            &tz,
+        ));
         assert_eq!(wait.mornings[0].first, Some(5 * 60));
         assert_eq!((wait.after, wait.before, wait.silent), (0, 1, 0));
     }
@@ -216,5 +267,104 @@ mod tests {
             local(NOW - 6 * 3_600_000 - 30 * 60_000, &paris).map(|(d, m)| (d.to_string(), m)),
             Some((String::from("2026-11-09"), 30))
         );
+    }
+
+    /// The answer at `NOW` for the `schedule`, with a brief due at each of
+    /// `due` in the tick log.
+    fn read(schedule: &str, due: &[i64]) -> (bool, littleguy_core::brief_wait::BriefWait) {
+        use littleguy_stores::tick_log::Tick;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::parse(&format!(
+            "owner = \"mark\"\n[brief]\nschedule = \"{schedule}\"\ntimezone = \"UTC\"\n"
+        ))
+        .unwrap();
+        let stores = SqliteStores::open_in_memory().unwrap();
+        for &due_ms in due {
+            stores
+                .record_tick(&Tick {
+                    kind: crate::wake::Kind::Brief.label().to_owned(),
+                    due_ms,
+                    seen_ms: due_ms + 60_000,
+                    outcome: String::from("ran"),
+                })
+                .unwrap();
+        }
+        let assistant = AgentId::new("littleguy", "assistant").unwrap();
+        match answer(
+            &config,
+            &RuntimeReads::new(dir.path().join("lg.db")),
+            Some(&stores),
+            &assistant,
+            Some(3),
+            at(NOW),
+        )
+        .unwrap()
+        {
+            Response::BriefWait { partial, wait, .. } => (partial, wait),
+            other => panic!("not a brief wait: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_moved_schedule_leaves_the_past_briefs_where_they_ran() {
+        // The brief ran at 07:15 the day before, and the schedule is 06:00 now.
+        let ran = NOW - DAY_MS + 75 * 60_000;
+        for (schedule, moved) in [("15 7 * * *", false), ("0 6 * * *", true)] {
+            let (partial, wait) = read(schedule, &[ran]);
+            assert!(!partial);
+            assert_eq!(wait.mornings.len(), 1, "only the day that had a brief");
+            let morning = &wait.mornings[0];
+            assert_eq!(
+                (morning.date.as_str(), morning.brief, morning.moved),
+                ("2026-11-08", 7 * 60 + 15, moved)
+            );
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_ran_no_brief_has_no_silent_mornings() {
+        let (partial, wait) = read("30 7 * * *", &[]);
+        assert!(!partial);
+        assert_eq!(wait, tally(&[]));
+    }
+
+    #[test]
+    fn a_brief_of_today_with_no_turn_is_not_a_silent_morning() {
+        // The brief ran at 05:00 on both days, and it is 06:00 today.
+        let today = NOW - 3_600_000;
+        let (_, wait) = read("0 5 * * *", &[today - DAY_MS, today]);
+        assert_eq!((wait.mornings.len(), wait.silent), (2, 1));
+        assert_eq!(wait.open.as_deref(), Some("2026-11-09"));
+    }
+
+    #[test]
+    fn a_day_of_several_briefs_counts_its_first_only_when_the_window_holds_it() {
+        // Briefs at 05:00 and 19:00. The window starts at 06:00 three days
+        // back, so the 19:00 brief of that day is not its morning.
+        let start = NOW - 3 * DAY_MS;
+        let hour = 3_600_000;
+        let due = [
+            start - hour,
+            start + 13 * hour,
+            start + 23 * hour,
+            start + 37 * hour,
+        ];
+        let (_, wait) = read("0 5,19 * * *", &due);
+        assert_eq!(wait.mornings.len(), 1);
+        assert_eq!(
+            (wait.mornings[0].brief, wait.mornings[0].moved),
+            (300, false)
+        );
+    }
+
+    #[test]
+    fn a_full_log_that_starts_in_the_window_is_partial() {
+        let full: Vec<i64> = (0..MAX_BRIEFS).map(|n| NOW - n * 60_000).collect();
+        assert!(trimmed(&full, NOW - DAY_MS));
+        assert!(
+            !trimmed(&full, NOW - 60_000),
+            "the log reaches further back"
+        );
+        assert!(!trimmed(&full[1..], NOW - DAY_MS), "nothing went yet");
     }
 }

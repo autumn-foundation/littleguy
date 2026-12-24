@@ -15,21 +15,46 @@
 //!   through Archetype.
 //! - [`AletheiaStores::stale`]: how long a fact lasts, through the
 //!   Kaplan-Meier estimator of the half-life, and the oldest current facts.
+//! - [`AletheiaStores::audit`]: the ends, replaces and disputes that join
+//!   two entries that share little meaning, through Polygraph.
+//! - `AletheiaStores::drift`: how what the memory held about a topic
+//!   moved over time, through Kairos, Aura and Thermos on a copy. Ended
+//!   facts count inside its centres and counts, and never show as rows.
+//! - `AletheiaStores::changes`: what came, went and changed in the memory
+//!   between two times. Its question is about the past, so it shows ended
+//!   versions, each as it was at one of the two times.
+//! - `AletheiaStores::unlinked`: the memories close in meaning that no
+//!   entity or run ties together, through Wormhole on an indexed copy.
+//! - `AletheiaStores::related`: the entities that share neighbours with
+//!   one entity but no fact, through Prophet on a copy. It needs the
+//!   entity graph and the copies. Its rows are entities, which no recall
+//!   kind holds: each is a clean entity of the facts scope, and its
+//!   bridges pass [`keep`].
 //!
-//! Every view only reads. Every node that it shows passes [`keep`] with
-//! [`Window::Now`]: the right kind, the scope of that kind, and no end. So
-//! no view shows another scope or an ended version. The integer rules of
+//! Every view only reads. Every node that it shows passes [`keep`]: the
+//! right kind and the scope of that kind. So no view shows another scope.
+//! `changes` asks [`keep`] for one of its two times, and every other view
+//! for [`Window::Now`]: no end, so no ended version. The integer rules of
 //! the views are in `littleguy_core::explore`, proved in
 //! `formal/verus/src/explore.rs`.
 
 #[cfg(feature = "entity-graph")]
 mod about;
+mod audit;
+#[cfg(feature = "explore-history")]
+mod changes;
+#[cfg(feature = "explore-history")]
+mod drift;
 mod duplicates;
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+mod related;
 mod stale;
 #[cfg(feature = "explore-copy")]
 mod themes;
 mod thread;
 mod typical;
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+mod unlinked;
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{AletheiaDbError, ErrorKind as DbErrorKind, NodeView};
@@ -37,12 +62,21 @@ use littleguy_core::recall_window::Window;
 
 #[cfg(feature = "entity-graph")]
 pub use self::about::{About, AboutRow, Known, Role};
+pub use self::audit::{Audit, Audited, Checked, Flag, Origin};
+#[cfg(feature = "explore-history")]
+pub use self::changes::{Changed, Changes, Diff, Ended, Listed};
+#[cfg(feature = "explore-history")]
+pub use self::drift::{Bucket, Drift, Drifted, Jump};
 pub use self::duplicates::{CANDIDATES, Duplicates, NEIGHBOURS, Pair};
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+pub use self::related::{Related, RelatedRow, Relation};
 pub use self::stale::{MIN_OBSERVATIONS, Old, Stale, Staleness};
 #[cfg(feature = "explore-copy")]
 pub use self::themes::{Map, Theme, Themes};
 pub use self::thread::{Thread, Threaded};
 pub use self::typical::{Shape, Typical};
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+pub use self::unlinked::{Gap, Gaps, Unlinked};
 
 /// The limits of the `thread` view.
 pub mod thread_limits {
@@ -51,9 +85,41 @@ pub mod thread_limits {
     };
 }
 
+/// The limits of the `audit` view.
+pub mod audit_limits {
+    pub use super::audit::{
+        CONTRADICTS_THRESHOLD, ENDS_THRESHOLD, MAX_HOPS, MAX_THRESHOLD, MIN_THRESHOLD,
+        REPLACES_THRESHOLD,
+    };
+}
+
 /// The limits of the `duplicates` view.
 pub mod duplicates_limits {
     pub use super::duplicates::{DEFAULT_THRESHOLD, MAX_THRESHOLD, MIN_THRESHOLD};
+}
+
+/// The limits of the `drift` view.
+#[cfg(feature = "explore-history")]
+pub mod drift_limits {
+    pub use super::drift::{
+        DEFAULT_BUCKETS, DEFAULT_POOL, DEFAULT_ROWS, DEFAULT_THRESHOLD, MAX_BUCKETS, MAX_POOL,
+        MAX_ROWS, MAX_THRESHOLD, MIN_BUCKETS, MIN_HELD, MIN_POOL, MIN_THRESHOLD,
+    };
+}
+
+/// The limits of the `unlinked` view.
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+pub mod unlinked_limits {
+    pub use super::unlinked::{
+        DEFAULT_POOL, DEFAULT_THRESHOLD, DUPLICATE, MAX_DEGREE, MAX_HUBS, MAX_POOL, MAX_THRESHOLD,
+        MIN_POOL, MIN_THRESHOLD, NEAREST,
+    };
+}
+
+/// The limits of the `related` view.
+#[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
+pub mod related_limits {
+    pub use super::related::{MAX_DEGREE, MAX_ENTITIES, MAX_HUBS, MAX_VIA};
 }
 
 /// The limits of the `themes` view.

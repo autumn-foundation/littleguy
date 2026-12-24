@@ -62,7 +62,7 @@ fn read_error(error: &rusqlite::Error) -> AgentError {
 
 /// A connection to `db` that cannot write, which reports to the SQL
 /// profile (ADR sql-profiling).
-fn open(db: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open(db: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(db, flags)?;
     sql_profile::global().attach(&mut conn, DbName::Runtime)?;
@@ -228,10 +228,13 @@ impl StateReader {
 /// which cannot write. A commit of any other connection, such as the one
 /// of the runtime, changes the count. The idle tick reads it before and
 /// after a drive (ADR `a-quiet-tick-replays-nothing`).
+///
+/// The connection sits behind a lock, so a reader with a shared borrow of
+/// the daemon can count too (ADR `a-quiet-tick-reads-its-wake-once`).
 #[derive(Debug)]
 pub struct Commits {
     db: PathBuf,
-    conn: Option<Connection>,
+    conn: Mutex<Option<Connection>>,
 }
 
 impl Commits {
@@ -241,14 +244,14 @@ impl Commits {
     pub fn new(db: &Path) -> Self {
         Self {
             db: db.to_path_buf(),
-            conn: None,
+            conn: Mutex::new(None),
         }
     }
 
     /// Closes the connection of the counter, so that the runtime closes
     /// last and removes its WAL. The next count opens a new connection.
-    pub fn close(&mut self) {
-        self.conn = None;
+    pub fn close(&self) {
+        *self.conn.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// The commit count now. Two counts are equal when no other
@@ -258,19 +261,25 @@ impl Commits {
     ///
     /// Returns a `Tool` error when the file cannot be read. The next count
     /// opens a new connection.
-    pub fn count(&mut self) -> Result<i64, AgentError> {
-        if self.conn.is_none() {
-            self.conn = Some(open(&self.db).map_err(|e| read_error(&e))?);
+    pub fn count(&self) -> Result<i64, AgentError> {
+        let mut held = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            *held = Some(open(&self.db).map_err(|e| read_error(&e))?);
         }
-        let Some(conn) = &self.conn else {
+        let Some(conn) = held.as_ref() else {
             return Err(read_error(&rusqlite::Error::InvalidQuery));
         };
-        conn.pragma_query_value(None, "data_version", |row| row.get(0))
-            .map_err(|error| {
-                // A failed count starts over on a new connection.
-                self.conn = None;
-                read_error(&error)
-            })
+        // The statement is cached, so a count compiles none after the
+        // first. SQLite reads the version at each step, not at the compile.
+        let count = conn
+            .prepare_cached("PRAGMA data_version")
+            .and_then(|mut statement| statement.query_row([], |row| row.get(0)));
+        if count.is_err() {
+            // A failed count starts over on a new connection.
+            *held = None;
+        }
+        drop(held);
+        count.map_err(|error| read_error(&error))
     }
 }
 
@@ -368,7 +377,7 @@ mod tests {
     fn the_commit_count_moves_only_with_a_commit() {
         let dir = tempfile::tempdir().unwrap();
         let (db, conn) = database(dir.path());
-        let mut commits = Commits::new(&db);
+        let commits = Commits::new(&db);
         let first = commits.count().unwrap();
         assert_eq!(commits.count().unwrap(), first, "a read is no commit");
         // A write that changes no row commits nothing.
@@ -378,6 +387,16 @@ mod tests {
         let second = commits.count().unwrap();
         assert_ne!(second, first, "a commit of another connection moves it");
         assert_eq!(commits.count().unwrap(), second);
+        // The counter reuses its statement. Each later commit still moves
+        // the count, and each read between commits keeps it.
+        let mut last = second;
+        for n in 2..6 {
+            run(&conn, &format!("r{n}"), "RUNNING", n, None);
+            let now = commits.count().unwrap();
+            assert_ne!(now, last, "commit {n} moves the count");
+            assert_eq!(commits.count().unwrap(), now, "a read after commit {n}");
+            last = now;
+        }
     }
 
     #[test]

@@ -76,6 +76,19 @@ only a tick or a skill request does that otherwise, and `lg run` never
 ticks. It drives no run and fires no schedule. The roll to a new profile
 needs no step here: each message rolls the run itself.
 
+**The memory catches up once** (amended 2026-12-24, issue #507). A memory
+that moved from `memory.db` has no vectors and no entities, so `recall`
+and `explore` find nothing in it. The daemon of `lg serve` fills both in
+the background, and `lg run` started neither, so a memory that only
+`lg run` used stayed empty to each search. Now `lg run` links the entities
+and fills the vectors that wait, one pass each, before the op. It waits at
+most five seconds. A pass that needs longer, as with a slow remote
+embedder, goes on beside the op and stops with the daemon. Each batch that
+it wrote stays, and the next run on that `--db` goes on from there. On a
+fresh database nothing waits, so the pass calls no embedder. The fresh
+assistant of an editor runs the loop of `lg serve`, which has its own
+upkeep.
+
 **A section whose service `lg run` never starts is refused by name**, as a
 config section of a missing feature is (ADR 0026), rather than ignored:
 `[durability]`, `[hooks]`, `[chat_relay]`, `[[camel.route]]`, `[jobs]`,
@@ -182,13 +195,34 @@ assistant, because the ok flag of `lg chat` is too lax:
   before, a call that waits for an approval (the message names the call
   and says that `lg run` cannot approve it), an early stop such as
   `steps_exhausted` (the part of the answer still goes to stdout), and
-  `--timeout`.
+  `--timeout`. When the last turn asks for a tool, the part is the last text
+  that the model wrote beside a tool round that ran. The text of the turn
+  that met the cap stays out, because it can claim work that never ran. It
+  is in the trajectory.
 - `2`: the task could not start: a bad config, a refused section, a
-  missing key, a database that another daemon holds.
+  missing key, a task over the cap of one message, a database that
+  another daemon holds.
 - `129`, `130` or `143`: a signal stopped the task.
 
 An answer that cannot be written to stdout, such as on a full disk, is
 `1`, never a panic.
+
+**A task fits in one message** (amended 2026-12-24, issue #578). The
+engine caps the payload of a signal at 256 KiB of JSON, and the SQLite
+runtime has no setting for it. `lg run` checks the task before it opens
+the database, so a longer one exits with status 2 and the advice to put
+the long part in a file. The daemon puts lines over the task, such as the
+time. So a task just under the cap can still fail at the send, with the
+same words and status 1.
+
+**The words fit the caller** (amended 2026-12-24, issue #578). An op out
+of tool rounds tells a person in a chat "Ask me to go on". `lg run` names
+`--max-steps` instead, because its fresh database is gone at the end. On
+a `--db` that stays, it adds that a new task there can go on.
+
+**A cut op on a kept `--db` ends with the next task.** The op is durable,
+so the next task there finishes it first, and pays its time and tokens.
+That is the promise of the engine, so it stays, and the README says it.
 
 The answer goes to stdout and the log to stderr. The last line of stderr
 names the stop, the tool rounds, the tokens and the time. The rounds and
@@ -215,7 +249,8 @@ dropped) skips the export. Either way, no file is written, and stderr
 says why. A failed export does not change the exit status.
 
 **`lg run` never starts** a socket, the pages or the hooks, the ticker, a
-chat, a camel route, San Mateo, the config watcher, the memory upkeep, the
+chat, a camel route, San Mateo, the config watcher, the memory health
+samples, the
 council or a background job. The daemon goes before the process ends, and
 its runtime lock with it. The MCP servers of `[[mcp.server]]` start as in
 `lg serve`. A server that runs as a child dies before `lg` exits, on

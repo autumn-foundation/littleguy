@@ -32,6 +32,12 @@ could not find that out, and a pending wake across a restart had no test.
   holds no message text, so the tool carries no flow label.
 - **A test restarts the daemon while a wake waits.** The wake comes back at
   its booked time and fires once.
+- **A new daemon takes over an overdue wake** (issue #585). A wake that came
+  due while the daemon was down fires in the first drive, before the new
+  daemon arms one. So at its start the daemon reads the wake from the engine
+  timer into its plan. It then sees the tick end, marks a booked wake done
+  and writes the row. The wait for the tick counts from the start, not from
+  the due time.
 
 ## Consequences
 
@@ -39,3 +45,5 @@ could not find that out, and a pending wake across a restart had no test.
   running?" by itself.
 - The "seen" time is when the daemon noticed the end of the tick, at its
   next arm, which is within a second of the end on a running daemon.
+- A restart forgets the pass of a reflection, so the precheck skips its
+  tick. The log then has no row for it, because nothing ran.

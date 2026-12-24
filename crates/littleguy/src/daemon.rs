@@ -142,14 +142,12 @@ fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn A
 }
 
 /// `model` behind the skill lens, when the build has the `skill-catalog`
-/// feature and `[skills] catalog` is on (ADR `skills-behind-a-catalog`).
+/// feature (ADR `skills-behind-a-catalog`). With `[skills] catalog` off, no
+/// run offers `discover_skills`, so the lens hides no skill. It still says
+/// that the request wins over a skill.
 #[cfg(feature = "skill-catalog")]
 fn skilled(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    if config.skills.catalog_on() {
-        crate::skill_catalog::wrap(model, &config.skills.catalog_keep)
-    } else {
-        model
-    }
+    crate::skill_catalog::wrap(model, &config.skills.catalog_keep)
 }
 
 /// A build without the `skill-catalog` feature lists each skill.
@@ -167,7 +165,10 @@ fn skilled(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> 
 /// prompt, so a refine overlay cannot drop it (ADR 0066). The steady head
 /// and the lens sit inside the mask and the recap, so the mask reads the
 /// whole window and both see the real tool names (ADRs
-/// `the-window-moves-in-halves` and `tools-behind-a-catalog`). The skill
+/// `the-window-moves-in-halves` and `tools-behind-a-catalog`). The cap of
+/// the window sits between the mask and the steady head, so a smaller
+/// window binds the next call (ADR
+/// `a-smaller-window-binds-the-next-call`). The skill
 /// lens sits outside them all, so each wrapper and the provider see the
 /// same system prompt for each set of skills that are not core (ADR
 /// `skills-behind-a-catalog`).
@@ -188,15 +189,20 @@ fn stacked(
     skilled(
         recapped(
             masked(
-                steady(
-                    // The task skill filter reads the real tool names, so
-                    // it sits outside the lens that turns a catalog call
-                    // into `execute_tool`.
-                    task_skilled(lensed(
-                        ruled(crate::owner_profile::wrap(provider, &config.user)),
-                        tools,
-                    )),
-                    config,
+                // The cap sits outside the steady head, so that wrapper reads
+                // the window as the engine trims it.
+                crate::window_cap::wrap(
+                    steady(
+                        // The task skill filter reads the real tool names, so
+                        // it sits outside the lens that turns a catalog call
+                        // into `execute_tool`.
+                        task_skilled(lensed(
+                            ruled(crate::owner_profile::wrap(provider, &config.user)),
+                            tools,
+                        )),
+                        config,
+                    ),
+                    config.window,
                 ),
                 config,
                 cap,
@@ -457,12 +463,21 @@ pub fn routing(
 }
 
 /// Logs when `approver` is a user of a chat that is not in `services`.
-fn warn_unreachable(approver: Option<&SenderId>, services: &[Service]) {
-    let on = approver
-        .and_then(|sender| Service::split_sender(sender.as_str()))
-        .is_some_and(|(service, _)| services.contains(&service));
-    if approver.is_some() && !on {
+fn warn_unreachable(config: &Config, services: &[Service]) {
+    let off = |user: Option<&SenderId>| {
+        user.is_some_and(|user| {
+            !Service::split_sender(user.as_str())
+                .is_some_and(|(service, _)| services.contains(&service))
+        })
+    };
+    if off(config.approvals.approver.as_ref()) {
         tracing::warn!("approvals.approver is set, but its chat is off: decide with `lg approve`");
+    }
+    let beat = config.heartbeat.as_ref();
+    if off(beat.and_then(|beat| beat.deliver.chat())) {
+        tracing::warn!(
+            "heartbeat.deliver names a chat that is off: its news stays in the web chat"
+        );
     }
 }
 
@@ -496,9 +511,18 @@ fn notes_of(
     (held, notes)
 }
 
-/// The harness of the assistant. With `memory`, the assistant keeps notes
-/// and an episode log in that store. `db` is the database that the
-/// consolidation dispatcher reads. `delivery` keeps the engine notice of
+/// The databases that the harness of the assistant works on.
+#[derive(Debug, Clone)]
+pub struct Databases<'a> {
+    /// The stores of the memory, and the database that the consolidation
+    /// dispatcher reads. With none, the assistant keeps no notes.
+    pub memory: Option<(crate::memory::Stores, &'a Path)>,
+    /// The database of the runs, where an undo reads the history.
+    pub runtime: &'a Path,
+}
+
+/// The harness of the assistant. With the memory of `databases`, the
+/// assistant keeps notes and an episode log in that store. `delivery` keeps the engine notice of
 /// each call that waits, and with a brief it sends the answer of each
 /// heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
@@ -510,20 +534,21 @@ fn notes_of(
 /// The cap follows the window of the model in `models` when the config
 /// sets none (ADR `the-window-of-the-model-bounds-the-op`). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
-/// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
-/// each run that `holds` does not name as attended gets the tick rule (ADR
-/// `a-tick-writes-its-workspace`). A tick may also call each tool of
-/// `holds.tick_calls` up to its cap (ADR `a-tick-calls-named-tools`).
+/// a grant of `[permissions]`, a tick may act, and each run that `holds`
+/// does not name as attended gets the tick rule (ADR
+/// `one-permission-model`). A tool of `holds.tick_calls` runs on a tick up
+/// to its cap (ADR `a-tick-calls-named-tools`).
 #[must_use]
 pub fn harness(
     config: &Config,
     models: &crate::batch::Models,
-    memory: Option<(crate::memory::Stores, &Path)>,
+    databases: Databases<'_>,
     delivery: crate::notices::Notices,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
     holds: crate::guard::Holds,
 ) -> AgentHarness {
+    let Databases { memory, runtime } = databases;
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
         .system(config.system.as_str())
         .window(config.window)
@@ -584,16 +609,22 @@ pub fn harness(
         notes.clone(),
     ))
     .tool_output_limit(usize::MAX);
-    // The unattended calls run on the batch model, when the owner turned
-    // it on (ADR `unhurried-turns-go-by-batch`). It reads the profile of
-    // the owner too.
-    if let Some(batch) = &models.batch {
+    // The unattended calls run on the batch model or the tick model, when
+    // the owner turns one on (ADR `unhurried-turns-go-by-batch`, ADR
+    // `a-tick-runs-on-a-cheaper-model`). Each reads the profile of the
+    // owner too.
+    for (name, model) in models.named() {
         harness = harness.model_named(
-            crate::batch::BATCH_MODEL,
-            keyed(stack(Arc::clone(batch)), config, stores, notes),
+            name,
+            keyed(stack(Arc::clone(model)), config, stores, notes.clone()),
         );
     }
     let unattended = models.unattended();
+    // The tools whose table cell the waivers lower.
+    #[cfg(feature = "reversibility")]
+    let waived = reversibility::waived_tools(config, tools.all());
+    #[cfg(not(feature = "reversibility"))]
+    let waived = std::collections::BTreeSet::new();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -631,7 +662,8 @@ pub fn harness(
                 .with_preapproved(holds.preapproved),
         );
     }
-    let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);
+    let mut outer =
+        crate::guard::ReadOnlyRuns::new(policy, holds.runs.held).noting(holds.runs.watched);
     if let Some(colleague) = refusing {
         outer = outer.refusing_after(colleague);
     }
@@ -649,6 +681,64 @@ pub fn harness(
     if !delivery.is_empty() {
         harness = harness.delivery(Arc::new(delivery));
     }
+    opted_in(harness, profile, config, runtime, waived)
+}
+
+/// `harness` with the assistant of `profile`, in the reversibility mode of
+/// `config`.
+///
+/// Under `shadow`, the profile opts in and the ceiling of the worker allows
+/// it, so the engine records the class of each call and counts what
+/// `enforce` would do (ADR `write-reversibility-in-shadow`). Under
+/// `enforce`, the gate acts too (ADR `the-owner-undoes-a-step`). The
+/// harness then reads the history in `runtime` for an undo. In both modes
+/// the profile waives the cell of each tool of `waived`, so `shadow`
+/// counts the asks that `enforce` makes. With no section or `off`, the
+/// profile stays as it was, so an op records no new patch marker.
+#[cfg(feature = "reversibility")]
+fn opted_in(
+    harness: AgentHarness,
+    mut profile: AgentProfile,
+    config: &Config,
+    runtime: &Path,
+    waived: std::collections::BTreeSet<String>,
+) -> AgentHarness {
+    use autumn_harvest_agent::reversibility::RevMode;
+    use littleguy_core::ReversibilityMode;
+
+    let (mode, harness) = match reversibility::mode_of(config) {
+        ReversibilityMode::Off => return harness.agent(profile),
+        ReversibilityMode::Shadow => (RevMode::Shadow, harness),
+        ReversibilityMode::Enforce => {
+            let source = Arc::new(sqlite::Sources::open(runtime));
+            (RevMode::Enforce, harness.undo_source(source))
+        }
+    };
+    profile.waivers.extend(reversibility::waivers(waived));
+    match harness.clone().reversibility_ceiling(mode) {
+        Ok(raised) => {
+            profile.reversibility = Some(mode);
+            raised.agent(profile)
+        }
+        // The engine refuses only a mode of a newer release, never `Shadow`
+        // or `Enforce`. So this arm keeps the assistant as it was.
+        Err(error) => {
+            tracing::warn!(%error, "the engine refused the ceiling, so reversibility is off");
+            harness.agent(profile)
+        }
+    }
+}
+
+/// A build without reversibility adds the assistant as it is. A config
+/// with the section fails the start ([`crate::features::check`]).
+#[cfg(not(feature = "reversibility"))]
+fn opted_in(
+    harness: AgentHarness,
+    profile: AgentProfile,
+    _config: &Config,
+    _runtime: &Path,
+    _waived: std::collections::BTreeSet<String>,
+) -> AgentHarness {
     harness.agent(profile)
 }
 
@@ -686,6 +776,15 @@ fn tick_base(profile: AgentProfile, notes: bool, actions: bool) -> AgentProfile 
     beat.allow_memory_writes = notes;
     beat.allow_actions = actions;
     profile.heartbeat(beat)
+}
+
+/// The answer to a request that decides nothing yet: its text, or why it
+/// did not go through.
+fn noted(answer: Result<String, String>) -> Response {
+    match answer {
+        Ok(text) => Response::Noted { text },
+        Err(message) => Response::Error { message },
+    }
 }
 
 /// The most bytes of one workspace file that a request shows.
@@ -789,12 +888,16 @@ fn shown_text(data: &[u8]) -> Option<String> {
     std::str::from_utf8(data).ok().map(str::to_owned)
 }
 
+/// What a person in a chat can do about an op that used its tool rounds.
+/// `lg run` has no chat, so it puts its own words there (issue #578).
+pub const GO_ON: &str = ". Ask me to go on";
+
 /// Why an op stopped before its answer, in words for the owner.
 fn stopped_early(stop: autumn_harvest_agent::AgentStop) -> String {
     use autumn_harvest_agent::AgentStop;
     match stop {
         AgentStop::StepsExhausted => {
-            String::from("I used every tool round that one message gets. Ask me to go on")
+            format!("I used every tool round that one message gets{GO_ON}")
         }
         AgentStop::TokensExhausted | AgentStop::BudgetExceeded => {
             String::from("I ran out of my token budget")
@@ -899,6 +1002,59 @@ fn keep_research(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMess
     }
 }
 
+/// The part of an answer that an op wrote before a bound ended it, for
+/// `lg run` (issue #577). `before` and `after` are the states of the
+/// assistant around one message.
+///
+/// The engine gives such an op no answer when its last turn asks for a
+/// tool. So the part is the last text that the model wrote beside a tool
+/// round that ran. The turn that met the bound is not in the transcript:
+/// its text can claim work that never ran.
+///
+/// It is `None` unless that one op ran and did not fail. A failed op keeps
+/// the stop and the transcript of the op before it. After an interrupt or a
+/// full transcript, the last round is only in part done, so its text is no
+/// part of an answer either.
+pub fn part_of_answer(
+    before: Option<&autumn_harvest_agent::AgentState>,
+    after: &autumn_harvest_agent::AgentState,
+) -> Option<Response> {
+    use autumn_harvest_agent::{AgentStop, ChatRole};
+    let stop = after.last_stop.filter(|stop| {
+        matches!(
+            stop,
+            AgentStop::StepsExhausted
+                | AgentStop::TokensExhausted
+                | AgentStop::BudgetExceeded
+                | AgentStop::OutputCapped
+                | AgentStop::ReplyTooLarge
+                | AgentStop::LoopDetected
+        )
+    })?;
+    let ran_alone = before.map_or_else(
+        || after.segments == 1 && after.failures == 0,
+        |before| {
+            before.incarnation == after.incarnation
+                && after.segments == before.segments + 1
+                && after.failures == before.failures
+        },
+    );
+    if !ran_alone {
+        return None;
+    }
+    let start = after
+        .transcript
+        .iter()
+        .rposition(|message| message.role == ChatRole::User)?;
+    let text = after.transcript[start + 1..]
+        .iter()
+        .rev()
+        .filter(|message| message.role == ChatRole::Assistant)
+        .map(message_text)
+        .find(|text| !text.is_empty())?;
+    Some(answer_of(Some(stop), &text))
+}
+
 /// The answer to the person who asked `asked`, from the transcript: the
 /// last text of the assistant after the newest message with that text, and
 /// before the next message of anyone. A tick prompt is such a message, so a
@@ -934,6 +1090,11 @@ fn message_text(message: &autumn_harvest_agent::ChatMessage) -> String {
         .content
         .iter()
         .filter_map(|part| match part {
+            autumn_harvest_agent::ContentPart::Text(text)
+                if message.role == autumn_harvest_agent::ChatRole::Assistant =>
+            {
+                Some(text.trim())
+            }
             autumn_harvest_agent::ContentPart::Text(text) => {
                 Some(crate::clock::unstamped(text.trim()).trim())
             }
@@ -944,13 +1105,95 @@ fn message_text(message: &autumn_harvest_agent::ChatMessage) -> String {
         .join("\n\n")
 }
 
-/// What a tick that ran did: its tool calls and its answer.
+/// What the tick that just ended did: the newest run of `traces` that no
+/// person started. When it is the last segment, `state` holds its answer,
+/// also from a model that does not stream.
+#[cfg(feature = "self-debug")]
+fn tick_trace(
+    traces: &crate::trace::Traces,
+    state: Option<&autumn_harvest_agent::AgentState>,
+) -> Option<crate::trace::TickTrace> {
+    let mut trace = traces.take_unprompted()?;
+    let Some(state) = state else {
+        return Some(trace);
+    };
+    if state.segments > 0
+        && run_id(state, state.segments - 1) == trace.run_id
+        && let Some(answer) = state.last_answer.as_deref()
+    {
+        trace.answer = crate::trace::one_line(answer);
+    }
+    trace.refused = refused_in_tick(&state.transcript);
+    Some(trace)
+}
+
+/// The tools whose calls the harness refused in the newest tick of
+/// `transcript`, in order. A refused call never reaches its tool, so no
+/// trace holds it. The transcript holds both the call and the refusal.
+#[cfg(feature = "self-debug")]
+fn refused_in_tick(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<String> {
+    use autumn_harvest_agent::{ChatRole, ContentPart};
+    let asked = transcript.iter().rposition(|message| {
+        message.role == ChatRole::User && crate::wake::is_tick(&message_text(message))
+    });
+    let parts = asked.map_or(&[][..], |asked| &transcript[asked + 1..]);
+    let parts = parts
+        .iter()
+        .take_while(|message| message.role != ChatRole::User)
+        .flat_map(|message| &message.content);
+    // A provider can use a call id again in a later turn, so each result
+    // takes the newest call of its id.
+    let mut names = std::collections::HashMap::new();
+    let mut refused = Vec::new();
+    for part in parts {
+        match part {
+            ContentPart::ToolCall { id, name, .. } => {
+                names.insert(id.as_str(), name.as_str());
+            }
+            ContentPart::ToolResult {
+                tool_call_id,
+                content,
+            } if is_refusal(content) => {
+                if let Some(name) = names.get(tool_call_id.as_str()) {
+                    refused.push((*name).to_owned());
+                }
+            }
+            ContentPart::ToolResult { .. } | ContentPart::Text(_) => {}
+        }
+    }
+    refused
+}
+
+/// Whether `content` is the result of a call that did not run, because a
+/// policy or a reviewer refused it or no approval came. The engine gives
+/// the outcome as text only, so its fixed first words tell.
+#[cfg(feature = "self-debug")]
+fn is_refusal(content: &str) -> bool {
+    const REFUSALS: [&str; 3] = [
+        "denied by policy: ",
+        "denied: ",
+        "a reviewer rejected this call: ",
+    ];
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|result| {
+            let error = result.get("error")?.as_str()?;
+            Some(REFUSALS.iter().any(|refusal| error.starts_with(refusal)))
+        })
+        .unwrap_or(false)
+}
+
+/// What a tick that ran did: its tool calls, the calls that the harness
+/// refused, and its answer.
 #[cfg(feature = "self-debug")]
 fn ran_with(trace: &crate::trace::TickTrace) -> String {
-    let tools = if trace.tools.is_empty() {
-        String::from("no tool calls")
-    } else {
-        format!("called {}", trace.tools.join(", "))
+    let called = (!trace.tools.is_empty()).then(|| format!("called {}", trace.tools.join(", ")));
+    let refused =
+        (!trace.refused.is_empty()).then(|| format!("was refused {}", trace.refused.join(", ")));
+    let tools = match (called, refused) {
+        (Some(called), Some(refused)) => format!("{called}; {refused}"),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => String::from("no tool calls"),
     };
     let answer = if trace.answer.trim() == "HEARTBEAT_OK" {
         String::from("nothing to tell (HEARTBEAT_OK)")
@@ -962,25 +1205,82 @@ fn ran_with(trace: &crate::trace::TickTrace) -> String {
     format!("ran; {tools}; {answer}")
 }
 
+/// The no-change verdicts that the tick of `trace` kept and did not take
+/// back, in the words of its row (ADR `no-change-is-a-pass`).
+#[cfg(all(feature = "self-debug", feature = "projects"))]
+fn tick_concluded(
+    stores: &SqliteStores,
+    trace: Option<&crate::trace::TickTrace>,
+) -> Option<String> {
+    trace.and_then(|trace| match stores.verdicts_of_run(&trace.run_id) {
+        Ok(verdicts) => crate::projects::no_change::concluded(&verdicts),
+        Err(error) => {
+            tracing::warn!(%error, "the verdicts of a tick did not read");
+            None
+        }
+    })
+}
+
+/// A build with no projects keeps no verdicts.
+#[cfg(all(feature = "self-debug", not(feature = "projects")))]
+const fn tick_concluded(
+    _stores: &SqliteStores,
+    _trace: Option<&crate::trace::TickTrace>,
+) -> Option<String> {
+    None
+}
+
 /// How a tick went, in a few words. `skipped` is the verdict of the
 /// heartbeat precheck, `finished` counts the booked wakes it ended, and
 /// `trace` says what it did: its tool calls and its answer (ADR 0028).
+/// `concluded` names the no-change verdicts of the tick, as a success (ADR
+/// `no-change-is-a-pass`).
 #[cfg(feature = "self-debug")]
 fn tick_outcome(
     skipped: Option<bool>,
     finished: usize,
     trace: Option<&crate::trace::TickTrace>,
+    concluded: Option<&str>,
 ) -> String {
-    let ran = if skipped == Some(true) {
+    let mut ran = if skipped == Some(true) {
         String::from("skipped by the precheck: no goal due and no idea open; no model call")
     } else {
         trace.map_or_else(|| String::from("ran"), ran_with)
     };
+    if let Some(concluded) = concluded {
+        ran = format!("{ran}; {concluded}");
+    }
     match finished {
         0 => ran,
         1 => format!("{ran}; ended 1 booked wake"),
         n => format!("{ran}; ended {n} booked wakes"),
     }
+}
+
+/// Writes the row of the tick of `wake`, its due time and its kind, that
+/// the daemon saw end at `now`. [`tick_outcome`] names the other values.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot write.
+#[cfg(feature = "self-debug")]
+fn log_tick(
+    stores: &SqliteStores,
+    wake: (Timestamp, crate::wake::Kind),
+    now: Timestamp,
+    skipped: Option<bool>,
+    finished: usize,
+    trace: Option<&crate::trace::TickTrace>,
+) -> Result<()> {
+    let (due, kind) = wake;
+    let concluded = tick_concluded(stores, trace);
+    stores.record_tick(&littleguy_stores::tick_log::Tick {
+        kind: kind.label().to_owned(),
+        due_ms: due.as_millisecond(),
+        seen_ms: now.as_millisecond(),
+        outcome: tick_outcome(skipped, finished, trace, concluded.as_deref()),
+    })?;
+    Ok(())
 }
 
 /// The time of the first pending wake in `stores`.
@@ -1096,6 +1396,14 @@ pub struct Outgoing {
     pub message_id: String,
 }
 
+impl Outgoing {
+    /// The key of this reply on `service`. The same message that comes again
+    /// gives the same key.
+    fn key(&self, service: Service) -> String {
+        format!("reply:{service}:{}:{}", self.channel_id, self.message_id)
+    }
+}
+
 /// One cursor to read the missed history from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -1169,6 +1477,11 @@ pub struct Extras {
     /// The plan of the batch model of the unattended calls, when `[model]
     /// batch` turns it on (ADR `unhurried-turns-go-by-batch`).
     pub batch: Option<crate::batch::Plan>,
+    /// The cheaper model of the unattended calls, from `[model]
+    /// tick_name`. `None` takes the model of the assistant (ADR
+    /// `a-tick-runs-on-a-cheaper-model`).
+    #[cfg(feature = "tick-model")]
+    pub tick: Option<Arc<dyn AgentModel>>,
     /// The secrets by variable name: the sealed house keys, then the
     /// environment (ADR 0040).
     pub keys: Arc<crate::house_keys::HouseKeys>,
@@ -1215,12 +1528,13 @@ fn open_runtime(
         );
     }
     let runtime = runtime.unwrap_or_else(|| db.to_path_buf());
+    // Only the owner reads the turns, as on the socket.
     for file in [db, runtime.as_path()] {
         if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            crate::paths::private_folder(parent)?;
         }
     }
+    crate::paths::private_database(&runtime)?;
     // A durable runtime ships, so its replicator is its one checkpointer
     // (ADR 0053).
     let rt = if replicated {
@@ -1259,6 +1573,14 @@ pub struct Daemon {
     /// The skills folder at the last sync. `None` syncs at the next tick.
     #[cfg(feature = "skills")]
     skills_stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
+    /// The skills folder at the last note that it loads nothing, because
+    /// the config has no `[refine]` section.
+    #[cfg(feature = "skills")]
+    skills_unused: Vec<(std::path::PathBuf, std::time::SystemTime, u64)>,
+    /// Why the last sync did not reach the overlay, or `None`. The skills
+    /// listing shows it to the owner.
+    #[cfg(feature = "skills")]
+    skills_sync_failure: Option<String>,
     /// The link to the eval task of skill drafts (ADR
     /// `a-skill-proves-its-gain`). Only `lg serve` sets it.
     #[cfg(feature = "skills")]
@@ -1275,6 +1597,10 @@ pub struct Daemon {
     approver: Option<SenderId>,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
+    /// Where the assistant stood before the op of the last request that
+    /// waited. It tells the answer of that op from the answer of a tick or
+    /// of another person.
+    waited: Option<whose::Waited>,
     /// The words of the message whose op is in flight, for the reviewer of
     /// `approve = "auto"`. The state holds an op only once it ends.
     op_words: Option<String>,
@@ -1296,6 +1622,9 @@ pub struct Daemon {
     /// Whether the engine must read the profile of the assistant again
     /// before the next op (ADR 0035).
     reload_due: bool,
+    /// The config of the profile that the engine read last, when a reload
+    /// changed the config after that read.
+    profile_read: Option<Box<Config>>,
     /// The profile reloads that this daemon sent, for their idempotency
     /// keys.
     reloads: u64,
@@ -1321,9 +1650,16 @@ pub struct Daemon {
     /// The reader of the committed state of the assistant. It keeps what
     /// it read, so a read walks only the newer events.
     state_reader: Arc<littleguy_stores::runtime_state::StateReader>,
+    /// The reads of the past conversations and the ledger that the owner
+    /// starts. They keep one connection (ADR
+    /// `the-owner-reads-keep-a-connection`).
+    owner_reads: Arc<littleguy_stores::runtime_reads::RuntimeReads>,
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
+    /// The memory upkeep of `lg run`, which stops with the daemon.
+    #[cfg(feature = "aletheia")]
+    catch_up: Option<one_shot::CatchUp>,
     /// The commit count of the runtime database (ADR
     /// `a-quiet-tick-replays-nothing`).
     commits: littleguy_stores::runtime_state::Commits,
@@ -1333,12 +1669,20 @@ pub struct Daemon {
     /// The runs that the last idle check listed. No commit means no run
     /// started or ended, so the next check reuses them.
     listed: Option<Listed>,
+    /// The last wake read of the runtime, while no connection committed
+    /// since and it has not fallen due (ADR
+    /// `a-quiet-tick-reads-its-wake-once`). A lock holds it, so the view,
+    /// which has a shared borrow, keeps it too.
+    woke: std::sync::Mutex<Option<KeptWake>>,
     /// How many idle ticks drove the assistant. A test seam.
     #[cfg(test)]
     idle_drives: u64,
     /// How many idle checks listed the runs. A test seam.
     #[cfg(test)]
     idle_lists: u64,
+    /// How many times the daemon read the wake of the runtime. A test seam.
+    #[cfg(test)]
+    wake_reads: std::sync::atomic::AtomicU64,
 }
 
 /// The wall clock of the daemon. Tests set one clock for the daemon and its
@@ -1361,6 +1705,7 @@ impl std::fmt::Debug for Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.state_reader.close();
+        self.owner_reads.close();
         self.commits.close();
     }
 }
@@ -1421,10 +1766,16 @@ impl Daemon {
         extras: Extras,
     ) -> Result<Self> {
         let (runtime, mut rt) = open_runtime(db, extras.runtime.clone())?;
+        #[cfg(feature = "tick-model")]
+        let batching = crate::batch::Batching::new(extras.batch).with_tick(extras.tick);
+        #[cfg(not(feature = "tick-model"))]
+        let batching = crate::batch::Batching::new(extras.batch);
         let services = chat_services(discord, extras.slack);
         let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
         let mut kit = reload::Kit {
+            #[cfg(all(feature = "catalog", feature = "aletheia"))]
+            tool_mirror: crate::mirror::ToolMirror::default(),
             db: db.to_path_buf(),
             runtime,
             // A side model defaults to the model of the assistant.
@@ -1447,7 +1798,7 @@ impl Daemon {
             #[cfg(feature = "skills")]
             task_op: None,
             model,
-            batching: crate::batch::Batching::new(extras.batch),
+            batching,
             sandbox: extras.sandbox,
             toolchains: extras.toolchains,
             mcp: extras.mcp,
@@ -1466,6 +1817,8 @@ impl Daemon {
             projects_dir: crate::projects::Dir::default(),
             #[cfg(feature = "mutants")]
             projects: None,
+            #[cfg(feature = "project-sprite")]
+            sprite_projects: None,
             #[cfg(feature = "mutants")]
             mutants: crate::mutants::Link::default(),
             #[cfg(feature = "scripts")]
@@ -1495,7 +1848,7 @@ impl Daemon {
             folder: None,
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
-            brief_armed: Arc::default(),
+            armed_kind: Arc::default(),
             #[cfg(feature = "followups")]
             wake_links: crate::plans::WakeLinks::default(),
             #[cfg(feature = "heartbeat")]
@@ -1515,6 +1868,8 @@ impl Daemon {
             #[cfg(feature = "gate")]
             gate_waiting: None,
             untrusted: Arc::default(),
+            #[cfg(test)]
+            tools: Vec::new(),
             presence: crate::ticks::Presence::default(),
             #[cfg(feature = "self-debug")]
             boot: crate::config_view::Boot::this_process().clone(),
@@ -1531,6 +1886,9 @@ impl Daemon {
         // The runs live in the runtime file, which is the home file unless
         // a durable runtime lives apart.
         let commits = littleguy_stores::runtime_state::Commits::new(&kit.runtime);
+        let owner_reads = Arc::new(littleguy_stores::runtime_reads::RuntimeReads::new(
+            &kit.runtime,
+        ));
         Ok(Self {
             routing: routing(config, owner_uid, &store, &kit.services)?,
             rt,
@@ -1554,12 +1912,17 @@ impl Daemon {
             config_text: None,
             #[cfg(feature = "skills")]
             skills_stamp: None,
+            #[cfg(feature = "skills")]
+            skills_unused: Vec::new(),
+            #[cfg(feature = "skills")]
+            skills_sync_failure: None,
             chats,
             clock: Arc::new(Timestamp::now),
             approvals: built.approvals,
             approver: built.approver,
             waiting,
             op_words: None,
+            waited: None,
             held: VecDeque::new(),
             #[cfg(feature = "chat-relay")]
             relay_held: false,
@@ -1570,6 +1933,7 @@ impl Daemon {
             live,
             // A run from before this start holds an old profile.
             reload_due: true,
+            profile_read: None,
             reloads: 0,
             purged_at: None,
             held_expired_at: None,
@@ -1581,14 +1945,20 @@ impl Daemon {
             #[cfg(feature = "disk")]
             disk: None,
             state_reader: Arc::default(),
+            owner_reads,
             finish: one_shot::Finish::Ticker,
+            #[cfg(feature = "aletheia")]
+            catch_up: None,
             commits,
             quiet: None,
             listed: None,
+            woke: std::sync::Mutex::new(None),
             #[cfg(test)]
             idle_drives: 0,
             #[cfg(test)]
             idle_lists: 0,
+            #[cfg(test)]
+            wake_reads: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1639,7 +2009,8 @@ impl Daemon {
             stores: self.kit.stores.clone(),
             approvals: self.approvals.clone(),
             db: self.kit.db.clone(),
-            runtime: self.kit.runtime.clone(),
+            workspace_codecs: self.kit.keys.workspace_codecs(),
+            runtime: Arc::clone(&self.owner_reads),
             state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
             pairs: self.pairs(),
@@ -1647,6 +2018,8 @@ impl Daemon {
             refine: self.refine.clone(),
             #[cfg(feature = "skills")]
             skills_dir: self.skills_dir(),
+            #[cfg(feature = "skills")]
+            skills_sync_failure: self.skills_sync_failure.clone(),
             #[cfg(feature = "skills")]
             vet: Arc::clone(&self.kit.vet),
             #[cfg(feature = "oauth")]
@@ -1961,7 +2334,23 @@ impl Daemon {
                 self.decide_and_resume(id, crate::approvals::Choice::Deny(reason))
                     .await
             }
-            Request::Reload => self.reload_file().map(|merge| reload::reloaded(&merge)),
+            Request::Undo { id, call } => {
+                let by = self.kit.config.owner.to_string();
+                self.undo(id, &call, &by).map(noted)
+            }
+            Request::Reconcile { id, happened } => {
+                let by = self.kit.config.owner.to_string();
+                self.reconcile(id, happened, &by).map(noted)
+            }
+            #[cfg(feature = "reversibility")]
+            Request::ReversibilityClear { tool } => self.clear_demotion(&tool).await,
+            #[cfg(not(feature = "reversibility"))]
+            Request::ReversibilityClear { .. } => Ok(Response::Off {
+                message: crate::features::missing("reversibility", "reversibility"),
+            }),
+            Request::Reload => self
+                .reload_file()
+                .map(|merge| reload::reloaded(&merge, self.held_sections())),
             Request::UiLink => Ok(self.logins.as_ref().map_or_else(
                 || Response::Error {
                     message: String::from("the web pages do not serve in this daemon"),
@@ -1971,6 +2360,8 @@ impl Daemon {
                 },
             )),
             Request::History => self.history().await,
+            Request::EditorReplay { conversation } => self.editor_replay(conversation).await,
+            Request::Reversibility => self.reversibility().await,
             Request::Unread => self.unread().await,
             Request::MarkSeen { mark, shown } => self.mark_seen(&mark, shown).await,
             Request::Thread => self.thread().await,
@@ -1988,6 +2379,7 @@ impl Daemon {
             | Request::Rhythm { .. }
             | Request::BriefWait { .. }
             | Request::Shelf { .. }
+            | Request::Sources { .. }
             | Request::Spend { .. }
             | Request::Recall { .. }
             | Request::MemoryHealth
@@ -1997,7 +2389,8 @@ impl Daemon {
             | Request::DiskSweep { .. }
             | Request::Plans
             | Request::Conversations
-            | Request::Conversation { .. }) => {
+            | Request::Conversation { .. }
+            | Request::EditorThread { .. }) => {
                 self.view().answer(&request).await.unwrap_or_else(|| {
                     Ok(Response::Error {
                         message: String::from("this read cannot be answered"),
@@ -2032,6 +2425,7 @@ impl Daemon {
             | Request::DeclineSkill { .. }
             | Request::KeepSkillApart { .. }
             | Request::DeclineSkillMerge { .. }
+            | Request::ProposeMerge { .. }
             | Request::AddSkill { .. }
             | Request::RetireSkill { .. }
             | Request::VetKept { .. }
@@ -2039,6 +2433,16 @@ impl Daemon {
             | Request::SetMetaskill { .. }
             | Request::DecideMetaskillEdit { .. }
             | Request::CompareSkillModes) => Box::pin(self.skills_request(request)).await,
+            #[cfg(feature = "skills")]
+            request @ (Request::RunLessonEvals { .. }
+            | Request::LessonEvals { .. }
+            | Request::CancelLessonEvals { .. }) => self.lessons_request(request),
+            #[cfg(not(feature = "skills"))]
+            Request::RunLessonEvals { .. }
+            | Request::LessonEvals { .. }
+            | Request::CancelLessonEvals { .. } => Ok(Response::Error {
+                message: crate::features::missing("lesson evals", "skills"),
+            }),
             request @ (Request::MutantRuns { .. } | Request::OpenMutantBranch { .. }) => {
                 #[cfg(feature = "mutants")]
                 let response = self.mutants_request(request).await;
@@ -2147,9 +2551,11 @@ impl Daemon {
     ///
     /// The op takes the next run, unless a tick falls due before the op
     /// starts. Then the tick takes it. So with a wake due within
-    /// [`crate::ticks::DUE_MARGIN_MS`], there is no run to name, and this op
-    /// gets the tick rule. That errs the safe way. With no run yet, no tick
-    /// can come first, and the first run that asks is the run of the op.
+    /// [`crate::ticks::DUE_MARGIN_MS`], the run is not known. With no run
+    /// yet, it is not known either. In both cases the first attended run
+    /// that asks is the run of the op. The engine marks a tick as
+    /// unattended, so a tick that comes first does not take that place
+    /// (issue #370).
     fn attendance(
         &self,
         before: Option<&autumn_harvest_agent::AgentState>,
@@ -2163,8 +2569,7 @@ impl Daemon {
         };
         let now = (self.clock)().as_millisecond();
         if crate::ticks::wake_near(state, now) {
-            tracing::info!("a tick is due before this op, so the op gets the tick rule");
-            return Attendance::None;
+            return Attendance::First;
         }
         Attendance::Run(run_id(state, state.segments))
     }
@@ -2230,7 +2635,8 @@ impl Daemon {
             #[cfg(not(feature = "clock"))]
             let text = headed.as_str();
             let op = AgentOp::message_with_id(text, key);
-            let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))?;
+            let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))
+                .map_err(crate::message_cap::explain)?;
             Ok((mark, outcome.signal_delivered))
         });
         #[cfg(feature = "camel")]
@@ -2313,7 +2719,7 @@ impl Daemon {
             }
         };
         if let Some(approval) = self.waiting {
-            return Ok(Response::Busy { approval });
+            return Ok(self.busy_response(approval));
         }
         // A person wrote, so a new chain of wakes starts. The store keeps
         // the mark, so a restart does not lose it (#131).
@@ -2329,6 +2735,11 @@ impl Daemon {
         let started = (self.clock)();
         // A new profile reaches the run before this message.
         self.reload_profile().await?;
+        // `discover_skills` reads the skills folder, and `load_skill` reads
+        // the overlay. So the overlay takes a change of the folder before
+        // the op, or the op can find a skill that it cannot load.
+        #[cfg(feature = "skills")]
+        self.sync_skills().await;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
@@ -2358,10 +2769,9 @@ impl Daemon {
         self.write_always_block(inbound).await;
         // With no run yet, nothing can run before this op: the first run
         // that writes is its run. A wake that is near may take the run
-        // that the op expects, as it does for the tick rule below. Then
-        // no run is named, so no piece of a tick reaches the reader, and
-        // no tick reaches the files of an editor. The answer still comes
-        // whole at the end.
+        // that the op expects. Then no run is named, so no piece of a tick
+        // reaches the reader, and no tick reaches the files of an editor.
+        // The answer still comes whole at the end.
         match &before {
             Some(state) if crate::ticks::wake_near(state, (self.clock)().as_millisecond()) => {
                 tracing::info!("a wake is due before this op, so its pieces go to no reader");
@@ -2386,8 +2796,11 @@ impl Daemon {
         let (mark, run) = run?;
         self.op_words = Some(inbound.text.clone());
         let Some(run) = run else {
+            // The newest answer can be the answer to another person, so the
+            // words of this message find its own.
             return Ok(Response::Duplicate {
-                last_answer: before.and_then(|state| state.last_answer),
+                last_answer: before
+                    .and_then(|state| whose::again(&state.transcript, &inbound.text)),
             });
         };
         let requester = Service::from_name(inbound.channel.as_str())
@@ -2403,7 +2816,7 @@ impl Daemon {
             {
                 self.kit.gate_waiting = Some((routed, inbound.text.clone()));
             }
-            return Ok(Response::Waiting { approval });
+            return Ok(self.waiting_response(approval));
         }
         let state = self.op_state(&id).await?;
         #[cfg(feature = "gate")]
@@ -2423,9 +2836,7 @@ impl Daemon {
         // The state names the last op of the drive. When a tick ran after
         // this message, its answer, stop and failures are the tick's. Then
         // the answer of this message is in the transcript.
-        let alone = before.as_ref().map_or(state.segments == 1, |before| {
-            before.incarnation == state.incarnation && state.segments == before.segments + 1
-        });
+        let alone = whose::alone(before.as_ref().map(whose::Mark::of).as_ref(), &state);
         // The answer stands even when the ledger cannot be read. A tick
         // that ran after the op in the same drive counts in it too.
         let usage = usage::since(&self.rt, mark)
@@ -2480,23 +2891,33 @@ impl Daemon {
         if self.store.is_delivered(&channel, &sender, &message.id) {
             return Ok(None);
         }
-        // A request waits, so the message runs after the decision.
-        if self.waiting.is_some() {
-            let known = self.held.iter().any(|(held, m)| {
-                *held == service && m.id == message.id && m.channel_id == message.channel_id
-            });
-            if !known {
-                self.held.push_back((service, message.clone()));
-            }
-            return Ok(None);
-        }
         let inbound = Inbound {
             channel,
             sender: sender.clone(),
             message_id: chat_message_id(service, message)?,
             text: message.content.clone(),
         };
-        let response = self.handle(&inbound, &message.channel_id).await?;
+        let response = if self.waiting.is_some() {
+            // A request waits. Only a message for the assistant waits with
+            // it, and runs after the decision. A stranger gets the answer
+            // of the route at once, so a stranger never grows the held
+            // queue.
+            match route(&self.routing, &inbound) {
+                Route::Agent(_) => {
+                    let known = self.held.iter().any(|(held, m)| {
+                        *held == service && m.id == message.id && m.channel_id == message.channel_id
+                    });
+                    if !known {
+                        self.held.push_back((service, message.clone()));
+                    }
+                    return Ok(None);
+                }
+                Route::Pairing => self.issue_code(&inbound, &message.channel_id),
+                Route::Drop => return Ok(None),
+            }
+        } else {
+            self.handle(&inbound, &message.channel_id).await?
+        };
         let (text, track) = match response {
             Response::Reply { text, .. } => (text, true),
             // The op ran before, but its reply did not go out.
@@ -2506,7 +2927,7 @@ impl Daemon {
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
             Response::Pairing { code } => (pairing_text(code.as_deref()), false),
-            Response::Waiting { approval } => (self.waiting_text(approval), true),
+            Response::Waiting { approval, .. } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
         Ok(Some(Outgoing {
@@ -2594,6 +3015,60 @@ impl Daemon {
         }
     }
 
+    /// The turns that a reopened thread of an editor shows, read by the
+    /// loop when the snapshot cannot give the state.
+    #[cfg(feature = "acp-load")]
+    fn editor_replay(
+        &self,
+        conversation: Option<i64>,
+    ) -> impl Future<Output = Result<Response>> + Send + 'static {
+        // Read the kept ops before the state. Then the window is at least as
+        // new as each op.
+        let view = self.view();
+        let kept = replay::kept(&view.runtime, &view.assistant, conversation);
+        // The query starts now, so the future holds no borrow of the daemon.
+        let query = self.state();
+        async move { Ok(replay::answer(kept?, query.await?.as_ref())) }
+    }
+
+    /// The replay is off in a build without it.
+    #[cfg(not(feature = "acp-load"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with the replay reads the state of the daemon"
+    )]
+    fn editor_replay(&self, _conversation: Option<i64>) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Error {
+            message: crate::features::missing("reopening an editor thread", "acp-load"),
+        }))
+    }
+
+    /// The reversibility counters of the assistant, read by the loop when
+    /// the snapshot cannot give the state (ADR
+    /// `write-reversibility-in-shadow`).
+    #[cfg(feature = "reversibility")]
+    fn reversibility(&self) -> impl Future<Output = Result<Response>> + Send + 'static {
+        // The query starts now, so the future holds no borrow of the daemon.
+        let query = self.state();
+        let config = self.kit.config.clone();
+        async move {
+            let state = query.await?;
+            Ok(reversibility::answer(&config, state.as_ref()))
+        }
+    }
+
+    /// Reversibility is off in a build without it.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reversibility reads the state of the assistant"
+    )]
+    fn reversibility(&self) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("reversibility", "reversibility"),
+        }))
+    }
+
     /// How many turns that the assistant sent on its own came after the
     /// seen mark.
     ///
@@ -2678,15 +3153,13 @@ impl Daemon {
     /// resumed or scheduled run after a restart keeps the rules. The mark
     /// of outside text holds across a restart (ADR 0033), and so does the
     /// colleague mark (ADR `a-colleague-is-not-the-owner`). A restart
-    /// builds both clear, and the next op may come after a drive.
+    /// builds both clear, and the next op may come after a drive. The same
+    /// read tells the delivery which kind of wake the engine timer holds,
+    /// and gives the plan a wake that came due while the daemon was down.
     ///
     /// # Errors
     ///
     /// Returns an error when the runtime cannot read the state.
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the job loop future must be Send, and the daemon is not Sync"
-    )]
     pub(super) async fn know_marks(&mut self) -> Result<()> {
         let colleague = Arc::clone(self.kit.untrusted.colleague());
         // Each reset of the colleague mark resets the mark of outside text
@@ -2698,6 +3171,28 @@ impl Daemon {
         // transcript either, so the marks stay clear and unknown.
         match sqlite::state(&self.rt, self.routing.assistant()).await {
             Ok(state) => {
+                // A wake that came due while the daemon was down fires in
+                // the first drive, before this process arms one. So the
+                // delivery takes its kind from the timer of the engine, and
+                // the plan waits for its tick. Else the daemon never sees
+                // that the tick ran, and a booked wake runs again (issue
+                // #585).
+                if let Some(state) = &state
+                    && self.wake.as_ref().and_then(Wake::armed_at).is_none()
+                {
+                    self.kit
+                        .armed_kind
+                        .set(crate::wake::held_kind(&state.heartbeat));
+                    let now = (self.clock)();
+                    if let Some((kind, at)) =
+                        Wake::overdue(&state.heartbeat, state.next_heartbeat_ms, now)
+                    {
+                        let armed_kind = Arc::clone(&self.kit.armed_kind);
+                        self.wake
+                            .get_or_insert_with(|| Wake::idle(armed_kind))
+                            .take_over(kind, at, now, state.ticks, self.kit.config.tools.plans);
+                    }
+                }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
                 colleague.reset(transcript);
@@ -2711,7 +3206,7 @@ impl Daemon {
 
     async fn new_conversation(&mut self) -> Result<Response> {
         if let Some(approval) = self.waiting {
-            return Ok(Response::Busy { approval });
+            return Ok(self.busy_response(approval));
         }
         let id = self.assistant().clone();
         // A due tick runs before the clear, so its news is in the state.
@@ -2741,7 +3236,10 @@ impl Daemon {
     ) -> impl Future<Output = Result<autumn_harvest_agent::Workspace>> + Send + 'static {
         // The query starts now, so the future holds no borrow of the daemon.
         let query = self.state();
-        let store = crate::tools::workspace_store(crate::tools::workspace_for(&self.kit.db));
+        let store = crate::workspace_blobs::reader(
+            crate::tools::workspace_for(&self.kit.db),
+            self.kit.keys.workspace_codecs(),
+        );
         let scope = autumn_harvest_agent::WorkspaceMount::agent_scope(self.assistant().as_str());
         async move {
             let head = query.await?.and_then(|state| state.workspace);
@@ -2817,8 +3315,29 @@ impl Daemon {
         Response::Pairs { entries }
     }
 
+    /// Whether an answer may go to the chat `channel` of `service`. It may
+    /// not when each sender that the store knows there lost its access, as
+    /// after an unpair or a change of `allowed` (ADR
+    /// `an-answer-goes-to-its-asker`). The approver keeps its answers.
+    fn may_answer(&self, service: Service, channel: &str) -> bool {
+        let mut known = self
+            .store
+            .entries()
+            .filter(|entry| entry.channel.as_str() == service.name() && entry.reply_to == channel)
+            .peekable();
+        known.peek().is_none()
+            || known.any(|entry| {
+                self.approver.as_ref() == Some(&entry.sender)
+                    || self
+                        .routing
+                        .allowed(&entry.channel)
+                        .any(|sender| *sender == entry.sender)
+            })
+    }
+
     /// Takes a paired chat sender off its channel. A sender that the config
-    /// file allows stays allowed.
+    /// file allows stays allowed. The answer of a request that waits then
+    /// does not go to that sender.
     fn unpair(&mut self, sender: &str) -> Result<Response> {
         let Ok(sender) = SenderId::new(sender) else {
             return Ok(Response::Unpaired { removed: false });
@@ -2870,8 +3389,9 @@ impl Daemon {
             tracing::info!("no brief and no heartbeat: the engine timer stops");
             return self.apply_arm(&id, arm).await;
         };
-        // The state query replays the run, so it runs only after a wake.
-        let state = if wake.waits_for_tick(now) {
+        // The state query replays the run, so it runs only after a wake and
+        // before a first arm.
+        let state = if wake.needs_ticks(now) {
             sqlite::state(&self.rt, &id).await?
         } else {
             None
@@ -2927,24 +3447,17 @@ impl Daemon {
                 // With no heartbeat there is no precheck to skip a tick.
                 #[cfg(not(feature = "heartbeat"))]
                 let skipped = None;
-                // What the tick did: the newest run that no person started.
-                // When it is the last segment, the state holds its answer,
-                // also from a model that does not stream.
-                let trace = self.live.traces().take_unprompted().map(|mut trace| {
-                    let last = state.as_ref().filter(|state| {
-                        state.segments > 0 && run_id(state, state.segments - 1) == trace.run_id
-                    });
-                    if let Some(answer) = last.and_then(|state| state.last_answer.as_deref()) {
-                        trace.answer = crate::trace::one_line(answer);
-                    }
-                    trace
-                });
-                stores.record_tick(&littleguy_stores::tick_log::Tick {
-                    kind: kind.label().to_owned(),
-                    due_ms: due.as_millisecond(),
-                    seen_ms: now.as_millisecond(),
-                    outcome: tick_outcome(skipped, finished, trace.as_ref()),
-                })?;
+                let trace = tick_trace(self.live.traces(), state.as_ref());
+                // A restart forgets the pass of a reflection, so the precheck
+                // skips its tick. Only a trace says that the tick ran.
+                #[cfg(feature = "reflection")]
+                let lost =
+                    kind == crate::wake::Kind::Reflection && wake.taken_over() && trace.is_none();
+                #[cfg(not(feature = "reflection"))]
+                let lost = false;
+                if !lost {
+                    log_tick(stores, (due, kind), now, skipped, finished, trace.as_ref())?;
+                }
             }
             // Only the tick log reads the kind and the count.
             #[cfg(not(feature = "self-debug"))]
@@ -3043,9 +3556,9 @@ impl Daemon {
         if next.is_none() && self.wake.is_none() {
             return Ok(());
         }
-        let brief_armed = Arc::clone(&self.kit.brief_armed);
+        let armed_kind = Arc::clone(&self.kit.armed_kind);
         self.wake
-            .get_or_insert_with(|| Wake::idle(brief_armed))
+            .get_or_insert_with(|| Wake::idle(armed_kind))
             .set_followup(next, now);
         Ok(())
     }
@@ -3152,7 +3665,11 @@ impl Daemon {
         #[cfg(not(feature = "memory-cleanup"))]
         let room: Option<Room> = None;
         let reflection = if reflect {
-            crate::reflection::prompt_with(&passes, room.as_ref().map(|room| room.inside.as_str()))
+            crate::reflection::prompt_with(
+                &passes,
+                room.as_ref().map(|room| room.inside.as_str()),
+                self.kit.config.refine.is_some(),
+            )
         } else {
             None
         };
@@ -3184,9 +3701,9 @@ impl Daemon {
     /// Plans `planned` as the next wake.
     #[cfg(feature = "reflection")]
     fn plan(&mut self, planned: Planned) {
-        let brief_armed = Arc::clone(&self.kit.brief_armed);
+        let armed_kind = Arc::clone(&self.kit.armed_kind);
         self.wake
-            .get_or_insert_with(|| Wake::idle(brief_armed))
+            .get_or_insert_with(|| Wake::idle(armed_kind))
             .reflect_with(
                 &planned.pass,
                 &planned.prompt,
@@ -3352,9 +3869,30 @@ impl Daemon {
     /// failed read logs and gives none, so a hook still answers.
     #[must_use]
     pub fn next_wake_ms(&self) -> Option<i64> {
-        self.rt.next_wake_at().unwrap_or_else(|error| {
+        self.next_wake(self.commit_count()).unwrap_or_else(|error| {
             tracing::warn!(error = %error, "the next wake could not be read");
             None
+        })
+    }
+
+    /// The time of the next wake of the runtime, in epoch milliseconds.
+    /// `count` is the commit count that the caller read before this call.
+    /// With no commit since the kept read and no kept wake due, the kept
+    /// wake answers (ADR `a-quiet-tick-reads-its-wake-once`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime cannot read its wakes.
+    fn next_wake(&self, count: Option<i64>) -> autumn_harvest_sqlite::SqliteResult<Option<i64>> {
+        let mut kept = self
+            .woke
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        KeptWake::or_read(&mut kept, count, &self.clock, || {
+            #[cfg(test)]
+            self.wake_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.rt.next_wake_at()
         })
     }
 
@@ -3524,7 +4062,7 @@ impl Daemon {
             return Ok(Poll::Needed);
         }
         let now = (self.clock)().as_millisecond();
-        if self.rt.next_wake_at()?.is_some_and(|at| at <= now) {
+        if self.next_wake(count)?.is_some_and(|at| at <= now) {
             return Ok(Poll::Needed);
         }
         Ok(Poll::Idle(listed.run))
@@ -3578,12 +4116,19 @@ impl Daemon {
             return Ok(None);
         };
         let before = self.commit_count();
-        if let (Some(quiet), Some(before)) = (&self.quiet, before) {
+        if let (Some(quiet), Some(before)) = (&mut self.quiet, before) {
             let now = (self.clock)().as_millisecond();
-            let due = self
-                .rt
-                .next_wake_since(quiet.started)?
-                .is_some_and(|at| at <= now);
+            // The wake since the drive keeps as the wake of the check does
+            // (ADR `a-quiet-tick-reads-its-wake-once`).
+            let (rt, started) = (&self.rt, quiet.started);
+            #[cfg(test)]
+            let reads = &self.wake_reads;
+            let due = KeptWake::or_read(&mut quiet.woke, Some(before), &self.clock, || {
+                #[cfg(test)]
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                rt.next_wake_since(started)
+            })?
+            .is_some_and(|at| at <= now);
             if littleguy_core::quiet::reuses(quiet.exec == exec, quiet.count, before, due) {
                 return Ok(Some(quiet.wait.state()));
             }
@@ -3605,6 +4150,7 @@ impl Daemon {
                 count: after,
                 started,
                 wait,
+                woke: None,
             });
         }
         Ok(state)
@@ -3612,7 +4158,7 @@ impl Daemon {
 
     /// The commit count of the runtime database, or `None` when it cannot
     /// be read. A tick without a count drives.
-    fn commit_count(&mut self) -> Option<i64> {
+    fn commit_count(&self) -> Option<i64> {
         self.commits
             .count()
             .inspect_err(|error| tracing::debug!(%error, "the commit count failed"))
@@ -3742,6 +4288,58 @@ struct Quiet {
     started: i64,
     /// The wait that the drive ended in.
     wait: Wait,
+    /// The wake since the start of the drive, as the last quiet tick read
+    /// it (ADR `a-quiet-tick-reads-its-wake-once`).
+    woke: Option<KeptWake>,
+}
+
+/// A wake read of the runtime, kept with the commit count before it and
+/// the time after it (ADR `a-quiet-tick-reads-its-wake-once`).
+///
+/// With no commit, the database is the same. A later read then only drops
+/// a backoff that ended, so a wake that has not fallen due stays the
+/// wake. The kept wake answers until a commit, until it falls due, or
+/// until the clock goes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeptWake {
+    /// The commit count before the read.
+    count: i64,
+    /// The time after the read, in epoch milliseconds.
+    read: i64,
+    /// The wake that the read gave, or `None` for no wake.
+    wake: Option<i64>,
+}
+
+impl KeptWake {
+    /// The wake in `kept` when the tick may answer with it, or else the
+    /// wake that `read` gives, which `kept` then keeps. `count` is the
+    /// commit count that the caller read before this call. A count that
+    /// failed keeps nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `read`, and keeps nothing.
+    fn or_read<E>(
+        kept: &mut Option<Self>,
+        count: Option<i64>,
+        clock: &Clock,
+        read: impl FnOnce() -> Result<Option<i64>, E>,
+    ) -> Result<Option<i64>, E> {
+        let at = clock().as_millisecond();
+        if let Some(held) = *kept
+            && !littleguy_core::quiet::rereads(Some(held.count), count, held.read, held.wake, at)
+        {
+            return Ok(held.wake);
+        }
+        *kept = None;
+        let wake = read()?;
+        *kept = count.map(|count| Self {
+            count,
+            read: clock().as_millisecond(),
+            wake,
+        });
+        Ok(wake)
+    }
 }
 
 /// A wait that an idle tick may reuse: on a signal or on a timer.
@@ -3794,9 +4392,7 @@ async fn oauth_request(connections: Option<&Connections>, request: Request) -> R
         } => Response::Disconnected {
             removed: connections.disconnect(&integration, &connection).await?,
         },
-        _ => Response::Connections {
-            entries: connections.list().await?,
-        },
+        _ => crate::oauth::listing(Some(&connections.lister())).await?,
     })
 }
 
@@ -3820,8 +4416,7 @@ fn cli_inbound(uid: u32, message_id: String, text: String) -> Result<Inbound> {
 /// Returns an error when another daemon answers on `path`, or the bind fails.
 pub async fn bind(path: &Path) -> Result<UnixListener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        crate::paths::private_folder(parent)?;
     }
     if path.exists() {
         if UnixStream::connect(path).await.is_ok() {
@@ -4139,6 +4734,13 @@ impl Handle {
     pub fn with_reads(mut self, reads: Arc<Reads>) -> Self {
         self.reads = Some(reads);
         self
+    }
+
+    /// Why the memory is off although the config turns it on, for the alert
+    /// of the pages (ADR `a-memory-that-does-not-open`).
+    #[must_use]
+    pub fn memory_down(&self) -> Option<String> {
+        self.reads.as_ref()?.memory_down()
     }
 
     /// Streams chats with the readers of `live`.
@@ -4824,7 +5426,7 @@ pub enum ChatFailure {
 /// Runs one message and sends its reply, and says why when either step
 /// failed. The relay hook answers that error, so zerg tries the message
 /// again. The message id keys the op, so the retry runs nothing new and
-/// sends the last answer.
+/// sends the last answer, or the parts of it that did not go out.
 #[cfg_attr(
     not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
     expect(
@@ -4852,7 +5454,12 @@ async fn try_deliver(
         return Ok(());
     };
     if let Err(error) = chats
-        .send(service, &outgoing.channel_id, &outgoing.text)
+        .send_once(
+            &outgoing.key(service),
+            service,
+            &outgoing.channel_id,
+            &outgoing.text,
+        )
         .await
     {
         tracing::warn!(%error, %service, "a chat reply did not go out");
@@ -5293,6 +5900,8 @@ mod one_shot;
 #[cfg(feature = "skills")]
 mod task_skills;
 pub use reads::Reads;
+#[cfg(feature = "skills")]
+mod lessons;
 mod mutants;
 mod patches;
 #[cfg(feature = "plans")]
@@ -5305,6 +5914,8 @@ mod refine;
 mod reload;
 #[cfg(feature = "camel")]
 mod replies;
+#[cfg(feature = "reversibility")]
+mod reversibility;
 #[cfg(feature = "auto-approve")]
 mod review;
 #[cfg(feature = "rhythm")]
@@ -5315,11 +5926,16 @@ mod scripts;
 mod shelf;
 #[cfg(feature = "skills")]
 mod skills;
+#[cfg(feature = "sources")]
+mod sources;
 mod usage;
+mod whose;
 #[cfg(feature = "discord")]
 pub use discord::DiscordLink;
 #[cfg(feature = "chat-relay")]
 mod relay;
+#[cfg(feature = "acp-load")]
+mod replay;
 #[cfg(feature = "chat-relay")]
 pub use relay::{RelayAnswer, RelayInbox};
 #[cfg(feature = "slack")]
@@ -5391,13 +6007,17 @@ fn mark_seen(
 /// Keeps each unread news turn of `transcript` that no row holds yet, so
 /// the news outlives the window (ADR `news-outlives-the-window`). A
 /// failure only warns: the news still counts while it stays in the window.
+///
+/// The spine keys the settle. An op settles before and after its drive,
+/// and with no tick between, the second settle of one op and the first of
+/// the next see the same spine. Then the store skips the read of the rows
+/// (`docs/sql-profiles/kept-news-settle-once`).
 fn keep_news(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMessage]) {
     let Some(stores) = &kit.stores else {
         return;
     };
-    let spine = spine(transcript);
-    if let Err(error) = stores.settle_news(None, |mark, kept| {
-        crate::unread::kept::keep(&spine, mark, kept)
+    if let Err(error) = stores.settle_news_keyed(spine(transcript), |spine, mark, kept| {
+        crate::unread::kept::keep(spine, mark, kept)
     }) {
         tracing::warn!(%error, "the news did not keep");
     }
@@ -5456,6 +6076,103 @@ mod tests {
     use littleguy_models::OfflineModel;
 
     use super::*;
+
+    /// A tick that kept a no-change verdict says so in its row, as a
+    /// success (ADR `no-change-is-a-pass`).
+    #[cfg(feature = "self-debug")]
+    #[test]
+    fn a_tick_row_names_its_no_change_verdict() {
+        let trace = crate::trace::TickTrace {
+            run_id: String::from("r:s1"),
+            tools: vec![
+                String::from("read_issues"),
+                String::from("no_change_needed"),
+            ],
+            refused: Vec::new(),
+            answer: String::from("HEARTBEAT_OK"),
+        };
+        let concluded = "concluded: no change needed (already_fixed) for issue 12 in app";
+        assert_eq!(
+            tick_outcome(None, 0, Some(&trace), Some(concluded)),
+            "ran; called read_issues, no_change_needed; nothing to tell (HEARTBEAT_OK); \
+             concluded: no change needed (already_fixed) for issue 12 in app"
+        );
+        assert_eq!(
+            tick_outcome(None, 1, Some(&trace), None),
+            "ran; called read_issues, no_change_needed; nothing to tell (HEARTBEAT_OK); \
+             ended 1 booked wake"
+        );
+    }
+    /// The row of a tick names each call that the harness refused, and only
+    /// the calls of the newest tick (issue #535).
+    #[cfg(feature = "self-debug")]
+    #[test]
+    fn a_tick_row_names_its_refused_calls() {
+        use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart};
+        let said = |role, content| ChatMessage { role, content };
+        let text = |text: &str| ContentPart::Text(String::from(text));
+        let call = |id: &str, name: &str| ContentPart::ToolCall {
+            id: String::from(id),
+            name: String::from(name),
+            arguments: serde_json::json!({}),
+        };
+        let result = |id: &str, content: &str| ContentPart::ToolResult {
+            tool_call_id: String::from(id),
+            content: String::from(content),
+        };
+        let beat = format!("{}\nlook around", crate::wake::HEARTBEAT_MARK);
+        let denied = r#"{"error":"denied by policy: this run may only read data"}"#;
+        let transcript = vec![
+            said(ChatRole::User, vec![text(&beat)]),
+            said(ChatRole::Assistant, vec![call("c0", "older")]),
+            said(ChatRole::Tool, vec![result("c0", denied)]),
+            said(ChatRole::User, vec![text(&beat)]),
+            said(
+                ChatRole::Assistant,
+                vec![call("c1", "write_file"), call("c2", "now")],
+            ),
+            said(
+                ChatRole::Tool,
+                vec![result("c1", denied), result("c2", r#""12:00""#)],
+            ),
+            // A provider that gives the same id again names a new call.
+            said(
+                ChatRole::Assistant,
+                vec![call("c1", "mail_send"), call("c3", "fetch")],
+            ),
+            said(
+                ChatRole::Tool,
+                vec![
+                    result("c1", r#"{"error":"denied: no approval arrived within 9s"}"#),
+                    result("c3", r#"{"error":"the page was not found"}"#),
+                ],
+            ),
+            said(ChatRole::Assistant, vec![text("Done.")]),
+            said(ChatRole::User, vec![text("hi")]),
+            said(ChatRole::Assistant, vec![call("c4", "run_code")]),
+            said(ChatRole::Tool, vec![result("c4", denied)]),
+        ];
+        let refused = refused_in_tick(&transcript);
+        assert_eq!(refused, ["write_file", "mail_send"]);
+        assert!(refused_in_tick(&transcript[9..]).is_empty(), "no tick");
+        let mut trace = crate::trace::TickTrace {
+            run_id: String::from("r:s1"),
+            tools: vec![String::from("now"), String::from("fetch")],
+            refused,
+            answer: String::from("Done."),
+        };
+        assert_eq!(
+            ran_with(&trace),
+            "ran; called now, fetch; was refused write_file, mail_send; answered: Done."
+        );
+        trace.tools.clear();
+        assert_eq!(
+            ran_with(&trace),
+            "ran; was refused write_file, mail_send; answered: Done."
+        );
+        trace.refused.clear();
+        assert_eq!(ran_with(&trace), "ran; no tool calls; answered: Done.");
+    }
     use crate::protocol::MAX_REQUEST_BYTES;
 
     const UID: u32 = 1000;
@@ -5571,6 +6288,33 @@ mod tests {
         assert!(Path::new(&wal).exists(), "the runtime writes a WAL");
         drop(daemon);
         assert!(!Path::new(&wal).exists(), "the runtime closes last");
+    }
+
+    /// The owner reads keep a connection too, and it closes before the
+    /// runtime.
+    #[cfg(all(feature = "history", feature = "self-debug"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_daemon_leaves_no_wal_after_the_reads_of_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1", "hello")).await;
+        let view = daemon.view();
+        for _ in 0..2 {
+            let past = view.answer(&Request::Conversations).await;
+            assert!(
+                matches!(&past, Some(Ok(Response::Conversations { entries, .. })) if entries.len() == 1),
+                "{past:?}"
+            );
+            let spend = view.answer(&Request::Spend { since_ms: 0 }).await;
+            assert!(matches!(spend, Some(Ok(Response::Spend { .. }))));
+        }
+        let wal = dir.path().join("lg.db-wal");
+        assert!(wal.exists(), "the runtime writes a WAL");
+        // The view outlives the daemon, as a page in flight does.
+        drop(daemon);
+        assert!(!wal.exists(), "the runtime closes last");
+        drop(view);
     }
 
     /// Checks that the state an op reads is the state of the runtime query.
@@ -5734,8 +6478,8 @@ mod tests {
         let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
         let empty = daemon.handle_request(UID, Request::Conversations).await;
         assert!(
-            matches!(&empty, Response::Conversations { entries, keep_days: 30, partial: false } if entries.is_empty()),
-            "an empty history lists no conversation"
+            matches!(&empty, Response::Conversations { entries, keep_days: 30, partial: false, owner: Some(owner) } if entries.is_empty() && *owner == config().owner.as_str()),
+            "an empty history lists no conversation and names its owner"
         );
         daemon
             .handle_request(UID, request("cli-1-1", "hello"))
@@ -5948,6 +6692,16 @@ mod tests {
         let Response::Error { message } = daemon.handle_request(UID, Request::MemoryHealth).await
         else {
             panic!("the health says why the memory is off");
+        };
+        assert!(message.contains("a temporal rule was violated"));
+        let recall = Request::Recall {
+            query: "tea".into(),
+            what: None,
+            limit: None,
+            as_of: None,
+        };
+        let Response::Error { message } = daemon.handle_request(UID, recall).await else {
+            panic!("a recall says why the memory is off");
         };
         assert!(message.contains("a temporal rule was violated"));
         // No write went to memory.db in place of the store.
@@ -7426,7 +8180,7 @@ mod tests {
         request(
             key,
             &format!(
-                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]}}"#
+                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]}}"#
             ),
         )
     }
@@ -7447,9 +8201,21 @@ mod tests {
     async fn keep_ci_cluster(daemon: &mut Daemon) {
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         for (key, name, tools) in [
-            ("k1", "fix-ci", r#"["fetch", "grep", "write", "test"]"#),
-            ("k2", "mend-ci", r#"["fetch", "grep", "write", "lint"]"#),
-            ("k3", "heal-ci", r#"["fetch", "grep", "test", "lint"]"#),
+            (
+                "k1",
+                "fix-ci",
+                r#"["web_fetch", "list_files", "write_file", "read_file"]"#,
+            ),
+            (
+                "k2",
+                "mend-ci",
+                r#"["web_fetch", "list_files", "write_file", "list_plans"]"#,
+            ),
+            (
+                "k3",
+                "heal-ci",
+                r#"["web_fetch", "list_files", "read_file", "list_plans"]"#,
+            ),
             ("k4", "send-mail", r#"["send_mail"]"#),
         ] {
             let steps: Vec<String> = serde_json::from_str::<Vec<String>>(tools)
@@ -7510,9 +8276,157 @@ mod tests {
         request(
             key,
             &format!(
-                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
+                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
             ),
         )
+    }
+
+    /// The sources that the kept skill `name` merged, as the listing names
+    /// them: each name with its agent.
+    #[cfg(feature = "skills")]
+    async fn merged_from(daemon: &mut Daemon, name: &str) -> Vec<(String, Option<String>)> {
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        skills
+            .iter()
+            .find(|skill| skill.name == name)
+            .unwrap()
+            .merged_from
+            .iter()
+            .map(|source| (source.name.clone(), source.agent.clone()))
+            .collect()
+    }
+
+    /// A source of `propose_merge`, of the agent `agent`.
+    #[cfg(feature = "skills")]
+    fn outside_source(agent: &str, name: &str, here: bool) -> crate::protocol::OutsideSource {
+        crate::protocol::OutsideSource {
+            agent: agent.to_owned(),
+            name: name.to_owned(),
+            // A source here carries its text as the agent keeps it.
+            description: String::from(if here { "Fix it." } else { "Send a mail." }),
+            body: String::from(if here { "1. Do it." } else { "1. Send it." }),
+            record: serde_json::from_str(
+                r#"{"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}"#,
+            )
+            .unwrap(),
+            kept_mean: Some(700),
+            cases: vec![littleguy_core::skill_gate::EvalCase {
+                task: format!("Mail as {agent}."),
+                checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
+                    "sent",
+                ))],
+                differs: None,
+            }],
+            here,
+        }
+    }
+
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_merges_skills_across_agents_into_one_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let mail = skills
+            .iter()
+            .find(|skill| skill.name == "send-mail")
+            .unwrap();
+        assert_eq!(
+            mail.record.as_ref().map(|record| record.boundary.as_str()),
+            Some("b"),
+            "zerg reads the record of each kept skill"
+        );
+        let ask = Request::ProposeMerge {
+            key: String::from("cluster-1"),
+            sources: vec![
+                outside_source("ana", "send-mail", true),
+                outside_source("bo", "mail-out", false),
+            ],
+        };
+        let answer = daemon.handle_request(UID, ask.clone()).await;
+        let Response::Skills {
+            consolidation: Some(standing),
+            ..
+        } = answer
+        else {
+            panic!("the ask is not kept");
+        };
+        assert_eq!(standing.asks.len(), 1, "the answer names the open ask");
+        assert_eq!(standing.asks[0].sources, ["ana/send-mail", "bo/mail-out"]);
+        let refused = daemon
+            .handle_request(
+                UID,
+                Request::ProposeMerge {
+                    key: String::from("cluster-2"),
+                    sources: vec![outside_source("bo", "mail-out", false)],
+                },
+            )
+            .await;
+        assert!(matches!(refused, Response::Error { .. }), "one source");
+        daemon
+            .handle_request(
+                UID,
+                request(
+                    "om-1",
+                    r##"use propose_skill {"name": "mail", "description": "Send a mail.", "body": "# Mail\n\n## Send\n\nSend it.", "record": {"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}, "scope": "procedure", "null_hypothesis": "Two agents mail apart.", "evals": [{"task": "Mail it.", "checks": [{"contains": "sent"}], "differs": "It asks for one word."}], "merge": {"outside": 1, "sources": ["ana/send-mail", "bo/mail-out"], "sections": [{"heading": "Mail", "from": ["ana/send-mail"]}, {"heading": "Mail / Send", "from": ["ana/send-mail", "bo/mail-out"]}]}}"##,
+                ),
+            )
+            .await;
+        let found = consolidation_of(&mut daemon).await;
+        assert_eq!(found.merges.len(), 1, "the merge across agents waits");
+        assert_eq!(found.merges[0].outside, Some(1));
+        let rows: Vec<(Option<&str>, &str, Option<u32>)> = found.merges[0]
+            .rows
+            .iter()
+            .map(|row| (row.agent.as_deref(), row.boundary.as_str(), row.kept_mean))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (Some("ana"), "no spam", Some(700)),
+                (Some("bo"), "no spam", Some(700))
+            ]
+        );
+        daemon
+            .handle_request(
+                UID,
+                Request::AcceptSkill {
+                    draft: found.merges[0].draft,
+                    anyway: true,
+                    clear_flags: Vec::new(),
+                },
+            )
+            .await;
+        let shelf = crate::skills::load(&dir.path().join("skills")).unwrap();
+        let mut names: Vec<&str> = shelf.skills.iter().map(|s| s.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            ["fix-ci", "heal-ci", "mail", "mend-ci"],
+            "only the source here retires"
+        );
+        assert_eq!(
+            merged_from(&mut daemon, "mail").await,
+            [
+                (String::from("send-mail"), Some(String::from("ana"))),
+                (String::from("mail-out"), Some(String::from("bo")))
+            ],
+            "each source by its name on its agent"
+        );
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let state = stores.outside_merge(1).unwrap().unwrap().state;
+        assert_eq!(state, littleguy_stores::outside_merges::ACCEPTED);
+        // Issue 544: zerg sends the ask again after a lost answer.
+        let again = daemon.handle_request(UID, ask).await;
+        assert!(matches!(again, Response::Skills { .. }));
+        assert_eq!(stores.open_outside_merges().unwrap(), [], "no second ask");
     }
 
     #[cfg(feature = "skills")]
@@ -7544,6 +8458,77 @@ mod tests {
             panic!("no listing");
         };
         assert_eq!(listed, consolidation);
+    }
+
+    /// autumn-harvest issue #3163: a sync that fails shows in the skills
+    /// listing, not only in the log, and a later sync that works clears it.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_skill_sync_shows_in_the_listing_until_a_sync_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        let shelf = dir.path().join("skills");
+        let write = |name: &str| {
+            std::fs::create_dir_all(shelf.join(name)).unwrap();
+            let body = "Step.\n".repeat(5_000);
+            let text = crate::skills::render(name, "Sort the inbox.", &body, None);
+            std::fs::write(shelf.join(name).join("SKILL.md"), text).unwrap();
+        };
+        // Engine 0.12 refuses an overlay over 64 KiB, so the folder reads
+        // and the overlay put fails. Issue #3163 of autumn-harvest removes
+        // that cap, so the upgrade needs another refusal here.
+        for name in ["one", "two", "three"] {
+            write(name);
+        }
+        // The tick syncs, then the loop publishes the view of the reads.
+        daemon.sync_skills().await;
+        daemon.publish();
+        let Response::Skills { sync_failure, .. } =
+            daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let failure = sync_failure.expect("the listing shows the failure");
+        assert!(
+            failure.starts_with("the skills did not reach the assistant"),
+            "the failure names the sync"
+        );
+        // One skill alone fits, so the next sync works.
+        std::fs::remove_dir_all(shelf.join("two")).unwrap();
+        std::fs::remove_dir_all(shelf.join("three")).unwrap();
+        daemon.sync_skills().await;
+        daemon.publish();
+        let Response::Skills { sync_failure, .. } =
+            daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        assert!(sync_failure.is_none(), "a sync that works clears it");
+    }
+
+    /// Issue #261: a skill in the folder loaded nothing, and the log said
+    /// nothing.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_with_no_refine_section_is_noted_once_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()))
+            .with_skills_dir(shelf.clone());
+        assert_eq!(daemon.unused_skills(&shelf), None, "no folder, no note");
+        let write = |name: &str| {
+            std::fs::create_dir_all(shelf.join(name)).unwrap();
+            let text = crate::skills::render(name, "Sort the inbox.", "Step.", None);
+            std::fs::write(shelf.join(name).join("SKILL.md"), text).unwrap();
+        };
+        write("one");
+        let note = daemon.unused_skills(&shelf).expect("the note");
+        assert!(note.contains("[refine]"), "{note}");
+        assert_eq!(daemon.unused_skills(&shelf), None, "one note a change");
+        write("two");
+        daemon.sync_skills().await;
+        assert_eq!(daemon.skills_unused.len(), 2, "the sync takes the note");
+        assert_eq!(daemon.unused_skills(&shelf), None);
     }
 
     #[cfg(feature = "skills")]
@@ -7596,6 +8581,16 @@ mod tests {
         let mut names: Vec<&str> = shelf.skills.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         assert_eq!(names, ["ci-repair", "send-mail"]);
+        let here = |name: &str| (name.to_owned(), None);
+        assert_eq!(
+            merged_from(&mut daemon, "ci-repair").await,
+            [here("fix-ci"), here("heal-ci"), here("mend-ci")]
+        );
+        assert_eq!(
+            merged_from(&mut daemon, "send-mail").await,
+            [],
+            "not a merge"
+        );
         let retired = dir.path().join("skills").join(crate::skills::RETIRED);
         let notes = std::fs::read_dir(&retired)
             .unwrap()
@@ -7614,6 +8609,194 @@ mod tests {
             .collect();
         assert_eq!(records, ["ci-repair", "send-mail"]);
         assert_eq!(consolidation_of(&mut daemon).await.clusters, []);
+        // An add of the owner over the merge names no sources.
+        daemon
+            .handle_request(
+                UID,
+                Request::AddSkill {
+                    name: String::from("ci-repair"),
+                    description: String::from("Fix a red run."),
+                    body: String::from("1. Read the log."),
+                    replace: true,
+                },
+            )
+            .await;
+        assert_eq!(
+            merged_from(&mut daemon, "ci-repair").await,
+            [],
+            "the owner's text is not the merge"
+        );
+    }
+
+    /// A `record_skill` call for the kept skill `name` read as `text`,
+    /// whose one step calls `tool`.
+    #[cfg(feature = "skills")]
+    fn record_skill(key: &str, name: &str, text: &str, tool: &str) -> Request {
+        request(
+            key,
+            &format!(
+                r#"use record_skill {{"name": "{name}", "text": "{text}", "record": {{"trigger": "a mess", "steps": [{{"verb": "tidy", "tools": ["{tool}"]}}], "check": "tidy", "boundary": "no deletes"}}}}"#
+            ),
+        )
+    }
+
+    /// The text digest of the kept skill `name` in `dir`, as
+    /// `records_due` gives it.
+    #[cfg(feature = "skills")]
+    fn text_of(dir: &std::path::Path, name: &str) -> String {
+        crate::skills::load(&dir.join("skills"))
+            .unwrap()
+            .skills
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .map(|skill| crate::skill_evals::text_digest(&skill.description, &skill.body))
+            .unwrap()
+    }
+
+    /// The `records_due` of the assistant's listing.
+    #[cfg(feature = "skills")]
+    async fn records_due(daemon: &mut Daemon, key: &str) -> serde_json::Value {
+        let listed = daemon
+            .handle_request(UID, request(key, "use list_plans {}"))
+            .await;
+        let listing: serde_json::Value =
+            serde_json::from_str(reply_text(&listed).trim_start_matches("log: ")).unwrap();
+        listing["records_due"].clone()
+    }
+
+    /// ADR `skills-consolidate-before-accept`: a kept skill with no record
+    /// is listed until the assistant gives it one, and a kept record
+    /// stays.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_assistant_fills_the_record_of_a_skill_with_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let add = |body: &str, replace: bool| Request::AddSkill {
+            name: String::from("tidy"),
+            description: String::from("Tidy the workspace."),
+            body: body.to_owned(),
+            replace,
+        };
+        daemon
+            .handle_request(UID, add("1. Sort the files.", false))
+            .await;
+        assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
+        let read = text_of(dir.path(), "tidy");
+        assert_eq!(
+            records_due(&mut daemon, "l-1").await,
+            serde_json::json!([{"name": "tidy", "text": read}])
+        );
+        let unknown = daemon
+            .handle_request(UID, record_skill("r-0", "nope", &read, "list_files"))
+            .await;
+        assert!(reply_text(&unknown).contains("is not a kept skill"));
+        // The owner writes over the skill after the assistant read it, so
+        // the record of the old text is refused.
+        daemon
+            .handle_request(UID, add("1. Sort the files by date.", true))
+            .await;
+        let stale = daemon
+            .handle_request(UID, record_skill("r-s", "tidy", &read, "list_files"))
+            .await;
+        assert!(reply_text(&stale).contains("changed since records_due listed it"));
+        assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
+        let read = text_of(dir.path(), "tidy");
+        assert!(
+            reply_text(&stale).contains(&read),
+            "the refusal gives the new digest"
+        );
+        // A tool that does not exist lowers the overlap, so it is refused.
+        let mistyped = daemon
+            .handle_request(UID, record_skill("r-t", "tidy", &read, "list_file"))
+            .await;
+        let answer = reply_text(&mistyped);
+        assert!(answer.contains("step 1 of the record names `list_file`"));
+        assert!(answer.contains("Close names: `list_files`"));
+        assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
+        let recorded = daemon
+            .handle_request(UID, record_skill("r-1", "tidy", &read, "list_files"))
+            .await;
+        assert_eq!(reply_text(&recorded), r#"log: {"recorded":"tidy"}"#);
+        assert_eq!(
+            consolidation_of(&mut daemon).await.unrecorded,
+            Vec::<String>::new()
+        );
+        assert_eq!(records_due(&mut daemon, "l-2").await, serde_json::json!([]));
+        // The same record again answers as the first did: a restart may
+        // run the call again, with a tool of the record gone.
+        daemon.kit.skills_dir.set_tools(BTreeSet::new());
+        let again = daemon
+            .handle_request(UID, record_skill("r-2", "tidy", &read, "list_files"))
+            .await;
+        assert_eq!(reply_text(&again), r#"log: {"recorded":"tidy"}"#);
+        let fix = text_of(dir.path(), "fix-ci");
+        let other = daemon
+            .handle_request(UID, record_skill("r-3", "fix-ci", &fix, "plan"))
+            .await;
+        assert!(reply_text(&other).contains("has a record already"));
+        // A skill with a record is in no listing, so a changed text sends
+        // the assistant to no listing.
+        let changed = daemon
+            .handle_request(UID, record_skill("r-4", "fix-ci", "old", "list_files"))
+            .await;
+        assert!(reply_text(&changed).contains("has a record already"));
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let steps = |name: &str| -> Vec<String> {
+            skills
+                .iter()
+                .find(|skill| skill.name == name)
+                .and_then(|skill| skill.record.as_ref())
+                .map(|record| {
+                    record
+                        .steps
+                        .iter()
+                        .flat_map(|step| step.tools.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(steps("tidy"), ["list_files"]);
+        assert_eq!(
+            steps("fix-ci"),
+            ["web_fetch", "list_files", "write_file", "read_file"]
+        );
+    }
+
+    /// With the consolidation off, no record is read, so none is due.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_record_is_due_while_the_consolidation_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut off = config();
+        off.refine = Some(littleguy_core::RefineConfig::default());
+        off.skills.catalog = Some(false);
+        off.skills.consolidate.on = false;
+        let mut daemon = Daemon::open(
+            &dir.path().join("lg.db"),
+            &off,
+            Arc::new(MemoryModel::default()),
+            UID,
+            false,
+        )
+        .unwrap()
+        .with_skills_dir(dir.path().join("skills"));
+        daemon
+            .handle_request(
+                UID,
+                Request::AddSkill {
+                    name: String::from("tidy"),
+                    description: String::from("Tidy the workspace."),
+                    body: String::from("1. Sort the files."),
+                    replace: false,
+                },
+            )
+            .await;
+        assert_eq!(records_due(&mut daemon, "l-1").await, serde_json::json!([]));
     }
 
     #[cfg(feature = "skills")]
@@ -7726,6 +8909,24 @@ mod tests {
         );
     }
 
+    /// ADR `skills-consolidate-before-accept`: the overlap compares tool
+    /// names, so a draft whose record names an unknown tool is refused.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_whose_record_names_an_unknown_tool_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        daemon.tick().await.unwrap();
+        let Request::Chat { text, .. } = propose_ci("v-0", "fix-ci", "1. Fetch.") else {
+            panic!("a message");
+        };
+        let mistyped = daemon
+            .handle_request(UID, request("v-0", &text.replace("list_files", "grep")))
+            .await;
+        assert!(reply_text(&mistyped).contains("step 2 of the record names `grep`"));
+        assert_eq!(waiting_drafts(&mut daemon).await, []);
+    }
+
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_draft_that_does_what_a_kept_skill_does_revises_it() {
@@ -7738,7 +8939,7 @@ mod tests {
             .await;
         let drafts = waiting_drafts(&mut daemon).await;
         assert!(
-            drafts[0].record.contains("grep_files"),
+            drafts[0].record.contains("list_files"),
             "the record is kept"
         );
         assert_eq!(drafts[0].variant_of, "");
@@ -7948,9 +9149,21 @@ mod tests {
         /// The system prompt of the last call that offered tools: the
         /// memory snapshot that the assistant saw.
         seen: std::sync::Mutex<String>,
+        /// How many of the next chat calls fail as an overloaded provider.
+        fails: std::sync::atomic::AtomicU64,
     }
 
     impl MemoryModel {
+        /// Whether this call fails. Each call takes one failure.
+        fn overloaded(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            self.fails
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        }
+
         fn text(message: &autumn_harvest_agent::ChatMessage) -> String {
             message
                 .content
@@ -7992,6 +9205,7 @@ mod tests {
                 "job",
                 "jobs",
                 "task_skill",
+                "recorded",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",
@@ -8141,6 +9355,12 @@ mod tests {
             use std::sync::atomic::Ordering;
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                if !request.tools.is_empty() && self.overloaded() {
+                    return Err(autumn_harvest_agent::AgentError::new(
+                        autumn_harvest_agent::ErrorKind::Unavailable,
+                        "overloaded",
+                    ));
+                }
                 let content = Self::reply(request);
                 if request.tools.is_empty() {
                     self.passes.fetch_add(1, Ordering::SeqCst);
@@ -8186,6 +9406,76 @@ mod tests {
         };
         assert!(text.starts_with("Half done."));
         assert!(text.contains("I stopped early"));
+    }
+
+    /// The state after `segments` ops, the last one ended by `stop`. Its
+    /// transcript has an older op, then one that wrote `texts`.
+    fn stopped(
+        stop: autumn_harvest_agent::AgentStop,
+        segments: u64,
+        texts: &[&str],
+    ) -> autumn_harvest_agent::AgentState {
+        use autumn_harvest_agent::{ChatMessage, ChatRole};
+        let mut state = autumn_harvest_agent::AgentState::default();
+        state.last_stop = Some(stop);
+        state.segments = segments;
+        state.transcript = vec![
+            ChatMessage::text(ChatRole::User, "old"),
+            ChatMessage::text(ChatRole::Assistant, "Old text."),
+            ChatMessage::text(ChatRole::User, "go"),
+        ];
+        state.transcript.extend(
+            texts
+                .iter()
+                .map(|text| ChatMessage::text(ChatRole::Assistant, *text)),
+        );
+        state
+    }
+
+    #[test]
+    fn the_part_of_an_answer_is_the_last_text_of_a_bounded_op() {
+        use autumn_harvest_agent::AgentStop;
+        let after = stopped(AgentStop::StepsExhausted, 1, &["One.", "Two.", ""]);
+        let Some(Response::Reply { text, .. }) = part_of_answer(None, &after) else {
+            panic!("the op wrote text");
+        };
+        assert!(text.starts_with("Two."), "{text}");
+        assert!(text.contains("I stopped early"), "{text}");
+        // An op with no text of its own never takes the text of the op
+        // before it.
+        let silent = stopped(AgentStop::StepsExhausted, 1, &[""]);
+        assert_eq!(part_of_answer(None, &silent), None);
+    }
+
+    #[test]
+    fn a_half_done_round_and_an_answer_leave_no_part() {
+        use autumn_harvest_agent::AgentStop;
+        for stop in [
+            AgentStop::Completed,
+            AgentStop::Interrupted,
+            AgentStop::TranscriptFull,
+        ] {
+            assert_eq!(part_of_answer(None, &stopped(stop, 1, &["One."])), None);
+        }
+    }
+
+    #[test]
+    fn the_part_of_an_answer_needs_one_op_that_did_not_fail() {
+        use autumn_harvest_agent::AgentStop;
+        let before = stopped(AgentStop::Completed, 1, &[]);
+        let mut after = stopped(AgentStop::StepsExhausted, 2, &["One."]);
+        assert!(part_of_answer(Some(&before), &after).is_some());
+        // The first op of a new database is op 1, so another op ran too.
+        assert_eq!(part_of_answer(None, &after), None);
+        // A failed op leaves the stop and the text of the op before it.
+        after.failures = 1;
+        assert_eq!(part_of_answer(Some(&before), &after), None);
+        after.failures = 0;
+        // No op ran, or a tick ran beside the op.
+        for segments in [1, 3] {
+            after.segments = segments;
+            assert_eq!(part_of_answer(Some(&before), &after), None);
+        }
     }
 
     /// A model that asks for another tool call each time, so an op runs out
@@ -9646,6 +10936,145 @@ mod tests {
         }
     }
 
+    /// Issue #585: a wake that comes due while the daemon is down runs once
+    /// at the next start, and the tick log has its row.
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_booked_wake_that_came_due_while_the_daemon_was_down_runs_once() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        // The tool reads the wall clock, so the daemon clock starts there.
+        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
+        // No nightly pass: on the wall clock, one can fall in this test.
+        let mut quiet = config();
+        quiet.memory.enabled = false;
+        let open = |clock: &HandClock| {
+            let hand = clock.clone();
+            Daemon::open(
+                &db,
+                &quiet,
+                Arc::clone(&model) as Arc<dyn AgentModel>,
+                UID,
+                false,
+            )
+            .unwrap()
+            .with_clock(move || hand.now())
+        };
+        {
+            let mut daemon = open(&clock);
+            let book = r#"use wake {"action": "book", "in_minutes": 1, "about": "look once"}"#;
+            daemon.handle_request(UID, request("o-1", book)).await;
+            daemon.tick().await.unwrap();
+        }
+
+        // The wake passes while no daemon runs, by more than the grace time.
+        let start = clock.now() + jiff::SignedDuration::from_hours(8);
+        clock.set(&crate::stamp::rfc3339(start));
+        let before = model.calls.load(Ordering::SeqCst);
+        let mut daemon = open(&clock);
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let booked = stores.pending_wakes().unwrap();
+        assert_eq!(booked.len(), 1);
+        for seconds in [0, 1, 30, 61, 62, 130, 200] {
+            clock.set(&crate::stamp::rfc3339(
+                start + jiff::SignedDuration::from_secs(seconds),
+            ));
+            daemon.tick().await.unwrap();
+        }
+        assert_eq!(model.calls.load(Ordering::SeqCst), before + 1);
+        assert_eq!(stores.pending_wakes().unwrap(), []);
+
+        #[cfg(feature = "self-debug")]
+        {
+            let ticks = stores.recent_ticks(5).unwrap();
+            assert_eq!(ticks.len(), 1);
+            assert_eq!(ticks[0].kind, "follow-up");
+            assert!(trails(booked[0].at_ms, ticks[0].due_ms));
+            assert!(ticks[0].outcome.ends_with("; ended 1 booked wake"));
+        }
+    }
+
+    /// The owner turns `[tools] plans` off while the daemon is down. The
+    /// overdue tick then cannot read the booked wake, so the wake stays
+    /// until plans are on again.
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overdue_wake_stays_when_plans_went_off_while_the_daemon_was_down() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
+        let open = |config: &Config| {
+            let hand = clock.clone();
+            let model = Arc::clone(&model) as Arc<dyn AgentModel>;
+            Daemon::open(&db, config, model, UID, false)
+                .unwrap()
+                .with_clock(move || hand.now())
+        };
+        // The memory keeps the stores open with plans off.
+        let mut config = config();
+        {
+            let mut daemon = open(&config);
+            let book = r#"use wake {"action": "book", "in_minutes": 1, "about": "look once"}"#;
+            daemon.handle_request(UID, request("p-1", book)).await;
+            daemon.tick().await.unwrap();
+        }
+        config.tools.plans = false;
+        let start = clock.now() + jiff::SignedDuration::from_mins(5);
+        clock.set(&crate::stamp::rfc3339(start));
+        let before = model.calls.load(Ordering::SeqCst);
+        let mut daemon = open(&config);
+        for _ in 0..3 {
+            daemon.tick().await.unwrap();
+        }
+        assert!(model.calls.load(Ordering::SeqCst) > before, "the tick ran");
+        let stores = daemon.kit.stores().unwrap();
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+    }
+
+    /// Issue #585: the tick log has a brief and a heartbeat that came due
+    /// while the daemon was down.
+    #[cfg(all(
+        feature = "heartbeat",
+        feature = "self-debug",
+        any(feature = "discord", feature = "sandbox")
+    ))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tick_log_has_a_wake_that_came_due_while_the_daemon_was_down() {
+        for (config, label) in [
+            (brief_config("Morning.", None), "brief"),
+            (heartbeat_config(), "heartbeat"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("lg.db");
+            let clock = HandClock::at("2026-11-09T07:00:00Z");
+            let open = || {
+                let hand = clock.clone();
+                let model = Arc::new(MemoryModel::default()) as Arc<dyn AgentModel>;
+                Daemon::open(&db, &config, model, UID, false)
+                    .unwrap()
+                    .with_clock(move || hand.now())
+            };
+            open().tick().await.unwrap();
+            clock.set("2026-11-09T08:05:00Z");
+            let mut daemon = open();
+            for _ in 0..3 {
+                daemon.tick().await.unwrap();
+            }
+            let stores = daemon.kit.stores().unwrap();
+            let ticks = stores.recent_ticks(5).unwrap();
+            assert_eq!(ticks.len(), 1, "{label}: {ticks:?}");
+            assert_eq!(ticks[0].kind, label);
+            let due = utc("2026-11-09T08:00:00Z").as_millisecond();
+            assert!(trails(due, ticks[0].due_ms), "{label}: {ticks:?}");
+        }
+    }
+
     /// A model that moves the hand clock once, during the next call it
     /// gets, so a timer comes due in the middle of an op.
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
@@ -9828,7 +11257,12 @@ mod tests {
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
         // The model hears that the write did not happen, not a byte count.
-        // The policy refuses before the tool runs, so no call is traced.
+        // The policy refuses before the tool runs, so the row names the
+        // refused call and not a call that ran (issue #535).
+        assert!(
+            outcome.starts_with("ran; was refused write_file; answered: "),
+            "{outcome}"
+        );
         assert!(outcome.contains("may only read data"), "{outcome}");
         assert!(!outcome.contains("noted"), "{outcome}");
         let Response::Workspace { files } = daemon.handle_request(UID, Request::Workspace).await
@@ -10058,6 +11492,33 @@ mod tests {
         assert_eq!(model.calls.load(Ordering::SeqCst), 3);
     }
 
+    /// The engine timer fires in the first drive of the new process, before
+    /// the daemon arms a wake.
+    #[cfg(feature = "discord")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_brief_that_came_due_while_the_daemon_was_down_reaches_the_owner() {
+        use littleguy_channels::testing::FakeDiscord;
+
+        let fake = FakeDiscord::start().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at("2026-11-09T07:00:00Z");
+        let config = brief_config("Morning.", Some("discord:555"));
+        {
+            let mut daemon = brief_daemon(&db, &config, &model, &clock, &fake);
+            daemon.tick().await.unwrap();
+        }
+        clock.set("2026-11-09T08:05:00Z");
+        let mut daemon = brief_daemon(&db, &config, &model, &clock, &fake);
+        tick_until(&mut daemon, || !fake.sent().is_empty()).await;
+        for _ in 0..3 {
+            daemon.tick().await.unwrap();
+        }
+        let sent: Vec<String> = fake.sent().into_iter().map(|sent| sent.content).collect();
+        assert_eq!(sent, ["ok: Morning."]);
+    }
+
     #[cfg(all(feature = "discord", feature = "slack"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_brief_to_a_slack_user_goes_to_slack() {
@@ -10203,6 +11664,84 @@ mod tests {
         assert_eq!(reply_text(&shown).len(), long.len(), "the read is whole");
     }
 
+    /// Whether each snapshot of the workspace beside `db` is a codec
+    /// envelope. The workspace must have one or more.
+    #[cfg(feature = "sealed-keys")]
+    fn all_snapshots_encrypted(db: &Path) -> bool {
+        let files: Vec<_> = std::fs::read_dir(crate::tools::workspace_for(db))
+            .unwrap()
+            .flat_map(|scope| std::fs::read_dir(scope.unwrap().path()).unwrap())
+            .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+            .collect();
+        assert_ne!(files.len(), 0, "the workspace has a snapshot");
+        files.iter().all(|bytes| {
+            serde_json::from_slice(bytes)
+                .is_ok_and(|value| autumn_harvest::payload_codec::is_codec_envelope(&value))
+        })
+    }
+
+    /// A workspace from before the key loads, and one read encrypts it. A
+    /// rotation of the ring keeps it (ADR
+    /// `the-workspace-is-encrypted-at-rest`).
+    #[cfg(feature = "sealed-keys")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plain_workspace_is_encrypted_after_a_read_and_survives_a_rotation() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let key = |byte: u8| base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+        let open = |vars: Vec<(&'static str, String)>| {
+            let env: crate::house_keys::Env = Arc::new(move |name: &str| {
+                let found = vars.iter().find(|(var, _)| *var == name);
+                found.map(|(_, value)| value.clone())
+            });
+            let extras = Extras {
+                keys: Arc::new(crate::house_keys::HouseKeys::open(&db, &env).unwrap()),
+                ..Extras::default()
+            };
+            let model = Arc::new(MemoryModel::default());
+            Daemon::open_with(&db, &config(), model, UID, false, extras).unwrap()
+        };
+        let listed = |response: &Response| matches!(response, Response::Workspace { files } if files.len() == 1);
+
+        let mut daemon = open(Vec::new());
+        daemon
+            .handle_request(UID, request("w-1", "save notes/tea.md green tea"))
+            .await;
+        assert!(!all_snapshots_encrypted(&db));
+        drop(daemon);
+
+        let mut daemon = open(vec![(crate::house_keys::KEY_VAR, key(1))]);
+        assert!(listed(
+            &daemon.handle_request(UID, Request::Workspace).await
+        ));
+        assert!(!all_snapshots_encrypted(&db), "a page writes nothing");
+        let shown = daemon
+            .handle_request(UID, request("w-2", "show notes/tea.md"))
+            .await;
+        assert_eq!(reply_text(&shown), "green tea");
+        assert!(all_snapshots_encrypted(&db));
+        drop(daemon);
+
+        let mut daemon = open(vec![
+            (crate::house_keys::KEY_VAR, key(2)),
+            (crate::house_keys::KEY_ID_VAR, String::from("k2")),
+            (crate::house_keys::RETIRED_VAR, format!("k1={}", key(1))),
+        ]);
+        assert!(listed(
+            &daemon.handle_request(UID, Request::Workspace).await
+        ));
+        let saved = daemon
+            .handle_request(UID, request("w-3", "save notes/tea.md black tea"))
+            .await;
+        assert_eq!(reply_text(&saved), "noted");
+        assert!(all_snapshots_encrypted(&db));
+        let shown = daemon
+            .handle_request(UID, request("w-4", "show notes/tea.md"))
+            .await;
+        assert_eq!(reply_text(&shown), "black tea");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_owner_reads_the_workspace_and_no_one_else() {
         use crate::protocol::WorkspaceEntry;
@@ -10342,6 +11881,36 @@ mod tests {
         );
     }
 
+    /// Issue 591: the client takes the start of the window before the daemon
+    /// takes its own time, so an equal window looked longer.
+    #[cfg(feature = "self-debug")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spend_window_equal_to_the_kept_days_is_not_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let config = config();
+        let mut daemon = Daemon::open(&db, &config, Arc::new(PricedModel), UID, false).unwrap();
+        daemon.handle_request(UID, request("w-1", "hello")).await;
+        let day_ms = 24 * 60 * 60 * 1000;
+        let keep_days = i64::from(config.runs.keep_days);
+        // The request took 5 seconds to arrive.
+        let asked_ms = Timestamp::now().as_millisecond() - 5_000;
+        for (days, expected) in [
+            (keep_days - 1, false),
+            (keep_days, false),
+            (keep_days + 1, true),
+        ] {
+            let since_ms = asked_ms - days * day_ms;
+            let Response::Spend { partial, .. } = daemon
+                .handle_request(UID, Request::Spend { since_ms })
+                .await
+            else {
+                panic!("no spend");
+            };
+            assert_eq!(partial, expected, "{days} days");
+        }
+    }
+
     #[cfg(feature = "self-debug")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_owner_reads_the_spend_of_each_model_and_no_one_else() {
@@ -10354,6 +11923,7 @@ mod tests {
             Response::Spend {
                 since_ms: 0,
                 models: Vec::new(),
+                partial: true,
             }
         );
         daemon.handle_request(UID, request("s-1", "hello")).await;
@@ -10377,6 +11947,7 @@ mod tests {
             Response::Spend {
                 since_ms: later,
                 models: Vec::new(),
+                partial: false,
             }
         );
         assert!(matches!(
@@ -10434,6 +12005,27 @@ mod tests {
         );
         assert!(matches!(
             daemon.handle_request(UID + 1, shelf).await,
+            Response::Error { message } if message == "only the owner of the daemon may do that"
+        ));
+    }
+
+    #[cfg(feature = "sources")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_reads_the_sources_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1-1", "tea")).await;
+        let sources = Request::Sources { days: Some(7) };
+        assert!(matches!(
+            daemon.handle_request(UID, sources.clone()).await,
+            Response::Sources {
+                days: 7,
+                partial: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            daemon.handle_request(UID + 1, sources).await,
             Response::Error { message } if message == "only the owner of the daemon may do that"
         ));
     }
@@ -10609,6 +12201,25 @@ mod tests {
             calls >= 4,
             "each model turn so far is in the ledger: {usage}"
         );
+
+        // A placeholder of the mask, copied into a call, never runs (issue
+        // #261).
+        #[cfg(feature = "masking")]
+        {
+            let copied = daemon
+                .handle_request(
+                    UID,
+                    request(
+                        "r-3b",
+                        r#"use run_log {"view": "[littleguy hid this text from an earlier call to save room: 3000 characters. The call had the full text.]"}"#,
+                    ),
+                )
+                .await;
+            assert!(
+                reply_text(&copied).contains("Give the full text"),
+                "the tool refuses the copy"
+            );
+        }
 
         let failed = daemon
             .handle_request(UID, request("r-4", r#"use run_log {"view": "failures"}"#))
@@ -11005,7 +12616,7 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -11263,7 +12874,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["web_fetch"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]{extra}}}"#
                 ),
             )
         };
@@ -11357,6 +12968,17 @@ mod tests {
             )
             .await;
         assert_eq!(reply_text(&loaded), "got: Do it well.");
+
+        // Issue #274: a message reads the folder first, so a skill that
+        // `discover_skills` shows loads with no tick between.
+        write("plan-a-trip", "Plan a trip by train.");
+        let at_once = daemon
+            .handle_request(
+                UID,
+                request("s-5", "use load_skill {\"name\": \"plan-a-trip\"}"),
+            )
+            .await;
+        assert_eq!(reply_text(&at_once), "got: Do it well.");
     }
 
     /// The gate names the skill that fits the message under the clock line,
@@ -11522,7 +13144,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -11604,7 +13226,7 @@ mod tests {
                 UID,
                 request(
                     "s-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -11707,7 +13329,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -12034,6 +13656,10 @@ mod tests {
     mod flow;
     #[cfg(feature = "google")]
     mod google;
+    #[cfg(all(feature = "api", feature = "google", feature = "heartbeat"))]
+    mod grants;
+    #[cfg(all(feature = "heartbeat-chat", feature = "discord"))]
+    mod heartbeat_chat;
     #[cfg(feature = "held-memory")]
     mod held;
     #[cfg(any(feature = "discord", feature = "sandbox"))]
@@ -12045,12 +13671,20 @@ mod tests {
     #[cfg(feature = "mutants")]
     mod mutants;
     mod one_shot;
+    #[cfg(feature = "openai")]
+    mod openrouter;
     #[cfg(feature = "patches")]
     mod patches;
+    mod private_files;
     #[cfg(feature = "camel")]
     mod replies;
+    mod reruns;
     #[cfg(feature = "research")]
     mod research;
+    #[cfg(feature = "reversibility")]
+    mod reversibility;
+    #[cfg(feature = "discord")]
+    mod right_person;
     #[cfg(feature = "camel-san-mateo")]
     mod routes;
     #[cfg(feature = "sandbox")]
@@ -12062,6 +13696,15 @@ mod tests {
     mod stack;
     #[cfg(feature = "skills")]
     mod task_skills;
+    #[cfg(all(
+        feature = "tick-model",
+        feature = "heartbeat",
+        any(feature = "discord", feature = "sandbox")
+    ))]
+    mod tick_model;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
+    #[cfg(all(feature = "reversibility", feature = "notes"))]
+    mod undo;
+    mod window;
 }

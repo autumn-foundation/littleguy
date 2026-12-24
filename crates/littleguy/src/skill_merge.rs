@@ -24,7 +24,7 @@ use littleguy_core::config::SkillConsolidateConfig;
 use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::skill_drafts::SkillDraft;
-use littleguy_stores::skill_evals::Arm;
+use littleguy_stores::skill_evals::{Arm, EvalRun, Trial};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{MergeRow, MergeState, PendingMerge, SkillConsolidation};
@@ -38,7 +38,7 @@ pub const MAX_MERGE_CASES: usize = 15;
 const FAILED_SHOWN: i64 = 5;
 
 /// The sources of a merge draft and its evidence, as the draft keeps them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeOf {
     /// The digest of the cluster of the sources when the draft was written.
     pub cluster: String,
@@ -49,16 +49,55 @@ pub struct MergeOf {
     pub case_sources: Vec<Option<usize>>,
     /// The sections of the merged text and the sources that each replaces.
     pub sections: Vec<MergeSection>,
+    /// The ask of the owner, for a merge across agents. Its sources are
+    /// named `agent/name`, and only those of this agent retire here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside: Option<i64>,
+}
+
+impl MergeOf {
+    /// The kept skills of this agent that the merge retires: every source
+    /// of a merge here, and the sources of this agent of a merge across
+    /// agents.
+    #[must_use]
+    pub fn local(&self) -> Vec<&str> {
+        self.sources
+            .iter()
+            .filter_map(|source| match self.outside {
+                None => Some(source.name.as_str()),
+                Some(_) => source.here.as_deref(),
+            })
+            .collect()
+    }
 }
 
 /// One kept skill that a merge absorbs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeSource {
     /// Its name.
     pub name: String,
     /// The mean of its own kept run, the floor of its cases. `None` when
     /// it has no measured run, so its cases have no floor.
     pub kept_mean: Option<u32>,
+    /// The agent that keeps it, for a merge across agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Its name here, when a merge across agents absorbs a kept skill of
+    /// this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub here: Option<String>,
+    /// When it applies, for a source of another agent, which has no
+    /// record here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub trigger: String,
+    /// When not to use it, for a source of another agent.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub boundary: String,
+    /// The text digest of a source of this agent in a merge across agents,
+    /// as the ask sent it. An accept checks it, so a revision of the source
+    /// after the ask stops the merge.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
 }
 
 /// One section of a merged text.
@@ -79,6 +118,10 @@ pub struct MergeAsk {
     pub sources: Vec<String>,
     /// Each heading of the merged text, with the sources that it replaces.
     pub sections: Vec<MergeSection>,
+    /// The ask of the owner that `merges_due` lists, for a merge across
+    /// agents. Its sources are then the `agent/name` of each.
+    #[serde(default)]
+    pub outside: Option<i64>,
 }
 
 /// What a merge is checked against.
@@ -97,6 +140,8 @@ pub struct MergeContext {
     /// The kept skills whose evals run again now. Their kept mean is not
     /// known until the run ends.
     pub measuring: Vec<String>,
+    /// The open asks of the owner for merges across agents.
+    pub asks: Vec<outside::Ask>,
 }
 
 /// The digest of the kept skills of a cluster: each name and record, in
@@ -175,6 +220,9 @@ pub fn plan(
     if !context.consolidation.on {
         return Err(String::from("the owner turned the consolidation off"));
     }
+    if let Some(id) = ask.outside {
+        return outside::plan(ask, id, name, body, own, context);
+    }
     let asked: BTreeSet<&str> = ask.sources.iter().map(String::as_str).collect();
     if asked.len() != ask.sources.len() {
         return Err(String::from("`merge.sources` names a skill twice"));
@@ -243,7 +291,8 @@ pub fn plan(
     check_sections(ask, body)?;
     let mut sources: Vec<String> = ask.sources.clone();
     sources.sort();
-    let (cases, case_sources) = cases_of(&sources, own, context);
+    let (cases, case_sources) = cases_of(&kept_cases_of(&sources, context), own);
+    keeps_harm_case(own, &cases)?;
     let merge = MergeOf {
         cluster: cluster.digest.clone(),
         sources: sources
@@ -255,12 +304,33 @@ pub fn plan(
                     .iter()
                     .find(|(kept, _)| kept == source)
                     .map(|(_, mean)| *mean),
+                agent: None,
+                here: None,
+                trigger: String::new(),
+                boundary: String::new(),
+                text: String::new(),
             })
             .collect(),
         case_sources,
         sections: ask.sections.clone(),
+        outside: None,
     };
     Ok((cases, merge))
+}
+
+/// The kept cases of each of `sources`, in order. A source with none has
+/// an empty list.
+fn kept_cases_of<'a>(sources: &[String], context: &'a MergeContext) -> Vec<&'a [EvalCase]> {
+    sources
+        .iter()
+        .map(|source| {
+            context
+                .kept_cases
+                .iter()
+                .find(|(name, _)| name == source)
+                .map_or(&[][..], |(_, cases)| cases.as_slice())
+        })
+        .collect()
 }
 
 /// Checks that each heading of `body` is in `ask.sections`, each section
@@ -319,26 +389,12 @@ fn check_sections(ask: &MergeAsk, body: &str) -> Result<(), String> {
 }
 
 /// The eval cases of a merge: the kept cases of `sources`, one of each in
-/// turn, then `own`, up to [`MAX_MERGE_CASES`]. The first case of each
+/// turn, then `own` with its do-no-harm cases first, up to [`MAX_MERGE_CASES`]. The first case of each
 /// source comes before any case of the assistant, so no measured source
 /// goes unchecked. Later cases leave room for the assistant's own, and
 /// each source gets a fair share when they do not all fit.
-fn cases_of(
-    sources: &[String],
-    own: &[EvalCase],
-    context: &MergeContext,
-) -> (Vec<EvalCase>, Vec<Option<usize>>) {
+fn cases_of(kept: &[&[EvalCase]], own: &[EvalCase]) -> (Vec<EvalCase>, Vec<Option<usize>>) {
     let room = MAX_MERGE_CASES.saturating_sub(own.len());
-    let kept: Vec<&[EvalCase]> = sources
-        .iter()
-        .map(|source| {
-            context
-                .kept_cases
-                .iter()
-                .find(|(name, _)| name == source)
-                .map_or(&[][..], |(_, cases)| cases.as_slice())
-        })
-        .collect();
     let mut cases = Vec::new();
     let mut case_sources = Vec::new();
     let deepest = kept.iter().map(|cases| cases.len()).max().unwrap_or(0);
@@ -354,11 +410,32 @@ fn cases_of(
             }
         }
     }
-    for case in own.iter().take(MAX_MERGE_CASES.saturating_sub(cases.len())) {
+    // The do-no-harm cases come first, so they are the last to be cut.
+    let (harm, rest): (Vec<_>, Vec<_>) = own.iter().partition(|case| case.differs.is_some());
+    for case in harm
+        .into_iter()
+        .chain(rest)
+        .take(MAX_MERGE_CASES.saturating_sub(cases.len()))
+    {
         cases.push(case.clone());
         case_sources.push(None);
     }
     (cases, case_sources)
+}
+
+/// Refuses a merge whose sources fill the case cap, when that cuts each
+/// do-no-harm case of `own` and no source brings one. The merge would then
+/// gain with no test for harm (ADR `a-skill-proves-its-gain`).
+fn keeps_harm_case(own: &[EvalCase], cases: &[EvalCase]) -> Result<(), String> {
+    let has = |cases: &[EvalCase]| cases.iter().any(|case| case.differs.is_some());
+    if has(own) && !has(cases) {
+        return Err(format!(
+            "a merge measures at most {MAX_MERGE_CASES} cases, and the kept cases of its \
+             sources leave no room for your do-no-harm case. Ask the owner to retire a \
+             source first"
+        ));
+    }
+    Ok(())
 }
 
 /// The first source whose case fell, if any: a `with` trial on one of its
@@ -383,6 +460,21 @@ pub fn regression(cases: &[CaseScores], merge: &MergeOf, margin: u32) -> Option<
     None
 }
 
+/// Which cases of `merge` have a floor: the kept mean of their source. A
+/// merge that holds a floor is measured, also when every trial ties.
+#[must_use]
+pub fn floors(merge: &MergeOf) -> Vec<bool> {
+    merge
+        .case_sources
+        .iter()
+        .map(|source| {
+            source
+                .and_then(|at| merge.sources.get(at))
+                .is_some_and(|source| source.kept_mean.is_some())
+        })
+        .collect()
+}
+
 /// The merge of `draft`, if it is one and its JSON reads.
 #[must_use]
 pub fn of(draft: &SkillDraft) -> Option<MergeOf> {
@@ -395,12 +487,17 @@ pub fn of(draft: &SkillDraft) -> Option<MergeOf> {
 /// Why the merge `merge` no longer fits the skills of `dir`, if it does
 /// not: a source is gone, or its record changed since the merge was
 /// drafted. Its text and its evals then cover skills that no longer
-/// exist, so it must be drafted and measured again.
+/// exist, so it must be drafted and measured again. For a merge across
+/// agents, only the sources of this agent are checked, by their text: the
+/// others live on other agents, and zerg shows them.
 ///
 /// # Errors
 ///
 /// Returns an error when the folder or the store fails.
 pub fn changed_since(stores: &SqliteStores, dir: &Path, merge: &MergeOf) -> Result<Option<String>> {
+    if merge.outside.is_some() {
+        return outside::changed_here(dir, merge);
+    }
     let present: Vec<String> = crate::skills::load(dir)?
         .skills
         .into_iter()
@@ -417,8 +514,12 @@ pub fn changed_since(stores: &SqliteStores, dir: &Path, merge: &MergeOf) -> Resu
 }
 
 /// Whether the sources of `merge` are kept among `rivals` with the
-/// records that the merge saw.
+/// records that the merge saw. A merge across agents stands while its
+/// ask does, since the other sources live on other agents.
 fn stands(rivals: &[Rival], merge: &MergeOf) -> bool {
+    if merge.outside.is_some() {
+        return true;
+    }
     let sources: Vec<&Rival> = rivals
         .iter()
         .filter(|rival| rival.kept && merge.sources.iter().any(|source| source.name == rival.name))
@@ -435,10 +536,15 @@ fn stands(rivals: &[Rival], merge: &MergeOf) -> bool {
 /// Returns an error when the folder or the store fails.
 pub fn absorb(dir: &Path, stores: &SqliteStores, merge: &MergeOf, into: &str) -> Result<()> {
     let now = jiff::Timestamp::now().as_millisecond();
-    for source in &merge.sources {
-        crate::skills::retire_merged(dir, &source.name, into)?;
-        stores.forget_skill_evals(&source.name, now)?;
-        stores.forget_skill_record(&source.name)?;
+    for source in merge.local() {
+        // A merge across agents may take the name of a source here. The
+        // merged skill then replaces it, and keeps its own evals.
+        crate::skills::retire_merged(dir, source, into)?;
+        stores.forget_skill_evals(source, now)?;
+        stores.forget_skill_record(source)?;
+    }
+    if let Some(id) = merge.outside {
+        stores.close_outside_merge(id, littleguy_stores::outside_merges::ACCEPTED)?;
     }
     tracing::info!(skill = %into, sources = merge.sources.len(), "a merge absorbed its sources");
     Ok(())
@@ -455,6 +561,10 @@ pub fn note_decline(stores: &SqliteStores, draft: &SkillDraft) -> Result<(), Age
     let Some(merge) = of(draft) else {
         return Ok(());
     };
+    if let Some(id) = merge.outside {
+        stores.close_outside_merge(id, littleguy_stores::outside_merges::DECLINED)?;
+        return Ok(());
+    }
     let members: Vec<&str> = merge
         .sources
         .iter()
@@ -515,6 +625,7 @@ pub fn context(
         kept_means,
         waiting,
         measuring,
+        asks: outside::asks(stores)?,
     })
 }
 
@@ -562,40 +673,50 @@ pub fn standing(
         &stores.declined_skill_merges()?,
         &sources,
     );
-    for (draft, merge) in &waiting {
-        consolidation
-            .merges
-            .push(pending(stores, &rivals, draft, merge)?);
-    }
     // A merge that the gate closed keeps its evidence in view while its
     // sources stand as they were, since the owner may accept it anyway.
-    for draft in stores.failed_skill_merges(FAILED_SHOWN)? {
-        let Some(merge) = of(&draft) else {
-            continue;
-        };
-        if stands(&rivals, &merge) {
-            consolidation
-                .merges
-                .push(pending(stores, &rivals, &draft, &merge)?);
-        }
+    let failed = stores.failed_skill_merges(FAILED_SHOWN)?;
+    let shown: Vec<(SkillDraft, MergeOf)> = waiting
+        .into_iter()
+        .chain(
+            failed
+                .into_iter()
+                .filter_map(|draft| of(&draft).map(|merge| (draft, merge)))
+                .filter(|(_, merge)| stands(&rivals, merge)),
+        )
+        .collect();
+    let drafts: Vec<i64> = shown.iter().map(|(draft, _)| draft.id).collect();
+    let runs = stores.draft_eval_runs(&drafts)?;
+    let ids: Vec<i64> = runs.values().map(|run| run.id).collect();
+    let trials = stores.trials_of_runs(&ids)?;
+    for (draft, merge) in &shown {
+        let run = runs.get(&draft.id);
+        let trials = run
+            .and_then(|run| trials.get(&run.id))
+            .map_or(&[][..], Vec::as_slice);
+        consolidation
+            .merges
+            .push(pending(&rivals, draft, merge, run, trials));
     }
+    // The owner closes an ask by its digest, so each open one is in view,
+    // also while the consolidation is off.
+    consolidation.asks = outside::asks(stores)?
+        .iter()
+        .map(outside::open_row)
+        .collect();
     Ok(consolidation)
 }
 
 /// The review of the waiting merge `draft`: one row per source, with the
-/// trials of the merged skill on its cases.
+/// `trials` of the merged skill in its newest `run` on its cases.
 fn pending(
-    stores: &SqliteStores,
     rivals: &[Rival],
     draft: &SkillDraft,
     merge: &MergeOf,
-) -> Result<PendingMerge, AgentError> {
-    let run = stores.draft_eval_run(draft.id)?;
-    let trials = match &run {
-        Some(run) => stores.eval_run_trials(run.id)?,
-        None => Vec::new(),
-    };
-    let margin = run.as_ref().map_or(0, |run| run.margin);
+    run: Option<&EvalRun>,
+    trials: &[Trial],
+) -> PendingMerge {
+    let margin = run.map_or(0, |run| run.margin);
     let record: Option<littleguy_core::skill_overlap::Record> =
         serde_json::from_str(&draft.record).ok();
     let rows = merge
@@ -621,12 +742,15 @@ fn pending(
             let count = u64::try_from(with.len()).unwrap_or(u64::MAX);
             MergeRow {
                 name: source.name.clone(),
-                trigger: own
-                    .map(|rival| rival.record.trigger.clone())
-                    .unwrap_or_default(),
-                boundary: own
-                    .map(|rival| rival.record.boundary.clone())
-                    .unwrap_or_default(),
+                agent: source.agent.clone(),
+                trigger: own.map_or_else(
+                    || source.trigger.clone(),
+                    |rival| rival.record.trigger.clone(),
+                ),
+                boundary: own.map_or_else(
+                    || source.boundary.clone(),
+                    |rival| rival.record.boundary.clone(),
+                ),
                 kept_mean: source.kept_mean,
                 cases: u32::try_from(numbers.len()).unwrap_or(u32::MAX),
                 merged_mean: skill_gate::sum_from(&with, 0)
@@ -645,18 +769,21 @@ fn pending(
             }
         })
         .collect();
-    Ok(PendingMerge {
+    PendingMerge {
         draft: draft.id,
         name: draft.name.clone(),
-        evals: run.map_or_else(|| String::from("unmeasured"), |run| run.state),
+        evals: run.map_or_else(|| String::from("unmeasured"), |run| run.state.clone()),
         trigger: record
             .as_ref()
             .map(|record| record.trigger.clone())
             .unwrap_or_default(),
         boundary: record.map(|record| record.boundary).unwrap_or_default(),
         rows,
-    })
+        outside: merge.outside,
+    }
 }
+
+pub mod outside;
 
 #[cfg(test)]
 mod tests;

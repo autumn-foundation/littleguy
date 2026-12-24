@@ -116,6 +116,20 @@ pub fn refusal(record: &Record) -> Option<String> {
     None
 }
 
+/// The first tool of `record` that `known` does not hold, with the number
+/// of its step. The score compares tools by name, so a name that no tool
+/// has lowers the score of two skills that do the same thing.
+#[must_use]
+pub fn unknown_tool(record: &Record, known: impl Fn(&str) -> bool) -> Option<(usize, &str)> {
+    record.steps.iter().enumerate().find_map(|(at, step)| {
+        step.tools
+            .iter()
+            .map(|tool| tool.trim())
+            .find(|tool| !known(tool))
+            .map(|tool| (at + 1, tool))
+    })
+}
+
 /// The tools of the steps of `record`, in order, one entry per call.
 fn step_tools(record: &Record) -> Vec<&str> {
     record
@@ -183,45 +197,81 @@ pub fn overlap(a: Sided<'_>, b: Sided<'_>) -> u32 {
     }
 }
 
-/// The root of `at` in the union-find forest `root`, with path halving.
-const fn find(root: &mut [usize], mut at: usize) -> usize {
-    while root[at] != at {
-        root[at] = root[root[at]];
-        at = root[at];
-    }
-    at
-}
-
-/// The single-link clusters of `items` at `link`.
+/// The complete-link clusters of `items` at `link`.
 ///
-/// Two items whose overlap is at or above `link` share a cluster, and so
-/// does every item linked to them through others. Each cluster lists its
-/// indices in order, and the clusters come in the order of their first
-/// index. An item that links to none is a cluster of one.
+/// Every two members of a cluster overlap at or above `link`. A single
+/// link would join two procedures through one skill that is near both, and
+/// a cluster queues a merge (issue #560). The two nearest clusters join
+/// first, and a tie goes to the lowest indices.
+///
+/// Each cluster lists its indices in order, and the clusters come in the
+/// order of their first index. An item that joins none is a cluster of one.
 #[must_use]
 pub fn clusters(items: &[Sided<'_>], link: u32) -> Vec<Vec<usize>> {
-    let mut root: Vec<usize> = (0..items.len()).collect();
-    for i in 0..items.len() {
-        for j in i + 1..items.len() {
-            if overlap(items[i], items[j]) >= link {
-                let (a, b) = (find(&mut root, i), find(&mut root, j));
-                // The lower index is the root, so the order is stable.
-                root[a.max(b)] = a.min(b);
+    clusters_kept_first(items, &vec![true; items.len()], link)
+}
+
+/// The clusters of `items`, as [`clusters`] makes them, where `kept` marks
+/// the kept skills.
+///
+/// The kept skills cluster alone first, and the waiting drafts then join
+/// them. So a draft never splits a cluster of kept skills. The draft of a
+/// merge is near all its sources, and it must not take one from the others.
+#[must_use]
+pub fn clusters_kept_first(items: &[Sided<'_>], kept: &[bool], link: u32) -> Vec<Vec<usize>> {
+    let score: Vec<Vec<u32>> = items
+        .iter()
+        .map(|a| items.iter().map(|b| overlap(*a, *b)).collect())
+        .collect();
+    let is_kept = |at: &usize| kept.get(*at).copied().unwrap_or(false);
+    let (first, later): (Vec<usize>, Vec<usize>) = (0..items.len()).partition(is_kept);
+    let alone = |at: usize| vec![at];
+    let mut found = join(first.into_iter().map(alone).collect(), &score, link);
+    // No two clusters of kept skills join here. Their score is under the
+    // link, and a new member never raises the score of its cluster.
+    found.extend(later.into_iter().map(alone));
+    found.sort_unstable();
+    join(found, &score, link)
+}
+
+/// Joins the two nearest of `groups` until no two are at or above `link`.
+/// The score of two groups is the lowest `score` of a pair across them.
+fn join(mut groups: Vec<Vec<usize>>, score: &[Vec<u32>], link: u32) -> Vec<Vec<usize>> {
+    let mut near: Vec<Vec<u32>> = groups
+        .iter()
+        .map(|a| groups.iter().map(|b| lowest(a, b, score)).collect())
+        .collect();
+    loop {
+        let mut best: Option<(u32, usize, usize)> = None;
+        for (i, row) in near.iter().enumerate() {
+            for (j, &value) in row.iter().enumerate().skip(i + 1) {
+                if value >= link && best.is_none_or(|(top, _, _)| value > top) {
+                    best = Some((value, i, j));
+                }
             }
         }
-    }
-    let mut found: Vec<Vec<usize>> = Vec::new();
-    let mut slot: Vec<Option<usize>> = vec![None; items.len()];
-    for at in 0..items.len() {
-        let top = find(&mut root, at);
-        if let Some(index) = slot[top] {
-            found[index].push(at);
-        } else {
-            slot[top] = Some(found.len());
-            found.push(vec![at]);
+        let Some((_, i, j)) = best else {
+            return groups;
+        };
+        let gone = groups.remove(j);
+        groups[i].extend(gone);
+        groups[i].sort_unstable();
+        near.remove(j);
+        for row in &mut near {
+            let removed = row.remove(j);
+            row[i] = row[i].min(removed);
         }
+        // The scores are symmetric, so the row of `i` is its column.
+        near[i] = near.iter().map(|row| row[i]).collect();
     }
-    found
+}
+
+/// The lowest `score` of a pair with one member in `a` and one in `b`.
+fn lowest(a: &[usize], b: &[usize], score: &[Vec<u32>]) -> u32 {
+    a.iter()
+        .flat_map(|&i| b.iter().map(move |&j| score[i][j]))
+        .min()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -230,7 +280,7 @@ mod tests {
     use proptest::prelude::*;
 
     #[test]
-    fn clusters_link_through_a_chain_and_keep_order() {
+    fn a_chain_is_not_one_cluster_and_the_order_holds() {
         let a = record(&[&["a"], &["b"], &["c"]]);
         let b = record(&[&["a"], &["b"], &["c"], &["d"]]);
         let c = record(&[&["b"], &["c"], &["d"], &["e"]]);
@@ -241,8 +291,10 @@ mod tests {
             sided(&b, &[]),
             sided(&c, &[]),
         ];
-        // a-b scores 750, b-c 675 and a-c 450: c joins through b.
-        assert_eq!(clusters(&items, 650), vec![vec![0], vec![1, 2, 3]]);
+        // a-b scores 750, b-c 675 and a-c 450: b does not bring c in.
+        assert_eq!(clusters(&items, 450), vec![vec![0], vec![1, 2, 3]]);
+        assert_eq!(clusters(&items, 451), vec![vec![0], vec![1, 2], vec![3]]);
+        assert_eq!(clusters(&items, 650), vec![vec![0], vec![1, 2], vec![3]]);
         assert_eq!(clusters(&items, 700), vec![vec![0], vec![1, 2], vec![3]]);
         assert_eq!(
             clusters(&items, 1000),
@@ -250,6 +302,22 @@ mod tests {
         );
         assert_eq!(clusters(&items, 0), vec![vec![0, 1, 2, 3]]);
         assert_eq!(clusters(&[], 450), Vec::<Vec<usize>>::new());
+    }
+
+    // The draft is nearer to b than a is. It must not take b from a.
+    #[test]
+    fn a_draft_never_splits_the_kept_skills() {
+        let a = record(&[&["a"], &["b"], &["c"]]);
+        let b = record(&[&["a"], &["b"], &["c"], &["d"]]);
+        let draft = record(&[&["a"], &["b"], &["c"], &["d"], &["e"]]);
+        let items = [sided(&draft, &[]), sided(&b, &[]), sided(&a, &[])];
+        assert_eq!(clusters(&items, 700), vec![vec![0, 1], vec![2]]);
+        let kept = [false, true, true];
+        assert_eq!(
+            clusters_kept_first(&items, &kept, 700),
+            vec![vec![0], vec![1, 2]]
+        );
+        assert_eq!(clusters_kept_first(&items, &kept, 600), vec![vec![0, 1, 2]]);
     }
 
     fn record(steps: &[&[&str]]) -> Record {
@@ -319,6 +387,15 @@ mod tests {
             overlap(sided(&one, &trace), sided(&two, &other)),
             (FULL + FULL) / 3
         );
+    }
+
+    #[test]
+    fn the_first_unknown_tool_is_found_with_its_step() {
+        let known = |tool: &str| ["fetch", "grep"].contains(&tool);
+        let good = record(&[&["fetch"], &[], &[" grep ", "fetch"]]);
+        assert_eq!(unknown_tool(&good, known), None);
+        let bad = record(&[&["fetch"], &["grep", "gerp"], &["nope"]]);
+        assert_eq!(unknown_tool(&bad, known), Some((2, "gerp")));
     }
 
     #[test]
@@ -402,25 +479,45 @@ mod tests {
             prop_assert!(forward <= FULL);
         }
 
+        // The proof goal of a merge: each two members overlap at the link,
+        // no two clusters could still join, and the drafts change nothing
+        // among the kept skills.
         #[test]
-        fn clusters_partition_and_keep_every_link(
-            all in prop::collection::vec(tools(), 0..7),
-            link in 0u32..=FULL,
+        fn clusters_partition_and_every_pair_of_one_overlaps(
+            all in prop::collection::vec((tools(), any::<bool>()), 0..8),
+            link in 1u32..=FULL,
         ) {
-            let records: Vec<Record> = all.into_iter().map(of).collect();
+            let (steps, kept): (Vec<_>, Vec<bool>) = all.into_iter().unzip();
+            let records: Vec<Record> = steps.into_iter().map(of).collect();
             let items: Vec<Sided<'_>> = records.iter().map(|one| sided(one, &[])).collect();
-            let found = clusters(&items, link);
+            let found = clusters_kept_first(&items, &kept, link);
             let mut seen: Vec<usize> = found.iter().flatten().copied().collect();
             seen.sort_unstable();
             prop_assert_eq!(seen, (0..items.len()).collect::<Vec<_>>());
-            let home = |at: usize| found.iter().position(|cluster| cluster.contains(&at));
-            for i in 0..items.len() {
-                for j in i + 1..items.len() {
-                    if overlap(items[i], items[j]) >= link {
-                        prop_assert_eq!(home(i), home(j));
-                    }
+            prop_assert!(found.is_sorted());
+            let linked = |a: usize, b: usize| overlap(items[a], items[b]) >= link;
+            for (at, one) in found.iter().enumerate() {
+                prop_assert!(one.is_sorted());
+                for (place, &a) in one.iter().enumerate() {
+                    prop_assert!(one[place + 1..].iter().all(|&b| linked(a, b)));
+                }
+                for other in &found[at + 1..] {
+                    prop_assert!(!one.iter().all(|&a| other.iter().all(|&b| linked(a, b))));
                 }
             }
+            let mine: Vec<usize> = (0..items.len()).filter(|&at| kept[at]).collect();
+            let alone: Vec<Sided<'_>> = mine.iter().map(|&at| items[at]).collect();
+            let mut of_kept: Vec<Vec<usize>> = found
+                .iter()
+                .map(|one| one.iter().copied().filter(|&at| kept[at]).collect::<Vec<_>>())
+                .filter(|one| !one.is_empty())
+                .collect();
+            of_kept.sort_unstable();
+            let expected: Vec<Vec<usize>> = clusters(&alone, link)
+                .into_iter()
+                .map(|one| one.into_iter().map(|at| mine[at]).collect())
+                .collect();
+            prop_assert_eq!(of_kept, expected);
         }
 
         #[test]

@@ -23,6 +23,12 @@
 //! task skill from the metaskill, and `without` is the folder as it is, in
 //! shelf mode.
 //!
+//! A lesson draft of zerg (ADR `lessons-prove-their-gain`): both arms are
+//! the folder as it is, and each trial passes the `_meta` fields of its
+//! arm to `lg run --mcp-meta`. The gateway of zerg serves the lesson by
+//! them, so the gateway makes the difference between the arms. A lesson
+//! run has no vet: zerg vets its side.
+//!
 //! A run that stops, at the daily cap or with the daemon, keeps its trials.
 //! The next pass runs only the trials that it lacks.
 
@@ -34,11 +40,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use autumn_harvest_agent::BoxFuture;
 use littleguy_core::config::SkillEvalsConfig;
+use littleguy_core::mcp_meta::McpMeta;
 use littleguy_core::metaskill_gate;
 use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::metaskill_edits::{self, METASKILL, edit_of_run};
-use littleguy_stores::skill_evals::{Arm, Ending, EvalRun, MODES, Trial, TrialUsage};
+use littleguy_stores::skill_evals::{
+    Arm, DRAFT, Ending, EvalRun, LESSON, LoadObservation, MODES, SKILL as KEPT_SKILL, Trial,
+    TrialUsage,
+};
 use littleguy_stores::skill_vets::NewVet;
 use tokio::sync::watch;
 
@@ -322,6 +332,12 @@ pub struct TrialSpec<'a> {
     /// skill, whatever the mode of the agent. The shelf arm of a
     /// comparison of the skill modes uses it.
     pub shelf: bool,
+    /// The `_meta` fields of each MCP call of the trial, for a trial of a
+    /// lesson (ADR `lessons-prove-their-gain`). `None` adds none.
+    pub mcp_meta: Option<&'a McpMeta>,
+    /// The skill that the trial measures, by name. The runner reads whether
+    /// the trial loaded it. `None` reads nothing. The trial never sees it.
+    pub target: Option<&'a str>,
 }
 
 /// What one trial left.
@@ -343,6 +359,11 @@ pub struct TrialResult {
     /// The trajectory of the trial in ATIF JSON, when the spec asked for
     /// it and `lg run` wrote it.
     pub trajectory: Option<String>,
+    /// Whether the trial loaded the target of its spec. `None` is unknown.
+    pub skill_load: Option<LoadObservation>,
+    /// How long the trial ran, without the reads after its end. `None`
+    /// leaves the time to the caller.
+    pub took: Option<Duration>,
 }
 
 /// Runs a trial. The process runner starts `lg run`. A test gives its own.
@@ -659,6 +680,7 @@ pub async fn pass(
                     case,
                     arm,
                     round,
+                    target: target_of(&run),
                 };
                 let Some((trial, result)) = one_trial(trials, &slot, &arms, settings, now).await
                 else {
@@ -677,7 +699,7 @@ pub async fn pass(
     if let Some(note) = silent_side(&done) {
         return unmeasured(note);
     }
-    let (judged, verdict, fell) = verdict_of(stores, &run, &done, cases.len(), config)?;
+    let (judged, verdict, note) = verdict_of(stores, &run, &done, &cases, config)?;
     // A run restarts on a model change, so its trials ran on this model.
     // The `with` arm holds the text that they measured.
     stores.set_eval_run_model(run.id, &settings.model, &arms.measured(&run.name))?;
@@ -685,7 +707,7 @@ pub async fn pass(
         state: verdict.label(),
         with_mean: judged.with_mean,
         without_mean: judged.without_mean,
-        note: fell.as_deref(),
+        note: note.as_deref(),
     };
     if stores.finish_eval_run(run.id, ending, now())? {
         tracing::info!(run = run.id, skill = %run.name, verdict = judged.verdict.label(), "an eval run ended");
@@ -693,17 +715,27 @@ pub async fn pass(
     Ok(Pass::Ended)
 }
 
+/// The note of a run whose every case scored the same in each trial.
+pub const NO_CASE_TELLS: &str = "no case shows a difference: each case scored the same in every \
+     trial, with it and without it";
+
+/// The note of a run whose do-no-harm cases could not show harm.
+pub const NO_CASE_SHOWS_HARM: &str = "no do-no-harm case could show harm: with the skill and \
+     without it, the agent does not do what the request asks. Give a request that the agent \
+     meets without the skill";
+
 /// The judgement of the trials `done` of `run` over its `cases`, the
-/// verdict, and why a merge fell below one of its sources. A merge that
-/// fell is no gain, whatever its means say.
+/// verdict, and its note: why a merge fell below one of its sources, or
+/// why complete trials measured nothing. A merge that fell is no gain,
+/// whatever its means say.
 fn verdict_of(
     stores: &SqliteStores,
     run: &EvalRun,
     done: &[Trial],
-    cases: usize,
+    cases: &[EvalCase],
     config: SkillEvalsConfig,
 ) -> Result<(skill_gate::Judgement, skill_gate::Verdict, Option<String>)> {
-    let by_case = scores(done, cases);
+    let by_case = scores(done, cases.len());
     // An edit of the metaskill gains by the ratio of fixed to broken cases
     // (ADR `a-metaskill-writes-the-skill`). So does the metaskill over the
     // shelf in a comparison of the modes.
@@ -713,17 +745,34 @@ fn verdict_of(
             verdict: judged.verdict,
             with_mean: judged.with_mean,
             without_mean: judged.without_mean,
+            telling: true,
         };
         return Ok((means, judged.verdict, Some(judged.note())));
     }
-    let judged = skill_gate::judge(&by_case, config.trials, config.margin());
-    let fell = merge_regression(stores, run, &by_case, config.margin())?;
-    let verdict = if fell.is_some() && judged.verdict == skill_gate::Verdict::Gain {
-        skill_gate::Verdict::NoGain
-    } else {
-        judged.verdict
-    };
-    Ok((judged, verdict, fell))
+    let harms: Vec<bool> = cases.iter().map(|case| case.differs.is_some()).collect();
+    let merge = merge_of_run(stores, run)?;
+    let floors = merge
+        .as_ref()
+        .map(crate::skill_merge::floors)
+        .unwrap_or_default();
+    let judged =
+        skill_gate::judge_with_floors(&by_case, &floors, &harms, config.trials, config.margin());
+    let fell =
+        merge.and_then(|merge| crate::skill_merge::regression(&by_case, &merge, config.margin()));
+    Ok(match judged.verdict {
+        _ if fell.is_some() => (judged, skill_gate::Verdict::NoGain, fell),
+        // Every trial ran, so no case told the arms apart, or no harm could
+        // show.
+        skill_gate::Verdict::Unmeasured => {
+            let note = if judged.telling {
+                NO_CASE_SHOWS_HARM
+            } else {
+                NO_CASE_TELLS
+            };
+            (judged, judged.verdict, Some(String::from(note)))
+        }
+        verdict => (judged, verdict, fell),
+    })
 }
 
 /// Vets the draft of `run` before its trials (ADR
@@ -905,22 +954,19 @@ async fn vet_waiting(stores: &SqliteStores, settings: &Settings, now: fn() -> i6
     Ok(())
 }
 
-/// For the run of a merge draft, why the merge fell below one of its
-/// sources, if it did (ADR `skills-consolidate-before-accept`).
-fn merge_regression(
+/// The merge that the draft of `run` makes, if it makes one (ADR
+/// `skills-consolidate-before-accept`).
+fn merge_of_run(
     stores: &SqliteStores,
     run: &EvalRun,
-    by_case: &[CaseScores],
-    margin: u32,
-) -> Result<Option<String>> {
+) -> Result<Option<crate::skill_merge::MergeOf>> {
     let Some(draft) = run.draft else {
         return Ok(None);
     };
     let Some((found, _)) = stores.skill_draft_any(draft)? else {
         return Ok(None);
     };
-    Ok(crate::skill_merge::of(&found)
-        .and_then(|merge| crate::skill_merge::regression(by_case, &merge, margin)))
+    Ok(crate::skill_merge::of(&found))
 }
 
 /// The place of one trial in its run.
@@ -930,6 +976,14 @@ struct Slot<'a> {
     case: &'a EvalCase,
     arm: Arm,
     round: u32,
+    /// The skill that the run measures, when it measures one.
+    target: Option<&'a str>,
+}
+
+/// The name of the skill that `run` measures: a draft or a kept skill. The
+/// other runs measure no single skill.
+fn target_of(run: &EvalRun) -> Option<&str> {
+    matches!(run.subject.as_str(), DRAFT | KEPT_SKILL).then_some(run.name.as_str())
 }
 
 /// Runs the trial of `slot` in the skills folder `skills`, and scores it.
@@ -962,11 +1016,14 @@ async fn one_trial(
         trajectory: false,
         task_skill: arms.task_skill || (arms.compare && slot.arm == Arm::With),
         shelf: arms.compare && slot.arm == Arm::Without,
+        mcp_meta: arms.meta(slot.arm),
+        target: slot.target,
     };
     let result = trials.run(spec).await;
     if result.stale {
         return None;
     }
+    let took = result.took.unwrap_or_else(|| clock.elapsed());
     let trial = Trial {
         case_no: slot.case_no,
         arm: slot.arm,
@@ -974,8 +1031,9 @@ async fn one_trial(
         status: result.status,
         rounds: result.rounds,
         tokens: result.tokens,
-        ms: u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ms: u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
         started_ms,
+        skill_load: result.skill_load,
     };
     Some((trial, result))
 }
@@ -993,6 +1051,8 @@ fn prepare(
         metaskill_arms(stores, run, dir, now)?
     } else if run.subject == MODES {
         modes_arms(stores, run, dir)?
+    } else if run.subject == LESSON {
+        lesson_arms(run, dir)?
     } else {
         build_arms(stores, run, dir)?
     };
@@ -1087,6 +1147,32 @@ fn modes_arms(stores: &SqliteStores, run: &EvalRun, dir: &Path) -> Result<Arms, 
     });
     made.map_err(|error| {
         tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of a comparison of the modes do not build");
+        "its skills folders could not be made"
+    })
+}
+
+/// The two arms of the lesson run `run`, or the note of an unmeasured run
+/// (ADR `lessons-prove-their-gain`). Both arms are the folder as it is.
+/// Each carries the `_meta` fields that zerg gave for it, checked again,
+/// since the store holds them as text.
+fn lesson_arms(run: &EvalRun, dir: &Path) -> Result<Arms, &'static str> {
+    let Some(meta) = &run.trial_meta else {
+        return Err("it has no meta fields for its arms");
+    };
+    let checked = |fields: &std::collections::BTreeMap<String, String>| {
+        McpMeta::new(fields.clone()).map_err(|error| {
+            tracing::warn!(%error, run = run.id, "a meta field of a lesson run is refused");
+            "a meta field of its arms is refused"
+        })
+    };
+    let with = checked(&meta.with)?;
+    let without = checked(&meta.without)?;
+    let made = Arms::copies(dir).map(|mut arms| {
+        arms.meta = Some((with, without));
+        arms
+    });
+    made.map_err(|error| {
+        tracing::warn!(error = %format!("{error:#}"), run = run.id, "the arms of a lesson run do not build");
         "its skills folders could not be made"
     })
 }
@@ -1238,6 +1324,9 @@ struct Arms {
     /// The digest of what the `with` arm measures, when it is not a skill:
     /// the edited metaskill.
     text: Option<String>,
+    /// The `_meta` fields of the `with` and the `without` trials of a
+    /// lesson run.
+    meta: Option<(McpMeta, McpMeta)>,
 }
 
 impl Arms {
@@ -1251,6 +1340,7 @@ impl Arms {
             task_skill: false,
             compare: false,
             text: None,
+            meta: None,
         };
         copy_dir(dir, &arms.with)?;
         copy_dir(dir, &arms.without)?;
@@ -1269,8 +1359,8 @@ impl Arms {
                 // A merge is measured against the folder that it would
                 // leave: its sources go, and the merged skill comes.
                 if let Some(merge) = crate::skill_merge::of(&found) {
-                    for source in &merge.sources {
-                        crate::skills::retire(&arms.with, &source.name)?;
+                    for source in merge.local() {
+                        crate::skills::retire(&arms.with, source)?;
                     }
                 }
                 crate::skills::write(
@@ -1297,6 +1387,14 @@ impl Arms {
         self.text
             .clone()
             .unwrap_or_else(|| measured_text(&self.with, name))
+    }
+
+    /// The `_meta` fields of the trials of `arm`, if they carry any.
+    fn meta(&self, arm: Arm) -> Option<&McpMeta> {
+        self.meta.as_ref().map(|(with, without)| match arm {
+            Arm::With => with,
+            Arm::Without => without,
+        })
     }
 
     fn dir(&self, arm: Arm) -> &Path {
@@ -1374,6 +1472,7 @@ impl Process {
     }
 
     async fn trial(&self, spec: TrialSpec<'_>) -> Result<TrialResult> {
+        let clock = Instant::now();
         let place = Place(fresh_dir("lg-trial")?);
         let db = place.0.join("lg.db");
         let keys = crate::house_keys::path_for(&self.launch.db);
@@ -1420,6 +1519,10 @@ impl Process {
             anyhow::bail!("this build has no prompt optimizer, so it cannot run an overlay trial");
         }
         command.args(mode_flag(&spec));
+        // The `=` form keeps a field that starts with `-` one value.
+        for pair in spec.mcp_meta.map(McpMeta::pairs).unwrap_or_default() {
+            command.arg(format!("--mcp-meta={pair}"));
+        }
         command
             .arg("--trial")
             .arg("--skills-dir")
@@ -1459,27 +1562,50 @@ impl Process {
                 });
             }
         };
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let (rounds, tokens) = spent(&stderr);
-        // The calls that wrote task skills are not in the cost ledger, so
-        // the trial counts them apart (ADR `a-metaskill-writes-the-skill`).
-        let mut calls = usage(db.clone()).await;
-        if spec.task_skill {
-            calls.extend(task_skill_usage(&db));
+        // The reads below are not part of the trial, so its time ends here.
+        let took = clock.elapsed();
+        Ok(ended(&spec, &output, took, db, &trajectory).await)
+    }
+}
+
+/// The result of the trial of `spec` that ended with `output` after
+/// `took`, with what its database `db` and its `trajectory` file hold.
+async fn ended(
+    spec: &TrialSpec<'_>,
+    output: &std::process::Output,
+    took: Duration,
+    db: PathBuf,
+    trajectory: &Path,
+) -> TrialResult {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (rounds, tokens) = spent(&stderr);
+    // The calls that wrote task skills are not in the cost ledger, so
+    // the trial counts them apart (ADR `a-metaskill-writes-the-skill`).
+    let mut calls = usage(db.clone()).await;
+    if spec.task_skill {
+        calls.extend(task_skill_usage(&db));
+    }
+    // A trial that failed may have no whole op, so it makes no claim.
+    let skill_load = match spec.target {
+        Some(skill) if output.status.success() => {
+            skill_load(db, skill.to_owned(), spec.message_id.clone()).await
         }
-        Ok(TrialResult {
-            answer: String::from_utf8_lossy(&output.stdout).into_owned(),
-            status: output.status.code().unwrap_or(-1),
-            rounds,
-            tokens,
-            usage: calls,
-            stale: false,
-            trajectory: if spec.trajectory {
-                std::fs::read_to_string(&trajectory).ok()
-            } else {
-                None
-            },
-        })
+        _ => None,
+    };
+    TrialResult {
+        answer: String::from_utf8_lossy(&output.stdout).into_owned(),
+        status: output.status.code().unwrap_or(-1),
+        rounds,
+        tokens,
+        usage: calls,
+        stale: false,
+        trajectory: if spec.trajectory {
+            std::fs::read_to_string(trajectory).ok()
+        } else {
+            None
+        },
+        skill_load,
+        took: Some(took),
     }
 }
 
@@ -1534,13 +1660,48 @@ fn task_skill_usage(db: &Path) -> Vec<TrialUsage> {
         .map_err(|error| anyhow::anyhow!("{error}"))
         .and_then(|stores| {
             stores
-                .task_skill_spend(0)
+                .off_ledger_spend(&[littleguy_stores::off_ledger::TASK_SKILLS], 0)
+                .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
                 .map_err(|error| anyhow::anyhow!("{error}"))
         })
         .unwrap_or_else(|error| {
             tracing::warn!(%error, "the task skills of a trial do not read");
             Vec::new()
         })
+}
+
+/// Whether the op of the message `message_id` loaded `skill`, from the
+/// history of the trial database `db`. `None` when the history does not
+/// read: a diagnostic never fails a trial.
+#[cfg(feature = "trajectory")]
+async fn skill_load(db: PathBuf, skill: String, message_id: String) -> Option<LoadObservation> {
+    let read = tokio::task::spawn_blocking(move || {
+        // `lg run` sends the task under the key of its message id.
+        let key = crate::client::message_key(Some(message_id))?;
+        crate::atif::skill_load(&db, &skill, key)
+    })
+    .await;
+    match read {
+        Ok(Ok(seen)) => Some(seen),
+        Ok(Err(error)) => {
+            tracing::warn!(error = %format!("{error:#}"), "the skill loads of a trial do not read");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the read of the skill loads of a trial stopped");
+            None
+        }
+    }
+}
+
+/// A build without the trajectory has no reader of the history.
+#[cfg(not(feature = "trajectory"))]
+#[expect(
+    clippy::unused_async,
+    reason = "the trajectory build awaits a blocking read, and the caller awaits both"
+)]
+async fn skill_load(_db: PathBuf, _skill: String, _message_id: String) -> Option<LoadObservation> {
+    None
 }
 
 /// The model calls in the cost ledger of the trial database `db`.

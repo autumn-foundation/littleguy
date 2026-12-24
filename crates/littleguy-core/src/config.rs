@@ -180,7 +180,8 @@
 //! outside the `quiet` hours of `timezone`. It checks the goals that are due
 //! and researches open ideas. A tick with nothing to do costs no model call.
 //! `deliver` says where a tick that has news speaks: `web`, the chat of the
-//! web pages, for now.
+//! web pages, or a chat user, such as `discord:123` or `slack:U123`. The
+//! web chat keeps the news in any case.
 //!
 //! `max_request_bytes` caps one model request, in bytes. With no value the
 //! engine cap of 2 MiB applies. Set it under the context window of the
@@ -200,8 +201,9 @@
 //! `mask_tool_results_over` hides the tool results of earlier messages from
 //! each model call (ADR `old-tool-results-are-masked`). A result of more
 //! than that many characters becomes a short placeholder once the model
-//! answered the message that called it. The default is 1000. Set it to 0 to
-//! send each result in full.
+//! answered the message that called it. A string of that size in the
+//! arguments of the call does too. The default is 1000. Set it to 0 to send
+//! each result and argument in full.
 //!
 //! `steady_window` keeps the head of the window still for several messages
 //! (ADR `the-window-moves-in-halves`). The engine drops the oldest messages
@@ -240,7 +242,8 @@
 //! The `[skills]` section names the folder of the `SKILL.md` files, as
 //! Claude Code and Codex keep them. By default it is `skills/` next to the
 //! config file. The skills reach the assistant through the refine overlay,
-//! so they need a `[refine]` section.
+//! so they need a `[refine]` section. The task skills of
+//! `mode = "metaskill"` go into the turn, so they need none.
 //!
 //! `[skills] catalog` keeps only the core skills in the skill listing of
 //! the system prompt. The model finds each other skill with
@@ -289,8 +292,13 @@
 //! keeps tokens for. A client secret never goes in the file: the file names
 //! the variable that holds it.
 //!
+//! `remote` in `[san_mateo]` names a San Mateo elsewhere that keeps the
+//! connections, and `token_env` the variable of its grant token. The older
+//! `bearer_env` works for one release more.
+//!
 //! `catalog` in `[san_mateo]` names a `providers.yaml` in the Nango
-//! format. Its providers join the built-in ones.
+//! format, or a `.toml` file with the same keys. Its providers join the
+//! built-in ones. A relative path starts at the folder of the config file.
 //!
 //! The `[google]` section gives the assistant Gmail and Google Calendar
 //! tools on one San Mateo integration with the `google` provider. Each send
@@ -321,7 +329,9 @@ mod owner;
 mod permissions;
 mod plan;
 mod projects;
+mod reversibility;
 mod run_env;
+mod san_mateo;
 mod schema;
 mod secret_vars;
 mod telemetry;
@@ -344,7 +354,14 @@ pub use projects::{
     DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools,
     ProjectsConfig, is_project_name,
 };
-pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
+pub use reversibility::{ReversibilityConfig, ReversibilityMode};
+pub use run_env::{
+    EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal, is_rust_channel, rust_channel,
+};
+pub use san_mateo::{
+    DEFAULT_SAN_MATEO_BIND, RemoteSanMateo, RemoteToken, SanMateoConfig, SanMateoError,
+    toml_as_json,
+};
 pub use schema::{SCHEMA_FILE, config_schema};
 pub use telemetry::{
     DEFAULT_METRICS_SECS, DEFAULT_SERVICE_NAME, MIN_METRICS_SECS, TelemetryConfig,
@@ -545,8 +562,10 @@ pub enum ConfigError {
     /// The heartbeat prompt is empty.
     #[error("heartbeat.prompt must not be empty")]
     HeartbeatPrompt,
-    /// The heartbeat delivers somewhere that this build cannot.
-    #[error("heartbeat.deliver `{0}` is not known. Use \"web\"; Discord and Slack come later")]
+    /// The heartbeat delivers to something that is no chat user.
+    #[error(
+        "heartbeat.deliver `{0}` is not known. Use \"web\", \"discord:<id>\" or \"slack:<id>\""
+    )]
     HeartbeatDeliver(String),
     /// The page size of the fetch tool is zero.
     #[error("tools.fetch_max_chars must be at least 1")]
@@ -704,38 +723,6 @@ impl From<IdError> for ConfigError {
     fn from(error: IdError) -> Self {
         Self::Id(error)
     }
-}
-
-/// A San Mateo setting is not valid.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum SanMateoError {
-    /// The bind address is not an IP address and port.
-    #[error("san_mateo.bind `{0}` is not an address such as 127.0.0.1:3003")]
-    Bind(String),
-    /// The bind address is not a loopback address.
-    #[error("san_mateo.bind `{0}` is not a loopback address: OAuth callbacks stay on this machine")]
-    NotLoopback(String),
-    /// An integration key is not 1 to 100 of `A-Z a-z 0-9 _ . -`.
-    #[error("`{0}` is not an integration key: use 1 to 100 of A-Z, a-z, 0-9, _, . and -")]
-    Key(String),
-    /// Two integrations have one key.
-    #[error("two san_mateo integrations have the key `{0}`")]
-    KeyTwice(String),
-    /// A variable name is not an environment variable name.
-    #[error("`{0}` is not an environment variable name")]
-    Variable(String),
-    /// The remote URL is not a plain https URL.
-    #[error("san_mateo.remote.url `{0}` is not an https URL")]
-    RemoteUrl(String),
-    /// A key of the local mode is set with `remote`.
-    #[error(
-        "san_mateo.{0} is set with san_mateo.remote: the remote keeps the connections, \
-         so remove it"
-    )]
-    RemoteLocalKey(String),
-    /// The link of a GitHub App is not `https://github.com/apps/<slug>`.
-    #[error("app_link `{0}` is not a GitHub App link such as https://github.com/apps/my-app")]
-    AppLink(String),
 }
 
 /// The address of the web pages when the config names none.
@@ -1460,12 +1447,24 @@ pub struct ModelConfig {
     /// Name the base model: a `:batch` name answers 404 for a chat, so
     /// lg calls the base model. Set `batch` for the batch price.
     pub name: Option<String>,
-    /// The reasoning effort, as `--reasoning`.
+    /// The reasoning effort of the main model, as `--reasoning`. The
+    /// council, the reviewer and the tick model do not take it.
     pub reasoning: Option<ModelReasoning>,
     /// The model of the council, as `--council-model-name`.
     pub council_name: Option<String>,
     /// The model of the reviewer, as `--reviewer-model-name`.
     pub reviewer_name: Option<String>,
+    /// The model of the unattended calls, as `--tick-model-name`: each
+    /// heartbeat tick, each reflection and each memory pass. A chat, the
+    /// brief and a booked wake keep the main model. A small, cheap model
+    /// fits, since no person waits for a tick (ADR
+    /// `a-tick-runs-on-a-cheaper-model`). With `batch`, the batches name
+    /// this model.
+    pub tick_name: Option<String>,
+    /// The reasoning effort of the tick model, as `--tick-reasoning`.
+    /// Empty is the own default of that model, never `reasoning`. It needs
+    /// `tick_name`, and provider `openai` or `openrouter`.
+    pub tick_reasoning: Option<ModelReasoning>,
     /// Which calls go through the batch API of OpenRouter, at about half
     /// the price (ADR `unhurried-turns-go-by-batch`). `unattended` batches
     /// the heartbeat, each reflection, each memory pass and the council.
@@ -1531,6 +1530,7 @@ fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
         ("name", &raw.name),
         ("council_name", &raw.council_name),
         ("reviewer_name", &raw.reviewer_name),
+        ("tick_name", &raw.tick_name),
     ] {
         if value.as_deref().is_some_and(|name| name.trim().is_empty()) {
             return Err(ConfigError::ModelName(key));
@@ -1545,6 +1545,7 @@ fn model(raw: ModelConfig) -> Result<ModelConfig, ConfigError> {
         name: raw.name.map(|name| name.trim().to_owned()),
         council_name: raw.council_name.map(|name| name.trim().to_owned()),
         reviewer_name: raw.reviewer_name.map(|name| name.trim().to_owned()),
+        tick_name: raw.tick_name.map(|name| name.trim().to_owned()),
         ..raw
     })
 }
@@ -1681,7 +1682,8 @@ pub struct MemoryConfig {
     pub outside: Option<OutsidePolicy>,
     /// The similarity floor of a candidate that a new fact may make false,
     /// in thousandths (ADR `a-fact-ends-what-it-makes-false`). `None` takes
-    /// 550. A build without the `fact-conflicts` feature refuses a set
+    /// 550, which is for a model embedder. The hashing embedder scores a
+    /// changed fact lower, so it needs a lower floor. A build without the `fact-conflicts` feature refuses a set
     /// value.
     pub conflict_floor: Option<u16>,
     /// The most facts of the backlog that one pass checks. `None` takes 20.
@@ -1697,7 +1699,8 @@ pub enum OutsidePolicy {
     #[default]
     Hold,
     /// The write goes into the block with an ` [outside]` tag. A replace or
-    /// a remove of an entry with no tag still waits for the owner.
+    /// a remove of an entry with no tag still waits for the owner. A fact of
+    /// the nightly pass goes in over the older fact of its key.
     Tag,
     /// The write goes into the block, as before the ADR.
     Off,
@@ -1842,7 +1845,9 @@ struct RawMemory {
     outside: Option<OutsidePolicy>,
     /// The similarity floor, from 0 to 1, of an older entry that a new
     /// fact may make false (ADR `a-fact-ends-what-it-makes-false`). The
-    /// check asks a model only about an entry over it. When unset, 0.55.
+    /// check asks a model only about an entry over it. When unset, 0.55,
+    /// which is for a model embedder. The local hashing embedder scores a
+    /// changed fact lower, often from 0.4 to 0.5: try 0.35 with it.
     #[schemars(range(min = 0.0, max = 1.0))]
     conflict_floor: Option<f64>,
     /// The most new facts that the check after one consolidation pass
@@ -2193,11 +2198,25 @@ pub const DEFAULT_HEARTBEAT_PROMPT: &str = "This is a heartbeat: no one is here,
      exactly HEARTBEAT_OK.";
 
 /// Where a heartbeat that has news speaks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum HeartbeatDelivery {
     /// The chat of the web pages. The answer waits in the conversation.
     #[default]
     Web,
+    /// A direct message to this chat user, on Discord or Slack. The answer
+    /// waits in the web chat too (ADR `heartbeat-news-reaches-a-chat`).
+    Chat(SenderId),
+}
+
+impl HeartbeatDelivery {
+    /// The chat user that gets the news, if any.
+    #[must_use]
+    pub const fn chat(&self) -> Option<&SenderId> {
+        match self {
+            Self::Web => None,
+            Self::Chat(user) => Some(user),
+        }
+    }
 }
 
 /// A daily window, in minutes after midnight. It can wrap past midnight.
@@ -2239,7 +2258,10 @@ struct RawHeartbeat {
     timezone: Option<String>,
     /// Research open ideas when no goal is due.
     research: Option<bool>,
-    /// Where a tick with news speaks.
+    /// Where a tick with news speaks: `web`, or a chat user, such as
+    /// `discord:123` or `slack:U123`. The web chat keeps the news in any
+    /// case.
+    #[schemars(regex(pattern = r"^(web|(discord:)?[0-9]{1,20}|slack:[UW][A-Z0-9]{1,31})$"))]
     deliver: Option<String>,
     /// The instruction that starts each tick.
     prompt: Option<String>,
@@ -2303,7 +2325,9 @@ fn heartbeat(raw: RawHeartbeat, memory_timezone: &str) -> Result<HeartbeatConfig
     }
     let deliver = match raw.deliver.as_deref() {
         None | Some("web") => HeartbeatDelivery::Web,
-        Some(other) => return Err(ConfigError::HeartbeatDeliver(other.to_owned())),
+        Some(user) => HeartbeatDelivery::Chat(
+            chat_user(user).map_err(|_| ConfigError::HeartbeatDeliver(user.to_owned()))?,
+        ),
     };
     Ok(HeartbeatConfig {
         every_minutes,
@@ -2694,7 +2718,7 @@ pub struct SkillConsolidateConfig {
     /// The overlap, from 0 to 1000, at or above which a draft is a
     /// variant of a skill that the agent has.
     pub distinct_below: u32,
-    /// The overlap at or above which two skills link into one cluster.
+    /// The overlap that every two skills of one cluster have at least.
     pub cluster_at: u32,
     /// The members a cluster needs before a merge is proposed.
     pub cluster_min: u32,
@@ -2708,7 +2732,7 @@ impl Default for SkillConsolidateConfig {
         Self {
             on: true,
             distinct_below: 600,
-            cluster_at: 450,
+            cluster_at: 550,
             cluster_min: 3,
             per_category: 5,
         }
@@ -2831,8 +2855,8 @@ struct RawSkillConsolidate {
     /// which a draft is a variant of a kept skill. It is 600 by default.
     #[schemars(range(max = crate::skill_overlap::FULL))]
     distinct_below: Option<u32>,
-    /// The overlap, from 0 to 1000, at or above which two skills link
-    /// into one cluster. It is 450 by default.
+    /// The overlap, from 0 to 1000, that every two skills of one cluster
+    /// have at least. It is 550 by default.
     #[schemars(range(max = crate::skill_overlap::FULL))]
     cluster_at: Option<u32>,
     /// The members, from 2 to 10, that a cluster needs before a merge is
@@ -3210,9 +3234,6 @@ fn patches(
         base,
     })
 }
-
-/// The default San Mateo address.
-pub const DEFAULT_SAN_MATEO_BIND: &str = "127.0.0.1:3003";
 
 /// The camel components that a route may read from.
 pub const CAMEL_SCHEMES: [&str; 3] = ["file", "timer", "direct"];
@@ -4014,9 +4035,9 @@ struct Raw {
     /// agent that lives in another time, such as a character of a story.
     clock: Option<bool>,
     /// Hide a tool result of more than this many characters once the model
-    /// answered the message that called it (ADR
-    /// `old-tool-results-are-masked`). When unset, it is 1000. 0 sends each
-    /// result in full.
+    /// answered the message that called it, and each string of that size in
+    /// the arguments of the call (ADR `old-tool-results-are-masked`). When
+    /// unset, it is 1000. 0 sends each result and argument in full.
     mask_tool_results_over: Option<u32>,
     /// Keep the head of the window still, and move it by about half the
     /// window at a time, so the provider cache of the conversation holds
@@ -4040,7 +4061,8 @@ struct Raw {
     #[serde(default)]
     camel: RawCamel,
     /// The San Mateo settings, when the config has the section.
-    san_mateo: Option<RawSanMateo>,
+    #[schemars(with = "Option<san_mateo::RawSanMateo>")]
+    san_mateo: Option<san_mateo::SanMateoTable>,
     /// The Gmail and Google Calendar tools, when the config has the section.
     google: Option<RawGoogle>,
     /// The API tools, when the config has the section.
@@ -4082,6 +4104,9 @@ struct Raw {
     /// The build sweep and the disk report. With no section, the sweep
     /// runs with the defaults.
     disk: Option<disk::RawDisk>,
+    /// The class of each tool call, recorded in shadow (ADR
+    /// `write-reversibility-in-shadow`). With no section, it is off.
+    reversibility: Option<reversibility::RawReversibility>,
     /// Who decides a call that waits.
     #[serde(default)]
     approvals: RawApprovals,
@@ -4116,94 +4141,6 @@ struct Raw {
     telemetry: Option<telemetry::RawTelemetry>,
 }
 
-/// The San Mateo settings.
-#[derive(Debug, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RawSanMateo {
-    /// A San Mateo proxy elsewhere, such as zerg, that keeps the
-    /// connections. Each call then goes there, and lg keeps no token.
-    remote: Option<RawRemote>,
-    /// The loopback address of the connect pages and the OAuth callback.
-    bind: Option<String>,
-    /// A `providers.yaml` whose providers join the built-in catalog.
-    catalog: Option<String>,
-    /// The OAuth integrations that San Mateo keeps tokens for.
-    #[serde(default)]
-    integration: Vec<RawIntegration>,
-}
-
-/// A San Mateo proxy elsewhere (littleguy ADR 0062, zerg ADR 0018).
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RawRemote {
-    /// The base URL of the proxy. A call goes to
-    /// `<url>/<integration>/proxy/<path>`.
-    url: String,
-    /// The variable that holds the bearer token of the proxy.
-    bearer_env: String,
-}
-
-/// One OAuth integration that San Mateo keeps tokens for.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct RawIntegration {
-    /// The integration key, such as `google`.
-    key: String,
-    /// The provider name in the San Mateo catalog.
-    provider: String,
-    /// The OAuth client id.
-    client_id: Option<String>,
-    /// The variable that holds the OAuth client secret. For a GitHub App,
-    /// the variable holds the PEM private key of the app.
-    client_secret_env: Option<String>,
-    /// The scopes to ask for.
-    #[serde(default)]
-    scopes: Vec<String>,
-    /// The public link of a GitHub App, such as
-    /// `https://github.com/apps/my-app`, for the provider `github-app`. A
-    /// connect goes to the install page of the app.
-    app_link: Option<String>,
-}
-
-/// One OAuth integration that San Mateo keeps tokens for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Integration {
-    /// The integration key, such as `google`.
-    pub key: String,
-    /// The provider name in the San Mateo catalog.
-    pub provider: String,
-    /// The OAuth client id.
-    pub client_id: Option<String>,
-    /// The variable that holds the OAuth client secret.
-    pub client_secret_env: Option<String>,
-    /// The scopes to ask for.
-    pub scopes: Vec<String>,
-    /// The public link of a GitHub App, with no trailing slash.
-    pub app_link: Option<String>,
-}
-
-/// A San Mateo proxy elsewhere that keeps the connections.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteSanMateo {
-    /// The base URL of the proxy, with no trailing slash.
-    pub url: String,
-    /// The variable that holds the bearer token of the proxy.
-    pub bearer_env: String,
-}
-
-/// The San Mateo settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SanMateoConfig {
-    /// The proxy that keeps the connections, in the remote mode.
-    pub remote: Option<RemoteSanMateo>,
-    /// The loopback address of the connect pages and the OAuth callback.
-    pub bind: std::net::SocketAddr,
-    /// The integrations.
-    pub integrations: Vec<Integration>,
-    /// A `providers.yaml` whose providers join the built-in catalog.
-    pub catalog: Option<PathBuf>,
-}
-
 /// Whether `name` is a plain environment variable name.
 fn is_variable(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -4211,112 +4148,6 @@ fn is_variable(name: &str) -> bool {
         .next()
         .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
         && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-}
-
-/// Checks the San Mateo section of a config.
-fn san_mateo(raw: RawSanMateo) -> Result<SanMateoConfig, SanMateoError> {
-    let remote = raw.remote.map(remote_san_mateo).transpose()?;
-    if remote.is_some() {
-        if raw.bind.is_some() {
-            return Err(SanMateoError::RemoteLocalKey(String::from("bind")));
-        }
-        if raw.catalog.is_some() {
-            return Err(SanMateoError::RemoteLocalKey(String::from("catalog")));
-        }
-        if let Some(i) = raw.integration.iter().find(|i| {
-            i.client_id.is_some() || i.client_secret_env.is_some() || i.app_link.is_some()
-        }) {
-            return Err(SanMateoError::RemoteLocalKey(format!(
-                "integration `{}` client_id, client_secret_env or app_link",
-                i.key
-            )));
-        }
-    }
-    let text = raw
-        .bind
-        .unwrap_or_else(|| String::from(DEFAULT_SAN_MATEO_BIND));
-    let bind: std::net::SocketAddr = text
-        .parse()
-        .map_err(|_| SanMateoError::Bind(text.clone()))?;
-    if !bind.ip().is_loopback() {
-        return Err(SanMateoError::NotLoopback(text));
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    let integrations = raw
-        .integration
-        .into_iter()
-        .map(|i| {
-            let plain = !i.key.is_empty()
-                && i.key.len() <= 100
-                && i.key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-            if !plain {
-                return Err(SanMateoError::Key(i.key));
-            }
-            if !seen.insert(i.key.clone()) {
-                return Err(SanMateoError::KeyTwice(i.key));
-            }
-            if let Some(var) = i.client_secret_env.as_deref().filter(|v| !is_variable(v)) {
-                return Err(SanMateoError::Variable(var.to_owned()));
-            }
-            let app_link = i.app_link.map(app_link).transpose()?;
-            Ok(Integration {
-                key: i.key,
-                provider: i.provider,
-                client_id: i.client_id.filter(|c| !c.is_empty()),
-                client_secret_env: i.client_secret_env,
-                scopes: i.scopes,
-                app_link,
-            })
-        })
-        .collect::<Result<_, _>>()?;
-    Ok(SanMateoConfig {
-        remote,
-        bind,
-        integrations,
-        catalog: raw.catalog.map(PathBuf::from),
-    })
-}
-
-/// Checks the public link of a GitHub App: `https://github.com/apps/` and
-/// a slug. Returns it with no trailing slash.
-fn app_link(link: String) -> Result<String, SanMateoError> {
-    let trimmed = link.trim_end_matches('/');
-    let slug = trimmed.strip_prefix("https://github.com/apps/");
-    let plain = slug.is_some_and(|slug| {
-        !slug.is_empty()
-            && slug
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    });
-    if plain {
-        Ok(trimmed.to_owned())
-    } else {
-        Err(SanMateoError::AppLink(link))
-    }
-}
-
-/// Checks the remote of a San Mateo section.
-fn remote_san_mateo(raw: RawRemote) -> Result<RemoteSanMateo, SanMateoError> {
-    // San Mateo sends only to an https host that is not internal.
-    let rest = raw.url.strip_prefix("https://");
-    let plain = rest.is_some_and(|rest| {
-        !rest.is_empty()
-            && !rest.starts_with('/')
-            && !rest.contains(['@', '?', '#', '"', '\'', '\\'])
-            && !rest.chars().any(char::is_whitespace)
-    });
-    if !plain {
-        return Err(SanMateoError::RemoteUrl(raw.url));
-    }
-    if !is_variable(&raw.bearer_env) {
-        return Err(SanMateoError::Variable(raw.bearer_env));
-    }
-    Ok(RemoteSanMateo {
-        url: raw.url.trim_end_matches('/').to_owned(),
-        bearer_env: raw.bearer_env,
-    })
 }
 
 /// The camel routes of the assistant (ADR 0055).
@@ -4746,8 +4577,8 @@ pub struct Config {
     /// default, which is on. A build without the `clock` feature refuses
     /// `Some(true)`.
     pub clock: Option<bool>,
-    /// The size in characters over which a tool result of an earlier
-    /// message is masked (ADR `old-tool-results-are-masked`). `None` is
+    /// The size in characters over which a tool result or an argument of an
+    /// earlier message is masked (ADR `old-tool-results-are-masked`). `None` is
     /// [`DEFAULT_MASK_OVER`]. `Some(0)` masks nothing. A build without the
     /// `masking` feature refuses any other value.
     pub mask_tool_results_over: Option<u32>,
@@ -4804,8 +4635,9 @@ pub struct Config {
     /// What the owner grants to the runs that no person watches (ADR
     /// `one-permission-model`).
     pub permissions: crate::permissions::PermissionsConfig,
-    /// A note for each retired key that the file still sets. The daemon
-    /// logs each one at start.
+    /// A note for each retired key that the file still sets.
+    /// [`Config::retired_notes`] gives them with the note of `[model]
+    /// window`.
     pub retired: Vec<String>,
     /// The `run_code` tool, when the config has the section.
     pub sandbox: Option<SandboxConfig>,
@@ -4818,6 +4650,9 @@ pub struct Config {
     /// `old-builds-leave-the-disk`). With none, the sweep takes the
     /// defaults.
     pub disk: Option<DiskConfig>,
+    /// The reversibility mode of the assistant, when the config has the
+    /// section (ADR `write-reversibility-in-shadow`). With none, it is off.
+    pub reversibility: Option<ReversibilityConfig>,
     /// Who decides a call that waits.
     pub approvals: ApprovalsConfig,
     /// The flow rules.
@@ -4959,6 +4794,21 @@ impl Config {
             .is_some_and(|section| section.projects.iter().any(|p| p.unattended))
     }
 
+    /// A note for each retired key that the file still sets, with what to
+    /// write instead. An old key still loads, so the agent starts (ADR
+    /// `one-permission-model`). The daemon logs each note at start and at
+    /// each reload, and `lg reload` prints it.
+    #[must_use]
+    pub fn retired_notes(&self) -> Vec<String> {
+        let window = self.model.window.map(|window| {
+            format!(
+                "[model] window = {window} is retired and lg ignores it. The window comes \
+                 from the model. Remove the key"
+            )
+        });
+        self.retired.iter().cloned().chain(window).collect()
+    }
+
     /// Whether the tick rule decides the runs that no person watches. Then
     /// the engine runs a tick with actions, and the rule narrows them to
     /// the grants (ADR `one-permission-model`). It decides when a grant
@@ -5008,6 +4858,7 @@ impl Config {
             scripts: None,
             jobs: None,
             disk: None,
+            reversibility: None,
             approvals: ApprovalsConfig::default(),
             flow: FlowConfig::default(),
             mcp: Vec::new(),
@@ -5050,6 +4901,10 @@ impl Config {
     /// - `default_owner` is `None` ([`ConfigError::NoOwner`]);
     /// - `default_owner` is not a valid owner name ([`ConfigError::BadUser`]);
     /// - the text has `[durability]` ([`ConfigError::Durability`]).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one field per section of the config, and each field calls one check"
+    )]
     pub fn parse_with_owner(text: &str, default_owner: Option<&str>) -> Result<Self, ConfigError> {
         let raw: Raw = toml::from_str(text)?;
         let (window, max_steps) = loop_bounds(&raw)?;
@@ -5060,7 +4915,8 @@ impl Config {
         let slack_allowed = raw.slack.allowed.iter().map(|id| slack_sender(id));
         let slack_allowed = slack_allowed.collect::<Result<_, _>>()?;
         let memory = memory(raw.memory)?;
-        let san_mateo_section = raw.san_mateo.map(san_mateo).transpose()?;
+        let (san_mateo_section, san_mateo_note) =
+            raw.san_mateo.map(san_mateo::san_mateo).transpose()?.unzip();
         let google_section = raw
             .google
             .map(|raw| google(raw, san_mateo_section.as_ref()))
@@ -5079,12 +4935,13 @@ impl Config {
                 )
             })
             .transpose()?;
-        let (tools_section, projects_section, permissions_section, retired) = grants(
+        let (tools_section, projects_section, permissions_section, mut retired) = grants(
             &raw.tools,
             raw.projects,
             raw.permissions,
             san_mateo_section.as_ref(),
         )?;
+        retired.extend(san_mateo_note.flatten());
         let (brief, heartbeat) = timed(raw.brief, raw.heartbeat, &memory.timezone)?;
         let (sandbox_section, scripts_section, jobs_section) =
             sandbox_and_scripts(raw.sandbox, raw.scripts, raw.jobs.as_ref())?;
@@ -5134,6 +4991,7 @@ impl Config {
             scripts: scripts_section,
             jobs: jobs_section,
             disk: raw.disk.map(disk::disk).transpose()?,
+            reversibility: raw.reversibility.map(reversibility::reversibility),
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),
@@ -5407,7 +5265,7 @@ mod tests {
                 ..SkillConsolidateConfig::default()
             }
         );
-        assert_eq!(none.skills.consolidate.cluster_at, 450);
+        assert_eq!(none.skills.consolidate.cluster_at, 550);
         assert_eq!(none.skills.consolidate.cluster_min, 3);
         assert_eq!(none.skills.consolidate.per_category, 5);
         for (key, bad) in [
@@ -6538,6 +6396,44 @@ mod tests {
     }
 
     #[test]
+    fn the_heartbeat_can_deliver_to_a_chat_user() {
+        let parse = |deliver: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[heartbeat]\ndeliver = \"{deliver}\""
+            ))
+        };
+        for (deliver, user) in [
+            ("discord:42", "discord:42"),
+            ("42", "discord:42"),
+            ("slack:U012AB3CD", "slack:U012AB3CD"),
+        ] {
+            let beat = parse(deliver).unwrap().heartbeat.unwrap();
+            assert_eq!(
+                beat.deliver.chat().map(SenderId::as_str),
+                Some(user),
+                "{deliver}"
+            );
+        }
+        assert_eq!(
+            parse("web").unwrap().heartbeat.unwrap().deliver.chat(),
+            None
+        );
+        // A name with no user, or a user that does not fit its service,
+        // names each form that works.
+        for bad in ["discord", "slack:42", "mail:me", ""] {
+            let error = parse(bad).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::HeartbeatDeliver(_)),
+                "{bad}: {error}"
+            );
+            let text = error.to_string();
+            for form in ["\"web\"", "\"discord:<id>\"", "\"slack:<id>\""] {
+                assert!(text.contains(form), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn a_bad_heartbeat_section_is_refused() {
         let parse =
             |section: &str| Config::parse(&format!("owner = \"mark\"\n[heartbeat]\n{section}"));
@@ -6681,12 +6577,9 @@ mod tests {
         let mut model_blocks = 0;
         for block in readme.split("```toml\n").skip(1) {
             let body = block.split("```").next().unwrap_or_default();
-            let text = if body.contains("owner =") {
-                body.to_owned()
-            } else {
-                format!("owner = \"m\"\n{body}")
-            };
-            match Config::parse(&text) {
+            // As `lg` reads it: the block as written, with $USER as the
+            // default owner.
+            match Config::parse_with_owner(body, Some("m")) {
                 Ok(config) if config.model.provider.is_some() => model_blocks += 1,
                 Ok(_) => {}
                 Err(error) => panic!("a README block does not parse: {error}\n{body}"),
@@ -6766,6 +6659,36 @@ mod tests {
     }
 
     #[test]
+    fn the_projects_section_names_the_token_of_the_git_proxy() {
+        let parse = |remote: &str, keys: &str| {
+            Config::parse(&format!(
+                "owner = \"m\"\n[san_mateo]\nremote = {{ url = \"https://zerg.fly.dev/sm\", \
+                 {remote} }}\n[[san_mateo.integration]]\nkey = \"github\"\n\
+                 provider = \"github\"\n[projects]\n{keys}[[projects.project]]\n\
+                 name = \"app\"\nintegration = \"github\"\nrepo = \"acme/app\"\n"
+            ))
+        };
+        let token = |remote: &str, keys: &str| {
+            let config = parse(remote, keys).unwrap();
+            config.projects.unwrap().git_token_env
+        };
+        let (bearer, grant) = ("bearer_env = \"MCP\"", "token_env = \"GRANT\"");
+        assert_eq!(token(bearer, ""), "MCP");
+        assert_eq!(token(bearer, "git_token_env = \"GIT\"\n"), "GIT");
+        assert_eq!(token(grant, "git_token_env = \"GIT\"\n"), "GIT");
+        // A grant token opens no git proxy, so nothing stands in for it.
+        for (remote, keys) in [(grant, ""), (bearer, "git_token_env = \"low\"\n")] {
+            assert!(
+                matches!(
+                    parse(remote, keys),
+                    Err(ConfigError::Projects(why)) if why.contains("git_token_env")
+                ),
+                "{remote} {keys}"
+            );
+        }
+    }
+
+    #[test]
     fn the_projects_section_needs_the_remote_and_finds_the_git_proxy() {
         let remote = "[san_mateo]\nremote = { url = \"https://zerg.fly.dev/sm\", \
                       bearer_env = \"ZERG_MCP_TOKEN\" }\n\
@@ -6787,8 +6710,19 @@ mod tests {
                 repo: String::from("acme/app"),
                 base: String::from("main"),
                 unattended: false,
+                sprite: false,
             })
         );
+        let boxed = parse(
+            "[projects]\n[[projects.project]]\nname = \"app\"\nintegration = \"github\"\n\
+             repo = \"a/b\"\nsprite = true\n",
+        )
+        .unwrap()
+        .projects
+        .unwrap();
+        assert!(boxed.projects[0].sprite);
+        assert!(boxed.any_sprite());
+        assert!(!section.any_sprite());
         let bad = |rest: &str| match parse(rest) {
             Err(ConfigError::Projects(why)) => why,
             other => panic!("{rest}: {other:?}"),
@@ -6824,9 +6758,30 @@ mod tests {
         );
         let alone = Config::parse("owner = \"m\"\n[projects]\n");
         assert!(matches!(alone, Err(ConfigError::Projects(why)) if why.contains("remote")));
-        // The shell mode waits for run_code in a project (#2952).
+        // The shell mode needs run_code in each checkout, so each project
+        // lives on a project Sprite.
         assert!(parse(&format!("[projects]\ntools = \"typed\"\n{}", one(""))).is_ok());
-        assert!(bad(&format!("[projects]\ntools = \"shell\"\n{}", one(""))).contains("#2952"));
+        let local = bad(&format!("[projects]\ntools = \"shell\"\n{}", one("")));
+        assert!(
+            local.contains("project Sprite") && local.contains("`app`"),
+            "{local}"
+        );
+        let boxed = parse(&format!(
+            "[projects]\ntools = \"shell\"\n{}",
+            one("sprite = true\n")
+        ))
+        .unwrap();
+        assert_eq!(
+            boxed.projects.unwrap().tools,
+            crate::config::ProjectTools::Shell
+        );
+        let other = "[[projects.project]]\nname = \"web\"\nintegration = \"github\"\n\
+                     repo = \"a/c\"\n";
+        let mixed = bad(&format!(
+            "[projects]\ntools = \"shell\"\n{}{other}",
+            one("sprite = true\n")
+        ));
+        assert!(mixed.contains("`web`"), "{mixed}");
     }
 
     #[test]
@@ -7632,161 +7587,6 @@ mod tests {
     }
 
     #[test]
-    fn the_san_mateo_section_is_read() {
-        assert_eq!(Config::parse("owner = \"m\"").unwrap().san_mateo, None);
-        let config = Config::parse("owner = \"m\"\n[san_mateo]\n").unwrap();
-        let section = config.san_mateo.unwrap();
-        assert_eq!(section.bind.to_string(), DEFAULT_SAN_MATEO_BIND);
-        assert_eq!(section.integrations, Vec::new());
-        let config = Config::parse(
-            "owner = \"m\"\n[san_mateo]\nbind = \"[::1]:4000\"\n\
-             [[san_mateo.integration]]\nkey = \"google\"\nprovider = \"google\"\n\
-             client_id = \"c\"\nclient_secret_env = \"LG_G_SECRET\"\nscopes = [\"s1\"]\n\
-             [[san_mateo.integration]]\nkey = \"gh.work\"\nprovider = \"github\"\nclient_id = \"\"\n",
-        )
-        .unwrap();
-        let section = config.san_mateo.unwrap();
-        assert_eq!(section.bind.port(), 4000);
-        assert_eq!(
-            section.integrations,
-            vec![
-                Integration {
-                    key: String::from("google"),
-                    provider: String::from("google"),
-                    client_id: Some(String::from("c")),
-                    client_secret_env: Some(String::from("LG_G_SECRET")),
-                    scopes: vec![String::from("s1")],
-                    app_link: None,
-                },
-                Integration {
-                    key: String::from("gh.work"),
-                    provider: String::from("github"),
-                    client_id: None,
-                    client_secret_env: None,
-                    scopes: Vec::new(),
-                    app_link: None,
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_github_app_integration_keeps_its_link() {
-        let parse = |link: &str| {
-            Config::parse(&format!(
-                "owner = \"m\"\n[san_mateo]\n[[san_mateo.integration]]\nkey = \"pr\"\n\
-                 provider = \"github-app\"\nclient_id = \"123\"\n\
-                 client_secret_env = \"LG_APP_KEY\"\napp_link = \"{link}\"\n"
-            ))
-        };
-        let config = parse("https://github.com/apps/lg-patches/").unwrap();
-        let section = config.san_mateo.unwrap();
-        assert_eq!(
-            section.integrations[0].app_link.as_deref(),
-            Some("https://github.com/apps/lg-patches")
-        );
-        for bad in [
-            "http://github.com/apps/x",
-            "https://github.com/apps/",
-            "https://evil.example/apps/x",
-            "https://github.com/apps/x/../y",
-        ] {
-            assert!(parse(bad).is_err(), "{bad}");
-        }
-        let remote = Config::parse(
-            "owner = \"m\"\n[san_mateo]\nremote = { url = \"https://zerg.example\", \
-             bearer_env = \"ZERG_MCP_TOKEN\" }\n[[san_mateo.integration]]\nkey = \"pr\"\n\
-             provider = \"github-app\"\napp_link = \"https://github.com/apps/x\"\n",
-        );
-        assert!(remote.is_err(), "the remote keeps the app");
-    }
-
-    #[test]
-    fn a_remote_san_mateo_keeps_no_local_key() {
-        let parse =
-            |section: &str| Config::parse(&format!("owner = \"m\"\n[san_mateo]\n{section}"));
-        let remote =
-            "remote = { url = \"https://zerg.fly.dev/sm/\", bearer_env = \"ZERG_MCP_TOKEN\" }\n";
-        let config = parse(&format!(
-            "{remote}[[san_mateo.integration]]\nkey = \"github\"\nprovider = \"github\"\n"
-        ))
-        .unwrap();
-        let section = config.san_mateo.unwrap();
-        assert_eq!(
-            section.remote,
-            Some(RemoteSanMateo {
-                url: String::from("https://zerg.fly.dev/sm"),
-                bearer_env: String::from("ZERG_MCP_TOKEN"),
-            })
-        );
-        assert_eq!(section.integrations.len(), 1);
-        let error = |section: &str| match parse(section) {
-            Err(ConfigError::SanMateo(error)) => error,
-            other => panic!("{other:?}"),
-        };
-        assert!(matches!(
-            error(&format!("{remote}bind = \"127.0.0.1:3003\"\n")),
-            SanMateoError::RemoteLocalKey(_)
-        ));
-        assert!(matches!(
-            error(&format!("{remote}catalog = \"p.yaml\"\n")),
-            SanMateoError::RemoteLocalKey(_)
-        ));
-        assert!(matches!(
-            error(&format!(
-                "{remote}[[san_mateo.integration]]\nkey = \"g\"\nprovider = \"g\"\nclient_id = \"x\"\n"
-            )),
-            SanMateoError::RemoteLocalKey(_)
-        ));
-        for url in [
-            "http://zerg.fly.dev/sm",
-            "https://",
-            "https://a@b/sm",
-            "ftp://x",
-        ] {
-            let text = format!("remote = {{ url = \"{url}\", bearer_env = \"T\" }}\n");
-            assert!(matches!(error(&text), SanMateoError::RemoteUrl(_)), "{url}");
-        }
-        assert!(matches!(
-            error("remote = { url = \"https://z/sm\", bearer_env = \"lower\" }\n"),
-            SanMateoError::Variable(_)
-        ));
-        assert!(matches!(
-            error("remote = { url = \"http://127.0.0.1:9/sm\", bearer_env = \"T\" }\n"),
-            SanMateoError::RemoteUrl(_)
-        ));
-    }
-
-    #[test]
-    fn a_bad_san_mateo_section_is_refused() {
-        let error = |section: &str| match Config::parse(&format!(
-            "owner = \"m\"\n[san_mateo]\n{section}"
-        )) {
-            Err(ConfigError::SanMateo(error)) => error,
-            other => panic!("{other:?}"),
-        };
-        assert!(matches!(error("bind = \"nope\"\n"), SanMateoError::Bind(_)));
-        assert!(matches!(
-            error("bind = \"0.0.0.0:3003\"\n"),
-            SanMateoError::NotLoopback(_)
-        ));
-        let one = |key: &str, extra: &str| {
-            format!("[[san_mateo.integration]]\nkey = \"{key}\"\nprovider = \"p\"\n{extra}")
-        };
-        assert!(matches!(error(&one("a b", "")), SanMateoError::Key(_)));
-        assert!(matches!(error(&one("", "")), SanMateoError::Key(_)));
-        let twice = format!("{}{}", one("a", ""), one("a", ""));
-        assert!(matches!(error(&twice), SanMateoError::KeyTwice(_)));
-        for var in ["lower", "1ABC", "A-B", ""] {
-            let extra = format!("client_secret_env = \"{var}\"\n");
-            assert!(
-                matches!(error(&one("a", &extra)), SanMateoError::Variable(_)),
-                "{var}"
-            );
-        }
-    }
-
-    #[test]
     fn the_model_section_names_each_model_and_refuses_an_empty_name() {
         let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n{text}"));
         assert_eq!(parse("").unwrap().model, ModelConfig::default());
@@ -7804,6 +7604,19 @@ mod tests {
         assert!(empty.to_string().contains("model.name"), "{empty}");
         assert!(parse("[model]\nprovider = \"gemini\"").is_err());
         assert!(parse("[model]\ntemperature = 1").is_err(), "an unknown key");
+    }
+
+    #[test]
+    fn the_model_section_names_a_tick_model_and_refuses_an_empty_one() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n{text}"));
+        assert_eq!(parse("").unwrap().model.tick_name, None);
+        let set = parse("[model]\ntick_name = \" vendor/cheap \"").unwrap();
+        assert_eq!(set.model.tick_name.as_deref(), Some("vendor/cheap"));
+        assert_eq!(set.model.tick_reasoning, None);
+        let low = parse("[model]\ntick_name = \"v\"\ntick_reasoning = \"low\"").unwrap();
+        assert_eq!(low.model.tick_reasoning, Some(ModelReasoning::Low));
+        let empty = parse("[model]\ntick_name = \" \"").unwrap_err();
+        assert!(empty.to_string().contains("model.tick_name"), "{empty}");
     }
 
     #[test]

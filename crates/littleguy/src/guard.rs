@@ -22,7 +22,7 @@ use autumn_harvest_agent::{
 };
 use littleguy_core::colleague::Verdict;
 
-use crate::sandbox::{ASK_REASON, Runtime, is_code};
+use crate::sandbox::{ASK_REASON, Runtime, empty_call, is_code};
 
 /// The reason that a `run_code` call waits under `approve = "untrusted"`.
 pub const UNTRUSTED_CODE_REASON: &str =
@@ -106,7 +106,7 @@ impl Preapproved {
 /// The tools that the engine adds to the harness itself, and `run_code`.
 /// None brings outside text that the mark counts. A sweep returns the
 /// answer of a quarantined run (ADR 0044).
-const ENGINE_TOOLS: [&str; 7] = [
+pub const ENGINE_TOOLS: [&str; 7] = [
     autumn_harvest_agent::memory::MEMORY_TOOL,
     autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
     autumn_harvest_agent::context_reset::SAVE_PROGRESS_TOOL,
@@ -313,6 +313,11 @@ pub struct Guard {
     pub colleague: Arc<Colleague>,
     /// The code calls that an unattended grant approved ahead of time.
     pub preapproved: Arc<Preapproved>,
+    /// The project tools, when a project has a project Sprite. `run_code`
+    /// with such a `project` then runs there, unasked (ADR
+    /// `a-project-runs-on-its-own-sprite`).
+    #[cfg(feature = "project-sprite")]
+    pub projects: Option<Arc<crate::projects::Projects>>,
 }
 
 /// The integration tools that are on. Each one has calls that always wait
@@ -360,6 +365,22 @@ impl Guard {
             })
     }
 
+    /// The `run_code` tool: the tool of `[sandbox]`, which a project
+    /// Sprite wraps when a project has one.
+    fn code_tool(&self) -> Option<Arc<dyn Tool>> {
+        let local = crate::sandbox::tool(
+            crate::sandbox::share(self.sandbox.as_ref()),
+            self.host.as_deref(),
+        );
+        #[cfg(feature = "project-sprite")]
+        if let Some(projects) = &self.projects {
+            return Some(
+                crate::projects::sprite::SpriteCode::new(local, Arc::clone(projects)).shared(),
+            );
+        }
+        local
+    }
+
     /// Gives the harness the `run_code` tool and the flow rules, and the
     /// profile the wait. Returns the gate, for the harness policy.
     #[must_use]
@@ -368,16 +389,31 @@ impl Guard {
         mut harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile, Arc<dyn ToolPolicy>) {
+        let code_tool = self.code_tool();
         let code = match (self.sandbox.is_some(), self.untrusted) {
             (false, _) => Code::Off,
             (true, _) if self.code_unasked => Code::Never,
             (true, None) => Code::Always,
             (true, Some(seen)) => Code::Untrusted(seen),
         };
-        harness = crate::sandbox::give(harness, self.sandbox, self.host.as_deref());
+        #[cfg(feature = "project-sprite")]
+        let sprites: BTreeSet<String> = self
+            .projects
+            .iter()
+            .flat_map(|projects| &projects.config.projects)
+            .filter(|project| project.sprite)
+            .map(|project| project.name.clone())
+            .collect();
+        #[cfg(not(feature = "project-sprite"))]
+        let sprites = BTreeSet::new();
+        harness = match code_tool {
+            Some(tool) => harness.tool(tool),
+            None => harness,
+        };
         let gate = ApprovalGate::new(code, self.always)
             .with_colleague(self.colleague)
-            .with_preapproved(self.preapproved);
+            .with_preapproved(self.preapproved)
+            .with_sprites(sprites);
         if !self.flow.is_empty() {
             harness = harness.flow_rules(self.flow);
         }
@@ -523,6 +559,9 @@ pub struct ReadOnlyRuns {
     /// The mark of outside text, set before a call that brings it runs
     /// (ADR `outside-text-is-held-apart`).
     marking: Option<Arc<Untrusted>>,
+    /// Where the policy notes who watches each run, for the provider calls
+    /// (ADR `calls-through-a-grant`).
+    watched: Arc<crate::ticks::Watched>,
 }
 
 impl ReadOnlyRuns {
@@ -535,7 +574,15 @@ impl ReadOnlyRuns {
             rules: ToolRules::only_effects(&BTreeSet::from([ToolEffect::ReadOnly])),
             colleague: None,
             marking: None,
+            watched: Arc::default(),
         }
+    }
+
+    /// Notes in `watched` whether a person watches the run of each call.
+    #[must_use]
+    pub fn noting(mut self, watched: Arc<crate::ticks::Watched>) -> Self {
+        self.watched = watched;
+        self
     }
 
     /// Marks `mark` before each call that brings outside text, with or
@@ -578,6 +625,10 @@ impl ToolPolicy for ReadOnlyRuns {
             if let Some(mark) = &self.marking {
                 mark.see_call(call.name.as_str(), tool);
             }
+            // The learn mode takes the first run that asks, so ask once.
+            let run = info.run_id.as_str();
+            let held = self.runs.holds(run);
+            self.watched.note(run, !info.unattended && !held);
             if let Some(colleague) = &self.colleague
                 && colleague.verdict(tool, false) == Verdict::Refuse
             {
@@ -585,11 +636,19 @@ impl ToolPolicy for ReadOnlyRuns {
                     reason: String::from(COLLEAGUE_REFUSED),
                 };
             }
-            if self.runs.holds(info.run_id.as_str()) {
+            if held {
                 let decision = self.rules.decide(call, tool, info).await;
                 if matches!(decision, ToolDecision::Deny { .. }) {
                     return decision;
                 }
+            }
+            // A code call with nothing to run asks no person and takes no
+            // place in a cap of the inner policy (issue #463).
+            if is_code(&call.name)
+                && tool.is_some()
+                && let Some(reason) = empty_call(&call.name, &call.arguments, tool)
+            {
+                return ToolDecision::Deny { reason };
             }
             self.inner.decide(call, tool, info).await
         })
@@ -609,6 +668,8 @@ pub struct ApprovalGate {
     always: Always,
     colleague: Arc<Colleague>,
     preapproved: Arc<Preapproved>,
+    /// The projects with a project Sprite. `run_code` there runs unasked.
+    sprites: BTreeSet<String>,
 }
 
 impl ApprovalGate {
@@ -622,7 +683,27 @@ impl ApprovalGate {
             always,
             colleague: Arc::default(),
             preapproved: Arc::default(),
+            sprites: BTreeSet::new(),
         }
+    }
+
+    /// The gate, with the projects that have a project Sprite. A code call
+    /// that names one runs there with no wait: the project Sprite holds
+    /// nothing of the agent, and its network reaches the package
+    /// registries only (ADR `a-project-runs-on-its-own-sprite`). The
+    /// colleague mark and the flow rules still hold.
+    #[must_use]
+    pub fn with_sprites(mut self, sprites: BTreeSet<String>) -> Self {
+        self.sprites = sprites;
+        self
+    }
+
+    /// Whether `call` names a project with a project Sprite.
+    fn on_sprite(&self, call: &ToolCall) -> bool {
+        call.arguments
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| self.sprites.contains(name))
     }
 
     /// The gate, with the code calls that the tick rule approves ahead of
@@ -642,7 +723,7 @@ impl ApprovalGate {
 
     /// Why `call` of the run `run` always waits for a person, or `None`.
     fn ask_reason(&self, run: &str, call: &ToolCall) -> Option<&'static str> {
-        if is_code(&call.name) && !self.preapproved.holds(run, &call.id) {
+        if is_code(&call.name) && !self.preapproved.holds(run, &call.id) && !self.on_sprite(call) {
             match &self.code {
                 Code::Off | Code::Never => {}
                 Code::Always => return Some(ASK_REASON),
@@ -822,6 +903,86 @@ mod tests {
             id: format!("c-{name}"),
             name: name.to_owned(),
             arguments: json!({}),
+        }
+    }
+
+    /// Only a run that the engine calls attended, and that lg does not hold
+    /// read-only, is watched (ADR `calls-through-a-grant`).
+    #[tokio::test]
+    async fn the_outer_policy_notes_who_watches_each_run() {
+        let runs = Arc::new(Unattended::default());
+        runs.hold("life:s2");
+        let watched = Arc::new(crate::ticks::Watched::default());
+        let policy = ReadOnlyRuns::new(Arc::new(autumn_harvest_agent::AllowAll), runs)
+            .noting(Arc::clone(&watched));
+        let read = tool("read", ToolEffect::ReadOnly, &[]);
+        for (run, unattended, is_watched) in [
+            ("life:s0", false, true),
+            ("life:s1", true, false),
+            ("life:s2", false, false),
+        ] {
+            let mut info = info(run);
+            info.unattended = unattended;
+            policy
+                .decide(&call_of("read"), Some(read.as_ref()), &info)
+                .await;
+            assert_eq!(watched.holds(run), is_watched, "{run}");
+        }
+    }
+
+    // Regression for issue #463: an empty code call raised an approval card
+    // for a call that could never run.
+    #[tokio::test]
+    async fn a_code_call_with_nothing_to_run_asks_nobody() {
+        let gate = ApprovalGate::new(Code::Always, Always::default());
+        let policy = ReadOnlyRuns::new(Arc::new(gate), Arc::default());
+        for name in [TOOL, crate::sandbox::JOB_TOOL] {
+            let schema = json!({"properties": {"runtime": {"enum": ["python3", "sh"]}}});
+            let code: Arc<dyn Tool> = Arc::new(
+                FnTool::new(name, "Runs code.", schema, |_| async {
+                    Ok(serde_json::Value::Null)
+                })
+                .effect(ToolEffect::Write)
+                .uses_workspace(),
+            );
+            for (arguments, missing) in [
+                (json!({}), "`runtime` and `code`"),
+                (serde_json::Value::Null, "`runtime` and `code`"),
+                (json!({"runtime": "python3"}), "`code`"),
+                (json!({"runtime": "python3", "code": " \n"}), "`code`"),
+                (json!({"code": "print(1)"}), "`runtime`"),
+            ] {
+                let call = ToolCall {
+                    arguments: arguments.clone(),
+                    ..call_of(name)
+                };
+                let decision = policy
+                    .decide(&call, Some(code.as_ref()), &info("life:s1"))
+                    .await;
+                let ToolDecision::Deny { reason } = decision else {
+                    panic!("{name} {arguments}: {decision:?}");
+                };
+                assert!(
+                    reason.starts_with(&format!("{name} got no {missing}, so nothing ran")),
+                    "{reason}"
+                );
+                assert!(reason.contains("one of python3, sh"), "{reason}");
+                // Each call starts clean, so no file of a part stays.
+                assert!(!reason.contains("in parts"), "{reason}");
+            }
+            let whole = ToolCall {
+                arguments: json!({"runtime": "sh", "code": "ls"}),
+                ..call_of(name)
+            };
+            assert_eq!(
+                policy
+                    .decide(&whole, Some(code.as_ref()), &info("life:s1"))
+                    .await,
+                ToolDecision::RequireApproval {
+                    reason: String::from(ASK_REASON)
+                },
+                "a whole {name} call still asks"
+            );
         }
     }
 
@@ -1042,6 +1203,37 @@ mod tests {
         );
         let local = ApprovalGate::new(Code::Never, Always::default());
         assert_eq!(local.decide_call(&job, None), ToolDecision::Allow);
+    }
+
+    #[test]
+    fn code_on_a_project_sprite_runs_unasked_but_keeps_the_colleague_rule() {
+        let call = |arguments: serde_json::Value| ToolCall {
+            id: String::from("c-1"),
+            name: String::from(crate::sandbox::TOOL),
+            arguments,
+        };
+        let colleague = Arc::new(Colleague::default());
+        let gate = ApprovalGate::new(Code::Always, Always::default())
+            .with_colleague(Arc::clone(&colleague))
+            .with_sprites(BTreeSet::from([String::from("app")]));
+        let boxed = call(json!({"project": "app", "runtime": "sh", "code": "cargo test"}));
+        assert_eq!(gate.decide_call(&boxed, None), ToolDecision::Allow);
+        // Code here, or in a project with no project Sprite, still asks.
+        let asks = ToolDecision::RequireApproval {
+            reason: String::from(ASK_REASON),
+        };
+        let here = call(json!({"runtime": "sh", "code": "ls"}));
+        assert_eq!(gate.decide_call(&here, None), asks);
+        let local = call(json!({"project": "local", "runtime": "sh", "code": "ls"}));
+        assert_eq!(gate.decide_call(&local, None), asks);
+        // After a colleague writes, the owner approves it.
+        colleague.see();
+        assert_eq!(
+            gate.decide_call(&boxed, None),
+            ToolDecision::RequireApproval {
+                reason: String::from(COLLEAGUE_REASON)
+            }
+        );
     }
 
     #[test]

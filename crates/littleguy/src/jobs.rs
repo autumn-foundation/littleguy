@@ -212,7 +212,18 @@ pub struct StartJob {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// A wall clock shorter than the job limit, in seconds.
+    #[serde(default, deserialize_with = "whole_secs")]
     pub timeout_secs: Option<u64>,
+}
+
+/// A whole number or null. It takes `60.0` too, as JSON Schema does.
+fn whole_secs<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<u64>, D::Error> {
+    match Value::deserialize(from)? {
+        Value::Null => Ok(None),
+        value => littleguy_core::tool_args::whole_u64(&value)
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("`timeout_secs` must be a whole number")),
+    }
 }
 
 fn refuse(message: impl Into<String>) -> AgentError {
@@ -796,6 +807,7 @@ fn job_status(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     // The output of a job may hold outside text.
     .label(labels::UNTRUSTED_INPUT)
     .shared()
@@ -822,11 +834,12 @@ fn job_wait(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
             let jobs = Arc::clone(&wait);
             async move {
                 let id = job_id(&input)?;
-                jobs.wait(&id, wait_for(input["wait_secs"].as_u64())).await
+                jobs.wait(&id, wait_for(littleguy_core::tool_args::whole_u64(&input["wait_secs"]))).await
             }
         },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .label(labels::UNTRUSTED_INPUT)
     .shared()
 }
@@ -859,6 +872,9 @@ fn job_cancel(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
         },
     )
     .effect(ToolEffect::Internal)
+    // A second cancel of a job finds it ended and changes nothing more
+    // (issue #474).
+    .idempotent()
     .shared()
 }
 

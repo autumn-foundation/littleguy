@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, WorkspaceMount};
 use littleguy_core::Config;
 use littleguy_stores::SqliteStores;
+use littleguy_stores::runtime_reads::{RuntimeFile as _, RuntimeReads};
 use littleguy_stores::runtime_state::{EntityState, StateReader};
 
 use crate::protocol::{Request, Response, WorkspaceEntry};
@@ -47,9 +48,12 @@ pub struct View {
     pub(super) approvals: Option<Arc<SqliteStores>>,
     /// The database path of the owner, for the workspace beside it.
     pub(super) db: PathBuf,
+    /// The codecs of the workspace snapshots.
+    pub(super) workspace_codecs: autumn_harvest::payload_codec::PayloadCodecs,
     /// The runtime database, for the state of the assistant and its past
     /// conversations.
-    pub(super) runtime: PathBuf,
+    /// The daemon keeps its connection and closes it.
+    pub(super) runtime: Arc<RuntimeReads>,
     /// The reader of the state of the assistant, which the daemon keeps.
     pub(super) state_reader: Arc<StateReader>,
     pub(super) assistant: AgentId,
@@ -59,6 +63,9 @@ pub struct View {
     pub(super) refine: Option<Arc<crate::refine::Refine>>,
     #[cfg(feature = "skills")]
     pub(super) skills_dir: Option<PathBuf>,
+    /// Why the last sync of the skills folder failed, or `None`.
+    #[cfg(feature = "skills")]
+    pub(super) skills_sync_failure: Option<String>,
     /// The vet model, for a dry run of the vet beside the loop.
     #[cfg(feature = "skills")]
     pub(super) vet: Arc<dyn autumn_harvest_agent::AgentModel>,
@@ -134,6 +141,21 @@ impl Reads {
                 .as_deref()
                 .and_then(|stores| super::waiting_in(stores, view.waiting_kinds)),
         })
+    }
+
+    /// Why the memory is off although the config turns it on. `None` when it
+    /// works, when the config turns it off, and before the first view.
+    #[cfg(feature = "aletheia")]
+    pub fn memory_down(&self) -> Option<String> {
+        let now = self.now.read().unwrap_or_else(PoisonError::into_inner);
+        now.as_ref()?.memory_down.clone()
+    }
+
+    /// A build without the store has no memory that fails to open.
+    #[cfg(not(feature = "aletheia"))]
+    pub const fn memory_down(&self) -> Option<String> {
+        let _ = self;
+        None
     }
 
     /// The answer to `request` from `uid`, when it is a read that needs no
@@ -235,7 +257,7 @@ impl View {
     #[cfg(feature = "diary")]
     async fn diary(&self, days: Option<u32>) -> Result<Response> {
         super::diary::answer(
-            &self.runtime,
+            littleguy_stores::runlog::RunLog::over(Arc::clone(&self.runtime)),
             self.stores.as_deref(),
             &self.config.memory.timezone,
             days,
@@ -261,7 +283,8 @@ impl View {
         match request {
             Request::Diary { days } => self.diary(*days).await,
             Request::Spend { since_ms } => {
-                spend(&self.runtime, self.stores.as_deref(), *since_ms).await
+                let keep_days = self.config.runs.keep_days;
+                spend(&self.runtime, self.stores.as_deref(), *since_ms, keep_days).await
             }
             _ => Ok(Response::Error {
                 message: String::from("this read cannot be answered"),
@@ -322,6 +345,7 @@ impl View {
         super::brief_wait::answer(
             &self.config,
             &self.runtime,
+            self.stores.as_deref(),
             &self.assistant,
             days,
             jiff::Timestamp::now(),
@@ -368,13 +392,92 @@ impl View {
         })
     }
 
-    /// The look-ahead list, the look-back list or the shelf, for a request
-    /// of one of them. `None` for any other request.
+    /// The reversibility counters of the assistant (ADR
+    /// `write-reversibility-in-shadow`). `None` when the snapshot cannot
+    /// give the state, so the loop reads it.
+    #[cfg(feature = "reversibility")]
+    fn reversibility(&self) -> Option<Result<Response>> {
+        let state = self.state()?;
+        Some(state.map(|state| super::reversibility::answer(&self.config, state.as_ref())))
+    }
+
+    /// What the owner can do on `record` beside the decision (ADR
+    /// `the-owner-undoes-a-step`).
+    #[cfg(feature = "reversibility")]
+    fn extras(
+        &self,
+        stores: &SqliteStores,
+        record: &littleguy_stores::ApprovalRecord,
+    ) -> crate::approvals::Extras {
+        super::reversibility::extras(&self.config, stores, record, |exec| {
+            let reader = autumn_harvest_sqlite::SqliteReader::open(self.runtime.path())?;
+            Ok(reader.load_history(exec)?)
+        })
+    }
+
+    /// A build without reversibility offers only the decision.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reversibility reads the history of the run"
+    )]
+    fn extras(
+        &self,
+        _stores: &SqliteStores,
+        _record: &littleguy_stores::ApprovalRecord,
+    ) -> crate::approvals::Extras {
+        crate::approvals::Extras::default()
+    }
+
+    /// Reversibility is off in a build without it.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with reversibility reads the state of the view, which the loop may have to read"
+    )]
+    fn reversibility(&self) -> Option<Result<Response>> {
+        Some(Ok(Response::Off {
+            message: crate::features::missing("reversibility", "reversibility"),
+        }))
+    }
+
+    /// The pages that `web_fetch` read in the last `days` days (ADR
+    /// `the-owner-sees-what-the-assistant-reads`).
+    #[cfg(feature = "sources")]
+    fn sources(&self, days: Option<u32>) -> Result<Response> {
+        super::sources::answer(
+            &self.config,
+            self.stores.as_deref(),
+            days,
+            jiff::Timestamp::now().as_millisecond(),
+        )
+    }
+
+    /// The sources are off in a build without them.
+    #[cfg(not(feature = "sources"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with the sources reads the fetch log of the view, which can fail"
+    )]
+    fn sources(&self, _days: Option<u32>) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("the sources", "sources"),
+        })
+    }
+
+    /// The look-ahead list, the look-back list, the shelf, the
+    /// reversibility counters or the sources, for a request of one of
+    /// them. `None` for any other request, and for a state that the
+    /// snapshot cannot give.
     fn looks(&self, request: &Request) -> Option<Result<Response>> {
         match request {
             Request::Ahead { hours } => Some(self.ahead(*hours)),
             Request::Lately { hours } => Some(self.lately(*hours)),
             Request::Shelf { days } => Some(self.shelf(*days)),
+            Request::Reversibility => self.reversibility(),
+            Request::Sources { days } => Some(self.sources(*days)),
             _ => None,
         }
     }
@@ -404,6 +507,16 @@ impl View {
             Request::Conversation { .. } => Some(Ok(Response::Error {
                 message: crate::features::missing("past conversations", "history"),
             })),
+            #[cfg(feature = "acp-load")]
+            Request::EditorThread { session } => Some(super::history::editor_thread(
+                &self.runtime,
+                &self.assistant,
+                session,
+            )),
+            #[cfg(not(feature = "acp-load"))]
+            Request::EditorThread { .. } => Some(Ok(Response::Error {
+                message: crate::features::missing("reopening an editor thread", "acp-load"),
+            })),
             Request::FindPast { words } => Some(self.find_past(words)),
             Request::Rhythm { days } => Some(self.rhythm(*days)),
             Request::BriefWait { days } => Some(self.brief_wait(*days)),
@@ -415,14 +528,12 @@ impl View {
     /// request, and for a state that the snapshot cannot give.
     pub(super) async fn answer(&self, request: &Request) -> Option<Result<Response>> {
         Some(match request {
-            Request::History => {
-                let state = self.state()?;
-                state.map(|state| Response::History {
-                    turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
-                })
-            }
-            Request::Unread | Request::MarkSeen { .. } | Request::Thread => {
-                return self.news(request);
+            Request::History
+            | Request::EditorReplay { .. }
+            | Request::Unread
+            | Request::MarkSeen { .. }
+            | Request::Thread => {
+                return self.talk(request);
             }
             Request::Workspace => {
                 let state = self.state()?;
@@ -440,18 +551,27 @@ impl View {
             }
             Request::Conversations
             | Request::Conversation { .. }
+            | Request::EditorThread { .. }
             | Request::FindPast { .. }
             | Request::Rhythm { .. }
             | Request::BriefWait { .. } => {
                 return self.past(request);
             }
-            Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
+            Request::Approvals => {
+                super::gate::approval_list(self.approvals.as_deref(), |stores, record| {
+                    self.extras(stores, record)
+                })
+            }
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
             Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),
             Request::MemoryEnded => super::conflicts::listing(&self.config, self.stores.as_deref()),
             Request::SqlProfile => Ok(super::sql_profile()),
-            Request::Ahead { .. } | Request::Lately { .. } | Request::Shelf { .. } => {
+            Request::Ahead { .. }
+            | Request::Lately { .. }
+            | Request::Shelf { .. }
+            | Request::Reversibility
+            | Request::Sources { .. } => {
                 return self.looks(request);
             }
             Request::Spend { .. } | Request::Diary { .. } => self.ledger(request).await,
@@ -522,13 +642,30 @@ impl View {
         let scripts = Some(super::scripts::listing_of(self.scripts.as_deref())?);
         #[cfg(not(feature = "scripts"))]
         let scripts: Option<Response> = None;
-        Ok(super::skills::with_chains(listed, scripts.as_ref()))
+        Ok(super::skills::with_sync_failure(
+            super::skills::with_chains(listed, scripts.as_ref()),
+            super::skills::unloaded(self.refine.is_some(), self.skills_sync_failure.as_deref()),
+        ))
     }
 
-    /// The unread count, a seen mark and the chat thread (ADR 0052, ADR
-    /// `news-outlives-the-window`).
-    fn news(&self, request: &Request) -> Option<Result<Response>> {
+    /// The conversation that goes on: its turns, the unread count, a seen
+    /// mark and the chat thread (ADR 0052, ADR `news-outlives-the-window`).
+    fn talk(&self, request: &Request) -> Option<Result<Response>> {
         Some(match request {
+            Request::History => {
+                let state = self.state()?;
+                state.map(|state| Response::History {
+                    turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
+                })
+            }
+            #[cfg(feature = "acp-load")]
+            Request::EditorReplay { conversation } => {
+                // Read the kept ops before the state. Then the window is at
+                // least as new as each op.
+                let kept = super::replay::kept(&self.runtime, &self.assistant, *conversation);
+                let state = self.state()?;
+                state.and_then(|state| Ok(super::replay::answer(kept?, state.as_ref())))
+            }
             // The seen mark is page bookkeeping in one row that no run
             // owns, so the write needs no loop. Before the stores open, the
             // loop opens them.
@@ -626,6 +763,10 @@ impl View {
             limit: *limit,
             as_of: as_of.as_deref(),
         };
+        // A store that did not open is not off: the config asks for it.
+        if let Some(why) = &self.memory_down {
+            return crate::memory_health::down_answer(why);
+        }
         crate::recall::answer(self.recaller.as_ref(), &ask).await
     }
 
@@ -645,7 +786,7 @@ impl View {
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
     fn state(&self) -> Option<Result<Option<AgentState>>> {
-        match committed_state(&self.state_reader, &self.runtime, &self.assistant) {
+        match committed_state(&self.state_reader, self.runtime.path(), &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
             Ok(Committed::State(state)) => Some(Ok(Some(*state))),
             Ok(Committed::Unknown) => None,
@@ -658,7 +799,10 @@ impl View {
         &self,
         state: Option<AgentState>,
     ) -> Result<autumn_harvest_agent::Workspace> {
-        let store = crate::tools::workspace_store(crate::tools::workspace_for(&self.db));
+        let store = crate::workspace_blobs::reader(
+            crate::tools::workspace_for(&self.db),
+            self.workspace_codecs.clone(),
+        );
         let mount = WorkspaceMount {
             scope: WorkspaceMount::agent_scope(self.assistant.as_str()),
             head: state.and_then(|state| state.workspace),
@@ -787,19 +931,32 @@ fn decode_snapshot(text: &str) -> Result<Committed> {
     Ok(Committed::State(Box::new(state)))
 }
 
+/// The longest time that a spend request takes to arrive. The client sets
+/// the start of the window before the daemon reads its own clock. Without
+/// this margin, a window equal to `[runs] keep_days` always looks longer.
+#[cfg(feature = "self-debug")]
+const SPEND_LAG_MS: i64 = 60_000;
+
 /// What the assistant spent since `since_ms`. The ledger read blocks,
-/// so it runs on a blocking thread.
+/// so it runs on a blocking thread. The purge of `[runs] keep_days` takes
+/// the calls of an old run, so an older window says that it is partial.
 #[cfg(feature = "self-debug")]
 async fn spend(
-    runtime: &std::path::Path,
+    runtime: &Arc<RuntimeReads>,
     stores: Option<&littleguy_stores::SqliteStores>,
     since_ms: i64,
+    keep_days: u32,
 ) -> Result<Response> {
-    let log = littleguy_stores::runlog::RunLog::new(runtime);
-    let rows = tokio::task::spawn_blocking(move || log.usage(since_ms))
-        .await
-        .context("the spend read stopped")?
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let log = littleguy_stores::runlog::RunLog::over(Arc::clone(runtime));
+    let (rows, first_ms) = tokio::task::spawn_blocking(move || {
+        Ok::<_, autumn_harvest_agent::AgentError>((log.usage(since_ms)?, log.first_call_ms()?))
+    })
+    .await
+    .context("the spend read stopped")?
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let asked_ms = jiff::Timestamp::now()
+        .as_millisecond()
+        .saturating_sub(SPEND_LAG_MS);
     let count = |n: i64| u64::try_from(n).unwrap_or(0);
     let models = rows
         .into_iter()
@@ -813,16 +970,18 @@ async fn spend(
         })
         .chain(trial_spend(stores, since_ms)?)
         .collect();
-    Ok(Response::Spend { since_ms, models })
+    Ok(Response::Spend {
+        since_ms,
+        models,
+        partial: super::runs::lost(since_ms, asked_ms, keep_days, first_ms),
+    })
 }
 
-/// The model calls of the eval trials of skills since `since_ms`, one row
-/// per model with ` (skill evals)` after its name, then those of the
-/// prompt optimizer with ` (prompt evals)`, then the vet calls with
-/// ` (skill vet)`, then the writing calls of task skills with
-/// ` (task skills)`. The trials run on the model of this agent, so their
-/// cost is its own (ADR `a-skill-proves-its-gain`).
-#[cfg(all(feature = "self-debug", feature = "skills"))]
+/// The model calls since `since_ms` that the cost ledger does not hold,
+/// one row per store and model, with the label of the store after the
+/// model, such as ` (skill evals)`. The calls run on the model of this
+/// agent, so their cost is its own (ADR `a-skill-proves-its-gain`).
+#[cfg(feature = "self-debug")]
 fn trial_spend(
     stores: Option<&littleguy_stores::SqliteStores>,
     since_ms: i64,
@@ -830,76 +989,18 @@ fn trial_spend(
     let Some(stores) = stores else {
         return Ok(Vec::new());
     };
-    let rows =
-        stores
-            .skill_trial_spend(since_ms)?
-            .into_iter()
-            .map(|row| crate::protocol::ModelSpend {
-                model: format!("{} (skill evals)", row.model),
-                calls: row.calls,
-                input_tokens: row.input_tokens,
-                output_tokens: row.output_tokens,
-                cost_usd_micros: row.cost_usd_micros,
-                unpriced_calls: row.unpriced,
-            });
-    // The trials of the prompt optimizer run on the same model (ADR
-    // `a-prompt-edit-proves-itself`).
-    #[cfg(feature = "prompt-optimizer")]
-    let prompts: Vec<crate::protocol::ModelSpend> = stores
-        .prompt_trial_spend(since_ms)?
+    Ok(stores
+        .off_ledger_spend(littleguy_stores::off_ledger::ALL, since_ms)?
         .into_iter()
-        .map(|row| crate::protocol::ModelSpend {
-            model: format!("{} (prompt evals)", row.model),
+        .map(|(label, row)| crate::protocol::ModelSpend {
+            model: format!("{} ({label})", row.model),
             calls: row.calls,
             input_tokens: row.input_tokens,
             output_tokens: row.output_tokens,
             cost_usd_micros: row.cost_usd_micros,
             unpriced_calls: row.unpriced,
         })
-        .collect();
-    #[cfg(not(feature = "prompt-optimizer"))]
-    let prompts = Vec::new();
-    // Each vet of a draft is one call, charged to the agent (ADR
-    // `a-skill-is-vetted-for-its-use`).
-    let vets = stores
-        .vet_spend(since_ms)?
-        .into_iter()
-        .map(|row| crate::protocol::ModelSpend {
-            model: format!("{} (skill vet)", row.model),
-            calls: row.calls,
-            input_tokens: row.input_tokens,
-            output_tokens: row.output_tokens,
-            cost_usd_micros: row.cost_usd_micros,
-            unpriced_calls: row.unpriced,
-        });
-    // Each task skill is one writing call, charged to the agent (ADR
-    // `a-metaskill-writes-the-skill`).
-    let written =
-        stores
-            .task_skill_spend(since_ms)?
-            .into_iter()
-            .map(|row| crate::protocol::ModelSpend {
-                model: format!("{} (task skills)", row.model),
-                calls: row.calls,
-                input_tokens: row.input_tokens,
-                output_tokens: row.output_tokens,
-                cost_usd_micros: row.cost_usd_micros,
-                unpriced_calls: row.unpriced,
-            });
-    Ok(rows.chain(prompts).chain(vets).chain(written).collect())
-}
-
-/// A build without skills runs no eval trials.
-#[cfg(all(feature = "self-debug", not(feature = "skills")))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the build with skills reads the store, which can fail"
-)]
-const fn trial_spend(
-    _stores: Option<&littleguy_stores::SqliteStores>,
-    _since_ms: i64,
-) -> Result<Vec<crate::protocol::ModelSpend>> {
-    Ok(Vec::new())
+        .collect())
 }
 
 /// The spend answer of a build without the run log, which reads no ledger.
@@ -909,9 +1010,10 @@ const fn trial_spend(
     reason = "the run log build awaits a blocking read, and the caller awaits both"
 )]
 async fn spend(
-    _runtime: &std::path::Path,
+    _runtime: &Arc<RuntimeReads>,
     _stores: Option<&littleguy_stores::SqliteStores>,
     _since_ms: i64,
+    _keep_days: u32,
 ) -> Result<Response> {
     Ok(Response::Off {
         message: crate::features::missing("the spend read", "self-debug"),
@@ -1027,5 +1129,153 @@ mod tests {
         assert_eq!(written.len(), 1);
         assert_eq!((written[0].calls, written[0].cost_usd_micros), (1, 9));
         assert_eq!(trial_spend(Some(&stores), 51).unwrap().len(), 0);
+    }
+
+    /// Two prompt trial calls, of the models `p` (9) and `q` (5).
+    #[cfg(feature = "prompt-optimizer")]
+    fn add_prompt_trials(stores: &littleguy_stores::SqliteStores) -> Result<()> {
+        use littleguy_stores::prompt_evals::{NewRun, OPTIMIZE, PromptTrial};
+        let run = NewRun {
+            kind: OPTIMIZE,
+            reason: "owner",
+            trials: 5,
+            margin: 100,
+            k: 3,
+            key: None,
+        };
+        let id = stores
+            .queue_prompt_run(&run, 10)?
+            .context("the run is queued")?;
+        let trial = PromptTrial {
+            case_id: String::from("a"),
+            arm: String::from("base"),
+            side: String::from("train"),
+            round: 0,
+            score: 1000,
+            status: 0,
+            rounds: None,
+            tokens: None,
+            ms: 50,
+            started_ms: 40,
+            answer: None,
+            trajectory: None,
+        };
+        let usage =
+            |model: &str, cost_usd_micros: u64| littleguy_stores::prompt_evals::TrialUsage {
+                model: String::from(model),
+                calls: 1,
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd_micros,
+                unpriced: 0,
+            };
+        stores.record_prompt_trial(id, &trial, &[usage("p", 9), usage("q", 5)])?;
+        Ok(())
+    }
+
+    /// Each store of calls outside the ledger shows as its own rows, in
+    /// one order: skill evals, prompt evals, vets, then task skills.
+    #[test]
+    fn the_spend_shows_each_store_outside_the_ledger() {
+        use littleguy_stores::skill_drafts::DraftEvals;
+        use littleguy_stores::skill_evals::{Arm, Trial, TrialUsage};
+        use littleguy_stores::skill_vets::{NewVet, SKILL, VetUsage};
+
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let used = |model: &str, cost_usd_micros: u64| TrialUsage {
+            model: String::from(model),
+            calls: 2,
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd_micros,
+            unpriced: 0,
+        };
+        let evals = DraftEvals {
+            null_hypothesis: "I searched by hand.",
+            evals: r#"[{"task":"t","checks":[{"contains":"x"}]}]"#,
+        };
+        stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals, 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let trial = Trial {
+            case_no: 0,
+            arm: Arm::With,
+            score: 1000,
+            status: 0,
+            rounds: Some(2),
+            tokens: Some(100),
+            ms: 50,
+            started_ms: 40,
+            skill_load: None,
+        };
+        stores
+            .record_skill_trial(run.id, &trial, &[used("a", 100), used("b", 300)])
+            .unwrap();
+        #[cfg(feature = "prompt-optimizer")]
+        add_prompt_trials(&stores).unwrap();
+        let vet = |model, at_ms| NewVet {
+            subject: SKILL,
+            name: "deploy",
+            draft: Some(1),
+            digest: "d",
+            verdict: "clear",
+            ops: "[]",
+            note: None,
+            prompt: "vet-1",
+            model,
+            usage: Some(VetUsage {
+                input_tokens: 3,
+                output_tokens: 1,
+                cost_usd_micros: None,
+            }),
+            at_ms,
+        };
+        stores.add_vet(&vet("v", 40)).unwrap();
+        // A vet with no call costs nothing and shows no row.
+        stores
+            .add_vet(&NewVet {
+                usage: None,
+                ..vet("", 41)
+            })
+            .unwrap();
+        stores
+            .add_task_skill(&NewTaskSkill {
+                key: "k",
+                source: FROM_GATE,
+                task_digest: "t",
+                metaskill: "m",
+                text: "1. Do.",
+                model: "w",
+                usage: None,
+                at_ms: 40,
+            })
+            .unwrap();
+        let rows: Vec<_> = trial_spend(Some(&stores), 0)
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.model,
+                    row.calls,
+                    row.input_tokens,
+                    row.cost_usd_micros,
+                    row.unpriced_calls,
+                )
+            })
+            .collect();
+        let mut want = vec![
+            (String::from("b (skill evals)"), 2, 10, 300, 0),
+            (String::from("a (skill evals)"), 2, 10, 100, 0),
+        ];
+        if cfg!(feature = "prompt-optimizer") {
+            want.push((String::from("p (prompt evals)"), 1, 1, 9, 0));
+            want.push((String::from("q (prompt evals)"), 1, 1, 5, 0));
+        }
+        want.push((String::from("v (skill vet)"), 1, 3, 0, 1));
+        want.push((String::from("w (task skills)"), 1, 0, 0, 1));
+        assert_eq!(rows, want);
+        assert_eq!(trial_spend(Some(&stores), 41).unwrap().len(), 0);
     }
 }

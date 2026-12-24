@@ -13,7 +13,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use super::{
-    ConfigError, RawTools, SanMateoConfig, ToolsConfig, chat_relay::service_url, is_name, is_repo,
+    ConfigError, RawTools, RemoteSanMateo, RemoteToken, SanMateoConfig, ToolsConfig,
+    chat_relay::service_url, is_name, is_repo, is_variable,
 };
 
 /// The longest project name.
@@ -34,8 +35,8 @@ pub enum ProjectTools {
     #[default]
     Typed,
     /// `run_code` with the checkout as its work folder, and no typed file
-    /// tools. The config refuses it until `run_code` runs in a project
-    /// (autumn-harvest issue #2952).
+    /// tools. `run_code` reaches a checkout only on a project Sprite, so
+    /// the config needs `sprite = true` on each project.
     Shell,
 }
 
@@ -51,10 +52,15 @@ pub(super) struct RawProjects {
     /// The default takes the URL of `[san_mateo] remote` and puts `/git`
     /// in place of its last `/sm`.
     git_url: Option<String>,
+    /// The variable that holds the token of the git proxy and of the
+    /// project Sprites, such as `ZERG_MCP_TOKEN`. The default is the
+    /// `bearer_env` of `[san_mateo] remote`. With `token_env` there, set
+    /// this key and `git_url`: a grant token opens no git proxy.
+    git_token_env: Option<String>,
     /// How the model works on the files: `typed` (the default) gives
     /// `project_read` and `project_edit`. `shell` hides them and leaves
-    /// `run_code` in the checkout. `shell` waits for `run_code` in a
-    /// project (autumn-harvest issue #2952), so the config refuses it now.
+    /// `run_code` in the checkout. `run_code` reaches a checkout only on a
+    /// project Sprite, so `shell` needs `sprite = true` on each project.
     tools: Option<ProjectTools>,
     /// The projects.
     #[serde(default)]
@@ -177,6 +183,12 @@ struct RawProject {
     /// open a draft PR. The default is false. The owner turns it on (ADR
     /// `one-permission-model`).
     unattended: Option<bool>,
+    /// Whether the work tree of the project lives on its own project
+    /// Sprite, which zerg holds (ADR `a-project-runs-on-its-own-sprite`).
+    /// lg keeps only the git folder then. zerg writes the key once the
+    /// project Sprite answers. The default is false. A build without the
+    /// feature `project-sprite` refuses true.
+    sprite: Option<bool>,
     /// A retired key: `unattended` now. lg still reads it, with a note.
     /// The schema leaves it out.
     #[schemars(skip)]
@@ -191,6 +203,9 @@ pub struct ProjectsConfig {
     pub dir: Option<PathBuf>,
     /// The base URL of the git proxy, with no trailing `/`.
     pub git_url: String,
+    /// The variable that holds the token of the git proxy and of the
+    /// project Sprites.
+    pub git_token_env: String,
     /// How the model works on the files of a checkout.
     pub tools: ProjectTools,
     /// The projects, in the order of the file.
@@ -200,6 +215,12 @@ pub struct ProjectsConfig {
 }
 
 impl ProjectsConfig {
+    /// Whether a project of the section lives on a project Sprite.
+    #[must_use]
+    pub fn any_sprite(&self) -> bool {
+        self.projects.iter().any(|project| project.sprite)
+    }
+
     /// The project named `name`.
     #[must_use]
     pub fn project(&self, name: &str) -> Option<&Project> {
@@ -220,6 +241,8 @@ pub struct Project {
     pub base: String,
     /// Whether a run that no person watches may code in the project.
     pub unattended: bool,
+    /// Whether the work tree lives on the project Sprite of the project.
+    pub sprite: bool,
 }
 
 /// Whether `name` is a project name.
@@ -264,6 +287,49 @@ pub(super) fn with_tools(
     Ok((tools, section))
 }
 
+/// The URL of the git proxy, and the variable of its token. Both follow
+/// from a `remote` with a bearer token. A grant remote needs both keys.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::Projects`] with the reason.
+fn git_proxy(
+    git_url: Option<String>,
+    git_token_env: Option<String>,
+    remote: &RemoteSanMateo,
+) -> Result<(String, String), ConfigError> {
+    let bad = |why: String| ConfigError::Projects(why);
+    let git_url = match git_url {
+        Some(url) => url.trim_end_matches('/').to_owned(),
+        None => git_url_of(&remote.url).ok_or_else(|| {
+            bad(format!(
+                "set git_url: the remote `{}` does not end in /sm",
+                remote.url
+            ))
+        })?,
+    };
+    if !service_url(&git_url) {
+        return Err(bad(format!(
+            "git_url `{git_url}` is not an https URL, or http on a loopback host"
+        )));
+    }
+    let git_token_env = match (git_token_env, &remote.token) {
+        (Some(name), _) => name,
+        (None, RemoteToken::Bearer(name)) => name.clone(),
+        (None, RemoteToken::Grant(_)) => {
+            return Err(bad(String::from(
+                "set git_token_env: the grant token of [san_mateo] remote opens no git proxy",
+            )));
+        }
+    };
+    if !is_variable(&git_token_env) {
+        return Err(bad(format!(
+            "git_token_env `{git_token_env}` is not an environment variable name"
+        )));
+    }
+    Ok((git_url, git_token_env))
+}
+
 /// Checks the `[projects]` section against the San Mateo remote. A
 /// retired key adds a note to `retired`.
 ///
@@ -278,12 +344,6 @@ fn projects(
     let bad = |why: String| ConfigError::Projects(why);
     let mutants = mutants(raw.mutants.as_ref())?;
     let tools = raw.tools.unwrap_or_default();
-    if tools == ProjectTools::Shell {
-        return Err(bad(String::from(
-            "tools = \"shell\" needs run_code in a project, which waits for \
-             autumn-harvest issue #2952 in the engine that lg uses",
-        )));
-    }
     let remote = san_mateo
         .and_then(|section| section.remote.as_ref())
         .ok_or_else(|| {
@@ -291,20 +351,7 @@ fn projects(
                 "it needs [san_mateo] remote: the daemon clones and pushes through zerg",
             ))
         })?;
-    let git_url = match raw.git_url {
-        Some(url) => url.trim_end_matches('/').to_owned(),
-        None => git_url_of(&remote.url).ok_or_else(|| {
-            bad(format!(
-                "set git_url: the remote `{}` does not end in /sm",
-                remote.url
-            ))
-        })?,
-    };
-    if !service_url(&git_url) {
-        return Err(bad(format!(
-            "git_url `{git_url}` is not an https URL, or http on a loopback host"
-        )));
-    }
+    let (git_url, git_token_env) = git_proxy(raw.git_url, raw.git_token_env, remote)?;
     if raw.project.len() > MAX_PROJECTS {
         return Err(bad(format!("it has more than {MAX_PROJECTS} projects")));
     }
@@ -363,11 +410,24 @@ fn projects(
             repo: project.repo.to_ascii_lowercase(),
             base,
             unattended,
+            sprite: project.sprite.unwrap_or(false),
         });
+    }
+    // The shell mode hides the typed file tools, so `run_code` must reach
+    // each checkout. It reaches one only on a project Sprite.
+    if tools == ProjectTools::Shell
+        && let Some(local) = projects.iter().find(|project| !project.sprite)
+    {
+        return Err(bad(format!(
+            "tools = \"shell\" needs run_code in each checkout, and run_code reaches a \
+             checkout only on a project Sprite: project `{}` has no `sprite = true`",
+            local.name
+        )));
     }
     Ok(ProjectsConfig {
         dir: raw.dir.map(PathBuf::from),
         git_url,
+        git_token_env,
         tools,
         projects,
         mutants,

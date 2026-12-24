@@ -43,6 +43,8 @@ cargo xtask profile daemon                         # callgrind, 5 messages
 cargo xtask profile daemon --tool dhat
 cargo xtask profile daemon --tool memcheck --messages 3
 cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
+cargo xtask profile daemon --messages 45 --reads 10 # and the reads of the owner
+cargo xtask profile daemon --messages 300 --restart # only the next start
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
@@ -53,9 +55,20 @@ tick for that long before the stop, and the callgrind summary prints the
 cost of one tick. The tick count follows the wall clock, so compare the
 cost of one tick, not the total. The summary also prints the cost of one
 op (one message) and of the memory work of one op: the episode append
-and the read of the stored episode log. `daemon.callgrind.txt` lists the functions by
+and the read of the stored episode log. It prints the cost of the model
+stack of one op: the wrappers around the model, which rewrite each
+request, and the offline answer. It prints the cost of the wake read of
+one tick too, the cost of one read of the commit count and the reads
+of one tick, and the whole cost and the wakes of the flusher of the
+memory log, a thread outside each op and each tick. With `--reads N` the
+owner reads the history, the rhythm, the diary and the spend N times
+through `lg`, and the summary prints the cost of one read. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
+
+With `--restart` a daemon with no valgrind takes the messages and stops,
+and the tool runs only its next start. The summary then prints the cost of
+that start, and how often it filled the vector index of the memory.
 
 ## Read a profile with care
 
@@ -180,3 +193,28 @@ calls fall through to the bins of an arena.
 The trade is memory. The peak resident set of the daemon after 200
 messages, without valgrind, grew from 72.7 MB to 110.1 MB. mimalloc keeps
 the freed pages of each thread for reuse.
+
+### The pages: the reads of the owner
+
+The run of 2026-12-22 read the pages, which no pass before had measured.
+A history, a rhythm or a diary page asks the runtime database, and so
+does `lg spend`. Each read opened a new connection, and SQLite parsed the
+whole schema of the engine for it, about 4.4 million instructions. The
+daemon now keeps one connection for these reads (ADR
+`the-owner-reads-keep-a-connection`). The numbers are the mean of
+`--reads 10`, so one read of the ten still opens the connection.
+
+| Path | Before | After |
+|---|---|---|
+| History read, 45 messages | 6,692,346 | 1,475,617 (-78%) |
+| History read, 200 messages | 9,203,791 | 3,875,888 (-58%) |
+| Rhythm read, 45 messages | 5,816,259 | 634,358 (-89%) |
+| Rhythm read, 200 messages | 7,789,495 | 2,555,037 (-67%) |
+| Diary read, 45 messages | 5,124,537 | 150,489 (-97%) |
+| Diary read, 200 messages | 5,523,804 | 543,302 (-90%) |
+| Spend read, 45 messages | 5,235,611 | 220,024 (-96%) |
+| Spend read, 200 messages | 5,800,035 | 794,371 (-86%) |
+
+`strace` counts 2,472 syscalls for 80 reads after 45 messages, down from
+7,982. What is left of a history and a rhythm read walks each op of the
+history, so it grows with the history.

@@ -352,6 +352,73 @@ async fn a_call_that_does_not_fit_the_usage_never_runs() {
     // The run exited 0, which the usage does not name.
     let (_, scripts, _) = bench.listing();
     assert_eq!(scripts[0].unnamed_exits, [0]);
+    // Issue 341: later calls trim that run from the log. The listing still
+    // names its code.
+    for n in 0..=littleguy_stores::scripts::MAX_RUNS {
+        bench
+            .scripts
+            .stores
+            .record_script_run(&NewScriptRun {
+                key: &format!("later-{n}"),
+                name: "other",
+                args: &[],
+                stdin: None,
+                run_id: "r",
+                outcome: "refused: changed",
+                duration_ms: 0,
+                at_ms: now_ms(),
+            })
+            .unwrap();
+    }
+    let (_, scripts, runs) = bench.listing();
+    assert!(runs.iter().all(|run| run.name == "other"));
+    assert_eq!(scripts[0].unnamed_exits, [0]);
+}
+
+/// Issue 344: the usage line puts a name in `<>` or `[]`, so a name that
+/// holds one of them, or a line break, reads as more arguments.
+#[tokio::test]
+async fn a_draft_with_an_argument_name_that_breaks_the_usage_line_is_refused() {
+    let bench = Bench::new(false);
+    let draft = |name: &str| {
+        json!({
+            "name": "walk",
+            "purpose": "Serve a test.",
+            "runtime": "sh",
+            "description": "Walk.",
+            "code": ECHO,
+            "usage": {"args": [{"name": name, "pattern": "x"}], "exits": []},
+        })
+    };
+    for (n, name) in ["a> <b", "a] [b", "a\nb", "a\tb", "a\u{1b}b", "a\u{202e}b"]
+        .into_iter()
+        .enumerate()
+    {
+        let error = bench
+            .call("propose_script", draft(name), &format!("p{n}"))
+            .await
+            .unwrap_err();
+        assert!(
+            error.message().contains("argument 1") && !error.message().contains(name),
+            "{name:?}: {}",
+            error.message()
+        );
+    }
+    bench
+        .call("propose_script", draft("the repo_name-1"), "ok")
+        .await
+        .unwrap();
+}
+
+/// Issue 344: `\d` matches any Unicode digit, so the schema says to write
+/// `[0-9]`.
+#[test]
+fn the_usage_schema_names_the_ascii_digits() {
+    let schema = usage_schema();
+    let hint = schema["properties"]["args"]["items"]["properties"]["pattern"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(hint.contains("[0-9]") && hint.contains(r"\d"), "{hint}");
 }
 
 #[tokio::test]

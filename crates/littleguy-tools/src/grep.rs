@@ -81,11 +81,7 @@ fn hits(path: &str, text: &str, regex: &Regex, room: usize) -> (Vec<Hit>, bool) 
 fn grep(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
     let regex = pattern(input)?;
     let prefix = input["path"].as_str().unwrap_or_default();
-    let limit = input["limit"]
-        .as_u64()
-        .and_then(|limit| usize::try_from(limit).ok())
-        .unwrap_or(DEFAULT_GREP_MATCHES)
-        .max(1);
+    let limit = crate::limit_or(input, DEFAULT_GREP_MATCHES)?;
     let workspace = ctx
         .workspace
         .as_ref()
@@ -108,7 +104,7 @@ fn grep(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
             searched += 1;
             if found.len() == limit {
                 // The room is full: a match here is one more than it shows.
-                more = more || regex.is_match(text);
+                more = more || hits(path, text, &regex, 0).1;
                 continue;
             }
             let (hits, cut) = hits(path, text, &regex, limit - found.len());
@@ -151,6 +147,7 @@ pub fn grep_files_tool() -> Arc<dyn Tool> {
         |input, ctx| async move { grep(&input, &ctx) },
     )
     .effect(ToolEffect::ReadOnly)
+    .idempotent()
     .uses_workspace()
     .shared()
 }

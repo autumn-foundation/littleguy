@@ -18,8 +18,10 @@
 pub mod build;
 mod load;
 pub mod model;
+#[cfg(feature = "skills")]
+mod skill_load;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use std::path::Path;
 
@@ -28,6 +30,8 @@ use serde_json::Value;
 
 pub use build::trajectory;
 pub use model::Trajectory;
+#[cfg(feature = "skills")]
+pub use skill_load::skill_load;
 
 /// What the trajectory says about the agent and the run, beside the
 /// history.

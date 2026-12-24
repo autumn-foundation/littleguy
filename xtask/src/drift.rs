@@ -14,14 +14,20 @@
 //! `client_secret_env = "LG_GITHUB_CLIENT_SECRET"`. The code never names
 //! it, so the check skips that line.
 //!
+//! The second kind is a config key of `lg.toml`, such as
+//! `[permissions] unattended`. [`keys`] checks it against the committed
+//! schema.
+//!
 //! `check` runs in `cargo xtask ci` and in a test, so CI refuses a page
-//! that names a variable the code dropped.
+//! that names a variable the code dropped or a key that `lg.toml` dropped.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use smop::prelude::*;
+
+mod keys;
 
 /// The docs files at the root of the repository.
 const ROOT_DOCS: &[&str] = &["README.md", "CLAUDE.md", "lg.toml.example"];
@@ -174,14 +180,18 @@ fn code_of(root: &Path) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-/// Fails with each variable that the docs name and the code does not.
+/// Fails with each variable that the docs name and the code does not,
+/// and with each config key that the docs name and `lg.toml` does not.
 pub fn check(root: &Path) -> Result<()> {
     let docs = docs_of(root)?;
     let code = code_of(root)?;
-    let problems = missing(&docs, &code);
+    let mut problems = missing(&docs, &code);
+    let (stale_keys, read) = keys::problems(root)?;
+    problems.extend(stale_keys);
     if problems.is_empty() {
         println!(
-            "drift: every LG_ variable in {} docs files is in the code",
+            "drift: every LG_ variable in {} docs files is in the code, \
+             and every config key in {read} files is in lg.toml",
             docs.len()
         );
         return Ok(());
@@ -190,7 +200,7 @@ pub fn check(root: &Path) -> Result<()> {
         eprintln!("{problem}");
     }
     bail!(
-        "{} places in the docs name a variable that the code does not",
+        "{} places in the docs name a variable or a config key that the code does not",
         problems.len()
     )
 }

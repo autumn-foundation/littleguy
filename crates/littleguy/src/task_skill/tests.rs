@@ -26,6 +26,7 @@ fn writer(model: &Arc<Scripted>) -> (tempfile::TempDir, Arc<SqliteStores>, Write
         Arc::clone(model) as Arc<dyn AgentModel>,
         Arc::clone(&stores),
         skills,
+        true,
     );
     writer.set_tools(vec![(
         String::from("web_fetch"),
@@ -46,6 +47,9 @@ fn the_request_holds_the_metaskill_the_task_the_tools_and_the_kept_names() {
     assert!(request.contains("# Task\n\nSort my inbox.\n"));
     assert!(request.contains("- gmail: Read mail."));
     assert!(request.contains("# Kept skills\n\ntriage-inbox"));
+    let titled = super::request(crate::metaskill::STARTING, "t", &[], &[]);
+    assert!(titled.starts_with("# Metaskill\n\n## Read the task\n"));
+    assert_eq!(titled.matches("# Metaskill").count(), 1, "one title only");
     let empty = super::request("m", "t", &[], &[]);
     assert!(empty.contains("(none listed)") && empty.contains("(none)"));
 }
@@ -54,6 +58,8 @@ fn the_request_holds_the_metaskill_the_task_the_tools_and_the_kept_names() {
 fn a_summary_is_the_first_sentence_cut_short() {
     assert_eq!(summary("Read a page. Then more."), "Read a page.");
     assert_eq!(summary(&"a".repeat(400)).chars().count(), MAX_TOOL_CHARS);
+    let long = summary(&"abcdefghi ".repeat(40));
+    assert!(long.ends_with(" abcdefghi…"), "{long}");
 }
 
 #[tokio::test]
@@ -282,4 +288,43 @@ async fn the_wrapper_sends_the_dropped_history() {
     model.chat(&request).await.unwrap();
     assert_eq!(model.model_id(), Some("vetter-1"));
     assert_eq!(inner.seen.lock().unwrap().as_slice(), ["next"]);
+}
+
+/// The op that settles its task skills finds the rows of its tool calls by
+/// its run. A call key of the engine is a hash, so the key of a row puts
+/// the run first (issue #474). A tick of another run keeps its rows.
+#[test]
+fn an_op_settles_the_task_skill_that_its_tool_call_wrote() {
+    let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+    let call = |run: &str| ToolContext::new(RunId::new(run), "c1");
+    let (ours, tick) = (row_key(&call("inc:s4")), row_key(&call("inc:s40")));
+    for key in [ours.as_str(), tick.as_str()] {
+        stores
+            .add_task_skill(&littleguy_stores::task_skills::NewTaskSkill {
+                key,
+                source: FROM_TOOL,
+                task_digest: "t1",
+                metaskill: "m1",
+                text: key,
+                model: "vendor/model",
+                usage: None,
+                at_ms: 1,
+            })
+            .unwrap();
+    }
+    let op = littleguy_stores::task_skills::OpKeys {
+        gate: "gate:m1",
+        run: Some("inc:s4"),
+    };
+    assert_eq!(stores.settle_task_skills(0, &op, "answered").unwrap(), 1);
+    let settled: Vec<(String, Option<String>)> = stores
+        .task_skills(10)
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.text, row.outcome))
+        .collect();
+    assert_eq!(
+        settled,
+        [(tick, None), (ours, Some(String::from("answered")))]
+    );
 }

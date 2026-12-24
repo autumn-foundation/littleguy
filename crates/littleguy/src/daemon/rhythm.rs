@@ -12,7 +12,6 @@
 //! window may have lost some.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use anyhow::Result;
 use autumn_harvest_agent::AgentId;
@@ -21,6 +20,7 @@ use jiff::tz::TimeZone;
 use littleguy_core::rhythm::{DEFAULT_DAYS, Heartbeat, MAX_DAYS, tally};
 use littleguy_core::{Config, QuietHours};
 use littleguy_stores::conversations::times;
+use littleguy_stores::runtime_reads::RuntimeReads;
 
 use crate::protocol::Response;
 
@@ -35,7 +35,7 @@ const DAY_MS: i64 = 86_400_000;
 /// Returns an error when the file cannot be read.
 pub(super) fn answer(
     config: &Config,
-    db: &Path,
+    db: &RuntimeReads,
     assistant: &AgentId,
     days: Option<u32>,
     now: Timestamp,
@@ -65,24 +65,13 @@ pub(super) fn answer(
         now_ms,
         zone,
         days,
-        partial: lost(since_ms, now_ms, config.runs.keep_days, found.first_ms),
+        partial: super::runs::lost(since_ms, now_ms, config.runs.keep_days, found.first_ms),
         rhythm: tally(&moments, written),
         heartbeat: config.heartbeat.as_ref().map(|beat| Heartbeat {
             quiet: beat.quiet.map(line),
             zone: beat.timezone.clone(),
         }),
     })
-}
-
-/// Whether turns of the window from `since_ms` may be gone at `now_ms`.
-/// The purge deletes the runs that ended more than `keep_days` before
-/// now, so a window that starts inside the kept days lost nothing. An
-/// older window lost turns when the oldest op that is left came after its
-/// start, or when no op is left. A clear of the transcript leaves no mark
-/// of a purge, so the read never asks the transcript.
-pub(super) fn lost(since_ms: i64, now_ms: i64, keep_days: u32, first_ms: Option<i64>) -> bool {
-    let horizon_ms = now_ms.saturating_sub(i64::from(keep_days).saturating_mul(DAY_MS));
-    since_ms < horizon_ms && first_ms.is_none_or(|first| first > since_ms)
 }
 
 /// Quiet hours as `lg.toml` writes them, such as `23:00-07:00`.
@@ -94,22 +83,6 @@ fn line(quiet: QuietHours) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_window_past_the_kept_days_is_partial_unless_older_ops_remain() {
-        let now = 100 * DAY_MS;
-        let since = now - 60 * DAY_MS;
-        // The oldest op came after the start: a purge took the rest, also
-        // when the oldest run began after a clear of the transcript.
-        assert!(lost(since, now, 30, Some(now - 29 * DAY_MS)));
-        assert!(lost(since, now, 30, None));
-        // An op older than the window is left, so nothing of it is gone.
-        assert!(!lost(since, now, 30, Some(since - 1)));
-        assert!(!lost(since, now, 30, Some(since)));
-        // A window inside the kept days lost nothing.
-        assert!(!lost(now - 28 * DAY_MS, now, 30, Some(now - DAY_MS)));
-        assert!(!lost(now - 28 * DAY_MS, now, 30, None));
-    }
 
     #[test]
     fn quiet_hours_read_as_the_config_writes_them() {

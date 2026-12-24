@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 
 use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, GOAL, IDEA, LOG,
-    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, SUBJECT,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, SUBJECT, TOOL,
 };
 use super::{AletheiaStores, agent, now_ms};
 use crate::memory_health::{
@@ -34,9 +34,9 @@ use crate::memory_health::{
 };
 
 /// Each label that littleguy writes, in the order that a page lists them.
-pub const LABELS: [&str; 18] = [
-    FACT, EPISODE, ENTITY, NOTE, IDEA, GOAL, SKILL, SCRIPT, FINDING, PAGE, SCOPE, EDIT_KEY, LOG,
-    LOG_ENTRY, LOG_KEY, DERIVED, CLEAR, META,
+pub const LABELS: [&str; 19] = [
+    FACT, EPISODE, ENTITY, NOTE, IDEA, GOAL, SKILL, SCRIPT, TOOL, FINDING, PAGE, SCOPE, EDIT_KEY,
+    LOG, LOG_ENTRY, LOG_KEY, DERIVED, CLEAR, META,
 ];
 
 /// The most nodes that one browse returns.
@@ -275,52 +275,6 @@ fn count(value: usize) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
 }
 
-/// The nodes, the edges, the versions and the WAL of `read`. A read that
-/// panicked takes the nodes and the edges from the current state, which
-/// keeps no version counters. Its versions and its WAL stay empty.
-fn from_read(
-    read: super::recount::StatsRead,
-    engine: &autumn_plugin_aletheiadb::aletheiadb::AletheiaDB,
-) -> (u64, u64, Versions, Wal) {
-    use super::recount::StatsRead;
-    let (stats, miscounted) = match read {
-        StatsRead::Counted(stats) => (stats, false),
-        StatsRead::Miscounted(stats) => (stats, true),
-        StatsRead::Unread => {
-            let versions = Versions {
-                miscounted: true,
-                ..Versions::default()
-            };
-            return (
-                count(engine.node_count()),
-                count(engine.edge_count()),
-                versions,
-                Wal::default(),
-            );
-        }
-    };
-    let historical = &stats.historical;
-    let versions = Versions {
-        node_versions: count(historical.total_node_versions),
-        edge_versions: count(historical.total_edge_versions),
-        anchors: count(historical.anchor_count),
-        deltas: count(historical.delta_count),
-        miscounted,
-    };
-    let wal = Wal {
-        durability: stats.wal.durability_mode.clone(),
-        lsn: stats.wal.current_lsn,
-        appends: stats.wal.total_appends,
-        healthy: stats.wal.healthy,
-    };
-    (
-        count(stats.current.node_count),
-        count(stats.current.edge_count),
-        versions,
-        wal,
-    )
-}
-
 /// The bytes under `path`, with each file in each directory under it. A
 /// link counts as itself, never as what it points to.
 fn bytes_under(path: &Path) -> u64 {
@@ -418,10 +372,7 @@ impl AletheiaStores {
         let stats = self
             .db
             .with_engine("memory_health", |engine| {
-                // Counters that disagree make `stats()` panic in a debug
-                // build, and give an incorrect count in a release build
-                // (issue #228). Neither fails the read.
-                let read = super::recount::read_stats(engine);
+                let stats = engine.stats();
                 // The planner counts the labels and the vectors. A refresh
                 // reads index lengths, never each node.
                 engine.refresh_statistics();
@@ -437,14 +388,24 @@ impl AletheiaStores {
                     })
                     .filter(|label| label.nodes > 0)
                     .collect();
-                let (nodes, edges, versions, wal) = from_read(read, engine);
+                let historical = &stats.historical;
                 Ok::<_, AletheiaDbError>(EngineStats {
-                    nodes,
-                    edges,
+                    nodes: count(stats.current.node_count),
+                    edges: count(stats.current.edge_count),
                     vectors: count(planner.vector_count()),
                     labels,
-                    versions,
-                    wal,
+                    versions: Versions {
+                        node_versions: count(historical.total_node_versions),
+                        edge_versions: count(historical.total_edge_versions),
+                        anchors: count(historical.anchor_count),
+                        deltas: count(historical.delta_count),
+                    },
+                    wal: Wal {
+                        durability: stats.wal.durability_mode.clone(),
+                        lsn: stats.wal.current_lsn,
+                        appends: stats.wal.total_appends,
+                        healthy: stats.wal.healthy,
+                    },
                 })
             })
             .await

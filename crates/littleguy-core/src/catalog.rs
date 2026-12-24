@@ -18,9 +18,16 @@
 //! `formal/verus/src/catalog.rs` proves that a hidden tool is always a
 //! catalog tool, and never a core or meta tool. It also proves that an
 //! unwrap reaches only an offered tool that the lens hides, in the exact
-//! form. It proves that [`page`] lists each match once, in order. Each
-//! body between the mirror markers matches the proof. `verus_mirror` fails when
+//! form. It proves that [`page`] lists each match once, in order. It
+//! proves that [`fused`] keeps each match of the words or the meaning, and
+//! puts each tool whose name holds every query word first. Each body
+//! between the mirror markers matches the proof. `verus_mirror` fails when
 //! they drift.
+//!
+//! A discover call ranks by the words and by the meaning (ADR
+//! `catalogs-search-by-meaning`). [`rank`] matches the words. The mirror of
+//! AletheiaDB gives the closest items by meaning. [`fuse`] joins the two
+//! lists with the score of [`fused`].
 
 /// The meta tool that finds catalog tools.
 pub const DISCOVER_TOOLS: &str = "discover_tools";
@@ -222,6 +229,146 @@ pub fn rank<'a>(query: &str, items: impl IntoIterator<Item = (&'a str, &'a str)>
     scored.into_iter().map(|(_, index)| index).collect()
 }
 
+/// The most matches by meaning that one discover call joins.
+///
+/// An embedder gives a score above zero to most pairs of texts. So the meaning adds
+/// only its closest items, and a query still matches a few items, not the
+/// whole catalog.
+pub const MEANING_HITS: usize = 10;
+
+/// The most items that [`fused`] scores apart. Each score then fits a
+/// `u64`. A catalog past it scores its later items as its last one.
+pub const MAX_FUSED: u64 = 0xFFFF_FFFF;
+
+/// Whether `name` holds each word of `query`, and the query has a word.
+///
+/// Such an item comes before each other match (ADR
+/// `catalogs-search-by-meaning`). So a model that asks for a tool by its
+/// name gets that tool first.
+#[must_use]
+pub fn named(query: &str, name: &str) -> bool {
+    let words = words(query);
+    let name = name.to_lowercase();
+    !words.is_empty() && words.iter().all(|word| name.contains(word.as_str()))
+}
+
+/// The score of one item of [`fuse`], higher first.
+///
+/// `total` counts the items, at most [`MAX_FUSED`]. `word_at` is the
+/// place of the item in the word ranking, when `in_words`. `meaning_at` is
+/// its place in the meaning ranking, when `in_meaning`. Each list gives
+/// its first item `total + 1` and each later item one less, down to one.
+/// So an item in both lists beats an item in one list at the same place.
+/// An item that is `named` gets `2 * total + 3` more, so it beats each
+/// item that is not. An item in neither list and not named scores zero,
+/// and the discover call leaves it out. `formal/verus/src/catalog.rs`
+/// proves it.
+#[must_use]
+pub const fn fused(
+    total: u64,
+    in_words: bool,
+    word_at: u64,
+    in_meaning: bool,
+    meaning_at: u64,
+    named: bool,
+) -> u64 {
+    // mirror-begin fused
+    let words = if in_words {
+        if word_at < total {
+            total - word_at + 1
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    let meaning = if in_meaning {
+        if meaning_at < total {
+            total - meaning_at + 1
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    if named {
+        words + meaning + 2 * total + 3
+    } else {
+        words + meaning
+    }
+    // mirror-end fused
+}
+
+/// The place of each item of `list`, the first place of a repeat.
+fn places(list: &[usize]) -> std::collections::BTreeMap<usize, u64> {
+    let mut places = std::collections::BTreeMap::new();
+    for (at, index) in list.iter().enumerate() {
+        places
+            .entry(*index)
+            .or_insert_with(|| u64::try_from(at).unwrap_or(u64::MAX));
+    }
+    places
+}
+
+/// The positions of `items` that match `query`, best first, by the words
+/// and by the meaning.
+///
+/// `meaning` holds the positions of the items closest to the query by
+/// meaning, best first. Only its first [`MEANING_HITS`] positions of an
+/// item count. A query with no word, or no meaning, ranks as [`rank`]
+/// does. Each match of [`rank`] and each counted match of the meaning comes
+/// once. Items with equal scores keep the order of [`rank`], then the order
+/// of the meaning.
+#[must_use]
+pub fn fuse(query: &str, items: &[(&str, &str)], meaning: &[usize]) -> Vec<usize> {
+    let by_words = rank(query, items.iter().copied());
+    if !has_words(query) {
+        return by_words;
+    }
+    let mut by_meaning: Vec<usize> = Vec::new();
+    for index in meaning {
+        if by_meaning.len() == MEANING_HITS {
+            break;
+        }
+        if *index < items.len() && !by_meaning.contains(index) {
+            by_meaning.push(*index);
+        }
+    }
+    if by_meaning.is_empty() {
+        return by_words;
+    }
+    let total = u64::try_from(items.len())
+        .unwrap_or(MAX_FUSED)
+        .min(MAX_FUSED);
+    let (word_places, meaning_places) = (places(&by_words), places(&by_meaning));
+    let mut candidates = by_words;
+    candidates.extend(
+        by_meaning
+            .iter()
+            .filter(|index| !word_places.contains_key(index)),
+    );
+    let mut scored: Vec<(u64, usize)> = candidates
+        .into_iter()
+        .map(|index| {
+            let word_at = word_places.get(&index).copied();
+            let meaning_at = meaning_places.get(&index).copied();
+            let name = items.get(index).map_or("", |(name, _)| *name);
+            let score = fused(
+                total,
+                word_at.is_some(),
+                word_at.unwrap_or(0),
+                meaning_at.is_some(),
+                meaning_at.unwrap_or(0),
+                named(query, name),
+            );
+            (score, index)
+        })
+        .collect();
+    // A stable sort keeps the order of the candidates between equal scores.
+    scored.sort_by_key(|scored| std::cmp::Reverse(scored.0));
+    scored.into_iter().map(|(_, index)| index).collect()
+}
+
 /// The mark at the end of the id of an unwrapped call. The lens adds it
 /// when it unwraps a call. The lens removes it before the provider reads
 /// the id. It uses only the characters of a provider id.
@@ -237,6 +384,31 @@ pub fn marked(id: &str) -> String {
 #[must_use]
 pub fn unmarked(id: &str) -> Option<&str> {
     id.strip_suffix(UNWRAP_MARK)
+        .filter(|model| !model.is_empty())
+}
+
+/// The mark at the end of the id of a `discover_tools` or `describe_tool`
+/// call to which the lens added [`IN_TOOL_LIST`]. The lens removes the mark
+/// and the key before the provider reads the call.
+pub const NOTED_MARK: &str = "_with_tool_list";
+
+/// The input key that the lens adds to a noted call.
+///
+/// It holds the names of the catalog tools that the request also shows in
+/// the tool list. So the meta tool tells the model to call each one by its
+/// own name.
+pub const IN_TOOL_LIST: &str = "in_tool_list";
+
+/// `id` with [`NOTED_MARK`].
+#[must_use]
+pub fn noted(id: &str) -> String {
+    format!("{id}{NOTED_MARK}")
+}
+
+/// The id of the model when `id` has [`NOTED_MARK`], else `None`.
+#[must_use]
+pub fn unnoted(id: &str) -> Option<&str> {
+    id.strip_suffix(NOTED_MARK)
         .filter(|model| !model.is_empty())
 }
 
@@ -369,6 +541,17 @@ mod tests {
     }
 
     #[test]
+    fn a_note_goes_on_and_comes_off_and_is_not_an_unwrap() {
+        assert_eq!(noted("toolu_1"), "toolu_1_with_tool_list");
+        assert_eq!(unnoted(&noted("toolu_1")), Some("toolu_1"));
+        assert_eq!(unnoted("toolu_1"), None);
+        assert_eq!(unnoted(NOTED_MARK), None);
+        assert_eq!(unnoted(&marked("toolu_1")), None);
+        assert_eq!(unmarked(&noted("toolu_1")), None);
+        assert!(is_tool_name(NOTED_MARK));
+    }
+
+    #[test]
     fn the_core_and_the_meta_tools_do_not_overlap() {
         for name in CORE_TOOLS {
             assert!(!is_meta(name), "{name}");
@@ -418,6 +601,143 @@ mod tests {
         fn a_mark_round_trips(id in "[A-Za-z0-9_-]{1,40}") {
             let mark = marked(&id);
             prop_assert_eq!(unmarked(&mark), Some(id.as_str()));
+        }
+    }
+
+    const ITEMS: [(&str, &str); 4] = [
+        ("gmail_send", "Send a message from the mailbox."),
+        ("calendar_list", "List the events of a day."),
+        ("web_fetch", "Read a page of the web."),
+        ("send_sms", "Text a phone."),
+    ];
+
+    #[test]
+    fn the_meaning_adds_a_tool_that_no_word_matches() {
+        // "email" is in no name and no description: the words find nothing.
+        assert_eq!(
+            rank("email someone", ITEMS.iter().copied()),
+            Vec::<usize>::new()
+        );
+        assert_eq!(fuse("email someone", &ITEMS, &[0, 3]), vec![0, 3]);
+    }
+
+    #[test]
+    fn a_named_tool_comes_before_a_closer_meaning() {
+        // The meaning puts `gmail_send` first, but `send_sms` holds the
+        // word in its name, and so does `gmail_send`. Both named, so the
+        // one in both lists wins. A tool that is not named comes after.
+        assert_eq!(fuse("send", &ITEMS, &[2, 0]), vec![0, 3, 2]);
+        assert_eq!(fuse("sms", &ITEMS, &[0, 1, 3]), vec![3, 0, 1]);
+    }
+
+    #[test]
+    fn with_no_word_or_no_meaning_the_words_rank_alone() {
+        let all = rank("", ITEMS.iter().copied());
+        assert_eq!(fuse("", &ITEMS, &[3, 2]), all);
+        assert_eq!(
+            fuse("send", &ITEMS, &[]),
+            rank("send", ITEMS.iter().copied())
+        );
+        // A position past the items is not an item.
+        assert_eq!(
+            fuse("send", &ITEMS, &[9]),
+            rank("send", ITEMS.iter().copied())
+        );
+    }
+
+    #[test]
+    fn only_the_first_meaning_hits_count() {
+        let many: Vec<(String, String)> = (0..30)
+            .map(|n| (format!("tool_{n}"), format!("does thing {n}")))
+            .collect();
+        let items: Vec<(&str, &str)> = many
+            .iter()
+            .map(|(name, text)| (name.as_str(), text.as_str()))
+            .collect();
+        let meaning: Vec<usize> = (0..30).rev().collect();
+        let found = fuse("zzz", &items, &meaning);
+        assert_eq!(found.len(), MEANING_HITS);
+        assert_eq!(found[0], 29);
+    }
+
+    #[test]
+    fn a_name_holds_each_word() {
+        assert!(named("gmail send", "gmail_send"));
+        assert!(named("GMAIL", "gmail_send"));
+        assert!(!named("gmail sms", "gmail_send"));
+        assert!(!named("", "gmail_send"));
+    }
+
+    #[test]
+    fn the_fused_score_rewards_both_lists_and_the_name() {
+        assert_eq!(fused(10, false, 0, false, 0, false), 0);
+        assert_eq!(fused(10, true, 0, false, 0, false), 11);
+        assert_eq!(fused(10, true, 0, true, 0, false), 22);
+        assert_eq!(fused(10, true, 9, false, 0, false), 2);
+        assert_eq!(fused(10, true, 20, false, 0, false), 1);
+        assert_eq!(fused(10, true, 9, false, 0, true), 25);
+        assert_eq!(fused(MAX_FUSED, true, 0, true, 0, true), 4 * MAX_FUSED + 5);
+    }
+
+    fn rankings() -> impl Strategy<Value = (Vec<(String, String)>, String, Vec<usize>)> {
+        (
+            prop::collection::vec(("[a-c_]{1,6}", "[a-c ]{0,12}"), 0..8),
+            "[a-c ]{0,6}",
+            prop::collection::vec(0usize..10, 0..14),
+        )
+    }
+
+    proptest! {
+        #[test]
+        fn a_fused_score_is_above_zero_only_for_a_match(
+            total in 0u64..1_000,
+            in_words: bool,
+            word_at in 0u64..2_000,
+            in_meaning: bool,
+            meaning_at in 0u64..2_000,
+            is_named: bool,
+        ) {
+            let score = fused(total, in_words, word_at, in_meaning, meaning_at, is_named);
+            prop_assert_eq!(score > 0, in_words || in_meaning || is_named);
+            prop_assert_eq!(score > 2 * total + 2, is_named);
+        }
+
+        #[test]
+        fn fuse_lists_each_match_once_with_each_named_item_first(
+            (owned, query, meaning) in rankings()
+        ) {
+            let items: Vec<(&str, &str)> = owned
+                .iter()
+                .map(|(name, text)| (name.as_str(), text.as_str()))
+                .collect();
+            let found = fuse(&query, &items, &meaning);
+            let mut seen = std::collections::BTreeSet::new();
+            prop_assert!(found.iter().all(|index| seen.insert(*index)), "no repeat");
+            let by_words = rank(&query, items.iter().copied());
+            prop_assert!(by_words.iter().all(|index| seen.contains(index)), "each word match");
+            if has_words(&query) {
+                let mut counted = Vec::new();
+                for index in &meaning {
+                    if counted.len() < MEANING_HITS
+                        && *index < items.len()
+                        && !counted.contains(index)
+                    {
+                        counted.push(*index);
+                    }
+                }
+                prop_assert!(counted.iter().all(|index| seen.contains(index)), "each meaning hit");
+                prop_assert_eq!(seen.len(), by_words.len() + counted.iter().filter(|i| !by_words.contains(i)).count());
+                let first_unnamed = found
+                    .iter()
+                    .position(|index| !named(&query, items[*index].0))
+                    .unwrap_or(found.len());
+                prop_assert!(
+                    found[first_unnamed..].iter().all(|index| !named(&query, items[*index].0)),
+                    "each named item comes first"
+                );
+            } else {
+                prop_assert_eq!(found, by_words);
+            }
         }
     }
 }

@@ -9,6 +9,7 @@
 //!
 //! The module comes with the `skills` feature, which needs `refine`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
@@ -56,9 +57,18 @@ fn add_refusal(shelf: &skills::Shelf, name: &str, taken: bool, replace: bool) ->
     }
 }
 
-/// Why skills are off in this daemon, or `None` when they work.
-fn off_reason(daemon: &Daemon) -> Option<String> {
-    off_for(daemon.skills_dir().is_some(), daemon.refine.is_some())
+/// Why `request` is off in this daemon, or `None` when it works.
+fn off_reason(daemon: &Daemon, request: &Request) -> Option<String> {
+    let (has_dir, has_refine) = (daemon.skills_dir().is_some(), daemon.refine.is_some());
+    match request {
+        Request::Skills
+        | Request::Metaskill
+        | Request::SetMetaskill { .. }
+        | Request::DecideMetaskillEdit { .. } => {
+            metaskill_off_for(has_dir, has_refine, daemon.kit.config.skills.mode)
+        }
+        _ => off_for(has_dir, has_refine),
+    }
 }
 
 /// Why skills are off with or without a folder and a refine section.
@@ -75,8 +85,23 @@ pub(super) fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
     })
 }
 
+/// Why the metaskill is off, or `None` when it works. A task skill goes
+/// into the turn, not into the overlay. So with `mode = "metaskill"` the
+/// metaskill works with no `[refine]` section (issue #383). In shelf mode
+/// it is off with the skills.
+fn metaskill_off_for(
+    has_dir: bool,
+    has_refine: bool,
+    mode: littleguy_core::config::SkillMode,
+) -> Option<String> {
+    let writes = mode == littleguy_core::config::SkillMode::Metaskill;
+    off_for(has_dir, has_refine || writes)
+}
+
 /// The answer to a listing of the skills: off, or the skills of `dir`
-/// and the drafts of `stores`.
+/// and the drafts of `stores`. In metaskill mode with no `[refine]`
+/// section, the listing carries the metaskill and says that no kept skill
+/// loads.
 ///
 /// # Errors
 ///
@@ -88,7 +113,12 @@ pub(super) fn listing_of(
     config: &SkillsConfig,
     consolidation_only: bool,
 ) -> Result<Response> {
-    if let Some(message) = off_for(dir.is_some(), has_refine) {
+    let off = if consolidation_only {
+        off_for(dir.is_some(), has_refine)
+    } else {
+        metaskill_off_for(dir.is_some(), has_refine, config.mode)
+    };
+    if let Some(message) = off {
         return Ok(Response::Off { message });
     }
     let listed = listing(dir, stores, config)?;
@@ -237,9 +267,26 @@ impl Daemon {
             .or_else(|| self.skills_default.clone())
     }
 
+    /// Why the skills of `dir` load nothing with no `[refine]` section, or
+    /// `None` when the folder has no skill or did not change since the last
+    /// note.
+    pub(super) fn unused_skills(&mut self, dir: &std::path::Path) -> Option<String> {
+        let stamp = skills::stamp(dir);
+        if self.skills_unused == stamp {
+            return None;
+        }
+        self.skills_unused = stamp;
+        (!self.skills_unused.is_empty())
+            .then(|| off_for(true, false))
+            .flatten()
+    }
+
     /// Puts the skills of the folder in the overlay, when the folder changed
     /// since the last sync. A failure goes to the log once: the next change
-    /// of the folder tries again.
+    /// of the folder tries again. The failure also stays in the skills
+    /// listing until a sync succeeds. A log line alone hid a failed sync
+    /// for weeks (autumn-harvest issue #3163). With no `[refine]` section,
+    /// no skill loads, and the log says so once for each change.
     pub(super) async fn sync_skills(&mut self) {
         // The skill tools read the folder of the config that runs now.
         self.kit.skills_dir.set(self.skills_dir());
@@ -248,9 +295,21 @@ impl Daemon {
             .set_consolidate(self.kit.config.skills.consolidate);
         self.kit.skills_dir.set_mode(self.kit.config.skills.mode);
         {
-            let (Some(dir), Some(refine)) = (self.skills_dir(), self.refine.as_deref()) else {
+            let Some(dir) = self.skills_dir() else {
                 return;
             };
+            let Some(refine) = self.refine.as_deref() else {
+                if let Some(reason) = self.unused_skills(&dir) {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        skills = self.skills_unused.len(),
+                        reason,
+                        "no skill of the folder loads"
+                    );
+                }
+                return;
+            };
+            self.skills_unused.clear();
             let stamp = skills::stamp(&dir);
             if self.skills_stamp.as_ref() == Some(&stamp) {
                 return;
@@ -276,15 +335,22 @@ impl Daemon {
                                 skills = found.skills.len(),
                                 "the skills changed"
                             );
+                            self.skills_sync_failure = None;
                         }
-                        Ok(None) => {}
+                        Ok(None) => self.skills_sync_failure = None,
                         Err(error) => {
-                            tracing::warn!(error = %format!("{error:#}"), "the skills did not reach the overlay");
+                            let error = format!("{error:#}");
+                            tracing::warn!(error = %error, "the skills did not reach the overlay");
+                            self.skills_sync_failure =
+                                Some(format!("the skills did not reach the assistant: {error}"));
                         }
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(error = %format!("{error:#}"), "the skills folder does not read");
+                    let error = format!("{error:#}");
+                    tracing::warn!(error = %error, "the skills folder does not read");
+                    self.skills_sync_failure =
+                        Some(format!("the skills folder does not read: {error}"));
                 }
             }
             self.skills_stamp = Some(stamp);
@@ -300,7 +366,10 @@ impl Daemon {
             &self.kit.config.skills,
         )?;
         let scripts = self.scripts_request(Request::Scripts)?;
-        Ok(with_chains(listed, Some(&scripts)))
+        Ok(with_sync_failure(
+            with_chains(listed, Some(&scripts)),
+            unloaded(self.refine.is_some(), self.skills_sync_failure.as_deref()),
+        ))
     }
 
     /// Gathers the kept library of the daemon for a dry run of the vet.
@@ -342,7 +411,7 @@ impl Daemon {
     /// Handles one skills request of the owner. Each change answers with the
     /// listing after it, and syncs the overlay at once.
     pub(super) async fn skills_request(&mut self, request: Request) -> Result<Response> {
-        if let Some(message) = off_reason(self) {
+        if let Some(message) = off_reason(self, &request) {
             return Ok(
                 if matches!(request, Request::Skills | Request::SkillConsolidation) {
                     Response::Off { message }
@@ -408,10 +477,10 @@ impl Daemon {
                     return refused(format!("{draft} is not a draft that waits"));
                 }
             }
-            Request::DeclineSkillMerge { digest } => {
+            request @ (Request::DeclineSkillMerge { .. } | Request::ProposeMerge { .. }) => {
                 let consolidate = self.kit.config.skills.consolidate;
                 if let Some(reason) =
-                    decline_merge(self.kit.stores.as_deref(), &dir, consolidate, &digest)?
+                    merge_request(self.kit.stores.as_deref(), &dir, consolidate, &request)?
                 {
                     return refused(reason);
                 }
@@ -518,10 +587,18 @@ fn current_vet(
     let Some((found, _)) = stores.skill_draft_any(draft)? else {
         return Ok(None);
     };
-    let digest = crate::skill_vet::Subject::of_draft(&found).digest();
     Ok(stores
         .draft_vet(littleguy_stores::skill_vets::SKILL, draft)?
-        .filter(|vet| vet.digest == digest))
+        .filter(|vet| vets_text(vet, &found)))
+}
+
+/// Whether `vet` holds for the text of `draft` now. The vet of an older
+/// revision does not.
+fn vets_text(
+    vet: &littleguy_stores::skill_vets::Vet,
+    draft: &littleguy_stores::skill_drafts::SkillDraft,
+) -> bool {
+    vet.digest == crate::skill_vet::Subject::of_draft(draft).digest()
 }
 
 /// Writes the draft `found` into `dir` as the skill of `author`, and
@@ -614,6 +691,12 @@ fn decline_merge(
             "the consolidation needs the memory store",
         )));
     };
+    // An ask of the owner for a merge across agents that no draft answers
+    // yet closes the same way.
+    if crate::skill_merge::outside::decline(stores, digest)? {
+        tracing::info!("the owner kept the skills of a merge across agents apart");
+        return Ok(None);
+    }
     let kept: Vec<(String, Option<String>)> = skills::load(dir)?
         .skills
         .into_iter()
@@ -647,15 +730,53 @@ fn decline_merge(
     Ok(None)
 }
 
-/// Declines the waiting draft `draft`. A declined merge keeps its cluster
-/// apart until it changes. Returns whether it waited.
+/// Handles a keep-apart of a cluster, or an ask for a merge across agents.
+/// The answer is why it refuses, or `None`.
+fn merge_request(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    config: littleguy_core::config::SkillConsolidateConfig,
+    request: &Request,
+) -> Result<Option<String>> {
+    match request {
+        Request::DeclineSkillMerge { digest } => decline_merge(stores, dir, config, digest),
+        Request::ProposeMerge { key, sources } => {
+            propose_outside(stores, dir, config, key, sources)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Keeps the ask `key` of the owner for a merge across agents (ADR
+/// `skills-consolidate-before-accept`). The answer is why it refuses, or
+/// `None`.
+fn propose_outside(
+    stores: Option<&littleguy_stores::SqliteStores>,
+    dir: &std::path::Path,
+    config: littleguy_core::config::SkillConsolidateConfig,
+    key: &str,
+    sources: &[crate::protocol::OutsideSource],
+) -> Result<Option<String>> {
+    let Some(stores) = stores else {
+        return Ok(Some(String::from(
+            "the consolidation needs the memory store",
+        )));
+    };
+    let kept = skills::load(dir)?.skills;
+    Ok(crate::skill_merge::outside::take(stores, &kept, config.on, key, sources)?.err())
+}
+
+/// Declines the waiting draft `draft`, or a merge draft that the gate
+/// closed as `no_gain`. A declined merge keeps its cluster apart until it
+/// changes, and closes the owner's ask of a merge across agents. Returns
+/// whether it waited.
 ///
 /// # Errors
 ///
 /// Returns an error when the store fails.
 pub(super) fn decline_draft(stores: &littleguy_stores::SqliteStores, draft: i64) -> Result<bool> {
-    let found = stores.skill_draft(draft)?;
-    if !stores.close_skill_draft(draft, false)? {
+    let found = stores.skill_draft_any(draft)?.map(|(found, _)| found);
+    if !stores.close_skill_draft(draft, false)? && !stores.decline_failed_merge(draft)? {
         return Ok(false);
     }
     if let Some(found) = found {
@@ -873,22 +994,18 @@ fn listing(
         None => Vec::new(),
     };
     let path = |path: &std::path::Path| path.display().to_string();
-    let run_entry = |run: littleguy_stores::skill_evals::EvalRun| -> Result<_> {
-        let trials = match stores {
-            Some(stores) => stores.eval_run_trials(run.id)?,
-            None => Vec::new(),
-        };
-        Ok(eval_run_entry(run, &trials))
+    let mut parts = match stores {
+        Some(stores) => ListingParts::read(stores, &drafts)?,
+        None => ListingParts::default(),
     };
     let mut entries = Vec::with_capacity(drafts.len());
     for draft in drafts {
-        let (run, vet) = match stores {
-            Some(stores) => (
-                stores.draft_eval_run(draft.id)?,
-                current_vet(stores, draft.id)?.map(vet_entry),
-            ),
-            None => (None, None),
-        };
+        let run = parts.draft_runs.remove(&draft.id);
+        let vet = parts
+            .draft_vets
+            .remove(&draft.id)
+            .filter(|vet| vets_text(vet, &draft))
+            .map(vet_entry);
         let variant_diff = variant_diff(&found.skills, &draft);
         entries.push(SkillDraftEntry {
             revises: found.skills.iter().any(|skill| skill.name == draft.name),
@@ -902,17 +1019,17 @@ fn listing(
             body: draft.body,
             created_ms: draft.created_ms,
             null_hypothesis: draft.null_hypothesis,
-            evals: run.map(run_entry).transpose()?,
+            evals: run.map(|run| parts.run_entry(run)),
             vet,
         });
     }
     let (gate, eval_runs, kept_evals) = match stores {
         Some(stores) => {
             let gate = eval_gate(stores, evals)?;
-            let runs = with_kept_runs(stores.eval_runs(LISTED_RUNS)?, stores.kept_skill_runs()?)
+            let runs = std::mem::take(&mut parts.runs)
                 .into_iter()
-                .map(run_entry)
-                .collect::<Result<Vec<_>>>()?;
+                .map(|run| parts.run_entry(run))
+                .collect();
             let kept = stores.kept_skill_evals()?;
             (Some(gate), runs, kept)
         }
@@ -922,22 +1039,7 @@ fn listing(
         Some(stores) => Some(consolidation_of(&found, stores, config)?),
         None => None,
     };
-    let mut skills = Vec::with_capacity(found.skills.len());
-    for skill in found.skills {
-        let vet = match stores {
-            Some(stores) => kept_skill_vet(stores, &skill)?.map(vet_entry),
-            None => None,
-        };
-        skills.push(SkillEntry {
-            validated: validation_of(&kept_evals, &skill),
-            path: path(&skill.path),
-            name: skill.name,
-            description: skill.description,
-            body: skill.body,
-            author: skill.author,
-            vet,
-        });
-    }
+    let skills = skill_entries(found.skills, stores, &kept_evals)?;
     Ok(Response::Skills {
         consolidation,
         drafts: entries,
@@ -955,7 +1057,67 @@ fn listing(
         kept_evals: kept_evals.into_iter().map(|kept| kept.name).collect(),
         chains: Vec::new(),
         metaskill: Some(Box::new(metaskill_entry(dir, stores, config.mode)?)),
+        sync_failure: None,
     })
+}
+
+/// The runs, the vets and the trials that a listing shows, each kind read
+/// at once. A read per draft and per run would grow with the library (ADR
+/// `sql-profiling`).
+#[derive(Default)]
+struct ListingParts {
+    /// The newest run of each waiting draft, by draft.
+    draft_runs: HashMap<i64, littleguy_stores::skill_evals::EvalRun>,
+    /// The newest vet of each waiting draft, by draft. It can be of an
+    /// older text.
+    draft_vets: HashMap<i64, littleguy_stores::skill_vets::Vet>,
+    /// The log of the gate, with the run of each kept skill.
+    runs: Vec<littleguy_stores::skill_evals::EvalRun>,
+    /// The trials of every run above, by run.
+    trials: HashMap<i64, Vec<littleguy_stores::skill_evals::Trial>>,
+}
+
+impl ListingParts {
+    /// The parts of the listing of the waiting `drafts` and of the log.
+    fn read(
+        stores: &littleguy_stores::SqliteStores,
+        drafts: &[littleguy_stores::skill_drafts::SkillDraft],
+    ) -> Result<Self> {
+        let ids: Vec<i64> = drafts.iter().map(|draft| draft.id).collect();
+        let draft_runs = stores.draft_eval_runs(&ids)?;
+        let runs = with_kept_runs(stores.eval_runs(LISTED_RUNS)?, stores.kept_skill_runs()?);
+        let shown: Vec<i64> = draft_runs.values().chain(&runs).map(|run| run.id).collect();
+        Ok(Self {
+            draft_vets: stores.skill_draft_vets(&ids)?,
+            trials: stores.trials_of_runs(&shown)?,
+            draft_runs,
+            runs,
+        })
+    }
+
+    /// The entry of `run` with its trials.
+    fn run_entry(
+        &self,
+        run: littleguy_stores::skill_evals::EvalRun,
+    ) -> crate::protocol::EvalRunEntry {
+        let trials = self.trials.get(&run.id).map_or(&[][..], Vec::as_slice);
+        eval_run_entry(run, trials)
+    }
+}
+
+/// Why the kept skills of a listing do not load: no `[refine]` section, or
+/// `sync_failure`, the reason the last sync failed. `None` when they load.
+pub(super) fn unloaded(has_refine: bool, sync_failure: Option<&str>) -> Option<String> {
+    off_for(true, has_refine).or_else(|| sync_failure.map(str::to_owned))
+}
+
+/// `listed` with `failure`, the reason that the kept skills do not load. A
+/// listing of another kind stays as it is.
+pub(super) fn with_sync_failure(mut listed: Response, failure: Option<String>) -> Response {
+    if let Response::Skills { sync_failure, .. } = &mut listed {
+        *sync_failure = failure;
+    }
+    listed
 }
 
 /// The most chains that a listing shows.
@@ -1392,11 +1554,9 @@ fn kept_skill_subject(
     skill: &skills::Skill,
 ) -> Result<crate::skill_vet::Subject> {
     let kept = crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body);
-    let drafted = matches!(
-        skill.author.as_deref(),
-        Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
-    );
-    if drafted && let Some(draft) = stores.accepted_skill_draft(&skill.name)? {
+    if is_drafted(skill)
+        && let Some(draft) = stores.accepted_skill_draft(&skill.name)?
+    {
         return Ok(crate::skill_vet::Subject {
             declared_use: crate::skill_vet::Subject::of_draft(&draft).declared_use,
             text: kept.text,
@@ -1405,32 +1565,195 @@ fn kept_skill_subject(
     Ok(kept)
 }
 
-/// The vet of the kept text of `skill`: the vet of its own digest, or,
-/// for a skill of the assistant or the council, the vet of its accepted
-/// draft. A draft declares more in its use, and an accept fills the
-/// script docs of its body, so the kept text can differ from the vetted
-/// draft. A skill of the owner whose text has no vet yet shows none (ADR
-/// `a-skill-is-vetted-for-its-use`).
-fn kept_skill_vet(
-    stores: &littleguy_stores::SqliteStores,
-    skill: &skills::Skill,
-) -> Result<Option<littleguy_stores::skill_vets::Vet>> {
-    let digest =
-        crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body).digest();
-    let kept = littleguy_stores::skill_vets::KeptText {
-        digest: &digest,
-        draft: None,
-    };
-    if let Some(vet) = stores.kept_vet(littleguy_stores::skill_vets::SKILL, &skill.name, &kept)? {
-        return Ok(Some(vet));
-    }
-    if matches!(
+/// Whether the assistant or the council wrote `skill`, so its text came
+/// from a draft.
+fn is_drafted(skill: &skills::Skill) -> bool {
+    matches!(
         skill.author.as_deref(),
         Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
-    ) {
-        return Ok(stores.accepted_skill_vet(&skill.name)?);
+    )
+}
+
+/// The vet of the kept text of each skill of `kept`, by name: the vet of
+/// its own digest, or, for a skill of the assistant or the council, the
+/// vet of its accepted draft. A draft declares more in its use, and an
+/// accept fills the script docs of its body, so the kept text can differ
+/// from the vetted draft. A skill of the owner whose text has no vet yet
+/// shows none (ADR `a-skill-is-vetted-for-its-use`).
+fn kept_skill_vets(
+    stores: &littleguy_stores::SqliteStores,
+    kept: &[skills::Skill],
+) -> Result<HashMap<String, littleguy_stores::skill_vets::Vet>> {
+    let texts: Vec<(String, String)> = kept
+        .iter()
+        .map(|skill| {
+            let subject =
+                crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body);
+            (skill.name.clone(), subject.digest())
+        })
+        .collect();
+    let mut vets = stores.kept_skill_vets(&texts)?;
+    let unvetted: Vec<&str> = kept
+        .iter()
+        .filter(|skill| is_drafted(skill) && !vets.contains_key(&skill.name))
+        .map(|skill| skill.name.as_str())
+        .collect();
+    vets.extend(stores.accepted_skill_vets(&unvetted)?);
+    Ok(vets)
+}
+
+/// The accepted drafts of each skill of `kept` whose text came from a
+/// draft, by name, newest id first.
+fn accepted_drafts(
+    stores: &littleguy_stores::SqliteStores,
+    kept: &[skills::Skill],
+) -> Result<HashMap<String, Vec<littleguy_stores::skill_drafts::SkillDraft>>> {
+    let names: Vec<&str> = kept
+        .iter()
+        .filter(|skill| is_drafted(skill))
+        .map(|skill| skill.name.as_str())
+        .collect();
+    Ok(stores.accepted_drafts_of(&names)?)
+}
+
+/// The kept skills that the text of `skill` absorbed, when the draft of
+/// `accepted` that wrote the kept text is a merge. The draft is the newest
+/// accepted one whose text is the kept text: the owner may accept an older
+/// draft over a newer one, so the id alone does not say. A skill of any
+/// other author is an add over the merge, so it names no sources.
+fn merged_from(
+    accepted: &[littleguy_stores::skill_drafts::SkillDraft],
+    skill: &skills::Skill,
+) -> Vec<crate::protocol::MergedSource> {
+    let Some(merge) = accepted
+        .iter()
+        .find(|draft| wrote(draft, skill))
+        .and_then(crate::skill_merge::of)
+    else {
+        return Vec::new();
+    };
+    merge
+        .sources
+        .into_iter()
+        .map(|source| {
+            // A source of a merge across agents is labelled `agent/name`.
+            let name = source
+                .agent
+                .as_deref()
+                .and_then(|agent| source.name.strip_prefix(&format!("{agent}/")))
+                .map_or_else(|| source.name.clone(), str::to_owned);
+            crate::protocol::MergedSource {
+                name,
+                agent: source.agent,
+            }
+        })
+        .collect()
+}
+
+/// Whether the accepted `draft` wrote the text of `skill`. An accept fills
+/// the script sections again, so both bodies are compared with every
+/// section written the same way.
+fn wrote(draft: &littleguy_stores::skill_drafts::SkillDraft, skill: &skills::Skill) -> bool {
+    draft.description == skill.description
+        && unfilled(&draft.body).trim() == unfilled(&skill.body).trim()
+}
+
+/// `body` with each script section written as for a missing script.
+#[cfg(feature = "scripts")]
+fn unfilled(body: &str) -> String {
+    crate::script_docs::fill(body, &|_| None)
+}
+
+/// A build with no scripts writes no sections.
+#[cfg(not(feature = "scripts"))]
+fn unfilled(body: &str) -> String {
+    body.to_owned()
+}
+
+/// The entry of each kept skill of `found`, with its vet, its validation,
+/// and the record, cases and mean that a merge across agents reads.
+fn skill_entries(
+    found: Vec<skills::Skill>,
+    stores: Option<&littleguy_stores::SqliteStores>,
+    kept_evals: &[littleguy_stores::skill_evals::KeptEvals],
+) -> Result<Vec<SkillEntry>> {
+    let (kept_parts, mut vets, accepted) = match stores {
+        Some(stores) => (
+            kept_parts(stores)?,
+            kept_skill_vets(stores, &found)?,
+            accepted_drafts(stores, &found)?,
+        ),
+        None => (KeptParts::default(), HashMap::new(), HashMap::new()),
+    };
+    let mut skills = Vec::with_capacity(found.len());
+    for skill in found {
+        let vet = vets.remove(&skill.name).map(vet_entry);
+        let accepted = accepted.get(&skill.name).map_or(&[][..], Vec::as_slice);
+        skills.push(SkillEntry {
+            merged_from: merged_from(accepted, &skill),
+            record: kept_parts.record(&skill.name),
+            kept_cases: kept_cases(kept_evals, &skill.name),
+            kept_mean: kept_parts.mean(&skill.name),
+            validated: validation_of(kept_evals, &skill),
+            path: skill.path.display().to_string(),
+            name: skill.name,
+            description: skill.description,
+            body: skill.body,
+            author: skill.author,
+            vet,
+        });
     }
-    Ok(None)
+    Ok(skills)
+}
+
+/// The kept records and kept means of the skills, by name.
+#[derive(Default)]
+struct KeptParts {
+    records: Vec<littleguy_stores::skill_drafts::KeptRecord>,
+    means: Vec<(String, u32)>,
+}
+
+impl KeptParts {
+    /// The record of `name`, if the store keeps one that reads.
+    fn record(&self, name: &str) -> Option<littleguy_core::skill_overlap::Record> {
+        self.records
+            .iter()
+            .find(|kept| kept.name == name)
+            .and_then(|kept| serde_json::from_str(&kept.record).ok())
+    }
+
+    /// The mean of the kept run of `name`, if a run measured it.
+    fn mean(&self, name: &str) -> Option<u32> {
+        self.means
+            .iter()
+            .find(|(kept, _)| kept == name)
+            .map(|(_, mean)| *mean)
+    }
+}
+
+/// The kept records and means, as the consolidation reads them, so zerg
+/// can score and merge skills across agents.
+fn kept_parts(stores: &littleguy_stores::SqliteStores) -> Result<KeptParts> {
+    Ok(KeptParts {
+        records: stores.skill_records()?,
+        means: stores
+            .kept_skill_runs()?
+            .into_iter()
+            .filter(|run| matches!(run.state.as_str(), "gain" | "no_gain"))
+            .filter_map(|run| Some((run.name, run.with_mean?)))
+            .collect(),
+    })
+}
+
+/// The kept eval cases of `name`.
+fn kept_cases(
+    kept: &[littleguy_stores::skill_evals::KeptEvals],
+    name: &str,
+) -> Vec<littleguy_core::skill_gate::EvalCase> {
+    kept.iter()
+        .find(|kept| kept.name == name)
+        .and_then(|kept| serde_json::from_str(&kept.evals).ok())
+        .unwrap_or_default()
 }
 
 /// The validation of the kept `skill` among `kept`, if a run showed its
@@ -1451,7 +1774,7 @@ fn validation_of(
 }
 
 /// The entry of `run` and its `trials`, grouped by case.
-fn eval_run_entry(
+pub(super) fn eval_run_entry(
     run: littleguy_stores::skill_evals::EvalRun,
     trials: &[littleguy_stores::skill_evals::Trial],
 ) -> crate::protocol::EvalRunEntry {
@@ -1472,6 +1795,7 @@ fn eval_run_entry(
             rounds: trial.rounds,
             tokens: trial.tokens,
             ms: trial.ms,
+            skill_load: trial.skill_load.map(|seen| seen.label().to_owned()),
         };
         match trial.arm {
             Arm::With => case.with.push(entry),
@@ -1656,6 +1980,24 @@ mod tests {
 
     use super::*;
 
+    /// The vet of the kept text of `skill` alone.
+    fn kept_skill_vet(
+        stores: &littleguy_stores::SqliteStores,
+        skill: &skills::Skill,
+    ) -> Result<Option<littleguy_stores::skill_vets::Vet>> {
+        Ok(kept_skill_vets(stores, std::slice::from_ref(skill))?.remove(&skill.name))
+    }
+
+    /// The sources of `skill` alone.
+    fn merged_from(
+        stores: &littleguy_stores::SqliteStores,
+        skill: &skills::Skill,
+    ) -> Result<Vec<crate::protocol::MergedSource>> {
+        let accepted = accepted_drafts(stores, std::slice::from_ref(skill))?;
+        let accepted = accepted.get(&skill.name).map_or(&[][..], Vec::as_slice);
+        Ok(super::merged_from(accepted, skill))
+    }
+
     /// A skill that reads a secret and a script that sends out form a
     /// chain, named by the ops that link them. A skill alone forms none,
     /// and a chain never changes the kept items (ADR
@@ -1682,6 +2024,7 @@ mod tests {
             consolidation: None,
             chains: Vec::new(),
             metaskill: None,
+            sync_failure: None,
         };
         let Response::Skills { chains, .. } = with_chains(listed.clone(), None) else {
             panic!("not a listing");
@@ -2074,6 +2417,67 @@ mod tests {
         assert_eq!(kept(OWNER_AUTHOR), None);
     }
 
+    /// Regression: the owner accepts an older plain draft over a newer
+    /// merge of the same name. The merge has the higher id, but the file
+    /// holds the plain text, so the skill names no sources.
+    #[test]
+    fn the_sources_come_from_the_draft_that_wrote_the_kept_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let stores = littleguy_stores::SqliteStores::open(&db).unwrap();
+        let add = |key: &str, body: &str, merge_of: &'static str| {
+            stores
+                .add_shaped_skill_draft(
+                    key,
+                    "mail",
+                    "Send a mail.",
+                    body,
+                    littleguy_stores::skill_drafts::DraftEvals::NONE,
+                    littleguy_stores::skill_drafts::DraftShape {
+                        merge_of,
+                        ..littleguy_stores::skill_drafts::DraftShape::NONE
+                    },
+                    1,
+                )
+                .unwrap()
+        };
+        let plain = add("k1", "1. Send it.", "");
+        // Its evals showed no gain, so a newer draft of the name may come.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE skill_drafts SET status = 'no_gain' WHERE id = ?1",
+                [plain],
+            )
+            .unwrap();
+        let merge = add(
+            "k2",
+            "1. Send it twice.",
+            r#"{"cluster": "c", "sources": [{"name": "send-mail", "kept_mean": null}], "case_sources": [], "sections": []}"#,
+        );
+        let kept = |body: &str| skills::Skill {
+            name: String::from("mail"),
+            description: String::from("Send a mail."),
+            body: body.to_owned(),
+            author: Some(ASSISTANT_AUTHOR.to_owned()),
+            category: None,
+            path: PathBuf::from("mail/SKILL.md"),
+        };
+        let names = |body: &str| -> Vec<String> {
+            merged_from(&stores, &kept(body))
+                .unwrap()
+                .into_iter()
+                .map(|source| source.name)
+                .collect()
+        };
+        assert!(stores.accept_skill_draft(merge, 2).unwrap());
+        assert_eq!(names("1. Send it twice.\n"), ["send-mail"]);
+        assert!(stores.accept_skill_draft(plain, 3).unwrap());
+        assert_eq!(names("1. Send it.\n"), Vec::<String>::new());
+        // Text that no accepted draft wrote names no sources either.
+        assert_eq!(names("1. Edited."), Vec::<String>::new());
+    }
+
     /// The dry run of a kept skill of the assistant reads the declared use
     /// of its accepted draft, and the kept text as it is now.
     #[test]
@@ -2158,6 +2562,7 @@ mod tests {
             draft_status: Some(String::from("draft")),
             keeps_apart_as: None,
             model: None,
+            trial_meta: None,
         }
     }
 

@@ -15,7 +15,10 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::reversibility::{
+    Classified, CompensationStatus, Executed, Reconciled, UndoToken,
+};
+use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext};
 
 /// How many runs the traces keep. A tick is read within a second of its
 /// end, so a few are plenty.
@@ -35,13 +38,16 @@ struct RunTrace {
     text: String,
 }
 
-/// What a tick did: its tool calls, in order, and its answer.
+/// What a tick did: its tool calls, its refused calls and its answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickTrace {
     /// The run id of the tick.
     pub run_id: String,
     /// The name of each tool call.
     pub tools: Vec<String>,
+    /// The name of each call that the harness refused. No tool saw it, so
+    /// the traces leave this empty, and the daemon reads the transcript.
+    pub refused: Vec<String>,
     /// The answer, on one line, clipped to [`MAX_ANSWER_CHARS`].
     pub answer: String,
 }
@@ -121,6 +127,7 @@ impl Traces {
             answer: one_line(&run.text),
             run_id: run.run_id,
             tools: run.tools,
+            refused: Vec::new(),
         })
     }
 }
@@ -154,17 +161,7 @@ impl Traced {
 }
 
 impl Tool for Traced {
-    fn name(&self) -> &str {
-        self.inner.name()
-    }
-
-    fn description(&self) -> &str {
-        self.inner.description()
-    }
-
-    fn input_schema(&self) -> serde_json::Value {
-        self.inner.input_schema()
-    }
+    crate::tools::forward_tool!();
 
     fn execute<'a>(
         &'a self,
@@ -175,20 +172,32 @@ impl Tool for Traced {
         self.inner.execute(input, ctx)
     }
 
-    fn effect(&self) -> ToolEffect {
-        self.inner.effect()
+    fn execute_effect<'a>(
+        &'a self,
+        input: serde_json::Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        self.traces.called(ctx.run_id.as_str(), self.inner.name());
+        self.inner.execute_effect(input, ctx)
     }
 
-    fn labels(&self) -> &[String] {
-        self.inner.labels()
+    fn reconcile<'a>(
+        &'a self,
+        input: serde_json::Value,
+        capture: Option<&'a Classified>,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
+        self.traces.called(ctx.run_id.as_str(), self.inner.name());
+        self.inner.reconcile(input, capture, ctx)
     }
 
-    fn interruptible(&self) -> bool {
-        self.inner.interruptible()
-    }
-
-    fn uses_workspace(&self) -> bool {
-        self.inner.uses_workspace()
+    fn compensate<'a>(
+        &'a self,
+        token: &'a UndoToken,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        self.traces.called(ctx.run_id.as_str(), self.inner.name());
+        self.inner.compensate(token, ctx)
     }
 }
 

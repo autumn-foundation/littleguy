@@ -149,9 +149,10 @@ async fn an_editor_sees_the_text_and_the_tool_calls_of_its_message() {
     assert_eq!(text, "It is late.");
     let started = updates(&before, "tool_call");
     assert_eq!(started.len(), 1, "{before:?}");
-    // The id is the call key: the run, the round and the provider id.
+    // The id is the call key: the engine's key of the run, the round and
+    // the provider id.
     let id = started[0]["toolCallId"].as_str().unwrap();
-    assert!(id.ends_with(":0:t-1"), "{id}");
+    assert!(id.starts_with("ah1f-"), "{id}");
     assert_eq!(started[0]["title"], "now");
     assert_eq!(started[0]["kind"], "read");
     let ended = updates(&before, "tool_call_update");
@@ -309,6 +310,7 @@ mod near_a_wake {
             read: true,
             write: true,
             terminal: false,
+            cancels: true,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel(live::LIVE_PIECES);
         let taps = Arc::clone(&daemon.live);
@@ -422,6 +424,7 @@ mod near_a_wake {
             .map(|call| match &call.op {
                 crate::protocol::EditorOp::Read { path, .. } => path.as_str(),
                 crate::protocol::EditorOp::Write { .. } => "a write",
+                crate::protocol::EditorOp::Cancel => panic!("an answered call sends a cancel"),
                 crate::protocol::EditorOp::Run { .. } => "a run",
             })
             .collect();
@@ -455,6 +458,7 @@ async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
                 read: true,
                 write: false,
                 terminal: false,
+                cancels: true,
             }),
         };
         let mut pieces = handle.editor_live(request);
@@ -590,6 +594,7 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
                 read: true,
                 write: false,
                 terminal: false,
+                cancels: true,
             }),
         };
         let mut pieces = handle.editor_live(request);
@@ -1144,6 +1149,7 @@ async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
                 read: true,
                 write: false,
                 terminal: false,
+                cancels: true,
             }),
         };
         let mut line = serde_json::to_vec(&request).unwrap();
@@ -1168,29 +1174,25 @@ async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
         }
         // The bridge dies with the call open.
         drop(lines);
-        let started = std::time::Instant::now();
         let ping = Request::Chat {
             message_id: String::from("probe-1"),
             text: String::from("ping"),
         };
+        // One abandoned editor call waits 60 s (`ANSWER_WAIT`). So an answer
+        // within 20 s proves that none waited, also on a loaded machine.
         let answer =
             tokio::time::timeout(Duration::from_secs(20), crate::client::send(&socket, &ping))
                 .await;
-        let waited = started.elapsed();
         stop_tx.send(()).unwrap();
-        (answer, waited)
+        answer
     });
     run(daemon, listener, Links::default(), None, jobs(uid).1, stop)
         .await
         .unwrap();
-    let (answer, waited) = client.await.unwrap();
+    let answer = client.await.unwrap();
     let answer = answer
         .expect("the next message waits for no editor")
         .unwrap();
-    assert!(
-        waited < Duration::from_secs(5),
-        "the next message waited {waited:?}"
-    );
     assert!(matches!(&answer, Response::Reply { .. }), "{answer:?}");
     let seen = model.seen.lock().unwrap().clone();
     let results = model.results.lock().unwrap().clone();
@@ -1227,6 +1229,7 @@ async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
                 read: true,
                 write: false,
                 terminal: false,
+                cancels: true,
             }),
         };
         let mut pieces = handle.editor_live(request);
@@ -1241,31 +1244,156 @@ async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
         }
         // The HTTP client disconnects with the call open.
         drop(pieces);
-        let started = std::time::Instant::now();
         let ping = Request::Chat {
             message_id: String::from("probe-1"),
             text: String::from("ping"),
         };
+        // One abandoned editor call waits 60 s (`ANSWER_WAIT`). So an answer
+        // within 20 s proves that none waited, also on a loaded machine.
         let answer = tokio::time::timeout(Duration::from_secs(20), handle.ask(ping)).await;
-        let waited = started.elapsed();
         stop_tx.send(()).unwrap();
-        (answer, waited)
+        answer
     });
     run(daemon, listener, Links::default(), None, jobs, stop)
         .await
         .unwrap();
-    let (answer, waited) = client.await.unwrap();
+    let answer = client.await.unwrap();
     let answer = answer
         .expect("the next message waits for no editor")
         .unwrap();
     assert!(matches!(&answer, Response::Reply { .. }), "{answer:?}");
-    assert!(
-        waited < Duration::from_secs(5),
-        "the next message waited {waited:?}"
-    );
     let results = model.results.lock().unwrap().clone();
     assert_eq!(results.len(), 2, "{results:?}");
     for result in &results {
         assert!(result.contains("the editor went away"), "{result}");
     }
+}
+
+/// Issue #590: the replay counts the turns from before the window, and
+/// answers the same in the loop and beside it.
+#[cfg(feature = "acp-load")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_counts_the_turns_that_the_window_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.window = 4;
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(OfflineModel::new()),
+        UID,
+        false,
+    )
+    .unwrap();
+    for n in 0..103 {
+        daemon
+            .handle_request(UID, request(&format!("cli-{n}-1"), &format!("m{n}")))
+            .await;
+    }
+    let Response::Conversations { entries, .. } =
+        daemon.handle_request(UID, Request::Conversations).await
+    else {
+        panic!("no listing");
+    };
+    let replay = Request::EditorReplay {
+        conversation: Some(entries[0].id),
+    };
+    let looped = daemon.handle_request(UID, replay.clone()).await;
+    let Response::EditorReplay { turns, older } = &looped else {
+        panic!("no replay");
+    };
+    assert_eq!((turns.len(), *older), (200, 6));
+    assert_eq!(turns[0].text, "m3");
+    assert_eq!(turns[198].text, "m102");
+    daemon.publish();
+    assert_eq!(daemon.reads().answer(UID, &replay).await, Some(looped));
+    let stranger = daemon.handle_request(UID + 1, replay).await;
+    assert!(
+        !matches!(stranger, Response::EditorReplay { .. }),
+        "only the owner reads it"
+    );
+}
+
+/// Fails on the message `bad`, and on each message while its flag is set.
+#[cfg(feature = "acp-load")]
+#[derive(Debug, Default)]
+struct Picky(std::sync::atomic::AtomicBool);
+
+#[cfg(feature = "acp-load")]
+impl AgentModel for Picky {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let down = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        let bad = request
+            .messages
+            .iter()
+            .rfind(|message| message.role == ChatRole::User)
+            .is_some_and(|message| message_text(message).contains("bad"));
+        Box::pin(async move {
+            if down || bad {
+                return Err(AgentError::new(
+                    autumn_harvest_agent::ErrorKind::Config,
+                    "no",
+                ));
+            }
+            Ok(ChatResponse {
+                content: vec![ContentPart::Text(String::from("fine"))],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            })
+        })
+    }
+}
+
+/// A failed message leaves no turn in the transcript. The replay leaves
+/// it out too, also the first of the conversation and one that repeats the
+/// words before it. The history says that each one failed.
+#[cfg(feature = "acp-load")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_leaves_out_each_message_that_failed() {
+    let model = Arc::new(Picky::default());
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config(),
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap();
+    daemon.handle_request(UID, request("cli-1-1", "bad")).await;
+    daemon.handle_request(UID, request("cli-2-1", "good")).await;
+    // The same words fail after they worked once.
+    model.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    daemon.handle_request(UID, request("cli-3-1", "good")).await;
+    model.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    daemon.handle_request(UID, request("cli-4-1", "more")).await;
+    let Response::Conversations { entries, .. } =
+        daemon.handle_request(UID, Request::Conversations).await
+    else {
+        panic!("no listing");
+    };
+    let id = entries[0].id;
+    let past = daemon
+        .handle_request(UID, Request::Conversation { id })
+        .await;
+    let Response::Conversation { turns, .. } = &past else {
+        panic!("no conversation");
+    };
+    let failed: Vec<bool> = turns.iter().map(|turn| turn.failed).collect();
+    assert_eq!(
+        failed,
+        [false, true, false, false, false, true, false, false]
+    );
+    let replay = Request::EditorReplay {
+        conversation: Some(id),
+    };
+    let replay = daemon.handle_request(UID, replay).await;
+    let Response::EditorReplay { turns, older: 0 } = &replay else {
+        panic!("no replay");
+    };
+    let said: Vec<&str> = turns.iter().map(|turn| turn.text.as_str()).collect();
+    assert_eq!(said, ["good", "fine", "more", "fine"]);
 }

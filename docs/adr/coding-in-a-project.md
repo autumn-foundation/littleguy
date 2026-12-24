@@ -8,8 +8,10 @@ they should be able to start pulling repos down, and start coding, but
 rust will be a problem, and that is super concentrated to MY usecase."
 Mark chose to build it, engine first. The project tools are built (see
 the amendment at the end). `run_code` in a project, `project_fetch` and
-the toolchains wait for the engine release with read-write folders
-(autumn-harvest issue #2952). zerg ADR `repos-through-zerg` is the other
+the toolchains needed the engine release with read-write folders
+(autumn-harvest issue #2952). Engine 0.12, which littleguy uses, has it.
+`run_code` in a project runs on its project Sprite (ADR
+`a-project-runs-on-its-own-sprite`). zerg ADR `repos-through-zerg` is the other
 half.
 
 ## Context
@@ -240,8 +242,11 @@ PR is not a destructive action."
   with force, since the branch belongs to the agent, and refuses a range
   that changes `.github/`, adds a submodule or holds a house key. It
   writes the index as a tree and checks each file that the tree changes
-  from the fork point, with no cut. It reads each blob by its id. Then
-  it commits that tree and pushes that commit, so a later change to the
+  from the fork point, with no cut. It reads each blob by its id. It
+  also reads each earlier commit past the fork point for a house key: the
+  message, the file names and the files. A push sends each commit, so a
+  key that a later commit removes is refused too (issue #453). Then it
+  commits that tree and pushes that commit, so a later change to the
   checkout is not pushed. The result lists at most 200 files. Before it
   commits, it refuses a topic that clashes with a branch of the remote,
   such as the topic `a/b` when the branch of `a` exists. After a push, it removes

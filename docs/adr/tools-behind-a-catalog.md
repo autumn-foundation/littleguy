@@ -3,6 +3,8 @@
 ## Status
 
 Accepted, 2026-12-10. Mark asked for it after ADR `one-tool-per-family`.
+Amended by ADR `catalogs-search-by-meaning`: `discover_tools` also ranks
+by meaning (idea 9).
 Research shows that a long tool list makes a harness worse. MCP servers
 and integrations can still add tools with no limit.
 
@@ -90,6 +92,16 @@ taints the run.
 - **Guidance stays visible.** A refine overlay can change the description
   of a tool. The lens hides a tool only when the request shows the same
   definition as the catalog. So the model reads the guidance.
+- **The meta tools know the guided tools (issue #273).** The meta tools
+  read the catalog of the start, not the request. So the lens adds the
+  names of the guided tools to each `discover_tools` call, and to a
+  `describe_tool` call of such a tool. It adds them as the input key
+  `in_tool_list`, and it adds a second mark to the call id (`NOTED_MARK`).
+  `describe_tool` then tells the model to call the tool by its own name,
+  as for a kept tool. `discover_tools` says the same in place of the old
+  summary. The lens removes the key and the mark from the history, so the
+  provider sees the call as the model sent it. The transcript of the
+  engine keeps the key. With no guided tool, no call changes.
 - **The rewrite is a pure function of the request.** Two requests with one
   history get one rewrite, so the provider cache stays valid.
 - **A proof.** `littleguy-core::catalog` holds the two verdicts.
@@ -166,6 +178,7 @@ counter.
 | An unwrap reaches a tool that the mandate does not give. | Unwrap only to a tool that the request offers. |
 | The history differs from the answer, so the thinking block is lost. | Unwrap only the exact form. A mark on the id finds each unwrapped call. A test checks the Claude turn key. |
 | A refine overlay changes a tool description, and the lens hides it. | Hide a tool only when its definition is the same as in the catalog. |
+| A meta tool sends the model to `execute_tool` for a guided tool. | The lens notes the guided tools on the call. |
 | A run with no `discover_tools` loses its hidden tools. | The lens acts only when all three meta tools are offered. |
 | A hidden tool is not in the catalog. | Hide only catalog names. |
 | The history rewrite changes between requests. | A pure function. A test rewrites twice. |

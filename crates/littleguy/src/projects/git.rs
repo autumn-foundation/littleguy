@@ -7,10 +7,12 @@
 //! or a filter. The MCP token reaches only the calls that talk to the
 //! proxy, in the environment of that one call, never in a file.
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
 
 /// The longest that one git call takes.
@@ -18,6 +20,36 @@ pub const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The most bytes of the output of one git call that the daemon keeps.
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
+
+/// The most bytes of one part of an output.
+const PART: usize = 64 * 1024;
+
+/// Takes each part of an output, and says whether to read on.
+type TakePart<'a> = dyn FnMut(&[u8]) -> ControlFlow<()> + Send + 'a;
+
+/// Adds `part` to `kept`, up to `max` bytes in all.
+fn keep(kept: &mut Vec<u8>, part: &[u8], max: usize) {
+    let room = max.saturating_sub(kept.len());
+    kept.extend_from_slice(&part[..part.len().min(room)]);
+}
+
+/// Gives each part of `from` to `take`, until the end or a break. Returns
+/// whether `take` stopped it. It closes `from` when it returns.
+async fn read_parts(
+    mut from: impl AsyncRead + Unpin + Send,
+    take: &mut TakePart<'_>,
+) -> std::io::Result<bool> {
+    let mut buffer = vec![0; PART];
+    loop {
+        let read = from.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(false);
+        }
+        if take(&buffer[..read]).is_break() {
+            return Ok(true);
+        }
+    }
+}
 
 /// What a git call printed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +60,45 @@ pub struct GitOutput {
     pub stdout: String,
     /// What it printed on stderr.
     pub stderr: String,
+}
+
+/// An index file of one build of a tree, removed when it is dropped.
+///
+/// Each build takes a file of its own, so two builds of one project at
+/// once never share an index or its lock. Only a project Sprite builds a
+/// tree this way.
+#[cfg(feature = "project-sprite")]
+#[derive(Debug)]
+#[must_use = "the index file goes when this is dropped"]
+pub struct TempIndex {
+    path: PathBuf,
+}
+
+#[cfg(feature = "project-sprite")]
+impl TempIndex {
+    /// A new index file in `meta_dir`, with a name no other build of this
+    /// process holds.
+    pub fn new(meta_dir: &Path, stem: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self {
+            path: meta_dir.join(format!("{stem}-{}-{n}", std::process::id())),
+        }
+    }
+
+    /// The path of the index file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(feature = "project-sprite")]
+impl Drop for TempIndex {
+    fn drop(&mut self) {
+        // A file that was never written is not there to remove.
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// The git of one project: its checkout, its git folder and the proxy.
@@ -98,6 +169,60 @@ impl Git {
         }
     }
 
+    /// The same git with `index` as the index file. The tree of a project
+    /// Sprite builds in its own index, so the index of the git folder stays
+    /// as it is.
+    #[cfg(feature = "project-sprite")]
+    #[must_use]
+    pub fn with_index(&self, index: PathBuf) -> Self {
+        Self {
+            index: Some(index),
+            ..self.clone()
+        }
+    }
+
+    /// The whole stdout of a local `git` call that reads `input` on stdin.
+    ///
+    /// # Errors
+    ///
+    /// Returns why git did not run, or its stderr when it failed.
+    #[cfg(feature = "project-sprite")]
+    pub async fn bytes_in(&self, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
+        use tokio::io::AsyncWriteExt as _;
+        let mut command = self.command(args, false);
+        command.stdin(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("git did not start: {e}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| String::from("git has no stdin"))?;
+        let feed = async move {
+            let wrote = stdin.write_all(input).await;
+            // The end of stdin ends the input of git.
+            drop(stdin);
+            wrote
+        };
+        let (wrote, output) = tokio::time::timeout(GIT_TIMEOUT, async {
+            tokio::join!(feed, child.wait_with_output())
+        })
+        .await
+        .map_err(|_| format!("git {} took longer than {GIT_TIMEOUT:?}", args.join(" ")))?;
+        let output = output.map_err(|e| format!("git did not run: {e}"))?;
+        wrote.map_err(|e| format!("git did not read its input: {e}"))?;
+        if output.status.success() {
+            Ok(output.stdout)
+        } else {
+            let kept = &output.stderr[..output.stderr.len().min(MAX_OUTPUT)];
+            Err(format!(
+                "git {} failed: {}",
+                args.first().copied().unwrap_or_default(),
+                String::from_utf8_lossy(kept).trim()
+            ))
+        }
+    }
+
     /// Whether the project has a git folder.
     #[must_use]
     pub fn exists(&self) -> bool {
@@ -113,11 +238,15 @@ impl Git {
     ///
     /// Returns why git did not run or did not end in time.
     pub async fn run(&self, args: &[&str], remote: bool) -> Result<GitOutput, String> {
-        let (ok, stdout, stderr) = self.spawn(args, remote).await?;
-        let text = |bytes: &[u8]| {
-            let kept = &bytes[..bytes.len().min(MAX_OUTPUT)];
-            String::from_utf8_lossy(kept).replace(&self.token, "<token>")
-        };
+        let mut stdout = Vec::new();
+        let (ok, stderr) = self
+            .spawn(args, remote, &mut |part| {
+                // Read on past the cut, so that git ends with its status.
+                keep(&mut stdout, part, MAX_OUTPUT);
+                ControlFlow::Continue(())
+            })
+            .await?;
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&self.token, "<token>");
         Ok(GitOutput {
             ok,
             stdout: text(&stdout),
@@ -132,32 +261,77 @@ impl Git {
     ///
     /// Returns why git did not run, or its stderr when it failed.
     pub async fn bytes(&self, args: &[&str]) -> Result<Vec<u8>, String> {
-        let (ok, stdout, stderr) = self.spawn(args, false).await?;
+        let mut stdout = Vec::new();
+        self.parts(args, &mut |part| {
+            stdout.extend_from_slice(part);
+            ControlFlow::Continue(())
+        })
+        .await?;
+        Ok(stdout)
+    }
+
+    /// Gives the stdout of a local `git` call to `take`, in parts of at
+    /// most [`PART`] bytes: no cut and no redaction. Nothing here keeps the
+    /// stdout, so its size does not matter. When `take` breaks, git stops
+    /// and the call succeeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns why git did not run, or its stderr when it failed.
+    pub async fn parts(&self, args: &[&str], take: &mut TakePart<'_>) -> Result<(), String> {
+        let (ok, stderr) = self.spawn(args, false, take).await?;
         if ok {
-            Ok(stdout)
+            Ok(())
         } else {
-            let kept = &stderr[..stderr.len().min(MAX_OUTPUT)];
             Err(format!(
                 "git {} failed: {}",
                 args.first().copied().unwrap_or_default(),
-                String::from_utf8_lossy(kept)
+                String::from_utf8_lossy(&stderr)
                     .replace(&self.token, "<token>")
                     .trim()
             ))
         }
     }
 
-    /// Runs `git` with `args`, and returns its status, stdout and stderr.
-    async fn spawn(&self, args: &[&str], remote: bool) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
-        let child = self
+    /// Runs `git` with `args`, and gives each part of its stdout to `take`.
+    /// Returns whether it ended well or `take` stopped it, and at most
+    /// [`MAX_OUTPUT`] bytes of its stderr.
+    async fn spawn(
+        &self,
+        args: &[&str],
+        remote: bool,
+        take: &mut TakePart<'_>,
+    ) -> Result<(bool, Vec<u8>), String> {
+        let mut child = self
             .command(args, remote)
             .spawn()
             .map_err(|e| format!("git did not start: {e}"))?;
-        let output = tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output())
-            .await
-            .map_err(|_| format!("git {} took longer than {GIT_TIMEOUT:?}", args.join(" ")))?
-            .map_err(|e| format!("git did not run: {e}"))?;
-        Ok((output.status.success(), output.stdout, output.stderr))
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| String::from("git has no stdout"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| String::from("git has no stderr"))?;
+        let mut errors = Vec::new();
+        let mut take_error = |part: &[u8]| {
+            keep(&mut errors, part, MAX_OUTPUT);
+            ControlFlow::Continue(())
+        };
+        // Read both at once: git waits while either pipe is full. After a
+        // break, stdout is closed, and the next write of git ends it.
+        let (stopped, status) = tokio::time::timeout(GIT_TIMEOUT, async {
+            let (stopped, _) = tokio::try_join!(
+                read_parts(stdout, take),
+                read_parts(stderr, &mut take_error)
+            )?;
+            Ok::<_, std::io::Error>((stopped, child.wait().await?))
+        })
+        .await
+        .map_err(|_| format!("git {} took longer than {GIT_TIMEOUT:?}", args.join(" ")))?
+        .map_err(|e| format!("git did not run: {e}"))?;
+        Ok((stopped || status.success(), errors))
     }
 
     /// The `git` command of `args`. With `remote`, it carries the token.
@@ -251,3 +425,6 @@ fn home_of(meta_dir: &Path) -> PathBuf {
         .parent()
         .map_or_else(|| meta_dir.to_path_buf(), Path::to_path_buf)
 }
+
+#[cfg(test)]
+mod tests;

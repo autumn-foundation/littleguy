@@ -123,10 +123,60 @@ follows the window and clears with a new conversation.
   tag goes before ` [episodes: ...]`, beside the date of ADR
   `a-fact-ends-what-it-makes-false`, so the fact keeps its shape. Under
   `"tag"`,
-  a marked replace or remove of a clean entry is still held, the
-  same-key replace of `Superseding` too. So a tag never lets a page end
-  a true entry (ADR `a-fact-ends-what-it-makes-false`). `"off"` writes
+  a marked replace or remove of a clean entry from the `memory` tool is
+  still held, and so is a same-key fact from that tool. `"off"` writes
   as before this change. Each owner can pick.
+- **Amended 2026-12-19: under `"tag"`, a fact of the nightly pass goes in
+  with the tag.** A pass fact with the key of a clean fact, or a copy of
+  one, is a supersede (`Edit::Supersede` in the kernel). It takes the
+  place of the clean fact with the tag on, and nothing waits. Before
+  this, each such fact was held. Each memory from before `"tag"` is
+  clean, so almost every update of the pass waited for the owner. The
+  fact keeps its episodes, so the owner can still trace it, and
+  `lg memory restore` brings back the fact it ended. A page can now end
+  a clean fact through the pass under `"tag"`. That is the cost of the
+  choice; `"hold"` keeps the old guarantee.
+- **Amended 2026-12-24: a pass replace of the same key is a supersede
+  too** (issue 572). The model of the pass can write one change as an
+  `add`, or as a `replace` that names the old fact. Under `"tag"`, both go
+  in with the tag, and nothing waits. A pass replace that changes the
+  subject or the relation still waits, and so does one of an entry that is
+  no fact. The same fact as an add would leave that entry in place. A pass
+  remove of a clean entry waits too, because it leaves no fact that the
+  owner can trace.
+- **Amended 2026-12-19: one held edit waits for each entry.** Each pass
+  can hold the same change again. A new held edit takes the place of
+  each older waiting edit of the same entry: the same scope and block,
+  and the same old entry, or for an add the same text. The older edit
+  ends as `superseded`. A keep that finds its old entry gone from the
+  block ends the edit as `stale`, and says so. Before this, a keep of
+  one copy left each other copy to fail as "no entry contains".
+- **Amended 2026-12-24: two different edits of one entry both wait**
+  (issue 573). Only a copy of the same change takes the place of an older
+  waiting edit: the same kind of edit of the same old entry, with a new
+  text that says the same. The date, the outside tag and the episode list
+  of the text do not count, because each pass can write them anew. Before
+  this, any newer edit of the entry ended the older one, and the owner was
+  not told. So a remove from a page could end a correction that waited.
+  When the owner keeps one of two edits, the other ends as `stale` at its
+  own keep, once its old entry is gone. The cost: a pass that words the
+  same change in another way adds one more held edit.
+- **Amended 2026-12-23: an edit that can never apply is refused, not
+  held** (issue 332). An `old` that no entry or more than one entry holds,
+  an empty text, and a text longer than the whole block give the model the
+  error that a clean write gives. The model can fix the edit, and the owner
+  never decides one that fails on keep. The check counts the date that the
+  store adds. A block that is only full now still holds the edit, because
+  the owner can make room before the keep. The check reads the block and
+  writes nothing, so the guarantee of `"hold"` stays.
+- **Amended 2026-12-24: a keep changes only the entry that the owner
+  read** (issue 571). The entry must still have the exact text of the hold.
+  Before this, a keep took any entry that contained that text. So it ended
+  a newer entry that quoted the old one. Now the edit ends as `stale`, and
+  the newer entry stays. The conflict check of ADR
+  `a-fact-ends-what-it-makes-false` follows the same rule for an entry that
+  changes during its model call. A held edit from before issue 332 can name
+  only a part of an entry. It ends as `stale` too.
 - **Notes keep today's rule.** `read_note` is outside text as a whole, so
   a note never marks a run as clean. A note can hold what a page said, and
   its reader is marked. The clean-up of ADR `memory-makes-room` moves

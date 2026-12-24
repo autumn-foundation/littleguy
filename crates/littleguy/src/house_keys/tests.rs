@@ -426,6 +426,36 @@ provider = "github"
 }
 
 #[test]
+fn config_names_holds_the_grant_token_and_the_git_token() {
+    let config = littleguy_core::Config::parse(
+        r#"
+owner = "mark"
+
+[san_mateo]
+remote = { url = "https://zerg.example.com", token_env = "ZERG_GRANT_TOKEN" }
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+
+[projects]
+git_url = "https://zerg.example.com/git"
+git_token_env = "ZERG_GIT_TOKEN"
+
+[[projects.project]]
+name = "app"
+integration = "github"
+repo = "acme/app"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config_names(&config),
+        ["ZERG_GIT_TOKEN", "ZERG_GRANT_TOKEN"]
+    );
+}
+
+#[test]
 fn config_names_holds_the_bearer_of_the_chat_relay() {
     let config = littleguy_core::Config::parse(
         r#"
@@ -441,4 +471,88 @@ bearer_env = "ZERG_RELAY_TOKEN"
     )
     .unwrap();
     assert!(config_names(&config).contains(&String::from("ZERG_RELAY_TOKEN")));
+}
+
+/// The data key of the workspace that `keys` holds.
+fn data_key(keys: &HouseKeys) -> String {
+    keys.sealed[WORKSPACE_KEY].expose().to_owned()
+}
+
+#[test]
+fn a_ring_makes_one_workspace_key_and_no_ring_makes_none() {
+    let (_dir, db) = db();
+    let keys = HouseKeys::open(&db, &env(&[])).unwrap();
+    assert_eq!(keys.workspace_codecs().active_codec_id(), None);
+    assert!(!path_for(&db).exists(), "no ring, no file");
+
+    let ring_env = env(&[(KEY_VAR, &key(7))]);
+    let keys = HouseKeys::open(&db, &ring_env).unwrap();
+    assert!(keys.workspace_codecs().active_codec_id().is_some());
+    let text = std::fs::read_to_string(path_for(&db)).unwrap();
+    assert!(!text.contains(&data_key(&keys)), "the data key is sealed");
+
+    // The next start, a plain load and a racing first start get that key.
+    let again = HouseKeys::open(&db, &ring_env).unwrap();
+    assert_eq!(data_key(&again), data_key(&keys));
+    let loaded = HouseKeys::load(&db, Arc::clone(&ring_env)).unwrap();
+    assert!(loaded.workspace_codecs().active_codec_id().is_some());
+    let ring = ring(ring_env.as_ref()).unwrap().unwrap();
+    let raced = Store::beside(&db).workspace_key(&ring).unwrap();
+    assert_eq!(raced.expose(), data_key(&keys));
+}
+
+#[test]
+fn a_ring_rotation_keeps_the_workspace_key() {
+    let (_dir, db) = db();
+    let first = HouseKeys::open(&db, &env(&[(KEY_VAR, &key(1))])).unwrap();
+    let retired = format!("k1={}", key(1));
+    let rotating = env(&[
+        (KEY_VAR, &key(2)),
+        (KEY_ID_VAR, "k2"),
+        (RETIRED_VAR, &retired),
+    ]);
+    let during = HouseKeys::open(&db, &rotating).unwrap();
+    assert_eq!(data_key(&during), data_key(&first));
+    run(KeysCommand::Reseal, &db, &rotating, "").unwrap();
+    let new_only = env(&[(KEY_VAR, &key(2)), (KEY_ID_VAR, "k2")]);
+    let after = HouseKeys::open(&db, &new_only).unwrap();
+    assert_eq!(data_key(&after), data_key(&first));
+}
+
+#[test]
+fn a_ring_that_does_not_open_the_file_seals_no_workspace_key() {
+    let (_dir, db) = db();
+    set(&db, &env(&[(KEY_VAR, &key(7))]), "LG_BRAVE_API_KEY", "b");
+    let before = std::fs::read_to_string(path_for(&db)).unwrap();
+    assert!(HouseKeys::open(&db, &env(&[(KEY_VAR, &key(8))])).is_err());
+    assert_eq!(std::fs::read_to_string(path_for(&db)).unwrap(), before);
+}
+
+#[test]
+fn the_owner_cannot_replace_the_workspace_key_or_remove_it_by_accident() {
+    let (dir, db) = db();
+    let ring_env = env(&[(KEY_VAR, &key(7))]);
+    let running = HouseKeys::open(&db, &ring_env).unwrap();
+    let name = || String::from(WORKSPACE_KEY);
+    let replace = KeysCommand::Set { name: name() };
+    assert!(run(replace, &db, &ring_env, "v").is_err());
+    let import = KeysCommand::Import {
+        names: vec![name()],
+    };
+    assert!(run(import, &db, &ring_env, "").is_err());
+
+    // A running lg would encrypt with a key that no file holds.
+    let remove = || KeysCommand::Remove { name: name() };
+    let error = run(remove(), &db, &ring_env, "").unwrap_err();
+    assert!(format!("{error:#}").contains("stop it first"), "{error:#}");
+    // Another key still changes beside it.
+    set(&db, &ring_env, "LG_BRAVE_API_KEY", "b");
+    drop(running);
+
+    let workspace = dir.path().join(crate::tools::WORKSPACE_DIR);
+    std::fs::create_dir(&workspace).unwrap();
+    let error = run(remove(), &db, &ring_env, "").unwrap_err();
+    assert!(format!("{error:#}").contains("lost"), "{error:#}");
+    std::fs::remove_dir(&workspace).unwrap();
+    assert!(run(remove(), &db, &ring_env, "").is_ok());
 }

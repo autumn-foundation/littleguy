@@ -389,10 +389,12 @@ fn the_client_prefers_the_newest_revision_and_keeps_a_fallback() {
 #[test]
 fn a_call_carries_the_trace_context_in_its_meta() {
     const PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-    let plain = with_trace(CallToolRequestParams::new("echo"), Vec::new());
+    let none = McpMeta::default();
+    let plain = with_trace(CallToolRequestParams::new("echo"), &none, Vec::new());
     assert!(plain.meta.is_none());
     let traced = with_trace(
         CallToolRequestParams::new("echo"),
+        &none,
         vec![
             (String::from("traceparent"), String::from(PARENT)),
             (String::from("tracestate"), String::from("lg=1")),
@@ -406,4 +408,52 @@ fn a_call_carries_the_trace_context_in_its_meta() {
     )
     .unwrap();
     assert!(wire.get("_meta").is_none(), "{wire}");
+}
+
+/// ADR `lessons-prove-their-gain`: the fields of `--mcp-meta` ride beside
+/// the trace context, and a trace name is refused before any call.
+#[test]
+fn a_call_carries_the_extra_meta_beside_the_trace() {
+    const PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let extra = McpMeta::from_pairs(["zerg.dev/arm=signed.with"]).unwrap();
+    let alone = with_trace(CallToolRequestParams::new("echo"), &extra, Vec::new());
+    let meta = alone.meta.unwrap();
+    assert_eq!(meta.get("zerg.dev/arm"), Some(&json!("signed.with")));
+    let both = with_trace(
+        CallToolRequestParams::new("echo"),
+        &extra,
+        vec![(String::from("traceparent"), String::from(PARENT))],
+    );
+    let meta = both.meta.unwrap();
+    assert_eq!(meta.get_traceparent(), Some(PARENT));
+    assert_eq!(meta.get("zerg.dev/arm"), Some(&json!("signed.with")));
+    assert_eq!(
+        McpMeta::from_pairs(["traceparent=00-x"]),
+        Err(littleguy_core::mcp_meta::MetaError::Trace(String::from(
+            "traceparent"
+        )))
+    );
+}
+
+/// ADR `lessons-prove-their-gain`: each call of a connection with meta
+/// reaches the server with it.
+#[tokio::test]
+async fn the_server_sees_the_meta_of_each_call() {
+    let server = testing::serve_http(None).await.unwrap();
+    let extra = McpMeta::from_pairs(["zerg.dev/arm=signed.without"]).unwrap();
+    let tools = connect_with_meta(&[http(&server.url, None)], &vars(&[]), &extra).await;
+    assert!(tools.failed.is_empty(), "{:?}", tools.failed);
+    let seen = find(&tools, "web__meta")
+        .execute(json!({}), &ctx())
+        .await
+        .unwrap();
+    let seen: Value = serde_json::from_str(seen.as_str().unwrap()).unwrap();
+    assert_eq!(seen["zerg.dev/arm"], json!("signed.without"));
+    let plain = connect(&[http(&server.url, None)], &vars(&[])).await;
+    let seen = find(&plain, "web__meta")
+        .execute(json!({}), &ctx())
+        .await
+        .unwrap();
+    let seen: Value = serde_json::from_str(seen.as_str().unwrap()).unwrap();
+    assert!(seen.get("zerg.dev/arm").is_none(), "{seen}");
 }

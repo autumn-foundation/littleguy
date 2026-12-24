@@ -23,7 +23,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use autumn_harvest_agent::episode::{
     Appended, Cleared, Episode, EpisodeLog, EpisodeStore, PassMark,
 };
-use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore};
+use autumn_harvest_agent::memory::{
+    EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, apply_op,
+};
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ChatRequest, ContentPart, ErrorKind};
 use littleguy_core::OutsidePolicy;
@@ -298,10 +300,75 @@ struct Write {
     /// The whole entry that a replace or a remove changes, when exactly one
     /// entry holds its `old` text.
     old_entry: Option<String>,
-    /// The kind that the write takes for the kernel. A tagged fact whose
-    /// key matches an entry with no tag reads as a replace of that entry,
-    /// since the store below turns it into one.
+    /// The kind that the write takes for the kernel. A fact whose key
+    /// matches an entry reads as a change of that entry, since the store
+    /// below turns it into a replace. From the pass it is a supersede, and
+    /// from the `memory` tool a replace. A replace from the pass that keeps
+    /// the key of its entry is the same change, so it is a supersede too.
     as_edit: Edit,
+    /// The block that the write changes, or `None` when the scope has none.
+    block: Option<MemoryBlock>,
+}
+
+impl Write {
+    /// Whether the engine finds one entry for `old` in the block.
+    fn finds(&self, old: &str) -> bool {
+        self.block
+            .as_ref()
+            .is_some_and(|block| list_marker::find_unique(&block.entries, old).is_some())
+    }
+}
+
+/// The edit of the engine that applies `edit` to the block `block`.
+fn op_of(block: &str, edit: HeldEdit) -> MemoryOp {
+    let block = block.to_owned();
+    match edit {
+        HeldEdit::Add { text } => MemoryOp::Add { block, text },
+        HeldEdit::Replace { old, text } => MemoryOp::Replace { block, old, text },
+        HeldEdit::Remove { old } => MemoryOp::Remove { block, old },
+    }
+}
+
+/// Checks that `op` can apply to `block` (issue 332), with no change to the
+/// block. The error is the one that the model reads on the clean path, so
+/// the model can fix its edit.
+///
+/// A block that is full now is no error, because the owner can make room
+/// before the keep. A text that is longer than the whole block never fits.
+/// The check runs here, and does not send the edit to the store below. A
+/// block that changes between the two would then take outside text.
+fn appliable(block: &MemoryBlock, op: &MemoryOp) -> Result<(), AgentError> {
+    let mut trial = block.clone();
+    trial.limit_chars = usize::MAX;
+    apply_op(&mut trial, op)?;
+    let (MemoryOp::Add { text, .. } | MemoryOp::Replace { text, .. }) = op else {
+        return Ok(());
+    };
+    let needs = stored_chars(text);
+    if needs > block.limit_chars {
+        return Err(AgentError::new(
+            ErrorKind::Refused,
+            format!(
+                "this entry never fits in memory block {:?}: it needs {needs} of {} characters. \
+                 Write a shorter entry.",
+                block.label, block.limit_chars
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The characters of `text` in its block. A build with `fact-conflicts`
+/// adds a date to each entry of a guarded block (`facts::Superseding`).
+fn stored_chars(text: &str) -> usize {
+    let text = text.trim();
+    if cfg!(feature = "fact-conflicts") {
+        littleguy_core::conflict::with_date(text, "0000-00-00")
+            .chars()
+            .count()
+    } else {
+        text.chars().count()
+    }
 }
 
 impl Held {
@@ -339,48 +406,62 @@ impl Held {
     }
 
     /// The write of `op`, read against the block it changes.
-    async fn read(&self, scope: &MemoryScope, op: &MemoryOp) -> Result<Write, AgentError> {
-        let blocks = self.inner.load(scope).await?;
-        let entries: &[String] = blocks
-            .iter()
-            .find(|held| held.label == op.block())
-            .map_or(&[], |held| held.entries.as_slice());
+    async fn read(
+        &self,
+        scope: &MemoryScope,
+        op: &MemoryOp,
+        pass: bool,
+    ) -> Result<Write, AgentError> {
+        let block = self
+            .inner
+            .load(scope)
+            .await?
+            .into_iter()
+            .find(|held| held.label == op.block());
+        let entries = block.as_ref().map_or(&[][..], |held| &held.entries);
         // The engine finds the entry of `old` this way (`find_unique`): it
         // trims `old`, and takes any of equal entries. The wrapper must find
         // the same entry. Otherwise a padded `old` reads as no entry, so as
         // a tagged one, and the engine still ends the clean entry.
         let unique = |old: &str| list_marker::find_unique(entries, old).cloned();
-        Ok(match op {
+        // An exact copy counts too: the tag makes it differ, and the store
+        // below then replaces the entry.
+        let restates =
+            |entry: &String, text: &str| entry == text || fact_key::same_fact(entry, text);
+        let (as_edit, old_entry) = match op {
             MemoryOp::Add { text, .. } => {
                 let replaces = fact_key::is_fact(text)
-                    .then(|| {
-                        entries
-                            .iter()
-                            // An exact copy counts too: the tag makes it differ,
-                            // and the store below then replaces the entry.
-                            .find(|entry| *entry == text || fact_key::same_fact(entry, text))
-                            .cloned()
-                    })
+                    .then(|| entries.iter().find(|entry| restates(entry, text)).cloned())
                     .flatten();
-                replaces.map_or_else(
-                    || Write {
-                        as_edit: Edit::Add,
-                        old_entry: None,
-                    },
-                    |old| Write {
-                        as_edit: Edit::Replace,
-                        old_entry: Some(old),
-                    },
-                )
+                let as_edit = match (&replaces, pass) {
+                    (None, _) => Edit::Add,
+                    (Some(_), true) => Edit::Supersede,
+                    (Some(_), false) => Edit::Replace,
+                };
+                (as_edit, replaces)
             }
-            MemoryOp::Replace { old, .. } => Write {
-                as_edit: Edit::Replace,
-                old_entry: unique(old),
-            },
-            MemoryOp::Remove { old, .. } => Write {
-                as_edit: Edit::Remove,
-                old_entry: unique(old),
-            },
+            MemoryOp::Replace { old, text, .. } => {
+                let changes = unique(old);
+                // The model of the pass picks the verb. A fact that takes the
+                // place of a fact of its key must not depend on that choice
+                // (issue 572). A replace that changes the key stays a
+                // replace: the same fact as an add ends no entry.
+                let supersedes = pass
+                    && fact_key::is_fact(text)
+                    && changes.as_ref().is_some_and(|entry| restates(entry, text));
+                let as_edit = if supersedes {
+                    Edit::Supersede
+                } else {
+                    Edit::Replace
+                };
+                (as_edit, changes)
+            }
+            MemoryOp::Remove { old, .. } => (Edit::Remove, unique(old)),
+        };
+        Ok(Write {
+            old_entry,
+            as_edit,
+            block,
         })
     }
 
@@ -396,9 +477,11 @@ impl Held {
         if !marked || self.policy == OutsidePolicy::Off {
             return self.inner.apply_labelled(scope, op, key, labels).await;
         }
-        let write = self.read(scope, &op).await?;
-        // An entry that no single entry matches goes to the store below, so
-        // its own error reaches the model. Under tag it reads as tagged.
+        let pass = key.as_str().starts_with(PASS_KEY);
+        let write = self.read(scope, &op, pass).await?;
+        // Under tag, an `old` that no single entry matches reads as tagged.
+        // The edit goes to the store below, and its error reaches the model.
+        // Under hold, `appliable` gives that error.
         let old_tagged = write.old_entry.as_deref().is_none_or(held::tagged);
         match held::choose(self.policy, guarded, marked, write.as_edit, old_tagged) {
             Choice::Write => self.inner.apply_labelled(scope, op, key, labels).await,
@@ -435,12 +518,14 @@ impl Held {
             // A fact with the key of an entry replaces that entry below,
             // so it waits as a replace. The owner then sees the entry it
             // ends, and a keep fails when that entry changed meanwhile.
+            // When another entry holds the text of that entry too, the store
+            // below adds the fact beside it, so the fact waits as an add.
             MemoryOp::Add { text, .. } => match &write.old_entry {
-                Some(old) => HeldEdit::Replace {
+                Some(old) if write.finds(old) => HeldEdit::Replace {
                     old: old.clone(),
                     text,
                 },
-                None => HeldEdit::Add { text },
+                _ => HeldEdit::Add { text },
             },
             MemoryOp::Replace { old, text, .. } => HeldEdit::Replace {
                 old: write.old_entry.clone().unwrap_or(old),
@@ -450,6 +535,10 @@ impl Held {
                 old: write.old_entry.clone().unwrap_or(old),
             },
         };
+        // The model can fix an edit that can never apply. The owner cannot.
+        if let Some(target) = &write.block {
+            appliable(target, &op_of(&block, edit.clone()))?;
+        }
         let id = self.record.hold(&NewHeld {
             scope: scope.as_str().to_owned(),
             block: block.clone(),
@@ -552,21 +641,17 @@ pub async fn keep(
             "held entry {id} changed since you read it: read it again"
         ));
     }
-    let op = match entry.edit.clone() {
-        HeldEdit::Add { text } => MemoryOp::Add {
-            block: entry.block.clone(),
-            text,
-        },
-        HeldEdit::Replace { old, text } => MemoryOp::Replace {
-            block: entry.block.clone(),
-            old,
-            text,
-        },
-        HeldEdit::Remove { old } => MemoryOp::Remove {
-            block: entry.block.clone(),
-            old,
-        },
-    };
+    if gone(store, &entry).await? {
+        let now = jiff::Timestamp::now().as_millisecond();
+        record
+            .decide_held(id, HeldState::Stale, now)
+            .map_err(|error| error.to_string())?;
+        return Err(format!(
+            "held entry {id} no longer applies: the entry it changes is no longer in memory, \
+             so it was dropped"
+        ));
+    }
+    let op = op_of(&entry.block, entry.edit.clone());
     let scope = MemoryScope::new(entry.scope.clone());
     apply_once(
         store,
@@ -583,6 +668,54 @@ pub async fn keep(
         .decide_held(id, HeldState::Kept, now)
         .map_err(|error| error.to_string())?;
     Ok(entry)
+}
+
+/// Whether the entry that `entry` replaces or removes is gone from its
+/// block. An add changes no entry, so it is never gone.
+async fn gone(store: &dyn MemoryStore, entry: &HeldEntry) -> Result<bool, String> {
+    let blocks = store
+        .load(&MemoryScope::new(entry.scope.clone()))
+        .await
+        .map_err(|error| format!("held entry {} did not apply: {error}", entry.id))?;
+    let entries: &[String] = blocks
+        .iter()
+        .find(|block| block.label == entry.block)
+        .map_or(&[], |block| block.entries.as_slice());
+    Ok(ended(entries, &entry.edit, entry.attempt.is_some()))
+}
+
+/// Whether `edit` must not apply to `entries`, because the entry that it
+/// changes is gone. `tried` says that an earlier keep of it may have
+/// applied.
+///
+/// The hold keeps the whole text of the entry, so only an equal entry is
+/// that entry. The engine edits any entry that contains the text. A newer
+/// entry can contain it, and the owner never read that entry (issue 571).
+/// Two entries can contain the text when one is equal. The engine then
+/// refuses the edit with its own reason.
+///
+/// A keep that applied before a crash also leaves no equal entry. Its retry
+/// must reach the store, which replays the apply. But when another entry
+/// contains the old text, a keep that did not apply would change that
+/// entry. So the retry goes on only when that entry is the one that this
+/// edit wrote.
+fn ended(entries: &[String], edit: &HeldEdit, tried: bool) -> bool {
+    let Some(old) = edit.old().map(str::trim) else {
+        return false;
+    };
+    if entries.iter().any(|entry| entry.trim() == old) {
+        return false;
+    }
+    if !tried {
+        return true;
+    }
+    entries
+        .iter()
+        .filter(|entry| entry.contains(old))
+        .any(|entry| match edit {
+            HeldEdit::Replace { text, .. } => !entry.contains(text.trim()),
+            HeldEdit::Add { .. } | HeldEdit::Remove { .. } => true,
+        })
 }
 
 /// Applies `op`, the edit of an owner decision, once for its row (issue

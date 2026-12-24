@@ -8,13 +8,13 @@
 //!
 //! The workspace lives in [`WORKSPACE_DIR`] beside the database. The engine
 //! saves each change of a successful tool call there as a snapshot, so the
-//! files survive a restart.
+//! files survive a restart. [`crate::workspace_blobs`] opens the store.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use autumn_harvest::payload_codec::PayloadCodecs;
-use autumn_harvest_agent::{AgentHarness, AgentProfile, DirWorkspaceBlobs, Tool, WorkspaceStore};
+use autumn_harvest_agent::{AgentHarness, AgentProfile, Tool};
 #[cfg(feature = "api")]
 use littleguy_core::ApiConfig;
 #[cfg(feature = "google")]
@@ -27,6 +27,118 @@ use littleguy_tools::mcp::Vars;
 use littleguy_tools::{FetchLog, file_tools};
 #[cfg(feature = "web")]
 use littleguy_tools::{FetchTool, SearchTool};
+
+/// The methods of [`Tool`] that a wrapper passes to its `inner` tool as
+/// they are (issue #473).
+///
+/// A wrapper that drops one of them makes the harness read its default. So
+/// each wrapper of this crate expands this one list, and a new trait method
+/// needs one edit here.
+///
+/// The list leaves out four groups:
+///
+/// - `execute`, `execute_effect`, `reconcile` and `compensate`. Each one
+///   runs a call, so each wrapper keeps its own work around it.
+/// - `confinement` and `builtin`. Each returns a sealed marker that binds
+///   the concrete type. A forwarded marker grants nothing, so the default
+///   `None` says the same.
+macro_rules! forward_tool {
+    () => {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn description(&self) -> &str {
+            self.inner.description()
+        }
+
+        fn input_schema(&self) -> serde_json::Value {
+            self.inner.input_schema()
+        }
+
+        fn effect(&self) -> autumn_harvest_agent::ToolEffect {
+            self.inner.effect()
+        }
+
+        fn labels(&self) -> &[String] {
+            self.inner.labels()
+        }
+
+        fn interruptible(&self) -> bool {
+            self.inner.interruptible()
+        }
+
+        fn uses_workspace(&self) -> bool {
+            self.inner.uses_workspace()
+        }
+
+        fn reversibility(&self) -> autumn_harvest_agent::reversibility::Reversibility {
+            self.inner.reversibility()
+        }
+
+        fn idempotent(&self) -> bool {
+            self.inner.idempotent()
+        }
+
+        fn retriable(&self) -> bool {
+            self.inner.retriable()
+        }
+
+        fn reconciles(&self) -> bool {
+            self.inner.reconciles()
+        }
+
+        fn key_placement(&self) -> Option<autumn_harvest_agent::reversibility::KeyPlacement> {
+            self.inner.key_placement()
+        }
+
+        fn compensates(&self) -> bool {
+            self.inner.compensates()
+        }
+
+        fn captures(&self) -> bool {
+            self.inner.captures()
+        }
+
+        fn classify<'a>(
+            &'a self,
+            input: serde_json::Value,
+            ctx: &'a autumn_harvest_agent::ToolContext,
+        ) -> autumn_harvest_agent::BoxFuture<
+            'a,
+            Result<
+                autumn_harvest_agent::reversibility::Classified,
+                autumn_harvest_agent::AgentError,
+            >,
+        > {
+            self.inner.classify(input, ctx)
+        }
+
+        fn discards_before_image(&self) -> bool {
+            self.inner.discards_before_image()
+        }
+
+        fn discard_before_image<'a>(
+            &'a self,
+            copy: &'a autumn_harvest_agent::reversibility::RemoteCopy,
+            ctx: &'a autumn_harvest_agent::ToolContext,
+        ) -> autumn_harvest_agent::BoxFuture<'a, Result<(), autumn_harvest_agent::AgentError>> {
+            self.inner.discard_before_image(copy, ctx)
+        }
+
+        fn fence(&self) -> autumn_harvest_agent::reversibility::Fence {
+            self.inner.fence()
+        }
+
+        fn fence_case(
+            &self,
+        ) -> Option<autumn_harvest_agent::reversibility::conformance::FenceCase> {
+            self.inner.fence_case()
+        }
+    };
+}
+
+pub(crate) use forward_tool;
 
 /// The variable that holds the Brave Search API key.
 pub const SEARCH_KEY_ENV: &str = "LG_BRAVE_API_KEY";
@@ -53,12 +165,18 @@ pub fn search_key(keys: &crate::house_keys::HouseKeys) -> Option<String> {
 /// reads each variable that a server names (ADR 0040). A server that fails
 /// gives no tools, and the log says why. The daemon still starts, so one
 /// broken server does not take the assistant down.
+/// Each call carries the fields of `meta` in its `_meta` (ADR
+/// `lessons-prove-their-gain`).
 #[cfg(feature = "mcp")]
-pub async fn mcp_tools(servers: &[McpServer], vars: Vars) -> Vec<Arc<dyn Tool>> {
+pub async fn mcp_tools(
+    servers: &[McpServer],
+    vars: Vars,
+    meta: &littleguy_core::mcp_meta::McpMeta,
+) -> Vec<Arc<dyn Tool>> {
     if servers.is_empty() {
         return Vec::new();
     }
-    let found = littleguy_tools::mcp::connect(servers, &vars).await;
+    let found = littleguy_tools::mcp::connect_with_meta(servers, &vars, meta).await;
     for (id, error) in &found.failed {
         tracing::warn!(server = %id, %error, "an MCP server gives no tools");
     }
@@ -75,6 +193,7 @@ pub async fn mcp_tools(servers: &[McpServer], vars: Vars) -> Vec<Arc<dyn Tool>> 
 pub fn mcp_tools(
     _servers: &[McpServer],
     _vars: crate::house_keys::Env,
+    _meta: &littleguy_core::mcp_meta::McpMeta,
 ) -> std::future::Ready<Vec<Arc<dyn Tool>>> {
     std::future::ready(Vec::new())
 }
@@ -85,10 +204,11 @@ pub fn mcp_tools(
 pub fn google_tools(
     config: Option<&GoogleConfig>,
     api: Option<Arc<dyn GoogleApi>>,
+    reaches: &Arc<dyn littleguy_tools::Reaches>,
 ) -> Vec<Arc<dyn Tool>> {
     match (config, api) {
         (Some(config), Some(api)) => {
-            littleguy_tools::google::google_tools(&api, config.mail, config.calendar)
+            littleguy_tools::google::google_tools(&api, reaches, config.mail, config.calendar)
         }
         (Some(_), None) => {
             tracing::warn!("the Google tools are off: San Mateo did not start");
@@ -110,7 +230,11 @@ pub type ApiLink = (
 /// that `config` names. A config with an `[api]` section but no link, which
 /// only a test builds, gets none.
 #[cfg(feature = "api")]
-pub fn api_tools(config: Option<&ApiConfig>, link: Option<&ApiLink>) -> Vec<Arc<dyn Tool>> {
+pub fn api_tools(
+    config: Option<&ApiConfig>,
+    link: Option<&ApiLink>,
+    reaches: &Arc<dyn littleguy_tools::Reaches>,
+) -> Vec<Arc<dyn Tool>> {
     match (config, link) {
         (Some(config), Some((api, integrations))) => {
             let named: Vec<_> = integrations
@@ -118,7 +242,7 @@ pub fn api_tools(config: Option<&ApiConfig>, link: Option<&ApiLink>) -> Vec<Arc<
                 .filter(|i| config.integrations.contains(&i.key))
                 .cloned()
                 .collect();
-            littleguy_tools::api::api_tools(api, &named, config.max_chars)
+            littleguy_tools::api::api_tools(api, reaches, &named, config.max_chars)
         }
         (Some(_), None) => {
             tracing::warn!("the API tools are off: San Mateo did not start");
@@ -162,6 +286,8 @@ fn web_tools(
 pub struct Tools {
     list: Vec<Arc<dyn Tool>>,
     workspace: Option<PathBuf>,
+    /// The codecs of the workspace snapshots.
+    codecs: PayloadCodecs,
     /// The tools behind the meta tools (ADR `tools-behind-a-catalog`).
     #[cfg(feature = "catalog")]
     catalog: Option<Arc<crate::catalog::Catalog>>,
@@ -196,9 +322,18 @@ impl Tools {
         Self {
             list: tools,
             workspace: config.files.then(|| workspace_for(db)),
+            codecs: PayloadCodecs::default(),
             #[cfg(feature = "catalog")]
             catalog: None,
         }
+    }
+
+    /// Encodes each workspace snapshot with `codecs`. Without this call, the
+    /// snapshots are plain text.
+    #[must_use]
+    pub fn workspace_codecs(mut self, codecs: PayloadCodecs) -> Self {
+        self.codecs = codecs;
+        self
     }
 
     /// Adds `extra`, such as the tools of the MCP servers.
@@ -240,6 +375,19 @@ impl Tools {
     #[must_use]
     pub fn catalog(&self) -> Option<Arc<crate::catalog::Catalog>> {
         self.catalog.clone()
+    }
+
+    /// Each tool, behind the refusal of a placeholder that the model copied
+    /// from a masked call (ADR `old-tool-results-are-masked`).
+    #[cfg(feature = "masking")]
+    #[must_use]
+    pub fn uncopied(mut self) -> Self {
+        self.list = self
+            .list
+            .into_iter()
+            .map(crate::uncopied::Uncopied::wrap)
+            .collect();
+        self
     }
 
     /// Each tool, with its calls recorded in `traces` (ADR 0028).
@@ -302,7 +450,7 @@ impl Tools {
         let harness = harness.tools(self.list);
         match self.workspace {
             Some(root) => (
-                harness.workspace(workspace_store(root)),
+                harness.workspace(crate::workspace_blobs::store(root, self.codecs)),
                 profile.workspace(),
             ),
             None => (harness, profile),
@@ -310,15 +458,8 @@ impl Tools {
     }
 }
 
-/// The store of the workspace snapshots under `root`. The harness writes
-/// through it, and the owner's pages read through it.
-#[must_use]
-pub fn workspace_store(root: PathBuf) -> WorkspaceStore {
-    WorkspaceStore::new(
-        Arc::new(DirWorkspaceBlobs::new(root)),
-        PayloadCodecs::default(),
-    )
-}
+#[cfg(test)]
+mod forward_tests;
 
 #[cfg(test)]
 mod tests {
@@ -430,9 +571,13 @@ mod tests {
     #[tokio::test]
     async fn without_mcp_there_are_no_mcp_tools() {
         assert!(
-            mcp_tools(&[], crate::house_keys::process_env())
-                .await
-                .is_empty()
+            mcp_tools(
+                &[],
+                crate::house_keys::process_env(),
+                &littleguy_core::mcp_meta::McpMeta::default()
+            )
+            .await
+            .is_empty()
         );
     }
 
@@ -445,9 +590,13 @@ mod tests {
     #[tokio::test]
     async fn a_broken_mcp_server_gives_no_tools() {
         assert!(
-            mcp_tools(&[], crate::house_keys::process_env())
-                .await
-                .is_empty()
+            mcp_tools(
+                &[],
+                crate::house_keys::process_env(),
+                &littleguy_core::mcp_meta::McpMeta::default()
+            )
+            .await
+            .is_empty()
         );
         let broken = McpServer {
             id: String::from("gone"),
@@ -462,9 +611,13 @@ mod tests {
             timeout_secs: 5,
         };
         assert!(
-            mcp_tools(&[broken], crate::house_keys::process_env())
-                .await
-                .is_empty()
+            mcp_tools(
+                &[broken],
+                crate::house_keys::process_env(),
+                &littleguy_core::mcp_meta::McpMeta::default()
+            )
+            .await
+            .is_empty()
         );
     }
 
@@ -483,7 +636,12 @@ mod tests {
             tools: Some(vec![String::from("echo"), String::from("gone")]),
             timeout_secs: 5,
         };
-        let mcp = mcp_tools(&[web], crate::house_keys::process_env()).await;
+        let mcp = mcp_tools(
+            &[web],
+            crate::house_keys::process_env(),
+            &littleguy_core::mcp_meta::McpMeta::default(),
+        )
+        .await;
         let config = ToolsConfig {
             web_search: false,
             files: false,

@@ -102,8 +102,9 @@ impl MemoryFleet {
         tenants: &DatabaseFleet,
     ) -> Result<Self> {
         let root = root.join(MEMORY_DIR);
-        std::fs::create_dir_all(&root)
-            .with_context(|| format!("creating the memory folder {}", root.display()))?;
+        // Only littleguy fills this folder, so no other user reads it.
+        crate::paths::private_folder(&root)?;
+        crate::paths::close_folder(&root)?;
         let engine = AletheiaDbEngine::new(template).ship_every(ship_every(config));
         let fleet = DatabaseFleet::with_engine(&fleet_config(&root)?, engine).map_err(|error| {
             anyhow!(
@@ -322,4 +323,4 @@ impl ReplicaDestination for MemoryKeys {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

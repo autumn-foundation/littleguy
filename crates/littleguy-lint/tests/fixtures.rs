@@ -241,3 +241,27 @@ fn a_composed_object_can_hold_its_requirements_elsewhere() {
     let plain = messages(&format!(r#"{{"properties":{{{text}}}}}"#)).unwrap();
     assert_eq!(plain.len(), 1, "{plain:?}");
 }
+
+/// A charter names the tools of the model. In a skill or a project text,
+/// a tool of one word is often a program, such as `jq`.
+#[test]
+fn a_tool_of_one_word_counts_in_a_charter() {
+    let count = |kind: &str, text: &str| -> Result<usize> {
+        let bundle = serde_json::json!({
+            "tools": [{"name": "note", "input_schema": {}}],
+            "segments": [{
+                "origin": "text", "role": "system", "stability": "static",
+                "trust": "owner", "kind": kind, "text": text,
+            }],
+        });
+        let bundle: PromptBundle = serde_json::from_value(bundle)?;
+        Ok(lint(&bundle).len())
+    };
+    assert_eq!(count("charter", "Call `search` first.").unwrap(), 1);
+    assert_eq!(count("charter", "Use the `search` tool.").unwrap(), 1);
+    assert_eq!(count("charter", "Call `note` first.").unwrap(), 0);
+    for kind in ["project", "skill"] {
+        assert_eq!(count(kind, "Use the `jq` tool.").unwrap(), 0);
+        assert_eq!(count(kind, "Use the `find_mail` tool.").unwrap(), 1);
+    }
+}

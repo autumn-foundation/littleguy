@@ -29,11 +29,11 @@ static OPEN_LIST: Pattern =
 static REQUIRED: Pattern = LazyLock::new(|| Regex::new(r"(?i)\A\s*\(?required\b").ok());
 
 /// A name that the text says is a tool.
-static NAMED: Pattern = LazyLock::new(|| Regex::new(r"(?i)`([a-z]+(?:_[a-z]+)+)`\s+tool\b").ok());
+static NAMED: Pattern = LazyLock::new(|| Regex::new(r"(?i)`([a-z]+(?:_[a-z]+)*)`\s+tool\b").ok());
 
 /// A name that the text says to call.
 static CALLED: Pattern =
-    LazyLock::new(|| Regex::new(r"(?i)\bcall\s+(?:the\s+)?`([a-z]+(?:_[a-z]+)+)`").ok());
+    LazyLock::new(|| Regex::new(r"(?i)\bcall\s+(?:the\s+)?`([a-z]+(?:_[a-z]+)*)`").ok());
 
 /// The keys that put a part of a schema elsewhere.
 const COMPOSED: [&str; 10] = [
@@ -129,8 +129,9 @@ pub fn references(segment: &Segment, tools: &[Tool], found: &mut Vec<Diagnostic>
     }
     let names: BTreeSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     // A masked text has no code span, so the search reads the text without
-    // its blocks. A skill also says to call the functions of a library, so
-    // only the word "tool" counts there.
+    // its blocks. Only a charter is about the tools of the model alone. A
+    // skill also says to call the functions of a library, so only the word
+    // "tool" counts there, and "the `jq` tool" is a program.
     let text = without_blocks(&segment.text);
     let called = CALLED.iter().filter(|_| segment.kind == Kind::Charter);
     let mut places: Vec<Range<usize>> = NAMED
@@ -138,7 +139,10 @@ pub fn references(segment: &Segment, tools: &[Tool], found: &mut Vec<Diagnostic>
         .chain(called)
         .flat_map(|pattern| pattern.captures_iter(&text))
         .filter_map(|found| found.get(1).map(|name| name.range()))
-        .filter(|place| !names.contains(&text[place.clone()]))
+        .filter(|place| {
+            let name = &text[place.clone()];
+            !names.contains(name) && (segment.kind == Kind::Charter || name.contains('_'))
+        })
         .collect();
     places.sort_by_key(|place| place.start);
     places.dedup();

@@ -60,6 +60,8 @@ conditions and 40%, are ours. No paper sets them.
   and the schema does not, when `required` names no property, when the text
   lists closed choices that the schema does not hold, and when a prompt
   names a tool that the model does not have.
+  Outside a charter a name of one word does not count: "the `jq` tool" is
+  a program.
 - **A finding has a stable rule id and a byte span**, so a page can mark
   the text and give its own words for the rule.
 - **`<!-- lg-lint: allow(STRUCT002) -->` turns a rule off** for its line

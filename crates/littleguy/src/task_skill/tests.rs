@@ -46,6 +46,9 @@ fn the_request_holds_the_metaskill_the_task_the_tools_and_the_kept_names() {
     assert!(request.contains("# Task\n\nSort my inbox.\n"));
     assert!(request.contains("- gmail: Read mail."));
     assert!(request.contains("# Kept skills\n\ntriage-inbox"));
+    let titled = super::request(crate::metaskill::STARTING, "t", &[], &[]);
+    assert!(titled.starts_with("# Metaskill\n\n## Read the task\n"));
+    assert_eq!(titled.matches("# Metaskill").count(), 1, "one title only");
     let empty = super::request("m", "t", &[], &[]);
     assert!(empty.contains("(none listed)") && empty.contains("(none)"));
 }

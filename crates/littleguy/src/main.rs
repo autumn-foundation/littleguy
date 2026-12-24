@@ -898,7 +898,8 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
         } => {
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
-            ask(socket, &Request::SetMetaskill { text }).await
+            let request = Request::SetMetaskill { text };
+            change_metaskill(socket, &request, "the metaskill is written").await
         }
         SkillsCommand::Metaskill {
             accept: Some(id),
@@ -910,7 +911,8 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
                 accept: true,
                 anyway,
             };
-            ask(socket, &request).await
+            let done = format!("edit {id} is accepted, and the metaskill is written");
+            change_metaskill(socket, &request, &done).await
         }
         SkillsCommand::Metaskill {
             decline: Some(id), ..
@@ -920,13 +922,27 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
                 accept: false,
                 anyway: false,
             };
-            ask(socket, &request).await
+            change_metaskill(socket, &request, &format!("edit {id} is declined")).await
         }
         SkillsCommand::Metaskill { compare: true, .. } => {
-            ask(socket, &Request::CompareSkillModes).await
+            let done = "the comparison of the skill modes is queued";
+            change_metaskill(socket, &Request::CompareSkillModes, done).await
         }
         SkillsCommand::Metaskill { .. } => ask(socket, &Request::Metaskill).await,
     }
+}
+
+/// Sends one change of the metaskill, and prints `done` when the daemon
+/// made it.
+///
+/// # Errors
+///
+/// Returns an error when the daemon is down.
+async fn change_metaskill(socket: &Path, request: &Request, done: &str) -> Result<bool> {
+    let response = client::send(socket, request).await?;
+    let (text, ok) = client::render_metaskill_done(&response, done);
+    out::line(&text)?;
+    Ok(ok)
 }
 
 /// One saved script of the assistant (ADR 0046).

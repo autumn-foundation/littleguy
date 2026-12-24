@@ -59,8 +59,8 @@ fn a_path_with_wide_characters_is_named_whole() {
     assert_eq!(names_a_path("Read src/lib/é first."), Some("src/lib/é"));
     assert_eq!(names_a_path("Read\u{3000}src/lib/é"), Some("src/lib/é"));
     assert_eq!(names_a_path("Open ~/notes\u{3000}now"), Some("~/notes"));
-    let wide = guide(|_| String::from("Lire café/menu/été\u{2003}ici."));
-    assert!(parse(&wide).unwrap_err()[0].contains("(\"café/menu/été\")"));
+    let wide = guide(|_| String::from("Lire src/menu/été\u{2003}ici."));
+    assert!(parse(&wide).unwrap_err()[0].contains("(\"src/menu/été\")"));
 }
 
 proptest! {
@@ -79,9 +79,64 @@ fn plain_guide_words_are_not_paths() {
         "Weigh speed and/or cost, e.g. the time it takes.",
         "Use 1/2 of the budget, then check.",
         "Read the input/output of each step.",
+        // Issue #384: words that a slash joins, and product names.
+        "Pick the read/write/run tool for each step.",
+        "Say if it may (read/write/run/ask).",
+        "Do a build/test/deploy pass, then YYYY/MM/DD.",
+        "Lire/écrire/été.",
+        "Know if the code runs on Node.js or Vue.js.",
+        "A Node.js-based tool, **Next.js** or \"Three.js\", is fine.",
     ] {
+        assert_eq!(names_a_path(plain), None, "{plain}");
         assert!(parse(&guide(|_| plain.to_owned())).is_ok(), "{plain}");
     }
+}
+
+/// Issue #384: the words rule lets no real path through.
+#[test]
+fn a_path_that_looks_like_words_is_still_named() {
+    for (line, named) in [
+        ("Read src/lib/main first.", "src/lib/main"),
+        ("Read Docs/plans/next first.", "Docs/plans/next"),
+        ("Read $BASE/plans/next.", "$BASE/plans/next."),
+        ("Read plans/next/week/ first.", "plans/next/week/"),
+        ("Read plans/next/week2 first.", "plans/next/week2"),
+        ("Read plans/next/week.md first.", "plans/next/week.md"),
+        ("Read my_plans/next/week.", "my_plans/next/week."),
+        ("Use https://host/a/b now.", "https://host/a/b"),
+        ("Open node.js first.", "node.js"),
+        ("Open app/Node.js first.", "app/Node.js"),
+        ("Open Node.js.map first.", "Node.js.map"),
+        ("Open Index.js first.", "Index.js"),
+        // A word before the path does not hide it.
+        ("With read/write/run, open notes.md.", "notes.md."),
+        ("On Node.js, open index.js.", "index.js."),
+    ] {
+        assert_eq!(names_a_path(line), Some(named), "{line}");
+    }
+}
+
+/// Issue #384: some Windows editors start a file with a byte order mark.
+#[test]
+fn a_byte_order_mark_does_not_hide_the_title() {
+    let text = guide(|_| String::from("Text."));
+    let marked = format!("\u{feff}{text}");
+    assert_eq!(parse(&marked), parse(&text));
+    assert_eq!(without_mark(&marked), text);
+    assert_eq!(without_mark(&text), text);
+}
+
+#[test]
+fn only_the_title_line_is_cut() {
+    assert_eq!(
+        untitled("\n# My guide\n\n## Read the task\n"),
+        "## Read the task"
+    );
+    assert_eq!(untitled("# Metaskill"), "");
+    assert_eq!(
+        untitled("## Read the task\n\n# Deep\n"),
+        "## Read the task\n\n# Deep"
+    );
 }
 
 #[test]

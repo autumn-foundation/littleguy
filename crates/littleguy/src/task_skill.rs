@@ -70,7 +70,8 @@ pub fn listed(tools: &[Arc<dyn Tool>]) -> Vec<(String, String)> {
 }
 
 /// The request of the writer: the metaskill, the task, the tools and the
-/// names of the kept skills.
+/// names of the kept skills. The metaskill goes under the heading of the
+/// request, so its own title is cut.
 #[must_use]
 pub fn request(metaskill: &str, task: &str, tools: &[(String, String)], kept: &[String]) -> String {
     let task: String = task.trim().chars().take(MAX_TASK_CHARS).collect();
@@ -91,7 +92,7 @@ pub fn request(metaskill: &str, task: &str, tools: &[(String, String)], kept: &[
     };
     format!(
         "# Metaskill\n\n{}\n\n# Task\n\n{task}\n\n# Tools\n\n{tools}\n\n# Kept skills\n\n{kept}\n",
-        metaskill.trim()
+        littleguy_core::metaskill::untitled(metaskill)
     )
 }
 

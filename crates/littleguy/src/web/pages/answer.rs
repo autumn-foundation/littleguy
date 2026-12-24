@@ -109,14 +109,36 @@ impl Steps {
 }
 
 /// The text of an answer in the chat. A call that waits shows its card
-/// under the thread, so the text points there and not to `lg approve`.
+/// under the thread, so the text points there and not to `lg approve`. A
+/// connect needs `lg connect`, so its text names it.
 pub fn chat_text(answer: &Answer) -> (String, bool) {
     match answer {
-        Answer::Waiting { approval } => (
+        Answer::Waiting {
+            approval,
+            connect: Some(need),
+        } => (
+            format!(
+                "I need an account connected before I go on (request #{approval}). Run `{}`, \
+                 or skip it below.",
+                need.command()
+            ),
+            true,
+        ),
+        Answer::Busy {
+            approval,
+            connect: Some(need),
+        } => (
+            format!(
+                "I wait for an account on request #{approval} first. Run `{}`, or skip it below.",
+                need.command()
+            ),
+            false,
+        ),
+        Answer::Waiting { approval, .. } => (
             format!("I need your approval before I go on (request #{approval}). Decide it below."),
             true,
         ),
-        Answer::Busy { approval } => (
+        Answer::Busy { approval, .. } => (
             format!("I wait for your decision on request #{approval} first. Decide it below."),
             false,
         ),
@@ -249,11 +271,35 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_for_a_connect_names_the_connect() {
+        let connect = Some(crate::protocol::ConnectNeed {
+            integration: Some(String::from("acme")),
+        });
+        let waiting = chat_text(&Answer::Waiting {
+            approval: 7,
+            connect: connect.clone(),
+        });
+        let busy = chat_text(&Answer::Busy {
+            approval: 7,
+            connect,
+        });
+        assert!(waiting.1 && !busy.1);
+        for (text, _) in [waiting, busy] {
+            assert!(text.contains("`lg connect acme`"), "{text}");
+            assert!(text.contains("#7"), "{text}");
+            assert!(!text.contains("approval"), "{text}");
+        }
+    }
+
+    #[test]
     fn a_note_never_takes_the_place_of_the_text_of_the_model() {
         let mut steps = Steps::default();
         steps.restart();
         steps.text(String::from("I will write the file."));
-        let waiting = steps.answer(&Answer::Waiting { approval: 7 });
+        let waiting = steps.answer(&Answer::Waiting {
+            approval: 7,
+            connect: None,
+        });
         assert_eq!(waiting.first(), Some(&AnswerEvent::Step));
         assert_eq!(waiting.last(), Some(&DONE));
         // With nothing written, the note takes the open bubble.

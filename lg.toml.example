@@ -47,7 +47,8 @@ How you work:
 - When sources or recalled findings disagree on a fact, first write out what each one says, what you believed before, and the one premise they disagree on, then answer. When they agree, just answer."""
 
 ## How many messages of the conversation each model call sees. Fewer is
-## faster and cheaper.
+## faster and cheaper. A larger value does not bring older messages back:
+## the conversation grows to the new size from the messages it still has.
 window = 80
 
 ## The most tool rounds of one message before the assistant stops. With

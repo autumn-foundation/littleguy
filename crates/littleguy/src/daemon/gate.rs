@@ -25,7 +25,7 @@ use littleguy_stores::kept_answers::KeptAnswer;
 use littleguy_stores::{ApprovalRecord, Notice, SqliteStores, Verdict};
 use serde_json::Value;
 
-use super::Daemon;
+use super::{Daemon, whose};
 use crate::approvals::{self, Choice, Press, Requester};
 use crate::chats::Chats;
 use crate::protocol::{ApprovalEntry, ConnectNeed, Response};
@@ -202,10 +202,12 @@ async fn send_once(
 
 /// Closes `record`, whose wait ended, and sends its answer to a chat
 /// requester. `lg approve` reads the answer of a CLI requester itself.
-/// `state` reads the assistant, and `chats` sends the answer.
+/// `state` reads the assistant, `waited` tells which answer belongs to the
+/// request, and `chats` sends the answer.
 async fn finish(
     stores: &SqliteStores,
     record: &ApprovalRecord,
+    waited: Option<&whose::Waited>,
     state: impl Future<Output = autumn_harvest_sqlite::SqliteResult<Option<AgentState>>>,
     chats: &Chats,
     now_ms: i64,
@@ -227,15 +229,12 @@ async fn finish(
         tracing::warn!(%error, approval = record.id, "the state of a request did not read");
         None
     });
-    let answer = match super::answer_of(
-        state.as_ref().and_then(|state| state.last_stop),
-        state
-            .as_ref()
-            .and_then(|state| state.last_answer.as_deref())
-            .unwrap_or_default(),
-    ) {
-        Response::Reply { text, .. } => text,
-        Response::NoAnswer { reason } => {
+    let answer = state
+        .as_ref()
+        .map(|state| whose::of_request(record, waited, state));
+    let answer = match answer {
+        Some(Response::Reply { text, .. }) => text,
+        Some(Response::NoAnswer { reason }) => {
             format!("Request #{} ended without an answer: {reason}.", record.id)
         }
         _ => format!("Request #{} ended without an answer.", record.id),
@@ -510,11 +509,37 @@ impl Daemon {
         for record in stores.unclosed_approvals()? {
             let of_run = record.execution.as_ref().is_none_or(|exec| *exec == run);
             if !(of_run && wait.is_some() && wait == record.signal) {
+                // An op ends its run (ADR 0035). So while the same run waits
+                // again, the op goes on, and it has no answer yet.
+                if of_run && wait.is_some() {
+                    stores.close_approval(record.id)?;
+                    continue;
+                }
+                if let Some(Requester::Chat(service, channel)) =
+                    Requester::decode(record.requester.as_deref())
+                    && !self.may_answer(service, &channel)
+                {
+                    tracing::info!(
+                        approval = record.id,
+                        "the requester lost its access, so it gets no answer"
+                    );
+                    stores.close_approval(record.id)?;
+                    continue;
+                }
                 let state = sqlite::state(&self.rt, self.routing.assistant());
+                let waited = self.waited.clone();
                 let chats = Arc::clone(&self.chats);
                 let now_ms = (self.clock)().as_millisecond();
                 // The state query is a large future, so it lives on the heap.
-                Box::pin(finish(stores, &record, state, &chats, now_ms)).await?;
+                Box::pin(finish(
+                    stores,
+                    &record,
+                    waited.as_ref(),
+                    state,
+                    &chats,
+                    now_ms,
+                ))
+                .await?;
             }
         }
         let Some(signal) = wait else {
@@ -526,6 +551,7 @@ impl Daemon {
         }
         let requester = requester.map(Requester::encode);
         if let Some(record) = stores.claim_wait(&signal, &run, requester.as_deref())? {
+            self.note_wait(record.id).await;
             return Ok(Some(record));
         }
         // A wait with no notice still needs an answer, and it can only be
@@ -543,7 +569,35 @@ impl Daemon {
         let record = stores
             .claim_wait(&signal, &run, requester.as_deref())?
             .context("the approval record did not save")?;
+        self.note_wait(record.id).await;
         Ok(Some(record))
+    }
+
+    /// Notes where the assistant stands while its op waits on request `id`,
+    /// once for each request. A state that does not read leaves no note, and
+    /// then the transcript gives the answer.
+    async fn note_wait(&mut self, id: i64) {
+        if self
+            .waited
+            .as_ref()
+            .is_some_and(|waited| waited.approval == id)
+        {
+            return;
+        }
+        let state = sqlite::state(&self.rt, self.routing.assistant());
+        self.waited = match Box::pin(state).await {
+            Ok(state) => Some(whose::Waited {
+                approval: id,
+                before: state
+                    .as_ref()
+                    .filter(|state| state.segments > 0)
+                    .map(whose::Mark::of),
+            }),
+            Err(error) => {
+                tracing::warn!(%error, approval = id, "the state before a request did not read");
+                None
+            }
+        };
     }
 
     /// Records the connect wait on `signal` of the run `run`, unless a
@@ -899,12 +953,9 @@ impl Daemon {
         if let Some(state) = &state {
             self.keep_research(&state.transcript);
         }
-        Ok(super::answer_of(
-            state.as_ref().and_then(|s| s.last_stop),
-            state
-                .as_ref()
-                .and_then(|s| s.last_answer.as_deref())
-                .unwrap_or_default(),
+        Ok(state.map_or_else(
+            || super::answer_of(None, ""),
+            |state| whose::of_request(record, self.waited.as_ref(), &state),
         ))
     }
 
@@ -1030,18 +1081,37 @@ impl Daemon {
         let stores = self.approvals.clone();
         let chats = Arc::clone(&self.chats);
         let now_ms = (self.clock)().as_millisecond();
+        // The reads come before the future, which holds no borrow. Each
+        // answer comes with whether its chat may still get it.
+        let due: Vec<(KeptAnswer, bool)> = stores
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |stores| stores.due_answers(now_ms))
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "the kept answers did not read");
+                Vec::new()
+            })
+            .into_iter()
+            .map(|answer| {
+                let may = Service::from_name(&answer.service)
+                    .is_none_or(|service| self.may_answer(service, &answer.channel));
+                (answer, may)
+            })
+            .collect();
         async move {
             let Some(stores) = stores else {
                 return;
             };
-            let due = match stores.due_answers(now_ms) {
-                Ok(due) => due,
-                Err(error) => {
-                    tracing::error!(%error, "the kept answers did not read");
-                    return;
+            for (answer, may) in due {
+                if !may {
+                    tracing::info!(
+                        approval = answer.approval,
+                        "the requester lost its access, so its kept answer goes"
+                    );
+                    if let Err(error) = stores.drop_answer(answer.approval) {
+                        tracing::error!(%error, "the store failed on a kept answer");
+                    }
+                    continue;
                 }
-            };
-            for answer in due {
                 let Some(service) = Service::from_name(&answer.service) else {
                     tracing::warn!(
                         approval = answer.approval,

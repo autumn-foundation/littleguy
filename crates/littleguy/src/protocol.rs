@@ -1509,7 +1509,8 @@ pub struct SectionChange {
 pub struct SkillConsolidation {
     /// Whether the gates run.
     pub on: bool,
-    /// The overlap, from 0 to 1000, that links two skills.
+    /// The overlap, from 0 to 1000, that every two skills of a cluster have
+    /// at least.
     pub cluster_at: u32,
     /// The members that a cluster needs before a merge.
     pub cluster_min: u32,
@@ -1617,12 +1618,12 @@ pub struct MergeRow {
     pub sections: Vec<String>,
 }
 
-/// Skills that link through an overlap at or above `cluster_at`.
+/// Skills that all overlap each other at or above `cluster_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillCluster {
     /// The members, in name order.
     pub members: Vec<ClusterMember>,
-    /// Each pair of members that links, with its overlap.
+    /// Each pair of members, with its overlap.
     pub links: Vec<ClusterLink>,
     /// Whether the cluster has `cluster_min` members.
     pub mergeable: bool,
@@ -2549,6 +2550,17 @@ pub struct ModelSpend {
     pub unpriced_calls: u64,
 }
 
+/// The profile sections that an op in a wait does not see yet. The op
+/// finishes on the profile of its start, and the next message uses the new
+/// one (issue #487).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSections {
+    /// The request that the op waits on.
+    pub approval: i64,
+    /// The sections that changed since the op read its profile.
+    pub sections: Vec<String>,
+}
+
 /// The answer of the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2564,7 +2576,7 @@ pub enum Response {
     },
     /// The message id was delivered before. Nothing ran again.
     Duplicate {
-        /// The last answer of the assistant, if it has one.
+        /// The answer to that message, if the conversation still tells it.
         last_answer: Option<String>,
     },
     /// The op ran, but it ended without an answer.
@@ -2756,6 +2768,11 @@ pub enum Response {
         /// What to write for each retired key that the file still sets.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<String>,
+        /// The sections that an op does not see yet, because it waits for
+        /// a decision. `None` when no request waits or no such section
+        /// changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<HeldSections>,
     },
     /// The past conversations, newest first.
     Conversations {

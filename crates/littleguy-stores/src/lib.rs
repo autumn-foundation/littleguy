@@ -76,6 +76,7 @@ pub mod metaskill_edits;
 pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
+pub mod off_ledger;
 #[cfg(feature = "skills")]
 pub mod outside_merges;
 #[cfg(feature = "patches")]
@@ -86,6 +87,7 @@ pub mod plans;
 pub mod prompt_evals;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
+pub mod runtime_reads;
 pub mod runtime_state;
 #[cfg(feature = "oauth")]
 pub mod san_mateo;
@@ -98,6 +100,8 @@ pub mod seen;
 pub mod skill_drafts;
 #[cfg(feature = "skills")]
 pub mod skill_evals;
+#[cfg(feature = "skills")]
+mod skill_listing;
 #[cfg(feature = "skills")]
 pub mod skill_vets;
 pub mod sql_profile;
@@ -855,6 +859,9 @@ pub struct SqliteStores {
     /// The last keyed settle of the kept news that changed nothing
     /// ([`SqliteStores::settle_news_keyed`]).
     news: Mutex<Option<seen::Settled>>,
+    /// The kept news rows of the last read, served again while the rows
+    /// stay the same ([`SqliteStores::kept_news`]).
+    kept: Mutex<Option<seen::Read>>,
 }
 
 impl std::fmt::Debug for SqliteStores {
@@ -904,6 +911,7 @@ impl SqliteStores {
             source: Source::Shared(path),
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 
@@ -941,6 +949,7 @@ impl SqliteStores {
             source: Source::Held(Mutex::new(conn)),
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 

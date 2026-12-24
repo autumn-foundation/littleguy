@@ -126,7 +126,7 @@ cargo install --path crates/littleguy --no-default-features --features discord,c
 ```
 
 A config section of a feature that the build leaves out stops `lg serve`
-at start, and the error names the feature.
+at start, and the error gives the command that builds it in.
 [`docs/features.md`](docs/features.md) lists each feature and the crates
 it adds. CI renders that table from the manifests, so it cannot drift.
 [ADR 0012](docs/adr/0012-feature-flags.md) explains the design.
@@ -538,7 +538,7 @@ and turns on the `semantic-reasoning` cohort of AletheiaDB.
 ### Explore the memory
 
 `explore` looks at the memory in ways that `recall` and `connect` cannot.
-Each call picks one `view`, and each view runs an engine of AletheiaDB:
+Each call picks one `view`, and most views run an engine of AletheiaDB:
 
 | View | Engine | What it answers |
 |---|---|---|
@@ -552,6 +552,7 @@ Each call picks one `view`, and each view runs an engine of AletheiaDB:
 | `related` | Prophet, on a copy of the entity graph | The entities that share neighbours with one `entity` but no fact with it, with the facts that bridge them |
 | `unlinked` | Wormhole, on an indexed copy | Pairs of facts and episodes close in meaning that no entity or run ties together |
 | `drift` | Kairos, Aura and Thermos, on a copy that rebuilds a history | How what the memory held about a `topic` moved over time, with the facts that came in at each jump |
+| `changes` | None: it compares what the store recorded | What came, went and changed in the memory between `since` and `until`, with the old words beside the new. The last 7 days by default |
 
 ```text
 explore {"view": "thread", "topic": "the trip to Lisbon"}
@@ -562,10 +563,12 @@ explore {"view": "themes", "count": 5}
 explore {"view": "related", "entity": "zerg"}
 explore {"view": "unlinked", "threshold": 0.8}
 explore {"view": "drift", "topic": "the garden", "buckets": 4}
+explore {"view": "changes", "since": "2026-12-01"}
 ```
 
 It only reads, and it shows current entries of your own memory only; an
-`audit` flag also shows the entry that ended. A row of `duplicates` or
+`audit` flag also shows the entry that ended, and `changes` shows what
+left. A row of `duplicates` or
 `audit` can carry a `suggest`: the input of one `memory` call that fixes
 it. The assistant sends it with the `memory` tool, so the held writes
 apply to it as to any edit. A
@@ -584,15 +587,17 @@ the nodes that the view asks for, and that goes away when the call ends. A copy 
 view, and past the cap the call is refused whole. The `explore-copy`
 feature holds these views, on by default. `related` and `unlinked` also
 need `entity-graph`, and `explore-history` holds `drift`, whose centres count
-ended facts too, though no ended fact shows as a row. Facts from outside text
-never count in `drift` or `related`. The other views show them with
-`"outside": true`.
+ended facts too, though no ended fact shows as a row, and `changes`,
+which needs no copy. Facts from outside text never count in `drift` or
+`related`. The other views show them with `"outside": true`.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
 explains the copy and the views that come next,
 [ADR: related through shared entities](docs/adr/related-through-shared-entities.md)
 the `related` view, [ADR: unlinked memories](docs/adr/unlinked-memories.md)
-the `unlinked` view, and [ADR: drift of a topic](docs/adr/drift-of-a-topic.md)
-the `drift` view.
+the `unlinked` view, [ADR: drift of a topic](docs/adr/drift-of-a-topic.md)
+the `drift` view, and
+[ADR: changes between two times](docs/adr/changes-between-two-times.md)
+the `changes` view.
 
 ## Morning brief
 
@@ -2092,6 +2097,8 @@ refine overlays and the OAuth connections live in a tenant database,
 beside it. Both ship their WAL to a replica, and come back on a new disk:
 
 ```toml
+owner = "mark"             # required here: the owner names the tenant files
+
 [durability]
 root = "/data/fleet"       # the default is `fleet` next to the database
 restore_missing = true     # a new volume restores the files from the replica
@@ -2137,6 +2144,8 @@ zerg control plane before it opens a file, and each file ships under the
 epoch of the claim:
 
 ```toml
+owner = "mark"                  # as above
+
 [durability.replica]
 path = "/mnt/replica"           # as above
 
@@ -2470,6 +2479,23 @@ after a start, and after each reload that applies a section, the daemon
 tells the engine to read the profile again (`Control::ReloadProfile`).
 The next message uses the new profile. A paused assistant stays paused
 (ADR 0035).
+
+A larger `window` does not bring older messages back. The engine keeps
+only the messages of the old window, so the conversation grows to the new
+size from there. `lg history` still shows the older turns that you wrote.
+
+A message that waits for your decision finishes on the old profile. After
+a reload in that wait, `lg reload` names each section that the message
+does not see:
+
+```sh
+lg reload
+# applied: system
+# from the next message: system. Request #3 waits for you, and its message finishes with the old values
+```
+
+`user`, `window`, `mask_tool_results_over` and `steady_window` reach each
+next model call, also in that message.
 [ADR 0018](docs/adr/0018-reload-the-config.md) explains the design.
 
 ## Who can talk to it
@@ -2481,8 +2507,11 @@ socket, and only that user may pair, list or unpair.
 The files keep the same rule. A data folder that `lg serve` makes has mode
 0700. The databases (`lg.db`, `memory.db`, `san-mateo.db`, each with its
 `-wal` and `-shm`) have mode 0600, and the memory folder `memory.aletheia`
-has mode 0700. A start takes these modes back from a file that an older
-daemon left open to other users. A folder that the owner made keeps its
+has mode 0700. With [durability](#durability), so do the tenant database,
+the runtime and the memory in the root, and
+`<prefix>/tenants/<owner>` in a folder replica has mode 0700. The raw
+turns of Claude, `claude-turns`, have mode 0700 too. A start takes these
+modes back from a file that an older daemon left open to other users. A folder that the owner made keeps its
 mode, so keep `workspace/` and other files of yours there private
 yourself.
 

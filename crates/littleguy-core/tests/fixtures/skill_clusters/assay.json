@@ -1,0 +1,18 @@
+{
+  "families": {
+    "morning-brief": [["calendar_list"], ["mail_search"], ["mail_read"], ["read_note"], []],
+    "research-idea": [["list_plans"], ["web_search"], ["web_fetch"], ["note"], ["plan"]],
+    "page-to-note": [["web_fetch"], ["read_note"], ["note"]],
+    "price-sweep": [["web_search"], ["sweep"], ["write_file"]],
+    "watch-deploy": [["web_fetch"], [], ["wake"]],
+    "debug-own-runs": [["run_log"], ["config_summary"], ["model_usage"], ["note"]],
+    "fix-failing-test": [["run_code"], ["read_file", "grep_files"], ["write_file"], ["run_code"], ["propose_branch"]],
+    "reply-to-mail": [["mail_search"], ["mail_read"], ["recall"], ["mail_draft"]],
+    "schedule-meeting": [["calendar_list"], ["mail_read"], ["calendar_create"], ["mail_draft"]],
+    "tidy-workspace": [["list_files"], ["read_file"], ["delete_file"], ["write_file"]],
+    "goal-progress": [["list_plans"], ["read_note"], ["run_script"], ["plan"]],
+    "memory-upkeep": [["recall"], ["memory"], ["note"]],
+    "explain-code": [["grep_files"], ["read_file"], ["note"]]
+  },
+  "catalog": ["calendar_list", "calendar_create", "mail_search", "mail_read", "mail_draft", "read_note", "note", "recall", "memory", "list_plans", "plan", "wake", "web_search", "web_fetch", "sweep", "read_file", "write_file", "list_files", "delete_file", "grep_files", "search_notes", "run_log", "config_summary", "model_usage", "run_code", "run_script", "propose_branch"]
+}

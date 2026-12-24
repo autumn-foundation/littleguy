@@ -1569,6 +1569,10 @@ pub struct Daemon {
     approver: Option<SenderId>,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
+    /// Where the assistant stood before the op of the last request that
+    /// waited. It tells the answer of that op from the answer of a tick or
+    /// of another person.
+    waited: Option<whose::Waited>,
     /// The words of the message whose op is in flight, for the reviewer of
     /// `approve = "auto"`. The state holds an op only once it ends.
     op_words: Option<String>,
@@ -1590,6 +1594,9 @@ pub struct Daemon {
     /// Whether the engine must read the profile of the assistant again
     /// before the next op (ADR 0035).
     reload_due: bool,
+    /// The config of the profile that the engine read last, when a reload
+    /// changed the config after that read.
+    profile_read: Option<Box<Config>>,
     /// The profile reloads that this daemon sent, for their idempotency
     /// keys.
     reloads: u64,
@@ -1615,6 +1622,10 @@ pub struct Daemon {
     /// The reader of the committed state of the assistant. It keeps what
     /// it read, so a read walks only the newer events.
     state_reader: Arc<littleguy_stores::runtime_state::StateReader>,
+    /// The reads of the past conversations and the ledger that the owner
+    /// starts. They keep one connection (ADR
+    /// `the-owner-reads-keep-a-connection`).
+    owner_reads: Arc<littleguy_stores::runtime_reads::RuntimeReads>,
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
@@ -1666,6 +1677,7 @@ impl std::fmt::Debug for Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.state_reader.close();
+        self.owner_reads.close();
         self.commits.close();
     }
 }
@@ -1846,6 +1858,9 @@ impl Daemon {
         // The runs live in the runtime file, which is the home file unless
         // a durable runtime lives apart.
         let commits = littleguy_stores::runtime_state::Commits::new(&kit.runtime);
+        let owner_reads = Arc::new(littleguy_stores::runtime_reads::RuntimeReads::new(
+            &kit.runtime,
+        ));
         Ok(Self {
             routing: routing(config, owner_uid, &store, &kit.services)?,
             rt,
@@ -1879,6 +1894,7 @@ impl Daemon {
             approver: built.approver,
             waiting,
             op_words: None,
+            waited: None,
             held: VecDeque::new(),
             #[cfg(feature = "chat-relay")]
             relay_held: false,
@@ -1889,6 +1905,7 @@ impl Daemon {
             live,
             // A run from before this start holds an old profile.
             reload_due: true,
+            profile_read: None,
             reloads: 0,
             purged_at: None,
             held_expired_at: None,
@@ -1900,6 +1917,7 @@ impl Daemon {
             #[cfg(feature = "disk")]
             disk: None,
             state_reader: Arc::default(),
+            owner_reads,
             finish: one_shot::Finish::Ticker,
             #[cfg(feature = "aletheia")]
             catch_up: None,
@@ -1963,7 +1981,7 @@ impl Daemon {
             stores: self.kit.stores.clone(),
             approvals: self.approvals.clone(),
             db: self.kit.db.clone(),
-            runtime: self.kit.runtime.clone(),
+            runtime: Arc::clone(&self.owner_reads),
             state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
             pairs: self.pairs(),
@@ -2301,7 +2319,9 @@ impl Daemon {
             Request::ReversibilityClear { .. } => Ok(Response::Off {
                 message: crate::features::missing("reversibility", "reversibility"),
             }),
-            Request::Reload => self.reload_file().map(|merge| reload::reloaded(&merge)),
+            Request::Reload => self
+                .reload_file()
+                .map(|merge| reload::reloaded(&merge, self.held_sections())),
             Request::UiLink => Ok(self.logins.as_ref().map_or_else(
                 || Response::Error {
                     message: String::from("the web pages do not serve in this daemon"),
@@ -2758,8 +2778,11 @@ impl Daemon {
         let (mark, run) = run?;
         self.op_words = Some(inbound.text.clone());
         let Some(run) = run else {
+            // The newest answer can be the answer to another person, so the
+            // words of this message find its own.
             return Ok(Response::Duplicate {
-                last_answer: before.and_then(|state| state.last_answer),
+                last_answer: before
+                    .and_then(|state| whose::again(&state.transcript, &inbound.text)),
             });
         };
         let requester = Service::from_name(inbound.channel.as_str())
@@ -2795,9 +2818,7 @@ impl Daemon {
         // The state names the last op of the drive. When a tick ran after
         // this message, its answer, stop and failures are the tick's. Then
         // the answer of this message is in the transcript.
-        let alone = before.as_ref().map_or(state.segments == 1, |before| {
-            before.incarnation == state.incarnation && state.segments == before.segments + 1
-        });
+        let alone = whose::alone(before.as_ref().map(whose::Mark::of).as_ref(), &state);
         // The answer stands even when the ledger cannot be read. A tick
         // that ran after the op in the same drive counts in it too.
         let usage = usage::since(&self.rt, mark)
@@ -2852,23 +2873,33 @@ impl Daemon {
         if self.store.is_delivered(&channel, &sender, &message.id) {
             return Ok(None);
         }
-        // A request waits, so the message runs after the decision.
-        if self.waiting.is_some() {
-            let known = self.held.iter().any(|(held, m)| {
-                *held == service && m.id == message.id && m.channel_id == message.channel_id
-            });
-            if !known {
-                self.held.push_back((service, message.clone()));
-            }
-            return Ok(None);
-        }
         let inbound = Inbound {
             channel,
             sender: sender.clone(),
             message_id: chat_message_id(service, message)?,
             text: message.content.clone(),
         };
-        let response = self.handle(&inbound, &message.channel_id).await?;
+        let response = if self.waiting.is_some() {
+            // A request waits. Only a message for the assistant waits with
+            // it, and runs after the decision. A stranger gets the answer
+            // of the route at once, so a stranger never grows the held
+            // queue.
+            match route(&self.routing, &inbound) {
+                Route::Agent(_) => {
+                    let known = self.held.iter().any(|(held, m)| {
+                        *held == service && m.id == message.id && m.channel_id == message.channel_id
+                    });
+                    if !known {
+                        self.held.push_back((service, message.clone()));
+                    }
+                    return Ok(None);
+                }
+                Route::Pairing => self.issue_code(&inbound, &message.channel_id),
+                Route::Drop => return Ok(None),
+            }
+        } else {
+            self.handle(&inbound, &message.channel_id).await?
+        };
         let (text, track) = match response {
             Response::Reply { text, .. } => (text, true),
             // The op ran before, but its reply did not go out.
@@ -3232,8 +3263,29 @@ impl Daemon {
         Response::Pairs { entries }
     }
 
+    /// Whether an answer may go to the chat `channel` of `service`. It may
+    /// not when each sender that the store knows there lost its access, as
+    /// after an unpair or a change of `allowed` (ADR
+    /// `an-answer-goes-to-its-asker`). The approver keeps its answers.
+    fn may_answer(&self, service: Service, channel: &str) -> bool {
+        let mut known = self
+            .store
+            .entries()
+            .filter(|entry| entry.channel.as_str() == service.name() && entry.reply_to == channel)
+            .peekable();
+        known.peek().is_none()
+            || known.any(|entry| {
+                self.approver.as_ref() == Some(&entry.sender)
+                    || self
+                        .routing
+                        .allowed(&entry.channel)
+                        .any(|sender| *sender == entry.sender)
+            })
+    }
+
     /// Takes a paired chat sender off its channel. A sender that the config
-    /// file allows stays allowed.
+    /// file allows stays allowed. The answer of a request that waits then
+    /// does not go to that sender.
     fn unpair(&mut self, sender: &str) -> Result<Response> {
         let Ok(sender) = SenderId::new(sender) else {
             return Ok(Response::Unpaired { removed: false });
@@ -5857,6 +5909,7 @@ mod skills;
 #[cfg(feature = "sources")]
 mod sources;
 mod usage;
+mod whose;
 #[cfg(feature = "discord")]
 pub use discord::DiscordLink;
 #[cfg(feature = "chat-relay")]
@@ -6213,6 +6266,33 @@ mod tests {
         assert!(Path::new(&wal).exists(), "the runtime writes a WAL");
         drop(daemon);
         assert!(!Path::new(&wal).exists(), "the runtime closes last");
+    }
+
+    /// The owner reads keep a connection too, and it closes before the
+    /// runtime.
+    #[cfg(all(feature = "history", feature = "self-debug"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_daemon_leaves_no_wal_after_the_reads_of_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1", "hello")).await;
+        let view = daemon.view();
+        for _ in 0..2 {
+            let past = view.answer(&Request::Conversations).await;
+            assert!(
+                matches!(&past, Some(Ok(Response::Conversations { entries, .. })) if entries.len() == 1),
+                "{past:?}"
+            );
+            let spend = view.answer(&Request::Spend { since_ms: 0 }).await;
+            assert!(matches!(spend, Some(Ok(Response::Spend { .. }))));
+        }
+        let wal = dir.path().join("lg.db-wal");
+        assert!(wal.exists(), "the runtime writes a WAL");
+        // The view outlives the daemon, as a page in flight does.
+        drop(daemon);
+        assert!(!wal.exists(), "the runtime closes last");
+        drop(view);
     }
 
     /// Checks that the state an op reads is the state of the runtime query.
@@ -13291,6 +13371,8 @@ mod tests {
     mod research;
     #[cfg(feature = "reversibility")]
     mod reversibility;
+    #[cfg(feature = "discord")]
+    mod right_person;
     #[cfg(feature = "camel-san-mateo")]
     mod routes;
     #[cfg(feature = "sandbox")]

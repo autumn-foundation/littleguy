@@ -198,7 +198,8 @@ pub fn absolute_folder(folder: &Path) -> PathBuf {
 /// file.
 ///
 /// The `-wal` and `-shm` files of `old` move with it. A WAL file that
-/// stays could join a new file of the old name.
+/// stays could join a new file of the old name. The files keep the rows of
+/// the owner, so they turn private as [`close_database`] says.
 ///
 /// # Errors
 ///
@@ -223,7 +224,26 @@ pub fn retire(old: &Path, name: &str) -> Result<PathBuf> {
                 .with_context(|| format!("renaming {}", side.display()))?;
         }
     }
+    close_database(&target)?;
     Ok(target)
+}
+
+/// Keeps each file that [`retire`] named `name` in the folder `home` to
+/// the owner. A file that an older daemon retired can be open to others.
+///
+/// # Errors
+///
+/// Returns an error when a mode cannot be set.
+#[cfg(feature = "durability")]
+pub fn close_retired(home: &Path, name: &str) -> Result<()> {
+    let mut file = home.join(name);
+    let mut count = 1_u32;
+    while file.exists() {
+        close_database(&file)?;
+        count = count.saturating_add(1);
+        file = home.join(format!("{name}.{count}"));
+    }
+    Ok(())
 }
 
 /// Makes the folder `dir` that holds the files of the owner, with mode
@@ -262,10 +282,22 @@ pub fn private_folder(dir: &Path) -> Result<()> {
 /// set.
 #[cfg(feature = "aletheia")]
 pub fn private_store_folder(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         private_folder(parent)?;
     }
+    close_folder(dir)
+}
+
+/// Takes the bits of the group and of other users from the folder `dir`,
+/// which only littleguy fills. A missing folder and a link stay as they
+/// are.
+///
+/// # Errors
+///
+/// Returns an error when the mode cannot be set.
+#[cfg(any(feature = "aletheia", feature = "durability"))]
+pub fn close_folder(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return Ok(());
     };
@@ -288,7 +320,7 @@ pub fn private_store_folder(dir: &Path) -> Result<()> {
 ///
 /// Returns an error when a file cannot be made or its mode cannot be set.
 pub fn private_database(db: &Path) -> Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -300,6 +332,18 @@ pub fn private_database(db: &Path) -> Result<()> {
         }
         _ => {}
     }
+    close_database(db)
+}
+
+/// Takes the bits of the group and of other users from the SQLite file
+/// `db` and its `-wal` and `-shm` files. A missing file stays missing, so
+/// a store that makes or restores its own file can call this after it.
+///
+/// # Errors
+///
+/// Returns an error when a mode cannot be set.
+pub fn close_database(db: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
     for file in [
         db.to_path_buf(),
         companion(db, "-wal"),

@@ -20,6 +20,9 @@
 //! - `AletheiaStores::drift`: how what the memory held about a topic
 //!   moved over time, through Kairos, Aura and Thermos on a copy. Ended
 //!   facts count inside its centres and counts, and never show as rows.
+//! - `AletheiaStores::changes`: what came, went and changed in the memory
+//!   between two times. Its question is about the past, so it shows ended
+//!   versions, each as it was at one of the two times.
 //! - `AletheiaStores::unlinked`: the memories close in meaning that no
 //!   entity or run ties together, through Wormhole on an indexed copy.
 //! - `AletheiaStores::related`: the entities that share neighbours with
@@ -28,15 +31,18 @@
 //!   kind holds: each is a clean entity of the facts scope, and its
 //!   bridges pass [`keep`].
 //!
-//! Every view only reads. Every node that it shows passes [`keep`] with
-//! [`Window::Now`]: the right kind, the scope of that kind, and no end. So
-//! no view shows another scope or an ended version. The integer rules of
+//! Every view only reads. Every node that it shows passes [`keep`]: the
+//! right kind and the scope of that kind. So no view shows another scope.
+//! `changes` asks [`keep`] for one of its two times, and every other view
+//! for [`Window::Now`]: no end, so no ended version. The integer rules of
 //! the views are in `littleguy_core::explore`, proved in
 //! `formal/verus/src/explore.rs`.
 
 #[cfg(feature = "entity-graph")]
 mod about;
 mod audit;
+#[cfg(feature = "explore-history")]
+mod changes;
 #[cfg(feature = "explore-history")]
 mod drift;
 mod duplicates;
@@ -57,6 +63,8 @@ use littleguy_core::recall_window::Window;
 #[cfg(feature = "entity-graph")]
 pub use self::about::{About, AboutRow, Known, Role};
 pub use self::audit::{Audit, Audited, Checked, Flag, Origin};
+#[cfg(feature = "explore-history")]
+pub use self::changes::{Changed, Changes, Diff, Ended, Listed};
 #[cfg(feature = "explore-history")]
 pub use self::drift::{Bucket, Drift, Drifted, Jump};
 pub use self::duplicates::{CANDIDATES, Duplicates, NEIGHBOURS, Pair};

@@ -21,6 +21,7 @@ pub mod byte_cut;
 pub mod call_answer;
 pub mod call_purpose;
 pub mod catalog;
+pub mod changes;
 pub mod code_text;
 pub mod colleague;
 pub mod compaction;

@@ -67,6 +67,9 @@ pub struct PastOp {
     pub seq: i64,
     /// The text of the user message.
     pub text: String,
+    /// The JSON of the state before the op, for the first turn only. The
+    /// other turns have the state after the turn before them.
+    pub before: Option<String>,
     /// The JSON of the state that the engine recorded after the op, when
     /// the history holds it.
     pub after: Option<String>,
@@ -373,15 +376,25 @@ pub fn conversation(
         turns.iter().map(|turn| turn.2.as_str()),
         agent.snapshot,
     )?;
-    // The snapshot that each turn shows: its run and its seq.
-    let at: Vec<Option<(&str, i64)>> = turns
+    // The snapshots around each turn: its run and their seqs.
+    let around: Vec<Option<(&str, (i64, i64))>> = turns
         .iter()
         .map(|(_, _, exec, key)| {
-            let after = runs.get(exec.as_str())?.after(key.as_deref()?)?;
-            Some((exec.as_str(), after))
+            let around = runs.get(exec.as_str())?.around(key.as_deref()?)?;
+            Some((exec.as_str(), around))
         })
         .collect();
-    let states = states_at(&conn, at.iter().flatten().copied())?;
+    let first = around
+        .first()
+        .copied()
+        .flatten()
+        .map(|(exec, (before, _))| (exec, before));
+    let at: Vec<Option<(&str, i64)>> = around
+        .iter()
+        .map(|at| at.map(|(exec, (_, after))| (exec, after)))
+        .collect();
+    let states = states_at(&conn, at.iter().flatten().copied().chain(first))?;
+    let mut before = first.and_then(|at| states.get(&at).cloned());
     let after: Vec<Option<String>> = at
         .iter()
         .map(|at| at.and_then(|at| states.get(&at).cloned()))
@@ -389,7 +402,12 @@ pub fn conversation(
     let ops = turns
         .into_iter()
         .zip(after)
-        .map(|((seq, text, _, _), after)| PastOp { seq, text, after })
+        .map(|((seq, text, _, _), after)| PastOp {
+            seq,
+            text,
+            before: before.take(),
+            after,
+        })
         .collect();
     Ok(Some(ops))
 }
@@ -406,13 +424,16 @@ struct Snapshots {
 
 impl Snapshots {
     /// The seq of the first snapshot after the op with `key` arrived, and
-    /// after the snapshot that opens the run.
-    fn after(&self, key: &str) -> Option<i64> {
+    /// after the snapshot that opens the run. With it, the seq of the
+    /// snapshot before that one.
+    fn around(&self, key: &str) -> Option<(i64, i64)> {
         let got = *self.got.get(key)?;
         let opening = *self.states.first()?;
         let bound = got.max(opening);
         let at = self.states.partition_point(|&seq| seq <= bound);
-        self.states.get(at).copied()
+        let after = *self.states.get(at)?;
+        let before = *self.states.get(at.checked_sub(1)?)?;
+        Some((before, after))
     }
 }
 
@@ -1067,7 +1088,7 @@ mod tests {
             }
             let state = key
                 .as_deref()
-                .and_then(|key| run.after(key))
+                .and_then(|key| run.around(key).map(|(_, after)| after))
                 .and_then(|at| {
                     conn.query_row(
                         "SELECT json_extract(event_json, '$.data.value.state') FROM harvest_events \

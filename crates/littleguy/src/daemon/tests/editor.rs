@@ -1313,3 +1313,76 @@ async fn a_replay_counts_the_turns_that_the_window_dropped() {
         "only the owner reads it"
     );
 }
+
+/// Fails on the message `bad`, and answers each other one.
+#[cfg(feature = "acp-load")]
+#[derive(Debug)]
+struct Picky;
+
+#[cfg(feature = "acp-load")]
+impl AgentModel for Picky {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let bad = request
+            .messages
+            .iter()
+            .rfind(|message| message.role == ChatRole::User)
+            .is_some_and(|message| message_text(message).contains("bad"));
+        Box::pin(async move {
+            if bad {
+                return Err(AgentError::new(
+                    autumn_harvest_agent::ErrorKind::Config,
+                    "no",
+                ));
+            }
+            Ok(ChatResponse {
+                content: vec![ContentPart::Text(String::from("fine"))],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            })
+        })
+    }
+}
+
+/// A failed message leaves no turn in the transcript. The replay leaves
+/// it out too, also when it is the first of the conversation, and the
+/// history says that it failed.
+#[cfg(feature = "acp-load")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_leaves_out_a_first_message_that_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config(),
+        Arc::new(Picky),
+        UID,
+        false,
+    )
+    .unwrap();
+    daemon.handle_request(UID, request("cli-1-1", "bad")).await;
+    daemon.handle_request(UID, request("cli-2-1", "good")).await;
+    let Response::Conversations { entries, .. } =
+        daemon.handle_request(UID, Request::Conversations).await
+    else {
+        panic!("no listing");
+    };
+    let id = entries[0].id;
+    let past = daemon
+        .handle_request(UID, Request::Conversation { id })
+        .await;
+    let Response::Conversation { turns, .. } = &past else {
+        panic!("no conversation: {past:?}");
+    };
+    assert!(turns[1].failed, "{turns:?}");
+    let replay = Request::EditorReplay {
+        conversation: Some(id),
+    };
+    let replay = daemon.handle_request(UID, replay).await;
+    let Response::EditorReplay { turns, older: 0 } = &replay else {
+        panic!("no replay: {replay:?}");
+    };
+    let said: Vec<&str> = turns.iter().map(|turn| turn.text.as_str()).collect();
+    assert_eq!(said, ["good", "fine"]);
+}

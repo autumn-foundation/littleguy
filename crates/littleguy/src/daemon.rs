@@ -2818,13 +2818,13 @@ impl Daemon {
         &self,
         conversation: Option<i64>,
     ) -> impl Future<Output = Result<Response>> + Send + 'static {
+        // Read the kept ops before the state. Then the window is at least as
+        // new as each op.
+        let view = self.view();
+        let kept = replay::kept(&view.runtime, &view.assistant, conversation);
         // The query starts now, so the future holds no borrow of the daemon.
         let query = self.state();
-        let view = self.view();
-        async move {
-            let state = query.await?;
-            replay::answer(&view.runtime, &view.assistant, conversation, state.as_ref())
-        }
+        async move { Ok(replay::answer(kept?, query.await?.as_ref())) }
     }
 
     /// The replay is off in a build without it.

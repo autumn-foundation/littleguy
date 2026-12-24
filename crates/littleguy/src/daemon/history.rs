@@ -145,8 +145,9 @@ pub(super) fn find(db: &Path, assistant: &AgentId, words: &str) -> Result<Respon
     })
 }
 
-/// The turns of one op. `failures` is the failure count of the state
-/// before it, when known.
+/// The turns of one op. `failures` is the failure count after the op
+/// before it, when known. The first op takes the count from the state
+/// before it.
 pub(super) fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
     // The person wrote the text, not the clock line (ADR 0065).
     let said = crate::clock::unstamped(&op.text).trim();
@@ -160,7 +161,14 @@ pub(super) fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<Pa
         return Ok(turns);
     };
     let state: AgentState = serde_json::from_str(after).context("decoding a state snapshot")?;
-    let before = failures.replace(state.failures);
+    let before = match (failures.replace(state.failures), op.before.as_deref()) {
+        (None, Some(before)) => {
+            let state: AgentState =
+                serde_json::from_str(before).context("decoding a state snapshot")?;
+            Some(state.failures)
+        }
+        (known, _) => known,
+    };
     let start = state.transcript.iter().rposition(|message| {
         message.role == ChatRole::User && super::message_text(message) == said
     });

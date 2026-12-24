@@ -15,51 +15,38 @@ use std::path::Path;
 use anyhow::Result;
 use autumn_harvest_agent::{AgentId, AgentState};
 use littleguy_acp::load::{MAX_REPLAY, replay_from};
-use littleguy_stores::conversations::{self, PastOp};
+use littleguy_stores::conversations;
 
 use super::history;
 use crate::protocol::{Response, Speaker, Turn};
 
 /// One kept op: the message of the owner, then the answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Kept {
+pub(super) struct Kept {
     /// The text turns. The first one is the message.
     turns: Vec<Turn>,
     /// Whether the history holds the state after the op.
     stated: bool,
 }
 
-/// The replay of the conversation that goes on. `conversation` is its id
-/// in the listing, and `state` is the state of the assistant.
+/// The kept ops of the conversation `conversation`, oldest first.
+///
+/// It leaves out a failed op. That op leaves no turn in the transcript, so
+/// a replay never shows it, whatever the window is.
 ///
 /// # Errors
 ///
 /// Returns an error when the database cannot be read or a snapshot does
 /// not decode.
-pub(super) fn answer(
-    db: &Path,
-    assistant: &AgentId,
-    conversation: Option<i64>,
-    state: Option<&AgentState>,
-) -> Result<Response> {
+pub(super) fn kept(db: &Path, assistant: &AgentId, conversation: Option<i64>) -> Result<Vec<Kept>> {
     let ops = conversation
         .map(|id| conversations::conversation(db, history::agent(assistant), id))
         .transpose()?
         .flatten()
         .unwrap_or_default();
-    let window = state.map_or_else(Vec::new, |state| super::turns(&state.transcript));
-    let mut turns = joined(kept(&ops)?, window);
-    let older = replay_from(turns.len(), MAX_REPLAY);
-    turns.drain(..older);
-    Ok(Response::EditorReplay { turns, older })
-}
-
-/// The text turns of each op that did not fail. A failed op leaves no turn
-/// in the transcript, so a replay never shows it, whatever the window is.
-fn kept(ops: &[PastOp]) -> Result<Vec<Kept>> {
     let mut failures = None;
     let mut kept = Vec::with_capacity(ops.len());
-    for op in ops {
+    for op in &ops {
         let turns = history::op_turns(op, &mut failures)?;
         if turns.iter().any(|turn| turn.failed) {
             continue;
@@ -79,14 +66,31 @@ fn kept(ops: &[PastOp]) -> Result<Vec<Kept>> {
     Ok(kept)
 }
 
+/// The replay of `kept` and the window of `state`: the last turns, and how
+/// many come before them. Read `kept` before `state`. An op that ends
+/// between the two reads is then only in the window, and never looks like
+/// one that the window dropped.
+pub(super) fn answer(kept: Vec<Kept>, state: Option<&AgentState>) -> Response {
+    let window = state.map_or_else(Vec::new, |state| super::turns(&state.transcript));
+    let mut turns = joined(kept, window);
+    let older = replay_from(turns.len(), MAX_REPLAY);
+    turns.drain(..older);
+    Response::EditorReplay { turns, older }
+}
+
 /// The turns of `kept` that `window` does not hold, then `window`.
 ///
 /// The window drops whole ops from the start. So the ops that it holds are
 /// the last ones, in order. The walk goes back from the newest op and finds
 /// the message of each in the window. The first op that it does not find is
-/// the newest that the window dropped. An op with no state may still wait,
-/// so a miss of one says nothing.
+/// the newest that the window dropped.
+///
+/// The history can hold no state after an op, so a miss of that op says
+/// nothing. The newest ops with no state still wait. The walk skips them:
+/// one that repeats a message would take the place of the finished op.
 fn joined(mut kept: Vec<Kept>, window: Vec<Turn>) -> Vec<Turn> {
+    let done = kept.iter().rposition(|op| op.stated).map_or(0, |at| at + 1);
+    kept.truncate(done);
     let mut said = window
         .iter()
         .rev()
@@ -171,6 +175,27 @@ mod tests {
         waits.stated = false;
         waits.turns.truncate(1);
         let shown = joined([ops.to_vec(), vec![waits]].concat(), flat(&ops[1..]));
+        assert_eq!(shown, flat(&ops));
+    }
+
+    /// The message that waits repeats the one before it. It must not take
+    /// the place of that one in the window.
+    #[test]
+    fn a_repeated_message_that_waits_shows_no_turn_twice() {
+        let ops = [op("go"), op("on"), op("on")];
+        let mut waits = op("on");
+        waits.stated = false;
+        waits.turns.truncate(1);
+        let shown = joined([ops.to_vec(), vec![waits]].concat(), flat(&ops[1..]));
+        assert_eq!(shown, flat(&ops));
+    }
+
+    /// The window is newer than the kept ops: an op ended between the two
+    /// reads.
+    #[test]
+    fn an_op_that_ends_between_the_reads_shows_once() {
+        let ops = [op("a"), op("b"), op("c")];
+        let shown = joined(ops[..2].to_vec(), flat(&ops[1..]));
         assert_eq!(shown, flat(&ops));
     }
 

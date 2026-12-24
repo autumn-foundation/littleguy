@@ -122,6 +122,7 @@ mod projects;
 #[cfg(feature = "prompt-optimizer")]
 mod prompt_evals;
 mod protocol;
+mod purpose;
 #[cfg(feature = "aletheia")]
 mod recall;
 #[cfg(feature = "compaction")]

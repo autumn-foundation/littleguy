@@ -303,6 +303,40 @@ impl SqliteStores {
         })
     }
 
+    /// Keeps `goal`, the goal of the run that waits on the record `id`.
+    /// The first goal stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn keep_approval_goal(&self, id: i64, goal: &str) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE approvals SET goal = ?1 WHERE id = ?2 AND goal IS NULL",
+                params![goal, id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The goal of the run that waits on the record `id`, when one is kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub fn approval_goal(&self, id: i64) -> Result<Option<String>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT goal FROM approvals WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
     /// Records that the wait of `id` ended.
     ///
     /// # Errors

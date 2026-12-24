@@ -124,7 +124,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 41;
+pub const SCHEMA_VERSION: i64 = 42;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -173,7 +173,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     signal    TEXT UNIQUE,
     requester TEXT,
     verdict   TEXT,
-    closed    INTEGER NOT NULL DEFAULT 0
+    closed    INTEGER NOT NULL DEFAULT 0,
+    goal      TEXT
 );
 CREATE TABLE IF NOT EXISTS kept_answers (
     approval INTEGER PRIMARY KEY,
@@ -1710,6 +1711,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // that a file from before this version does not know it.
     ("skill_records", "description", "TEXT"),
     ("skill_records", "body", "TEXT"),
+    // Version 42 (ADR `a-provider-call-says-why`): the goal of the run
+    // that waits, so its approved call still says it after a restart.
+    ("approvals", "goal", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

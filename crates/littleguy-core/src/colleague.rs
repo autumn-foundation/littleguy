@@ -127,6 +127,15 @@ pub fn is_framed(text: &str) -> bool {
     text.starts_with(PREFIX)
 }
 
+/// The colleague of the framed `text`, or `None` when it has no frame with
+/// a valid id. The caller removes the clock line first.
+#[must_use]
+pub fn sender(text: &str) -> Option<ColleagueId> {
+    // An id can hold a point, and never a space.
+    let (id, _) = text.strip_prefix(PREFIX)?.split_once(". ")?;
+    ColleagueId::new(id).ok()
+}
+
 /// What the daemon does with one tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -161,6 +170,14 @@ pub const fn verdict(colleague: bool, reads_only: bool, can_ask: bool) -> Verdic
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn the_sender_of_a_frame_is_its_colleague() {
+        let from = ColleagueId::new("agent:scout.2").unwrap();
+        assert_eq!(sender(&framed(&from, "hi. there")), Some(from));
+        assert_eq!(sender("hi"), None);
+        assert_eq!(sender(&format!("{PREFIX}a b. c")), None);
+    }
 
     #[test]
     fn the_bound_is_the_proved_bound() {

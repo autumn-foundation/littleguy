@@ -244,11 +244,17 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
     );
     assert_eq!(read(&Response::Dropped), WireResponse::Dropped);
     assert_eq!(
-        read(&Response::Waiting { approval: 2 }),
+        read(&Response::Waiting {
+            approval: 2,
+            connect: None
+        }),
         WireResponse::Waiting { approval: 2 }
     );
     assert_eq!(
-        read(&Response::Busy { approval: 2 }),
+        read(&Response::Busy {
+            approval: 2,
+            connect: None
+        }),
         WireResponse::Busy { approval: 2 }
     );
     assert_eq!(read(&Response::Cleared), WireResponse::Cleared);
@@ -270,6 +276,9 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
                 id: 1,
                 tool: String::from("run_code"),
                 text: String::from("x"),
+                connect: Some(crate::protocol::ConnectNeed {
+                    integration: Some(String::from("acme"))
+                }),
             }],
         }),
         WireResponse::Approvals {
@@ -277,6 +286,9 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
                 id: 1,
                 tool: String::from("run_code"),
                 text: String::from("x"),
+                connect: Some(littleguy_acp::wire::ConnectNeed {
+                    integration: Some(String::from("acme"))
+                }),
             }],
         }
     );

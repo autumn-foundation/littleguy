@@ -48,6 +48,11 @@ const SYNC_REF: &str = "refs/lg/sync";
 /// A restore moves [`SYNCED`] back with it.
 const CHECKPOINT_REFS: &str = "refs/lg/checkpoints/";
 
+/// The refs that keep HEAD of the git folder at each checkpoint that `lg`
+/// made: the synced commit, or the branch that `lg` pushed since. HEAD is
+/// the parent of the next branch, so a restore moves it back too.
+const CHECKPOINT_HEADS: &str = "refs/lg/checkpoint-heads/";
+
 /// The longest checkpoint comment that zerg takes.
 const MAX_COMMENT: usize = 200;
 
@@ -100,13 +105,30 @@ impl Projects {
     }
 }
 
-/// The commit that the project Sprite of `git` last checked out, if any.
-async fn synced(git: &Git) -> Option<String> {
-    git.ok(&["rev-parse", "--verify", "-q", SYNCED], false)
+/// The commit that `name` holds in the git folder, if any.
+async fn commit_at(git: &Git, name: &str) -> Option<String> {
+    git.ok(&["rev-parse", "--verify", "-q", name], false)
         .await
         .ok()
-        .map(|head| head.trim().to_owned())
-        .filter(|head| !head.is_empty())
+        .map(|commit| commit.trim().to_owned())
+        .filter(|commit| !commit.is_empty())
+}
+
+/// The commit that the project Sprite of `git` last checked out, if any.
+async fn synced(git: &Git) -> Option<String> {
+    commit_at(git, SYNCED).await
+}
+
+/// Points each ref of `refs` at its commit in one transaction, so a failure
+/// moves none of them. HEAD itself moves, not a branch that it names.
+async fn point_refs(git: &Git, refs: &[(&str, &str)]) -> Result<(), String> {
+    let lines: String = refs
+        .iter()
+        .flat_map(|(name, commit)| ["option no-deref\nupdate ", *name, " ", *commit, "\n"])
+        .collect();
+    git.bytes_in(&["update-ref", "--stdin"], lines.as_bytes())
+        .await
+        .map(drop)
 }
 
 /// The refusal of a project whose project Sprite holds no synced commit.
@@ -274,10 +296,7 @@ pub async fn sync(
                     project.name
                 )));
             }
-            git.ok(&["update-ref", SYNCED, &commit], false)
-                .await
-                .map_err(refuse)?;
-            git.ok(&["update-ref", "--no-deref", "HEAD", &commit], false)
+            point_refs(git, &[(SYNCED, &commit), ("HEAD", &commit)])
                 .await
                 .map_err(refuse)?;
             Ok(Some(commit))
@@ -482,14 +501,22 @@ fn project_checkpoint(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     .await
                     .map_err(|e| zerg_failed(project, &e))?;
                 let git = projects.git(project);
-                // The synced commit of the checkpoint, so a restore moves
-                // the base of each change back with it.
+                // The synced commit and HEAD of the checkpoint, so a restore
+                // moves the base of each change and the parent of the next
+                // branch back with it.
                 if is_checkpoint_id(&id)
                     && let Some(base) = synced(&git).await
                 {
-                    git.ok(&["update-ref", &format!("{CHECKPOINT_REFS}{id}"), &base], false)
-                        .await
-                        .ok();
+                    let head = commit_at(&git, "HEAD").await.unwrap_or_else(|| base.clone());
+                    point_refs(
+                        &git,
+                        &[
+                            (&format!("{CHECKPOINT_REFS}{id}"), &base),
+                            (&format!("{CHECKPOINT_HEADS}{id}"), &head),
+                        ],
+                    )
+                    .await
+                    .ok();
                 }
                 Ok(json!({"project": project.name, "checkpoint": id}))
             }
@@ -576,19 +603,18 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     .map_err(|e| zerg_failed(project, &e))?;
                 let git = projects.git(project);
                 let kept = if is_checkpoint_id(&restored) {
-                    git.ok(
-                        &["rev-parse", "--verify", "-q", &format!("{CHECKPOINT_REFS}{restored}")],
-                        false,
-                    )
-                    .await
-                    .ok()
-                    .map(|base| base.trim().to_owned())
-                    .filter(|base| !base.is_empty())
+                    commit_at(&git, &format!("{CHECKPOINT_REFS}{restored}")).await
                 } else {
                     None
                 };
                 let note = if let Some(base) = kept {
-                    git.ok(&["update-ref", SYNCED, &base], false)
+                    // An older lg kept no HEAD. The synced commit is then
+                    // the parent: the branch holds each edit, and no
+                    // revert of a later sync.
+                    let head = commit_at(&git, &format!("{CHECKPOINT_HEADS}{restored}"))
+                        .await
+                        .unwrap_or_else(|| base.clone());
+                    point_refs(&git, &[(SYNCED, &base), ("HEAD", &head)])
                         .await
                         .map_err(refuse)?;
                     format!("the changes now count from {base}, the checkout of the checkpoint")

@@ -359,6 +359,19 @@ impl Tools {
         self
     }
 
+    /// Each tool, with its provider calls under the goal of its run in
+    /// `goals` (ADR `a-provider-call-says-why`).
+    #[cfg(any(feature = "google", feature = "api"))]
+    #[must_use]
+    pub fn purposed(mut self, goals: &Arc<crate::purpose::Goals>) -> Self {
+        self.list = self
+            .list
+            .into_iter()
+            .map(|tool| crate::purpose::Purposed::wrap(tool, goals))
+            .collect();
+        self
+    }
+
     /// The catalog of the meta tools, when the catalog is on.
     #[cfg(feature = "catalog")]
     #[must_use]

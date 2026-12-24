@@ -649,8 +649,9 @@ pub fn harness(
                 .with_preapproved(holds.preapproved),
         );
     }
-    let mut outer =
-        crate::guard::ReadOnlyRuns::new(policy, holds.runs.held).noting(holds.runs.watched);
+    let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held)
+        .noting(holds.runs.watched)
+        .with_goals(holds.runs.goals);
     if let Some(colleague) = refusing {
         outer = outer.refusing_after(colleague);
     }
@@ -2310,9 +2311,6 @@ impl Daemon {
         before: Option<&autumn_harvest_agent::AgentState>,
     ) -> crate::ticks::Attendance {
         use crate::ticks::Attendance;
-        if !self.kit.config.unattended_acts() {
-            return Attendance::None;
-        }
         let Some(state) = before else {
             return Attendance::First;
         };
@@ -2323,11 +2321,23 @@ impl Daemon {
         Attendance::Run(run_id(state, state.segments))
     }
 
-    /// Names the run of an op that the engine took.
-    fn attend(&self, attendance: crate::ticks::Attendance) {
+    /// Names the run of an op that the engine took, and gives it `ask` as
+    /// its goal (ADR `a-provider-call-says-why`). A paused assistant holds
+    /// the op and runs it later, in a run that nobody can know now. So
+    /// with `paused`, no run takes the goal.
+    fn attend(&self, attendance: crate::ticks::Attendance, ask: String, paused: bool) {
+        if !paused {
+            let run = match &attendance {
+                crate::ticks::Attendance::First => None,
+                crate::ticks::Attendance::Run(run) => Some(run.clone()),
+            };
+            self.kit.presence.goals.expect(run, ask);
+        }
+        if !self.kit.config.unattended_acts() {
+            return;
+        }
         let attended = &self.kit.presence.attended;
         match attendance {
-            crate::ticks::Attendance::None => {}
             crate::ticks::Attendance::First => attended.first(true),
             crate::ticks::Attendance::Run(run) => attended.name(&run),
         }
@@ -2528,12 +2538,15 @@ impl Daemon {
             None => self.live.expect_first(),
         }
         let attend = self.attendance(before.as_ref());
+        let paused = before
+            .as_ref()
+            .is_some_and(|state| state.status != autumn_harvest_agent::AgentStatus::Open);
         let sent = self.send_op(&id, inbound, held, before.as_ref());
         let run = match sent {
             Ok((mark, true)) => {
                 // Only an op that the engine took runs. A duplicate names no
                 // run, or the next tick would take its name.
-                self.attend(attend);
+                self.attend(attend, crate::purpose::ask_of(inbound), paused);
                 self.drive_op(&id).await.map(|run| (mark, Some(run)))
             }
             Ok((mark, false)) => Ok((mark, None)),
@@ -2541,6 +2554,7 @@ impl Daemon {
         };
         // The first mode ends with the op, also when the op failed.
         self.kit.presence.attended.first(false);
+        self.kit.presence.goals.end_first();
         let (mark, run) = run?;
         self.op_words = Some(inbound.text.clone());
         let Some(run) = run else {
@@ -2892,6 +2906,9 @@ impl Daemon {
                     self.kit
                         .armed_kind
                         .set(crate::wake::held_kind(&state.heartbeat));
+                    if let Some(timer) = crate::wake::held_label(&state.heartbeat) {
+                        self.kit.presence.goals.set_tick(String::from(timer));
+                    }
                 }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
@@ -3168,6 +3185,41 @@ impl Daemon {
         self.apply_arm(&id, arm).await
     }
 
+    /// Gives the next tick its goal (ADR `a-provider-call-says-why`): the
+    /// name of its timer, and the numbers of the booked wakes that it runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    #[cfg_attr(
+        not(feature = "followups"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "only a booked wake reads the store"
+        )
+    )]
+    fn name_tick(&self) -> Result<()> {
+        let Some((at, kind)) = self.wake.as_ref().and_then(Wake::armed_at) else {
+            return Ok(());
+        };
+        #[cfg(feature = "followups")]
+        let goal = match self.kit.stores.as_ref() {
+            Some(stores) if kind == crate::wake::Kind::Followup => {
+                let wakes = stores.pending_wakes()?;
+                let due = wakes.iter().filter(|w| w.at_ms <= at.as_millisecond());
+                crate::purpose::followup(&due.map(|wake| wake.id).collect::<Vec<_>>())
+            }
+            _ => String::from(kind.label()),
+        };
+        #[cfg(not(feature = "followups"))]
+        let goal = {
+            let _ = at;
+            String::from(kind.label())
+        };
+        self.kit.presence.goals.set_tick(goal);
+        Ok(())
+    }
+
     /// Sends `arm` and makes sure that the engine holds what it sets. It
     /// returns the key that the engine holds, or `None` when the engine
     /// dropped the arm.
@@ -3185,6 +3237,7 @@ impl Daemon {
     /// Returns an error when the state does not read or the runtime does
     /// not take the op.
     async fn apply_arm(&mut self, id: &AgentId, arm: crate::wake::Arm) -> Result<Option<String>> {
+        self.name_tick()?;
         if sqlite::send(&mut self.rt, id, &arm.op, Some(&arm.key))?.signal_delivered {
             return Ok(Some(arm.key));
         }

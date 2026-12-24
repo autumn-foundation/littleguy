@@ -1044,6 +1044,11 @@ impl Kit {
         // The line comes after the summary, so it lists `config_summary` as
         // the catalog line does.
         tracing::info!(tools = ?tools.names(), "the assistant tools");
+        // Each provider call says its goal and its intent (ADR
+        // `a-provider-call-says-why`). It wraps the tools before the
+        // catalog, so a call through a meta tool says it too.
+        #[cfg(any(feature = "google", feature = "api"))]
+        let tools = tools.purposed(&self.presence.goals);
         // Each tool that is not core waits behind the meta tools (ADR
         // `tools-behind-a-catalog`). The summary joins the catalog too.
         #[cfg(feature = "catalog")]

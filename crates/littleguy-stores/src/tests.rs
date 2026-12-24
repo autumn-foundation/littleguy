@@ -404,6 +404,22 @@ mod approvals {
     }
 
     #[test]
+    fn a_record_keeps_the_first_goal_of_its_run() {
+        let stores = store();
+        let id = stores
+            .record_notice(&notice("r:e:s1", "tool_approval:1:0:c", &json!({})))
+            .unwrap();
+        assert_eq!(stores.approval_goal(id).unwrap(), None);
+        stores.keep_approval_goal(id, "find tea").unwrap();
+        stores.keep_approval_goal(id, "find milk").unwrap();
+        assert_eq!(
+            stores.approval_goal(id).unwrap().as_deref(),
+            Some("find tea")
+        );
+        assert_eq!(stores.approval_goal(id + 1).unwrap(), None);
+    }
+
+    #[test]
     fn a_notice_is_claimed_decided_and_closed_once() {
         let stores = store();
         let args = json!({"runtime": "sh", "code": "echo hi"});

@@ -2,10 +2,12 @@
 //! `the-shared-san-mateo-table`).
 //!
 //! [`Settings`] of the San Mateo crate parses and checks the table, so lg
-//! and San Mateo read one table in one way. lg adds four things:
+//! and San Mateo read one table in one way. lg adds five things:
 //!
 //! - `app_link` of an integration. San Mateo has no such key yet
 //!   (san-mateo issue 130), so lg takes it out before the parse.
+//! - `require_purpose`, a switch of the grant that lg mints (ADR
+//!   `a-provider-call-says-why`). lg takes it out before the parse too.
 //! - The name of the token key of `remote`. The shared table reads
 //!   `bearer_env` as `token_env`, and lg calls another route for each one
 //!   (ADR `calls-through-a-grant`).
@@ -28,6 +30,9 @@ pub const DEFAULT_SAN_MATEO_BIND: &str = "127.0.0.1:3003";
 
 /// The key of the GitHub App link in an integration table.
 const APP_LINK: &str = "app_link";
+
+/// The key that makes the grant of lg refuse a call with no purpose.
+const REQUIRE_PURPOSE: &str = "require_purpose";
 
 /// The older name of `token_env` in the remote table.
 const BEARER_ENV: &str = "bearer_env";
@@ -54,6 +59,11 @@ schema_only! {
         bind: Option<String>,
         /// A `providers.yaml` whose providers join the built-in catalog.
         catalog: Option<String>,
+        /// Makes the grant that lg mints refuse a call that says no goal
+        /// and no intent. lg says both on each tool call. Not allowed with
+        /// `remote`, which mints its own grant. Off by default.
+        #[schemars(default)]
+        require_purpose: bool,
         /// The OAuth integrations that San Mateo keeps tokens for.
         #[schemars(default)]
         integration: Vec<RawIntegration>,
@@ -121,6 +131,12 @@ pub enum SanMateoError {
          so remove it"
     )]
     RemoteAppLink,
+    /// The switch of the local grant is on with `remote`.
+    #[error(
+        "san_mateo.require_purpose is not allowed with remote: the remote mints the grant, \
+         so set it there and remove it here"
+    )]
+    RemotePurpose,
     /// San Mateo takes the key, and lg has no use for it.
     #[error("san_mateo.{0} has no use in lg: {1}. Remove it")]
     NotInLg(&'static str, &'static str),
@@ -134,12 +150,23 @@ pub(super) struct SanMateoTable {
     app_links: Vec<Option<String>>,
     /// Whether the remote names its token with `bearer_env`.
     bearer: bool,
+    /// Whether the grant of lg requires a purpose.
+    require_purpose: bool,
 }
 
 impl<'de> Deserialize<'de> for SanMateoTable {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut table = toml::Table::deserialize(deserializer)?;
         let app_links = take_app_links(&mut table).map_err(D::Error::custom)?;
+        let require_purpose = match table.remove(REQUIRE_PURPOSE) {
+            None => false,
+            Some(toml::Value::Boolean(on)) => on,
+            Some(_) => {
+                return Err(D::Error::custom(
+                    "san_mateo.require_purpose: must be true or false",
+                ));
+            }
+        };
         let bearer = table
             .get("remote")
             .is_some_and(|remote| remote.get(BEARER_ENV).is_some());
@@ -148,6 +175,7 @@ impl<'de> Deserialize<'de> for SanMateoTable {
             settings,
             app_links,
             bearer,
+            require_purpose,
         })
     }
 }
@@ -220,6 +248,9 @@ pub struct SanMateoConfig {
     pub app_links: BTreeMap<String, String>,
     /// A provider catalog whose providers join the built-in ones.
     pub catalog: Option<PathBuf>,
+    /// Whether the grant that lg mints refuses a call with no purpose (ADR
+    /// `a-provider-call-says-why`).
+    pub require_purpose: bool,
 }
 
 /// Checks the San Mateo section of a config. The second value is a note
@@ -231,6 +262,7 @@ pub(super) fn san_mateo(
         mut settings,
         app_links,
         bearer,
+        require_purpose,
     } = table;
     refuse_unused(&settings)?;
     let note = settings
@@ -248,6 +280,9 @@ pub(super) fn san_mateo(
         .transpose()?;
     if remote.is_some() && app_links.iter().any(Option::is_some) {
         return Err(SanMateoError::RemoteAppLink);
+    }
+    if remote.is_some() && require_purpose {
+        return Err(SanMateoError::RemotePurpose);
     }
     let bind = settings
         .bind
@@ -272,6 +307,7 @@ pub(super) fn san_mateo(
             integrations,
             app_links,
             catalog: settings.catalog,
+            require_purpose,
         },
         note,
     ))

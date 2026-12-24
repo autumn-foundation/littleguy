@@ -361,6 +361,10 @@ impl Daemon {
                 return Ok(None);
             };
             let id = record.id;
+            // A wait that this process saw before has its goal already.
+            if self.waiting != Some(id) {
+                self.keep_goal(&stores, id).await?;
+            }
             // Only the owner can connect an account, and the reviewer
             // cannot approve a call that a person can only deny.
             let connect = approvals::is_connect(&record);
@@ -391,6 +395,29 @@ impl Daemon {
             self.waiting = Some(id);
             return Ok(Some(id));
         }
+    }
+
+    /// Keeps the goal of the run that waits on the record `id`, so a restart
+    /// does not lose it (ADR `a-provider-call-says-why`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store or the runtime fails.
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the job loop future must be Send, and the daemon is not Sync"
+    )]
+    async fn keep_goal(&mut self, stores: &SqliteStores, id: i64) -> Result<()> {
+        // The state query is a large future, so it lives on the heap.
+        let state = Box::pin(sqlite::state(&self.rt, self.routing.assistant())).await?;
+        let goal = state.and_then(|state| {
+            let run = super::run_id(&state, state.segments);
+            self.kit.presence.goals.of(&run)
+        });
+        if let Some(goal) = goal {
+            stores.keep_approval_goal(id, &goal)?;
+        }
+        Ok(())
     }
 
     /// With `approve = "auto"`, lets the reviewer decide `record`, and drives
@@ -724,6 +751,14 @@ impl Daemon {
         let id = self.routing.assistant().clone();
         if let Some(state) = sqlite::state(&self.rt, &id).await? {
             self.watch_the_waiting_run(&state);
+            // After a restart, the approved call still says what its run
+            // is for (ADR `a-provider-call-says-why`).
+            if let Some(stores) = &self.approvals
+                && let Some(goal) = stores.approval_goal(record.id)?
+            {
+                let run = super::run_id(&state, state.segments);
+                self.kit.presence.goals.restore(&run, goal);
+            }
         }
         let run = self.drive_op(&id).await?;
         // A tick that ran in this drive can bring news. Keep it before an

@@ -136,8 +136,6 @@ impl Attended {
 /// the send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attendance {
-    /// No run to name: the tick rule is off.
-    None,
     /// No run yet, or a tick may come first. The first attended run that
     /// asks is the run of the op.
     First,
@@ -226,11 +224,13 @@ pub struct Presence {
     pub attended: Arc<Attended>,
     /// Whether a person watches each run that called a tool.
     pub watched: Arc<Watched>,
+    /// The goal of each run that called a tool.
+    pub goals: Arc<crate::purpose::Goals>,
 }
 
 /// Whether `named` is `run_id`, or a run that started it. The engine names
 /// a child run `<parent>:<name>`.
-fn starts(named: &str, run_id: &str) -> bool {
+pub fn starts(named: &str, run_id: &str) -> bool {
     run_id
         .strip_prefix(named)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))

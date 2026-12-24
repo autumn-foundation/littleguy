@@ -405,6 +405,7 @@ bind = "127.0.0.1:3004"
 # [san_mateo]
 # bind = "127.0.0.1:3003"
 # catalog = "/home/mark/.config/littleguy/providers.yaml"  ## optional, your own providers, or a .toml file
+# require_purpose = true  ## optional, the grant refuses a call that does not say why (ADR a-provider-call-says-why)
 ## A San Mateo elsewhere, such as zerg, keeps the connections. The variable
 ## holds its grant token, and `bind` goes (ADR calls-through-a-grant):
 ##   remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }

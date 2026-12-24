@@ -212,6 +212,22 @@ impl fmt::Debug for GoogleTool {
     }
 }
 
+/// What a call of the Google tool `name` is for, in the call log of the
+/// grant (ADR `a-provider-call-says-why`). `None` for each other tool.
+#[must_use]
+pub fn intent(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "mail_search" => "search mail",
+        "mail_read" => "read mail",
+        "mail_draft" => "save a mail draft",
+        "mail_send" => "send mail",
+        "calendar_events" => "read the calendar",
+        "calendar_create" => "add a calendar event",
+        "calendar_invite" => "invite people to an event",
+        _ => return None,
+    })
+}
+
 /// The Gmail tools when `mail` is on, and the calendar tools when
 /// `calendar` is on, all on `api`. `reaches` says how far each call may
 /// reach.

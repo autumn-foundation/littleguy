@@ -65,6 +65,14 @@ pub(super) async fn remember(path: &Path, owner: &OwnerName, fact: &str) {
         .unwrap();
 }
 
+/// `path` as the fleet spells it: the real path of its folder, then its
+/// name. On Windows a real path starts with `\\?\`.
+pub(super) fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path.parent().unwrap())
+        .unwrap()
+        .join(path.file_name().unwrap())
+}
+
 /// The files under `dir`, as paths relative to it, sorted.
 pub(super) fn files_under(dir: &Path) -> Vec<String> {
     fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
@@ -73,7 +81,8 @@ pub(super) fn files_under(dir: &Path) -> Vec<String> {
             if path.is_dir() {
                 walk(&path, base, out);
             } else if let Ok(relative) = path.strip_prefix(base) {
-                out.push(relative.display().to_string());
+                // A replica key has slashes on each system.
+                out.push(relative.display().to_string().replace('\\', "/"));
             }
         }
     }
@@ -96,22 +105,20 @@ async fn the_tenant_lives_in_the_root_and_ships_under_its_key() {
     )
     .await
     .unwrap();
-    let root = volume.join("fleet");
+    let root = real(&volume.join("fleet"));
     assert_eq!(durable.root(), root);
     let tenant = durable.tenant().unwrap();
     assert_eq!(tenant.path(), root.join("mark.db"));
     assert_eq!(tenant.runtime(), root.join("mark.harvest.db"));
     assert_eq!(tenant.owner, mark());
     // The host takes the home before the tenant opens, at the same path.
-    assert_eq!(
-        runtime_path(
-            &config(&volume, &replica, false),
-            &volume.join("lg.db"),
-            &mark()
-        )
-        .unwrap(),
-        tenant.runtime()
-    );
+    let before = runtime_path(
+        &config(&volume, &replica, false),
+        &volume.join("lg.db"),
+        &mark(),
+    )
+    .unwrap();
+    assert_eq!(real(&before), tenant.runtime());
     remember(tenant.path(), &mark(), "Mark drinks tea").await;
     let path = tenant.path().to_path_buf();
     durable.close().await;
@@ -217,7 +224,7 @@ async fn the_memory_comes_back_from_the_replica_on_a_new_volume() {
     .await
     .unwrap();
     let tenant = durable.tenant().unwrap();
-    assert!(tenant.path().starts_with(second.join("fleet")));
+    assert!(tenant.path().starts_with(real(&second.join("fleet"))));
     let stores = SqliteStores::open_shared(tenant.path()).unwrap();
     assert_eq!(
         entries(&stores, &mark()).await,
@@ -283,7 +290,7 @@ async fn an_f1_tenant_file_opens_without_a_migration_step() {
     .await
     .unwrap();
     // The same file opens, with its rows, and nothing else ran first.
-    assert_eq!(fleet.tenant().unwrap().path(), path);
+    assert_eq!(fleet.tenant().unwrap().path(), real(&path));
     let stores = SqliteStores::open_shared(&path).unwrap();
     assert_eq!(
         entries(&stores, &mark()).await,
@@ -339,7 +346,7 @@ async fn a_reopen_on_the_same_volume_keeps_the_rows() {
     let db = volume.join("lg.db");
     let opened = Durability::open(&fleet, &db, &mark(), None).await.unwrap();
     let path = opened.tenant().unwrap().path().to_path_buf();
-    assert!(path.starts_with(volume.join(ROOT_DIR)));
+    assert!(path.starts_with(real(&volume.join(ROOT_DIR))));
     remember(&path, &mark(), "Mark drinks tea").await;
     opened.close().await;
 

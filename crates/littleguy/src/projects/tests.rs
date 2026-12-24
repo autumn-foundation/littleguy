@@ -1140,10 +1140,11 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
     assert!(git.work_tree.is_absolute(), "{}", git.work_tree.display());
     assert!(git.meta_dir.is_absolute(), "{}", git.meta_dir.display());
     assert!(git.meta_dir.ends_with("projects/.git/app"));
-    dir.set(PathBuf::from("/srv/agent/projects"));
+    let moved = std::env::temp_dir().join("agent/projects");
+    dir.set(moved.clone());
     let git = projects.git(&project);
-    assert_eq!(git.work_tree, Path::new("/srv/agent/projects/app"));
-    assert_eq!(git.meta_dir, Path::new("/srv/agent/projects/.git/app"));
+    assert_eq!(git.work_tree, moved.join("app"));
+    assert_eq!(git.meta_dir, moved.join(".git/app"));
 }
 
 #[test]

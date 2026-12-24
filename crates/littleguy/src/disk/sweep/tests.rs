@@ -149,8 +149,8 @@ fn the_measure_counts_bytes_and_the_last_use() {
 #[test]
 fn a_stale_build_goes_and_a_recent_one_stays() {
     let root = tempfile::tempdir().unwrap();
-    let old = root.path().join("old/target");
-    let new = root.path().join("new/target");
+    let old = root.path().join("old").join("target");
+    let new = root.path().join("new").join("target");
     build(&old);
     build(&new);
     let now = now_ms();
@@ -509,6 +509,8 @@ fn the_process_scan_reads_this_machine() {
     );
 }
 
+// On Windows each link counts (see `files::Linked`).
+#[cfg(unix)]
 #[test]
 fn a_hard_linked_artifact_counts_once() {
     let root = tempfile::tempdir().unwrap();

@@ -1498,7 +1498,10 @@ mod tests {
             prefix: String::from("littleguy"),
             ownership: None,
         });
-        assert_eq!(directory(Some(&config), &db), data);
+        assert_eq!(
+            std::fs::canonicalize(directory(Some(&config), &db)).unwrap(),
+            std::fs::canonicalize(&data).unwrap()
+        );
         assert_eq!(directory(None, &db), old);
         drop(stores);
         durability.close().await;

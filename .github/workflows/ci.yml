@@ -40,7 +40,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       LG_REQUIRE_PRIVATE_FILES: "1"
-    timeout-minutes: 20
+    # With an empty cache, the build alone takes most of 20 minutes.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1

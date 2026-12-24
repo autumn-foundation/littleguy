@@ -557,6 +557,7 @@ pub mod fake {
         /// # Panics
         ///
         /// When the folder does not go.
+        #[cfg(unix)]
         pub fn uninstall(&self, name: &str) {
             std::fs::remove_dir_all(self.home.join("toolchains").join(name)).unwrap();
         }
@@ -603,6 +604,8 @@ mod tests {
 
     /// Issue 268: a watch sees a new default, an uninstall and an
     /// install of the Rust toolchain.
+    // The fake `rustc` is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_watch_sees_each_change_of_the_rust_toolchain() {
         let dir = tempfile::tempdir().unwrap();
@@ -632,6 +635,7 @@ mod tests {
     }
 
     /// A sandbox on `rustup` that reads `project`.
+    #[cfg(unix)]
     fn reads(project: &Path) -> SandboxConfig {
         config(
             SandboxFiles::Private {
@@ -646,6 +650,8 @@ mod tests {
 
     /// Issue 269: the sandbox takes the default of the host, so a project
     /// that names another toolchain gets a hint.
+    // The fake `rustc` is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_project_that_names_another_toolchain_is_found() {
         let dir = tempfile::tempdir().unwrap();
@@ -683,6 +689,8 @@ mod tests {
 
     /// The warning names the file, its channel and the toolchain of the
     /// sandbox.
+    // The fake `rustc` is a shell script.
+    #[cfg(unix)]
     #[test]
     fn the_warning_names_both_toolchains() {
         let project = tempfile::tempdir().unwrap();
@@ -710,6 +718,8 @@ mod tests {
         }
     }
 
+    // The fake `rustc` is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_pin_needs_a_rustup_toolchain_and_no_rustc_of_the_owner() {
         let project = tempfile::tempdir().unwrap();
@@ -748,6 +758,8 @@ mod tests {
         assert_eq!(watch.other_pins(&config), [], "no folder is named");
     }
 
+    // The fake `rustc` is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_new_folder_of_the_cargo_home_is_no_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -862,6 +874,8 @@ mod tests {
         assert_eq!(Watch::on(Some(&config), host).apply(&config), config);
     }
 
+    // The fake `rustc` is a shell script.
+    #[cfg(unix)]
     #[test]
     fn a_rustc_that_fails_is_no_toolchain() {
         let dir = tempfile::tempdir().unwrap();

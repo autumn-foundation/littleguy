@@ -1,0 +1,3 @@
+# Tests read files of the repository byte by byte. So a checkout on
+# Windows keeps the line ends of the repository.
+* text=auto eol=lf

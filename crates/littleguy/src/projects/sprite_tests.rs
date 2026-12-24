@@ -857,16 +857,20 @@ async fn a_branch_from_a_project_sprite_keeps_every_check() {
     assert!(refused.contains(".github"), "{refused}");
     std::fs::write(fake.tree().join(".github/workflows/ci.yml"), "on: push\n").unwrap();
     // Windows reads `.github.` as `.github`: the push refuses it too.
-    std::fs::create_dir_all(fake.tree().join(".github./workflows")).unwrap();
-    std::fs::write(fake.tree().join(".github./workflows/x.yml"), "on: evil\n").unwrap();
-    let refused = rig
-        .refused(
-            "propose_branch",
-            json!({"project": "app", "topic": "x", "message": "m"}),
-        )
-        .await;
-    assert!(refused.contains(".github./workflows/x.yml"), "{refused}");
-    std::fs::remove_dir_all(fake.tree().join(".github.")).unwrap();
+    // It also makes no folder of that name, so the fake Sprite needs Unix.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(fake.tree().join(".github./workflows")).unwrap();
+        std::fs::write(fake.tree().join(".github./workflows/x.yml"), "on: evil\n").unwrap();
+        let refused = rig
+            .refused(
+                "propose_branch",
+                json!({"project": "app", "topic": "x", "message": "m"}),
+            )
+            .await;
+        assert!(refused.contains(".github./workflows/x.yml"), "{refused}");
+        std::fs::remove_dir_all(fake.tree().join(".github.")).unwrap();
+    }
     // A house key in a file is refused.
     std::fs::write(fake.tree().join("key.txt"), "sk-live-0123456789").unwrap();
     let refused = rig
@@ -906,6 +910,8 @@ async fn a_sync_keeps_a_dirty_project_sprite_unless_it_discards() {
     );
 }
 
+// The fake Sprite runs the code in the shell of this machine.
+#[cfg(unix)]
 #[tokio::test]
 async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_call() {
     let (rig, fake) = sprite_rig(false).await;

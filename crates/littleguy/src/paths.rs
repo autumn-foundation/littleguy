@@ -477,7 +477,8 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(absolute_folder(Path::new("")), cwd);
         assert_eq!(absolute_folder(Path::new("conf")), cwd.join("conf"));
-        assert_eq!(absolute_folder(Path::new("/etc/lg")), Path::new("/etc/lg"));
+        let absolute = cwd.join("etc");
+        assert_eq!(absolute_folder(&absolute), absolute);
     }
 
     #[test]

@@ -127,6 +127,9 @@ pub async fn send_within(socket: &Path, request: &Request, wait: Duration) -> Re
 /// Sends one request `line` to the daemon on `socket` and reads the answer.
 /// It waits up to `wait` for a daemon that is starting.
 ///
+/// `line` must end with a newline. On Windows nothing else tells the daemon
+/// that the line is whole.
+///
 /// The daemon can answer and close before it reads the whole line. Then
 /// the write fails, but the answer can still arrive. So the client reads
 /// the answer first. A failed write is the error only if no answer
@@ -140,9 +143,10 @@ pub async fn exchange(socket: &Path, line: &[u8], wait: Duration) -> Result<Resp
     let stream = connect(socket, wait).await?;
     let (read, mut write) = stream.into_split();
     let sent = write.write_all(line).await;
-    // The drop closes the write side. The daemon then reads the end of
-    // file, also after a failed write or a line with no newline. So the
-    // daemon always answers, and the read below does not wait forever.
+    // On Unix the drop closes the write side. The daemon then reads the end
+    // of file, also after a failed write. So the daemon always answers, and
+    // the read below does not wait forever. On Windows a write fails only
+    // when the daemon closed the pipe, and then the read ends too.
     drop(write);
     let mut answer = String::new();
     let read = BufReader::new(read).read_line(&mut answer).await;

@@ -680,6 +680,10 @@ async fn a_failed_write_takes_the_reader_with_it() {
     let (ours, theirs) = local::pair().await;
     let (_read, mut write) = ours.into_split();
     drop(theirs);
+    // On Windows the runtime closes the pipe a moment after the drop.
+    while local::open(&write).await {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
     pieces
         .send(live::Piece::Text(String::from("hi")))

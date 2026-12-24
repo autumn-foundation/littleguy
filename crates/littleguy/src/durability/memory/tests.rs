@@ -6,7 +6,9 @@ use littleguy_stores::SqliteStores;
 use littleguy_stores::aletheia::{self, AletheiaStores};
 
 use super::super::Durability;
-use super::super::tests::{Table, config, files_under, keys_in, mark, open_owned, wait_serving};
+use super::super::tests::{
+    Table, config, files_under, keys_in, mark, open_owned, real, wait_serving,
+};
 use super::super::tests::{entries as tenant_entries, remember as tenant_remember};
 use super::*;
 
@@ -69,18 +71,19 @@ async fn the_memory_ships_under_its_tenant_and_comes_back_on_a_new_volume() {
     let volume = dir.path().join("volume");
     let durable = open(&volume, &replica, false).await;
     let path = durable.memory_path().unwrap();
-    assert_eq!(path, volume.join("fleet/memory/mark.aletheia"));
-    // The host knows the path before the memory opens.
     assert_eq!(
-        memory_path(
-            &config(&volume, &replica, false),
-            &volume.join("lg.db"),
-            &mark()
-        ),
-        path
+        path,
+        real(&volume.join("fleet")).join("memory/mark.aletheia")
+    );
+    // The host knows the path before the memory opens.
+    let before = memory_path(
+        &config(&volume, &replica, false),
+        &volume.join("lg.db"),
+        &mark(),
     );
     assert!(!memory_exists(&path));
     let stores = open_store(&durable).await;
+    assert_eq!(real(&before), path);
     remember(&stores, "Mark drinks tea").await;
     drop(stores);
     durable.close().await;

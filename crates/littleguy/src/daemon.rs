@@ -7237,6 +7237,7 @@ mod tests {
             // The cap cuts a character in two. The daemon still answers.
             let mut cut = vec![b'x'; MAX_REQUEST_BYTES];
             cut.extend("é".repeat(1 << 18).bytes());
+            cut.push(b'\n');
             let cut = crate::client::exchange(&socket, &cut, wait).await;
             let not_utf8 = raw(&socket, b"\xff\n").await;
             // The client and the daemon take a line at the cap.

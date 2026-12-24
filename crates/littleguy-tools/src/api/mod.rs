@@ -433,6 +433,15 @@ fn shared_schema() -> Map<String, Value> {
         String::from("headers"),
         json!({"type": "object", "description": "Extra headers, such as Accept."}),
     );
+    // The caller reads it for the call log of the grant (ADR
+    // `a-provider-call-says-why`). It is no part of the request.
+    properties.insert(
+        String::from("intent"),
+        json!({
+            "type": "string",
+            "description": "What this call is for, in a few words. The owner reads it in the call log."
+        }),
+    );
     properties
 }
 

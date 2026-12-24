@@ -140,10 +140,9 @@ jobs = ["sandbox", "dep:tokio-util", "dep:base64"]
 # `[sandbox] approve = "auto"`: a reviewer model decides each call that
 # waits, and asks the owner only when it is unsure (ADR 0037).
 auto-approve = ["sandbox"]
-# `[sandbox] backend = "host"`: `run_code` runs as a plain process of `lg`,
-# as its user, in a work folder that keeps its files, with the network and
-# no namespace. For a throwaway task container only (ADR
-# `code-runs-unasked-on-a-throwaway-box`). Needs `sandbox`.
+# `[sandbox] backend = "host"`: `run_code` runs on Linux and macOS as a plain
+# process of `lg`, as its user, in a work folder that keeps its files, with
+# the network and no namespace. Needs `sandbox`.
 host-code = ["sandbox", "tokio/process"]
 # Goals and ideas: the tools that file, research and propose them, the
 # Goals and Ideas tabs, and the heartbeat precheck that looks at them.
@@ -386,7 +385,8 @@ camel = [
     "dep:tower",
 ]
 # `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in
-# house-keys.json, so the environment holds one secret (ADR 0040).
+# house-keys.json, so the environment holds one secret (ADR 0040). The ring
+# also encrypts the workspace (ADR `the-workspace-is-encrypted-at-rest`).
 sealed-keys = ["dep:san-mateo"]
 # `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On
 # `[durability]`, the connections live in the tenant database (ADR 0052).
@@ -441,6 +441,8 @@ proptest = { workspace = true }
 reqwest = { version = "0.12", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 littleguy-channels = { workspace = true, features = ["testing"] }
+# The real request of a daemon passes the prompt linter (ADR `lg-lint`).
+littleguy-lint = { workspace = true }
 littleguy-tools = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

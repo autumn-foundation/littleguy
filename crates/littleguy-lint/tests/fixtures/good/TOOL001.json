@@ -1,0 +1,22 @@
+{
+  "segments": [
+    {"origin": "charter", "role": "system", "stability": "static", "trust": "owner", "kind": "charter", "text": "Call `note` first, then use `read_note`. Run `cargo_test` in a shell."}
+  ],
+  "tools": [
+    {
+      "name": "note",
+      "description": "Writes a note.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {"type": "string", "enum": ["write", "append"], "description": "One of `write` or `append`."},
+          "name": {"type": "string", "description": "The name, such as `plan` or `log`."},
+          "mode": {"type": "string", "anyOf": [{"const": "a"}, {"const": "b"}], "description": "One of `a` or `b`."},
+          "text": {"type": "string", "description": "The text."}
+        },
+        "required": ["action", "name"]
+      }
+    },
+    {"name": "read_note", "inputSchema": {"type": "object"}}
+  ]
+}

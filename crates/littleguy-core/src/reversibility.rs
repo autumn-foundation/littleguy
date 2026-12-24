@@ -183,6 +183,10 @@ impl Tally {
     }
 }
 
+/// The line for counts that no op adds to now, because the mode is `off`.
+pub const OLD_COUNTS: &str =
+    "the mode is off: these counts are from earlier ops, and no new call counts";
+
 /// A cell as the owner reads it, such as `write, irreversible`.
 #[must_use]
 pub fn cell_name((scope, class): Cell) -> String {

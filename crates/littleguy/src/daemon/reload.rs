@@ -344,6 +344,7 @@ impl Kit {
             crate::tools::search_key(&self.keys).as_deref(),
             fetch_log,
         )
+        .workspace_codecs(self.keys.workspace_codecs())
         .with(self.mcp.clone())
         .with(outside);
         // A fresh reading of the time inside a long run (ADR 0065).
@@ -1044,6 +1045,11 @@ impl Kit {
         // The line comes after the summary, so it lists `config_summary` as
         // the catalog line does.
         tracing::info!(tools = ?tools.names(), "the assistant tools");
+        // Each provider call says its goal and its intent (ADR
+        // `a-provider-call-says-why`). It wraps the tools before the
+        // catalog, so a call through a meta tool says it too.
+        #[cfg(any(feature = "google", feature = "api"))]
+        let tools = tools.purposed(&self.presence.goals);
         // Each tool that is not core waits behind the meta tools (ADR
         // `tools-behind-a-catalog`). The summary joins the catalog too.
         #[cfg(feature = "catalog")]
@@ -1174,6 +1180,8 @@ impl Kit {
         {
             self.tools = tools.all().to_vec();
         }
+        #[cfg(feature = "skills")]
+        let names = tools.names().into_iter().map(str::to_owned).collect();
         let assistant = harness(
             config,
             &models,
@@ -1206,6 +1214,10 @@ impl Kit {
         {
             (self.gate, self.gate_tools) = armed;
         }
+        // The steps of a skill record name these tools (ADR
+        // `skills-consolidate-before-accept`).
+        #[cfg(feature = "skills")]
+        self.skills_dir.set_tools(names);
         Ok(Assembled {
             harness: assistant,
             wake,

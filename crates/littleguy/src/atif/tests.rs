@@ -2,6 +2,8 @@
 //! rules on the JSON as written.
 
 mod run;
+#[cfg(feature = "skills")]
+pub mod skill_load;
 
 use autumn_harvest_agent::{ContentPart, StopReason};
 use jiff::Timestamp;

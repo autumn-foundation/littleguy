@@ -4,12 +4,6 @@ use littleguy_core::OwnerName;
 
 use super::*;
 
-fn state(stop: Option<AgentStop>) -> AgentState {
-    let mut state = AgentState::default();
-    state.last_stop = stop;
-    state
-}
-
 /// `env` with `$USER` set to `user`.
 fn user(env: &Env, user: &str) -> Env {
     Env {
@@ -246,11 +240,7 @@ fn the_sections_that_act_on_ticks_alone_or_in_the_op_pass() {
 
 #[test]
 fn a_completed_reply_is_the_only_success() {
-    let done = Ending::of(
-        Ok(&reply("Fixed.")),
-        Some(&state(Some(AgentStop::Completed))),
-        None,
-    );
+    let done = Ending::of(Ok(&reply("Fixed.")), Some(AgentStop::Completed), None);
     assert_eq!(done.answer.as_deref(), Some("Fixed."));
     assert_eq!(done.failure, None);
     assert_eq!(done.stop, "completed");
@@ -262,7 +252,7 @@ fn a_completed_reply_is_the_only_success() {
 fn a_reply_that_stopped_early_prints_its_text_and_fails() {
     let early = Ending::of(
         Ok(&reply("Half done.\n\n(I stopped early: ...)")),
-        Some(&state(Some(AgentStop::StepsExhausted))),
+        Some(AgentStop::StepsExhausted),
         None,
     );
     assert!(early.answer.is_some());
@@ -270,13 +260,41 @@ fn a_reply_that_stopped_early_prints_its_text_and_fails() {
     assert_eq!(early.stop, "steps_exhausted");
 }
 
+/// The hint of a chat, "Ask me to go on", fits no caller of `lg run`. Only
+/// the hint of the daemon goes: the same words of the model stay.
+#[test]
+fn the_hint_to_go_on_becomes_the_flag_of_lg_run() {
+    let out = Response::NoAnswer {
+        reason: format!("I used every round{}", daemon::GO_ON),
+    };
+    let fresh = Ending::of(Ok(&out), None, None).advise(false);
+    assert_eq!(
+        fresh.failure.as_deref(),
+        Some("no answer: I used every round. Raise --max-steps to give the task more")
+    );
+    let kept = Ending::of(Ok(&out), None, None).advise(true);
+    let failure = kept.failure.unwrap();
+    assert!(failure.contains("same --db to go on"), "{failure}");
+
+    let part = reply(&format!(
+        "Ask me to go on.\n\n(I stopped early: no rounds{}.)",
+        daemon::GO_ON
+    ));
+    let part = Ending::of(Ok(&part), Some(AgentStop::StepsExhausted), None).advise(false);
+    assert_eq!(
+        part.answer.as_deref(),
+        Some("Ask me to go on.\n\n(I stopped early: no rounds.)")
+    );
+    assert!(part.failure.unwrap().contains("--max-steps"));
+
+    let done = Ending::of(Ok(&reply("Done. Ask me to go on")), None, None).advise(false);
+    assert_eq!(done.answer.as_deref(), Some("Done. Ask me to go on"));
+    assert_eq!(done.failure, None);
+}
+
 #[test]
 fn every_other_answer_fails() {
-    let failure = |response: Response| {
-        Ending::of(Ok(&response), Some(&state(None)), None)
-            .failure
-            .unwrap()
-    };
+    let failure = |response: Response| Ending::of(Ok(&response), None, None).failure.unwrap();
     assert!(
         failure(Response::NoAnswer {
             reason: String::from("HTTP 400: bad")
@@ -324,7 +342,7 @@ fn every_other_answer_fails() {
 
 #[test]
 fn a_task_past_its_timeout_fails_and_says_so() {
-    let late = Ending::of(Err(&Cut::Timeout(30)), Some(&state(None)), None);
+    let late = Ending::of(Err(&Cut::Timeout(30)), None, None);
     assert_eq!(late.answer, None);
     assert!(late.failure.unwrap().contains("--timeout 30s"));
     assert_eq!(late.stop, "timed out");

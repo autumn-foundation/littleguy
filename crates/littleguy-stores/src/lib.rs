@@ -121,7 +121,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 39;
+pub const SCHEMA_VERSION: i64 = 42;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -170,7 +170,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     signal    TEXT UNIQUE,
     requester TEXT,
     verdict   TEXT,
-    closed    INTEGER NOT NULL DEFAULT 0
+    closed    INTEGER NOT NULL DEFAULT 0,
+    goal      TEXT
 );
 CREATE TABLE IF NOT EXISTS kept_answers (
     approval INTEGER PRIMARY KEY,
@@ -260,7 +261,8 @@ CREATE TABLE IF NOT EXISTS skill_trials (
     rounds     INTEGER,
     tokens     INTEGER,
     ms         INTEGER NOT NULL,
-    started_ms INTEGER NOT NULL
+    started_ms INTEGER NOT NULL,
+    skill_load TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trial_usage (
     trial           INTEGER NOT NULL,
@@ -283,10 +285,12 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     validated_text  TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_records (
-    name    TEXT PRIMARY KEY,
-    record  TEXT NOT NULL,
-    trace   TEXT NOT NULL,
-    kept_ms INTEGER NOT NULL
+    name        TEXT PRIMARY KEY,
+    record      TEXT NOT NULL,
+    trace       TEXT NOT NULL,
+    kept_ms     INTEGER NOT NULL,
+    description TEXT,
+    body        TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_vets (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1554,6 +1558,20 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
+    if found < 41 {
+        // Version 41 (issue 566): the record of an accepted draft describes
+        // the text of that draft. A derived record names no text, so it
+        // stays without one, and its skill is due again.
+        conn.execute(
+            "UPDATE skill_records SET (description, body) = \
+             (SELECT d.description, d.body FROM skill_drafts d \
+              WHERE d.name = skill_records.name AND d.status = 'accepted' \
+              AND d.record = skill_records.record AND d.trace = skill_records.trace \
+              ORDER BY d.id DESC LIMIT 1) \
+             WHERE body IS NULL /* scan: the upgrade reads the kept records once */",
+            [],
+        )?;
+    }
     #[cfg(feature = "plans")]
     plans::repair_goals(conn, sql_profile::now_ms())?;
     // A current file takes no write, so a start does not wait for a lock.
@@ -1648,12 +1666,22 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 35 (ADR `lessons-prove-their-gain`): the null hypothesis
     // and the `_meta` fields of each arm of a lesson run, as JSON.
     ("skill_eval_runs", "trial_meta", "TEXT"),
+    // Version 40 (ADR `a-trial-says-whether-it-loaded-the-skill`): whether
+    // a trial loaded the measured skill. An old trial makes no claim.
+    ("skill_trials", "skill_load", "TEXT"),
     // Version 37 (issue 331): the newer fact that a restore replaces, so
     // it gets an end of its own after a crash too.
     ("fact_ends", "displaced", "TEXT"),
     // Version 39 (ADR `the-owner-undoes-a-step`): the version before each
     // guarded write, so an undo of two writes of one note reaches both.
     ("note_priors", "before", "INTEGER"),
+    // Version 41 (issue 566): the text that a record describes. None says
+    // that a file from before this version does not know it.
+    ("skill_records", "description", "TEXT"),
+    ("skill_records", "body", "TEXT"),
+    // Version 42 (ADR `a-provider-call-says-why`): the goal of the run
+    // that waits, so its approved call still says it after a restart.
+    ("approvals", "goal", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

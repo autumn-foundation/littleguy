@@ -202,6 +202,32 @@ fn unexpected(response: &Response) -> RpcError {
     }
 }
 
+/// The turns that a load shows again, and how many come before them.
+/// `conversation` is the id of the conversation that goes on.
+///
+/// An assistant that does not know the request gives the turns of its
+/// window, and the count then starts there.
+#[cfg(feature = "load")]
+async fn replay<D: Daemon>(
+    daemon: &D,
+    conversation: Option<i64>,
+) -> Result<(Vec<Turn>, usize), RpcError> {
+    let ask = async |request| daemon.call(request).await.map_err(|e| daemon_error(&e));
+    match ask(Request::EditorReplay { conversation }).await? {
+        Response::EditorReplay { turns, older } => return Ok((turns, older)),
+        Response::Error { message } if message.contains(UNKNOWN_REQUEST) => {}
+        other => return Err(unexpected(&other)),
+    }
+    match ask(Request::History).await? {
+        Response::History { mut turns } => {
+            let older = load::replay_from(turns.len(), load::MAX_REPLAY);
+            turns.drain(..older);
+            Ok((turns, older))
+        }
+        other => Err(unexpected(&other)),
+    }
+}
+
 /// The update that shows `turn` again, as the thread had it.
 #[cfg(feature = "load")]
 fn replayed(session: &str, turn: &Turn) -> SessionNotification {
@@ -543,33 +569,25 @@ impl<D: Daemon> Bridge<D> {
                 return Err(RpcError::new(crate::rpc::INVALID_PARAMS, UNKNOWN_THREAD));
             }
         }
-        let turns = match daemon
-            .call(Request::History)
-            .await
-            .map_err(|e| daemon_error(&e))?
-        {
-            Response::History { turns } => turns,
-            other => return Err(unexpected(&other)),
-        };
+        let (turns, older) = replay(daemon.as_ref(), live.id).await?;
         // The two reads are apart, and another client may start a new
         // conversation between them. So the conversation must still go on
-        // after the history read, or the turns may belong to another one.
+        // after the read of the turns, or the turns may belong to another one.
         let (after, verdict) = self.standing(&request.session_id).await?;
         if after.id != live.id || verdict != Load::Attach {
             return Err(RpcError::new(crate::rpc::INVALID_PARAMS, ENDED_THREAD));
         }
         let id = request.session_id;
-        let from = load::replay_from(turns.len(), load::MAX_REPLAY);
-        if from > 0 {
+        if older > 0 {
             peer.notify(
                 "session/update",
                 chunk(
                     &id,
-                    format!("({from} older turns of this conversation stay in `lg history`.)"),
+                    format!("({older} older turns of this conversation stay in `lg history`.)"),
                 ),
             );
         }
-        for turn in turns.into_iter().skip(from) {
+        for turn in turns {
             peer.notify("session/update", replayed(&id, &turn));
         }
         let key = format!("{id}-{}", self.stamp());
@@ -1036,7 +1054,8 @@ impl<D: Daemon> Bridge<D> {
             | Response::Stopped { .. }
             | Response::History { .. }
             | Response::Conversations { .. }
-            | Response::EditorThread { .. } => Next::Stop(StopReason::EndTurn),
+            | Response::EditorThread { .. }
+            | Response::EditorReplay { .. } => Next::Stop(StopReason::EndTurn),
             Response::Error { message } if message.contains(UNKNOWN_REQUEST) => {
                 say(String::from(
                     "This assistant is too old for an editor. Upgrade `lg` where it runs.",

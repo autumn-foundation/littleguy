@@ -211,6 +211,9 @@ pub async fn serve(socket: PathBuf) -> std::io::Result<()> {
     .await
 }
 
+/// The start of the line that [`framed`] adds.
+const FRAME_HEAD: &str = "\n[From the editor, in the folder `";
+
 /// The text of an editor message for the conversation. With a folder, the
 /// last line says which files the editor tools reach. The files of a
 /// project on this machine are not the same files. The words of the owner
@@ -227,12 +230,19 @@ pub fn framed(text: &str, editor: Option<&crate::protocol::EditorFolder>) -> Str
                 (false, _, false) => "it lends no files and no terminal",
             };
             format!(
-                "{text}\n[From the editor, in the folder `{}`: {can}. The project tools act on \
+                "{text}{FRAME_HEAD}{}`: {can}. The project tools act on \
                  other copies.]",
                 folder.cwd
             )
         },
     )
+}
+
+/// `text` without the last line that [`framed`] adds.
+#[must_use]
+pub fn unframed(text: &str) -> &str {
+    text.rsplit_once(FRAME_HEAD)
+        .map_or(text, |(words, _)| words)
 }
 
 /// The answer to an `editor_answer` for `call`: whether an editor call

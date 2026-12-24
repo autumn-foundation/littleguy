@@ -73,5 +73,11 @@ name = "pages"
 harness = false
 required-features = ["web"]
 
+# `grep_files` over a workspace of source code, under callgrind.
+[[bench]]
+name = "workspace"
+harness = false
+required-features = ["grep-files"]
+
 [lints]
 workspace = true

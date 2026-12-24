@@ -86,6 +86,7 @@ fn draft(stores: &SqliteStores, name: &str) -> TestResult<(i64, String)> {
             tokens: None,
             ms: 1,
             started_ms: 1,
+            skill_load: None,
         };
         stores.record_skill_trial(run.id, &trial, &[])?;
     }

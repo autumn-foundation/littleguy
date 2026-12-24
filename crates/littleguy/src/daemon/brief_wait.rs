@@ -71,16 +71,19 @@ pub(super) fn answer(
     let turns_ms = since_ms.saturating_sub(DAY_MS);
     // The slots also start a day early, so the first date has its first slot.
     let slots = first_slots(&brief.schedule, &zone, &tz, turns_ms, now);
-    let found = times::since(db, super::history::agent(assistant), turns_ms)?;
-    let mornings = mornings(briefs, &slots, &found.at_ms, &tz);
+    let agent = super::history::agent(assistant);
+    let found = times::since(db, agent, turns_ms)?;
+    let mornings = mornings(briefs, &slots, &found, &tz);
     let today = now.to_zoned_datetime(tz).date();
     let wait = tally(&mornings).on(&today.to_string());
     Ok(Response::BriefWait {
         now_ms,
         days,
         // The read reaches back to `turns_ms`, so a purge of that day counts too.
-        partial: super::runs::lost(turns_ms, now_ms, config.runs.keep_days, found.first_ms)
-            || trimmed(&due, since_ms),
+        partial: trimmed(&due, since_ms)
+            || super::runs::lost(turns_ms, now_ms, config.runs.keep_days, || {
+                times::reaches(db, agent, turns_ms)
+            })?,
         brief: Some(Brief {
             schedule: brief.schedule.clone(),
             zone,

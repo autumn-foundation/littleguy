@@ -46,7 +46,7 @@ impl Daemon {
         Ok(match request {
             Request::PromptCases => listing(&stores, optimize)?,
             Request::PromptCasePut { id, task, checks } => {
-                let case = EvalCase { task, checks };
+                let case = EvalCase::new(task, checks);
                 if let Some(refusal) = skill_gate::refusal("case", std::slice::from_ref(&case)) {
                     return Ok(Response::Error {
                         message: refusal.replace("case 1", "the case"),
@@ -91,7 +91,7 @@ impl Daemon {
                     .ask(DRAFT_SYSTEM, &serde_json::to_string_pretty(&brief)?)
                     .await?;
                 let checks = drafted_checks(&answer);
-                let case = EvalCase { task, checks };
+                let case = EvalCase::new(task, checks);
                 if let Some(refusal) = skill_gate::refusal("case", std::slice::from_ref(&case)) {
                     bail!(
                         "the draft is not a case: {}",

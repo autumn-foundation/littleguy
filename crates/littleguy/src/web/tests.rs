@@ -3494,7 +3494,7 @@ const QUERY: &str = "before=1&key=x&turns=1&tail=1&kept=1&hidden=1&days=7";
 
 /// A form with each field that a page reads, so the handler of each POST
 /// route runs, and not only its extractor.
-const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x";
+const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
 
 /// `pattern` with each `{name}` part as `1`, as a caller would send it.
 fn filled(pattern: &str) -> String {

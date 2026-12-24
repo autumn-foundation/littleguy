@@ -14,10 +14,11 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
 use littleguy_core::lately::ago;
+use littleguy_core::plural::counted;
 use littleguy_core::sources::{DEFAULT_DAYS, MAX_DAYS, Sources, advice, percent};
 use serde::Deserialize;
 
-use super::{Answer, Request, ask, bar, note, page, signed, unread};
+use super::{Answer, Request, ask, bar, note, page, signed, unread, window};
 
 /// The windows that the page offers, in days.
 const WINDOWS: [u32; 4] = [7, DEFAULT_DAYS, 30, MAX_DAYS];
@@ -26,6 +27,7 @@ const WINDOWS: [u32; 4] = [7, DEFAULT_DAYS, 30, MAX_DAYS];
 #[derive(Debug, Deserialize)]
 pub(super) struct Window {
     /// The window in days.
+    #[serde(default, deserialize_with = "window::or_default")]
     days: Option<u32>,
 }
 
@@ -62,8 +64,8 @@ fn sources_body(now_ms: i64, days: u32, partial: bool, sources: &Sources) -> Mar
                 div {
                     h1 { "Sources" }
                     p {
-                        "Each host that web_fetch read in the last " (days)
-                        " days. A thin page came back with almost no text, \
+                        "Each host that web_fetch read in the last "
+                        (counted(days.into(), "day")) ". A thin page came back with almost no text, \
                          most often because a script builds it."
                     }
                 }
@@ -110,7 +112,7 @@ fn sources_body(now_ms: i64, days: u32, partial: bool, sources: &Sources) -> Mar
                     }
                 }
                 @if sources.more_hosts > 0 {
-                    p.muted { "And " (sources.more_hosts) " more hosts." }
+                    p.muted { "And " (counted(sources.more_hosts, "more host")) "." }
                 }
             }
             @if !sources.reasons.is_empty() {

@@ -154,16 +154,14 @@ impl<'a> Ask<'a> {
         let query = text_field(input, "query")?.unwrap_or_default();
         let limit = match input.get("limit") {
             None | Some(Value::Null) => kernel::default_limit(kernel::has_words(query)),
-            Some(value) => value
-                .as_u64()
+            Some(value) => littleguy_core::tool_args::whole_u64(value)
                 .and_then(|limit| usize::try_from(limit).ok())
                 .filter(|limit| (1..=MAX_LIMIT).contains(limit))
                 .ok_or_else(|| refuse(format!("`limit` must be from 1 to {MAX_LIMIT}")))?,
         };
         let offset = match input.get("offset") {
             None | Some(Value::Null) => 0,
-            Some(value) => value
-                .as_u64()
+            Some(value) => littleguy_core::tool_args::whole_u64(value)
                 .and_then(|offset| usize::try_from(offset).ok())
                 .ok_or_else(|| refuse("`offset` must be a whole number, 0 or more"))?,
         };

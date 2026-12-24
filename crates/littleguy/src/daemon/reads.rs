@@ -397,6 +397,34 @@ impl View {
         Some(state.map(|state| super::reversibility::answer(&self.config, state.as_ref())))
     }
 
+    /// What the owner can do on `record` beside the decision (ADR
+    /// `the-owner-undoes-a-step`).
+    #[cfg(feature = "reversibility")]
+    fn extras(
+        &self,
+        stores: &SqliteStores,
+        record: &littleguy_stores::ApprovalRecord,
+    ) -> crate::approvals::Extras {
+        super::reversibility::extras(&self.config, stores, record, |exec| {
+            let reader = autumn_harvest_sqlite::SqliteReader::open(&self.runtime)?;
+            Ok(reader.load_history(exec)?)
+        })
+    }
+
+    /// A build without reversibility offers only the decision.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reversibility reads the history of the run"
+    )]
+    fn extras(
+        &self,
+        _stores: &SqliteStores,
+        _record: &littleguy_stores::ApprovalRecord,
+    ) -> crate::approvals::Extras {
+        crate::approvals::Extras::default()
+    }
+
     /// Reversibility is off in a build without it.
     #[cfg(not(feature = "reversibility"))]
     #[expect(
@@ -538,7 +566,11 @@ impl View {
             | Request::BriefWait { .. } => {
                 return self.past(request);
             }
-            Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
+            Request::Approvals => {
+                super::gate::approval_list(self.approvals.as_deref(), |stores, record| {
+                    self.extras(stores, record)
+                })
+            }
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
             Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),

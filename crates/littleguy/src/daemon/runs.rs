@@ -104,13 +104,23 @@ impl Daemon {
 /// Whether rows of the window from `since_ms` may be gone at `now_ms`.
 /// The purge deletes the runs that ended more than `keep_days` before
 /// now, so a window that starts inside the kept days lost nothing. An
-/// older window lost rows when the oldest row that is left, at `first_ms`,
-/// came after its start, or when no row is left. A clear of the transcript
-/// leaves no mark of a purge, so no caller asks the transcript.
+/// older window lost rows when no row from its start or before is left.
+/// `older` tells whether one is. It can read the whole history, so only an
+/// older window asks it. A clear of the transcript leaves no mark of a
+/// purge, so no caller asks the transcript.
+///
+/// # Errors
+///
+/// Returns the error of `older`.
 #[cfg(any(feature = "self-debug", feature = "rhythm"))]
-pub(super) fn lost(since_ms: i64, now_ms: i64, keep_days: u32, first_ms: Option<i64>) -> bool {
+pub(super) fn lost<E>(
+    since_ms: i64,
+    now_ms: i64,
+    keep_days: u32,
+    older: impl FnOnce() -> Result<bool, E>,
+) -> Result<bool, E> {
     let horizon_ms = now_ms.saturating_sub(i64::from(keep_days).saturating_mul(DAY_MS));
-    since_ms < horizon_ms && first_ms.is_none_or(|first| first > since_ms)
+    Ok(since_ms < horizon_ms && !older()?)
 }
 
 #[cfg(all(test, any(feature = "self-debug", feature = "rhythm")))]
@@ -121,15 +131,25 @@ mod tests {
     fn a_window_past_the_kept_days_is_partial_unless_older_ops_remain() {
         let now = 100 * DAY_MS;
         let since = now - 60 * DAY_MS;
-        // The oldest op came after the start: a purge took the rest, also
-        // when the oldest run began after a clear of the transcript.
-        assert!(lost(since, now, 30, Some(now - 29 * DAY_MS)));
-        assert!(lost(since, now, 30, None));
+        // No op from the start of the window or before is left: a purge
+        // took the rest.
+        assert_eq!(lost(since, now, 30, || Ok::<_, &str>(false)), Ok(true));
         // An op older than the window is left, so nothing of it is gone.
-        assert!(!lost(since, now, 30, Some(since - 1)));
-        assert!(!lost(since, now, 30, Some(since)));
-        // A window inside the kept days lost nothing.
-        assert!(!lost(now - 28 * DAY_MS, now, 30, Some(now - DAY_MS)));
-        assert!(!lost(now - 28 * DAY_MS, now, 30, None));
+        assert_eq!(lost(since, now, 30, || Ok::<_, &str>(true)), Ok(false));
+        assert_eq!(lost(since, now, 30, || Err("no file")), Err("no file"));
+    }
+
+    #[test]
+    fn a_window_inside_the_kept_days_lost_nothing_and_asks_nothing() {
+        let now = 100 * DAY_MS;
+        for days in [0, 28, 30] {
+            let since = now - days * DAY_MS;
+            assert_eq!(lost(since, now, 30, || Err("asked")), Ok(false), "{days}");
+        }
+        assert_eq!(
+            lost(now - 30 * DAY_MS - 1, now, 30, || Err("asked")),
+            Err("asked"),
+            "the first moment past the kept days"
+        );
     }
 }

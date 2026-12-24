@@ -45,10 +45,10 @@ pub(super) fn answer(
     let zone = tz.iana_name().unwrap_or("UTC").to_owned();
     let now_ms = now.as_millisecond();
     let since_ms = now_ms.saturating_sub(i64::from(days).saturating_mul(DAY_MS));
-    let found = times::since(db, super::history::agent(assistant), since_ms)?;
+    let agent = super::history::agent(assistant);
+    let found = times::since(db, agent, since_ms)?;
     let mut dates = BTreeSet::new();
     let moments: Vec<(usize, usize)> = found
-        .at_ms
         .iter()
         .filter_map(|&at_ms| {
             let local = Timestamp::from_millisecond(at_ms)
@@ -65,7 +65,9 @@ pub(super) fn answer(
         now_ms,
         zone,
         days,
-        partial: super::runs::lost(since_ms, now_ms, config.runs.keep_days, found.first_ms),
+        partial: super::runs::lost(since_ms, now_ms, config.runs.keep_days, || {
+            times::reaches(db, agent, since_ms)
+        })?,
         rhythm: tally(&moments, written),
         heartbeat: config.heartbeat.as_ref().map(|beat| Heartbeat {
             quiet: beat.quiet.map(line),

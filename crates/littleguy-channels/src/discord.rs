@@ -100,6 +100,7 @@ fn button_json(button: &Button) -> Value {
     let style = match button.style {
         ButtonStyle::Success => 3,
         ButtonStyle::Danger => 4,
+        ButtonStyle::Secondary => 2,
     };
     json!({"type": 2, "style": style, "label": button.label, "custom_id": button.custom_id})
 }

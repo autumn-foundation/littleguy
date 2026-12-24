@@ -76,8 +76,7 @@ fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
 
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 fn id(input: &Value, name: &str) -> Result<i64, AgentError> {
-    input[name]
-        .as_i64()
+    littleguy_core::tool_args::whole(&input[name])
         .ok_or_else(|| refuse(format!("`{name}` must be a whole number")))
 }
 
@@ -1690,7 +1689,7 @@ mod tests {
             ("check_every_minutes", json!("60")),
             ("check_every_minutes", json!(true)),
             ("from_idea", json!("1")),
-            ("from_idea", json!(1.0)),
+            ("from_idea", json!(1.5)),
             ("from_idea", json!([idea])),
         ]
         .into_iter()

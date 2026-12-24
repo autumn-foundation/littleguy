@@ -357,7 +357,7 @@ async fn the_owner_undoes_a_booked_and_a_cancelled_wake() {
         .await;
     assert!(
         matches!(paused, Response::Waiting { approval: 1, .. }),
-        "neither wake call asks: {paused:?}"
+        "neither wake call asks"
     );
     assert_eq!(texts(), ["the new look"]);
     let steps = waiting(&mut daemon).await.undo;
@@ -365,7 +365,7 @@ async fn the_owner_undoes_a_booked_and_a_cancelled_wake() {
     assert_eq!(steps.len(), 2, "{steps:?}");
     // The undo of the older step takes the newer one back too.
     let asked = daemon.handle_request(UID, undo(calls[1])).await;
-    assert!(matches!(asked, Response::Noted { .. }), "{asked:?}");
+    assert!(matches!(asked, Response::Noted { .. }));
     daemon.handle_request(UID, Request::Approve { id: 1 }).await;
     assert_eq!(texts(), ["the deploy"]);
     let note = model.undo_note();

@@ -1521,6 +1521,11 @@ pub struct OpenMergeAsk {
     /// gate closed as `no_gain`. A decline of that draft closes the ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<i64>,
+    /// Whether the gate closed that draft as `no_gain`. It is then not
+    /// among the waiting drafts of the listing, and the owner may still
+    /// accept it anyway or decline it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// Where a cluster stands with its merge.

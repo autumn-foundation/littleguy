@@ -710,9 +710,13 @@ fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
         }
     }
     for ask in &found.asks {
-        let state = ask
-            .draft
-            .map_or_else(|| String::from("no draft"), |id| format!("draft {id}"));
+        let state = ask.draft.map_or_else(
+            || String::from("no draft"),
+            |id| {
+                let gain = if ask.failed { ", no gain" } else { "" };
+                format!("draft {id}{gain}")
+            },
+        );
         let _ = writeln!(
             out,
             "ask {} across agents ({state}): {}",
@@ -2040,6 +2044,7 @@ mod tests {
             digest: String::from("d"),
             sources: vec![String::from("ana/mail"), String::from("bo/post")],
             draft,
+            failed: draft.is_some(),
         };
         let text = render_consolidation(&crate::protocol::SkillConsolidation {
             asks: vec![ask(1, None), ask(2, Some(9))],
@@ -2049,7 +2054,10 @@ mod tests {
             text.contains("ask 1 across agents (no draft): ana/mail, bo/post"),
             "{text}"
         );
-        assert!(text.contains("ask 2 across agents (draft 9)"), "{text}");
+        assert!(
+            text.contains("ask 2 across agents (draft 9, no gain)"),
+            "{text}"
+        );
     }
 
     /// autumn-harvest issue #3163: a failed skill sync leads the listing.

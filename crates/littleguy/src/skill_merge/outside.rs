@@ -412,6 +412,7 @@ pub fn open_row(ask: &Ask) -> OpenMergeAsk {
         digest: ask.digest.clone(),
         sources: ask.sources.iter().map(label).collect(),
         draft: ask.draft,
+        failed: ask.failed,
     }
 }
 

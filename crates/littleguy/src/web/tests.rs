@@ -3379,7 +3379,8 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
         "unrecorded": ["old-one"],
         "asks": [
             {"id": 1, "digest": "a1", "sources": ["ana/mail", "bo/post"]},
-            {"id": 2, "digest": "a2", "sources": ["ana/log", "bo/logs"], "draft": 12}
+            {"id": 2, "digest": "a2", "sources": ["ana/log", "bo/logs"], "draft": 12},
+            {"id": 3, "digest": "a3", "sources": ["ana/x", "bo/y"], "draft": 13, "failed": true}
         ],
         "merges": [{
             "draft": 9, "name": "mend-ci-all", "evals": "no_gain",
@@ -3407,6 +3408,9 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
         "a draft answers it"
     );
     assert!(page.contains("id=12"), "{page}");
+    assert!(!page.contains("id=13"), "a closed draft has no page");
+    assert!(page.contains("/skills/accept-anyway/13"), "{page}");
+    assert!(page.contains("/skills/decline/13"), "{page}");
     assert!(page.contains("Merges that wait"));
     assert!(
         page.contains(r#"<tr class="regressed"><td>fix-ci</td>"#),

@@ -421,7 +421,8 @@ fn a_decline_of_a_merge_that_showed_no_gain_closes_its_ask() {
     assert!(stores.finish_eval_run(run.id, ending, 4).unwrap());
     let open = asks(&stores).unwrap();
     assert!(open[0].failed, "the gate closed the merge of the ask");
-    assert_eq!(open[0].draft, Some(draft), "the owner finds that draft");
+    let seen = owner_view(&stores);
+    assert_eq!((seen[0].draft, seen[0].failed), (Some(draft), true));
     assert!(
         !stores.close_skill_draft(draft, false).unwrap(),
         "a plain decline takes only a draft that waits"

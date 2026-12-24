@@ -1799,12 +1799,19 @@ fn merge_state(cluster: &crate::protocol::SkillCluster) -> Markup {
 }
 
 /// An open ask for a merge across agents. Keep apart closes one that no
-/// draft answers. The owner decides any other on its draft.
+/// draft answers. The owner decides any other on its draft. A draft that
+/// the gate closed has no page of its own, so its buttons are here.
 fn merge_ask(ask: &crate::protocol::OpenMergeAsk, on: bool) -> Markup {
     html! {
         section.merge {
             h4 { (ask.sources.join(", ")) }
-            @if let Some(draft) = ask.draft {
+            @if let (Some(draft), true) = (ask.draft, ask.failed) {
+                p {
+                    span.tag { "no gain" } " The merge draft " (draft) " waits for your decision. "
+                    (skill_button("accept-anyway", &draft.to_string(), "Accept anyway"))
+                    (skill_button("decline", &draft.to_string(), "Decline"))
+                }
+            } @else if let Some(draft) = ask.draft {
                 p {
                     span.tag { "merge drafted" } " "
                     a href=(format!("{}&id={draft}", Tab::Skills.url(None))) { "Read the draft" }

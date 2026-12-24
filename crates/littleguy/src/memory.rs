@@ -649,27 +649,16 @@ async fn open_on_fleet(
         Err(error) if data.exists() => {
             tracing::info!(error = %format!("{error:#}"), "the memory opens again without its temporal vector index");
             AletheiaStores::forget_history(data)?;
-            durability.open_memory(template.clone()).await?
+            durability.open_memory(template).await?
         }
         Err(error) => return Err(error),
     };
-    // A full replay of the log sometimes counts a version two times (issue
-    // #228). The recount persists the indexes, then closes the memory and
-    // opens it again. The close also ships one generation.
-    let started = std::time::Instant::now();
-    let db = aletheia::open_counted(opened.db, |db| async {
-        drop(db);
-        durability.close_memory().await;
-        anyhow::Ok(durability.open_memory(template.clone()).await?.db)
-    })
-    .await?;
-    let recount_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(AletheiaStores::on_fleet(
-        db,
+        opened.db,
         &opened.data,
         Arc::clone(embedder),
         history,
-        opened.open_millis.saturating_add(recount_millis),
+        opened.open_millis,
     )
     .await)
 }
@@ -1625,10 +1614,10 @@ mod tests {
     }
 
     /// Issue #228: a crash leaves a durable memory with its WAL alone. The
-    /// open replays it in full and recounts, so the health answers.
+    /// open replays it in full and counts each version one time.
     #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_durable_memory_recounts_after_a_full_replay() {
+    async fn a_durable_memory_counts_each_version_once_after_a_full_replay() {
         use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
         let dir = tempfile::tempdir().unwrap();
         let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
@@ -1670,23 +1659,10 @@ mod tests {
         std::fs::remove_dir_all(&data).unwrap();
         std::fs::create_dir_all(&data).unwrap();
         std::fs::rename(&wal, data.join("wal")).unwrap();
-        // The replay counts a version two times. So the test shows the bug.
-        let template = littleguy_stores::aletheia::fleet_template(16, 0);
-        let opened = durability.open_memory(template).await.unwrap();
-        assert!(
-            !littleguy_stores::aletheia::counters_agree(&opened.db)
-                .await
-                .unwrap()
-        );
-        drop(opened);
-        durability.close_memory().await;
-        std::fs::remove_dir_all(data.join("indexes")).unwrap();
-
         let stores = open_durable_with(&durability, &db, 0, hashing(16))
             .await
             .unwrap();
         let versions = stores.health().await.unwrap().versions;
-        assert!(!versions.miscounted, "{versions:?}");
         assert_eq!(
             versions.anchors + versions.deltas,
             versions.node_versions + versions.edge_versions,

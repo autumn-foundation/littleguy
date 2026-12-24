@@ -137,6 +137,27 @@ async fn a_second_process_cannot_open_the_directory() {
         .unwrap();
 }
 
+/// The `aletheia` command does not take the lock file of littleguy, but the
+/// engine locks the directory itself. The open must not take that lock for
+/// a change of settings, and remove the record of the temporal index.
+#[tokio::test]
+async fn a_directory_that_another_tool_holds_does_not_open_and_does_not_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let mut config = fleet_template(embedder().dimensions(), TEST_HISTORY);
+    config.path = path.to_string_lossy().into_owned();
+    let tool = AletheiaDb::open(config).await.unwrap();
+    let record = path.join(HISTORY_FILE);
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, b"kept").unwrap();
+    let error = AletheiaStores::open(&path, embedder(), TEST_HISTORY)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, OpenError::Locked(_)), "{error}");
+    assert_eq!(std::fs::read(&record).unwrap(), b"kept");
+    drop(tool);
+}
+
 #[tokio::test]
 async fn other_dimensions_move_the_memory() {
     let dir = tempfile::tempdir().unwrap();

@@ -55,7 +55,6 @@ pub mod permissions;
 pub mod projection;
 pub mod quiet;
 pub mod recall_window;
-pub mod recount;
 pub mod reembed;
 pub mod ref_clash;
 pub mod request_size;

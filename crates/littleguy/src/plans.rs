@@ -499,12 +499,7 @@ fn merges_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentEr
     let Some(shelf_now) = shelf.get().and_then(|dir| crate::skills::load(&dir).ok()) else {
         return Ok(json!([]));
     };
-    let kept: Vec<(String, Option<String>)> = shelf_now
-        .skills
-        .into_iter()
-        .map(|skill| (skill.name, skill.category))
-        .collect();
-    let standing = crate::skill_merge::standing(stores, &kept, shelf.consolidate())?;
+    let standing = crate::skill_merge::standing(stores, &shelf_now.skills, shelf.consolidate())?;
     let mut due: Vec<Value> = standing
         .clusters
         .iter()
@@ -545,57 +540,46 @@ const MAX_RECORDS_DUE: usize = 5;
 
 /// The kept skills that have no record, for `list_plans` (ADR
 /// `skills-consolidate-before-accept`): an owner add, a shared skill or a
-/// skill from before records. No cluster counts them until they have one.
+/// skill from before records. A skill whose text changed since its record
+/// has none either (issue 566). No cluster counts them until they have one.
 /// Off, the consolidation reads no record, so none is due.
 #[cfg(feature = "skills")]
 fn records_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentError> {
     if !shelf.consolidate().on {
         return Ok(json!([]));
     }
-    let recorded = recorded(stores)?;
-    Ok(kept_texts(shelf.get().as_deref())
-        .into_iter()
-        .filter(|(name, _)| !recorded.contains(name))
+    let skills = loaded_skills(shelf.get().as_deref());
+    let records = stores.skill_records()?;
+    Ok(skills
+        .iter()
+        .filter(|skill| !records.iter().any(|kept| holds(kept, skill)))
         .take(MAX_RECORDS_DUE)
-        .map(|(name, text)| json!({"name": name, "text": text}))
+        .map(|skill| json!({"name": skill.name, "text": digest_of(skill)}))
         .collect())
 }
 
-/// The kept skills that have a record that reads.
+/// Whether `kept` is the record of `skill` now: it reads, and it describes
+/// the text that the skill has. A record of an older text gives way, so it
+/// does not count (issue 566).
 #[cfg(feature = "skills")]
-fn recorded(stores: &SqliteStores) -> Result<Vec<String>, AgentError> {
-    Ok(stores
-        .skill_records()?
-        .into_iter()
-        .filter(|kept| {
-            serde_json::from_str::<littleguy_core::skill_overlap::Record>(&kept.record).is_ok()
-        })
-        .map(|kept| kept.name)
-        .collect())
+fn holds(kept: &littleguy_stores::skill_drafts::KeptRecord, skill: &crate::skills::Skill) -> bool {
+    crate::skill_consolidate::describes(kept, skill)
+        && serde_json::from_str::<littleguy_core::skill_overlap::Record>(&kept.record).is_ok()
 }
 
-/// The name and text digest of each skill that loads from `dir`. A
-/// record describes one text, so `record_skill` names the text it read.
+/// The digest of the text of `skill`. A record describes one text, so
+/// `record_skill` names the text it read.
 #[cfg(feature = "skills")]
-fn kept_texts(dir: Option<&std::path::Path>) -> Vec<(String, String)> {
+fn digest_of(skill: &crate::skills::Skill) -> String {
+    crate::skill_evals::text_digest(&skill.description, &skill.body)
+}
+
+/// The skills that load from `dir`. A folder that does not read has none.
+#[cfg(feature = "skills")]
+fn loaded_skills(dir: Option<&std::path::Path>) -> Vec<crate::skills::Skill> {
     dir.and_then(|dir| crate::skills::load(dir).ok())
-        .map(|shelf| {
-            shelf
-                .skills
-                .into_iter()
-                .map(|skill| {
-                    let text = crate::skill_evals::text_digest(&skill.description, &skill.body);
-                    (skill.name, text)
-                })
-                .collect()
-        })
+        .map(|shelf| shelf.skills)
         .unwrap_or_default()
-}
-
-/// Whether the kept skill `name` has a record that reads.
-#[cfg(feature = "skills")]
-fn has_record(stores: &SqliteStores, name: &str) -> Result<bool, AgentError> {
-    Ok(recorded(stores)?.iter().any(|kept| kept == name))
 }
 
 /// The refusal of a record for `name`, which has one.
@@ -607,7 +591,8 @@ fn kept_record(name: &str) -> String {
 /// `record_skill`: the record of a kept skill that has none (ADR
 /// `skills-consolidate-before-accept`). The consolidation compares kept
 /// skills by their records, so a skill with none never joins a cluster.
-/// A kept record stays: only an accepted draft replaces it.
+/// A kept record stays while the skill keeps its text: only an accepted
+/// draft replaces it. The record of an older text gives way.
 #[cfg(feature = "skills")]
 fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool> {
     let records = Arc::clone(stores);
@@ -635,19 +620,30 @@ fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool>
             async move {
                 let name = text(&input, "name")?.trim();
                 let read = text(&input, "text")?.trim();
-                let kept = kept_texts(shelf.get().as_deref());
-                let Some((_, now)) = kept.iter().find(|(kept, _)| kept == name) else {
+                // Read before the folder, so an accept in between leaves a
+                // newer record that the fill below does not replace.
+                let before = stores
+                    .skill_records()?
+                    .into_iter()
+                    .find(|kept| kept.name == name);
+                let kept = loaded_skills(shelf.get().as_deref());
+                let Some(skill) = kept.iter().find(|kept| kept.name == name) else {
                     return Err(refuse(format!(
                         "`{name}` is not a kept skill. list_plans lists the skills with no \
                          record in `records_due`"
                     )));
                 };
+                let (current, stale) = match &before {
+                    Some(kept) if holds(kept, skill) => (Some(kept), None),
+                    other => (None, other.as_ref()),
+                };
+                let now = digest_of(skill);
                 // The record describes the text that the call read. A text
                 // that changed since then would keep a record of another
                 // one. The refusal gives the new digest: records_due lists a
                 // few skills at a time, so it may leave this one out.
                 if now != read {
-                    if has_record(&stores, name)? {
+                    if current.is_some() {
                         return Err(refuse(kept_record(name)));
                     }
                     return Err(refuse(format!(
@@ -662,20 +658,17 @@ fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool>
                 // A call that a restart runs again finds its own record. A
                 // tool of the record may be gone by then, such as one of a
                 // server that is down, so this check comes first.
-                let same = stores
-                    .skill_records()?
-                    .into_iter()
-                    .any(|kept| kept.name == name && kept.record == encoded);
-                if same {
-                    return Ok(json!({"recorded": name}));
-                }
-                if has_record(&stores, name)? {
+                if let Some(kept) = current {
+                    if kept.record == encoded {
+                        return Ok(json!({"recorded": name}));
+                    }
                     return Err(refuse(kept_record(name)));
                 }
                 if let Some(reason) = shelf.unknown_tool(&record, &[]) {
                     return Err(refuse(reason));
                 }
-                if stores.fill_skill_record(name, &encoded, now_ms())? {
+                let text = (skill.description.as_str(), skill.body.as_str());
+                if stores.fill_skill_record(name, &encoded, text, stale, now_ms())? {
                     return Ok(json!({"recorded": name}));
                 }
                 Err(refuse(kept_record(name)))
@@ -830,11 +823,7 @@ fn rivals(
     stores: &SqliteStores,
     dir: Option<&std::path::Path>,
 ) -> Result<Vec<crate::skill_consolidate::Rival>, AgentError> {
-    let present: Vec<String> = active_skills(dir)
-        .into_iter()
-        .map(|(name, _)| name)
-        .collect();
-    crate::skill_consolidate::rivals(stores, &present)
+    crate::skill_consolidate::rivals(stores, &loaded_skills(dir))
 }
 
 /// The eval cases of `evals`, checked and encoded for the store. A case
@@ -1133,16 +1122,13 @@ fn propose_merge(
     let dir = shelf
         .get()
         .ok_or_else(|| refuse("the agent has no skills folder, so it has nothing to merge"))?;
-    let kept: Vec<(String, Option<String>)> = crate::skills::load(&dir)
+    let kept = crate::skills::load(&dir)
         .map_err(|error| refuse(format!("the skills folder does not read: {error:#}")))?
-        .skills
-        .into_iter()
-        .map(|skill| (skill.name, skill.category))
-        .collect();
+        .skills;
     let standing = crate::skill_merge::standing(stores, &kept, shelf.consolidate())?;
     let context = crate::skill_merge::context(
         stores,
-        kept.into_iter().map(|(name, _)| name).collect(),
+        kept.into_iter().map(|skill| skill.name).collect(),
         standing,
     )?;
     let own: Vec<littleguy_core::skill_gate::EvalCase> =
@@ -1394,15 +1380,10 @@ fn script_sections(_stores: &SqliteStores, body: &str) -> Result<String, AgentEr
 /// that does not read has none: the check is a help, not a gate.
 #[cfg(feature = "skills")]
 fn active_skills(dir: Option<&std::path::Path>) -> Vec<(String, String)> {
-    dir.and_then(|dir| crate::skills::load(dir).ok())
-        .map(|shelf| {
-            shelf
-                .skills
-                .into_iter()
-                .map(|skill| (skill.name, skill.description))
-                .collect()
-        })
-        .unwrap_or_default()
+    loaded_skills(dir)
+        .into_iter()
+        .map(|skill| (skill.name, skill.description))
+        .collect()
 }
 
 /// `wake`: books a wake, or cancels one.

@@ -8767,6 +8767,92 @@ mod tests {
         );
     }
 
+    /// Issue 566: the skills folder is the one source, so an edit of a
+    /// `SKILL.md` ends its record, as an owner add does. That holds for a
+    /// record of an accepted draft and for a derived one.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_edit_in_the_skills_folder_ends_the_record_of_the_old_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        keep_ci_cluster(&mut daemon).await;
+        let file = dir.path().join("skills/fix-ci/SKILL.md");
+        let old = std::fs::read_to_string(&file).unwrap();
+        daemon
+            .handle_request(UID, propose_merge("m-1", "ci-repair"))
+            .await;
+        let merge = waiting_drafts(&mut daemon).await[0].id;
+        let edit = |body: &str| {
+            let text = format!("---\nname: fix-ci\ndescription: Fetch news.\n---\n\n{body}\n");
+            std::fs::write(&file, text).unwrap();
+        };
+        edit("Call web_fetch.");
+        let found = consolidation_of(&mut daemon).await;
+        assert_eq!(found.unrecorded, ["fix-ci"]);
+        assert!(
+            found
+                .clusters
+                .iter()
+                .flat_map(|cluster| &cluster.members)
+                .all(|member| member.name != "fix-ci"),
+            "the edited skill joins no cluster by its old record"
+        );
+        assert!(!has_record(&mut daemon, "fix-ci").await);
+        let accept = Request::AcceptSkill {
+            draft: merge,
+            anyway: true,
+            clear_flags: Vec::new(),
+        };
+        let answer = daemon.handle_request(UID, accept).await;
+        assert!(matches!(answer, Response::Error { .. }), "a stale merge");
+        assert!(file.exists(), "the edited skill is not retired");
+
+        // The old text again has its record again.
+        std::fs::write(&file, old).unwrap();
+        assert!(has_record(&mut daemon, "fix-ci").await);
+
+        // The assistant records the new text, over the stale record.
+        edit("Call web_fetch.");
+        let read = text_of(dir.path(), "fix-ci");
+        assert_eq!(
+            records_due(&mut daemon, "l-1").await,
+            serde_json::json!([{"name": "fix-ci", "text": read}])
+        );
+        let recorded = daemon
+            .handle_request(UID, record_skill("r-1", "fix-ci", &read, "web_fetch"))
+            .await;
+        assert_eq!(reply_text(&recorded), r#"log: {"recorded":"fix-ci"}"#);
+        assert_eq!(records_due(&mut daemon, "l-2").await, serde_json::json!([]));
+        assert!(has_record(&mut daemon, "fix-ci").await);
+
+        // A derived record ends with an edit too.
+        edit("Call web_search.");
+        let read = text_of(dir.path(), "fix-ci");
+        assert_eq!(
+            records_due(&mut daemon, "l-3").await,
+            serde_json::json!([{"name": "fix-ci", "text": read}])
+        );
+        assert!(!has_record(&mut daemon, "fix-ci").await);
+        // The same record may describe the new text too. It is kept for
+        // that text, so the skill is not due again.
+        let same = daemon
+            .handle_request(UID, record_skill("r-2", "fix-ci", &read, "web_fetch"))
+            .await;
+        assert_eq!(reply_text(&same), r#"log: {"recorded":"fix-ci"}"#);
+        assert_eq!(records_due(&mut daemon, "l-4").await, serde_json::json!([]));
+    }
+
+    /// Whether the listing shows a record for the kept skill `name`.
+    #[cfg(feature = "skills")]
+    async fn has_record(daemon: &mut Daemon, name: &str) -> bool {
+        let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
+        else {
+            panic!("no listing");
+        };
+        let skill = skills.iter().find(|skill| skill.name == name).unwrap();
+        skill.record.is_some()
+    }
+
     /// With the consolidation off, no record is read, so none is due.
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]

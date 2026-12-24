@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// The socket of the Sprite API inside a Sprite.
 pub const SOCKET: &str = "/.sprite/api.sock";
@@ -38,8 +39,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Debug)]
 #[must_use = "the Sprite may pause as soon as the hold drops"]
 pub struct Hold {
-    /// Tells the task to end.
-    end: Option<oneshot::Sender<()>>,
+    /// Tells the keeper to end, and waits for it.
+    keeper: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
 }
 
 impl Hold {
@@ -47,17 +48,29 @@ impl Hold {
     /// runtime.
     pub fn start(socket: &Path) -> Self {
         if !socket.exists() {
-            return Self { end: None };
+            return Self { keeper: None };
         }
         let (end, ended) = oneshot::channel();
-        tokio::spawn(keep(socket.to_path_buf(), ended));
-        Self { end: Some(end) }
+        let keeper = tokio::spawn(keep(socket.to_path_buf(), ended));
+        Self {
+            keeper: Some((end, keeper)),
+        }
+    }
+
+    /// Ends the hold and waits until its task is gone. Each build uses one
+    /// task name. So a build that starts before this returns can lose its
+    /// new task to the delete of the old one.
+    pub async fn release(mut self) {
+        if let Some((end, keeper)) = self.keeper.take() {
+            let _ = end.send(());
+            let _ = keeper.await;
+        }
     }
 }
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        if let Some(end) = self.end.take() {
+        if let Some((end, _)) = self.keeper.take() {
             let _ = end.send(());
         }
     }

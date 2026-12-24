@@ -36,14 +36,19 @@ async fn a_hold_puts_the_task_and_deletes_it_at_its_drop() {
     let hold = Hold::start(&socket);
     assert_eq!(wait_for(1).await, ["PUT /v1/tasks/lg-brain-build HTTP/1.1"]);
     drop(hold);
-    assert_eq!(
-        wait_for(2).await[1],
-        "DELETE /v1/tasks/lg-brain-build HTTP/1.1"
-    );
+    let delete = "DELETE /v1/tasks/lg-brain-build HTTP/1.1";
+    assert_eq!(wait_for(2).await[1], delete);
+    // A release ends only after the delete, so the next build cannot lose
+    // its own task to it.
+    let hold = Hold::start(&socket);
+    wait_for(3).await;
+    hold.release().await;
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.get(3).map(String::as_str), Some(delete));
 }
 
 #[tokio::test]
 async fn a_host_with_no_sprite_api_holds_nothing() {
     let hold = Hold::start(Path::new("/no/such/socket"));
-    assert!(hold.end.is_none());
+    assert!(hold.keeper.is_none());
 }

@@ -232,10 +232,11 @@ impl Brain {
         let brain = self.clone();
         tokio::spawn(async move {
             let _building = Building(&brain.0.building);
-            let _hold = Hold::start(&brain.0.socket);
+            let hold = Hold::start(&brain.0.socket);
             if let Err(error) = brain.0.build(request).await {
                 tracing::error!(%error, "the build did not end");
             }
+            hold.release().await;
         });
         true
     }

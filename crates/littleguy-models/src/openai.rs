@@ -38,6 +38,7 @@ use autumn_harvest_agent::{
 };
 use serde_json::{Value, json};
 
+use crate::empty_turn::{NO_ANSWER, is_blank};
 use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
 use crate::prefix::{CacheTtl, system_blocks};
 use crate::price::{UsageKey, usage_key};
@@ -132,6 +133,7 @@ impl std::fmt::Debug for OpenAiModel {
             .field("api_key", &"<redacted>")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("reasoning", &self.reasoning)
             .finish_non_exhaustive()
     }
 }
@@ -483,6 +485,8 @@ pub fn wire_messages(request: &ChatRequest) -> Vec<Value> {
 }
 
 /// One assistant message. A turn with only tool calls has `null` content.
+/// A turn with no text and no call has [`NO_ANSWER`]: a provider behind
+/// OpenRouter can map the request to an API that refuses an empty message.
 fn assistant_message(parts: &[ContentPart]) -> Value {
     let text = text_of(parts);
     let calls: Vec<Value> = parts
@@ -500,11 +504,13 @@ fn assistant_message(parts: &[ContentPart]) -> Value {
             _ => None,
         })
         .collect();
-    let mut message = json!({"role": "assistant", "content": text});
+    let content = match (is_blank(&text), calls.is_empty()) {
+        (false, _) => json!(text),
+        (true, true) => json!(NO_ANSWER),
+        (true, false) => Value::Null,
+    };
+    let mut message = json!({"role": "assistant", "content": content});
     if !calls.is_empty() {
-        if text.is_empty() {
-            message["content"] = Value::Null;
-        }
         message["tool_calls"] = json!(calls);
     }
     message
@@ -1253,6 +1259,16 @@ mod tests {
         assert_eq!(messages[4]["content"], "B");
         assert_eq!(body["tools"][0]["type"], "function");
         assert_eq!(body["tools"][0]["function"]["parameters"]["type"], "object");
+    }
+
+    // Issue #462: a provider behind OpenRouter can map the request to an API
+    // that refuses an empty assistant message.
+    #[test]
+    fn an_empty_answer_goes_back_with_a_note() {
+        for content in [vec![], vec![ContentPart::Text("\n".into())]] {
+            let message = assistant_message(&content);
+            assert_eq!(message, json!({"role": "assistant", "content": NO_ANSWER}));
+        }
     }
 
     #[test]

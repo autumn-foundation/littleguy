@@ -206,3 +206,39 @@ async fn a_heartbeat_that_came_due_while_the_daemon_was_down_still_writes() {
     settle(&mut daemon).await;
     assert_eq!(sent(&fake), [dm("ok: check in")]);
 }
+
+/// News over the limit of one message goes out in parts. The engine tries
+/// a failed delivery again, and that try sends only what is left (issue
+/// #586).
+#[tokio::test(flavor = "multi_thread")]
+async fn long_news_that_fails_in_its_middle_repeats_no_part() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(MemoryModel::default());
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let part = |mark: &str| mark.repeat(1_500);
+    let config = parsed(&beat("discord:555").replace(
+        "check in",
+        &format!("{}\\n{}\\n{}", part("a"), part("b"), part("c")),
+    ));
+    let db = dir.path().join("lg.db");
+    let mut daemon = Box::pin(with_idea(&db, &config, &model, &clock, &fake)).await;
+
+    fake.fail_sends_after(1, 1);
+    clock.set("2026-11-14T13:00:01Z");
+    settle(&mut daemon).await;
+    assert_eq!(sent(&fake).len(), 1, "the second part failed");
+    // The engine waits a few seconds before each retry.
+    for minute in 1..=3 {
+        clock.set(&format!("2026-11-14T13:0{minute}:01Z"));
+        settle(&mut daemon).await;
+    }
+    assert_eq!(
+        sent(&fake),
+        [
+            dm(&format!("ok: {}", part("a"))),
+            dm(&part("b")),
+            dm(&part("c"))
+        ]
+    );
+}

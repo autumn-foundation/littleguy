@@ -1,0 +1,80 @@
+# ADR: The open keeps a full vector index
+
+## Status
+
+Accepted, 2026-12-23. A Bolt performance run measured a restart.
+
+## Context
+
+The memory of `lg serve` searches by meaning through an HNSW index of
+AletheiaDB (ADR 0047). When the store opens, the engine makes that index
+complete by itself: it loads the index files of the directory, and the
+replay of the log puts each later vector into it. When the directory has
+no index files, the temporal vector index makes the index from the nodes.
+
+The plugin setting `auto_vector_index` then runs `rebuild_vector_index`
+on every open. It adds the vector of each node again. The engine takes
+each one as an update: it removes the old entry and inserts a new one.
+An open that recounts (ADR `the-memory-recounts-after-a-replay`) opens the
+store twice, so it pays twice.
+
+`cargo xtask profile daemon --messages 300 --restart` put a number on it.
+The memory held 315 vectors. The start added 945, three for each, and that
+took 404M of its 749M instructions (54%). The cost grows with the memory
+and with the length of a vector: the run used 256 numbers, and a hosted
+embedder gives 1,536 or more. The daemon answers nobody until the store
+is open.
+
+## Decision
+
+`AletheiaStores::open` leaves `auto_vector_index` off and decides itself,
+in two steps.
+
+Before the open, `index::drop_unordered` reads when the last save wrote its
+files. A whole save writes the nodes, then the vectors, then the manifest.
+When the times show another order, a save did not end, and the function
+removes the vector index files.
+
+After the open and its recount, `index::ready` compares the length of the
+index with the number of nodes that have a vector:
+
+- the same number: the index stays as it is;
+- another number, or no index: `rebuild_vector_index` fills it.
+
+Then it turns on the temporal vector index, as the plugin did.
+
+The count finds a vector that is missing. It cannot find one that is old.
+The engine puts a vector into the index in the replay only when it differs
+from the vector of the node. So when a daemon dies after it saved the nodes
+and before it saved the vectors, the replay leaves the old vector in place.
+The order of the files finds that case. A test failed on it before the
+first step existed.
+
+## Alternatives
+
+- **Compare each vector.** The engine gives no read of one vector of the
+  index. A search for each node costs about as much as the fill.
+- **Skip only the fill of the recount.** The index then fills once, not
+  never, and most of the cost of a short open stays.
+- **Change the plugin.** That is the better home. This repository works
+  with the published crates, so it takes the plugin version later.
+
+## Consequences
+
+- A start after a clean stop runs no fill of its own. With the temporal
+  vector index on, the engine still adds each vector once when it restores
+  that index. After 300 messages a start adds 315 vectors, not 945, and
+  takes 445M instructions, not 749M (-40.6%).
+- A start after a crash fills the index as before when a save was cut, or
+  when the daemon saved nodes later than vectors.
+- A lost or cut index still fills. The tests of `aletheia/index_tests.rs`
+  take index files away and swap in old ones.
+- The check reads each node with a vector once. It computes no distance.
+- The index keeps the graph of links that it was saved with. Before, each
+  start linked each vector again. The search is approximate in both cases.
+  Against an exact search over the 315 vectors, the best 20 held 99.92% of
+  the right ones with the kept index and 99.94% with a new fill. Hits with
+  nearly the same score can change places.
+- The memory on a durable fleet fills its index at each open, as before.
+  The fleet opens and restores that directory, so its file times say less.
+- Remove both steps when the open of the plugin skips a full index itself.

@@ -212,6 +212,7 @@ pub fn consolidation(
         over_cap,
         unrecorded,
         merges: Vec::new(),
+        asks: Vec::new(),
     }
 }
 

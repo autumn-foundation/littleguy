@@ -33,6 +33,8 @@ struct State {
     refused: usize,
     released: usize,
     down: bool,
+    /// The sends that still work before the relay goes down.
+    down_after: Option<usize>,
 }
 
 /// A running fake relay.
@@ -115,6 +117,12 @@ impl FakeRelay {
         lock(&self.state).down = down;
     }
 
+    /// Takes the next `good` sends, then fails each send with 503 until
+    /// [`Self::set_down`] says otherwise.
+    pub fn go_down_after(&self, good: usize) {
+        lock(&self.state).down_after = Some(good);
+    }
+
     /// Waits until at least `count` messages went out.
     pub async fn wait_for_sent(&self, count: usize) -> Vec<Relayed> {
         loop {
@@ -157,12 +165,18 @@ impl FakeRelay {
                         .collect()
                 })
                 .unwrap_or_default();
-            lock(&self.state).sent.push(Relayed {
+            let mut state = lock(&self.state);
+            if let Some(good) = state.down_after {
+                state.down_after = good.checked_sub(1).filter(|left| *left > 0);
+                state.down = state.down_after.is_none();
+            }
+            state.sent.push(Relayed {
                 service,
                 channel: body["channel"].as_str().unwrap_or_default().to_owned(),
                 text: body["text"].as_str().unwrap_or_default().to_owned(),
                 buttons,
             });
+            drop(state);
             self.changed.notify_waiters();
             (200, json!({}))
         } else if target.ends_with("/release") {

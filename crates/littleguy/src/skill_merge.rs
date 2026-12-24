@@ -668,6 +668,12 @@ pub fn standing(
                 .push(pending(stores, &rivals, &draft, &merge)?);
         }
     }
+    // The owner closes an ask by its digest, so each open one is in view,
+    // also while the consolidation is off.
+    consolidation.asks = outside::asks(stores)?
+        .iter()
+        .map(outside::open_row)
+        .collect();
     Ok(consolidation)
 }
 

@@ -21,6 +21,8 @@ pub mod chatgpt_plan;
 pub mod claude;
 #[cfg(feature = "openai")]
 pub mod embeddings;
+#[cfg(any(feature = "claude", feature = "openai"))]
+mod empty_turn;
 #[cfg(any(feature = "claude", feature = "openai", feature = "jev"))]
 mod http;
 #[cfg(feature = "jev")]

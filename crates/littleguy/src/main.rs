@@ -183,6 +183,8 @@ mod tools;
 mod trace;
 #[cfg(feature = "masking")]
 mod uncopied;
+#[cfg(feature = "reversibility")]
+mod undo_steps;
 mod unread;
 mod wake;
 #[cfg(feature = "research")]
@@ -314,8 +316,13 @@ enum Command {
     /// Show the reversibility counters of the assistant: each tool call
     /// that ran under `[reversibility] mode = "shadow"`, and what the gate
     /// of `enforce` would have asked or denied (ADR
-    /// `write-reversibility-in-shadow`). It changes nothing.
-    Reversibility,
+    /// `write-reversibility-in-shadow`). With `clear`, trust the class of a
+    /// tool again (ADR `the-owner-undoes-a-step`).
+    Reversibility {
+        /// Without a command, it shows the counters and changes nothing.
+        #[command(subcommand)]
+        command: Option<ReversibilityCommand>,
+    },
     /// Show the diary: what each local day cost, beside the ticks that ran
     /// on their own that day (ADR `the-owner-reads-the-diary`).
     Diary {
@@ -382,6 +389,27 @@ enum Command {
         /// Why, for the assistant.
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Undo an earlier step of the op that waits, and each step after it.
+    /// It needs `[reversibility] mode = "enforce"`. The undo runs before
+    /// the next turn of the assistant, so then approve or deny the request
+    /// (ADR `the-owner-undoes-a-step`).
+    Undo {
+        /// The step, from `lg approvals`: its `round:position` or its call
+        /// id.
+        call: String,
+        /// The request number. Without it, the request that waits.
+        #[arg(long)]
+        request: Option<i64>,
+    },
+    /// Say what happened to an earlier call whose outcome nobody knows. It
+    /// lifts the hold on its tool. Then approve or deny the request (ADR
+    /// `the-owner-undoes-a-step`).
+    Reconcile {
+        /// The request number, from `lg approvals`.
+        id: i64,
+        /// What happened.
+        happened: protocol::Happened,
     },
     /// Print a one-time link that signs a browser in to the web pages.
     Ui,
@@ -543,6 +571,17 @@ fn keys(args: KeysArgs, env: &Env) -> Result<bool> {
     )?;
     out::line(&text)?;
     Ok(true)
+}
+
+/// The `lg reversibility` commands.
+#[derive(Debug, Subcommand)]
+enum ReversibilityCommand {
+    /// Trust the class of `tool` again, after it broke that class (ADR
+    /// `the-owner-undoes-a-step`).
+    Clear {
+        /// The tool, from `lg reversibility`.
+        tool: String,
+    },
 }
 
 /// The `lg refine` commands. Each one needs a `[refine]` section.
@@ -1070,6 +1109,19 @@ enum ReasoningChoice {
     High,
 }
 
+impl From<littleguy_core::ModelReasoning> for ReasoningChoice {
+    fn from(reasoning: littleguy_core::ModelReasoning) -> Self {
+        use littleguy_core::ModelReasoning;
+        match reasoning {
+            ModelReasoning::None => Self::None,
+            ModelReasoning::Minimal => Self::Minimal,
+            ModelReasoning::Low => Self::Low,
+            ModelReasoning::Medium => Self::Medium,
+            ModelReasoning::High => Self::High,
+        }
+    }
+}
+
 #[cfg(feature = "openai")]
 impl From<ReasoningChoice> for littleguy_models::Reasoning {
     fn from(choice: ReasoningChoice) -> Self {
@@ -1181,6 +1233,12 @@ struct ServeArgs {
     #[cfg(feature = "tick-model")]
     #[arg(long, env = "LG_TICK_MODEL_NAME")]
     tick_model_name: Option<String>,
+    /// How hard the model of `--tick-model-name` thinks, with the values
+    /// of `--reasoning`. Defaults to the tick model's own: `--reasoning`
+    /// sets the main model only.
+    #[cfg(feature = "tick-model")]
+    #[arg(long, env = "LG_TICK_REASONING", value_enum)]
+    tick_reasoning: Option<ReasoningChoice>,
     /// The base URL of an OpenAI-compatible server, such as a local one.
     /// Defaults to the provider's own.
     #[arg(long, env = "LG_BASE_URL", value_parser = empty_vars::key_route)]
@@ -1313,10 +1371,7 @@ fn build_bare_model(
     let _ = (&key, db);
     #[cfg(not(feature = "claude"))]
     let _ = db;
-    // Claude takes its thinking another way, and the offline model has none.
-    if args.reasoning.is_some()
-        && !matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter)
-    {
+    if args.reasoning.is_some() && !takes_reasoning(args) {
         anyhow::bail!(
             "reasoning ([model] reasoning, --reasoning or LG_REASONING) works only with provider \
              openai or openrouter"
@@ -1397,6 +1452,12 @@ fn build_bare_model(
     })
 }
 
+/// Whether the provider of `args` takes a reasoning effort. Claude takes
+/// its thinking another way, and the offline model has none.
+const fn takes_reasoning(args: &ServeArgs) -> bool {
+    matches!(args.model, ModelChoice::OpenAi | ModelChoice::OpenRouter)
+}
+
 /// The plan model. With `--base-url`, a relay such as zerg holds the
 /// grant, and `lg` sends it the token in `LG_CHATGPT_PLAN_TOKEN`. Without
 /// one, `lg` uses the session of `lg chatgpt-login` on this host.
@@ -1457,7 +1518,6 @@ fn prefix_ttl(args: &ServeArgs) -> littleguy_models::CacheTtl {
 #[cfg(any(
     feature = "auto-approve",
     feature = "council",
-    feature = "tick-model",
     feature = "skills",
     all(feature = "research", feature = "aletheia")
 ))]
@@ -1473,8 +1533,8 @@ fn build_side_model(
     };
     let side = ServeArgs {
         model_name: Some(name.clone()),
-        // A side model answers one short judgment, so it thinks as its
-        // model does by default.
+        // `--reasoning` fits the main model. A side model answers one
+        // short judgment, so it thinks as its model does by default.
         reasoning: None,
         ..args.clone()
     };
@@ -1521,13 +1581,32 @@ fn build_tick(
     db: &Path,
     key: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Arc<dyn AgentModel>>> {
-    build_side_model(
-        args,
-        args.tick_model_name.as_ref(),
-        "[model] tick_name or --tick-model-name",
-        db,
-        key,
-    )
+    if args.tick_reasoning.is_some() {
+        // An effort that applies to nothing would go by unseen.
+        if args.tick_model_name.is_none() {
+            anyhow::bail!(
+                "tick reasoning ([model] tick_reasoning, --tick-reasoning or \
+                 LG_TICK_REASONING) needs a tick model: set [model] tick_name"
+            );
+        }
+        if !takes_reasoning(args) {
+            anyhow::bail!(
+                "tick reasoning ([model] tick_reasoning, --tick-reasoning or \
+                 LG_TICK_REASONING) works only with provider openai or openrouter"
+            );
+        }
+    }
+    let Some(name) = &args.tick_model_name else {
+        return Ok(None);
+    };
+    let tick = ServeArgs {
+        model_name: Some(name.clone()),
+        reasoning: args.tick_reasoning,
+        ..args.clone()
+    };
+    build_model(&tick, db, key)
+        .map(Some)
+        .context("[model] tick_name or --tick-model-name")
 }
 
 /// The plan of the batch model, when `[model] batch = "unattended"` (ADR
@@ -1554,34 +1633,35 @@ fn build_batch(
     }
     // With a tick model, the batches name it (ADR
     // `a-tick-runs-on-a-cheaper-model`).
-    let tick = tick_name(args);
+    let tick = tick_model(args);
     let main = args
         .model_name
         .as_deref()
         .context("[model] batch needs a model name")?;
-    // The model `name` on OpenRouter. The main model thinks as
-    // `--reasoning` says. A side model thinks as its model does by
-    // default, as `build_side_model` does.
-    let router = |name: &str, main: bool| {
+    // The model `name` on OpenRouter, with its effort. The main model
+    // thinks as `--reasoning` says, and the tick model as
+    // `--tick-reasoning` says. A council model thinks as its model does
+    // by default, as `build_side_model` does.
+    let router = |name: &str, effort: Option<ReasoningChoice>| {
         let mut model =
             OpenAiModel::new(provider, live_key(&key), name).prefix_ttl(prefix_ttl(args));
         if let Some(base_url) = &args.base_url {
             model = model.base_url(base_url);
         }
-        if let Some(effort) = args.reasoning.filter(|_| main) {
+        if let Some(effort) = effort {
             model = model.reasoning(effort.into());
         }
         model
     };
-    let name = tick.unwrap_or(main);
-    let live = router(name, tick.is_none());
+    let (name, effort) = tick.unwrap_or((main, args.reasoning));
+    let live = router(name, effort);
     // The council keeps the main model when no `council_name` names
     // another. The tick model never votes, since it only saves on
     // the unattended work.
     #[cfg(feature = "council")]
     let council = match (args.council_model_name.as_deref(), tick) {
-        (Some(name), _) => Some(router(name, false)),
-        (None, Some(_)) => Some(router(main, true)),
+        (Some(name), _) => Some(router(name, None)),
+        (None, Some(_)) => Some(router(main, args.reasoning)),
         (None, None) => None,
     };
     #[cfg(not(feature = "council"))]
@@ -1598,16 +1678,18 @@ fn build_batch(
     }))
 }
 
-/// The tick model of `args`, when it names one (ADR
+/// The tick model of `args` and its effort, when `args` names one (ADR
 /// `a-tick-runs-on-a-cheaper-model`).
 #[cfg(all(feature = "batch", feature = "tick-model"))]
-fn tick_name(args: &ServeArgs) -> Option<&str> {
-    args.tick_model_name.as_deref()
+fn tick_model(args: &ServeArgs) -> Option<(&str, Option<ReasoningChoice>)> {
+    args.tick_model_name
+        .as_deref()
+        .map(|name| (name, args.tick_reasoning))
 }
 
 /// No tick model: this build has no `tick-model` feature.
 #[cfg(all(feature = "batch", not(feature = "tick-model")))]
-const fn tick_name(_args: &ServeArgs) -> Option<&str> {
+const fn tick_model(_args: &ServeArgs) -> Option<(&str, Option<ReasoningChoice>)> {
     None
 }
 
@@ -2424,7 +2506,7 @@ fn model_label(args: ServeArgs) -> skill_evals::ModelLabel {
 }
 
 fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArgs {
-    use littleguy_core::{ModelCacheTtl, ModelProvider, ModelReasoning};
+    use littleguy_core::{ModelCacheTtl, ModelProvider};
     let mut args = args.clone();
     if let Some(provider) = model.provider {
         args.model = match provider {
@@ -2445,13 +2527,7 @@ fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArg
         });
     }
     if let Some(reasoning) = model.reasoning {
-        args.reasoning = Some(match reasoning {
-            ModelReasoning::None => ReasoningChoice::None,
-            ModelReasoning::Minimal => ReasoningChoice::Minimal,
-            ModelReasoning::Low => ReasoningChoice::Low,
-            ModelReasoning::Medium => ReasoningChoice::Medium,
-            ModelReasoning::High => ReasoningChoice::High,
-        });
+        args.reasoning = Some(reasoning.into());
     }
     #[cfg(feature = "council")]
     if let Some(name) = &model.council_name {
@@ -2464,6 +2540,10 @@ fn with_model(args: &ServeArgs, model: &littleguy_core::ModelConfig) -> ServeArg
     #[cfg(feature = "tick-model")]
     if let Some(name) = &model.tick_name {
         args.tick_model_name = Some(name.clone());
+    }
+    #[cfg(feature = "tick-model")]
+    if let Some(reasoning) = model.tick_reasoning {
+        args.tick_reasoning = Some(reasoning.into());
     }
     args
 }
@@ -3164,7 +3244,10 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
-        Command::Reversibility => ask(&socket, &Request::Reversibility).await,
+        Command::Reversibility { command: None } => ask(&socket, &Request::Reversibility).await,
+        Command::Reversibility {
+            command: Some(ReversibilityCommand::Clear { tool }),
+        } => ask(&socket, &Request::ReversibilityClear { tool }).await,
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
         Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
         Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
@@ -3173,6 +3256,10 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::History { id, find } => ask(&socket, &history_request(id, find)).await,
         Command::Approve { id } => ask(&socket, &Request::Approve { id }).await,
         Command::Deny { id, reason } => ask(&socket, &Request::Deny { id, reason }).await,
+        Command::Undo { call, request } => ask(&socket, &Request::Undo { id: request, call }).await,
+        Command::Reconcile { id, happened } => {
+            ask(&socket, &Request::Reconcile { id, happened }).await
+        }
         Command::Refine(command) => ask(&socket, &command.request()?).await,
         Command::Recall {
             query,
@@ -3543,14 +3630,45 @@ mod tests {
     }
 
     #[test]
-    fn reversibility_takes_no_argument() {
+    fn reversibility_shows_the_counters_or_clears_one_tool() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
         assert!(matches!(
-            Cli::try_parse_from(["lg", "reversibility"])
-                .unwrap()
-                .command,
-            Command::Reversibility
+            command(&["lg", "reversibility"]).unwrap(),
+            Command::Reversibility { command: None }
         ));
-        assert!(Cli::try_parse_from(["lg", "reversibility", "--days", "3"]).is_err());
+        assert!(matches!(
+            command(&["lg", "reversibility", "clear", "note"]).unwrap(),
+            Command::Reversibility {
+                command: Some(ReversibilityCommand::Clear { tool })
+            } if tool == "note"
+        ));
+        assert!(command(&["lg", "reversibility", "clear"]).is_err());
+        assert!(command(&["lg", "reversibility", "--days", "3"]).is_err());
+    }
+
+    #[test]
+    fn undo_takes_a_step_and_reconcile_takes_an_answer() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        assert!(matches!(
+            command(&["lg", "undo", "3:0"]).unwrap(),
+            Command::Undo { call, request: None } if call == "3:0"
+        ));
+        assert!(matches!(
+            command(&["lg", "undo", "n1", "--request", "4"]).unwrap(),
+            Command::Undo { call, request: Some(4) } if call == "n1"
+        ));
+        // The words of the buttons and of the notice are the words here.
+        for happened in [
+            protocol::Happened::Ran,
+            protocol::Happened::NotRun,
+            protocol::Happened::Clear,
+        ] {
+            assert!(matches!(
+                command(&["lg", "reconcile", "4", happened.word()]).unwrap(),
+                Command::Reconcile { id: 4, happened: read } if read == happened
+            ));
+        }
+        assert!(command(&["lg", "reconcile", "4", "maybe"]).is_err());
     }
 
     #[test]
@@ -3914,6 +4032,65 @@ mod tests {
         let error = format!("{:#}", build_tick(&set, db, |_| None).err().unwrap());
         assert!(error.contains("[model] tick_name"), "{error}");
         assert!(error.contains("--tick-model-name"), "{error}");
+    }
+
+    /// The effort that a tick model sends is its own key, never the one of
+    /// the main model (issue #535).
+    #[cfg(all(feature = "tick-model", feature = "openai"))]
+    #[test]
+    fn the_tick_model_thinks_as_tick_reasoning_says() {
+        let key = |_: &str| Some(String::from("k"));
+        let db = Path::new("/d/lg.db");
+        let built = |provider: &str, model: &str| {
+            let args = serve_args(&["lg", "serve", "--model", provider, "--model-name", "v/big"]);
+            let text = format!("owner = \"mark\"\n[model]\n{model}");
+            let config = littleguy_core::Config::parse(&text).unwrap();
+            build_tick(&with_model(&args, &config.model), db, key)
+                .map(|tick| format!("{:?}", tick.unwrap()))
+                .map_err(|error| format!("{error:#}"))
+        };
+        let own = built("openai", "tick_name = \"v/cheap\"\nreasoning = \"high\"").unwrap();
+        assert!(own.contains("reasoning: None"), "{own}");
+        let set = "tick_name = \"v/cheap\"\nreasoning = \"high\"\ntick_reasoning = \"low\"";
+        let low = built("openai", set).unwrap();
+        assert!(low.contains("reasoning: Some(Low)"), "{low}");
+        // An effort that applies to nothing fails, and names its key.
+        let alone = built("openai", "tick_reasoning = \"low\"").unwrap_err();
+        assert!(alone.contains("needs a tick model"), "{alone}");
+        let claude = "tick_name = \"cheap\"\ntick_reasoning = \"low\"";
+        let claude = built("claude", claude).unwrap_err();
+        assert!(claude.contains("[model] tick_reasoning"), "{claude}");
+        assert!(claude.contains("provider openai"), "{claude}");
+    }
+
+    #[cfg(all(feature = "tick-model", feature = "batch"))]
+    #[test]
+    fn the_batches_think_as_the_tick_model_does() {
+        let config =
+            littleguy_core::Config::parse("owner = \"mark\"\n[model]\nbatch = \"unattended\"")
+                .unwrap();
+        let key = |_: &str| Some(String::from("k"));
+        let mut args = serve_args(&[
+            "lg",
+            "serve",
+            "--model",
+            "openrouter",
+            "--model-name",
+            "vendor/big",
+            "--reasoning",
+            "high",
+        ]);
+        let live = |args: &ServeArgs| {
+            format!(
+                "{:?}",
+                build_batch(args, &config, key).unwrap().unwrap().live
+            )
+        };
+        assert!(live(&args).contains("reasoning: Some(High)"));
+        args.tick_model_name = Some(String::from("vendor/cheap"));
+        assert!(live(&args).contains("reasoning: None"));
+        args.tick_reasoning = Some(ReasoningChoice::Low);
+        assert!(live(&args).contains("reasoning: Some(Low)"));
     }
 
     #[cfg(all(feature = "tick-model", feature = "batch"))]

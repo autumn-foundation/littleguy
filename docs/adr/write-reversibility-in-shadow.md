@@ -3,7 +3,7 @@
 ## Status
 
 Proposed, 2026-12-19, by the Nova persona run, for issue #475. It waits
-for Mark.
+for Mark. ADR `the-owner-undoes-a-step` starts `enforce`.
 
 ## Context
 

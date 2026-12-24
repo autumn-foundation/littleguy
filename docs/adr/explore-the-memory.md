@@ -151,7 +151,7 @@ outside text. So they are one family with one effect and one label.
      of the pool, from 0 to 1.
   3. The answer is `core`, the purest, and `outliers`, the least pure of
      the nodes that stand apart. A node stands apart when its distance
-     from the centroid, `1 - purity`, is at least 1.5 times the median
+     from the centroid, `1 - purity`, is at least twice the median
      distance of the pool and at least 0.01 past it. The ratio fits an
      embedder of any spread. The gap keeps near copies together.
   4. So an even pool has no outliers, and neither has a pool under 4

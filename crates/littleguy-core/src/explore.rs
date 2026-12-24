@@ -42,7 +42,7 @@ pub const MIN_SHAPE: usize = 4;
 pub const MIN_GAP: u16 = 10;
 
 /// Whether a row stands apart from its pool: its `distance` from the centre
-/// is at least one and a half times the `median` distance of the pool, and
+/// is at least twice the `median` distance of the pool, and
 /// at least [`MIN_GAP`] past it. Both are in thousandths.
 ///
 /// The ratio needs no scale, so it holds for an embedder that puts each
@@ -51,7 +51,7 @@ pub const MIN_GAP: u16 = 10;
 #[must_use]
 pub const fn far(distance: u16, median: u16) -> bool {
     // mirror-begin far
-    distance as u32 * 2 >= median as u32 * 3 && distance as u32 >= median as u32 + MIN_GAP as u32
+    distance as u32 >= median as u32 * 2 && distance as u32 >= median as u32 + MIN_GAP as u32
     // mirror-end far
 }
 
@@ -214,8 +214,8 @@ mod tests {
         assert!(!far(54, 52));
         assert!(!far(12, 12));
         assert!(far(300, 100));
-        assert!(far(150, 100));
-        assert!(!far(149, 100));
+        assert!(far(200, 100));
+        assert!(!far(199, 100));
         // Near copies: twice the median is still a tiny gap.
         assert!(!far(2, 1));
         assert!(!far(9, 0));

@@ -42,13 +42,13 @@ pub const MIN_GAP: u16 = 10;
 // mirror: crates/littleguy-core/src/explore.rs far
 pub fn far(distance: u16, median: u16) -> (r: bool)
     ensures
-        // Far is one and a half times the median, and the least gap past it.
-        r == (distance * 2 >= median * 3 && distance >= median + MIN_GAP),
+        // Far is twice the median, and the least gap past it.
+        r == (distance >= median * 2 && distance >= median + MIN_GAP),
         // The median row itself is never far.
         r ==> distance > median,
 {
     // mirror-begin far
-    distance as u32 * 2 >= median as u32 * 3 && distance as u32 >= median as u32 + MIN_GAP as u32
+    distance as u32 >= median as u32 * 2 && distance as u32 >= median as u32 + MIN_GAP as u32
     // mirror-end far
 }
 
@@ -57,9 +57,9 @@ pub fn far(distance: u16, median: u16) -> (r: bool)
 pub proof fn lemma_far_is_monotone(distance: u16, farther: u16, median: u16)
     requires
         distance <= farther,
-        distance * 2 >= median * 3 && distance >= median + MIN_GAP,
+        distance >= median * 2 && distance >= median + MIN_GAP,
     ensures
-        farther * 2 >= median * 3 && farther >= median + MIN_GAP,
+        farther >= median * 2 && farther >= median + MIN_GAP,
 {
 }
 

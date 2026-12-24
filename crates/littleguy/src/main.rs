@@ -129,14 +129,6 @@ mod recap;
 mod refine;
 #[cfg(feature = "reflection")]
 mod reflection;
-#[cfg(any(
-    feature = "catalog",
-    feature = "masking",
-    feature = "op-plan",
-    feature = "skill-catalog",
-    feature = "skills",
-    feature = "steady-window"
-))]
 mod request_parts;
 #[cfg(feature = "research")]
 mod research;
@@ -199,6 +191,7 @@ mod warm;
 mod watched;
 mod web;
 mod window;
+mod window_cap;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

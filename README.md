@@ -572,7 +572,9 @@ the nodes that the view asks for, and that goes away when the call ends. A copy 
 view, and past the cap the call is refused whole. The `explore-copy`
 feature holds these views, on by default. `related` and `unlinked` also
 need `entity-graph`, and `explore-history` holds `drift`, whose centres count
-ended facts too, though no ended fact shows as a row.
+ended facts too, though no ended fact shows as a row. Facts from outside text
+never count in `drift` or `related`. The other views show them with
+`"outside": true`.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
 explains the copy and the views that come next,
 [ADR: related through shared entities](docs/adr/related-through-shared-entities.md)
@@ -1375,6 +1377,10 @@ the op, as the first tick of
   or `[council]`, rather than ignore it. The Discord and Slack tokens in
   the environment are not read. A heartbeat, a brief and the nightly
   memory pass act on ticks, so they never run in a task.
+- **The memory.** Before the op, `lg run` links the entities and fills the
+  vectors that wait in the memory, such as after a move from `memory.db`.
+  It waits at most five seconds for that. A longer pass goes on beside the
+  op, and the next run on the same `--db` does the rest.
 - **Retries.** The engine retries a model call that fails with a rate
   limit, an outage or a timeout. `lg run` waits out the backoff and
   drives the op on, so a task does not end on one bad answer.
@@ -2433,8 +2439,8 @@ lg reload
 # from the next message: system. Request #3 waits for you, and its message finishes with the old values
 ```
 
-`user`, `mask_tool_results_over` and `steady_window` reach each next
-model call, also in that message.
+`user`, `window`, `mask_tool_results_over` and `steady_window` reach each
+next model call, also in that message.
 [ADR 0018](docs/adr/0018-reload-the-config.md) explains the design.
 
 ## Who can talk to it

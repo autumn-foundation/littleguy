@@ -3,7 +3,6 @@
 
 use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryStore};
 use littleguy_core::embed::HashingEmbedder;
-use littleguy_stores::aletheia::RecallKind;
 
 use super::*;
 
@@ -229,6 +228,32 @@ fn hit(text: &str, score: f32) -> Recalled {
         grounding: None,
         via: None,
     }
+}
+
+/// Issue 507: each view flags a fact of outside text, as `about` does.
+#[test]
+fn a_row_of_outside_text_says_so_in_every_view() {
+    let reply = thread_reply(&Threaded {
+        seed: Some(hit("clean", 0.9)),
+        inside: vec![hit("garden | has | ivy [outside]", 0.7)],
+        edge: vec![hit("garden | has | ivy [outside] [episodes: e1]", 0.2)],
+        more_inside: 0,
+        more_edge: 0,
+    });
+    assert!(reply["seed"].get("outside").is_none());
+    assert_eq!(reply["inside"][0]["outside"], json!(true));
+    assert_eq!(reply["edge"][0]["outside"], json!(true));
+    let shape = typical_reply(&Shape {
+        core: vec![hit("garden | has | ivy [outside]", 0.7)],
+        outliers: vec![Recalled {
+            kind: RecallKind::Episode,
+            ..hit("a chat that quotes [outside]", 0.2)
+        }],
+        pool: 2,
+    });
+    assert_eq!(shape["core"][0]["outside"], json!(true));
+    // Only a fact carries the tag. The words of an episode are its own.
+    assert!(shape["outliers"][0].get("outside").is_none());
 }
 
 #[test]
@@ -805,6 +830,7 @@ fn a_drift_reply_rounds_each_distance_and_dates_each_bucket() {
         to_ms: NOW,
         pool: 8,
         undated: 1,
+        outside: 3,
         waiting: 2,
         insufficient: false,
         buckets: vec![
@@ -841,6 +867,7 @@ fn a_drift_reply_rounds_each_distance_and_dates_each_bucket() {
         (&reply["pool"], &reply["undated"], &reply["waiting"]),
         (&json!(8), &json!(1), &json!(2))
     );
+    assert_eq!(reply["outside"], json!(3));
     assert_eq!(reply["buckets"][0]["step"], Value::Null);
     assert_eq!(reply["buckets"][1]["step"], json!(0.612));
     assert_eq!(reply["buckets"][1]["left"], json!(4));

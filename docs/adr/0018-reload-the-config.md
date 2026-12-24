@@ -66,10 +66,11 @@ profile again and ends the run, so the next run uses the new profile.
   finishes on the profile that it started with. `reload::profile_changes`
   compares that profile with the config that runs now, so the answer also
   names a change that the watch took before `lg reload`. The answer names
-  `system`, `window`, `max_steps`, `max_request_bytes`, `compaction` and
-  `tools`. `user`, `mask_tool_results_over` and `steady_window` wrap the
-  model, so they reach the op at its next model call. `clock` stamps a
-  message as it arrives (issue #487).
+  `system`, `max_steps`, `max_request_bytes`, `compaction` and `tools`.
+  `user`, `window`, `mask_tool_results_over` and `steady_window` wrap the
+  model, so they reach the op at its next model call (ADR
+  `a-smaller-window-binds-the-next-call`). `clock` stamps a message as it
+  arrives (issue #487).
 
 ```mermaid
 flowchart LR

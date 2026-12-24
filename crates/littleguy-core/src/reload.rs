@@ -140,7 +140,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
 /// order: the ones that the engine reads once per run.
 ///
 /// An op that waits for a decision finishes on the profile of its start.
-/// So a reload can name what that op does not see yet. `user`,
+/// So a reload can name what that op does not see yet. `user`, `window`,
 /// `mask_tool_results_over` and `steady_window` are not here. They wrap
 /// the model, so they reach each next model call, also of that op. `clock`
 /// is not here either. It stamps a message as it arrives, so it is no part
@@ -155,14 +155,7 @@ pub fn profile_changes(read: &Config, now: &Config) -> Vec<&'static str> {
             })*
         };
     }
-    profile!(
-        system,
-        window,
-        max_steps,
-        max_request_bytes,
-        compaction,
-        tools
-    );
+    profile!(system, max_steps, max_request_bytes, compaction, tools);
     changed
 }
 
@@ -351,7 +344,7 @@ mod tests {
         );
         assert_eq!(
             profile_changes(&old, &new),
-            ["system", "window", "max_steps", "compaction", "tools"]
+            ["system", "max_steps", "compaction", "tools"]
         );
     }
 

@@ -462,6 +462,32 @@ mod tests {
         assert!(!strict.clusters[0].mergeable);
     }
 
+    // The draft is nearer to `b-fix` than `a-fix` is, as the draft of a
+    // merge can be. The kept pair stays together.
+    #[test]
+    fn a_draft_never_takes_a_kept_skill_from_its_cluster() {
+        let rivals = [
+            rival("a-fix", true, &["fetch", "grep", "write"]),
+            rival("b-fix", true, &["fetch", "grep", "write", "test"]),
+            rival(
+                "z-draft",
+                false,
+                &["fetch", "grep", "write", "test", "push"],
+            ),
+        ];
+        let config = SkillConsolidateConfig {
+            cluster_at: 700,
+            ..ON
+        };
+        let found = consolidation(&rivals, &[], config);
+        let names: Vec<&str> = found.clusters[0]
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect();
+        assert_eq!(names, ["a-fix", "b-fix"]);
+    }
+
     #[test]
     fn off_lets_every_draft_through() {
         let rivals = [rival("fix-ci", true, &["fetch"])];

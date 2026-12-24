@@ -2275,7 +2275,7 @@
       "description": "The consolidation of the skills (ADR `skills-consolidate-before-accept`).",
       "properties": {
         "cluster_at": {
-          "description": "The overlap, from 0 to 1000, at or above which two skills link\ninto one cluster. It is 450 by default.",
+          "description": "The overlap, from 0 to 1000, that every two skills of one cluster\nhave at least. It is 550 by default.",
           "format": "uint32",
           "maximum": 1000,
           "minimum": 0,

@@ -136,6 +136,36 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     }
 }
 
+/// The profile sections that differ between `read` and `now`, in file
+/// order: the ones that the engine reads once per run.
+///
+/// An op that waits for a decision finishes on the profile of its start.
+/// So a reload can name what that op does not see yet. `user`,
+/// `mask_tool_results_over` and `steady_window` are not here. They wrap
+/// the model, so they reach each next model call, also of that op. `clock`
+/// is not here either. It stamps a message as it arrives, so it is no part
+/// of the profile.
+#[must_use]
+pub fn profile_changes(read: &Config, now: &Config) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    macro_rules! profile {
+        ($($field:ident),*) => {
+            $(if read.$field != now.$field {
+                changed.push(stringify!($field));
+            })*
+        };
+    }
+    profile!(
+        system,
+        window,
+        max_steps,
+        max_request_bytes,
+        compaction,
+        tools
+    );
+    changed
+}
+
 /// Keeps the side model names of `current` in `next`, and names each
 /// changed key in `restart`.
 fn keep_side_models(current: &Config, next: &mut Config, restart: &mut Vec<&'static str>) {
@@ -308,6 +338,21 @@ mod tests {
     fn a_part_of_a_live_section_is_refused() {
         let config = parse("");
         merge(&config, config.clone()).restart_in("memory", "memory.x");
+    }
+
+    #[test]
+    fn the_profile_changes_leave_out_what_wraps_the_model() {
+        let old = parse("");
+        assert_eq!(profile_changes(&old, &old), [] as [&str; 0]);
+        let new = parse(
+            "system = \"new\"\nwindow = 7\nmax_steps = 3\nclock = false\n\
+             steady_window = false\nmask_tool_results_over = 0\n[user]\nabout = \"me\"\n\
+             [compaction]\nenabled = false\n[tools]\nfiles = false\n[runs]\nkeep_days = 3",
+        );
+        assert_eq!(
+            profile_changes(&old, &new),
+            ["system", "window", "max_steps", "compaction", "tools"]
+        );
     }
 
     #[test]

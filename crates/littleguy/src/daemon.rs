@@ -1395,6 +1395,9 @@ pub struct Daemon {
     /// Whether the engine must read the profile of the assistant again
     /// before the next op (ADR 0035).
     reload_due: bool,
+    /// The config of the profile that the engine read last, when a reload
+    /// changed the config after that read.
+    profile_read: Option<Box<Config>>,
     /// The profile reloads that this daemon sent, for their idempotency
     /// keys.
     reloads: u64,
@@ -1691,6 +1694,7 @@ impl Daemon {
             live,
             // A run from before this start holds an old profile.
             reload_due: true,
+            profile_read: None,
             reloads: 0,
             purged_at: None,
             held_expired_at: None,
@@ -2087,7 +2091,9 @@ impl Daemon {
                 self.decide_and_resume(id, crate::approvals::Choice::Deny(reason))
                     .await
             }
-            Request::Reload => self.reload_file().map(|merge| reload::reloaded(&merge)),
+            Request::Reload => self
+                .reload_file()
+                .map(|merge| reload::reloaded(&merge, self.held_sections())),
             Request::UiLink => Ok(self.logins.as_ref().map_or_else(
                 || Response::Error {
                     message: String::from("the web pages do not serve in this daemon"),

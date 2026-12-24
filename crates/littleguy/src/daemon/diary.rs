@@ -304,7 +304,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("lg.db");
         let (_, _, days) = parts(
-            answer(&missing, Some(&stores), "UTC", Some(2), now)
+            answer(RunLog::new(&missing), Some(&stores), "UTC", Some(2), now)
                 .await
                 .unwrap(),
         );
@@ -366,7 +366,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("lg.db");
         let (_, _, days) = parts(
-            answer(&missing, Some(&stores), "UTC", Some(2), now)
+            answer(RunLog::new(&missing), Some(&stores), "UTC", Some(2), now)
                 .await
                 .unwrap(),
         );

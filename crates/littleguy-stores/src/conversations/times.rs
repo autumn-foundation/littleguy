@@ -5,12 +5,11 @@
 //! or its conversation. So this read skips the clears and the snapshots,
 //! and returns the arrival times of the turns of a window.
 
-use std::path::Path;
-
 use autumn_harvest_agent::AgentError;
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
-use super::{Agent, OP_SIGNAL, like, open, read_error};
+use super::{Agent, OP_SIGNAL, like, read_error};
+use crate::runtime_reads::RuntimeFile;
 
 /// The arrival times of the turns of an agent since a moment, oldest
 /// first. The rhythm counts each turn of the window, so the read passes
@@ -48,15 +47,24 @@ pub struct Times {
 /// # Errors
 ///
 /// Returns a `Tool` error when the file cannot be read.
-pub fn since(db: &Path, agent: Agent<'_>, since_ms: i64) -> Result<Times, AgentError> {
-    if !db.exists() {
+pub fn since(
+    db: &(impl RuntimeFile + ?Sized),
+    agent: Agent<'_>,
+    since_ms: i64,
+) -> Result<Times, AgentError> {
+    if !db.path().exists() {
         return Ok(Times {
             at_ms: Vec::new(),
             first_ms: None,
         });
     }
-    let conn = open(db)?;
-    let mut statement = conn.prepare(TIMES).map_err(|e| read_error(&e))?;
+    db.read(read_error, |conn| times(conn, agent, since_ms))
+}
+
+/// The arrival times of the turns of `agent` over `conn`. The connection
+/// keeps each statement for the next read.
+fn times(conn: &Connection, agent: Agent<'_>, since_ms: i64) -> Result<Times, AgentError> {
+    let mut statement = conn.prepare_cached(TIMES).map_err(|e| read_error(&e))?;
     let at_ms = statement
         .query_map(
             params![
@@ -75,7 +83,9 @@ pub fn since(db: &Path, agent: Agent<'_>, since_ms: i64) -> Result<Times, AgentE
     // the transcript leaves no mark of a purge, so the transcript of the
     // oldest run cannot tell one.
     let first_ms = conn
-        .query_row(FIRST, params![agent.workflow, agent.id, OP_SIGNAL], |row| {
+        .prepare_cached(FIRST)
+        .map_err(|e| read_error(&e))?
+        .query_row(params![agent.workflow, agent.id, OP_SIGNAL], |row| {
             row.get(0)
         })
         .map_err(|e| read_error(&e))?;

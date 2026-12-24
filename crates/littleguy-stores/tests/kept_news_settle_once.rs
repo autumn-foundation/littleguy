@@ -65,16 +65,22 @@ fn a_settle_with_the_same_key_and_version_reads_no_row() -> Result<(), Box<dyn s
         panic!("the same key and version run no plan")
     })?;
     assert_eq!(reads(), 1, "the same key and version read no row");
-    // A new thread reads again.
+    // A new thread runs its plan on the rows of the last read, since the
+    // rows stay (`tests/kept_news_read_once.rs`).
     stores.settle_news_keyed(String::from("thread 2"), |_, _, _| NewsPlan::default())?;
-    assert_eq!(reads(), 2, "a new key reads the rows");
-    // A new mark moves the version, so the same thread reads again.
+    assert_eq!(reads(), 1, "a new key with the same rows reads no row");
+    // A new mark moves the version, so the same thread runs its plan again.
     stores.mark_seen(&SeenMark {
         turns: 3,
         tail: vec![3],
     })?;
-    stores.settle_news_keyed(String::from("thread 2"), |_, _, _| NewsPlan::default())?;
-    assert_eq!(reads(), 3, "a new mark reads the rows");
+    let mut ran = false;
+    stores.settle_news_keyed(String::from("thread 2"), |_, _, _| {
+        ran = true;
+        NewsPlan::default()
+    })?;
+    assert!(ran, "a new mark runs the plan");
+    assert_eq!(reads(), 1, "a new mark moves no row");
     // A settle that drops a row moves the version.
     stores.settle_news(None, |_, kept| NewsPlan {
         keep: Vec::new(),
@@ -84,6 +90,6 @@ fn a_settle_with_the_same_key_and_version_reads_no_row() -> Result<(), Box<dyn s
         assert_eq!(kept.len(), 499, "the dropped row is gone");
         NewsPlan::default()
     })?;
-    assert_eq!(reads(), 5, "a dropped row reads the rows");
+    assert_eq!(reads(), 2, "a dropped row reads the rows");
     Ok(())
 }

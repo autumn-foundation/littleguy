@@ -25,7 +25,7 @@ use littleguy_stores::kept_answers::KeptAnswer;
 use littleguy_stores::{ApprovalRecord, Notice, SqliteStores, Verdict};
 use serde_json::Value;
 
-use super::Daemon;
+use super::{Daemon, whose};
 use crate::approvals::{self, Choice, Press, Requester};
 use crate::chats::Chats;
 use crate::protocol::{ApprovalEntry, ConnectNeed, Response};
@@ -34,60 +34,6 @@ use crate::protocol::{ApprovalEntry, ConnectNeed, Response};
 /// The engine sends none for an old history, for a notice over its cap, or
 /// when the delivery fails.
 const UNRECORDED: &str = "the engine sent no notice for this wait";
-
-/// The committed state of the assistant while an op waits on a request. An
-/// op commits its state only when it ends, so this is the state before the
-/// op. It holds no transcript.
-#[derive(Debug, Clone)]
-pub struct BeforeWait(Option<Box<AgentState>>);
-
-impl BeforeWait {
-    /// The mark of `state`, read while the op waits.
-    fn new(state: Option<AgentState>) -> Self {
-        Self(state.map(|mut state| {
-            state.transcript = Vec::new();
-            Box::new(state)
-        }))
-    }
-}
-
-/// The answer of the op that waited, from the `state` after its drive.
-///
-/// A failed op, and an op that has not ended, leave the answer of an
-/// earlier op in the state (issue #576). So the state gives an answer only
-/// when the op after `before` ended, and not each op since then failed: a
-/// tick can run after the op in the same drive. With no `before`, such as
-/// when the wait ended in the first drive after a restart, the state is all
-/// there is.
-fn answer_after(before: Option<&BeforeWait>, state: Option<&AgentState>) -> Response {
-    if let Some(BeforeWait(before)) = before
-        && let Some(state) = state
-    {
-        let before = before.as_deref();
-        if !super::one_shot::ended(before, Some(state)) {
-            return Response::NoAnswer {
-                reason: String::from("the op has not ended yet"),
-            };
-        }
-        let (failures, segments) =
-            before.map_or((0, 0), |before| (before.failures, before.segments));
-        let failed = state.failures.saturating_sub(failures);
-        if failed > 0 && failed >= state.segments.saturating_sub(segments) {
-            return Response::NoAnswer {
-                reason: state
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| String::from("the op failed")),
-            };
-        }
-    }
-    super::answer_of(
-        state.and_then(|state| state.last_stop),
-        state
-            .and_then(|state| state.last_answer.as_deref())
-            .unwrap_or_default(),
-    )
-}
 
 /// The answer to a button press, sent before any slow work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -256,12 +202,12 @@ async fn send_once(
 
 /// Closes `record`, whose wait ended, and sends its answer to a chat
 /// requester. `lg approve` reads the answer of a CLI requester itself.
-/// `state` reads the assistant, `before` is the state before the op, and
-/// `chats` sends the answer.
+/// `state` reads the assistant, `waited` tells which answer belongs to the
+/// request, and `chats` sends the answer.
 async fn finish(
     stores: &SqliteStores,
     record: &ApprovalRecord,
-    before: Option<&BeforeWait>,
+    waited: Option<&whose::Waited>,
     state: impl Future<Output = autumn_harvest_sqlite::SqliteResult<Option<AgentState>>>,
     chats: &Chats,
     now_ms: i64,
@@ -283,9 +229,12 @@ async fn finish(
         tracing::warn!(%error, approval = record.id, "the state of a request did not read");
         None
     });
-    let answer = match answer_after(before, state.as_ref()) {
-        Response::Reply { text, .. } => text,
-        Response::NoAnswer { reason } => {
+    let answer = state
+        .as_ref()
+        .map(|state| whose::of_request(record, waited, state));
+    let answer = match answer {
+        Some(Response::Reply { text, .. }) => text,
+        Some(Response::NoAnswer { reason }) => {
             format!("Request #{} ended without an answer: {reason}.", record.id)
         }
         _ => format!("Request #{} ended without an answer.", record.id),
@@ -533,14 +482,32 @@ impl Daemon {
         for record in stores.unclosed_approvals()? {
             let of_run = record.execution.as_ref().is_none_or(|exec| *exec == run);
             if !(of_run && wait.is_some() && wait == record.signal) {
+                // An op ends its run (ADR 0035). So while the same run waits
+                // again, the op goes on, and it has no answer yet.
+                if of_run && wait.is_some() {
+                    stores.close_approval(record.id)?;
+                    continue;
+                }
+                if let Some(Requester::Chat(service, channel)) =
+                    Requester::decode(record.requester.as_deref())
+                    && !self.may_answer(service, &channel)
+                {
+                    tracing::info!(
+                        approval = record.id,
+                        "the requester lost its access, so it gets no answer"
+                    );
+                    stores.close_approval(record.id)?;
+                    continue;
+                }
                 let state = sqlite::state(&self.rt, self.routing.assistant());
+                let waited = self.waited.clone();
                 let chats = Arc::clone(&self.chats);
                 let now_ms = (self.clock)().as_millisecond();
                 // The state query is a large future, so it lives on the heap.
                 Box::pin(finish(
                     stores,
                     &record,
-                    self.before_wait.as_ref(),
+                    waited.as_ref(),
                     state,
                     &chats,
                     now_ms,
@@ -552,12 +519,12 @@ impl Daemon {
             self.waiting = None;
             return Ok(None);
         };
-        Box::pin(self.mark_wait()).await?;
         if approvals::is_connect_signal(&signal) {
             self.record_connect(stores, &signal, &run)?;
         }
         let requester = requester.map(Requester::encode);
         if let Some(record) = stores.claim_wait(&signal, &run, requester.as_deref())? {
+            self.note_wait(record.id).await;
             return Ok(Some(record));
         }
         // A wait with no notice still needs an answer, and it can only be
@@ -575,18 +542,35 @@ impl Daemon {
         let record = stores
             .claim_wait(&signal, &run, requester.as_deref())?
             .context("the approval record did not save")?;
+        self.note_wait(record.id).await;
         Ok(Some(record))
     }
 
-    /// Notes the state before the op that waits now.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the runtime cannot read the state.
-    async fn mark_wait(&mut self) -> Result<()> {
-        let state = Box::pin(sqlite::state(&self.rt, self.routing.assistant())).await?;
-        self.before_wait = Some(BeforeWait::new(state));
-        Ok(())
+    /// Notes where the assistant stands while its op waits on request `id`,
+    /// once for each request. A state that does not read leaves no note, and
+    /// then the transcript gives the answer.
+    async fn note_wait(&mut self, id: i64) {
+        if self
+            .waited
+            .as_ref()
+            .is_some_and(|waited| waited.approval == id)
+        {
+            return;
+        }
+        let state = sqlite::state(&self.rt, self.routing.assistant());
+        self.waited = match Box::pin(state).await {
+            Ok(state) => Some(whose::Waited {
+                approval: id,
+                before: state
+                    .as_ref()
+                    .filter(|state| state.segments > 0)
+                    .map(whose::Mark::of),
+            }),
+            Err(error) => {
+                tracing::warn!(%error, approval = id, "the state before a request did not read");
+                None
+            }
+        };
     }
 
     /// Records the connect wait on `signal` of the run `run`, unless a
@@ -903,10 +887,8 @@ impl Daemon {
         // and the colleague rule.
         self.know_marks().await?;
         let id = self.routing.assistant().clone();
-        // After a restart, no earlier wait left the mark.
-        Box::pin(self.mark_wait()).await?;
-        if let Some(BeforeWait(Some(state))) = &self.before_wait {
-            self.watch_the_waiting_run(state);
+        if let Some(state) = sqlite::state(&self.rt, &id).await? {
+            self.watch_the_waiting_run(&state);
         }
         let run = self.drive_op(&id).await?;
         // A tick that ran in this drive can bring news. Keep it before an
@@ -936,7 +918,10 @@ impl Daemon {
         if let Some(state) = &state {
             self.keep_research(&state.transcript);
         }
-        Ok(answer_after(self.before_wait.as_ref(), state.as_ref()))
+        Ok(state.map_or_else(
+            || super::answer_of(None, ""),
+            |state| whose::of_request(record, self.waited.as_ref(), &state),
+        ))
     }
 
     /// Notes that a person watches the run that waits, because the owner has
@@ -1061,18 +1046,37 @@ impl Daemon {
         let stores = self.approvals.clone();
         let chats = Arc::clone(&self.chats);
         let now_ms = (self.clock)().as_millisecond();
+        // The reads come before the future, which holds no borrow. Each
+        // answer comes with whether its chat may still get it.
+        let due: Vec<(KeptAnswer, bool)> = stores
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |stores| stores.due_answers(now_ms))
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "the kept answers did not read");
+                Vec::new()
+            })
+            .into_iter()
+            .map(|answer| {
+                let may = Service::from_name(&answer.service)
+                    .is_none_or(|service| self.may_answer(service, &answer.channel));
+                (answer, may)
+            })
+            .collect();
         async move {
             let Some(stores) = stores else {
                 return;
             };
-            let due = match stores.due_answers(now_ms) {
-                Ok(due) => due,
-                Err(error) => {
-                    tracing::error!(%error, "the kept answers did not read");
-                    return;
+            for (answer, may) in due {
+                if !may {
+                    tracing::info!(
+                        approval = answer.approval,
+                        "the requester lost its access, so its kept answer goes"
+                    );
+                    if let Err(error) = stores.drop_answer(answer.approval) {
+                        tracing::error!(%error, "the store failed on a kept answer");
+                    }
+                    continue;
                 }
-            };
-            for answer in due {
                 let Some(service) = Service::from_name(&answer.service) else {
                     tracing::warn!(
                         approval = answer.approval,
@@ -1212,48 +1216,4 @@ pub(super) fn approval_list(
         })
         .collect();
     Ok(Response::Approvals { entries })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A state with `segments` runs, `failures` failures and an answer.
-    fn state(segments: u64, failures: u64) -> AgentState {
-        let mut state = AgentState::default();
-        state.segments = segments;
-        state.failures = failures;
-        state.last_error = (failures > 0).then(|| String::from("refused"));
-        state.last_answer = Some(String::from("an answer"));
-        state
-    }
-
-    fn answer(before: Option<AgentState>, after: &AgentState) -> Option<String> {
-        match answer_after(Some(&BeforeWait::new(before)), Some(after)) {
-            Response::NoAnswer { reason } => Some(reason),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn only_an_op_that_ended_without_a_failure_has_the_answer_of_the_state() {
-        let before = || Some(state(3, 1));
-        assert_eq!(answer(before(), &state(4, 1)), None);
-        assert_eq!(answer(before(), &state(4, 2)).as_deref(), Some("refused"));
-        // The op failed before the engine opened its segment.
-        assert_eq!(answer(before(), &state(3, 2)).as_deref(), Some("refused"));
-        // The op answered, and the tick after it failed.
-        assert_eq!(answer(before(), &state(5, 2)), None);
-        assert_eq!(answer(before(), &state(5, 3)).as_deref(), Some("refused"));
-        // The op waits, such as on the backoff of a model retry.
-        assert!(answer(before(), &state(3, 1)).is_some_and(|why| why.contains("not ended")));
-        // The first op of the assistant.
-        assert_eq!(answer(None, &state(1, 0)), None);
-        assert_eq!(answer(None, &state(1, 1)).as_deref(), Some("refused"));
-        // With no mark, the state is all there is.
-        assert!(matches!(
-            answer_after(None, Some(&state(4, 2))),
-            Response::Reply { .. }
-        ));
-    }
 }

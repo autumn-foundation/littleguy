@@ -4,8 +4,9 @@
 //!
 //! The table gives each new row the id after the last id that it ever gave
 //! (`AUTOINCREMENT`), and no write changes a row. A keyed settle of the
-//! kept news skips its read when the version did not move. The version
-//! proof says that the rows then did not move either.
+//! kept news skips its read when the version did not move. The store also
+//! serves the rows of its last read while their count and their largest id
+//! stay. The version proof says that the rows then did not move either.
 //!
 //! Each function mirrors `littleguy-stores/src/seen.rs`. The bodies
 //! between the mirror markers must match the Rust source token for token.

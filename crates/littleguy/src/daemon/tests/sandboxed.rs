@@ -586,6 +586,85 @@ async fn a_cli_request_decided_in_discord_answers_the_approver() {
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
 }
 
+/// One Discord DM of `author` as the gateway hands it to the daemon, run
+/// as the job that the Discord loop sends.
+#[cfg(feature = "discord")]
+async fn dm_job(daemon: &mut Daemon, id: &str, author: &str, content: &str) -> Option<Outgoing> {
+    let (reply, answer) = oneshot::channel();
+    let message = DmMessage {
+        id: id.to_owned(),
+        channel_id: format!("dm{author}"),
+        author_id: author.to_owned(),
+        content: content.to_owned(),
+    };
+    let job = Job::Chat {
+        service: Service::Discord,
+        message,
+        relayed: false,
+        reply,
+    };
+    run_job(daemon, job).await;
+    answer.await.unwrap().unwrap()
+}
+
+/// A stranger who writes while a request waits for the owner is never
+/// held in memory. The daemon holds only the messages of a sender it
+/// delivers to the assistant. Before, it held every message, so a
+/// stranger grew the queue without bound while the owner was away.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_who_writes_while_a_request_waits_is_never_held() {
+    let fake = FakeDiscord::start().await.unwrap();
+    for pairing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(CountingBackend::default());
+        let mut config = sandbox_config(Some("42"), 3600);
+        config.discord.allowed = vec![discord_sender("42").unwrap()];
+        config.discord.pairing = pairing;
+        let mut daemon = open_sandboxed(&dir.path().join("lg.db"), &config, &backend);
+        daemon
+            .chats
+            .set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+        let waiting = daemon
+            .handle_request(UID, request("c-1", "run echo hi"))
+            .await;
+        assert_eq!(
+            waiting,
+            Response::Waiting {
+                approval: 1,
+                connect: None
+            }
+        );
+
+        // A stranger writes 200 long messages while the request waits.
+        let long = "x".repeat(1_900);
+        let mut answers = Vec::new();
+        for n in 0..200 {
+            answers.push(dm_job(&mut daemon, &format!("99{n:04}"), "99", &long).await);
+        }
+        assert_eq!(
+            daemon.held.len(),
+            0,
+            "a stranger's message never waits in memory (pairing {pairing})"
+        );
+        for answer in answers {
+            if pairing {
+                let answer = answer.expect("a stranger gets a pairing answer at once");
+                assert_eq!(answer.channel_id, "dm99");
+                assert!(answer.text.contains("lg pair"), "{}", answer.text);
+                assert_eq!(answer.track, None, "a pairing answer moves no cursor");
+            } else {
+                assert_eq!(answer, None, "a stranger with no pairing is dropped");
+            }
+        }
+
+        // The owner's own message still waits for the decision.
+        assert_eq!(dm_job(&mut daemon, "4201", "42", "hello").await, None);
+        assert_eq!(daemon.held.len(), 1, "the owner's message waits");
+        assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+    }
+}
+
 /// A daemon with a sandbox, a hand clock and a fake Discord, for the
 /// kept answers of issue #191.
 #[cfg(feature = "discord")]
@@ -746,6 +825,242 @@ async fn a_lost_answer_to_a_chat_requester_goes_out_at_a_later_tick() {
     advance(&clock, 5_000);
     daemon.tick().await.unwrap();
     assert_eq!(sends_of(&fake, "ran: hi"), ["dm43"]);
+    assert_eq!(kept_answers(&daemon), []);
+}
+
+/// The message `text` of the Discord user 43, who is no owner.
+#[cfg(feature = "discord")]
+fn of_43(id: &str, text: &str) -> littleguy_channels::DmMessage {
+    littleguy_channels::DmMessage {
+        id: String::from(id),
+        channel_id: String::from("dm43"),
+        author_id: String::from("43"),
+        content: String::from(text),
+    }
+}
+
+/// The colleague 43 asks for a call that waits. The owner decides it after
+/// the slot of the morning brief. The brief then runs in the drive that
+/// ends the op of 43. It belongs to the owner, so 43 never gets it.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_that_runs_after_a_decision_never_reaches_the_requester() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = HandClock::at("2026-12-15T07:50:00Z");
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(Some("42"), 86_400);
+    config.brief = brief_config("PRIVATE-BRIEF", None).brief;
+    config.discord.allowed = vec![discord_sender("42").unwrap(), discord_sender("43").unwrap()];
+    let hand = clock.clone();
+    let mut daemon =
+        open_sandboxed(&dir.path().join("lg.db"), &config, &backend).with_clock(move || hand.now());
+    daemon
+        .chats
+        .set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+    // The first tick arms the brief.
+    daemon.tick().await.unwrap();
+    daemon
+        .chat(Service::Discord, &of_43("7001", "run echo hi"))
+        .await
+        .unwrap();
+
+    clock.set("2026-12-15T08:05:00Z");
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    for _ in 0..3 {
+        daemon.tick().await.unwrap();
+    }
+    // The brief ran, and it stays in the web chat.
+    let history = daemon.handle_request(UID, Request::History).await;
+    assert!(format!("{history:?}").contains("ok: PRIVATE-BRIEF"));
+    let to_43: Vec<String> = fake
+        .sent()
+        .into_iter()
+        .filter(|sent| sent.channel_id == "dm43")
+        .map(|sent| sent.content)
+        .collect();
+    assert_eq!(to_43, ["ran: hi"]);
+}
+
+/// The owner takes the pairing of 43 away while a call of 43 waits. The
+/// answer comes after that, so it does not go to 43.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unpaired_requester_gets_no_answer_of_a_call_that_waited() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, backend, clock) = kept_rig(dir.path(), &fake, &["42"]);
+    let stranger = daemon
+        .chat(Service::Discord, &of_43("7000", "hello"))
+        .await
+        .unwrap()
+        .unwrap();
+    let code = code_in(&stranger.text);
+    daemon.handle_request(UID, Request::Pair { code }).await;
+    daemon
+        .chat(Service::Discord, &of_43("7001", "run echo hi"))
+        .await
+        .unwrap();
+    let unpaired = daemon
+        .handle_request(
+            UID,
+            Request::Unpair {
+                sender: String::from("discord:43"),
+            },
+        )
+        .await;
+    assert_eq!(unpaired, Response::Unpaired { removed: true });
+
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    advance(&clock, 600_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 1, "the op ended");
+    assert_eq!(sends_of(&fake, "ran: hi"), Vec::<String>::new());
+    assert_eq!(kept_answers(&daemon), []);
+}
+
+/// A model that calls `run_code` two times for `twice`, then says `done`.
+/// It answers any other text with `ok: <text>`.
+#[cfg(feature = "discord")]
+#[derive(Debug)]
+struct Twice;
+
+#[cfg(feature = "discord")]
+impl AgentModel for Twice {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+    > {
+        use autumn_harvest_agent::{ChatRole, ContentPart, StopReason};
+        let messages = littleguy_core::op_plan::without_blocks(&request.messages);
+        let start = messages
+            .iter()
+            .rposition(|message| message.role == ChatRole::User)
+            .unwrap_or_default();
+        let user = MemoryModel::text(&messages[start]);
+        let calls = messages[start..]
+            .iter()
+            .filter(|message| message.role == ChatRole::Assistant)
+            .count();
+        let (content, stop_reason) = if user == "twice" && calls < 2 {
+            let call = ContentPart::ToolCall {
+                id: format!("twice-{calls}"),
+                name: String::from(crate::sandbox::TOOL),
+                arguments: serde_json::json!({"runtime": "sh", "code": "echo hi"}),
+            };
+            (call, StopReason::ToolUse)
+        } else if user == "twice" {
+            (ContentPart::Text(String::from("done")), StopReason::EndTurn)
+        } else {
+            (
+                ContentPart::Text(format!("ok: {user}")),
+                StopReason::EndTurn,
+            )
+        };
+        Box::pin(std::future::ready(Ok(autumn_harvest_agent::ChatResponse {
+            content: vec![content],
+            stop_reason,
+            usage: autumn_harvest_agent::TokenUsage::new(1, 1),
+        })))
+    }
+}
+
+/// The op of 43 waits two times. Between the two decisions it has no answer
+/// yet, and the newest answer is the answer to the owner.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_wait_of_an_op_sends_the_requester_no_older_answer() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(Some("42"), 3600);
+    config.discord.allowed = vec![discord_sender("42").unwrap(), discord_sender("43").unwrap()];
+    let runtime = crate::sandbox::runtime_on(
+        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        config.sandbox.as_ref().unwrap(),
+    )
+    .unwrap();
+    let extras = Extras {
+        sandbox: Some(runtime),
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(Twice),
+        UID,
+        true,
+        extras,
+    )
+    .unwrap();
+    daemon
+        .chats
+        .set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+    daemon
+        .handle_request(UID, request("o-1", "PRIVATE-SENTINEL"))
+        .await;
+    daemon
+        .chat(Service::Discord, &of_43("7001", "twice"))
+        .await
+        .unwrap();
+    let approver = discord_sender("42").unwrap();
+    for press in ["lg:approve:1", "lg:approve:2"] {
+        let (_, record) = daemon.press(&approver, press);
+        daemon
+            .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+            .await;
+    }
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
+    let to_43: Vec<String> = fake
+        .sent()
+        .into_iter()
+        .filter(|sent| sent.channel_id == "dm43")
+        .map(|sent| sent.content)
+        .collect();
+    assert_eq!(to_43, ["done"]);
+}
+
+/// A sender leaves `allowed` while the daemon is down, with an answer that
+/// did not go out yet. The answer goes with the access.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_answer_goes_with_the_access_of_its_requester() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, backend, clock) = kept_rig(dir.path(), &fake, &["42", "43"]);
+    daemon
+        .chat(Service::Discord, &of_43("7001", "run echo hi"))
+        .await
+        .unwrap();
+    // The text that tells 43 to wait went out, so the store knows the chat.
+    daemon
+        .delivered(&discord_sender("43").unwrap(), "dm43", "7001")
+        .unwrap();
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    fake.fail_sends(1_000);
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    assert_eq!(kept_answers(&daemon).len(), 1);
+    drop(daemon);
+
+    fake.fail_sends(0);
+    let mut daemon = reopen_kept(dir.path(), &fake, &["42"], &backend, &clock);
+    advance(&clock, 600_000);
+    daemon.tick().await.unwrap();
+    assert_eq!(sends_of(&fake, "ran: hi"), Vec::<String>::new());
     assert_eq!(kept_answers(&daemon), []);
 }
 
@@ -2330,6 +2645,154 @@ async fn a_code_call_waits_the_same_in_shadow_as_off() {
     assert_eq!(seen[0].1, seen[1].1);
     assert_eq!((seen[0].2, seen[1].2), (1, 1));
     assert_eq!((seen[0].3, seen[1].3), (false, true));
+}
+
+/// A model that calls `run_code` for each message with `run`, and keeps the
+/// system texts of each call.
+#[derive(Debug, Default)]
+struct SystemRecorder {
+    systems: std::sync::Mutex<Vec<String>>,
+}
+
+impl SystemRecorder {
+    fn last(&self) -> String {
+        self.systems.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+impl AgentModel for SystemRecorder {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+    > {
+        use autumn_harvest_agent::{ChatRole, ContentPart, StopReason};
+        let systems: String = request
+            .messages
+            .iter()
+            .filter(|message| message.role == ChatRole::System)
+            .flat_map(|message| &message.content)
+            .filter_map(|part| match part {
+                ContentPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.systems.lock().unwrap().push(systems);
+        let runs = request.messages.last().is_some_and(|message| {
+            message.role == ChatRole::User
+                && message
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, ContentPart::Text(text) if text.contains("run")))
+        });
+        let (part, stop_reason) = if runs {
+            let call = ContentPart::ToolCall {
+                id: String::from("call-1"),
+                name: String::from("run_code"),
+                arguments: serde_json::json!({ "runtime": "sh", "code": "echo hi" }),
+            };
+            (call, StopReason::ToolUse)
+        } else {
+            (ContentPart::Text(String::from("ok")), StopReason::EndTurn)
+        };
+        Box::pin(std::future::ready(Ok(autumn_harvest_agent::ChatResponse {
+            content: vec![part],
+            stop_reason,
+            usage: autumn_harvest_agent::TokenUsage::new(1, 1),
+        })))
+    }
+}
+
+/// Issue 487: an op that waits for a decision finishes on its old profile.
+/// `lg reload` names the sections that the op does not see, also when the
+/// file watch took the change first. `user` wraps the model, so the op sees
+/// it, and the reload does not name it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_in_a_wait_names_what_the_waiting_message_does_not_see() {
+    use crate::protocol::HeldSections;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let write = |system: &str, about: &str| {
+        let text = format!(
+            "owner = \"mark\"\nsystem = \"{system}\"\n[user]\nabout = \"{about}\"\n\
+             [tools]\nfiles = false\n[sandbox]\nbackend = \"process\"\napprove = \"always\"\n"
+        );
+        std::fs::write(&file, text).unwrap();
+    };
+    write("The old voice.", "The old owner.");
+    let config = Config::load(&file).unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let runtime = crate::sandbox::runtime_on(backend, config.sandbox.as_ref().unwrap()).unwrap();
+    let model = Arc::new(SystemRecorder::default());
+    let extras = Extras {
+        sandbox: Some(runtime),
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+        extras,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    let waiting = daemon.handle_request(UID, request("s-1", "run it")).await;
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 1,
+            connect: None,
+        }
+    );
+
+    let answer = |applied: &[&str], held: Option<&[&str]>| Response::Reloaded {
+        applied: applied.iter().map(ToString::to_string).collect(),
+        restart: Vec::new(),
+        notes: Vec::new(),
+        held: held.map(|sections| HeldSections {
+            approval: 1,
+            sections: sections.iter().map(ToString::to_string).collect(),
+        }),
+    };
+    write("The new voice.", "The new owner.");
+    assert_eq!(
+        daemon.handle_request(UID, Request::Reload).await,
+        answer(&["system", "user"], Some(&["system"]))
+    );
+    // The second reload changes nothing, and the op still waits.
+    assert_eq!(
+        daemon.handle_request(UID, Request::Reload).await,
+        answer(&[], Some(&["system"]))
+    );
+    // Back at the config that the op runs on, no section waits.
+    write("The old voice.", "The new owner.");
+    assert_eq!(
+        daemon.handle_request(UID, Request::Reload).await,
+        answer(&["system"], None)
+    );
+    write("The new voice.", "The new owner.");
+    daemon.handle_request(UID, Request::Reload).await;
+
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    let last = model.last();
+    assert!(last.contains("The old voice."), "{last}");
+    assert!(last.contains("The new owner."), "{last}");
+
+    daemon.handle_request(UID, request("s-2", "hello")).await;
+    let last = model.last();
+    assert!(last.contains("The new voice."), "{last}");
+
+    // With no wait, the answer names no held section.
+    write("The third voice.", "The new owner.");
+    assert_eq!(
+        daemon.handle_request(UID, Request::Reload).await,
+        answer(&["system"], None)
+    );
 }
 
 /// A [`MemoryModel`] whose provider refuses each call after a tool result,

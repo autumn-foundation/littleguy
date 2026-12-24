@@ -91,6 +91,28 @@ fn a_tidy_may_use_a_name_of_the_text_and_a_strict_word_of_the_answer() {
     assert!(tidied(TEXT, "don't chat", &edit("Be brief.", quoted)).is_ok());
 }
 
+/// The mark before a hidden file, a flag or a variable is a part of its
+/// name.
+#[test]
+fn a_tidy_holds_the_mark_before_a_name() {
+    for name in [".env", "--force", "-f", "$home"] {
+        let with = format!("Use `{name}`.");
+        let edit = edit("Be brief.", &with);
+        assert_eq!(
+            tidied(TEXT, "use few words", &edit),
+            Err(Refusal::Brings(name.to_owned()))
+        );
+        let answer = format!("use ({name})");
+        assert!(tidied(TEXT, &answer, &edit).is_ok(), "{name}");
+        assert_eq!(
+            tidied(TEXT, &answer, &self::edit("Be brief.", "Use it.")),
+            Err(Refusal::Drops(name.to_owned()))
+        );
+    }
+    // Dots of an ellipsis are no name.
+    assert!(tidied(TEXT, "be kind", &edit("Be brief.", "Be ...kind.")).is_ok());
+}
+
 proptest! {
     /// Whatever the model says, an edit that passes changes one passage,
     /// stays in its length and brings no number.

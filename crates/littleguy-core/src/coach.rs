@@ -164,20 +164,38 @@ fn words(text: &str) -> usize {
 fn tokens(text: &str) -> Vec<String> {
     quote::fold(text)
         .split_whitespace()
-        .map(|word| {
-            word.trim_matches(|c: char| !(c.is_alphanumeric() || matches!(c, '/' | '@' | '#')))
-                .trim_end_matches('/')
-                .to_owned()
-        })
+        .map(bare)
         .filter(|word| !word.is_empty())
+        .map(str::to_owned)
         .collect()
 }
 
-/// Whether `token` is a number, a link, a path, or a name of code or of a
-/// tool. A word that is none of them may change.
+/// `word` without the punctuation around it. The mark that starts a hidden
+/// file, a flag or a variable stays: `.env` is not `env`.
+fn bare(word: &str) -> &str {
+    let edge = |c: char| !(c.is_alphanumeric() || matches!(c, '/' | '@' | '#'));
+    let core = word.trim_start_matches(edge);
+    if core.is_empty() {
+        return core;
+    }
+    let before = word.strip_suffix(core).unwrap_or_default();
+    let mark = if before.ends_with("--") {
+        2
+    } else {
+        usize::from(before.ends_with(['.', '-', '$']) && !before.ends_with(".."))
+    };
+    word.get(before.len() - mark..)
+        .unwrap_or(core)
+        .trim_end_matches(edge)
+        .trim_end_matches('/')
+}
+
+/// Whether `token` is a number, a link, a path, a flag, or a name of code or
+/// of a tool. A word that is none of them may change.
 fn is_literal(token: &str) -> bool {
     let inner_capital = token.chars().skip(1).any(char::is_uppercase);
     inner_capital
+        || token.starts_with(['-', '$'])
         || token.chars().any(char::is_numeric)
         || token.contains(['_', '/', '@', '#', '.', ':', '=', '\\', '(', '{', '['])
 }

@@ -36,11 +36,11 @@ changes this agent.
   when:
   - the text does not hold the passage exactly once,
   - it has more words than the passage and the answer together,
-  - it brings a number, a link, a path or a code name that neither the text
+  - it brings a number, a link, a path, a flag or a code name that neither the text
     nor the answer holds,
   - it brings a strict word, such as "never" or "must", that neither the
     passage nor the answer holds,
-  - it drops a number, a link or a code name of the answer.
+  - it drops a number, a link, a path, a flag or a code name of the answer.
 
   A refused edit gets one more try with the reason. After that the answer
   is no edit, with the reason. zerg shows the edit as a diff, and the owner

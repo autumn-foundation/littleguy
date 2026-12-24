@@ -67,6 +67,27 @@ async fn the_file_tools_refuse_bad_paths_and_missing_files() {
         .await
         .unwrap_err();
     assert!(missing.to_string().contains("no file at `nope.md`"));
+    // A path of the machine, as a clone that the model made (Mark,
+    // 2026-12-24): the answer says why it is not there and what to do.
+    for path in [
+        "~/src/app/Cargo.toml",
+        "/home/mark/app/Cargo.toml",
+        "app/Cargo.toml",
+    ] {
+        let error = tool("read_file")
+            .execute(json!({"path": path}), &call)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(path), "{error}");
+        assert!(error.contains("not a folder of the machine"), "{error}");
+        assert!(error.contains("run_code"), "{error}");
+    }
+    for name in ["read_file", "list_files"] {
+        let tool = tool(name);
+        let text = tool.description();
+        assert!(text.contains("on the disk of the machine"), "{text}");
+    }
     let binary = tool("read_file")
         .execute(json!({"path": "blob.bin"}), &call)
         .await

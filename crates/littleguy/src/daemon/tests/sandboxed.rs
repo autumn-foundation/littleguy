@@ -2331,3 +2331,151 @@ async fn a_code_call_waits_the_same_in_shadow_as_off() {
     assert_eq!((seen[0].2, seen[1].2), (1, 1));
     assert_eq!((seen[0].3, seen[1].3), (false, true));
 }
+
+/// A model that calls `run_code` for each message with `run`, and keeps the
+/// system texts of each call.
+#[derive(Debug, Default)]
+struct SystemRecorder {
+    systems: std::sync::Mutex<Vec<String>>,
+}
+
+impl SystemRecorder {
+    fn last(&self) -> String {
+        self.systems.lock().unwrap().last().unwrap().clone()
+    }
+}
+
+impl AgentModel for SystemRecorder {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+    > {
+        use autumn_harvest_agent::{ChatRole, ContentPart, StopReason};
+        let systems: String = request
+            .messages
+            .iter()
+            .filter(|message| message.role == ChatRole::System)
+            .flat_map(|message| &message.content)
+            .filter_map(|part| match part {
+                ContentPart::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.systems.lock().unwrap().push(systems);
+        let runs = request.messages.last().is_some_and(|message| {
+            message.role == ChatRole::User
+                && message
+                    .content
+                    .iter()
+                    .any(|part| matches!(part, ContentPart::Text(text) if text.contains("run")))
+        });
+        let (part, stop_reason) = if runs {
+            let call = ContentPart::ToolCall {
+                id: String::from("call-1"),
+                name: String::from("run_code"),
+                arguments: serde_json::json!({ "runtime": "sh", "code": "echo hi" }),
+            };
+            (call, StopReason::ToolUse)
+        } else {
+            (ContentPart::Text(String::from("ok")), StopReason::EndTurn)
+        };
+        Box::pin(std::future::ready(Ok(autumn_harvest_agent::ChatResponse {
+            content: vec![part],
+            stop_reason,
+            usage: autumn_harvest_agent::TokenUsage::new(1, 1),
+        })))
+    }
+}
+
+/// Issue 487: an op that waits for a decision finishes on its old profile.
+/// `lg reload` names the sections that the op does not see, also when the
+/// file watch took the change first. `user` wraps the model, so the op sees
+/// it, and the reload does not name it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_in_a_wait_names_what_the_waiting_message_does_not_see() {
+    use crate::protocol::HeldSections;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let write = |system: &str, about: &str| {
+        let text = format!(
+            "owner = \"mark\"\nsystem = \"{system}\"\n[user]\nabout = \"{about}\"\n\
+             [tools]\nfiles = false\n[sandbox]\nbackend = \"process\"\napprove = \"always\"\n"
+        );
+        std::fs::write(&file, text).unwrap();
+    };
+    write("The old voice.", "The old owner.");
+    let config = Config::load(&file).unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let runtime = crate::sandbox::runtime_on(backend, config.sandbox.as_ref().unwrap()).unwrap();
+    let model = Arc::new(SystemRecorder::default());
+    let extras = Extras {
+        sandbox: Some(runtime),
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+        extras,
+    )
+    .unwrap()
+    .with_config_file(file.clone(), None);
+    let waiting = daemon.handle_request(UID, request("s-1", "run it")).await;
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 1,
+            connect: None,
+        }
+    );
+
+    let answer = |applied: &[&str], held: Option<&[&str]>| Response::Reloaded {
+        applied: applied.iter().map(ToString::to_string).collect(),
+        restart: Vec::new(),
+        notes: Vec::new(),
+        held: held.map(|sections| HeldSections {
+            approval: 1,
+            sections: sections.iter().map(ToString::to_string).collect(),
+        }),
+    };
+    write("The new voice.", "The new owner.");
+    assert_eq!(
+        daemon.handle_request(UID, Request::Reload).await,
+        answer(&["system", "user"], Some(&["system"]))
+    );
+    // The second reload changes nothing, and the op still waits.
+    assert_eq!(
+        daemon.handle_request(UID, Request::Reload).await,
+        answer(&[], Some(&["system"]))
+    );
+    // Back at the config that the op runs on, no section waits.
+    write("The old voice.", "The new owner.");
+    assert_eq!(
+        daemon.handle_request(UID, Request::Reload).await,
+        answer(&["system"], None)
+    );
+    write("The new voice.", "The new owner.");
+    daemon.handle_request(UID, Request::Reload).await;
+
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    let last = model.last();
+    assert!(last.contains("The old voice."), "{last}");
+    assert!(last.contains("The new owner."), "{last}");
+
+    daemon.handle_request(UID, request("s-2", "hello")).await;
+    let last = model.last();
+    assert!(last.contains("The new voice."), "{last}");
+
+    // With no wait, the answer names no held section.
+    write("The third voice.", "The new owner.");
+    assert_eq!(
+        daemon.handle_request(UID, Request::Reload).await,
+        answer(&["system"], None)
+    );
+}

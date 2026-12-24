@@ -100,6 +100,7 @@ async fn a_reload_applies_the_system_prompt_to_the_next_chat() {
             applied: vec![String::from("system")],
             restart: vec![String::from("ui")],
             notes: Vec::new(),
+            held: None,
         }
     );
     assert!(daemon.config().system.contains("the new prompt"));
@@ -117,6 +118,7 @@ async fn a_reload_applies_the_system_prompt_to_the_next_chat() {
             applied: Vec::new(),
             restart: vec![String::from("ui")],
             notes: Vec::new(),
+            held: None,
         }
     );
 }
@@ -287,6 +289,7 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
         applied: Vec::new(),
         restart: Vec::new(),
         notes: Vec::new(),
+        held: None,
     };
     assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
 
@@ -298,6 +301,7 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
             applied: Vec::new(),
             restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
             notes: Vec::new(),
+            held: None,
         }
     );
     assert_eq!(daemon.config(), &config);
@@ -315,6 +319,7 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
             applied: vec![String::from("approvals")],
             restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
             notes: Vec::new(),
+            held: None,
         }
     );
     assert_eq!(daemon.config().approvals.timeout_secs, 120);
@@ -389,6 +394,7 @@ async fn a_file_without_owner_reloads_with_the_default_owner() {
             applied: vec![String::from("system")],
             restart: Vec::new(),
             notes: Vec::new(),
+            held: None,
         }
     );
     assert_eq!(daemon.config().owner.as_str(), "snag");
@@ -575,13 +581,14 @@ async fn a_reload_turns_the_catalog_off_and_on() {
 fn the_answer_names_each_section() {
     let current = Config::parse("owner = \"mark\"").unwrap();
     let next = Config::parse("owner = \"mark\"\nwindow = 9\n[hooks]").unwrap();
-    let answer = reloaded(&merge(&current, next));
+    let answer = reloaded(&merge(&current, next), None);
     assert_eq!(
         answer,
         Response::Reloaded {
             applied: vec![String::from("window")],
             restart: vec![String::from("hooks")],
             notes: Vec::new(),
+            held: None,
         }
     );
 }
@@ -833,6 +840,7 @@ async fn the_owner_profile_reaches_the_model_and_a_reload_changes_it() {
             applied: vec![String::from("user")],
             restart: Vec::new(),
             notes: Vec::new(),
+            held: None,
         }
     );
     daemon.handle_request(UID, chat("m2")).await;

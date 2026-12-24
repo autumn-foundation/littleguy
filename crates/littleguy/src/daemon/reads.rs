@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, WorkspaceMount};
 use littleguy_core::Config;
 use littleguy_stores::SqliteStores;
+use littleguy_stores::runtime_reads::{RuntimeFile as _, RuntimeReads};
 use littleguy_stores::runtime_state::{EntityState, StateReader};
 
 use crate::protocol::{Request, Response, WorkspaceEntry};
@@ -49,7 +50,8 @@ pub struct View {
     pub(super) db: PathBuf,
     /// The runtime database, for the state of the assistant and its past
     /// conversations.
-    pub(super) runtime: PathBuf,
+    /// The daemon keeps its connection and closes it.
+    pub(super) runtime: Arc<RuntimeReads>,
     /// The reader of the state of the assistant, which the daemon keeps.
     pub(super) state_reader: Arc<StateReader>,
     pub(super) assistant: AgentId,
@@ -253,7 +255,7 @@ impl View {
     #[cfg(feature = "diary")]
     async fn diary(&self, days: Option<u32>) -> Result<Response> {
         super::diary::answer(
-            &self.runtime,
+            littleguy_stores::runlog::RunLog::over(Arc::clone(&self.runtime)),
             self.stores.as_deref(),
             &self.config.memory.timezone,
             days,
@@ -406,7 +408,7 @@ impl View {
         record: &littleguy_stores::ApprovalRecord,
     ) -> crate::approvals::Extras {
         super::reversibility::extras(&self.config, stores, record, |exec| {
-            let reader = autumn_harvest_sqlite::SqliteReader::open(&self.runtime)?;
+            let reader = autumn_harvest_sqlite::SqliteReader::open(self.runtime.path())?;
             Ok(reader.load_history(exec)?)
         })
     }
@@ -770,7 +772,7 @@ impl View {
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
     fn state(&self) -> Option<Result<Option<AgentState>>> {
-        match committed_state(&self.state_reader, &self.runtime, &self.assistant) {
+        match committed_state(&self.state_reader, self.runtime.path(), &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
             Ok(Committed::State(state)) => Some(Ok(Some(*state))),
             Ok(Committed::Unknown) => None,
@@ -923,12 +925,12 @@ const SPEND_LAG_MS: i64 = 60_000;
 /// the calls of an old run, so an older window says that it is partial.
 #[cfg(feature = "self-debug")]
 async fn spend(
-    runtime: &std::path::Path,
+    runtime: &Arc<RuntimeReads>,
     stores: Option<&littleguy_stores::SqliteStores>,
     since_ms: i64,
     keep_days: u32,
 ) -> Result<Response> {
-    let log = littleguy_stores::runlog::RunLog::new(runtime);
+    let log = littleguy_stores::runlog::RunLog::over(Arc::clone(runtime));
     let (rows, first_ms) = tokio::task::spawn_blocking(move || {
         Ok::<_, autumn_harvest_agent::AgentError>((log.usage(since_ms)?, log.first_call_ms()?))
     })
@@ -991,7 +993,7 @@ fn trial_spend(
     reason = "the run log build awaits a blocking read, and the caller awaits both"
 )]
 async fn spend(
-    _runtime: &std::path::Path,
+    _runtime: &Arc<RuntimeReads>,
     _stores: Option<&littleguy_stores::SqliteStores>,
     _since_ms: i64,
     _keep_days: u32,

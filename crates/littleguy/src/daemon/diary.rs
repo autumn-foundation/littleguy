@@ -32,7 +32,7 @@ use crate::protocol::Response;
 ///
 /// Returns an error when the ledger or the tick log cannot be read.
 pub(super) async fn answer(
-    runtime: &std::path::Path,
+    log: RunLog,
     stores: Option<&SqliteStores>,
     zone: &str,
     days: Option<u32>,
@@ -43,8 +43,7 @@ pub(super) async fn answer(
     let zone = tz.iana_name().unwrap_or("UTC").to_owned();
     let mut days = calendar(&now.to_zoned_datetime(tz), count)?;
     let since_ms = days.last().map_or(0, |day| day.start_ms);
-    let slots = if runtime.exists() {
-        let log = RunLog::new(runtime);
+    let slots = if log.exists() {
         tokio::task::spawn_blocking(move || log.slots(since_ms, SLOT_MS))
             .await
             .context("the ledger read stopped")?
@@ -248,7 +247,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("lg.db");
         let (_, _, days) = parts(
-            answer(&missing, Some(&stores), "UTC", Some(2), now)
+            answer(RunLog::new(&missing), Some(&stores), "UTC", Some(2), now)
                 .await
                 .unwrap(),
         );
@@ -397,7 +396,7 @@ mod tests {
         }
         let missing = dir.path().join("lg.db");
         let (zone, partial, days) = parts(
-            answer(&missing, Some(&stores), "UTC", Some(2), now)
+            answer(RunLog::new(&missing), Some(&stores), "UTC", Some(2), now)
                 .await
                 .unwrap(),
         );
@@ -408,9 +407,15 @@ mod tests {
         assert_eq!((days[1].ticks, days[1].quiet_ticks), (1, 0));
         // In Tokyo, all three ticks fall on the 10th.
         let (zone, _, days) = parts(
-            answer(&missing, Some(&stores), "Asia/Tokyo", Some(2), now)
-                .await
-                .unwrap(),
+            answer(
+                RunLog::new(&missing),
+                Some(&stores),
+                "Asia/Tokyo",
+                Some(2),
+                now,
+            )
+            .await
+            .unwrap(),
         );
         assert_eq!(zone, "Asia/Tokyo");
         assert_eq!(
@@ -425,14 +430,22 @@ mod tests {
         let missing = dir.path().join("lg.db");
         let now = at("2026-12-10T12:00:00Z");
         let (zone, _, days) = parts(
-            answer(&missing, None, "Nowhere/Else", Some(0), now)
+            answer(RunLog::new(&missing), None, "Nowhere/Else", Some(0), now)
                 .await
                 .unwrap(),
         );
         assert_eq!((zone.as_str(), days.len()), ("UTC", 1));
-        let (_, _, days) = parts(answer(&missing, None, "UTC", Some(400), now).await.unwrap());
+        let (_, _, days) = parts(
+            answer(RunLog::new(&missing), None, "UTC", Some(400), now)
+                .await
+                .unwrap(),
+        );
         assert_eq!(days.len(), 30);
-        let (_, _, days) = parts(answer(&missing, None, "UTC", None, now).await.unwrap());
+        let (_, _, days) = parts(
+            answer(RunLog::new(&missing), None, "UTC", None, now)
+                .await
+                .unwrap(),
+        );
         assert_eq!(days.len(), 7);
         assert!(days.iter().all(|day| day.calls == 0 && day.ticks == 0));
     }
@@ -454,7 +467,7 @@ mod tests {
         }
         let missing = dir.path().join("lg.db");
         let (_, partial, _) = parts(
-            answer(&missing, Some(&stores), "UTC", Some(1), now)
+            answer(RunLog::new(&missing), Some(&stores), "UTC", Some(1), now)
                 .await
                 .unwrap(),
         );

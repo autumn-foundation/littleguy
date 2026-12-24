@@ -24,8 +24,8 @@ and signals.
   is a bound parameter, so a text holds no row. The profiler keeps 1,000
   texts at most.
 - **Each call reports its wait and its hold.** A store call takes its
-  caller with `#[track_caller]`. A read of the runtime database opens a
-  `Profiled` connection, which records its call when it drops.
+  caller with `#[track_caller]`. A read of the runtime database does too
+  (`RuntimeFile::read`, ADR `the-owner-reads-keep-a-connection`).
 - **A slow one is logged and kept.** At 50 ms or more (`LG_SLOW_QUERY_MS`)
   it logs at `warn` under the target `littleguy::sql`, with its call site.
   The last 100 stay in memory.

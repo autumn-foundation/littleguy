@@ -87,6 +87,7 @@ pub mod plans;
 pub mod prompt_evals;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
+pub mod runtime_reads;
 pub mod runtime_state;
 #[cfg(feature = "oauth")]
 pub mod san_mateo;

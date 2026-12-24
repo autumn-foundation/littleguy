@@ -1622,6 +1622,10 @@ pub struct Daemon {
     /// The reader of the committed state of the assistant. It keeps what
     /// it read, so a read walks only the newer events.
     state_reader: Arc<littleguy_stores::runtime_state::StateReader>,
+    /// The reads of the past conversations and the ledger that the owner
+    /// starts. They keep one connection (ADR
+    /// `the-owner-reads-keep-a-connection`).
+    owner_reads: Arc<littleguy_stores::runtime_reads::RuntimeReads>,
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
@@ -1673,6 +1677,7 @@ impl std::fmt::Debug for Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.state_reader.close();
+        self.owner_reads.close();
         self.commits.close();
     }
 }
@@ -1853,6 +1858,9 @@ impl Daemon {
         // The runs live in the runtime file, which is the home file unless
         // a durable runtime lives apart.
         let commits = littleguy_stores::runtime_state::Commits::new(&kit.runtime);
+        let owner_reads = Arc::new(littleguy_stores::runtime_reads::RuntimeReads::new(
+            &kit.runtime,
+        ));
         Ok(Self {
             routing: routing(config, owner_uid, &store, &kit.services)?,
             rt,
@@ -1909,6 +1917,7 @@ impl Daemon {
             #[cfg(feature = "disk")]
             disk: None,
             state_reader: Arc::default(),
+            owner_reads,
             finish: one_shot::Finish::Ticker,
             #[cfg(feature = "aletheia")]
             catch_up: None,
@@ -1972,7 +1981,7 @@ impl Daemon {
             stores: self.kit.stores.clone(),
             approvals: self.approvals.clone(),
             db: self.kit.db.clone(),
-            runtime: self.kit.runtime.clone(),
+            runtime: Arc::clone(&self.owner_reads),
             state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
             pairs: self.pairs(),
@@ -6202,6 +6211,33 @@ mod tests {
         assert!(Path::new(&wal).exists(), "the runtime writes a WAL");
         drop(daemon);
         assert!(!Path::new(&wal).exists(), "the runtime closes last");
+    }
+
+    /// The owner reads keep a connection too, and it closes before the
+    /// runtime.
+    #[cfg(all(feature = "history", feature = "self-debug"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_daemon_leaves_no_wal_after_the_reads_of_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1", "hello")).await;
+        let view = daemon.view();
+        for _ in 0..2 {
+            let past = view.answer(&Request::Conversations).await;
+            assert!(
+                matches!(&past, Some(Ok(Response::Conversations { entries, .. })) if entries.len() == 1),
+                "{past:?}"
+            );
+            let spend = view.answer(&Request::Spend { since_ms: 0 }).await;
+            assert!(matches!(spend, Some(Ok(Response::Spend { .. }))));
+        }
+        let wal = dir.path().join("lg.db-wal");
+        assert!(wal.exists(), "the runtime writes a WAL");
+        // The view outlives the daemon, as a page in flight does.
+        drop(daemon);
+        assert!(!wal.exists(), "the runtime closes last");
+        drop(view);
     }
 
     /// Checks that the state an op reads is the state of the runtime query.

@@ -3,10 +3,11 @@
 //! remote mode calls a San Mateo of its own, through its real routes.
 
 use autumn_harvest_agent::{AgentError, RunId, Tool, ToolContext};
+use littleguy_core::grant_reach::Reach;
 use littleguy_core::permissions::PermissionsConfig;
 use littleguy_core::{IntegrationSettings, RemoteSanMateo, RemoteToken};
 use littleguy_tools::Reaches;
-use littleguy_tools::api::{ProviderApi, api_tools};
+use littleguy_tools::api::{ApiCall, ProviderApi, api_tools};
 use littleguy_tools::google::{GoogleApi, google_tools};
 use san_mateo::store::{GrantCallRow, GrantIntegration};
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
@@ -590,6 +591,41 @@ async fn a_remote_call_goes_to_the_grant_proxy_with_the_grant_token() {
         remote_section()
     );
     assert!(!text.contains("smg_"), "a debug text holds the token");
+}
+
+/// The project tools and the patches call the proxy without the check of
+/// the API tools. So the callers check each path too, for each reach.
+#[tokio::test]
+async fn no_caller_sends_a_path_that_leaves_its_integration() {
+    for bench in Bench::each().await {
+        bench.connect().await;
+        let (api, _) = bench.connections.api(&[String::from("acme")]);
+        for reach in [Reach::Full, Reach::Read] {
+            for path in ["/../google/gmail/v1/users/me/messages", "/v1/%2e%2E/x"] {
+                let call = ApiCall {
+                    integration: String::from("acme"),
+                    method: String::from("GET"),
+                    path: String::from(path),
+                    params: Vec::new(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+                let refused = api.send_with(call, reach).await.unwrap_err();
+                assert!(
+                    refused.to_string().contains(".. segment"),
+                    "{}: {refused}",
+                    bench.mode
+                );
+            }
+        }
+        assert_eq!(
+            bench.fake.requests().len(),
+            0,
+            "{}: a call went out",
+            bench.mode
+        );
+        bench.connections.stop().await;
+    }
 }
 
 /// The camel steps know no grant (san-mateo#129). Their calls still reach

@@ -59,10 +59,11 @@ write the catalog can send a token to any host.
   `lg connect <integration>`.
 
 - **The model names a path, never a host.** The path starts with `/`. It
-  holds no scheme, no `//` at its start, no `\`, no `#`, and no space or
-  control character. The tools send no base URL override. A header may not
-  be `Authorization`, `Proxy-Authorization`, `Cookie`, `Host` or
-  `Content-Length`, because San Mateo sets the credential.
+  holds no scheme, no `//` at its start, no `\`, no `#`, no `.` or `..`
+  segment, and no space or control character. The tools send no base URL
+  override. A header may not be `Authorization`, `Proxy-Authorization`,
+  `Cookie`, `Host` or `Content-Length`, because San Mateo sets the
+  credential.
 
 - **An answer comes back whole, with its status.** A non-2xx status is an
   answer, not an error, so the model can learn the API from it. The body

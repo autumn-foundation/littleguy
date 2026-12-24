@@ -46,6 +46,15 @@ when:
 
 A call that finds the grant ended does the same at once.
 
+**A path stays with its integration.** The path goes after a base URL that
+names the integration, and the HTTP client resolves dot segments. So
+`/../google/x` of `github` is a call to `google`. The grant covers each
+integration of the config, so the remote allows it, but `[api]
+integrations` does not. `Callers::send` refuses a path with a `.` or `..`
+segment, also as `%2e`, before a grant sees it. The rule holds for each
+caller and in both modes. The kernel is `littleguy-core::provider_path`,
+proved in `formal/verus/src/provider_path.rs`.
+
 **In the remote mode, the remote mints the grant.**
 `[san_mateo] remote = { url, token_env }` names the variable of its token.
 A call goes to `<url>/grant/proxy/<integration>/<path>`. When that grant

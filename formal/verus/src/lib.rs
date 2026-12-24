@@ -67,6 +67,7 @@ pub mod shelf;
 pub mod script_name;
 pub mod project_sprite;
 pub mod prompt_gate;
+pub mod provider_path;
 pub mod skill_chain;
 pub mod metaskill_gate;
 pub mod mutant_gate;

@@ -59,6 +59,7 @@ pub mod plural;
 pub mod project_sprite;
 pub mod projection;
 pub mod prompt_gate;
+pub mod provider_path;
 pub mod quiet;
 pub mod quote;
 pub mod recall_window;

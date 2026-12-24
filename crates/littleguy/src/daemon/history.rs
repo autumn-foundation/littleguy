@@ -91,9 +91,8 @@ pub(super) fn conversation(db: &Path, assistant: &AgentId, id: i64) -> Result<Re
         });
     };
     let mut turns = Vec::new();
-    let mut failures = None;
     for op in ops {
-        turns.extend(op_turns(&op, &mut failures)?);
+        turns.extend(op_turns(&op)?);
     }
     Ok(Response::Conversation { id, turns })
 }
@@ -145,10 +144,8 @@ pub(super) fn find(db: &Path, assistant: &AgentId, words: &str) -> Result<Respon
     })
 }
 
-/// The turns of one op. `failures` is the failure count after the op
-/// before it, when known. The first op takes the count from the state
-/// before it.
-pub(super) fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
+/// The turns of one op.
+pub(super) fn op_turns(op: &PastOp) -> Result<Vec<PastTurn>> {
     // The person wrote the text, not the clock line (ADR 0065).
     let said = crate::clock::unstamped(&op.text).trim();
     let mut turns = vec![PastTurn {
@@ -161,29 +158,27 @@ pub(super) fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<Pa
         return Ok(turns);
     };
     let state: AgentState = serde_json::from_str(after).context("decoding a state snapshot")?;
-    let before = match (failures.replace(state.failures), op.before.as_deref()) {
-        (None, Some(before)) => {
-            let state: AgentState =
-                serde_json::from_str(before).context("decoding a state snapshot")?;
-            Some(state.failures)
-        }
-        (known, _) => known,
-    };
-    let start = state.transcript.iter().rposition(|message| {
-        message.role == ChatRole::User && super::message_text(message) == said
-    });
-    match start {
-        Some(start) => turns.extend(answer_turns(&state.transcript[start + 1..])),
-        // A failed op keeps the state before it, so its message is not in
-        // the transcript, and the failure count grew.
-        None if before.is_some_and(|before| state.failures > before) => turns.push(PastTurn {
+    // A failed op keeps the state before it, so its message is not in the
+    // transcript. An earlier turn can hold the same words.
+    if op
+        .failures_before
+        .is_some_and(|before| state.failures > before)
+    {
+        turns.push(PastTurn {
             from: Speaker::Assistant,
             text: state
                 .last_error
                 .unwrap_or_else(|| String::from("this message failed")),
             calls: Vec::new(),
             failed: true,
-        }),
+        });
+        return Ok(turns);
+    }
+    let start = state.transcript.iter().rposition(|message| {
+        message.role == ChatRole::User && super::message_text(message) == said
+    });
+    match start {
+        Some(start) => turns.extend(answer_turns(&state.transcript[start + 1..])),
         // The window dropped the start of the op. The answer stays.
         None => turns.extend(state.last_answer.map(|text| PastTurn {
             from: Speaker::Assistant,

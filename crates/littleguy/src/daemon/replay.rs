@@ -44,10 +44,9 @@ pub(super) fn kept(db: &Path, assistant: &AgentId, conversation: Option<i64>) ->
         .transpose()?
         .flatten()
         .unwrap_or_default();
-    let mut failures = None;
     let mut kept = Vec::with_capacity(ops.len());
     for op in &ops {
-        let turns = history::op_turns(op, &mut failures)?;
+        let turns = history::op_turns(op)?;
         if turns.iter().any(|turn| turn.failed) {
             continue;
         }

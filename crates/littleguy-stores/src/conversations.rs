@@ -67,9 +67,9 @@ pub struct PastOp {
     pub seq: i64,
     /// The text of the user message.
     pub text: String,
-    /// The JSON of the state before the op, for the first turn only. The
-    /// other turns have the state after the turn before them.
-    pub before: Option<String>,
+    /// How many ops of the agent failed before this one, when the history
+    /// holds the state before it.
+    pub failures_before: Option<u64>,
     /// The JSON of the state that the engine recorded after the op, when
     /// the history holds it.
     pub after: Option<String>,
@@ -384,28 +384,37 @@ pub fn conversation(
             Some((exec.as_str(), around))
         })
         .collect();
-    let first = around
-        .first()
-        .copied()
-        .flatten()
-        .map(|(exec, (before, _))| (exec, before));
-    let at: Vec<Option<(&str, i64)>> = around
+    let known = || around.iter().flatten().copied();
+    let failures: HashMap<_, i64> = values_at(
+        &conn,
+        known().map(|(exec, (before, _))| (exec, before)),
+        "$.data.value.state.failures",
+    )?;
+    let states: HashMap<_, String> = values_at(
+        &conn,
+        known().map(|(exec, (_, after))| (exec, after)),
+        "$.data.value.state",
+    )?;
+    let states: Vec<(Option<u64>, Option<String>)> = around
         .iter()
-        .map(|at| at.map(|(exec, (_, after))| (exec, after)))
-        .collect();
-    let states = states_at(&conn, at.iter().flatten().copied().chain(first))?;
-    let mut before = first.and_then(|at| states.get(&at).cloned());
-    let after: Vec<Option<String>> = at
-        .iter()
-        .map(|at| at.and_then(|at| states.get(&at).cloned()))
+        .map(|at| {
+            at.map_or((None, None), |(exec, (before, after))| {
+                (
+                    failures
+                        .get(&(exec, before))
+                        .and_then(|count| u64::try_from(*count).ok()),
+                    states.get(&(exec, after)).cloned(),
+                )
+            })
+        })
         .collect();
     let ops = turns
         .into_iter()
-        .zip(after)
-        .map(|((seq, text, _, _), after)| PastOp {
+        .zip(states)
+        .map(|((seq, text, _, _), (failures_before, after))| PastOp {
             seq,
             text,
-            before: before.take(),
+            failures_before,
             after,
         })
         .collect();
@@ -490,15 +499,16 @@ fn snapshots<'a>(
     Ok(runs)
 }
 
-/// The JSON of the state of each snapshot in `at`, by its run and its
-/// seq. A snapshot with no state has no entry.
+/// The value at the JSON path `path` of each snapshot in `at`, by its run
+/// and its seq. A snapshot with no value there has no entry.
 ///
 /// One statement reads them all. Each pair finds its event by the primary
 /// key of the events.
-fn states_at<'a>(
+fn values_at<'a, T: rusqlite::types::FromSql>(
     conn: &Connection,
     at: impl IntoIterator<Item = (&'a str, i64)>,
-) -> Result<HashMap<(&'a str, i64), String>, AgentError> {
+    path: &str,
+) -> Result<HashMap<(&'a str, i64), T>, AgentError> {
     let at: Vec<(&str, i64)> = at
         .into_iter()
         .collect::<BTreeSet<_>>()
@@ -510,7 +520,7 @@ fn states_at<'a>(
     let pairs = serde_json::to_string(&at).map_err(|e| json_error(&e))?;
     let mut statement = conn
         .prepare(
-            "SELECT j.key, json_extract(e.event_json, '$.data.value.state') \
+            "SELECT j.key, json_extract(e.event_json, ?2) \
              FROM json_each(?1) AS j \
              CROSS JOIN harvest_events AS e \
              ON e.exec_id = json_extract(j.value, '$[0]') \
@@ -518,19 +528,19 @@ fn states_at<'a>(
         )
         .map_err(|e| read_error(&e))?;
     let rows = statement
-        .query_map(params![pairs], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        .query_map(params![pairs, path], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<T>>(1)?))
         })
         .map_err(|e| read_error(&e))?;
-    let mut states = HashMap::new();
+    let mut values = HashMap::new();
     for row in rows {
-        let (index, state) = row.map_err(|e| read_error(&e))?;
+        let (index, value) = row.map_err(|e| read_error(&e))?;
         let pair = usize::try_from(index).ok().and_then(|index| at.get(index));
-        if let (Some(&pair), Some(state)) = (pair, state) {
-            states.insert(pair, state);
+        if let (Some(&pair), Some(value)) = (pair, value) {
+            values.insert(pair, value);
         }
     }
-    Ok(states)
+    Ok(values)
 }
 
 #[cfg(test)]

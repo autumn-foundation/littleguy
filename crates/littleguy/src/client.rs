@@ -3074,6 +3074,11 @@ mod tests {
         let literal = render_script_draft(&mixed);
         assert!(literal.ends_with("<U+000D>"));
         assert!(!literal.contains("<U+003C>"));
+        // A mark in the description also disambiguates literal text in the code.
+        mixed.description = String::from("note\rhere");
+        let cross_field = render_script_draft(&mixed);
+        assert!(cross_field.contains("note<U+000D>here"));
+        assert!(cross_field.ends_with("<U+003C>U+000D>"));
         let script = ScriptEntry {
             vet: None,
             name: String::from("wipe"),

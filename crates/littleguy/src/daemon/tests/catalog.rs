@@ -162,7 +162,7 @@ async fn the_meta_tools_send_the_model_to_a_guided_tool_by_its_own_name() {
         .handle_request(UID, request("c-1", r#"use describe_tool {"name": "send"}"#))
         .await;
     let text = reply_text(&described);
-    assert!(text.contains("`send` is in your tool list"), "{text}");
+    assert!(text.contains("`send` is in your tool list"));
     let found = daemon
         .handle_request(
             UID,
@@ -170,8 +170,8 @@ async fn the_meta_tools_send_the_model_to_a_guided_tool_by_its_own_name() {
         )
         .await;
     let text = reply_text(&found);
-    assert!(text.contains("own name"), "{text}");
-    assert!(!text.contains("Sends a message"), "{text}");
+    assert!(text.contains("own name"));
+    assert!(!text.contains("Sends a message"));
     let direct = daemon
         .handle_request(UID, request("c-3", "use send {}"))
         .await;

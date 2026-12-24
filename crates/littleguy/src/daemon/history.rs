@@ -147,7 +147,7 @@ pub(super) fn find(db: &Path, assistant: &AgentId, words: &str) -> Result<Respon
 
 /// The turns of one op. `failures` is the failure count of the state
 /// before it, when known.
-fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
+pub(super) fn op_turns(op: &PastOp, failures: &mut Option<u64>) -> Result<Vec<PastTurn>> {
     // The person wrote the text, not the clock line (ADR 0065).
     let said = crate::clock::unstamped(&op.text).trim();
     let mut turns = vec![PastTurn {

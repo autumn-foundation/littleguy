@@ -492,6 +492,15 @@ impl View {
         }
     }
 
+    /// The turns that a reopened thread of an editor shows. `None` for a
+    /// state that the snapshot cannot give.
+    #[cfg(feature = "acp-load")]
+    fn replay(&self, conversation: Option<i64>) -> Option<Result<Response>> {
+        Some(self.state()?.and_then(|state| {
+            super::replay::answer(&self.runtime, &self.assistant, conversation, state.as_ref())
+        }))
+    }
+
     /// The answer to `request`, when it is a read. `None` for any other
     /// request, and for a state that the snapshot cannot give.
     pub(super) async fn answer(&self, request: &Request) -> Option<Result<Response>> {
@@ -502,6 +511,8 @@ impl View {
                     turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
                 })
             }
+            #[cfg(feature = "acp-load")]
+            Request::EditorReplay { conversation } => return self.replay(*conversation),
             Request::Unread | Request::MarkSeen { .. } | Request::Thread => {
                 return self.news(request);
             }

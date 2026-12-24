@@ -1268,3 +1268,48 @@ async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
         assert!(result.contains("the editor went away"), "{result}");
     }
 }
+
+/// Issue #590: the replay counts the turns from before the window, and
+/// answers the same in the loop and beside it.
+#[cfg(feature = "acp-load")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_counts_the_turns_that_the_window_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.window = 4;
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(OfflineModel::new()),
+        UID,
+        false,
+    )
+    .unwrap();
+    for n in 0..103 {
+        daemon
+            .handle_request(UID, request(&format!("cli-{n}-1"), &format!("m{n}")))
+            .await;
+    }
+    let Response::Conversations { entries, .. } =
+        daemon.handle_request(UID, Request::Conversations).await
+    else {
+        panic!("no listing");
+    };
+    let replay = Request::EditorReplay {
+        conversation: Some(entries[0].id),
+    };
+    let looped = daemon.handle_request(UID, replay.clone()).await;
+    let Response::EditorReplay { turns, older } = &looped else {
+        panic!("no replay: {looped:?}");
+    };
+    assert_eq!((turns.len(), *older), (200, 6));
+    assert_eq!(turns[0].text, "m3");
+    assert_eq!(turns[198].text, "m102");
+    daemon.publish();
+    assert_eq!(daemon.reads().answer(UID, &replay).await, Some(looped));
+    let stranger = daemon.handle_request(UID + 1, replay).await;
+    assert!(
+        !matches!(stranger, Response::EditorReplay { .. }),
+        "only the owner reads it"
+    );
+}

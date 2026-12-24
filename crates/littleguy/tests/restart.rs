@@ -1186,3 +1186,21 @@ fn an_editor_thread_reopens_after_its_own_new_conversation() -> TestResult {
     }
     Ok(())
 }
+
+/// Issue #590: a thread that is longer than `window` reopens with each
+/// of its turns. Before, it began where the window began, and it did not
+/// say so.
+#[cfg(feature = "acp-load")]
+#[test]
+fn a_thread_longer_than_the_window_reopens_with_each_turn() -> TestResult {
+    let paths = paths()?;
+    let config = std::fs::read_to_string(&paths.config)?;
+    std::fs::write(&paths.config, format!("window = 4\n{config}"))?;
+    let _daemon = serve(&paths)?;
+    let thread = Editor::open(&paths)?.thread(&["m0", "m1", "m2"])?;
+    let turns = Editor::open(&paths)?.load(&thread)??;
+    assert_eq!(turns.len(), 6, "{turns:?}");
+    assert_eq!(turns.first().map(String::as_str), Some("m0"), "{turns:?}");
+    assert_eq!(turns.get(4).map(String::as_str), Some("m2"), "{turns:?}");
+    Ok(())
+}

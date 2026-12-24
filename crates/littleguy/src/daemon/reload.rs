@@ -1096,7 +1096,8 @@ impl Kit {
             &flow,
             tools.all(),
             runtime.is_some() || always.any() || sprite_code,
-        ) || can_ask_for_a_connect(config);
+        ) || can_ask_for_a_connect(config)
+            || enforces(config);
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;
@@ -1176,7 +1177,10 @@ impl Kit {
         let assistant = harness(
             config,
             &models,
-            memory,
+            super::Databases {
+                memory,
+                runtime: &self.runtime,
+            },
             delivery,
             tools,
             guard,
@@ -1295,6 +1299,14 @@ fn can_ask_for_a_connect(config: &Config) -> bool {
             .is_none_or(littleguy_core::RemoteSanMateo::is_grant)
     });
     grants && (config.api.is_some() || config.google.is_some() || config.projects.is_some())
+}
+
+/// Whether the gate of `[reversibility] mode = "enforce"` can make a call
+/// wait (ADR `the-owner-undoes-a-step`).
+fn enforces(config: &Config) -> bool {
+    config
+        .reversibility
+        .is_some_and(|section| section.mode == littleguy_core::ReversibilityMode::Enforce)
 }
 
 /// Whether a load of `config` opens the memory store. The brief and a

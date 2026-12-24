@@ -21,6 +21,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::plural::counted;
+
 /// The milliseconds of one day.
 pub const DAY_MS: i64 = 86_400_000;
 
@@ -222,13 +224,13 @@ pub fn advice(sources: &Sources) -> String {
     match sources.verdict {
         Verdict::TooFew => format!(
             "{} read in this window: too few to judge. A verdict needs {MIN_PAGES} pages or more.",
-            pages_word(sources.pages)
+            counted(sources.pages, "page")
         ),
         Verdict::Enough => format!(
             "{} of {} came back thin ({share}%), at or under the 5% of ADR 0063. \
              web_fetch reads what the assistant needs, so no browser is due.",
             sources.thin,
-            pages_word(sources.pages)
+            counted(sources.pages, "page")
         ),
         Verdict::Browser => {
             let worst: Vec<&str> = sources
@@ -247,18 +249,9 @@ pub fn advice(sources: &Sources) -> String {
                 "{} of {} came back thin ({share}%), over the 5% of ADR 0063. \
                  A browse tool would read them.{hosts}",
                 sources.thin,
-                pages_word(sources.pages)
+                counted(sources.pages, "page")
             )
         }
-    }
-}
-
-/// `n` pages, with the right noun.
-fn pages_word(n: u64) -> String {
-    if n == 1 {
-        String::from("1 page")
-    } else {
-        format!("{n} pages")
     }
 }
 

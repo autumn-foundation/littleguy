@@ -15,6 +15,8 @@
 
 use std::collections::HashSet;
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::conflict;
 use crate::fact_key;
 
@@ -205,6 +207,30 @@ pub fn key(name: &str) -> Option<String> {
         && !key.chars().all(|c| c.is_numeric() || !c.is_alphanumeric())
         && !POINTERS.contains(&key.as_str());
     named.then_some(key)
+}
+
+/// The key `key` with no accents, for a read that found no exact key.
+///
+/// "são paulo" and "sao paulo" fold to one text, and so do the composed and
+/// the decomposed spelling of one name. It is no identity: two entities
+/// such as "zoë" and "zoé" can share a fold. So no write uses it.
+///
+/// It drops only the marks U+0300 to U+036F, the accents of the Latin, Greek
+/// and Cyrillic scripts. The marks of other scripts, such as the Japanese
+/// voiced sound mark, make another letter, so they stay. "ø", "ł" and "đ"
+/// have no decomposition, so the fold names them.
+#[must_use]
+pub fn unaccented(key: &str) -> String {
+    key.nfd()
+        .filter(|c| !matches!(c, '\u{0300}'..='\u{036f}'))
+        .map(|c| match c {
+            'ø' => 'o',
+            'ł' => 'l',
+            'đ' => 'd',
+            c => c,
+        })
+        .nfc()
+        .collect()
 }
 
 /// Whether the byte `b` is part of a word: an ASCII letter or digit, or a
@@ -405,6 +431,25 @@ pub const fn weigh(score: u16, degree: u32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_loses_its_accents_and_keeps_its_letters() {
+        for (key, plain) in [
+            ("são paulo", "sao paulo"),
+            ("zoë", "zoe"),
+            ("zoe\u{0308}", "zoe"),
+            ("josé ñúñez", "jose nunez"),
+            ("łódź", "lodz"),
+            ("mark", "mark"),
+            // Another script keeps the marks that make another letter.
+            ("が", "が"),
+            ("한국", "한국"),
+        ] {
+            assert_eq!(unaccented(key), plain);
+        }
+        // A key that differs in more than its accents stays another key.
+        assert_ne!(unaccented("zoë"), unaccented("zoey"));
+    }
 
     #[test]
     fn a_tag_after_a_broken_episode_list_still_marks_the_fact() {

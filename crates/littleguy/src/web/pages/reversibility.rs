@@ -5,7 +5,8 @@
 //! `[reversibility] mode = "shadow"`: each tool call by its class, and
 //! what the gate of `enforce` would have asked or denied. These numbers
 //! decide whether `enforce` is usable. The page asks the daemon with an
-//! owner request, as each page does, and changes nothing.
+//! owner request, as each page does. Its one action trusts the class of a
+//! demoted tool again (ADR `the-owner-undoes-a-step`).
 
 use autumn_harvest_agent::reversibility::RevCounters;
 use autumn_web::AppState;
@@ -14,6 +15,8 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
 use littleguy_core::reversibility::{Tally, cell_name};
+
+use crate::protocol::DemotedTool;
 
 use super::{Answer, Request, ask, bar, note, page, signed, unread};
 
@@ -32,8 +35,8 @@ pub(super) async fn reversibility_page(
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/reversibility", count))
-        @if let Answer::Reversibility { mode, counters } = &answer {
-            (reversibility_body(mode, counters.as_deref()))
+        @if let Answer::Reversibility { mode, counters, demoted } = &answer {
+            (reversibility_body(mode, counters.as_deref(), demoted, None))
         } @else {
             main #reversibility { h1 { "Reversibility" } (note(&answer)) }
         }
@@ -46,8 +49,68 @@ pub(super) async fn reversibility_page(
     .into_response()
 }
 
-/// The body of the Reversibility page.
-fn reversibility_body(mode: &str, counters: Option<&RevCounters>) -> Markup {
+/// The form of a clear.
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct Clear {
+    tool: String,
+}
+
+/// Trusts the class of a demoted tool again, then shows the page body.
+#[post("/reversibility/clear")]
+pub(super) async fn reversibility_clear(
+    State(state): State<AppState>,
+    session: Session,
+    Form(form): Form<Clear>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let done = note(&ask(&web, Request::ReversibilityClear { tool: form.tool }).await);
+    match ask(&web, Request::Reversibility).await {
+        Answer::Reversibility {
+            mode,
+            counters,
+            demoted,
+        } => reversibility_body(&mode, counters.as_deref(), &demoted, Some(&done)),
+        other => note(&other),
+    }
+    .into_response()
+}
+
+/// The tools whose class the engine does not trust, each with its clear.
+fn demoted_body(demoted: &[DemotedTool]) -> Markup {
+    html! {
+        @if !demoted.is_empty() {
+            section #demoted {
+                h2 { "Demoted tools" }
+                p { "Each of these did more than its class says, so none of its calls can be \
+                     undone. A clear takes effect at the next op." }
+                ul {
+                    @for entry in demoted {
+                        li {
+                            form hx-post="/reversibility/clear" hx-target="#reversibility"
+                                hx-swap="outerHTML" {
+                                strong { (entry.tool) } " broke its class "
+                                (entry.violations) " times. "
+                                input type="hidden" name="tool" value=(entry.tool);
+                                button { "Trust it again" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The body of the Reversibility page, with the answer `done` to a clear.
+fn reversibility_body(
+    mode: &str,
+    counters: Option<&RevCounters>,
+    demoted: &[DemotedTool],
+    done: Option<&Markup>,
+) -> Markup {
     html! {
         main #reversibility data-mode=(mode) {
             div.page-head {
@@ -56,16 +119,19 @@ fn reversibility_body(mode: &str, counters: Option<&RevCounters>) -> Markup {
                     p {
                         "Each tool call of the assistant by what it changes and whether it can \
                          be taken back, and what the stricter gate of enforce would have done. \
-                         In shadow, no decision changes."
+                         In shadow, no decision changes. In enforce, the gate acts, and an \
+                         approval offers the undo of the earlier steps."
                     }
                 }
             }
+            @if let Some(done) = done { (done) }
+            (demoted_body(demoted))
             @match counters {
                 None if mode == "off" => p.empty {
                     "Reversibility is off. Set " code { "[reversibility] mode = \"shadow\"" }
                     " in lg.toml and restart to count what enforce would do."
                 },
-                None => p.empty { "No counters yet. They start with the first op in shadow." },
+                None => p.empty { "No counters yet. They start with the next op." },
                 Some(counters) => (tally_body(&Tally::of(counters))),
             }
         }
@@ -140,7 +206,7 @@ mod tests {
         counters.would_deny.external_irreversible = 1;
         counters.unknown.timeout = 1;
         counters.shadow_starts = 3;
-        let html = reversibility_body("shadow", Some(&counters)).into_string();
+        let html = reversibility_body("shadow", Some(&counters), &[], None).into_string();
         assert!(html.contains("data-mode=\"shadow\""));
         assert!(html.contains("3 of 4 calls would have stopped under enforce (75.0%)"));
         assert_eq!(html.matches("data-rule=\"ask\"").count(), 1);
@@ -151,11 +217,24 @@ mod tests {
 
     #[test]
     fn no_counters_say_what_to_do() {
-        let off = reversibility_body("off", None).into_string();
+        let off = reversibility_body("off", None, &[], None).into_string();
         assert!(off.contains("Reversibility is off"));
         assert!(off.contains("mode = &quot;shadow&quot;"));
-        let waiting = reversibility_body("shadow", None).into_string();
+        let waiting = reversibility_body("shadow", None, &[], None).into_string();
         assert!(waiting.contains("No counters yet"));
         assert!(!waiting.contains("<table"));
+    }
+
+    #[test]
+    fn a_demoted_tool_shows_its_clear() {
+        let demoted = [DemotedTool {
+            tool: String::from("note"),
+            violations: 2,
+        }];
+        let html = reversibility_body("enforce", None, &demoted, None).into_string();
+        assert!(html.contains("broke its class 2 times"), "{html}");
+        assert!(html.contains("hx-post=\"/reversibility/clear\""));
+        let none = reversibility_body("enforce", None, &[], None).into_string();
+        assert!(!none.contains("Demoted tools"));
     }
 }

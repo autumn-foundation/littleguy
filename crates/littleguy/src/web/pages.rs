@@ -46,6 +46,16 @@ mod shelf;
 mod sources;
 mod sql;
 mod unread;
+#[cfg(any(
+    feature = "ahead",
+    feature = "brief-wait",
+    feature = "diary",
+    feature = "lately",
+    feature = "rhythm",
+    feature = "shelf",
+    feature = "sources",
+))]
+mod window;
 use crate::client::render;
 use crate::protocol::{
     ApprovalEntry, ConnectionEntry, OverlayEntry, PairEntry, PastTurn, PatchEntry, Request,
@@ -117,6 +127,8 @@ pub fn routes() -> Vec<autumn_web::Route> {
         chat_pending,
         chat_decide,
         chat_decided,
+        chat_extra,
+        extra,
         approvals,
         approve,
         deny,
@@ -229,7 +241,10 @@ const fn shelf_routes() -> Vec<autumn_web::Route> {
 /// `write-reversibility-in-shadow`).
 #[cfg(feature = "reversibility")]
 fn reversibility_routes() -> Vec<autumn_web::Route> {
-    routes![reversibility::reversibility_page]
+    routes![
+        reversibility::reversibility_page,
+        reversibility::reversibility_clear
+    ]
 }
 
 /// No Reversibility page in a build without reversibility.
@@ -2865,9 +2880,15 @@ async fn chat_stream(
 /// The calls that wait, as cards under the thread of the chat. The chat
 /// script asks for them again after each answer.
 async fn pending(web: &Owner) -> Markup {
+    pending_with(web, None).await
+}
+
+/// The calls that wait, under `notice`.
+async fn pending_with(web: &Owner, notice: Option<Markup>) -> Markup {
     let answer = ask(web, Request::Approvals).await;
     html! {
         div #pending aria-live="polite" {
+            @if let Some(notice) = notice { (notice) }
             @match &answer {
                 Answer::Approvals { entries } => @for entry in entries { (card(entry)) },
                 // A daemon with no approvals has nothing to show here.
@@ -2902,6 +2923,7 @@ fn card(entry: &ApprovalEntry) -> Markup {
             div.body {
                 p { "littleguy " (verb) " " strong { (entry.tool) } " (request #" (entry.id) ")" }
                 pre { (entry.text) }
+                (extras(entry, "/chat/approvals", "#pending"))
                 div.actions {
                     button.approve hx-post={ (base) "/approve" } hx-target="closest .approval"
                         hx-swap="outerHTML" { (yes) }
@@ -2911,6 +2933,82 @@ fn card(entry: &ApprovalEntry) -> Markup {
             }
         }
     }
+}
+
+/// What the owner can do on `entry` beside the decision (ADR
+/// `the-owner-undoes-a-step`): answer about an unknown outcome, and undo
+/// an earlier step. Each button posts under `base` and renders `target`
+/// again, so the request keeps its decision buttons.
+fn extras(entry: &ApprovalEntry, base: &str, target: &str) -> Markup {
+    let press = |kind: &str, value: &str, label: &str| {
+        html! {
+            button.extra hx-post={ (base) "/" (entry.id) "/" (kind) "/" (value) }
+                hx-target=(target) hx-swap="outerHTML" { (label) }
+        }
+    };
+    html! {
+        @if !entry.happened.is_empty() {
+            div.happened {
+                p { "An earlier call of this tool ended with an unknown outcome. Say what \
+                     happened, then decide this request." }
+                @for happened in &entry.happened {
+                    (press("happened", happened.word(), happened.label()))
+                }
+            }
+        }
+        @if !entry.undo.is_empty() {
+            div.undo {
+                p { "Undo back to a step. It also undoes each step above it." }
+                ul {
+                    @for step in &entry.undo {
+                        li {
+                            strong { (step.tool) } " " span.muted { (step.text) } " "
+                            (press("undo", &step.call, "Undo back to here"))
+                        }
+                    }
+                }
+                @if entry.approval_ends_undo {
+                    p.note { "Nobody can take the call of this request back, so an approval \
+                              ends the undo of these steps. To undo, ask for the undo, then \
+                              deny this request." }
+                }
+            }
+        }
+    }
+}
+
+/// The request of an extra button on request `id`.
+fn extra_request(id: i64, kind: &str, value: &str) -> Option<Request> {
+    match kind {
+        "undo" => Some(Request::Undo {
+            id: Some(id),
+            call: value.to_owned(),
+        }),
+        "happened" => Some(Request::Reconcile {
+            id,
+            happened: crate::protocol::Happened::from_word(value)?,
+        }),
+        _ => None,
+    }
+}
+
+/// Sends an undo or an answer about an unknown outcome from a card in the
+/// chat. The request still waits, so the cards show again.
+#[post("/chat/approvals/{id}/{kind}/{value}")]
+async fn chat_extra(
+    State(state): State<AppState>,
+    session: Session,
+    Path((id, kind, value)): Path<(i64, String, String)>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let Some(request) = extra_request(id, &kind, &value) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let done = note(&ask(&web, request).await);
+    pending_with(&web, Some(done)).await.into_response()
 }
 
 /// The calls that wait, for the chat.
@@ -3014,6 +3112,7 @@ fn approval(entry: &ApprovalEntry) -> Markup {
         li {
             strong { "#" (entry.id) " " (entry.tool) }
             pre { (entry.text) }
+            (extras(entry, "/approvals", "#approvals"))
             button hx-post={ "/approvals/" (entry.id) "/approve" } hx-target="#approvals" hx-swap="outerHTML" { (yes) }
             button hx-post={ "/approvals/" (entry.id) "/deny" } hx-target="#approvals" hx-swap="outerHTML" { (no) }
         }
@@ -3037,6 +3136,27 @@ async fn approve(State(state): State<AppState>, session: Session, Path(id): Path
 async fn deny(State(state): State<AppState>, session: Session, Path(id): Path<i64>) -> Response {
     let request = Request::Deny { id, reason: None };
     decide(&state, &session, id, request, "Denied").await
+}
+
+/// Sends an undo or an answer about an unknown outcome from the approvals
+/// section. The request still waits, so the section shows again.
+#[post("/approvals/{id}/{kind}/{value}")]
+async fn extra(
+    State(state): State<AppState>,
+    session: Session,
+    Path((id, kind, value)): Path<(i64, String, String)>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let Some(request) = extra_request(id, &kind, &value) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let done = note(&ask(&web, request).await);
+    render_section(&web, Section::Approvals, Some(done))
+        .await
+        .into_response()
 }
 
 /// How often a decided call asks for its result.
@@ -3325,6 +3445,41 @@ mod tests {
     use super::*;
     use crate::protocol::PastCall;
 
+    /// ADR `the-owner-undoes-a-step`: a card shows a button for each step
+    /// and each answer, and escapes the words of a tool call.
+    #[test]
+    fn a_card_shows_its_undo_steps_and_its_answers() {
+        use crate::protocol::{Happened, UndoStep};
+        let mut entry = ApprovalEntry {
+            id: 7,
+            tool: String::from("send"),
+            text: String::from("send it"),
+            undo: Vec::new(),
+            approval_ends_undo: false,
+            happened: Vec::new(),
+            connect: None,
+        };
+        let plain = extras(&entry, "/approvals", "#approvals").into_string();
+        assert_eq!(plain, "", "shadow and off show nothing");
+        entry.undo.push(UndoStep {
+            call: String::from("6:0"),
+            tool: String::from("note"),
+            text: String::from("<b>drinks</b>"),
+        });
+        entry.happened.push(Happened::NotRun);
+        let card = extras(&entry, "/approvals", "#approvals").into_string();
+        assert!(card.contains("hx-post=\"/approvals/7/undo/6:0\""), "{card}");
+        assert!(
+            card.contains("hx-post=\"/approvals/7/happened/not-run\""),
+            "{card}"
+        );
+        assert!(card.contains("&lt;b&gt;drinks"), "{card}");
+        assert!(!card.contains("deny this request"), "{card}");
+        entry.approval_ends_undo = true;
+        let ends = extras(&entry, "/approvals", "#approvals").into_string();
+        assert!(ends.contains("deny this request"), "{ends}");
+    }
+
     /// Issue #501: a connect request does not show as an approval.
     #[test]
     fn a_connect_request_shows_connected_and_skip() {
@@ -3333,6 +3488,9 @@ mod tests {
             tool: String::from("api_get"),
             text: String::from("Connect `acme`, then the call goes on."),
             connect,
+            undo: Vec::new(),
+            approval_ends_undo: false,
+            happened: Vec::new(),
         };
         let connect = entry(Some(crate::protocol::ConnectNeed {
             integration: Some(String::from("acme")),

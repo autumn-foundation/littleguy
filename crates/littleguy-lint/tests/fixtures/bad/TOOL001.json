@@ -1,0 +1,19 @@
+{
+  "segments": [
+    {"origin": "charter", "role": "system", "stability": "static", "trust": "owner", "kind": "charter", "text": "Call `read_mail` first."}
+  ],
+  "tools": [
+    {
+      "name": "note",
+      "description": "Writes a note.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {"type": "string", "description": "One of `write`, `append` or `delete`."},
+          "text": {"type": "string", "description": "Required. The text."}
+        },
+        "required": ["action", "name"]
+      }
+    }
+  ]
+}

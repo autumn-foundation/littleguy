@@ -1492,7 +1492,7 @@
         },
         {
           "const": "enforce",
-          "description": "Refused for now: no tool of `lg` can take back its own write yet.",
+          "description": "Ask before each step that nobody can take back. The owner can undo\nan earlier step of an op that waits. It only adds asks.",
           "type": "string"
         }
       ]
@@ -2034,11 +2034,11 @@
     },
     "RawReversibility": {
       "additionalProperties": false,
-      "description": "The `[reversibility]` section as the file holds it: the class of each\ntool call, recorded beside the gate and never in its place.",
+      "description": "The `[reversibility]` section as the file holds it: the class of each\ntool call, recorded beside the gate, or enforced on top of it.",
       "properties": {
         "mode": {
           "$ref": "#/$defs/RawMode",
-          "description": "`off` (the default) or `shadow`. `enforce` is refused."
+          "description": "`off` (the default), `shadow` or `enforce`. Run `shadow` first: its\ncounts show how many calls `enforce` would stop. A change waits for\nthe next start."
         }
       },
       "type": "object"

@@ -13,7 +13,7 @@ use littleguy_core::entity::triple;
 use serde_json::Value;
 
 use super::connect::{Found, Link, Step};
-use super::entities::{lookup, outside_of};
+use super::entities::{lookup_read, outside_of};
 use super::graph::{FACT, OBJECT, Reads, SAME_AS, SUBJECT, flag, text};
 use super::{AletheiaStores, agent};
 
@@ -52,7 +52,7 @@ fn resolve(
     topic: &str,
     seed: Option<u64>,
 ) -> Result<Vec<u64>, AletheiaDbError> {
-    if let Some((_, members)) = lookup(tx, scope, topic)? {
+    if let Some((_, members)) = lookup_read(tx, scope, topic)? {
         return Ok(members);
     }
     let Some(seed) = seed else {

@@ -33,6 +33,7 @@ const fn style_name(style: ButtonStyle) -> &'static str {
     match style {
         ButtonStyle::Success => "success",
         ButtonStyle::Danger => "danger",
+        ButtonStyle::Secondary => "secondary",
     }
 }
 

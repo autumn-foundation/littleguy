@@ -14,7 +14,7 @@ use autumn_web::session::Session;
 use littleguy_core::diary::{DEFAULT_DAYS, Day, MAX_DAYS};
 use serde::Deserialize;
 
-use super::{Answer, Request, ask, bar, note, page, signed, unread};
+use super::{Answer, Request, ask, bar, note, page, signed, unread, window};
 
 /// The lengths that the page offers, in days.
 const LENGTHS: [u32; 3] = [DEFAULT_DAYS, 14, MAX_DAYS];
@@ -23,6 +23,7 @@ const LENGTHS: [u32; 3] = [DEFAULT_DAYS, 14, MAX_DAYS];
 #[derive(Debug, Deserialize)]
 pub(super) struct Length {
     /// The days.
+    #[serde(default, deserialize_with = "window::or_default")]
     days: Option<u32>,
 }
 

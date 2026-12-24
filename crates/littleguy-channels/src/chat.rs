@@ -92,6 +92,8 @@ pub enum ButtonStyle {
     Success,
     /// Red.
     Danger,
+    /// Grey: a choice that decides nothing yet.
+    Secondary,
 }
 
 /// One button of a message.

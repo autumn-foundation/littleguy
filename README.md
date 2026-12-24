@@ -533,7 +533,7 @@ Each call picks one `view`, and each view runs an engine of AletheiaDB:
 | `thread` | Horizon | How far a `topic` reaches through the episodes and facts, and where it turns into something else |
 | `about` | The hybrid query | What the memory holds about one `entity`, as subject, object or mention, best first for an optional `topic` |
 | `duplicates` | The filtered vector search | Which current facts say the same thing twice |
-| `typical` | Archetype | The `core` and the `outliers` of a `topic` |
+| `typical` | Archetype | The `core` of a `topic`, and the `outliers` that stand apart |
 | `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
 | `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning, so a fact may have left the memory by mistake |
 | `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |

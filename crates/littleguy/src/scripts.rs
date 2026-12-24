@@ -1310,7 +1310,7 @@ fn run_script(scripts: &Arc<Scripts>) -> Arc<dyn Tool> {
                     Value::String(stdin) => Some(stdin.clone()),
                     _ => return Err(refuse("`stdin` must be text")),
                 };
-                let timeout_ms = input["timeout_ms"].as_u64();
+                let timeout_ms = littleguy_core::tool_args::whole_u64(&input["timeout_ms"]);
                 scripts.run(&ctx, &name, args, stdin, timeout_ms).await
             }
         },

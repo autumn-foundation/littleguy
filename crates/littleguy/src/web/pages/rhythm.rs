@@ -12,12 +12,13 @@ use autumn_web::prelude::*;
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
+use littleguy_core::plural::counted;
 use littleguy_core::rhythm::{
     DEFAULT_DAYS, HOURS, Heartbeat, MAX_DAYS, Rhythm, WEEKDAY_NAMES, advice,
 };
 use serde::Deserialize;
 
-use super::{Answer, Request, ask, bar, note, page, signed, unread};
+use super::{Answer, Request, ask, bar, note, page, signed, unread, window};
 
 /// The lengths that the page offers, in days.
 const LENGTHS: [u32; 3] = [14, DEFAULT_DAYS, MAX_DAYS];
@@ -26,6 +27,7 @@ const LENGTHS: [u32; 3] = [14, DEFAULT_DAYS, MAX_DAYS];
 #[derive(Debug, Deserialize)]
 pub(super) struct Length {
     /// The days.
+    #[serde(default, deserialize_with = "window::or_default")]
     days: Option<u32>,
 }
 
@@ -76,7 +78,8 @@ fn rhythm_body(
                     h1 { "Rhythm" }
                     p {
                         "When you wrote on the web and in the CLI, by weekday and hour in "
-                        (zone) ": " (rhythm.turns) " turns in the last " (days) " days. "
+                        (zone) ": " (counted(rhythm.turns, "turn")) " in the last "
+                        (counted(days.into(), "day")) ". "
                         "A darker cell holds more turns."
                     }
                 }
@@ -109,7 +112,7 @@ fn rhythm_body(
                                 th scope="row" { (name) }
                                 @for (hour, &turns) in row.iter().enumerate() {
                                     td.heat data-level=(rhythm.level(turns))
-                                        title=(format!("{name} {hour:02}:00, {turns} turns")) {
+                                        title=(format!("{name} {hour:02}:00, {}", counted(turns, "turn"))) {
                                         @if turns > 0 { (turns) }
                                     }
                                 }
@@ -162,7 +165,7 @@ mod tests {
     #[test]
     fn few_turns_show_no_line_to_paste() {
         let html = rhythm_body("UTC", 14, false, &tally(&[(2, 9)], 1), None).into_string();
-        assert!(html.contains("1 turns on 1 days are too few"));
+        assert!(html.contains("1 turn on 1 day is too few"));
         assert!(!html.contains("id=\"snippet\""));
         assert!(!html.contains("data-quiet"));
         assert!(!html.contains("id=\"partial\""));

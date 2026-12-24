@@ -36,7 +36,8 @@ Nothing sets them beside the brief.
   rhythm.
 - **The wait.** A first turn after the brief waits the gap. A first
   turn before it means the owner wrote first. A morning with no turn is
-  silent. The answer counts each kind, and gives the median wait, the
+  silent, but today is open until the owner writes: it counts as none of
+  the three (issue #415). The answer counts each kind, and gives the median wait, the
   median first turn and the median brief minute. A median is the lower
   middle, so it is always a minute that happened.
 - **The advice.** With five mornings with a turn or more, the suggested

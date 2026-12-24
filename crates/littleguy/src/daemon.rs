@@ -11201,6 +11201,30 @@ mod tests {
         ));
     }
 
+    /// Issue 415: the brief of midnight already came today, and the owner
+    /// can still write.
+    #[cfg(feature = "brief-wait")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_brief_of_today_with_no_turn_is_not_a_silent_morning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.brief = Some(littleguy_core::BriefConfig {
+            schedule: String::from("0 0 * * *"),
+            timezone: String::from("UTC"),
+            prompt: String::from(littleguy_core::config::DEFAULT_BRIEF_PROMPT),
+            to: None,
+        });
+        let model = Arc::new(OfflineModel::new());
+        let mut daemon =
+            Daemon::open(&dir.path().join("lg.db"), &config, model, UID, false).unwrap();
+        let read = Request::BriefWait { days: Some(1) };
+        let Response::BriefWait { wait, .. } = daemon.handle_request(UID, read).await else {
+            panic!("no brief wait");
+        };
+        assert_eq!((wait.mornings.len(), wait.silent), (1, 0));
+        assert_eq!(wait.open.as_ref(), Some(&wait.mornings[0].date));
+    }
+
     #[cfg(feature = "diary")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_owner_reads_what_today_cost_in_the_diary_and_no_one_else() {

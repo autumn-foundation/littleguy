@@ -63,6 +63,8 @@ pub(super) fn answer(
     let turns_ms = since_ms.saturating_sub(DAY_MS);
     let found = times::since(db, super::history::agent(assistant), turns_ms)?;
     let mornings = mornings(slots, &found.at_ms, &tz);
+    let today = now.to_zoned_datetime(tz).date();
+    let wait = tally(&mornings).on(&today.to_string());
     Ok(Response::BriefWait {
         now_ms,
         days,
@@ -72,7 +74,7 @@ pub(super) fn answer(
             schedule: brief.schedule.clone(),
             zone,
         }),
-        wait: tally(&mornings),
+        wait,
     })
 }
 

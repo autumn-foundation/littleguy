@@ -12,9 +12,10 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
 use littleguy_core::ahead::{DEFAULT_HOURS, Entry, MAX_HOURS, until};
+use littleguy_core::plural::counted;
 use serde::Deserialize;
 
-use super::{Answer, Request, ask, bar, marked, note, page, signed, unread, when};
+use super::{Answer, Request, ask, bar, marked, note, page, signed, unread, when, window};
 use crate::protocol::AheadBeat;
 
 /// The windows that the page offers, in hours.
@@ -23,22 +24,9 @@ const WINDOWS: [u32; 4] = [6, 24, DEFAULT_HOURS, MAX_HOURS];
 /// The query of the page.
 #[derive(Debug, Deserialize)]
 pub(super) struct Window {
-    /// The window in hours. An empty value gives the default window.
-    #[serde(default, deserialize_with = "hours_or_default")]
+    /// The window in hours.
+    #[serde(default, deserialize_with = "window::or_default")]
     hours: Option<u32>,
-}
-
-/// Reads `hours`. An empty value gives `None`, so the daemon applies the
-/// default window. Text that is not a number fails the request.
-fn hours_or_default<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let text = String::deserialize(deserializer)?;
-    if text.is_empty() {
-        return Ok(None);
-    }
-    text.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 /// What wakes the assistant next.
@@ -128,8 +116,7 @@ fn ahead_body(
                 div {
                     h1 { "Ahead" }
                     p {
-                        "What wakes littleguy on its own in the next " (hours)
-                        @if hours == 1 { " hour, " } @else { " hours, " }
+                        "What wakes littleguy on its own in the next " (counted(hours.into(), "hour")) ", "
                         "the soonest first. A heartbeat skips with no model call when no goal "
                         "is due and no idea waits."
                     }

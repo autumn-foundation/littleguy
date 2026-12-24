@@ -17,6 +17,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::plural::counted;
+
 /// The default window, in days: four weeks, so each weekday counts four
 /// times.
 pub const DEFAULT_DAYS: u32 = 28;
@@ -247,8 +249,11 @@ impl Advice {
     pub fn text(&self) -> String {
         match self {
             Self::Few { turns, days } => format!(
-                "{turns} turns on {days} days are too few to tell when you rest. \
-                 {MIN_TURNS} turns on {MIN_DAYS} days or more tell it."
+                "{} on {} {} too few to tell when you rest. \
+                 {MIN_TURNS} turns on {MIN_DAYS} days or more tell it.",
+                counted(*turns, "turn"),
+                counted(*days, "day"),
+                if *turns == 1 { "is" } else { "are" }
             ),
             Self::Busy => format!(
                 "You wrote in every stretch of {MIN_QUIET_HOURS} hours, so no hours are quiet."
@@ -465,7 +470,7 @@ mod tests {
         assert!(
             Advice::Few { turns: 3, days: 1 }
                 .text()
-                .starts_with("3 turns on 1 days")
+                .starts_with("3 turns on 1 day are")
         );
     }
 

@@ -19,6 +19,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::plural::counted;
+
 /// The default window, in days: four weeks, so each weekday counts four
 /// times.
 pub const DEFAULT_DAYS: u32 = 28;
@@ -147,8 +149,12 @@ pub struct BriefWait {
     pub after: u64,
     /// The mornings when the owner wrote before the brief.
     pub before: u64,
-    /// The mornings with no turn.
+    /// The mornings with no turn, without the open one.
     pub silent: u64,
+    /// The date of the open morning: today, while the owner has not
+    /// written yet. It counts nowhere until it ends or the owner writes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
     /// The median minutes that the brief waited, over the mornings when
     /// the owner wrote after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,6 +173,28 @@ impl BriefWait {
     #[must_use]
     pub const fn written(&self) -> u64 {
         self.after.saturating_add(self.before)
+    }
+
+    /// Opens the morning of the local date `today`, when it has a brief
+    /// and no turn: the owner can still write, so it is not silent.
+    #[must_use]
+    pub fn on(mut self, today: &str) -> Self {
+        let waits = |morning: &Morning| morning.date == today && morning.first.is_none();
+        if self.open.is_none() && self.mornings.iter().any(waits) {
+            self.silent = self.silent.saturating_sub(1);
+            self.open = Some(today.to_owned());
+        }
+        self
+    }
+
+    /// What the table shows for a `morning` with no turn.
+    #[must_use]
+    pub fn no_turn(&self, morning: &Morning) -> &'static str {
+        if self.open.as_deref() == Some(morning.date.as_str()) {
+            "no turn yet"
+        } else {
+            "no turn"
+        }
     }
 }
 
@@ -195,6 +223,7 @@ pub fn tally(days: &[Day]) -> BriefWait {
         after,
         before: written.saturating_sub(after),
         silent: count(mornings.len()).saturating_sub(written),
+        open: None,
         median_wait: median(&waits),
         median_first: median(&firsts),
         median_brief: median(&briefs),
@@ -316,8 +345,10 @@ impl Advice {
                 "lg.toml has no [brief], so no brief waits. Add one to get a morning brief.",
             ),
             Self::Few { written } => format!(
-                "{written} mornings with a turn are too few to time the brief. \
-                 {MIN_MORNINGS} mornings or more tell it."
+                "{} with a turn {} too few to time the brief. \
+                 {MIN_MORNINGS} mornings or more tell it.",
+                counted(*written, "morning"),
+                if *written == 1 { "is" } else { "are" }
             ),
             Self::Fits { first, .. } => format!(
                 "You first write at about {} on a median morning, so the brief lands about right.",
@@ -454,6 +485,24 @@ mod tests {
     }
 
     #[test]
+    fn today_is_not_silent_before_the_owner_writes() {
+        let quiet = [day("2026-12-09", BRIEF, &[]), day("2026-12-10", BRIEF, &[])];
+        let wait = tally(&quiet).on("2026-12-10");
+        assert_eq!((wait.silent, wait.open.as_deref()), (1, Some("2026-12-10")));
+        assert_eq!(wait.no_turn(&wait.mornings[0]), "no turn yet");
+        assert_eq!(wait.no_turn(&wait.mornings[1]), "no turn");
+        assert_eq!(wait.clone().on("2026-12-10"), wait, "it opens once");
+        // A turn at 01:10 belongs to the night before, so today stays open.
+        let night = tally(&[day("2026-12-10", BRIEF, &[70])]).on("2026-12-10");
+        assert_eq!((night.silent, night.open.is_some()), (0, true));
+        // Today counts as soon as the owner writes, and a day with no
+        // brief opens nothing.
+        let written = tally(&[day("2026-12-10", BRIEF, &[480])]);
+        assert_eq!(written.clone().on("2026-12-10"), written);
+        assert_eq!(tally(&quiet).on("2026-12-11"), tally(&quiet));
+    }
+
+    #[test]
     fn a_one_slot_schedule_moves_and_keeps_its_days() {
         assert_eq!(
             schedule_at("30 7 * * 1-5", 8 * 60 + 55).as_deref(),
@@ -525,6 +574,11 @@ mod tests {
         );
         let few = advice(&tally(&days[..4]), Some(&brief("30 7 * * *")));
         assert_eq!(few, Advice::Few { written: 4 });
+        assert!(
+            Advice::Few { written: 1 }
+                .text()
+                .starts_with("1 morning with a turn is too few")
+        );
         assert!(few.text().starts_with("4 mornings with a turn are too few"));
         assert_eq!(advice(&tally(&[]), None), Advice::NoBrief);
         assert_eq!(

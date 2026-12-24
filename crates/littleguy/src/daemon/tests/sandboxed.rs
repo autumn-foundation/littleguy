@@ -2324,19 +2324,25 @@ async fn the_host_backend_runs_native_commands_until_outside_text_arrives() {
     let page = daemon
         .handle_request(UID, request("host-2", "use page"))
         .await;
-    assert!(matches!(page, Response::Reply { .. }), "{page:?}");
+    assert!(
+        matches!(page, Response::Reply { .. }),
+        "the page call gives a reply"
+    );
     let waiting = daemon
         .handle_request(UID, request("host-3", "run touch approved.txt"))
         .await;
     let Response::Waiting { approval, .. } = waiting else {
-        panic!("expected approval, got {waiting:?}");
+        panic!("the command did not wait for approval");
     };
     let output = work.path().join("approved.txt");
     assert!(!output.exists());
     let approved = daemon
         .handle_request(UID, Request::Approve { id: approval })
         .await;
-    assert!(matches!(approved, Response::Reply { .. }), "{approved:?}");
+    assert!(
+        matches!(approved, Response::Reply { .. }),
+        "the approved command gives a reply"
+    );
     assert!(output.is_file());
 }
 

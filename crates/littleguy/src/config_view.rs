@@ -326,6 +326,7 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
                 SandboxBackend::Process => "process",
                 SandboxBackend::Firecracker(_) => "firecracker",
                 SandboxBackend::Host { .. } => "host",
+                SandboxBackend::Seatbelt { .. } => "seatbelt",
             },
             "network": sandbox.network,
             "approve": sandbox.approve,

@@ -217,6 +217,7 @@ pub fn host_dir(config: Option<&SandboxConfig>) -> Option<PathBuf> {
         SandboxBackend::Host { work_dir } => {
             work_dir.clone().or_else(|| std::env::current_dir().ok())
         }
+        SandboxBackend::Seatbelt { work_dir } => Some(work_dir.clone()),
         SandboxBackend::Process | SandboxBackend::Firecracker(_) => None,
     }
 }
@@ -228,14 +229,20 @@ pub fn host_dir(config: Option<&SandboxConfig>) -> Option<PathBuf> {
 pub fn tool(
     runtime: Option<Runtime>,
     host: Option<&Path>,
+    seatbelt: bool,
 ) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
     let runtime = runtime?;
     #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
     if let Some(dir) = host {
-        return Some(host_code::HostCode::new(runtime, dir).shared());
+        let code = if seatbelt {
+            host_code::HostCode::seatbelt(runtime, dir)
+        } else {
+            host_code::HostCode::new(runtime, dir)
+        };
+        return Some(code.shared());
     }
     #[cfg(not(all(feature = "host-code", any(target_os = "linux", target_os = "macos"))))]
-    let _ = host;
+    let _ = (host, seatbelt);
     Some(SandboxTool::new(runtime).shared())
 }
 
@@ -246,6 +253,7 @@ pub fn tool(
 pub const fn tool(
     runtime: Option<Runtime>,
     _host: Option<&Path>,
+    _seatbelt: bool,
 ) -> Option<std::sync::Arc<dyn autumn_harvest_agent::Tool>> {
     match runtime {
         Some(runtime) => match runtime {},
@@ -282,17 +290,57 @@ pub fn runtime(
 ) -> Result<Arc<SandboxRuntime>> {
     toolchains.warn_of_other_pins(config);
     let config = &toolchains.apply(config);
-    if config.approve == SandboxApprove::Dangerous {
+    if config.approve == SandboxApprove::Dangerous
+        && !matches!(config.backend, SandboxBackend::Seatbelt { .. })
+    {
         tracing::warn!(
             "approve = \"dangerous\": each run_code call runs at once, with no wait and no review, even after outside text such as a web page; use it only on a machine or container that is thrown away after the task"
         );
     }
-    let backend: Arc<dyn Backend> = match &config.backend {
-        SandboxBackend::Process => process(&config.files)?,
-        SandboxBackend::Firecracker(fc) => firecracker(fc)?,
-        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)), secrets)?,
+    runtime_on(backend(config, secrets)?, config)
+}
+
+#[cfg(feature = "sandbox")]
+fn backend(config: &SandboxConfig, secrets: &[String]) -> Result<Arc<dyn Backend>> {
+    match &config.backend {
+        SandboxBackend::Process => process(&config.files),
+        SandboxBackend::Firecracker(fc) => firecracker(fc),
+        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)), secrets),
+        SandboxBackend::Seatbelt { work_dir } => {
+            seatbelt_backend(work_dir, &config.files, config.network)
+        }
+    }
+}
+
+#[cfg(all(feature = "host-code", target_os = "macos"))]
+fn seatbelt_backend(dir: &Path, files: &SandboxFiles, network: bool) -> Result<Arc<dyn Backend>> {
+    let SandboxFiles::Private { read_only } = files else {
+        anyhow::bail!("the seatbelt backend needs a private file policy");
     };
-    runtime_on(backend, config)
+    Ok(Arc::new(host::HostBackend::seatbelt(
+        dir, read_only, network,
+    )?))
+}
+
+#[cfg(all(feature = "host-code", not(target_os = "macos")))]
+fn seatbelt_backend(
+    _dir: &Path,
+    _files: &SandboxFiles,
+    _network: bool,
+) -> Result<Arc<dyn Backend>> {
+    anyhow::bail!("the seatbelt sandbox backend runs only on macOS")
+}
+
+#[cfg(all(feature = "sandbox", not(feature = "host-code")))]
+fn seatbelt_backend(
+    _dir: &Path,
+    _files: &SandboxFiles,
+    _network: bool,
+) -> Result<Arc<dyn Backend>> {
+    anyhow::bail!(crate::features::missing(
+        "backend = \"seatbelt\"",
+        "host-code"
+    ))
 }
 
 #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
@@ -380,7 +428,9 @@ fn limits_of(
 /// the network of `config`.
 fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     let policy = match config.backend {
-        SandboxBackend::Process | SandboxBackend::Host { .. } => SandboxPolicy::for_development(),
+        SandboxBackend::Process | SandboxBackend::Host { .. } | SandboxBackend::Seatbelt { .. } => {
+            SandboxPolicy::for_development()
+        }
         SandboxBackend::Firecracker(_) => SandboxPolicy::default(),
     };
     let network = if config.network {
@@ -391,7 +441,7 @@ fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     // The code of the host backend runs as `lg`, so it gets the `PATH` of
     // `lg`. A `PATH` too long for exec falls back to the engine one.
     let base = match config.backend {
-        SandboxBackend::Host { .. } => std::env::var("PATH")
+        SandboxBackend::Host { .. } | SandboxBackend::Seatbelt { .. } => std::env::var("PATH")
             .ok()
             .filter(|path| {
                 !path.is_empty()
@@ -489,12 +539,7 @@ pub fn job_runtime(
     toolchains: &ToolchainWatch,
 ) -> Result<Arc<SandboxRuntime>> {
     let config = &toolchains.apply(config);
-    let backend: Arc<dyn Backend> = match &config.backend {
-        SandboxBackend::Process => process(&config.files)?,
-        SandboxBackend::Firecracker(fc) => firecracker(fc)?,
-        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)), secrets)?,
-    };
-    job_runtime_on(backend, config, limits, running)
+    job_runtime_on(backend(config, secrets)?, config, limits, running)
 }
 
 #[cfg(feature = "jobs")]

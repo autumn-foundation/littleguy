@@ -123,6 +123,75 @@ async fn the_code_runs_in_the_work_dir() {
     assert_eq!(pwd, dir, "PWD names the work folder");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_confines_native_commands_and_their_output_files() {
+    let work = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    std::fs::write(source.path().join("source.txt"), "source\n").unwrap();
+    std::fs::write(outside.path().join("secret.txt"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), work.path().join("link")).unwrap();
+    let input = format!(
+        "owner = \"mark\"\n[sandbox]\nbackend = \"seatbelt\"\nwork_dir = {:?}\nread_only = [{:?}]\napprove = \"dangerous\"",
+        work.path(),
+        source.path()
+    );
+    let config = littleguy_core::Config::parse(&input)
+        .unwrap()
+        .sandbox
+        .unwrap();
+    let runtime =
+        crate::sandbox::runtime(&config, &[], &crate::sandbox::ToolchainWatch::default()).unwrap();
+    let code = "set -eu\ncat \"$1/source.txt\"\ncat \"$2/secret.txt\" && exit 2\n\
+                (echo wrong > \"$1/write.txt\") && exit 3\n\
+                (echo wrong > \"$2/write.txt\") && exit 4\n\
+                /usr/bin/nc -z -G 1 127.0.0.1 \"$3\" && exit 5\n\
+                ln \"$1/source.txt\" linked.txt && exit 6\necho kept > result.txt";
+    let request = SandboxRequest::new("sh", code)
+        .with_arg(source.path().to_str().unwrap())
+        .with_arg(outside.path().to_str().unwrap())
+        .with_arg(port)
+        .with_output("result.txt")
+        .with_output("link/secret.txt");
+    let outcome = runtime
+        .run(&request, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(outcome.success(), "{outcome:?}");
+    assert_eq!(outcome.stdout, "source\n");
+    assert_eq!(outcome.outputs.len(), 1);
+    assert_eq!(outcome.outputs[0].content, b"kept\n");
+    assert_eq!(outcome.skipped_outputs[0].path, "link/secret.txt");
+    assert!(!source.path().join("write.txt").exists());
+    assert!(!outside.path().join("write.txt").exists());
+    assert!(!work.path().join("linked.txt").exists());
+
+    let socket = work.path().join("owner.sock");
+    let _owner = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let config = littleguy_core::Config::parse(&format!("{input}\nnetwork = true\n"))
+        .unwrap()
+        .sandbox
+        .unwrap();
+    let runtime =
+        crate::sandbox::runtime(&config, &[], &crate::sandbox::ToolchainWatch::default()).unwrap();
+    let request = SandboxRequest::new(
+        "sh",
+        "set -eu\n/usr/bin/nc -z -G 1 127.0.0.1 \"$1\"\n\
+         /usr/bin/nc -U -z -w 1 \"$2\" && exit 7\necho connected",
+    )
+    .with_arg(listener.local_addr().unwrap().port().to_string())
+    .with_arg(socket.to_str().unwrap());
+    let outcome = runtime
+        .run(&request, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(outcome.success(), "{outcome:?}");
+    assert_eq!(outcome.stdout, "connected\n");
+}
+
 #[tokio::test]
 async fn a_file_that_one_call_writes_reaches_the_next_call() {
     let host = Host::plain();

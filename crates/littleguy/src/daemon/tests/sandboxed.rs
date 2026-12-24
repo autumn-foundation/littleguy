@@ -586,6 +586,85 @@ async fn a_cli_request_decided_in_discord_answers_the_approver() {
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
 }
 
+/// One Discord DM of `author` as the gateway hands it to the daemon, run
+/// as the job that the Discord loop sends.
+#[cfg(feature = "discord")]
+async fn dm_job(daemon: &mut Daemon, id: &str, author: &str, content: &str) -> Option<Outgoing> {
+    let (reply, answer) = oneshot::channel();
+    let message = DmMessage {
+        id: id.to_owned(),
+        channel_id: format!("dm{author}"),
+        author_id: author.to_owned(),
+        content: content.to_owned(),
+    };
+    let job = Job::Chat {
+        service: Service::Discord,
+        message,
+        relayed: false,
+        reply,
+    };
+    run_job(daemon, job).await;
+    answer.await.unwrap().unwrap()
+}
+
+/// A stranger who writes while a request waits for the owner is never
+/// held in memory. The daemon holds only the messages of a sender it
+/// delivers to the assistant. Before, it held every message, so a
+/// stranger grew the queue without bound while the owner was away.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stranger_who_writes_while_a_request_waits_is_never_held() {
+    let fake = FakeDiscord::start().await.unwrap();
+    for pairing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(CountingBackend::default());
+        let mut config = sandbox_config(Some("42"), 3600);
+        config.discord.allowed = vec![discord_sender("42").unwrap()];
+        config.discord.pairing = pairing;
+        let mut daemon = open_sandboxed(&dir.path().join("lg.db"), &config, &backend);
+        daemon
+            .chats
+            .set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+        let waiting = daemon
+            .handle_request(UID, request("c-1", "run echo hi"))
+            .await;
+        assert_eq!(
+            waiting,
+            Response::Waiting {
+                approval: 1,
+                connect: None
+            }
+        );
+
+        // A stranger writes 200 long messages while the request waits.
+        let long = "x".repeat(1_900);
+        let mut answers = Vec::new();
+        for n in 0..200 {
+            answers.push(dm_job(&mut daemon, &format!("99{n:04}"), "99", &long).await);
+        }
+        assert_eq!(
+            daemon.held.len(),
+            0,
+            "a stranger's message never waits in memory (pairing {pairing})"
+        );
+        for answer in answers {
+            if pairing {
+                let answer = answer.expect("a stranger gets a pairing answer at once");
+                assert_eq!(answer.channel_id, "dm99");
+                assert!(answer.text.contains("lg pair"), "{}", answer.text);
+                assert_eq!(answer.track, None, "a pairing answer moves no cursor");
+            } else {
+                assert_eq!(answer, None, "a stranger with no pairing is dropped");
+            }
+        }
+
+        // The owner's own message still waits for the decision.
+        assert_eq!(dm_job(&mut daemon, "4201", "42", "hello").await, None);
+        assert_eq!(daemon.held.len(), 1, "the owner's message waits");
+        assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+    }
+}
+
 /// A daemon with a sandbox, a hand clock and a fake Discord, for the
 /// kept answers of issue #191.
 #[cfg(feature = "discord")]

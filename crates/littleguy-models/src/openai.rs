@@ -133,6 +133,7 @@ impl std::fmt::Debug for OpenAiModel {
             .field("api_key", &"<redacted>")
             .field("base_url", &self.base_url)
             .field("model", &self.model)
+            .field("reasoning", &self.reasoning)
             .finish_non_exhaustive()
     }
 }

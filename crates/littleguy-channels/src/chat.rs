@@ -25,6 +25,16 @@ impl Service {
         }
     }
 
+    /// The longest message that littleguy sends on the service, in
+    /// characters. zerg splits at the same limits.
+    #[must_use]
+    pub const fn max_message_chars(self) -> usize {
+        match self {
+            Self::Discord => 2_000,
+            Self::Slack => 2_500,
+        }
+    }
+
     /// The service of `name`, or `None`.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
@@ -107,33 +117,39 @@ pub struct Button {
     pub style: ButtonStyle,
 }
 
-/// Splits `text` into messages of at most `max` characters.
+/// The first message of `text`, of at most `max` characters, and the text
+/// after it. The rest is empty when `text` fits in one message.
 ///
-/// A cut falls at the last line break of a piece when it has one, so code
-/// blocks and lists stay readable. A piece with no line break is cut at the
+/// A cut falls at the last line break of the head when it has one, so code
+/// blocks and lists stay readable. A head with no line break is cut at the
 /// limit.
 #[must_use]
+pub fn first_message(text: &str, max: usize) -> (&str, &str) {
+    let Some((limit, _)) = text.char_indices().nth(max.max(1)) else {
+        return (text, "");
+    };
+    let cut = text[..limit]
+        .rfind('\n')
+        .filter(|at| *at > 0)
+        .map_or(limit, |at| at + 1);
+    let (head, rest) = text.split_at(cut);
+    (head.trim_end_matches('\n'), rest)
+}
+
+/// Splits `text` into messages of at most `max` characters, each one cut by
+/// [`first_message`].
+#[must_use]
 pub fn split_message(text: &str, max: usize) -> Vec<String> {
-    let max = max.max(1);
     let mut pieces = Vec::new();
     let mut rest = text;
-    while rest.chars().count() > max {
-        let limit = rest
-            .char_indices()
-            .nth(max)
-            .map_or(rest.len(), |(at, _)| at);
-        let head = &rest[..limit];
-        let cut = head
-            .rfind('\n')
-            .filter(|at| *at > 0)
-            .map_or(limit, |at| at + 1);
-        pieces.push(rest[..cut].trim_end_matches('\n').to_owned());
-        rest = &rest[cut..];
+    loop {
+        let (piece, after) = first_message(rest, max);
+        pieces.push(piece.to_owned());
+        if after.is_empty() {
+            return pieces;
+        }
+        rest = after;
     }
-    if !rest.is_empty() || pieces.is_empty() {
-        pieces.push(rest.to_owned());
-    }
-    pieces
 }
 
 /// The two numbers of a message id: a Discord snowflake, or the seconds

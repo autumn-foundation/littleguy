@@ -50,20 +50,67 @@ fn query(now_ms: i64, buckets: usize) -> Drift {
     }
 }
 
+/// A store whose garden went through `eras`, and the time of its first
+/// fact. Era `n` holds at the end of bucket `n` of `span` ms.
+///
+/// The store stamps each fact with the wall clock, so a slow runner can
+/// write past the end of a bucket. Then it gives none.
+async fn try_eras(eras: &[&[&str]], span: i64) -> Option<(AletheiaStores, i64)> {
+    let store = store().await;
+    let mut before: &[&str] = &[];
+    let mut first = None;
+    for (end, era) in (1..).zip(eras.iter().copied()) {
+        for fact in before {
+            store
+                .apply(&scope(), remove(fact), &EditKey::new(format!("end:{fact}")))
+                .await
+                .unwrap();
+        }
+        facts(&store, era).await;
+        before = era;
+        let written = now_ms();
+        let from = match first {
+            Some(from) => from,
+            None => {
+                store
+                    .drift(&query(written, eras.len()))
+                    .await
+                    .unwrap()
+                    .from_ms?
+            }
+        };
+        first = Some(from);
+        let end_ms = from + end * span;
+        if written >= end_ms {
+            return None;
+        }
+        // The next era starts after the end of this bucket.
+        while now_ms() <= end_ms {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    first.map(|from| (store, from))
+}
+
+/// A store whose garden went through `eras`, and the end of the last one.
+/// Each era ends when the next one starts, and fills one bucket. A runner
+/// too slow for one span gets a longer one.
+async fn in_eras(eras: &[&[&str]]) -> (AletheiaStores, i64) {
+    let mut span = 400;
+    loop {
+        if let Some((store, from)) = try_eras(eras, span).await {
+            let count = i64::try_from(eras.len()).unwrap();
+            return (store, from + count * span);
+        }
+        span *= 2;
+        assert!(span < 60_000, "the writes of one era take over 30 s");
+    }
+}
+
 /// A store whose garden was soil, then became robots: the soil facts
 /// ended when the robots came.
 async fn two_eras() -> (AletheiaStores, i64) {
-    let store = store().await;
-    facts(&store, &SOIL).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    for fact in SOIL {
-        store
-            .apply(&scope(), remove(fact), &EditKey::new(format!("end:{fact}")))
-            .await
-            .unwrap();
-    }
-    facts(&store, &ROBOTS).await;
-    (store, now_ms() + 50)
+    in_eras(&[&SOIL, &ROBOTS]).await
 }
 
 #[tokio::test]
@@ -289,55 +336,10 @@ const POND: [&str; 4] = [
     "the garden pond needs a pump for the fish",
 ];
 
-/// A store whose garden was soil, then robots, then a pond, and the time
-/// of its first fact. Era `n` holds at the end of bucket `n` of `span` ms.
-///
-/// The store stamps each fact with the wall clock, so a slow runner can
-/// write past the end of a bucket. Then it gives none.
-async fn three_eras(span: i64) -> Option<(AletheiaStores, i64)> {
-    let store = store().await;
-    let eras: [&[&str]; 3] = [&SOIL, &ROBOTS, &POND];
-    let mut before: &[&str] = &[];
-    let mut first = None;
-    for (end, era) in (1..).zip(eras) {
-        for fact in before {
-            store
-                .apply(&scope(), remove(fact), &EditKey::new(format!("end:{fact}")))
-                .await
-                .unwrap();
-        }
-        facts(&store, era).await;
-        before = era;
-        let written = now_ms();
-        let from = match first {
-            Some(from) => from,
-            None => store.drift(&query(written, 3)).await.unwrap().from_ms?,
-        };
-        first = Some(from);
-        let end_ms = from + end * span;
-        if written >= end_ms {
-            return None;
-        }
-        // The next era starts after the end of this bucket.
-        while now_ms() <= end_ms {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-    first.map(|from| (store, from))
-}
-
 #[tokio::test]
 async fn each_jump_lists_the_facts_that_came_in_since_the_jump_before() {
-    // A runner too slow for one span gets a longer one.
-    let mut span = 400;
-    let (store, from) = loop {
-        if let Some(eras) = three_eras(span).await {
-            break eras;
-        }
-        span *= 2;
-        assert!(span < 60_000, "the writes of one era take over 30 s");
-    };
-    let found = store.drift(&query(from + 3 * span, 3)).await.unwrap();
+    let (store, now) = in_eras(&[&SOIL, &ROBOTS, &POND]).await;
+    let found = store.drift(&query(now, 3)).await.unwrap();
     assert_eq!(found.jumps.len(), 2, "{found:?}");
     let texts =
         |jump: &Jump| -> Vec<String> { jump.rows.iter().map(|hit| hit.text.clone()).collect() };

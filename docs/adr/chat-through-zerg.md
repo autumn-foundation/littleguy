@@ -36,7 +36,9 @@ which wakes it. zerg also already proxies the provider calls of an agent
    notice with buttons and each brief through the relay:
    `POST <url>/send` with `service`, `channel`, `text` and `buttons`, and
    `POST <url>/dm` with `service` and `user`, which answers `channel`.
-   lg sends the full text. zerg splits and escapes it for its service.
+   zerg splits and escapes each text for its service. lg sends a long text
+   that it may try again one message at a time, at the same limits (ADR
+   `a-retry-sends-only-what-is-left`).
 3. **The relay is one more way in.** zerg calls two hooks with the owner
    hook token. Each hook checks the token before it reads the body. The
    two hooks are:

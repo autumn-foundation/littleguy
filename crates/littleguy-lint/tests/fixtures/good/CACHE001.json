@@ -1,0 +1,7 @@
+{
+  "segments": [
+    {"origin": "charter", "role": "system", "stability": "static", "trust": "owner", "kind": "charter", "text": "You are a helper."},
+    {"origin": "memory", "role": "system", "stability": "volatile", "trust": "owner", "kind": "other", "text": "Mark likes short answers."},
+    {"origin": "message 1", "role": "user", "stability": "turn", "trust": "owner", "kind": "other", "text": "It is 16:18. Hello."}
+  ]
+}

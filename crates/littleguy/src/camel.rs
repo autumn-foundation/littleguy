@@ -34,15 +34,15 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use autumn_harvest::entity::ENTITY_OP_SIGNAL;
 use autumn_harvest_agent::{AGENT_WORKFLOW_NAME, Agent, AgentId, AgentOp};
 use autumn_harvest_plugin::connector::{
-    ConnectorError, EventSource, MappedMessage, MappingError, MessageCoordinates, MessageCtx,
-    SourceBinding,
+    ConnectorError, DispatchOutcome, EventSource, MappedMessage, MappingError, MessageCoordinates,
+    MessageCtx, PassSummary, SourceBinding,
 };
 use autumn_harvest_sqlite::SqliteAuthStore;
 use camel_api::{Body, CamelError, Exchange, RuntimeCommand, Value};
@@ -180,14 +180,15 @@ pub struct Links {
 }
 
 impl Mapper {
-    /// Maps one camel message to an op for the assistant.
+    /// Maps one camel message to an op for the assistant. Returns the op
+    /// and the sender of the message.
     ///
     /// # Errors
     ///
     /// Returns `Deserialize` for a body that is not UTF-8 or a message with
     /// no stable id, and `Rejected` for a route that the routing table
     /// drops. Each one is poison, so it goes to the dead letters.
-    pub fn map(&self, ctx: &MessageCtx) -> Result<MappedMessage, MappingError> {
+    pub fn map(&self, ctx: &MessageCtx) -> Result<(MappedMessage, SenderId), MappingError> {
         let route_id = ctx
             .header(ROUTE_HEADER)
             .ok_or_else(|| MappingError::Rejected(format!("the message has no {ROUTE_HEADER}")))?;
@@ -223,6 +224,7 @@ impl Mapper {
                 )));
             }
         }
+        let sender = inbound.sender.clone();
         // The model reads the time at the head of the message (ADR 0065).
         #[cfg(feature = "clock")]
         let text = self.zone.as_ref().map_or_else(
@@ -232,23 +234,77 @@ impl Mapper {
         #[cfg(not(feature = "clock"))]
         let text = inbound.text;
         let op = AgentOp::message_with_id(text.as_str(), message_id.as_str());
-        Ok(MappedMessage::new(
-            self.assistant.as_str(),
-            Agent::payload(&op),
-        ))
+        let mapped = MappedMessage::new(self.assistant.as_str(), Agent::payload(&op));
+        Ok((mapped, sender))
+    }
+}
+
+/// The senders of the messages that the mapper mapped since the last take.
+/// A batch hides its messages, so the mapper keeps the senders beside it.
+type Heard = Arc<Mutex<Vec<SenderId>>>;
+
+/// The senders of the messages that `applied` wrote as new ops. `senders`
+/// has the sender of each mapped message, in the order of the batch. A
+/// message that came again writes nothing, so no run answers it.
+#[must_use]
+pub fn taken(applied: &AppliedBatch, senders: Vec<SenderId>) -> Vec<SenderId> {
+    applied
+        .outcomes()
+        .filter(|outcome| {
+            !matches!(
+                outcome,
+                DispatchOutcome::Malformed(_) | DispatchOutcome::MappingRejected(_)
+            )
+        })
+        .zip(senders)
+        .filter(|(outcome, _)| matches!(outcome, DispatchOutcome::Dispatched { .. }))
+        .map(|(_, sender)| sender)
+        .collect()
+}
+
+/// The receiving end of the bridge. One loop reads it.
+#[derive(Debug, Clone)]
+pub struct Inbox {
+    inbound: Arc<SqliteInbound>,
+    heard: Heard,
+}
+
+impl Inbox {
+    /// Waits up to `timeout` for a batch. Returns it with its senders.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the source, such as a closed bridge.
+    pub async fn receive(
+        &self,
+        timeout: Duration,
+    ) -> Result<(InboundBatch, Vec<SenderId>), ConnectorError> {
+        let batch = self.inbound.receive(timeout).await?;
+        let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok((batch, std::mem::take(&mut *heard)))
+    }
+
+    /// Settles each message of `applied`, so its route goes on.
+    pub async fn settle(&self, applied: AppliedBatch) -> PassSummary {
+        self.inbound.settle(applied).await
     }
 }
 
 /// The connector binding of every route. A reload replaces the mapper
-/// behind `mapper`.
+/// behind `mapper`. `heard` gets the sender of each mapped message.
 #[must_use]
-pub fn binding(mapper: Arc<RwLock<Mapper>>) -> SourceBinding {
+fn binding(mapper: Arc<RwLock<Mapper>>, heard: Heard) -> SourceBinding {
     SourceBinding::signals_with_start(BINDING, STREAM, AGENT_WORKFLOW_NAME, ENTITY_OP_SIGNAL)
         .map_raw(move |ctx| {
-            mapper
+            let (message, sender) = mapper
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
-                .map(ctx)
+                .map(ctx)?;
+            heard
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(sender);
+            Ok(message)
         })
 }
 
@@ -462,6 +518,8 @@ pub fn senders(routes: &[CamelRoute]) -> Result<Vec<SenderId>> {
 pub struct Apply {
     /// The mapped messages.
     pub batch: InboundBatch,
+    /// The sender of each mapped message (ADR `a-provider-call-says-why`).
+    pub senders: Vec<SenderId>,
     /// Where the applied batch goes back.
     pub reply: oneshot::Sender<AppliedBatch>,
 }
@@ -470,7 +528,7 @@ pub struct Apply {
 pub struct Camel {
     context: CamelContext,
     source: Arc<CamelSource>,
-    inbound: Arc<SqliteInbound>,
+    inbound: Inbox,
     mapper: Arc<RwLock<Mapper>>,
     routes: Vec<CamelRoute>,
     asker: Asker,
@@ -531,8 +589,9 @@ impl Camel {
         let (source, component) = HarvestBridge::new(STREAM);
         let store = SqliteAuthStore::open(db)
             .with_context(|| format!("opening the dead letters in {}", db.display()))?;
+        let heard = Heard::default();
         let inbound = SqliteInbound::new(
-            binding(Arc::clone(&mapper)),
+            binding(Arc::clone(&mapper), Arc::clone(&heard)),
             Arc::clone(&source) as Arc<dyn EventSource>,
         )
         .context("the camel binding")?
@@ -566,7 +625,10 @@ impl Camel {
         let camel = Self {
             context,
             source,
-            inbound: Arc::new(inbound),
+            inbound: Inbox {
+                inbound: Arc::new(inbound),
+                heard,
+            },
             mapper,
             routes,
             asker,
@@ -679,8 +741,8 @@ impl Camel {
 
     /// The bridge, for the loop that receives and settles.
     #[must_use]
-    pub fn inbound(&self) -> Arc<SqliteInbound> {
-        Arc::clone(&self.inbound)
+    pub fn inbound(&self) -> Inbox {
+        self.inbound.clone()
     }
 
     /// Stops the routes and closes the bridge. A message in flight is not
@@ -733,10 +795,10 @@ fn command_id() -> String {
 /// Receives batches, has the runtime task apply them, and settles them.
 /// `wrap` turns each batch into a job of `jobs`. It ends when the bridge
 /// closes or the runtime task stops.
-pub async fn pump<T>(inbound: Arc<SqliteInbound>, jobs: mpsc::Sender<T>, wrap: fn(Apply) -> T) {
+pub async fn pump<T>(inbox: Inbox, jobs: mpsc::Sender<T>, wrap: fn(Apply) -> T) {
     loop {
-        let batch = match inbound.receive(RECEIVE_WAIT).await {
-            Ok(batch) => batch,
+        let (batch, senders) = match inbox.receive(RECEIVE_WAIT).await {
+            Ok(received) => received,
             Err(ConnectorError::Closed) => return,
             Err(error) => {
                 tracing::warn!(%error, "a camel receive failed");
@@ -748,13 +810,18 @@ pub async fn pump<T>(inbound: Arc<SqliteInbound>, jobs: mpsc::Sender<T>, wrap: f
             continue;
         }
         let (reply, applied) = oneshot::channel();
-        if jobs.send(wrap(Apply { batch, reply })).await.is_err() {
+        let apply = Apply {
+            batch,
+            senders,
+            reply,
+        };
+        if jobs.send(wrap(apply)).await.is_err() {
             return;
         }
         let Ok(applied) = applied.await else {
             return;
         };
-        let summary = inbound.settle(applied).await;
+        let summary = inbox.settle(applied).await;
         tracing::info!(
             received = summary.received,
             acked = summary.acked,
@@ -881,7 +948,7 @@ mod tests {
     #[test]
     fn a_message_becomes_an_op_for_the_assistant() {
         let one = table(vec![route("inbox", Some("Read it."))], &["camel:inbox"]);
-        let mapped = one
+        let (mapped, _) = one
             .map(&ctx(
                 &[(ROUTE_HEADER, "inbox")],
                 Some("file:/in/a@1"),
@@ -892,7 +959,7 @@ mod tests {
         let op = AgentOp::message_with_id("Read it.\n\nhello", "camel:inbox:file:/in/a@1");
         assert_eq!(mapped.payload, Agent::payload(&op));
         let bare = table(vec![route("inbox", None)], &["camel:inbox"]);
-        let mapped = bare
+        let (mapped, _) = bare
             .map(&ctx(&[(ROUTE_HEADER, "inbox")], Some("x"), b"hello"))
             .unwrap();
         assert_eq!(
@@ -906,7 +973,7 @@ mod tests {
     fn a_message_starts_with_the_clock_line_of_the_owner() {
         let mut one = table(vec![route("inbox", Some("Read it."))], &["camel:inbox"]);
         one.zone = Some(crate::clock::zone("America/New_York"));
-        let mapped = one
+        let (mapped, _) = one
             .map(&ctx(&[(ROUTE_HEADER, "inbox")], Some("x"), b"hello"))
             .unwrap();
         let payload = mapped.payload.to_string();

@@ -1,0 +1,6 @@
+- Check a source before you answer. Do not guess.
+- Use plain words, never jargon.
+- Lead with the answer.
+- Say what is uncertain.
+- Never delete a file.
+- Be kind.

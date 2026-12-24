@@ -660,7 +660,8 @@ tools = []                      # more tools, such as "fleet__fleet_chat"
   Seal the key as `LG_BRAVE_API_KEY` (see [House keys](#house-keys)), or
   set it in the environment; without it there is no search tool.
 - The workspace keeps its files in `workspace/`, next to `lg.db`, and they
-  survive a restart. A path stays inside the workspace. `search_notes`
+  survive a restart. With `LG_SAN_MATEO_KEY` they are encrypted on disk
+  (see [House keys](#house-keys)). A path stays inside the workspace. `search_notes`
   finds the files that hold some words, so littleguy can find a file
   whose path it forgot. It reads no note: `read_note` with a query
   searches those. It only reads, so a heartbeat may use it. It comes
@@ -982,6 +983,26 @@ still cannot call `run_code`.
 [ADR 0064](docs/adr/0064-code-with-no-network-runs-unasked.md) explains the
 design.
 
+### Native commands on macOS
+
+The `host` backend runs native commands as the macOS user who starts `lg`.
+Commands have that user's file and network access. `work_dir` sets the
+starting folder. macOS still applies its privacy permissions.
+
+```toml
+[sandbox]
+backend = "host"
+work_dir = "/absolute/path/to/project"
+network = true
+approve = "untrusted"
+```
+
+Restart `lg serve` after changing the backend. With `approve = "untrusted"`,
+commands run immediately in an owner conversation until it includes outside
+content, such as a fetched webpage. Subsequent commands in that conversation
+wait for approval. Use `lg approvals` and `lg approve <id>` to review and run
+a waiting command. `approve = "always"` asks before every command.
+
 ### Code on a throwaway box
 
 In a task container that is thrown away after one task, such as a Harbor
@@ -1007,10 +1028,10 @@ disposable.** With these two settings:
 - No call waits for a person and no reviewer looks at it, even after the
   assistant read a web page. A page can steer the assistant into code
   that runs as you, with the network.
-- The code can read the environment of `lg` through `/proc`, with the
-  model keys in it, and reach the socket of `lg`. The backend leaves out
-  each `LG_*` variable, each variable whose name ends as a key, a token
-  or a password does (`_KEY`, `_TOKEN`, `_PAT`, `_AUTH`, `_DSN`,
+- The code can reach the socket of `lg`. On Linux it can also read the
+  environment of `lg` through `/proc`, with the model keys in it. The backend
+  leaves out each `LG_*` variable, each name with a secret suffix
+  (`_KEY`, `_TOKEN`, `_PAT`, `_AUTH`, `_DSN`,
   `_HEADERS` and the like), and each variable that the config names, such
   as a `bearer_env` or the `env` list of an MCP server. That only keeps
   them out of the code's own environment. A secret under another name,
@@ -1032,6 +1053,27 @@ backend, the backend still bounds the code, but nothing asks you first.
 `lg serve` logs a warning at start for each.
 [ADR: Code runs unasked on a throwaway box](docs/adr/code-runs-unasked-on-a-throwaway-box.md)
 explains the design.
+
+### Code in a cloned repository
+
+The workspace is a store of its own (`workspace/` beside `lg.db`), not a
+folder that you can clone into. `read_file`, `list_files` and
+`grep_files` read only that store. So they never see a repository on the
+disk, whoever cloned it. To work on one, give the assistant a tool that
+reaches its folder:
+
+- **Zed or another ACP editor.** Open the repository there and add
+  `lg acp`. `editor_read` and `editor_edit` work on its files, and
+  `editor_run` runs commands with `[editor] run = true`. It needs no
+  `[sandbox]`. See [In an editor](#in-an-editor).
+- **`backend = "host"`**, with `work_dir` as the folder of the clone. The
+  assistant reads and changes the files with `run_code`. The code runs as
+  you, with no isolation.
+- **`[projects]`**, for an agent behind zerg.
+
+With `backend = "process"`, `~` in a call is the work folder of that call,
+and it goes when the call ends. So a clone into `~` is not there in the
+next call.
 
 ## Saved scripts
 
@@ -1333,6 +1375,11 @@ lg run "summarize the files in this folder"
 echo "fix the failing test" | lg run -    # `-` reads the task from stdin
 ```
 
+A task is one message, and one message holds at most 256 KiB, counted as
+JSON, where a line break takes two bytes. The lines that `lg` puts over
+the task, such as the time, count too. A longer task fails and says so.
+Put the long part in a file, and name the file in the task.
+
 It reads the config as `lg serve` does (`--config`, `LG_CONFIG_TOML` or
 the default file) and takes the same model flags: `--model`,
 `--model-name`, `--base-url`, `--reasoning` and the rest. When the
@@ -1359,7 +1406,10 @@ the op, as the first tick of
   `--message-id` on it runs nothing again. A run of an earlier version
   does not count: its key had no `cli-id-` prefix. `LG_DB` does not
   apply: only `--db` names a database, so a task never lands in the
-  conversation of `lg serve` by accident.
+  conversation of `lg serve` by accident. An op is durable, so a task
+  that `--timeout` or a signal cut in a model call is not lost on a kept
+  `--db`: the next task there finishes it first. That takes time, which
+  counts toward the `--timeout` of the next task, and tokens.
 - **Flags of its own.** `--message-id` names the task, and the session of
   its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
   tool rounds and wins over `max_steps` of the config.
@@ -1380,8 +1430,8 @@ the op, as the first tick of
   text that the model wrote beside a tool round that ran, if any), a call that
   waits for an approval (`lg run` cannot approve one), `--timeout`, or an
   answer that cannot be written to stdout. `2` when the task could not
-  start, such as a bad config, a missing key or a database that another
-  `lg` holds. `SIGINT`, `SIGTERM` and `SIGHUP` stop the task as
+  start, such as a bad config, a missing key, a task too long for one
+  message or a database that another `lg` holds. `SIGINT`, `SIGTERM` and `SIGHUP` stop the task as
   `--timeout` does, and the status is 128 and the number of the signal,
   such as `143` for `SIGTERM`.
 - **Processes.** Before it exits, `lg run` kills each process that it
@@ -1442,7 +1492,8 @@ files = false                      # the files are in /app: run_code reads and w
 
 The command line, as the manifest of the Harness Leaderboard would run it,
 with the key of the meter in `OPENAI_API_KEY`. The task comes on stdin,
-because Linux caps one argument at 128 KiB:
+because Linux caps one argument at 128 KiB. On stdin, the 256 KiB of one
+message is the cap:
 
 ```sh
 lg run --config /installed-agent/lg.toml \
@@ -1487,7 +1538,8 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
 - **Commands.** `/new`, `/approvals`, `/ahead`, `/lately`, `/spend` and
   `/recall` run as `lg` runs them, and answer with the same text.
 - **Restarts.** After Zed or `lg serve` restarts, the last thread reopens
-  with its turns, and your next message goes on in it. That needs the
+  with its last 200 turns, and your next message goes on in it. A longer
+  thread first says how many older turns stay in `lg history`. That needs the
   thread to be in the conversation that goes on now. A thread that a
   `/new` left behind, or one where you typed nothing since the `/new`,
   does not reopen. Start a new thread then: it goes on with the current
@@ -1735,6 +1787,12 @@ such as a heartbeat, gets a grant that only reads, so San Mateo refuses its
 write. A tool that you name in `[permissions] tools` keeps its write. One
 that always asks, such as `api_send`, still waits for you
 ([ADR](docs/adr/calls-through-a-grant.md)).
+
+Each call also says why. The goal is the message that you sent, cut to 500
+characters, or the timer that woke the assistant, such as `heartbeat` or
+`follow-up on wake 3`. The intent is fixed for each tool, such as `read
+mail`. San Mateo writes both to the call log of the grant, on this machine
+or on the [remote](#any-api). They never go to Google.
 [ADR 0010](docs/adr/0010-mail-and-calendar.md) explains the design.
 
 ## Any API
@@ -1762,6 +1820,8 @@ integrations = ["github"]   # leave it out for every integration
 - `api_send` sends a `POST`, `PUT`, `PATCH` or `DELETE`. Each call waits
   for you, and you see the method, the path and the body first. A tick
   never sends one.
+- Both take an optional `intent`: a few words of the model on what the call
+  is for.
 
 The model names a path, never a host. San Mateo sends the call to the base
 URL of the provider in its catalog and adds the token, so no tool sees a
@@ -1781,6 +1841,28 @@ A call goes to `<url>/grant/proxy/<integration>/<path>`. With no connection,
 the call waits, and the notice and `lg connect` give the link of the remote.
 The older `bearer_env`, the MCP token of zerg with a URL that ends in `/sm`,
 works for one release more.
+
+Each call says why, and San Mateo writes it to the call log of the grant. In
+the remote mode, that log is on the remote. The purpose never goes to the
+provider.
+
+- The goal is what started the work: the first 500 characters of your
+  message, or the name of the timer. For a message from a colleague or a
+  camel route, it names the sender only. It never holds the text of a tool
+  result or of a wake.
+- The intent is the `intent` of the call, cut to 255 characters. With none,
+  it is `call api_get` or `call api_send`.
+
+To make the grant of lg refuse a call with no purpose, set the switch. lg
+says both on each tool call, so its tools still work. With `remote`, the
+remote mints the grant, so set it there.
+
+```toml
+[san_mateo]
+require_purpose = true   # off by default
+```
+
+[ADR](docs/adr/a-provider-call-says-why.md) explains the design.
 
 ### A call waits for a connect
 
@@ -2371,7 +2453,7 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | none | `DISCORD_BOT_TOKEN` | unset: no Discord |
 | none | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | unset: no Slack |
 | none | `SLACK_SIGNING_SECRET` | unset: Slack over Socket Mode, if at all |
-| none | `LG_SAN_MATEO_KEY` | required with `[san_mateo]` or a `house-keys.json` |
+| none | `LG_SAN_MATEO_KEY` | required with a local `[san_mateo]` or a `house-keys.json`. It also encrypts the workspace |
 | none | `LG_SAN_MATEO_KEY_ID`, `LG_SAN_MATEO_KEY_RETIRED` | `k1`, unset: only for a rotation |
 | none | `LG_HOOK_TOKEN` | required with `[hooks]` |
 | none | `LG_REPLICA_ACCESS_KEY_ID`, `LG_REPLICA_SECRET_ACCESS_KEY` | required with `[durability.replica.s3]` |
@@ -2407,6 +2489,17 @@ both. A name that is not sealed still comes from the environment, so a
 setup with no file works as before. A value never comes from an argument.
 `lg serve` reads the file at start, so a change applies at the next start.
 A sealed key that does not open stops the start and names the key.
+
+The ring also encrypts the workspace. The first start with
+`LG_SAN_MATEO_KEY` makes a data key and seals it in `house-keys.json` as
+`workspace-key`. Each new snapshot in `workspace/` is then encrypted, and
+an older plain one is encrypted when a file tool first reads it. So keep
+`house-keys.json` and `workspace/` together in a backup: without the key,
+the files are lost. `lg keys remove workspace-key` refuses while
+`workspace/` exists or an `lg` runs. An `lg` from before this change cannot read an
+encrypted workspace. With no `LG_SAN_MATEO_KEY`, the snapshots stay plain
+and the log says so
+([ADR](docs/adr/the-workspace-is-encrypted-at-rest.md)).
 
 To rotate the ring, keep the old key as retired under its id, set a new
 key with a new id, and seal each key again:
@@ -2523,12 +2616,48 @@ or a pairing code added them. Anyone else gets a code, or nothing when
 of the config file are allowed senders. `formal/verus/src/pairing.rs` proves
 when a code is live and when a new one is issued.
 
+## Prompt linter
+
+`lg-lint` finds bugs in prompts, skills and tool schemas. It calls no model
+and gives no score.
+
+```sh
+cargo run -p littleguy-lint -- check AGENTS.md skills/
+cargo run -p littleguy-lint -- check --as charter prompt.md --format json
+cargo run -p littleguy-lint -- compare first.json second.json
+```
+
+`check` reads a file by its name: `SKILL.md` is a skill, `AGENTS.md` and
+`CLAUDE.md` are project files, `.json` is one captured request, and any
+other file is a system prompt. A folder gives its `SKILL.md`, `AGENTS.md`
+and `CLAUDE.md` files. `compare` reads two captured requests of one
+conversation, and finds what breaks the provider cache. The JSON is a
+`PromptBundle` of `crates/littleguy-lint/src/bundle.rs`. An error exits
+with 1, and a file that does not read with 2.
+
+| Rule | Level | It finds |
+|---|---|---|
+| `CACHE001` | error | Text that changes before text that does not |
+| `CACHE002` | error | Tools in another order, or as other bytes, in the second request |
+| `SEC001` | error | Outside text in the system prompt, or in a user message with no marks |
+| `TOOL001` | error | A choice or a required field that only the text names, or a tool that is not there |
+| `STRUCT001` | warning | A system prompt over 350 words, or a project file over 6,000 |
+| `STRUCT002` | warning | One sentence with four conditions, one of them an exception |
+| `STRUCT003` | warning | Over 40% of the sentences only say what not to do |
+| `STRUCT005` | warning | A skill with a version, date or port that no step checks |
+
+`<!-- lg-lint: allow(STRUCT002) -->` turns a rule off for its line and the
+next line with text, or for the whole text when the rule is about its
+length or its share of prohibitions. The ADR
+[a linter for prompts](docs/adr/lg-lint.md) holds the source of each rule.
+
 ## Layout
 
 | Path | What it holds |
 |---|---|
 | `crates/littleguy-core` | Ids, config, the routing kernel and pairing codes. No I/O. |
 | `crates/littleguy-channels` | Discord and Slack: the gateway supervisor, the Socket Mode client, their REST calls, and a fake of each for tests. |
+| `crates/littleguy-lint` | `lg-lint`: the linter for prompts, skills and tool schemas. It knows nothing of the other crates. |
 | `crates/littleguy-models` | `AgentModel` implementations: the offline model, Claude, and OpenAI or OpenRouter. |
 | `crates/littleguy-tools` | The tools: web fetch with its address guard, web search, the workspace files, the MCP client, and Gmail and Calendar. |
 | `crates/littleguy-stores` | The SQLite memory store and episode store, until the engine has its own, and the calls that wait for approval. |

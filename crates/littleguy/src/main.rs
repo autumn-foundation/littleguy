@@ -95,6 +95,7 @@ mod jobs;
 mod masking;
 mod memory;
 mod memory_health;
+mod message_cap;
 #[cfg(feature = "skills")]
 mod metaskill;
 #[cfg(feature = "aletheia")]
@@ -121,6 +122,7 @@ mod projects;
 #[cfg(feature = "prompt-optimizer")]
 mod prompt_evals;
 mod protocol;
+mod purpose;
 #[cfg(feature = "aletheia")]
 mod recall;
 #[cfg(feature = "compaction")]
@@ -196,6 +198,7 @@ mod watched;
 mod web;
 mod window;
 mod window_cap;
+mod workspace_blobs;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -2757,7 +2760,10 @@ async fn start_owner(
         socket,
     } = owner;
     // The house keys open first: each secret below reads through them.
-    let keys = Arc::new(house_keys::HouseKeys::load(&db, house_keys::process_env())?);
+    let keys = Arc::new(house_keys::HouseKeys::open(
+        &db,
+        &house_keys::process_env(),
+    )?);
     let secret = |var: &str| keys.get(var);
     let model = build_model(args, &db, secret)?;
     let links = links(
@@ -3054,7 +3060,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     // A job of the host backend runs as a process group of `lg`. The
     // daemon has stopped, so no job outlives it (ADR
     // `jobs-run-on-the-host`).
-    #[cfg(all(feature = "host-code", target_os = "linux"))]
+    #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
     sandbox::host::close();
     // The daemon has stopped, so the durable files ship the last writes.
     if let Ok(durable) = Arc::try_unwrap(durable) {

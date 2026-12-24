@@ -115,6 +115,29 @@ async fn a_one_shot_daemon_does_not_wait_on_a_call_that_cannot_retry() {
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
+/// A message over the cap of the engine names its size and the way out,
+/// on each channel, and the next message still runs (issue #578).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_too_long_for_the_engine_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(OfflineModel::new());
+    let mut daemon = open(&dir.path().join("lg.db"), Arc::clone(&model));
+    let long = "a".repeat(300_000);
+    let response = daemon.handle_request(UID, request("l-1", &long)).await;
+    let Response::Error { message } = response else {
+        panic!("a message over the cap was sent");
+    };
+    assert!(message.contains("too long"), "it says what is wrong");
+    assert!(message.contains("262144"), "it names the cap");
+    assert!(!message.contains("signal_payload"), "no word of the engine");
+    assert_eq!(model.calls(), 0);
+    let response = daemon.handle_request(UID, request("l-2", "hello")).await;
+    assert_eq!(
+        reply_text(&response),
+        "littleguy (offline): you said 'hello'"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_one_shot_daemon_answers_as_a_serving_one_when_nothing_retries() {
     let dir = tempfile::tempdir().unwrap();

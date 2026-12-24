@@ -133,3 +133,26 @@ fn the_tag_holds_after_text_that_follows_an_episode_list() {
         "Mark | likes | tea [outside] [episodes: r1, r2]"
     );
 }
+
+#[test]
+fn a_date_a_tag_and_episodes_do_not_make_another_text() {
+    let fact = "mark | lives in | Peru";
+    for same in [
+        "mark | lives in | Peru [episodes: 1:s2]",
+        "mark | lives in | Peru (2026-12-24) [episodes: 1:s2, 1:s3]",
+        "mark | lives in | Peru (2026-12-23) [outside] [episodes: 1:s4]",
+        " mark | lives in | Peru ",
+    ] {
+        assert!(same_text(fact, same), "{same}");
+        assert!(same_text(same, fact), "{same}");
+    }
+    for other in [
+        "",
+        "mark | lives in | Chile [episodes: 1:s2]",
+        "mark | lives in | peru",
+        "mark | lives in | Peru (2026)",
+        "mark | lives in | Peru [episodes: 1:s2] for now",
+    ] {
+        assert!(!same_text(fact, other), "{other}");
+    }
+}

@@ -58,7 +58,9 @@ fn description(runtime: &SandboxRuntime, work_dir: &Path) -> String {
         "Run code on this machine, in {dir}, and get its exit status, exit code, stdout, \
          stderr and output files. Runtimes: {}. There is no isolation: the code runs as the \
          user of the assistant, with the network. Files in {dir} persist between calls, so a \
-         later call sees what an earlier one wrote. The code file and the `files` of the \
+         later call sees what an earlier one wrote. They are not in your workspace, so \
+         read_file and grep_files never see them: read them here, such as with cat, sed or \
+         grep. The code file and the `files` of the \
          call go to a scratch folder beside each other, which the call removes. `outputs` \
          are paths relative to {dir}. A non-zero exit is a normal result: read stderr and \
          fix the code. The call ends when its main process exits, and each process that it \

@@ -39,7 +39,7 @@ A wake is a row in `memory.db`, and littleguy controls each write to it.
   time passed, the wake runs at the next tick, as one that came due while
   the daemon was down. The wake waits again only when this call cancelled
   it. The new column `wakes.cancelled_by` holds the key of that call
-  (schema 40).
+  (schema 43).
 - **No undo passes a bound.** At most 20 wakes wait, and at most 10 are in
   the chain since the owner last wrote. An undo of a cancel with no room
   gives `Conflict`. `formal/verus/src/wake_undo.rs` proves it.
@@ -57,15 +57,15 @@ A wake is a row in `memory.db`, and littleguy controls each write to it.
 - Under `enforce`, a tick books and cancels wakes with no ask, as it does
   with `off`. The bounds of ADR 0023 stay, and unattended runs stay
   read-only.
-- A shadow run holds no undo token, so it still counts a `wake` call as
-  one that `enforce` would stop (issue #555). The fix of that issue
-  waives each `Internal` tool that compensates, and `wake` is now one.
+- Under `shadow`, a `wake` call no longer counts as one that `enforce`
+  would stop, because it is an `Internal` tool that compensates (ADR
+  `write-reversibility-in-shadow`).
 - The class is `Residue`, not `Clean`. No fence keeps out a late forward
   of a call whose result the engine lost. The engine allows both classes
   for an `Internal` tool, so the owner sees no difference.
 - An undo that gives `Conflict` stops the walk, so each older step keeps
   its effect. The note to the model says so.
-- An older `lg` does not open a file of schema 40.
+- An older `lg` does not open a file of schema 43.
 - The writes of `plan` are the next candidate.
 
 ## Alternatives

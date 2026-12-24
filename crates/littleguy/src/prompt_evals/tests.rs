@@ -49,6 +49,7 @@ impl Trials for Fake {
                 }],
                 stale: false,
                 trajectory: spec.trajectory.then(|| String::from(r#"{"steps": []}"#)),
+                ..TrialResult::default()
             }
         })
     }

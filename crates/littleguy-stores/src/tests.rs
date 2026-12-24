@@ -404,6 +404,52 @@ mod approvals {
     }
 
     #[test]
+    fn a_record_keeps_the_first_goal_of_its_run() {
+        let stores = store();
+        let id = stores
+            .record_notice(&notice("r:e:s1", "tool_approval:1:0:c", &json!({})))
+            .unwrap();
+        assert_eq!(stores.approval_goal(id).unwrap(), None);
+        stores.keep_approval_goal(id, "find tea").unwrap();
+        stores.keep_approval_goal(id, "find milk").unwrap();
+        assert_eq!(
+            stores.approval_goal(id).unwrap().as_deref(),
+            Some("find tea")
+        );
+        assert_eq!(stores.approval_goal(id + 1).unwrap(), None);
+    }
+
+    /// Other changes took versions 40 and 41, so a file can have either one
+    /// and no goal.
+    #[test]
+    fn a_file_of_an_earlier_version_gets_the_goal_and_keeps_its_records() {
+        for version in [39, 40, 41] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("memory.db");
+            let id = SqliteStores::open(&path)
+                .unwrap()
+                .record_notice(&notice("r:e:s1", "tool_approval:1:0:c", &json!({})))
+                .unwrap();
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch("ALTER TABLE approvals DROP COLUMN goal")
+                .unwrap();
+            conn.pragma_update(None, "user_version", version).unwrap();
+            drop(conn);
+            let stores = SqliteStores::open(&path).unwrap();
+            assert_eq!(stores.approval_goal(id).unwrap(), None, "{version}");
+            stores.keep_approval_goal(id, "find tea").unwrap();
+            let goal = stores.approval_goal(id).unwrap();
+            assert_eq!(goal.as_deref(), Some("find tea"), "{version}");
+            drop(stores);
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let found: i64 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(found, crate::SCHEMA_VERSION);
+        }
+    }
+
+    #[test]
     fn a_notice_is_claimed_decided_and_closed_once() {
         let stores = store();
         let args = json!({"runtime": "sh", "code": "echo hi"});

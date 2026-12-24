@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 
 use super::Op;
 use super::build::{Before, CallResult, Origin, Prompt, RunRecord, Said, Turn, Usage};
+use crate::daemon::one_shot::state_in;
 
 /// The activity of one model turn.
 const MODEL_TURN: &str = "agent_model_turn";
@@ -38,9 +39,6 @@ const TOOL_CALL: &str = "agent_tool_call";
 
 /// The signal that carries each op.
 const OP_SIGNAL: &str = autumn_harvest::entity::ENTITY_OP_SIGNAL;
-
-/// The side effect of each state snapshot.
-const STATE_SNAPSHOT: &str = autumn_harvest::entity::ENTITY_STATE_SIDE_EFFECT;
 
 /// The record of `op` of the agent `agent`, from the database `db`.
 ///
@@ -108,6 +106,41 @@ pub fn record(db: &Path, agent: &str, op: Op) -> Result<RunRecord> {
         record.system = history.earlier_system(oldest + 1)?;
     }
     Ok(record)
+}
+
+/// The id of the only assistant in the database `db`. The database of a
+/// trial is fresh, so it holds one.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read, or when it holds no
+/// assistant or more than one.
+#[cfg(feature = "skills")]
+pub fn sole_agent(db: &Path) -> Result<String> {
+    let reader =
+        SqliteReader::open(db).with_context(|| format!("opening {} to read", db.display()))?;
+    let filter = ExecutionFilter::new().workflow_name(AGENT_WORKFLOW_NAME);
+    let mut sole: Option<String> = None;
+    let mut page = filter.clone();
+    loop {
+        let found = reader
+            .list_executions(&page)
+            .context("listing the runs of the database")?;
+        for run in &found.executions {
+            let Some(id) = run.workflow_id.value() else {
+                bail!("a run of the database has no readable id");
+            };
+            match &sole {
+                Some(known) if known != id => bail!("the database holds more than one agent"),
+                Some(_) => {}
+                None => sole = Some(id.clone()),
+            }
+        }
+        match found.next {
+            Some(next) => page = filter.clone().before(next),
+            None => return sole.context("the database holds no run of an agent"),
+        }
+    }
 }
 
 /// The executions of the assistant, newest first.
@@ -181,7 +214,12 @@ impl History<'_> {
             return Ok(run.to_owned());
         }
         for exec in self.execs.clone() {
-            let Some(state) = self.events(exec)?.iter().rev().find_map(state_in) else {
+            let Some(state) = self
+                .events(exec)?
+                .iter()
+                .rev()
+                .find_map(|event| state_in(&event.event))
+            else {
                 continue;
             };
             let Some(segment) = state.segments.checked_sub(1) else {
@@ -230,23 +268,6 @@ fn run_of(event: &WorkflowEvent) -> Option<&str> {
     input.get("run_id").and_then(Value::as_str)
 }
 
-/// The agent state that `event` carries: a state snapshot, or the input
-/// of a checkpoint or of a start.
-fn state_in(event: &PagedEvent) -> Option<AgentState> {
-    let value = match &event.event {
-        WorkflowEvent::SideEffectRecorded {
-            name: Some(name),
-            value,
-            ..
-        } if name == STATE_SNAPSHOT => value,
-        WorkflowEvent::WorkflowContinuedAsNew { input, .. }
-        | WorkflowEvent::WorkflowStarted { input, .. } => input,
-        _ => return None,
-    };
-    let state = value.get("state").filter(|state| state.is_object())?;
-    serde_json::from_value(state.clone()).ok()
-}
-
 /// One scheduled model turn of the run.
 #[derive(Debug)]
 struct Pending {
@@ -285,6 +306,8 @@ struct Scan<'a> {
     signal: Option<(Option<String>, Option<String>, Option<Timestamp>)>,
     /// Whether the walk has reached the run.
     seen: bool,
+    /// The failed ops in the last state before the run.
+    failures: u64,
     /// The first state after the last event of the run.
     state: Option<AgentState>,
 }
@@ -300,6 +323,7 @@ impl<'a> Scan<'a> {
             system: None,
             signal: None,
             seen: false,
+            failures: 0,
             state: None,
         }
     }
@@ -313,6 +337,11 @@ impl<'a> Scan<'a> {
             }
         }
         for (index, event) in events.iter().enumerate() {
+            if !self.seen
+                && let Some(before) = state_in(&event.event)
+            {
+                self.failures = before.failures;
+            }
             match &event.event {
                 WorkflowEvent::SignalReceived {
                     signal_name,
@@ -353,7 +382,7 @@ impl<'a> Scan<'a> {
                 _ => {}
             }
             if self.state.is_none() && last.is_some_and(|last| index > last) {
-                self.state = state_in(event);
+                self.state = state_in(&event.event);
             }
         }
     }
@@ -425,11 +454,15 @@ impl<'a> Scan<'a> {
                 text,
                 at: said_at.or_else(|| self.first.as_ref().and_then(|first| first.at)),
             });
+        // A failed op counts one failure and leaves the answer, the stop
+        // and the transcript of the op before it in the state. So the state
+        // after a failed run holds nothing of the run.
         let state = self.state.filter(|state| {
-            run_number(self.run_id).is_some_and(|segment| {
-                state.segments == segment.saturating_add(1)
-                    && self.run_id.starts_with(&format!("{}:", state.incarnation))
-            })
+            state.failures <= self.failures
+                && run_number(self.run_id).is_some_and(|segment| {
+                    state.segments == segment.saturating_add(1)
+                        && self.run_id.starts_with(&format!("{}:", state.incarnation))
+                })
         });
         let transcript = state
             .as_ref()

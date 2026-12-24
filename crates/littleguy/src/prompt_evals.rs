@@ -188,10 +188,7 @@ pub struct RunCase {
 
 impl RunCase {
     fn eval(&self) -> EvalCase {
-        EvalCase {
-            task: self.task.clone(),
-            checks: self.checks.clone(),
-        }
+        EvalCase::new(self.task.clone(), self.checks.clone())
     }
 }
 
@@ -824,6 +821,7 @@ impl Step<'_> {
             task_skill: false,
             shelf: false,
             mcp_meta: None,
+            target: None,
         };
         let result = self.trials.run(spec).await;
         if result.stale {

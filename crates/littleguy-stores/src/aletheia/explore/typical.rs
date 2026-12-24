@@ -3,9 +3,11 @@
 //! The pool is the current nodes nearest to the topic, as `recall` finds
 //! them. Archetype scores the purity of each: its closeness to the
 //! centroid of the pool, from 0 to 1. The purest nodes are the core of the
-//! topic, and the least pure are its outliers. The kernel
-//! `littleguy_core::explore::split` cuts the two sides, so no node is in
-//! both.
+//! topic. The outliers are the least pure of the nodes that stand apart:
+//! the kernel `littleguy_core::explore::far` compares the distance of a node
+//! from the centroid with the median of the pool. So an even pool has no
+//! outliers (issue #471). The kernel `split` cuts the two sides, so no node
+//! is in both.
 //!
 //! Archetype sorts by purity with `partial_cmp(..).unwrap()`, so a `NaN`
 //! would panic in the engine. Only nodes with a finite vector reach it.
@@ -14,13 +16,13 @@ use autumn_harvest_agent::AgentError;
 use autumn_plugin_aletheiadb::aletheiadb;
 use autumn_plugin_aletheiadb::aletheiadb::core::id::NodeId;
 use autumn_plugin_aletheiadb::aletheiadb::experimental::archetype::Archetype;
-use littleguy_core::explore::split;
+use littleguy_core::explore::{FULL, MIN_SHAPE, far, permille, split};
 
 use super::super::graph::EMBEDDING;
 use super::{AletheiaStores, Recall, RecallKind, Recalled, agent, finite, words};
 
 /// The smallest pool. A smaller one has no shape.
-pub const MIN_POOL: u64 = 4;
+pub const MIN_POOL: u64 = MIN_SHAPE as u64;
 
 /// The largest pool.
 pub const MAX_POOL: u64 = 50;
@@ -53,8 +55,9 @@ pub struct Typical {
 pub struct Shape {
     /// The purest nodes, the purest first. Each score is its purity.
     pub core: Vec<Recalled>,
-    /// The least pure nodes, the least pure first. Each score is its
-    /// purity. No node of the core is here.
+    /// The least pure of the nodes that stand apart from the pool, the
+    /// least pure first. Each score is its purity. No node of the core is
+    /// here. Empty when no node stands apart.
     pub outliers: Vec<Recalled>,
     /// The nodes that Archetype scored.
     pub pool: usize,
@@ -140,11 +143,50 @@ impl AletheiaStores {
             .into_iter()
             .map(|(_, _, hit)| hit)
             .collect();
-        let (core, outliers) = split(ranked.len(), typical.limit);
+        let distances: Vec<u16> = ranked
+            .iter()
+            .map(|hit| FULL - permille(hit.score))
+            .collect();
+        let (core, outliers) = split(ranked.len(), apart(&distances), typical.limit);
         Ok(Shape {
             core: ranked[..core].to_vec(),
             outliers: ranked[outliers..].iter().rev().cloned().collect(),
             pool: ranked.len(),
         })
+    }
+}
+
+/// How many rows of a ranked pool stand apart from the rest: the last ones.
+/// `distances` holds the distance of each row from the centre in
+/// thousandths, the purest row first.
+fn apart(distances: &[u16]) -> usize {
+    let half = distances.len() / 2;
+    let Some(upper) = distances.get(half).copied() else {
+        return 0;
+    };
+    // An even pool has two middle rows, and its median lies between them.
+    let lower = if distances.len().is_multiple_of(2) {
+        distances[half - 1]
+    } else {
+        upper
+    };
+    let median = lower.midpoint(upper);
+    distances
+        .iter()
+        .rev()
+        .take_while(|distance| far(**distance, median))
+        .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apart;
+
+    #[test]
+    fn an_even_pool_takes_the_median_between_its_two_middle_rows() {
+        assert_eq!(apart(&[]), 0);
+        // The median is 15, not 20.
+        assert_eq!(apart(&[10, 10, 10, 20, 31, 32]), 2);
+        assert_eq!(apart(&[10, 10, 20, 31, 41]), 1);
     }
 }

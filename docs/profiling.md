@@ -44,6 +44,7 @@ cargo xtask profile daemon --tool dhat
 cargo xtask profile daemon --tool memcheck --messages 3
 cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
 cargo xtask profile daemon --messages 45 --reads 10 # and the reads of the owner
+cargo xtask profile daemon --messages 300 --restart # only the next start
 ```
 
 It builds `lg` in the `profiling` profile, starts `lg serve` under the
@@ -64,6 +65,10 @@ owner reads the history, the rhythm, the diary and the spend N times
 through `lg`, and the summary prints the cost of one read. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
+
+With `--restart` a daemon with no valgrind takes the messages and stops,
+and the tool runs only its next start. The summary then prints the cost of
+that start, and how often it filled the vector index of the memory.
 
 ## Read a profile with care
 

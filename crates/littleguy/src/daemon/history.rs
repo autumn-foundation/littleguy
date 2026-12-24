@@ -54,6 +54,7 @@ pub(super) fn listing(config: &Config, db: &RuntimeReads, assistant: &AgentId) -
             .collect(),
         keep_days: config.runs.keep_days,
         partial: found.partial,
+        owner: Some(config.owner.as_str().to_owned()),
     })
 }
 

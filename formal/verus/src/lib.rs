@@ -25,6 +25,7 @@ pub mod colleague;
 pub mod compaction;
 pub mod conflict_gate;
 pub mod diary;
+pub mod discard_undo;
 pub mod edit_attempt;
 pub mod entity;
 pub mod explore;
@@ -78,8 +79,10 @@ pub mod tenant_name;
 pub mod tick_calls;
 pub mod tick_model;
 pub mod tick_target;
+pub mod undo_reach;
 pub mod unread;
 pub mod vet_verdict;
+pub mod window_start;
 
 verus! {
 

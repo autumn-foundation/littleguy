@@ -15,11 +15,13 @@
 use std::sync::Arc;
 
 use autumn_harvest_agent::{
-    AgentError, AgentStop, ApprovalNotice, BoxFuture, Delivery, Report, ReportSource,
+    AgentError, AgentStop, ApprovalNotice, AuthorizationNotice, BoxFuture, Delivery, Report,
+    ReportSource,
 };
 use littleguy_core::tick_target::{On, Target, target};
 use littleguy_stores::{Notice, SqliteStores};
 
+use crate::approvals;
 use crate::brief::BriefDelivery;
 #[cfg(feature = "heartbeat-chat")]
 use crate::heartbeat_chat::HeartbeatChat;
@@ -143,6 +145,38 @@ impl Notices {
         tracing::debug!(approval = id, tool = %call.tool, "a call waits");
         Ok(())
     }
+
+    /// Keeps `notice` when an undo waits for a connect (ADR
+    /// `the-owner-undoes-a-step`). The history of the run names no such
+    /// wait, so only this notice says which account the undo needs. The
+    /// daemon records the connect wait of a call itself, from the history.
+    fn keep_connect(&self, notice: &AuthorizationNotice) -> Result<(), AgentError> {
+        let wait = &notice.wait;
+        // The end user, the link and the reason can be private.
+        tracing::info!(signal = %wait.signal, tool = %wait.tool, "a call waits for a connect");
+        let Some(stores) = self
+            .approvals
+            .as_ref()
+            .filter(|_| approvals::is_undo_connect(&wait.signal))
+        else {
+            return Ok(());
+        };
+        let run = wait.execution_id.to_string();
+        stores.record_notice(&Notice {
+            key: &approvals::connect_key(&run, &wait.signal),
+            execution: &run,
+            signal: &wait.signal,
+            tool: &wait.tool,
+            arguments: &approvals::connect_arguments(&wait.request.integration),
+            truncated: false,
+            reason: wait
+                .request
+                .reason
+                .as_deref()
+                .unwrap_or(approvals::CONNECT_REASON),
+        })?;
+        Ok(())
+    }
 }
 
 impl Delivery for Notices {
@@ -155,6 +189,13 @@ impl Delivery for Notices {
         notice: &'a ApprovalNotice,
     ) -> BoxFuture<'a, Result<(), AgentError>> {
         Box::pin(std::future::ready(self.keep(notice)))
+    }
+
+    fn notify_authorization<'a>(
+        &'a self,
+        notice: &'a AuthorizationNotice,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(std::future::ready(self.keep_connect(notice)))
     }
 }
 
@@ -206,6 +247,37 @@ mod tests {
         assert_eq!(record.execution.as_deref(), Some(run.as_str()));
         assert!(!record.truncated);
         assert_eq!(record.requester, None);
+    }
+
+    /// An undo that waits for a connect is a request. The connect of a call
+    /// is not, because the daemon records that one from the history.
+    #[tokio::test]
+    async fn an_undo_that_needs_a_connect_becomes_one_record() {
+        let stores = stores();
+        let notices = Notices::new(None, Some(Arc::clone(&stores)));
+        let sent = |signal: &str| -> AuthorizationNotice {
+            serde_json::from_value(json!({
+                "run_id": "1:s0",
+                "execution_id": ExecutionId::new(),
+                "signal": signal,
+                "tool": "send",
+                "request": {"integration": "google"},
+                "timeout_secs": 60,
+                "deadline": "2026-12-24T00:00:00Z",
+            }))
+            .unwrap()
+        };
+        let call = sent("tool_authorization:0:0:c1");
+        notices.notify_authorization(&call).await.unwrap();
+        assert_eq!(stores.open_approvals().unwrap(), Vec::new());
+        let undo = sent("undo_authorization:0:0:c1");
+        notices.notify_authorization(&undo).await.unwrap();
+        notices.notify_authorization(&undo).await.unwrap();
+        let open = stores.open_approvals().unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].tool, "send");
+        assert_eq!(open[0].signal.as_deref(), Some("undo_authorization:0:0:c1"));
+        assert_eq!(open[0].reason, approvals::CONNECT_REASON);
     }
 
     #[tokio::test]

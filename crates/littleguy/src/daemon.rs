@@ -167,7 +167,10 @@ fn skilled(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> 
 /// prompt, so a refine overlay cannot drop it (ADR 0066). The steady head
 /// and the lens sit inside the mask and the recap, so the mask reads the
 /// whole window and both see the real tool names (ADRs
-/// `the-window-moves-in-halves` and `tools-behind-a-catalog`). The skill
+/// `the-window-moves-in-halves` and `tools-behind-a-catalog`). The cap of
+/// the window sits between the mask and the steady head, so a smaller
+/// window binds the next call (ADR
+/// `a-smaller-window-binds-the-next-call`). The skill
 /// lens sits outside them all, so each wrapper and the provider see the
 /// same system prompt for each set of skills that are not core (ADR
 /// `skills-behind-a-catalog`).
@@ -188,15 +191,20 @@ fn stacked(
     skilled(
         recapped(
             masked(
-                steady(
-                    // The task skill filter reads the real tool names, so
-                    // it sits outside the lens that turns a catalog call
-                    // into `execute_tool`.
-                    task_skilled(lensed(
-                        ruled(crate::owner_profile::wrap(provider, &config.user)),
-                        tools,
-                    )),
-                    config,
+                // The cap sits outside the steady head, so that wrapper reads
+                // the window as the engine trims it.
+                crate::window_cap::wrap(
+                    steady(
+                        // The task skill filter reads the real tool names, so
+                        // it sits outside the lens that turns a catalog call
+                        // into `execute_tool`.
+                        task_skilled(lensed(
+                            ruled(crate::owner_profile::wrap(provider, &config.user)),
+                            tools,
+                        )),
+                        config,
+                    ),
+                    config.window,
                 ),
                 config,
                 cap,
@@ -505,9 +513,18 @@ fn notes_of(
     (held, notes)
 }
 
-/// The harness of the assistant. With `memory`, the assistant keeps notes
-/// and an episode log in that store. `db` is the database that the
-/// consolidation dispatcher reads. `delivery` keeps the engine notice of
+/// The databases that the harness of the assistant works on.
+#[derive(Debug, Clone)]
+pub struct Databases<'a> {
+    /// The stores of the memory, and the database that the consolidation
+    /// dispatcher reads. With none, the assistant keeps no notes.
+    pub memory: Option<(crate::memory::Stores, &'a Path)>,
+    /// The database of the runs, where an undo reads the history.
+    pub runtime: &'a Path,
+}
+
+/// The harness of the assistant. With the memory of `databases`, the
+/// assistant keeps notes and an episode log in that store. `delivery` keeps the engine notice of
 /// each call that waits, and with a brief it sends the answer of each
 /// heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
@@ -519,20 +536,21 @@ fn notes_of(
 /// The cap follows the window of the model in `models` when the config
 /// sets none (ADR `the-window-of-the-model-bounds-the-op`). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
-/// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
-/// each run that `holds` does not name as attended gets the tick rule (ADR
-/// `a-tick-writes-its-workspace`). A tick may also call each tool of
-/// `holds.tick_calls` up to its cap (ADR `a-tick-calls-named-tools`).
+/// a grant of `[permissions]`, a tick may act, and each run that `holds`
+/// does not name as attended gets the tick rule (ADR
+/// `one-permission-model`). A tool of `holds.tick_calls` runs on a tick up
+/// to its cap (ADR `a-tick-calls-named-tools`).
 #[must_use]
 pub fn harness(
     config: &Config,
     models: &crate::batch::Models,
-    memory: Option<(crate::memory::Stores, &Path)>,
+    databases: Databases<'_>,
     delivery: crate::notices::Notices,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
     holds: crate::guard::Holds,
 ) -> AgentHarness {
+    let Databases { memory, runtime } = databases;
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
         .system(config.system.as_str())
         .window(config.window)
@@ -604,6 +622,11 @@ pub fn harness(
         );
     }
     let unattended = models.unattended();
+    // The tools that only read, for the waivers of `enforce`.
+    #[cfg(feature = "reversibility")]
+    let reads = reversibility::read_tools(tools.all());
+    #[cfg(not(feature = "reversibility"))]
+    let reads = std::collections::BTreeSet::new();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -660,35 +683,49 @@ pub fn harness(
     if !delivery.is_empty() {
         harness = harness.delivery(Arc::new(delivery));
     }
-    opted_in(harness, profile, config)
+    opted_in(harness, profile, config, runtime, reads)
 }
 
 /// `harness` with the assistant of `profile`, in the reversibility mode of
-/// `config` (ADR `write-reversibility-in-shadow`). Under `shadow`, the
-/// profile opts in and the ceiling of the worker allows it, so the engine
-/// records the class of each call and counts what `enforce` would do. No
-/// decision changes. With no section or `off`, the profile stays as it
-/// was, so an op records no new patch marker.
+/// `config`.
+///
+/// Under `shadow`, the profile opts in and the ceiling of the worker allows
+/// it, so the engine records the class of each call and counts what
+/// `enforce` would do (ADR `write-reversibility-in-shadow`). Under
+/// `enforce`, the gate acts too (ADR `the-owner-undoes-a-step`). The
+/// harness then reads the history in `runtime` for an undo, and the
+/// profile waives the cell of each tool of `reads`. With no section or
+/// `off`, the profile stays as it was, so an op records no new patch
+/// marker.
 #[cfg(feature = "reversibility")]
-fn opted_in(harness: AgentHarness, mut profile: AgentProfile, config: &Config) -> AgentHarness {
+fn opted_in(
+    harness: AgentHarness,
+    mut profile: AgentProfile,
+    config: &Config,
+    runtime: &Path,
+    reads: std::collections::BTreeSet<String>,
+) -> AgentHarness {
     use autumn_harvest_agent::reversibility::RevMode;
     use littleguy_core::ReversibilityMode;
 
-    let mode = config
-        .reversibility
-        .map_or(ReversibilityMode::Off, |section| section.mode);
-    if mode == ReversibilityMode::Off {
-        return harness.agent(profile);
-    }
-    match harness.clone().reversibility_ceiling(RevMode::Shadow) {
+    let (mode, harness) = match reversibility::mode_of(config) {
+        ReversibilityMode::Off => return harness.agent(profile),
+        ReversibilityMode::Shadow => (RevMode::Shadow, harness),
+        ReversibilityMode::Enforce => {
+            profile.waivers.extend(reversibility::read_waivers(reads));
+            let source = Arc::new(sqlite::Sources::open(runtime));
+            (RevMode::Enforce, harness.undo_source(source))
+        }
+    };
+    match harness.clone().reversibility_ceiling(mode) {
         Ok(raised) => {
-            profile.reversibility = Some(RevMode::Shadow);
+            profile.reversibility = Some(mode);
             raised.agent(profile)
         }
-        // The engine refuses only a mode of a newer release, never
-        // `Shadow`. So this arm keeps the assistant as it was.
+        // The engine refuses only a mode of a newer release, never `Shadow`
+        // or `Enforce`. So this arm keeps the assistant as it was.
         Err(error) => {
-            tracing::warn!(%error, "the engine refused the shadow ceiling, so reversibility is off");
+            tracing::warn!(%error, "the engine refused the ceiling, so reversibility is off");
             harness.agent(profile)
         }
     }
@@ -697,7 +734,13 @@ fn opted_in(harness: AgentHarness, mut profile: AgentProfile, config: &Config) -
 /// A build without reversibility adds the assistant as it is. A config
 /// with the section fails the start ([`crate::features::check`]).
 #[cfg(not(feature = "reversibility"))]
-fn opted_in(harness: AgentHarness, profile: AgentProfile, _config: &Config) -> AgentHarness {
+fn opted_in(
+    harness: AgentHarness,
+    profile: AgentProfile,
+    _config: &Config,
+    _runtime: &Path,
+    _reads: std::collections::BTreeSet<String>,
+) -> AgentHarness {
     harness.agent(profile)
 }
 
@@ -735,6 +778,15 @@ fn tick_base(profile: AgentProfile, notes: bool, actions: bool) -> AgentProfile 
     beat.allow_memory_writes = notes;
     beat.allow_actions = actions;
     profile.heartbeat(beat)
+}
+
+/// The answer to a request that decides nothing yet: its text, or why it
+/// did not go through.
+fn noted(answer: Result<String, String>) -> Response {
+    match answer {
+        Ok(text) => Response::Noted { text },
+        Err(message) => Response::Error { message },
+    }
 }
 
 /// The most bytes of one workspace file that a request shows.
@@ -1350,6 +1402,10 @@ pub struct Daemon {
     /// The skills folder at the last sync. `None` syncs at the next tick.
     #[cfg(feature = "skills")]
     skills_stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
+    /// The skills folder at the last note that it loads nothing, because
+    /// the config has no `[refine]` section.
+    #[cfg(feature = "skills")]
+    skills_unused: Vec<(std::path::PathBuf, std::time::SystemTime, u64)>,
     /// Why the last sync did not reach the overlay, or `None`. The skills
     /// listing shows it to the owner.
     #[cfg(feature = "skills")]
@@ -1423,6 +1479,9 @@ pub struct Daemon {
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
+    /// The memory upkeep of `lg run`, which stops with the daemon.
+    #[cfg(feature = "aletheia")]
+    catch_up: Option<one_shot::CatchUp>,
     /// The commit count of the runtime database (ADR
     /// `a-quiet-tick-replays-nothing`).
     commits: littleguy_stores::runtime_state::Commits,
@@ -1676,6 +1735,8 @@ impl Daemon {
             #[cfg(feature = "skills")]
             skills_stamp: None,
             #[cfg(feature = "skills")]
+            skills_unused: Vec::new(),
+            #[cfg(feature = "skills")]
             skills_sync_failure: None,
             chats,
             clock: Arc::new(Timestamp::now),
@@ -1706,6 +1767,8 @@ impl Daemon {
             state_reader: Arc::default(),
             owner_reads,
             finish: one_shot::Finish::Ticker,
+            #[cfg(feature = "aletheia")]
+            catch_up: None,
             commits,
             quiet: None,
             listed: None,
@@ -2090,6 +2153,20 @@ impl Daemon {
                 self.decide_and_resume(id, crate::approvals::Choice::Deny(reason))
                     .await
             }
+            Request::Undo { id, call } => {
+                let by = self.kit.config.owner.to_string();
+                self.undo(id, &call, &by).map(noted)
+            }
+            Request::Reconcile { id, happened } => {
+                let by = self.kit.config.owner.to_string();
+                self.reconcile(id, happened, &by).map(noted)
+            }
+            #[cfg(feature = "reversibility")]
+            Request::ReversibilityClear { tool } => self.clear_demotion(&tool).await,
+            #[cfg(not(feature = "reversibility"))]
+            Request::ReversibilityClear { .. } => Ok(Response::Off {
+                message: crate::features::missing("reversibility", "reversibility"),
+            }),
             Request::Reload => self.reload_file().map(|merge| reload::reloaded(&merge)),
             Request::UiLink => Ok(self.logins.as_ref().map_or_else(
                 || Response::Error {
@@ -2290,9 +2367,11 @@ impl Daemon {
     ///
     /// The op takes the next run, unless a tick falls due before the op
     /// starts. Then the tick takes it. So with a wake due within
-    /// [`crate::ticks::DUE_MARGIN_MS`], there is no run to name, and this op
-    /// gets the tick rule. That errs the safe way. With no run yet, no tick
-    /// can come first, and the first run that asks is the run of the op.
+    /// [`crate::ticks::DUE_MARGIN_MS`], the run is not known. With no run
+    /// yet, it is not known either. In both cases the first attended run
+    /// that asks is the run of the op. The engine marks a tick as
+    /// unattended, so a tick that comes first does not take that place
+    /// (issue #370).
     fn attendance(
         &self,
         before: Option<&autumn_harvest_agent::AgentState>,
@@ -2306,8 +2385,7 @@ impl Daemon {
         };
         let now = (self.clock)().as_millisecond();
         if crate::ticks::wake_near(state, now) {
-            tracing::info!("a tick is due before this op, so the op gets the tick rule");
-            return Attendance::None;
+            return Attendance::First;
         }
         Attendance::Run(run_id(state, state.segments))
     }
@@ -2456,7 +2534,7 @@ impl Daemon {
             }
         };
         if let Some(approval) = self.waiting {
-            return Ok(Response::Busy { approval });
+            return Ok(self.busy_response(approval));
         }
         // A person wrote, so a new chain of wakes starts. The store keeps
         // the mark, so a restart does not lose it (#131).
@@ -2472,6 +2550,11 @@ impl Daemon {
         let started = (self.clock)();
         // A new profile reaches the run before this message.
         self.reload_profile().await?;
+        // `discover_skills` reads the skills folder, and `load_skill` reads
+        // the overlay. So the overlay takes a change of the folder before
+        // the op, or the op can find a skill that it cannot load.
+        #[cfg(feature = "skills")]
+        self.sync_skills().await;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
@@ -2501,10 +2584,9 @@ impl Daemon {
         self.write_always_block(inbound).await;
         // With no run yet, nothing can run before this op: the first run
         // that writes is its run. A wake that is near may take the run
-        // that the op expects, as it does for the tick rule below. Then
-        // no run is named, so no piece of a tick reaches the reader, and
-        // no tick reaches the files of an editor. The answer still comes
-        // whole at the end.
+        // that the op expects. Then no run is named, so no piece of a tick
+        // reaches the reader, and no tick reaches the files of an editor.
+        // The answer still comes whole at the end.
         match &before {
             Some(state) if crate::ticks::wake_near(state, (self.clock)().as_millisecond()) => {
                 tracing::info!("a wake is due before this op, so its pieces go to no reader");
@@ -2546,7 +2628,7 @@ impl Daemon {
             {
                 self.kit.gate_waiting = Some((routed, inbound.text.clone()));
             }
-            return Ok(Response::Waiting { approval });
+            return Ok(self.waiting_response(approval));
         }
         let state = self.op_state(&id).await?;
         #[cfg(feature = "gate")]
@@ -2649,7 +2731,7 @@ impl Daemon {
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
             Response::Pairing { code } => (pairing_text(code.as_deref()), false),
-            Response::Waiting { approval } => (self.waiting_text(approval), true),
+            Response::Waiting { approval, .. } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
         Ok(Some(Outgoing {
@@ -2891,7 +2973,7 @@ impl Daemon {
 
     async fn new_conversation(&mut self) -> Result<Response> {
         if let Some(approval) = self.waiting {
-            return Ok(Response::Busy { approval });
+            return Ok(self.busy_response(approval));
         }
         let id = self.assistant().clone();
         // A due tick runs before the clear, so its news is in the state.
@@ -3333,7 +3415,11 @@ impl Daemon {
         #[cfg(not(feature = "memory-cleanup"))]
         let room: Option<Room> = None;
         let reflection = if reflect {
-            crate::reflection::prompt_with(&passes, room.as_ref().map(|room| room.inside.as_str()))
+            crate::reflection::prompt_with(
+                &passes,
+                room.as_ref().map(|room| room.inside.as_str()),
+                self.kit.config.refine.is_some(),
+            )
         } else {
             None
         };
@@ -4398,6 +4484,13 @@ impl Handle {
     pub fn with_reads(mut self, reads: Arc<Reads>) -> Self {
         self.reads = Some(reads);
         self
+    }
+
+    /// Why the memory is off although the config turns it on, for the alert
+    /// of the pages (ADR `a-memory-that-does-not-open`).
+    #[must_use]
+    pub fn memory_down(&self) -> Option<String> {
+        self.reads.as_ref()?.memory_down()
     }
 
     /// Streams chats with the readers of `live`.
@@ -6056,8 +6149,8 @@ mod tests {
         let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
         let empty = daemon.handle_request(UID, Request::Conversations).await;
         assert!(
-            matches!(&empty, Response::Conversations { entries, keep_days: 30, partial: false } if entries.is_empty()),
-            "an empty history lists no conversation"
+            matches!(&empty, Response::Conversations { entries, keep_days: 30, partial: false, owner: Some(owner) } if entries.is_empty() && *owner == config().owner.as_str()),
+            "an empty history lists no conversation and names its owner"
         );
         daemon
             .handle_request(UID, request("cli-1-1", "hello"))
@@ -6270,6 +6363,16 @@ mod tests {
         let Response::Error { message } = daemon.handle_request(UID, Request::MemoryHealth).await
         else {
             panic!("the health says why the memory is off");
+        };
+        assert!(message.contains("a temporal rule was violated"));
+        let recall = Request::Recall {
+            query: "tea".into(),
+            what: None,
+            limit: None,
+            as_of: None,
+        };
+        let Response::Error { message } = daemon.handle_request(UID, recall).await else {
+            panic!("a recall says why the memory is off");
         };
         assert!(message.contains("a temporal rule was violated"));
         // No write went to memory.db in place of the store.
@@ -8049,6 +8152,31 @@ mod tests {
             panic!("no listing");
         };
         assert!(sync_failure.is_none(), "a sync that works clears it");
+    }
+
+    /// Issue #261: a skill in the folder loaded nothing, and the log said
+    /// nothing.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_with_no_refine_section_is_noted_once_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()))
+            .with_skills_dir(shelf.clone());
+        assert_eq!(daemon.unused_skills(&shelf), None, "no folder, no note");
+        let write = |name: &str| {
+            std::fs::create_dir_all(shelf.join(name)).unwrap();
+            let text = crate::skills::render(name, "Sort the inbox.", "Step.", None);
+            std::fs::write(shelf.join(name).join("SKILL.md"), text).unwrap();
+        };
+        write("one");
+        let note = daemon.unused_skills(&shelf).expect("the note");
+        assert!(note.contains("[refine]"), "{note}");
+        assert_eq!(daemon.unused_skills(&shelf), None, "one note a change");
+        write("two");
+        daemon.sync_skills().await;
+        assert_eq!(daemon.skills_unused.len(), 2, "the sync takes the note");
+        assert_eq!(daemon.unused_skills(&shelf), None);
     }
 
     #[cfg(feature = "skills")]
@@ -11342,6 +11470,25 @@ mod tests {
             "each model turn so far is in the ledger: {usage}"
         );
 
+        // A placeholder of the mask, copied into a call, never runs (issue
+        // #261).
+        #[cfg(feature = "masking")]
+        {
+            let copied = daemon
+                .handle_request(
+                    UID,
+                    request(
+                        "r-3b",
+                        r#"use run_log {"view": "[littleguy hid this text from an earlier call to save room: 3000 characters. The call had the full text.]"}"#,
+                    ),
+                )
+                .await;
+            assert!(
+                reply_text(&copied).contains("Give the full text"),
+                "the tool refuses the copy"
+            );
+        }
+
         let failed = daemon
             .handle_request(UID, request("r-4", r#"use run_log {"view": "failures"}"#))
             .await;
@@ -12089,6 +12236,17 @@ mod tests {
             )
             .await;
         assert_eq!(reply_text(&loaded), "got: Do it well.");
+
+        // Issue #274: a message reads the folder first, so a skill that
+        // `discover_skills` shows loads with no tick between.
+        write("plan-a-trip", "Plan a trip by train.");
+        let at_once = daemon
+            .handle_request(
+                UID,
+                request("s-5", "use load_skill {\"name\": \"plan-a-trip\"}"),
+            )
+            .await;
+        assert_eq!(reply_text(&at_once), "got: Do it well.");
     }
 
     /// The gate names the skill that fits the message under the clock line,
@@ -12812,4 +12970,7 @@ mod tests {
     mod tick_model;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
+    #[cfg(all(feature = "reversibility", feature = "notes"))]
+    mod undo;
+    mod window;
 }

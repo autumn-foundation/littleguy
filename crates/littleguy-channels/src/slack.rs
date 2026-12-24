@@ -185,16 +185,21 @@ pub fn unescape(text: &str) -> String {
 /// The Slack block of `button`.
 fn button_json(button: &Button) -> Value {
     let style = match button.style {
-        ButtonStyle::Success => "primary",
-        ButtonStyle::Danger => "danger",
+        ButtonStyle::Success => Some("primary"),
+        ButtonStyle::Danger => Some("danger"),
+        // Slack takes no style for a plain button, and no null either.
+        ButtonStyle::Secondary => None,
     };
-    json!({
+    let mut block = json!({
         "type": "button",
         "text": {"type": "plain_text", "text": button.label},
         "action_id": button.custom_id,
         "value": button.custom_id,
-        "style": style,
-    })
+    });
+    if let Some(style) = style {
+        block["style"] = Value::from(style);
+    }
+    block
 }
 
 /// The Web API calls that littleguy makes.
@@ -728,6 +733,12 @@ mod tests {
         assert_eq!(block["action_id"], "lg:deny:1");
         assert_eq!(block["style"], "danger");
         assert_eq!(block["text"]["text"], "Deny");
+        // Slack refuses a null style, so a plain button has no style key.
+        let plain = button_json(&Button {
+            style: ButtonStyle::Secondary,
+            ..button
+        });
+        assert_eq!(plain.get("style"), None);
     }
 
     #[test]

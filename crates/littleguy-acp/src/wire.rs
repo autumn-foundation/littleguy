@@ -139,6 +139,10 @@ fn line_bytes(request: &Request) -> usize {
 
 /// The folder that an editor lends to an op.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is its own capability of the editor, as the wire names it"
+)]
 pub struct EditorFolder {
     /// The folder of the session, as the editor names it.
     pub cwd: String,
@@ -151,6 +155,10 @@ pub struct EditorFolder {
     /// Whether the editor runs commands in its terminals.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
+    /// Whether the bridge takes an [`EditorOp::Cancel`]. An older bridge
+    /// does not read one, so it gets none (issue 322).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancels: bool,
 }
 
 /// The `read` of an [`EditorFolder`] that does not say.
@@ -198,6 +206,9 @@ pub enum EditorOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
+    /// Stop the editor call with the id of this one, because the assistant
+    /// no longer waits for it (issue 322). It gets no answer.
+    Cancel,
 }
 
 /// One file that an editor call writes.
@@ -251,7 +262,16 @@ pub enum EditorAnswer {
     },
 }
 
-/// One call that waits for an approval.
+/// The connected account that a call waits for (ADR
+/// `a-call-waits-for-a-connect`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectNeed {
+    /// The integration key. A wait can name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<String>,
+}
+
+/// One call that waits for an approval or for a connect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalEntry {
     /// The request number.
@@ -260,6 +280,10 @@ pub struct ApprovalEntry {
     pub tool: String,
     /// What the call does, as the approver sees it.
     pub text: String,
+    /// The account that the call needs, when it waits for a connect
+    /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<ConnectNeed>,
 }
 
 /// Who wrote one turn of the conversation.

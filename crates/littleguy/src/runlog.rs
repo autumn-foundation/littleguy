@@ -47,12 +47,18 @@ fn time(ms: Option<i64>) -> Value {
         .map_or(Value::Null, |at| json!(crate::stamp::rfc3339(at)))
 }
 
-/// The whole number `name` of `input`, between 1 and `max`, or `default`.
-fn bounded(input: &Value, name: &str, default: u32, max: u32) -> u32 {
-    input[name]
-        .as_u64()
-        .and_then(|value| u32::try_from(value).ok())
-        .map_or(default, |value| value.clamp(1, max))
+/// The whole number `name` of `input`, from 1 to `max`, or `default`.
+fn bounded(input: &Value, name: &str, default: u32, max: u32) -> Result<u32, AgentError> {
+    littleguy_core::tool_args::count(input, name, default, max)
+        .map_err(|reason| AgentError::new(ErrorKind::Tool, reason))
+}
+
+/// The start of the window of `hours` hours that `input` asks for, or of
+/// `default` hours, in milliseconds.
+fn since_of(input: &Value, default: u32) -> Result<i64, AgentError> {
+    let hours = bounded(input, "hours", default, MAX_HOURS)?;
+    let since = Timestamp::now() - jiff::SignedDuration::from_hours(i64::from(hours));
+    Ok(since.as_millisecond())
 }
 
 fn run_json(run: &Run) -> Value {
@@ -237,17 +243,19 @@ fn run_log(
                 let memory = memory.clone();
                 let known = views.clone();
                 async move {
-                    let view = input["view"].as_str().unwrap_or_default();
-                    let refuse = || {
+                    let refuse = |reason: String| {
                         AgentError::new(
                             ErrorKind::Tool,
-                            format!("there is no view `{view}`. Use one of: {}", known.join(", ")),
+                            format!("{reason}. Use one of: {}", known.join(", ")),
                         )
                     };
+                    let view =
+                        littleguy_core::tool_args::text(&input, "view").map_err(refuse)?;
+                    let no_view = || refuse(format!("there is no view `{view}`"));
                     if !known.contains(&view) {
-                        return Err(refuse());
+                        return Err(no_view());
                     }
-                    let limit = bounded(&input, "limit", DEFAULT_ROWS, u32::MAX);
+                    let limit = bounded(&input, "limit", DEFAULT_ROWS, u32::MAX)?;
                     match (view, memory) {
                         ("runs", _) => {
                             let failed_only = input["failed_only"].as_bool().unwrap_or(false);
@@ -268,19 +276,13 @@ fn run_log(
                             })).collect::<Vec<_>>()}))
                         }
                         ("fetches", Some(stores)) => {
-                            let hours = bounded(&input, "hours", 7 * 24, MAX_HOURS);
-                            let since = Timestamp::now()
-                                - jiff::SignedDuration::from_hours(i64::from(hours));
-                            let since_ms = since.as_millisecond();
+                            let since_ms = since_of(&input, 7 * 24)?;
                             let stats =
                                 blocking(move || stores.fetch_stats(since_ms, TOP_HOSTS)).await?;
                             Ok(stats_json(since_ms, &stats))
                         }
                         ("loads", Some(stores)) => {
-                            let hours = bounded(&input, "hours", 7 * 24, MAX_HOURS);
-                            let since = Timestamp::now()
-                                - jiff::SignedDuration::from_hours(i64::from(hours));
-                            let since_ms = since.as_millisecond();
+                            let since_ms = since_of(&input, 7 * 24)?;
                             let rows =
                                 blocking(move || stores.load_stats(since_ms, limit)).await?;
                             Ok(json!({
@@ -297,7 +299,7 @@ fn run_log(
                         }
                         #[cfg(feature = "projects")]
                         ("verdicts", Some(stores)) => verdicts_view(stores, limit).await,
-                        _ => Err(refuse()),
+                        _ => Err(no_view()),
                     }
                 }
             },
@@ -339,9 +341,7 @@ fn model_usage(log: RunLog) -> Arc<dyn Tool> {
         move |input| {
             let log = log.clone();
             async move {
-                let hours = bounded(&input, "hours", DEFAULT_HOURS, MAX_HOURS);
-                let since = Timestamp::now() - jiff::SignedDuration::from_hours(i64::from(hours));
-                let since_ms = since.as_millisecond();
+                let since_ms = since_of(&input, DEFAULT_HOURS)?;
                 let rows = blocking(move || log.usage(since_ms)).await?;
                 Ok(json!({
                     "since": time(Some(since_ms)),
@@ -430,12 +430,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_limit_stays_in_its_bounds() {
-        assert_eq!(bounded(&json!({}), "limit", 10, 50), 10);
-        assert_eq!(bounded(&json!({"limit": 0}), "limit", 10, 50), 1);
-        assert_eq!(bounded(&json!({"limit": 500}), "limit", 10, 50), 50);
-        assert_eq!(bounded(&json!({"limit": -3}), "limit", 10, 50), 10);
-        assert_eq!(bounded(&json!({"limit": "7"}), "limit", 10, 50), 10);
+    fn a_limit_outside_its_schema_is_refused() {
+        assert_eq!(bounded(&json!({}), "limit", 10, 50).unwrap(), 10);
+        assert_eq!(bounded(&json!({"limit": 50}), "limit", 10, 50).unwrap(), 50);
+        for limit in [json!(0), json!(51), json!(-3), json!("7")] {
+            let error = bounded(&json!({"limit": limit}), "limit", 10, 50).unwrap_err();
+            assert!(error.message().contains("from 1 to 50"), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -627,6 +628,39 @@ mod tests {
         assert!(error.message().contains("runs, failures, wakes"), "{error}");
         let bare = tools(Path::new("lg.db"), None, false, false).remove(0);
         assert!(bare.execute(json!({"view": "wakes"}), &ctx).await.is_err());
-        assert!(bare.execute(json!({}), &ctx).await.is_err());
+        // Issue #261: no view is not a view with an empty name.
+        let error = bare.execute(json!({}), &ctx).await.unwrap_err();
+        assert!(error.message().contains("`view` is missing"), "{error}");
+        assert!(
+            error.message().contains("Use one of: runs, failures"),
+            "{error}"
+        );
+    }
+
+    /// Issue #261: the schema says that the least is 1.
+    #[tokio::test]
+    async fn the_run_log_tools_refuse_a_zero() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let ctx = autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("run-1"),
+            String::from("call-1"),
+        );
+        let both = tools(Path::new("lg.db"), Some(&stores), true, false);
+        for (tool, input, says) in [
+            (
+                &both[0],
+                json!({"view": "runs", "limit": 0}),
+                "`limit` is 0",
+            ),
+            (
+                &both[0],
+                json!({"view": "fetches", "hours": 0}),
+                "`hours` is 0",
+            ),
+            (&both[1], json!({"hours": 0}), "`hours` is 0"),
+        ] {
+            let error = tool.execute(input, &ctx).await.unwrap_err();
+            assert!(error.message().contains(says), "{error}");
+        }
     }
 }

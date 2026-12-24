@@ -39,12 +39,14 @@ use littleguy_core::reembed::{Phase, Seen, Step, may_switch, step};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::edges::EDGES_PER_WRITE;
+use super::fill::take_off;
 use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, Fnv, GOAL, IDEA, LOG,
     LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, TOOL, find_all, find_one, patch,
     text,
 };
-use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, mirror, now_ms};
+use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, log_settings, mirror, now_ms};
 
 /// Every label of the store. The check counts each one.
 const LABELS: [&str; 19] = [
@@ -64,7 +66,7 @@ const META_KEYS: [&str; 3] = ["embedder", "dimensions", "embedded_ms"];
 /// The path of the vector index inside a directory, as AletheiaDB 0.3
 /// keeps it. The copy leaves it out, so the copy builds an index of the
 /// new length.
-const VECTOR_INDEX: [&str; 3] = ["indexes", "indexes", "vector"];
+pub(super) const VECTOR_INDEX: [&str; 3] = ["indexes", "indexes", "vector"];
 
 /// How the background fill calls the embedder.
 #[derive(Debug, Clone)]
@@ -435,11 +437,13 @@ fn copy_tree(from: &Path, to: &Path, at: &[String]) -> Result<(), MoveError> {
     Ok(())
 }
 
-/// Opens the directory at `path` with no vector index.
+/// Opens the directory at `path` with no vector index. The move takes the
+/// old vectors off in large commits, so it needs the log of the store.
 async fn open_raw(path: &Path) -> Result<AletheiaDb, AletheiaDbError> {
     let mut config = AletheiaDbConfig::default();
     config.path = path.to_string_lossy().into_owned();
     config.timeout_ms = CALL_TIMEOUT_MS;
+    config.database = log_settings();
     AletheiaDb::open(config).await
 }
 
@@ -521,7 +525,7 @@ pub(super) fn input(label: &str, node: &NodeView) -> Option<String> {
 
 /// Takes the old vector off every node of the copy, records the new
 /// embedder, checks the copy, and marks the journal ready. It writes the
-/// copy only, in one transaction, and calls no embedder.
+/// copy only, and calls no embedder.
 async fn strip(dir: &Path, next: &Path, journal: &mut Journal) -> Result<(), MoveError> {
     let db = open_raw(next).await?;
     let dims = journal.to.dimensions as usize;
@@ -529,10 +533,13 @@ async fn strip(dir: &Path, next: &Path, journal: &mut Journal) -> Result<(), Mov
     let count = old.len() as u64;
     let to = journal.to.clone();
     let embedded_ms = now_ms();
+    // The last write records the new embedder. The journal keeps its phase
+    // until then, so a stop between two writes runs the rest again.
+    for chunk in old.chunks(EDGES_PER_WRITE) {
+        let chunk = chunk.to_vec();
+        db.write(move |tx| take_off(tx, &chunk)).await?;
+    }
     db.write(move |tx| {
-        for id in &old {
-            tx.update_node(*id, &patch(vec![(EMBEDDING, Value::Null)]))?;
-        }
         if let Some(meta) = find_one(tx, META, "kind", META)? {
             // A snapshot before this time holds vectors of the old model,
             // so a recall does not read it.

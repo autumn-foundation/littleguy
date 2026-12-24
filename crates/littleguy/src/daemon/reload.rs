@@ -382,7 +382,6 @@ impl Kit {
             }
             tools
         };
-        tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
     }
@@ -490,6 +489,7 @@ impl Kit {
             Arc::clone(&self.writer_model),
             Arc::clone(&stores),
             self.skills_dir.clone(),
+            config.refine.is_some(),
         );
         self.task_writer = Some(writer.clone());
         // A trial writes the task skill before its op, and it measures the
@@ -539,8 +539,9 @@ impl Kit {
                 &self.stores()?,
                 #[cfg(feature = "followups")]
                 &self.wake_links,
+                // With no `[refine]`, the owner cannot accept a draft.
                 #[cfg(feature = "skills")]
-                &self.skills_dir,
+                config.refine.is_some().then_some(&self.skills_dir),
             ));
         }
         #[cfg(feature = "patches")]
@@ -1040,6 +1041,9 @@ impl Kit {
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
         let tools = crate::config_view::with_summary(tools, config, &self.boot, self.window);
+        // The line comes after the summary, so it lists `config_summary` as
+        // the catalog line does.
+        tracing::info!(tools = ?tools.names(), "the assistant tools");
         // Each tool that is not core waits behind the meta tools (ADR
         // `tools-behind-a-catalog`). The summary joins the catalog too.
         #[cfg(feature = "catalog")]
@@ -1050,6 +1054,10 @@ impl Kit {
         // The mark counts a call of a tool that it does not know, so it
         // learns the final list, with the summary and the meta tools.
         self.untrusted.learn(tools.all());
+        // The mask leaves a placeholder in an earlier call. No tool takes
+        // it as a text.
+        #[cfg(feature = "masking")]
+        let tools = tools.uncopied();
         // Each tool call goes in the traces, so the tick log can say what a
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]
@@ -1088,7 +1096,8 @@ impl Kit {
             &flow,
             tools.all(),
             runtime.is_some() || always.any() || sprite_code,
-        ) || can_ask_for_a_connect(config);
+        ) || can_ask_for_a_connect(config)
+            || enforces(config);
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;
@@ -1168,7 +1177,10 @@ impl Kit {
         let assistant = harness(
             config,
             &models,
-            memory,
+            super::Databases {
+                memory,
+                runtime: &self.runtime,
+            },
             delivery,
             tools,
             guard,
@@ -1287,6 +1299,14 @@ fn can_ask_for_a_connect(config: &Config) -> bool {
             .is_none_or(littleguy_core::RemoteSanMateo::is_grant)
     });
     grants && (config.api.is_some() || config.google.is_some() || config.projects.is_some())
+}
+
+/// Whether the gate of `[reversibility] mode = "enforce"` can make a call
+/// wait (ADR `the-owner-undoes-a-step`).
+fn enforces(config: &Config) -> bool {
+    config
+        .reversibility
+        .is_some_and(|section| section.mode == littleguy_core::ReversibilityMode::Enforce)
 }
 
 /// Whether a load of `config` opens the memory store. The brief and a
@@ -1408,6 +1428,7 @@ pub(super) fn reloaded(merge: &Merge) -> Response {
     Response::Reloaded {
         applied: names(&merge.applied),
         restart: names(&merge.restart),
+        notes: merge.notes.clone(),
     }
 }
 
@@ -1519,6 +1540,9 @@ impl Daemon {
     pub fn reload(&mut self, next: Config) -> Result<Merge> {
         let merge = merge(&self.kit.config, next);
         let merge = self.kit.with_new_toolchain(merge);
+        for note in &merge.notes {
+            tracing::warn!("{note}");
+        }
         if merge.is_empty() {
             if !merge.restart.is_empty() {
                 tracing::warn!(restart = ?merge.restart, "these parts apply at the next start");

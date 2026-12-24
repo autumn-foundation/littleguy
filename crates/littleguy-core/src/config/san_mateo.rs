@@ -29,6 +29,9 @@ pub const DEFAULT_SAN_MATEO_BIND: &str = "127.0.0.1:3003";
 /// The key of the GitHub App link in an integration table.
 const APP_LINK: &str = "app_link";
 
+/// The key of the token variable in the remote table.
+const TOKEN_ENV: &str = "token_env";
+
 /// The older name of `token_env` in the remote table.
 const BEARER_ENV: &str = "bearer_env";
 
@@ -52,7 +55,9 @@ schema_only! {
         remote: Option<RawRemote>,
         /// The loopback address of the connect pages and the OAuth callback.
         bind: Option<String>,
-        /// A `providers.yaml` whose providers join the built-in catalog.
+        /// A `providers.yaml` whose providers join the built-in catalog. `~`
+        /// is the home folder. A relative path starts at the folder of the
+        /// config.
         catalog: Option<String>,
         /// The OAuth integrations that San Mateo keeps tokens for.
         #[schemars(default)]
@@ -140,9 +145,20 @@ impl<'de> Deserialize<'de> for SanMateoTable {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut table = toml::Table::deserialize(deserializer)?;
         let app_links = take_app_links(&mut table).map_err(D::Error::custom)?;
-        let bearer = table
-            .get("remote")
-            .is_some_and(|remote| remote.get(BEARER_ENV).is_some());
+        let names = |key: &str| {
+            table
+                .get("remote")
+                .is_some_and(|remote| remote.get(key).is_some())
+        };
+        let bearer = names(BEARER_ENV);
+        // The shared table reads both keys as one field, so its error
+        // names `token_env` twice and never `bearer_env`.
+        if bearer && names(TOKEN_ENV) {
+            return Err(D::Error::custom(
+                "san_mateo.remote has both token_env and bearer_env: keep token_env for a \
+                 grant token, or bearer_env for the token of a proxy",
+            ));
+        }
         let settings = table.try_into().map_err(D::Error::custom)?;
         Ok(Self {
             settings,
@@ -219,6 +235,8 @@ pub struct SanMateoConfig {
     /// trailing slash.
     pub app_links: BTreeMap<String, String>,
     /// A provider catalog whose providers join the built-in ones.
+    /// [`super::Config::expand_folders`] expands `~` and joins a relative path
+    /// to the config folder.
     pub catalog: Option<PathBuf>,
 }
 

@@ -73,6 +73,16 @@ once an hour or less
 `name` (`--model-name`), `reasoning` and `prefix_cache_ttl`. A setting in
 `[model]` wins over its flag and its variable. So each agent of a fleet can
 run its own model ([ADR 0060](docs/adr/0060-the-model-in-the-config.md)).
+
+`tick_name` (`--tick-model-name` or `LG_TICK_MODEL_NAME`) names a cheaper
+model of the same provider for each heartbeat tick, reflection and memory
+pass. A chat, the brief and a booked wake keep the main model. `reasoning`
+sets the main model only, and a tick model with no effort of its own thinks
+as much as its default. A cheap reasoning model can then spend more than
+you meant to save, so set `tick_reasoning` (`--tick-reasoning` or
+`LG_TICK_REASONING`) for it
+([ADR](docs/adr/a-tick-runs-on-a-cheaper-model.md)).
+
 The API key never goes in `lg.toml`. A change applies at the next start of
 `lg serve`:
 
@@ -81,6 +91,8 @@ The API key never goes in `lg.toml`. A change applies at the next start of
 provider = "openrouter"       # offline, claude, openai, openrouter or chatgpt-plan
 name = "vendor/model"
 reasoning = "low"             # openai and openrouter only
+tick_name = "vendor/small"    # heartbeat ticks, reflections and memory passes
+tick_reasoning = "low"        # openai and openrouter only
 ```
 
 ### Use a ChatGPT plan
@@ -704,7 +716,7 @@ and tells you only what you should know. It can book at most 10 wakes after
 your last message. The count does not start again after a restart, and a
 cancelled wake does not count. The
 `wakes` view of `run_log` shows each time it woke on its own (heartbeats,
-briefs, reflections and booked wakes) and how it went: the tools it called and the start of its answer;
+briefs, reflections and booked wakes) and how it went: the tools it called, the calls that it was refused and the start of its answer;
 [ADR 0025](docs/adr/0025-the-tick-log.md) and [ADR 0028](docs/adr/0028-the-tick-log-says-what-a-tick-did.md). [ADR 0023](docs/adr/0023-wakes-that-the-assistant-books.md)
 explains the design. Booked wakes come with the `followups` feature, which
 is on by default.
@@ -1356,7 +1368,8 @@ the op, as the first tick of
   and the time.
 - **Exit status.** `0` when the op completed with an answer. `1` when it
   did not: no answer, an error of the model, an early stop such as
-  `--max-steps` (the part of the answer still goes to stdout), a call that
+  `--max-steps` (the part of the answer still goes to stdout: the last
+  text that the model wrote beside a tool round that ran, if any), a call that
   waits for an approval (`lg run` cannot approve one), `--timeout`, or an
   answer that cannot be written to stdout. `2` when the task could not
   start, such as a bad config, a missing key or a database that another
@@ -1647,6 +1660,9 @@ same name replaces the built-in one:
 [san_mateo]
 catalog = "/etc/littleguy/providers.yaml"
 ```
+
+A relative path starts at the folder of `lg.toml`, and `~` is your home
+folder.
 
 A catalog can also be TOML. Give the file a `.toml` name, such as
 `providers.toml`. It has one table for each provider, with the same keys, so

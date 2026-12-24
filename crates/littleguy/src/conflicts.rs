@@ -109,11 +109,11 @@ fn by_words(fact: &str, entries: &[(String, String)]) -> Vec<Candidate> {
         .collect()
 }
 
-/// Whether `entries` still hold the fact of `check` in its block.
-fn holds(entries: &[(String, String)], check: &FactCheck) -> bool {
+/// Whether the block `block` still holds the entry `text` in `entries`.
+fn holds(entries: &[(String, String)], block: &str, text: &str) -> bool {
     entries
         .iter()
-        .any(|(block, text)| *block == check.block && *text == check.fact)
+        .any(|(label, entry)| label == block && entry == text)
 }
 
 /// Whether `candidate` may be older than `fact`, so the fact may end it.
@@ -168,7 +168,7 @@ impl Checker {
     /// as it was.
     async fn check(&self, check: &FactCheck, report: &mut Report) -> Result<(), AgentError> {
         let entries = self.entries().await?;
-        if !holds(&entries, check) {
+        if !holds(&entries, &check.block, &check.fact) {
             // A later edit ended the fact, so there is nothing to check.
             return Ok(());
         }
@@ -195,10 +195,17 @@ impl Checker {
         for place in named {
             // The check runs beside the loop, so a write may end the fact
             // during the call. A fact that is gone ends nothing.
-            if !holds(&self.entries().await?, check) {
+            let entries = self.entries().await?;
+            if !holds(&entries, &check.block, &check.fact) {
                 return Ok(());
             }
             let candidate = &candidates[place];
+            // A write may change the candidate during the call too. The
+            // engine removes any entry that contains the text, so the
+            // remove would end a newer entry (issue 571).
+            if !holds(&entries, &candidate.block, &candidate.text) {
+                continue;
+            }
             // The key names the candidate, not its rank. A check that runs
             // again after a restart may rank another entry in that place.
             let identity = crate::fnv::fnv1a(&format!("{}\n{}", candidate.block, candidate.text));

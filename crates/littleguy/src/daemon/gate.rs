@@ -925,6 +925,8 @@ impl Daemon {
                 self.kit.presence.goals.restore(&run, goal);
             }
         }
+        // The op still waits here, so the note holds after a restart too.
+        Box::pin(self.note_wait(record.id)).await;
         let run = self.drive_op(&id).await?;
         // A tick that ran in this drive can bring news. Keep it before an
         // early return.

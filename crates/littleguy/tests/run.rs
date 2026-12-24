@@ -708,6 +708,99 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// The last line of the log of `output`, which sums the op up.
+    fn summary(output: &Output) -> String {
+        let text = stderr(output);
+        text.lines()
+            .rfind(|line| line.starts_with("lg run: "))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// `lg run` of `task` as the message `id`, on the shared `db`.
+    fn on_shared(
+        place: &Place,
+        provider: &Provider,
+        config: &Path,
+        id: &str,
+        task: &str,
+    ) -> Command {
+        let mut command = on_provider(place, &provider.base, config);
+        command
+            .arg("--db")
+            .arg(place.path("shared.db"))
+            .args(["--message-id", id, task]);
+        command
+    }
+
+    /// A failed op keeps the answer and the stop of the op before it in the
+    /// state of the assistant. The trajectory of the failed task holds
+    /// neither (issue #576).
+    #[cfg(feature = "trajectory")]
+    #[test]
+    fn a_failed_task_does_not_take_the_answer_of_an_earlier_task() -> TestResult {
+        let place = Place::new()?;
+        let config = place.config("owner = \"tester\"\n[memory]\nenabled = false\n")?;
+        let provider = Provider::start(vec![Canned::Text("First answer."), Canned::Status(400)])?;
+        let output = on_shared(&place, &provider, &config, "task-a", "first").output()?;
+        assert!(output.status.success(), "{output:?}");
+
+        let file = place.path("b.json");
+        let output = on_shared(&place, &provider, &config, "task-b", "second")
+            .arg("--trajectory")
+            .arg(&file)
+            .output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            summary(&output).starts_with("lg run: failed, "),
+            "{output:?}"
+        );
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+        assert_eq!(written["session_id"], "task-b");
+        assert!(written["extra"]["run_id"].is_string(), "{written:#}");
+        assert!(
+            written["extra"].get("final_answer").is_none(),
+            "{written:#}"
+        );
+        assert!(written["extra"].get("stop").is_none(), "{written:#}");
+        Ok(())
+    }
+
+    /// The last line of the log names how this task ended, never how an
+    /// earlier task on the same database stopped (issue #576).
+    #[test]
+    fn the_summary_does_not_take_the_stop_of_an_earlier_task() -> TestResult {
+        let place = Place::new()?;
+        let config = place.config(&coding_config(&place.path("work")))?;
+        let code = Provider::start(vec![Canned::Code(
+            json!({"runtime": "sh", "code": "echo hi"}),
+        )])?;
+        let output = on_shared(&place, &code, &config, "task-a", "first")
+            .args(["--max-steps", "1"])
+            .output()?;
+        // The task that the cap ended keeps its own stop.
+        assert!(
+            summary(&output).starts_with("lg run: steps_exhausted, "),
+            "{output:?}"
+        );
+
+        let refuses = Provider::start(vec![Canned::Status(400)])?;
+        let output = on_shared(&place, &refuses, &config, "task-b", "second").output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            summary(&output).starts_with("lg run: failed, "),
+            "{output:?}"
+        );
+
+        let output = on_shared(&place, &refuses, &config, "task-a", "first").output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            summary(&output).starts_with("lg run: duplicate, "),
+            "{output:?}"
+        );
+        Ok(())
+    }
+
     /// The config lines that keep `triage-inbox` in the skill listing. The
     /// skill catalog lists only the core skills (ADR
     /// `skills-behind-a-catalog`). A build without it lists each skill and

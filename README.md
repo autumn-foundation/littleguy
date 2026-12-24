@@ -983,6 +983,26 @@ still cannot call `run_code`.
 [ADR 0064](docs/adr/0064-code-with-no-network-runs-unasked.md) explains the
 design.
 
+### Native commands on macOS
+
+The `host` backend runs native commands as the macOS user who starts `lg`.
+Commands have that user's file and network access. `work_dir` sets the
+starting folder. macOS still applies its privacy permissions.
+
+```toml
+[sandbox]
+backend = "host"
+work_dir = "/absolute/path/to/project"
+network = true
+approve = "untrusted"
+```
+
+Restart `lg serve` after changing the backend. With `approve = "untrusted"`,
+commands run immediately in an owner conversation until it includes outside
+content, such as a fetched webpage. Subsequent commands in that conversation
+wait for approval. Use `lg approvals` and `lg approve <id>` to review and run
+a waiting command. `approve = "always"` asks before every command.
+
 ### Code on a throwaway box
 
 In a task container that is thrown away after one task, such as a Harbor
@@ -1008,10 +1028,10 @@ disposable.** With these two settings:
 - No call waits for a person and no reviewer looks at it, even after the
   assistant read a web page. A page can steer the assistant into code
   that runs as you, with the network.
-- The code can read the environment of `lg` through `/proc`, with the
-  model keys in it, and reach the socket of `lg`. The backend leaves out
-  each `LG_*` variable, each variable whose name ends as a key, a token
-  or a password does (`_KEY`, `_TOKEN`, `_PAT`, `_AUTH`, `_DSN`,
+- The code can reach the socket of `lg`. On Linux it can also read the
+  environment of `lg` through `/proc`, with the model keys in it. The backend
+  leaves out each `LG_*` variable, each name with a secret suffix
+  (`_KEY`, `_TOKEN`, `_PAT`, `_AUTH`, `_DSN`,
   `_HEADERS` and the like), and each variable that the config names, such
   as a `bearer_env` or the `env` list of an MCP server. That only keeps
   them out of the code's own environment. A secret under another name,
@@ -2566,12 +2586,48 @@ or a pairing code added them. Anyone else gets a code, or nothing when
 of the config file are allowed senders. `formal/verus/src/pairing.rs` proves
 when a code is live and when a new one is issued.
 
+## Prompt linter
+
+`lg-lint` finds bugs in prompts, skills and tool schemas. It calls no model
+and gives no score.
+
+```sh
+cargo run -p littleguy-lint -- check AGENTS.md skills/
+cargo run -p littleguy-lint -- check --as charter prompt.md --format json
+cargo run -p littleguy-lint -- compare first.json second.json
+```
+
+`check` reads a file by its name: `SKILL.md` is a skill, `AGENTS.md` and
+`CLAUDE.md` are project files, `.json` is one captured request, and any
+other file is a system prompt. A folder gives its `SKILL.md`, `AGENTS.md`
+and `CLAUDE.md` files. `compare` reads two captured requests of one
+conversation, and finds what breaks the provider cache. The JSON is a
+`PromptBundle` of `crates/littleguy-lint/src/bundle.rs`. An error exits
+with 1, and a file that does not read with 2.
+
+| Rule | Level | It finds |
+|---|---|---|
+| `CACHE001` | error | Text that changes before text that does not |
+| `CACHE002` | error | Tools in another order, or as other bytes, in the second request |
+| `SEC001` | error | Outside text in the system prompt, or in a user message with no marks |
+| `TOOL001` | error | A choice or a required field that only the text names, or a tool that is not there |
+| `STRUCT001` | warning | A system prompt over 350 words, or a project file over 6,000 |
+| `STRUCT002` | warning | One sentence with four conditions, one of them an exception |
+| `STRUCT003` | warning | Over 40% of the sentences only say what not to do |
+| `STRUCT005` | warning | A skill with a version, date or port that no step checks |
+
+`<!-- lg-lint: allow(STRUCT002) -->` turns a rule off for its line and the
+next line with text, or for the whole text when the rule is about its
+length or its share of prohibitions. The ADR
+[a linter for prompts](docs/adr/lg-lint.md) holds the source of each rule.
+
 ## Layout
 
 | Path | What it holds |
 |---|---|
 | `crates/littleguy-core` | Ids, config, the routing kernel and pairing codes. No I/O. |
 | `crates/littleguy-channels` | Discord and Slack: the gateway supervisor, the Socket Mode client, their REST calls, and a fake of each for tests. |
+| `crates/littleguy-lint` | `lg-lint`: the linter for prompts, skills and tool schemas. It knows nothing of the other crates. |
 | `crates/littleguy-models` | `AgentModel` implementations: the offline model, Claude, and OpenAI or OpenRouter. |
 | `crates/littleguy-tools` | The tools: web fetch with its address guard, web search, the workspace files, the MCP client, and Gmail and Calendar. |
 | `crates/littleguy-stores` | The SQLite memory store and episode store, until the engine has its own, and the calls that wait for approval. |

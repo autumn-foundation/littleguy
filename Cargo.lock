@@ -4561,6 +4561,7 @@ dependencies = [
  "littleguy-acp",
  "littleguy-channels",
  "littleguy-core",
+ "littleguy-lint",
  "littleguy-models",
  "littleguy-stores",
  "littleguy-tools",
@@ -4673,6 +4674,19 @@ dependencies = [
  "unicode-normalization",
  "url",
  "webpki-roots 1.0.11",
+]
+
+[[package]]
+name = "littleguy-lint"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

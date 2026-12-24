@@ -1,0 +1,6 @@
+- Do not guess.
+- Never apologize.
+- Avoid jargon.
+- Don't repeat the question.
+- Never speculate about people.
+- Be kind.

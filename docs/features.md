@@ -85,7 +85,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `held-memory` | yes | A write to the `memory` or the `user` block from a conversation that read outside text waits for the owner, who keeps or drops it (ADR `outside-text-is-held-apart`). It needs the fact keys of `fact-overwrite`. | none |
 | `history` | yes | `lg history` and the History page: the past conversations of the web and the CLI, read from the runtime database (ADR 0039). | none |
 | `history-find` | yes | `lg history --find` and the find box of the History page: the turns of the owner in the past conversations that hold a phrase, newest first, each with a snippet and a link to its conversation (ADR `the-owner-finds-a-past-conversation`). Needs `history`. | none |
-| `host-code` | yes | `[sandbox] backend = "host"`: `run_code` runs as a plain process of `lg`, as its user, in a work folder that keeps its files, with the network and no namespace. For a throwaway task container only (ADR `code-runs-unasked-on-a-throwaway-box`). Needs `sandbox`. | `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities`, `tokio/process` |
+| `host-code` | yes | `[sandbox] backend = "host"`: `run_code` runs on Linux and macOS as a plain process of `lg`, as its user, in a work folder that keeps its files, with the network and no namespace. Needs `sandbox`. | `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities`, `tokio/process` |
 | `jobs` | yes | `[jobs]`: `start_job`, `job_status`, `job_wait` and `job_cancel`. A job runs code outside the turn, with the limits of `[jobs]`, holds the Sprite while it runs, and books a wake when it ends (ADR `background-jobs`). Needs `sandbox`. | `base64`, `tokio-util`, `autumn-harvest-agent/sandbox`, `autumn-harvest/sandbox-activities` |
 | `lately` | yes | `lg lately` and the Lately page: what the assistant did on its own in a window, from the tick log. A tally of each kind of tick, how many ended with no model call, and the newest ticks with their outcomes (ADR `the-owner-looks-back`). It reads the tick log of `self-debug`. | none |
 | `masking` | yes | Old tool results leave each model call: a result of more than `mask_tool_results_over` characters becomes a placeholder once the model answered its message, and so does a string of that size in the arguments of the call (ADR `old-tool-results-are-masked`). | none |
@@ -197,6 +197,12 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `search-notes` | yes | `search_notes`: find the files of the workspace that hold some words. | none |
 | `testing` | no | The MCP test server that the tests of this crate and of the daemon run against. | `axum`, `rmcp`, `rustls`, `tracing`, `webpki-roots`, `rmcp/server`, `rmcp/transport-io`, `rmcp/transport-streamable-http-server` |
 | `web` | yes | `web_fetch` and `web_search`. | `reqwest`, `rustls`, `tracing`, `url`, `webpki-roots` |
+
+### `littleguy-lint`
+
+| Feature | Default | What it builds | Crates it adds |
+|---|---|---|---|
+| `cli` | yes | The `lg-lint` binary: `check` reads prompt files and captured requests, and `compare` finds what changes between two renders of one prompt (ADR `lg-lint`). A host that calls the library needs none of it. | `anyhow`, `clap` |
 
 <!-- features:end -->
 

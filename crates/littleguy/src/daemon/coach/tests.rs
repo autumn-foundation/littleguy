@@ -148,13 +148,16 @@ async fn the_coach_is_off_without_refine_and_refuses_what_is_too_long() {
     let dir = tempfile::tempdir().unwrap();
     let (mut daemon, model) = open(dir.path(), true, &[]);
     let long = "x".repeat(MAX_TEXT_BYTES + 1);
-    for request in [
-        quote_request(&long),
-        tidy_request(&"x".repeat(MAX_ANSWER_CHARS + 1)),
-        tidy_request(" "),
+    for (case, request) in [
+        ("a long text", quote_request(&long)),
+        (
+            "a long answer",
+            tidy_request(&"x".repeat(MAX_ANSWER_CHARS + 1)),
+        ),
+        ("a blank answer", tidy_request(" ")),
     ] {
         let refused = daemon.handle_request(UID, request).await;
-        assert!(matches!(refused, Response::Error { .. }), "{refused:?}");
+        assert!(matches!(refused, Response::Error { .. }), "{case}");
     }
     let refused = daemon.handle_request(UID + 1, quote_request(TEXT)).await;
     assert!(matches!(refused, Response::Error { message } if message.contains("only the owner")));

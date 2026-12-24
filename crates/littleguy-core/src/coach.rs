@@ -204,8 +204,12 @@ fn bare(word: &str) -> &str {
     let after = word.trim_start_matches('.');
     let ellipsis = word.starts_with("..") && after.starts_with(char::is_alphanumeric);
     let word = if ellipsis { after } else { word };
-    word.trim_end_matches(|c: char| !(c.is_alphanumeric() || "/@#%+".contains(c)))
-        .trim_end_matches('/')
+    let word = word.trim_end_matches(|c: char| !(c.is_alphanumeric() || "/@#%+".contains(c)));
+    match word.trim_end_matches('/') {
+        // The root path is a name too.
+        "" => word,
+        name => name,
+    }
 }
 
 /// Whether `token` is a strict word, also behind a mark.

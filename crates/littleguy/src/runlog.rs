@@ -5,7 +5,8 @@
 //!   the newest model or tool attempts that failed, and why. `wakes` lists
 //!   the tick log: the heartbeats, briefs and booked wakes (ADR 0025).
 //!   `fetches` counts the pages that `web_fetch` read in a window, and how
-//!   many came back thin because a script builds them (ADR 0063).
+//!   many came back thin because a script builds them (ADR 0063), with
+//!   the verdict of the Sources page.
 //! - `model_usage`: the model calls of a window: tokens, cost and latency.
 //!
 //! Each view runs one fixed, read-only query. None of them reads a message.
@@ -20,12 +21,14 @@
 //! [`littleguy_stores::RunLog`]. `wakes` and `fetches` read the memory
 //! store. A thin page answers 200, so no failure shows it.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolEffect};
 use jiff::Timestamp;
+use littleguy_core::sources;
 use littleguy_stores::fetch_log::{Fetch, FetchStats};
 use littleguy_stores::runlog::{Failure, Run, Usage};
 use littleguy_stores::{RunLog, SqliteStores};
@@ -40,6 +43,11 @@ const DEFAULT_HOURS: u32 = 24;
 
 /// The longest window of `model_usage`: 30 days.
 const MAX_HOURS: u32 = 30 * 24;
+
+/// The window of the `fetches` view that names no hours: the two weeks of
+/// ADR 0063, as `lg sources` and the Sources page read, so all of them
+/// give the owner one verdict (issue #550).
+const FETCH_HOURS: u32 = sources::DEFAULT_DAYS * 24;
 
 /// An epoch millisecond as RFC 3339, in UTC.
 fn time(ms: Option<i64>) -> Value {
@@ -158,12 +166,17 @@ fn run_log_description(views: &[&str]) -> String {
         );
     }
     if views.contains(&"fetches") {
-        text.push_str(
-            "\n- fetches (hours): count the pages that web_fetch read in the last hours \
-             (default 168, one week), and how many came back thin: a script builds the \
-             page in a browser, so the fetch got little text. It lists the reasons and the \
+        text.push_str("\n- fetches (hours): count the pages that web_fetch read in the last hours");
+        // Writing to a `String` never fails.
+        let _ = write!(
+            text,
+            " (default {FETCH_HOURS}, {} days), and how many came back thin: a script builds \
+             the page in a browser, so the fetch got little text. It lists the reasons and the \
              hosts with the most thin pages. Use it when the owner asks whether you need a \
-             browser.",
+             browser: leave hours out, and answer with its verdict. A window of fewer than {} \
+             pages is too few to judge.",
+            sources::DEFAULT_DAYS,
+            sources::MIN_PAGES,
         );
     }
     if views.contains(&"loads") {
@@ -276,7 +289,7 @@ fn run_log(
                             })).collect::<Vec<_>>()}))
                         }
                         ("fetches", Some(stores)) => {
-                            let since_ms = since_of(&input, 7 * 24)?;
+                            let since_ms = since_of(&input, FETCH_HOURS)?;
                             let stats =
                                 blocking(move || stores.fetch_stats(since_ms, TOP_HOSTS)).await?;
                             Ok(stats_json(since_ms, &stats))
@@ -420,6 +433,7 @@ fn stats_json(since_ms: i64, stats: &FetchStats) -> Value {
         "pages": stats.total,
         "thin": stats.thin,
         "thin_percent": percent(stats),
+        "verdict": sources::verdict(stats.total, stats.thin).word(),
         "reasons": counts(&stats.reasons, "reason"),
         "hosts": counts(&stats.hosts, "host"),
     })
@@ -469,6 +483,52 @@ mod tests {
         assert_eq!(out["thin_percent"], 25.0);
         assert_eq!(out["reasons"], json!([{"reason": "empty_root", "thin": 1}]));
         assert_eq!(out["hosts"], json!([{"host": "notion.site", "thin": 1}]));
+    }
+
+    /// Issue #550: the view and the Sources page answer "do you need a
+    /// browser?" alike. Both read two weeks, and both want 20 pages.
+    #[tokio::test]
+    async fn the_fetches_view_gives_the_verdict_of_the_sources_page() {
+        use littleguy_core::sources::DAY_MS;
+
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let now = Timestamp::now().as_millisecond();
+        let read = |days_ago: i64, pages: usize, thin: Option<&str>| {
+            for _ in 0..pages {
+                stores
+                    .record_fetch(&Fetch {
+                        at_ms: now - days_ago * DAY_MS,
+                        host: String::from("a.example"),
+                        thin: thin.map(str::to_owned),
+                    })
+                    .unwrap();
+            }
+        };
+        let ctx = autumn_harvest_agent::ToolContext::new(
+            autumn_harvest_agent::RunId::new("run-1"),
+            String::from("call-1"),
+        );
+        let tool = tools(Path::new("lg.db"), Some(&stores), true, false).remove(0);
+        // 10 pages this week with 2 thin, and 30 full pages the week before.
+        read(20, 5, Some("empty_root"));
+        read(10, 30, None);
+        read(1, 8, None);
+        read(1, 2, Some("empty_root"));
+        let view = json!({"view": "fetches"});
+        let out = tool.execute(view.clone(), &ctx).await.unwrap();
+        assert_eq!((&out["pages"], &out["thin"]), (&json!(40), &json!(2)));
+        assert_eq!(out["verdict"], "web_fetch is enough");
+        // One week alone holds too few pages for a verdict.
+        let week = json!({"view": "fetches", "hours": 168});
+        let out = tool.execute(week, &ctx).await.unwrap();
+        assert_eq!((&out["pages"], &out["thin"]), (&json!(10), &json!(2)));
+        assert_eq!(out["verdict"], "too few pages");
+        read(1, 1, Some("empty_root"));
+        let out = tool.execute(view, &ctx).await.unwrap();
+        assert_eq!(out["verdict"], "a browser would help");
+        let text = tool.description();
+        assert!(text.contains("default 336, 14 days"), "{text}");
+        assert!(text.contains("fewer than 20 pages"), "{text}");
     }
 
     /// The verdicts view lists the no-change verdicts with their evidence,

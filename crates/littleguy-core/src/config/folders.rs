@@ -1,4 +1,4 @@
-//! Expands the folders that the config names (ADR
+//! Expands the folders and the catalog file that the config names (ADR
 //! `folders-the-config-names`).
 
 use std::path::{Path, PathBuf};
@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use super::{Config, ConfigError};
 
 impl Config {
-    /// Expands `[skills] dir`, `[scripts] dir` and `[projects] dir` with
-    /// [`crate::folder_path::expand`]. `base` is the folder of the config
-    /// file. `home` is `$HOME`. Call it once, when the config loads.
+    /// Expands `[skills] dir`, `[scripts] dir`, `[projects] dir` and
+    /// `[san_mateo] catalog` with [`crate::folder_path::expand`]. `base` is
+    /// the folder of the config file. `home` is `$HOME`. Call it once, when
+    /// the config loads.
     ///
     /// # Errors
     ///
@@ -32,6 +33,9 @@ impl Config {
         }
         if let Some(projects) = &mut self.projects {
             expand("[projects] dir", &mut projects.dir)?;
+        }
+        if let Some(san_mateo) = &mut self.san_mateo {
+            expand("[san_mateo] catalog", &mut san_mateo.catalog)?;
         }
         Ok(())
     }
@@ -92,6 +96,29 @@ mod tests {
                 Some(PathBuf::from("/etc/lg/scripts")),
                 Some(PathBuf::from("/srv/projects")),
             ]
+        );
+    }
+
+    /// Issue 591: the catalog started at the working folder of `lg serve`.
+    #[test]
+    fn the_san_mateo_catalog_expands_as_a_folder_does() {
+        let expanded = |catalog: &str| {
+            let text = format!("owner = \"qa\"\n[san_mateo]\ncatalog = \"{catalog}\"\n");
+            let mut config = Config::parse(&text).unwrap();
+            config
+                .expand_folders(Some(Path::new("/etc/lg")), Some(Path::new("/home/qa")))
+                .map(|()| config.san_mateo.unwrap().catalog.unwrap())
+        };
+        for (named, full) in [
+            ("providers.toml", "/etc/lg/providers.toml"),
+            ("~/lg/providers.yaml", "/home/qa/lg/providers.yaml"),
+            ("/srv/providers.yaml", "/srv/providers.yaml"),
+        ] {
+            assert_eq!(expanded(named).unwrap(), Path::new(full), "{named}");
+        }
+        assert_eq!(
+            expanded("~bob/providers.yaml").unwrap_err().to_string(),
+            "[san_mateo] catalog names the home folder of another user: only `~` and `~/` expand"
         );
     }
 

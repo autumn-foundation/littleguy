@@ -21,6 +21,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::plural::counted;
+
 /// The milliseconds of one day.
 pub const DAY_MS: i64 = 86_400_000;
 
@@ -111,6 +113,31 @@ pub fn percent(part: u64, whole: u64) -> u64 {
     }
     let share = u128::from(part) * 100 / u128::from(whole);
     u64::try_from(share).unwrap_or(u64::MAX)
+}
+
+/// The tenths of a percent that `part` is of `whole`, rounded to the
+/// nearest. Zero of an empty whole.
+fn tenths(part: u64, whole: u64) -> u64 {
+    if whole == 0 {
+        return 0;
+    }
+    let whole = u128::from(whole);
+    let share = (u128::from(part) * 1000 + whole / 2) / whole;
+    u64::try_from(share).unwrap_or(u64::MAX)
+}
+
+/// The share of thin pages next to the verdict, with one decimal as
+/// `run_log` gives it.
+///
+/// The reader compares this number with 5%, so it must agree with
+/// [`verdict`]. A share a little over 5% can still round to 5.0%. Then
+/// words say on which side it is.
+fn share_word(thin: u64, pages: u64) -> String {
+    let share = tenths(thin, pages);
+    if verdict(pages, thin) == Verdict::Browser && share <= 1000 / THIN_PART {
+        return String::from("just over 5%");
+    }
+    format!("{}.{}%", share / 10, share % 10)
 }
 
 /// The pages of one host in the window, as the fetch log counts them.
@@ -218,17 +245,17 @@ pub fn tally(hosts: &[HostReads], reasons: Vec<(String, u64)>) -> Sources {
 /// sentences.
 #[must_use]
 pub fn advice(sources: &Sources) -> String {
-    let share = percent(sources.thin, sources.pages);
+    let share = share_word(sources.thin, sources.pages);
     match sources.verdict {
         Verdict::TooFew => format!(
             "{} read in this window: too few to judge. A verdict needs {MIN_PAGES} pages or more.",
-            pages_word(sources.pages)
+            counted(sources.pages, "page")
         ),
         Verdict::Enough => format!(
-            "{} of {} came back thin ({share}%), at or under the 5% of ADR 0063. \
+            "{} of {} came back thin ({share}), at or under the 5% of ADR 0063. \
              web_fetch reads what the assistant needs, so no browser is due.",
             sources.thin,
-            pages_word(sources.pages)
+            counted(sources.pages, "page")
         ),
         Verdict::Browser => {
             let worst: Vec<&str> = sources
@@ -244,21 +271,12 @@ pub fn advice(sources: &Sources) -> String {
                 format!(" The hosts that need it most: {}.", worst.join(", "))
             };
             format!(
-                "{} of {} came back thin ({share}%), over the 5% of ADR 0063. \
+                "{} of {} came back thin ({share}), over the 5% of ADR 0063. \
                  A browse tool would read them.{hosts}",
                 sources.thin,
-                pages_word(sources.pages)
+                counted(sources.pages, "page")
             )
         }
-    }
-}
-
-/// `n` pages, with the right noun.
-fn pages_word(n: u64) -> String {
-    if n == 1 {
-        String::from("1 page")
-    } else {
-        format!("{n} pages")
     }
 }
 
@@ -350,7 +368,7 @@ mod tests {
             Vec::new(),
         );
         let text = advice(&sources);
-        assert!(text.starts_with("5 of 36 pages came back thin (13%), over the 5%"));
+        assert!(text.starts_with("5 of 36 pages came back thin (13.9%), over the 5%"));
         assert!(text.ends_with("The hosts that need it most: notion.site."));
     }
 
@@ -359,6 +377,28 @@ mod tests {
         let sources = tally(&[host("arxiv.org", 40, 1)], Vec::new());
         assert_eq!(sources.verdict, Verdict::Enough);
         assert!(advice(&sources).contains("no browser is due"));
+    }
+
+    /// Issue #549: 2 of 39 and 3 of 60 both read "5%", with opposite
+    /// verdicts.
+    #[test]
+    fn the_share_of_the_advice_agrees_with_its_verdict() {
+        let text = |pages, thin| advice(&tally(&[host("a.example", pages, thin)], Vec::new()));
+        assert!(text(39, 2).starts_with("2 of 39 pages came back thin (5.1%), over the 5%"));
+        assert!(text(60, 3).starts_with("3 of 60 pages came back thin (5.0%), at or under the 5%"));
+        // One decimal rounds 5.02% to 5.0% too.
+        assert!(
+            text(5000, 251)
+                .starts_with("251 of 5000 pages came back thin (just over 5%), over the 5%")
+        );
+    }
+
+    #[test]
+    fn tenths_round_to_the_nearest_and_never_divide_by_zero() {
+        assert_eq!(tenths(0, 0), 0);
+        assert_eq!(tenths(1, 3), 333);
+        assert_eq!(tenths(2, 3), 667);
+        assert_eq!(tenths(u64::MAX, u64::MAX), 1000);
     }
 
     #[test]
@@ -393,6 +433,20 @@ mod tests {
             };
             prop_assert_eq!(verdict(pages, thin), expected);
             prop_assert_eq!(mostly_thin(pages, thin), thin * 2 > pages);
+        }
+
+        #[test]
+        fn the_shown_share_never_contradicts_the_verdict(pages in MIN_PAGES..6_000, thin in 0_u64..600) {
+            let thin = thin.min(pages);
+            let shown = share_word(thin, pages);
+            let number = shown.trim_end_matches('%').parse::<f64>();
+            match verdict(pages, thin) {
+                Verdict::Browser => prop_assert!(
+                    shown == "just over 5%" || number.unwrap() > 5.0,
+                    "{}", shown
+                ),
+                _ => prop_assert!(number.unwrap() <= 5.0, "{}", shown),
+            }
         }
 
         #[test]

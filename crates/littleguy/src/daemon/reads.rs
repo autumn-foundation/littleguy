@@ -397,6 +397,34 @@ impl View {
         Some(state.map(|state| super::reversibility::answer(&self.config, state.as_ref())))
     }
 
+    /// What the owner can do on `record` beside the decision (ADR
+    /// `the-owner-undoes-a-step`).
+    #[cfg(feature = "reversibility")]
+    fn extras(
+        &self,
+        stores: &SqliteStores,
+        record: &littleguy_stores::ApprovalRecord,
+    ) -> crate::approvals::Extras {
+        super::reversibility::extras(&self.config, stores, record, |exec| {
+            let reader = autumn_harvest_sqlite::SqliteReader::open(&self.runtime)?;
+            Ok(reader.load_history(exec)?)
+        })
+    }
+
+    /// A build without reversibility offers only the decision.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reversibility reads the history of the run"
+    )]
+    fn extras(
+        &self,
+        _stores: &SqliteStores,
+        _record: &littleguy_stores::ApprovalRecord,
+    ) -> crate::approvals::Extras {
+        crate::approvals::Extras::default()
+    }
+
     /// Reversibility is off in a build without it.
     #[cfg(not(feature = "reversibility"))]
     #[expect(
@@ -527,7 +555,11 @@ impl View {
             | Request::BriefWait { .. } => {
                 return self.past(request);
             }
-            Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
+            Request::Approvals => {
+                super::gate::approval_list(self.approvals.as_deref(), |stores, record| {
+                    self.extras(stores, record)
+                })
+            }
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
             Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),
@@ -880,6 +912,12 @@ fn decode_snapshot(text: &str) -> Result<Committed> {
     Ok(Committed::State(Box::new(state)))
 }
 
+/// The longest time that a spend request takes to arrive. The client sets
+/// the start of the window before the daemon reads its own clock. Without
+/// this margin, a window equal to `[runs] keep_days` always looks longer.
+#[cfg(feature = "self-debug")]
+const SPEND_LAG_MS: i64 = 60_000;
+
 /// What the assistant spent since `since_ms`. The ledger read blocks,
 /// so it runs on a blocking thread. The purge of `[runs] keep_days` takes
 /// the calls of an old run, so an older window says that it is partial.
@@ -897,7 +935,9 @@ async fn spend(
     .await
     .context("the spend read stopped")?
     .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let asked_ms = jiff::Timestamp::now()
+        .as_millisecond()
+        .saturating_sub(SPEND_LAG_MS);
     let count = |n: i64| u64::try_from(n).unwrap_or(0);
     let models = rows
         .into_iter()
@@ -914,7 +954,7 @@ async fn spend(
     Ok(Response::Spend {
         since_ms,
         models,
-        partial: super::runs::lost(since_ms, now_ms, keep_days, first_ms),
+        partial: super::runs::lost(since_ms, asked_ms, keep_days, first_ms),
     })
 }
 

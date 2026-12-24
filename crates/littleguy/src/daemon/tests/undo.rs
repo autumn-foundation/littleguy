@@ -1,0 +1,566 @@
+//! `[reversibility] mode = "enforce"`, end to end on the daemon: the owner
+//! undoes a step from an approval, and answers what the engine holds (ADR
+//! `the-owner-undoes-a-step`).
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use autumn_harvest::jiff::{SignedDuration, Timestamp as EngineTime};
+use autumn_harvest_agent::reversibility::{
+    CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UNDO_NOTE_HEAD, UndoToken,
+};
+use autumn_harvest_agent::{
+    AgentError, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ContentPart, ErrorKind,
+    StopReason, TokenUsage, Tool, ToolContext, ToolEffect,
+};
+use littleguy_core::{ReversibilityConfig, ReversibilityMode};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::protocol::{ApprovalEntry, Happened};
+
+/// A model that answers from a script and keeps each request.
+#[derive(Debug, Default)]
+pub(super) struct Scripted {
+    replies: Mutex<VecDeque<ChatResponse>>,
+    requests: Mutex<Vec<ChatRequest>>,
+}
+
+impl Scripted {
+    pub(super) fn new(replies: impl IntoIterator<Item = ChatResponse>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into_iter().collect()),
+            requests: Mutex::default(),
+        })
+    }
+
+    /// How many requests the model got.
+    pub(super) fn asked(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    /// The messages of the last request.
+    fn last_messages(&self) -> Vec<ChatMessage> {
+        let requests = self.requests.lock().unwrap();
+        requests.last().unwrap().messages.clone()
+    }
+
+    /// Whether a tool result of the last request holds `text`.
+    pub(super) fn answered(&self, text: &str) -> bool {
+        let messages = self.last_messages();
+        messages.iter().flat_map(|message| &message.content).any(
+            |part| matches!(part, ContentPart::ToolResult { content, .. } if content.contains(text)),
+        )
+    }
+
+    /// The undo note that ends the history of the last request. `lg` puts
+    /// its own lines after it, such as the plan.
+    fn undo_note(&self) -> String {
+        let messages = self.last_messages();
+        messages
+            .iter()
+            .map(message_text)
+            .rfind(|text| text.starts_with(UNDO_NOTE_HEAD))
+            .unwrap_or_else(|| panic!("no undo note: {messages:?}"))
+    }
+}
+
+impl AgentModel for Scripted {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        self.requests.lock().unwrap().push(request.clone());
+        let reply = self.replies.lock().unwrap().pop_front();
+        Box::pin(std::future::ready(Ok(reply.unwrap_or_else(done))))
+    }
+}
+
+pub(super) fn call(id: &str, name: &str, arguments: Value) -> ChatResponse {
+    ChatResponse {
+        content: vec![ContentPart::ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments,
+        }],
+        stop_reason: StopReason::ToolUse,
+        usage: TokenUsage::new(1, 0),
+    }
+}
+
+pub(super) fn write(id: &str, text: &str) -> ChatResponse {
+    call(
+        id,
+        "note",
+        json!({"action": "write", "name": "drinks", "text": text}),
+    )
+}
+
+pub(super) fn done() -> ChatResponse {
+    ChatResponse {
+        content: vec![ContentPart::Text(String::from("Done."))],
+        stop_reason: StopReason::EndTurn,
+        usage: TokenUsage::new(1, 0),
+    }
+}
+
+/// How a run of [`Pause`] ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ends {
+    Well,
+    /// With an error, after the call went out.
+    Unsure,
+    /// With no token, so the tool broke its class.
+    NoToken,
+}
+
+/// A tool that a flow rule holds: its labels and its effect complete the
+/// Rule of Two. With `clean`, it can take its call back, so an approval of
+/// it keeps the unit of the earlier steps open. Else it ends the unit.
+#[derive(Debug)]
+struct Pause {
+    clean: bool,
+    ends: Ends,
+    labels: Vec<String>,
+}
+
+impl Pause {
+    fn new(clean: bool) -> Self {
+        use autumn_harvest_agent::flow::labels;
+        Self {
+            clean,
+            ends: Ends::Well,
+            labels: vec![
+                String::from(labels::UNTRUSTED_INPUT),
+                String::from(labels::PRIVATE_DATA),
+            ],
+        }
+    }
+
+    fn run(&self) -> Result<Value, AgentError> {
+        if self.ends == Ends::Unsure {
+            return Err(AgentError::new(ErrorKind::Tool, "the peer went away"));
+        }
+        Ok(json!("resumed"))
+    }
+}
+
+impl Tool for Pause {
+    fn name(&self) -> &'static str {
+        "pause"
+    }
+
+    fn description(&self) -> &'static str {
+        "Wait for a person."
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::External
+    }
+
+    fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    fn reversibility(&self) -> Reversibility {
+        if self.clean {
+            Reversibility::Clean
+        } else {
+            Reversibility::Irreversible
+        }
+    }
+
+    fn compensates(&self) -> bool {
+        self.clean
+    }
+
+    fn execute<'a>(
+        &'a self,
+        _input: Value,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Value, AgentError>> {
+        Box::pin(std::future::ready(self.run()))
+    }
+
+    fn execute_effect<'a>(
+        &'a self,
+        _input: Value,
+        ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<Executed, AgentError>> {
+        let mut executed = match self.run() {
+            Ok(output) => Executed::new(output),
+            Err(error) => return Box::pin(std::future::ready(Err(error))),
+        };
+        if self.clean && self.ends == Ends::Well {
+            let until = EngineTime::now() + SignedDuration::from_hours(1);
+            let target = TargetRef::new("pause").unwrap();
+            executed = executed.with_undo(
+                UndoToken::new(ctx.effect_key(), target, Inverse::Discard).with_valid_until(until),
+            );
+        }
+        Box::pin(std::future::ready(Ok(executed)))
+    }
+
+    fn compensate<'a>(
+        &'a self,
+        _token: &'a UndoToken,
+        _ctx: &'a ToolContext,
+    ) -> BoxFuture<'a, Result<CompensationStatus, AgentError>> {
+        Box::pin(std::future::ready(Ok(CompensationStatus::Restored)))
+    }
+}
+
+/// A config in `mode` with the notes on and each tool in the tool list.
+fn undo_config(mode: ReversibilityMode) -> Config {
+    let mut config = config();
+    config.tools.files = true;
+    config.tools.catalog = Some(false);
+    config.reversibility = Some(ReversibilityConfig { mode });
+    config
+}
+
+fn open_paused(dir: &Path, config: &Config, model: &Arc<Scripted>, clean: bool) -> Daemon {
+    open_with_pause(dir, config, model, Pause::new(clean))
+}
+
+fn open_with_pause(dir: &Path, config: &Config, model: &Arc<Scripted>, pause: Pause) -> Daemon {
+    let extras = Extras {
+        mcp: vec![Arc::new(pause)],
+        ..Extras::default()
+    };
+    let model = Arc::clone(model) as Arc<dyn AgentModel>;
+    let daemon = Daemon::open_with(&dir.join("lg.db"), config, model, UID, false, extras).unwrap();
+    let stores = daemon.kit.stores.as_ref().unwrap();
+    stores.write_note("drinks", "green tea", 1).unwrap();
+    daemon
+}
+
+fn drinks(daemon: &Daemon) -> String {
+    let stores = daemon.kit.stores.as_ref().unwrap();
+    stores.note("drinks").unwrap().unwrap().text
+}
+
+/// The one call that waits, as the loop and the read beside it list it.
+async fn waiting(daemon: &mut Daemon) -> ApprovalEntry {
+    let looped = daemon.handle_request(UID, Request::Approvals).await;
+    daemon.publish();
+    let beside = daemon.reads().answer(UID, &Request::Approvals).await;
+    assert_eq!(beside.as_ref(), Some(&looped));
+    let Response::Approvals { mut entries } = looped else {
+        panic!("no listing");
+    };
+    assert_eq!(entries.len(), 1);
+    entries.remove(0)
+}
+
+fn undo(call: &str) -> Request {
+    Request::Undo {
+        id: None,
+        call: String::from(call),
+    }
+}
+
+/// The acceptance of issue #478.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_undoes_a_note_while_a_later_call_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        // An op of its own first, so the round of the signals is not the
+        // step in the run.
+        write("n0", "milk"),
+        done(),
+        write("n1", "coffee"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    let first = daemon.handle_request(UID, request("u-0", "milk")).await;
+    assert_eq!(reply_text(&first), "Done.");
+    let paused = daemon.handle_request(UID, request("u-1", "note it")).await;
+    assert_eq!(
+        paused,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
+    assert_eq!(drinks(&daemon), "coffee");
+
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.undo.len(), 1, "only the live op: {entry:?}");
+    assert_eq!(entry.undo[0].tool, "note");
+    assert!(entry.undo[0].text.contains("coffee"));
+    assert!(!entry.approval_ends_undo);
+
+    // A colleague or another user never sends one.
+    let stranger = daemon
+        .handle_request(UID + 1, undo(&entry.undo[0].call))
+        .await;
+    assert!(matches!(stranger, Response::Error { message } if message.contains("only the owner")));
+    let unknown = daemon.handle_request(UID, undo("n0")).await;
+    assert!(matches!(unknown, Response::Error { message } if message.contains("no step")));
+
+    let asked = daemon.handle_request(UID, undo(&entry.undo[0].call)).await;
+    let Response::Noted { text } = asked else {
+        panic!("the undo did not go through");
+    };
+    assert!(text.contains("approve or deny request #1"));
+    assert_eq!(drinks(&daemon), "coffee", "it runs before the next turn");
+    assert!(waiting(&mut daemon).await.undo.is_empty(), "it is asked");
+    let again = daemon.handle_request(UID, undo("n1")).await;
+    assert!(matches!(again, Response::Error { .. }));
+
+    let answer = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(reply_text(&answer), "Done.");
+    assert_eq!(drinks(&daemon), "milk", "the note is back");
+    let note = model.undo_note();
+    assert!(note.contains("n1"), "{note}");
+    // A harness with no undo source refuses each undo with this code, so
+    // this line guards the install in `daemon::opted_in`.
+    assert!(!note.contains("undo_source_missing"), "{note}");
+    assert!(!note.contains("mark"), "the model never reads who asked");
+}
+
+/// An approval of a call that nobody can take back commits the unit. So an
+/// undo that was asked before it comes too late, and the note says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_in_a_committed_unit_moves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    daemon.handle_request(UID, request("u-1", "note it")).await;
+    let entry = waiting(&mut daemon).await;
+    assert!(entry.approval_ends_undo);
+    let asked = daemon.handle_request(UID, undo("n1")).await;
+    assert!(matches!(&asked, Response::Noted { text } if text.contains("Now deny request #1")));
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(drinks(&daemon), "coffee", "nothing moved");
+    let note = model.undo_note();
+    assert!(note.contains("unit_committed"), "{note}");
+}
+
+/// The way to undo before such a call: ask, then deny.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_then_a_denial_puts_the_note_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        write("n2", "water"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    daemon.handle_request(UID, request("u-1", "note it")).await;
+    let steps = waiting(&mut daemon).await.undo;
+    assert_eq!(steps.len(), 2);
+    assert!(steps[0].text.contains("water"), "newest first: {steps:?}");
+    // The undo of the older step takes the newer one back too.
+    daemon.handle_request(UID, undo(&steps[1].call)).await;
+    let deny = Request::Deny {
+        id: 1,
+        reason: None,
+    };
+    daemon.handle_request(UID, deny).await;
+    assert_eq!(drinks(&daemon), "green tea");
+    assert!(!model.undo_note().contains("conflict"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn in_shadow_the_card_offers_no_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([write("n1", "coffee"), call("p1", "pause", json!({}))]);
+    let config = undo_config(ReversibilityMode::Shadow);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    daemon.handle_request(UID, request("u-1", "note it")).await;
+    let entry = waiting(&mut daemon).await;
+    assert!(entry.undo.is_empty() && entry.happened.is_empty());
+    let refused = daemon.handle_request(UID, undo("n1")).await;
+    assert!(matches!(refused, Response::Error { message } if message.contains("undo is off")));
+}
+
+/// The steps of a wait outlive a restart, and so does an ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_outlives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([write("n1", "coffee"), call("p1", "pause", json!({}))]);
+    {
+        let mut daemon = open_paused(dir.path(), &config, &model, true);
+        daemon.handle_request(UID, request("u-1", "note it")).await;
+        daemon.handle_request(UID, undo("n1")).await;
+    }
+    let extras = Extras {
+        mcp: vec![Arc::new(Pause::new(true))],
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
+    assert!(waiting(&mut daemon).await.undo.is_empty(), "it is asked");
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(drinks(&daemon), "green tea");
+}
+
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_approver_undoes_a_step_with_a_button() {
+    let fake = littleguy_channels::testing::FakeDiscord::start()
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = undo_config(ReversibilityMode::Enforce);
+    config.approvals.approver = Some(littleguy_core::discord_sender("42").unwrap());
+    let model = Scripted::new([write("n1", "coffee"), call("p1", "pause", json!({}))]);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    daemon
+        .chats
+        .set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+    daemon.handle_request(UID, request("u-1", "note it")).await;
+    let sent = fake.sent()[0].clone();
+    assert_eq!(sent.buttons.len(), 3, "{sent:?}");
+    let button = sent.buttons[2].clone();
+    assert!(button.starts_with("lg:undo:1:"), "{button}");
+
+    let stranger = littleguy_core::discord_sender("43").unwrap();
+    let (answer, _) = daemon.press(&stranger, &button);
+    assert!(
+        matches!(answer, gate::PressAnswer::Private(text) if text.contains("Only the approver"))
+    );
+    let approver = littleguy_core::discord_sender("42").unwrap();
+    let (answer, record) = daemon.press(&approver, &button);
+    assert!(
+        matches!(&answer, gate::PressAnswer::Private(text) if text.contains("before my next turn")),
+        "the buttons stay: {answer:?}"
+    );
+    assert!(record.is_none(), "the run still waits");
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    assert_eq!(drinks(&daemon), "green tea");
+}
+
+/// The owner clears the demotion of a tool by the count that they saw.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clear_of_a_trusted_tool_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &Scripted::new([]), true);
+    let clear = Request::ReversibilityClear {
+        tool: String::from("note"),
+    };
+    let answer = daemon.handle_request(UID, clear).await;
+    assert!(matches!(&answer, Response::Error { message } if message.contains("nothing to clear")));
+}
+
+/// An answer about an unknown outcome needs a request that one holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_needs_an_unknown_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([call("p1", "pause", json!({}))]);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    let answer = Request::Reconcile {
+        id: 1,
+        happened: Happened::Ran,
+    };
+    let refused = daemon.handle_request(UID, answer).await;
+    assert!(
+        matches!(&refused, Response::Error { message } if message.contains("no unknown outcome"))
+    );
+}
+
+/// A call that failed after it went out holds the next call of its tool.
+/// The owner says what happened, then decides that call.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_answers_an_unknown_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([
+        call("p1", "pause", json!({})),
+        call("p2", "pause", json!({})),
+        done(),
+    ]);
+    let pause = Pause {
+        ends: Ends::Unsure,
+        ..Pause::new(false)
+    };
+    let mut daemon = open_with_pause(dir.path(), &config, &model, pause);
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    let next = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(
+        next,
+        Response::Waiting {
+            approval: 2,
+            connect: None
+        }
+    );
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let reason = stores.open_approvals().unwrap()[0].reason.clone();
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(
+        entry.happened,
+        [Happened::Ran, Happened::NotRun],
+        "{reason}"
+    );
+    let answer = |happened| Request::Reconcile { id: 2, happened };
+    let noted = daemon.handle_request(UID, answer(Happened::NotRun)).await;
+    assert!(matches!(&noted, Response::Noted { text } if text.contains("request #2")));
+    assert_eq!(waiting(&mut daemon).await.happened, []);
+    let twice = daemon.handle_request(UID, answer(Happened::Ran)).await;
+    assert!(matches!(twice, Response::Error { .. }));
+    let end = daemon.handle_request(UID, Request::Approve { id: 2 }).await;
+    assert_eq!(reply_text(&end), "Done.");
+}
+
+/// A tool that breaks its class is demoted, and the owner trusts it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_clears_a_demotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([call("p1", "pause", json!({})), done()]);
+    let pause = Pause {
+        ends: Ends::NoToken,
+        ..Pause::new(true)
+    };
+    let mut daemon = open_with_pause(dir.path(), &config, &model, pause);
+    daemon.handle_request(UID, request("u-1", "go")).await;
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    let demoted = |answer: Response| {
+        let Response::Reversibility { demoted, .. } = answer else {
+            panic!("no counters");
+        };
+        demoted
+    };
+    let listed = daemon.handle_request(UID, Request::Reversibility).await;
+    let tools = demoted(listed);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].tool, "pause");
+    let clear = Request::ReversibilityClear {
+        tool: String::from("pause"),
+    };
+    let cleared = daemon.handle_request(UID, clear).await;
+    assert!(matches!(cleared, Response::Noted { .. }));
+    // The clear applies at the start of the next op.
+    daemon.handle_request(UID, request("u-2", "hi")).await;
+    let after = daemon.handle_request(UID, Request::Reversibility).await;
+    assert_eq!(demoted(after), []);
+}

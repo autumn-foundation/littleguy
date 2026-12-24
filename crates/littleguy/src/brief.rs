@@ -86,8 +86,9 @@ impl BriefDelivery {
     }
 }
 
-/// Sends `text` to `user`, then keeps `key` as sent. A service that is off
-/// gets no second try: the web chat holds the text.
+/// Sends `text` to `user`, then keeps `key` as sent. A retry after a
+/// failure in the middle sends only the parts that did not go out. A
+/// service that is off gets no second try: the web chat holds the text.
 pub async fn dm_once(
     stores: &SqliteStores,
     chats: &Chats,
@@ -95,7 +96,7 @@ pub async fn dm_once(
     key: &str,
     text: &str,
 ) -> Result<(), AgentError> {
-    match chats.dm(user, text, &[]).await {
+    match chats.dm_once(key, user, text).await {
         Ok(()) => {}
         Err(ChannelError::Off(service)) => {
             tracing::warn!(%service, "a tick answers a user of a service that is off");

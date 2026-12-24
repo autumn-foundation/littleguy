@@ -56,6 +56,7 @@ compensate, and its rows had no version.
   version under that version, and gives `Fenced`. Else it gives
   `Conflict` and writes nothing. A restore also goes to the AletheiaDB
   mirror, as a write does. A prior past its window gives `Expired`.
+  ADR `the-owner-undoes-a-step` adds the undo of two writes of one note.
 - **The fence case.** `fence_case` builds the tool over a fresh memory
   store with one note, and another writer that can cut into the next
   guarded write, inside its transaction and before its check.
@@ -67,8 +68,8 @@ compensate, and its rows had no version.
 
 ## Consequences
 
-- Nothing changes for the owner until `Enforce`, which `lg` still
-  refuses. A shadow run keeps no undo registry. Under `shadow`, a `note`
+- Nothing changes for the owner until `Enforce`, which `lg` refused until
+  ADR `the-owner-undoes-a-step`. A shadow run keeps no undo registry. Under `shadow`, a `note`
   call now reads as `(internal, clean)` and stops counting as a call that
   `Enforce` would stop.
 - A tick may write a note (ADR 0029). Under `Enforce` the table allows

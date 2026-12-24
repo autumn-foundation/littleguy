@@ -149,8 +149,7 @@ fn names(input: &Value, name: &str) -> Result<Vec<String>, AgentError> {
 fn number(input: &Value, name: &str) -> Result<Option<u64>, AgentError> {
     match input.get(name) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
+        Some(value) => littleguy_core::tool_args::whole_u64(value)
             .filter(|n| *n > 0)
             .map(Some)
             .ok_or_else(|| refuse(format!("`{name}` is a positive whole number"))),
@@ -689,8 +688,7 @@ async fn triage(
     let new_milestone = match input.get("milestone") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
-            value
-                .as_u64()
+            littleguy_core::tool_args::whole_u64(value)
                 .ok_or_else(|| refuse("`milestone` is a milestone number, or 0 to clear it"))?,
         ),
     };

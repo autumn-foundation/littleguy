@@ -76,8 +76,7 @@ fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
 
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 fn id(input: &Value, name: &str) -> Result<i64, AgentError> {
-    input[name]
-        .as_i64()
+    littleguy_core::tool_args::whole(&input[name])
         .ok_or_else(|| refuse(format!("`{name}` must be a whole number")))
 }
 
@@ -641,7 +640,7 @@ pub fn evals_schema() -> Value {
         "type": "array",
         "minItems": 1,
         "maxItems": littleguy_core::skill_gate::MAX_CASES,
-        "description": "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer.",
+        "description": "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer. Write tasks that the agent fails today without the skill: a case that scores the same with and without it measures nothing.",
         "items": {
             "type": "object",
             "properties": {
@@ -1576,7 +1575,7 @@ mod tests {
             ("check_every_minutes", json!("60")),
             ("check_every_minutes", json!(true)),
             ("from_idea", json!("1")),
-            ("from_idea", json!(1.0)),
+            ("from_idea", json!(1.5)),
             ("from_idea", json!([idea])),
         ]
         .into_iter()

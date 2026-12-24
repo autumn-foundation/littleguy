@@ -167,7 +167,10 @@ fn skilled(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> 
 /// prompt, so a refine overlay cannot drop it (ADR 0066). The steady head
 /// and the lens sit inside the mask and the recap, so the mask reads the
 /// whole window and both see the real tool names (ADRs
-/// `the-window-moves-in-halves` and `tools-behind-a-catalog`). The skill
+/// `the-window-moves-in-halves` and `tools-behind-a-catalog`). The cap of
+/// the window sits between the mask and the steady head, so a smaller
+/// window binds the next call (ADR
+/// `a-smaller-window-binds-the-next-call`). The skill
 /// lens sits outside them all, so each wrapper and the provider see the
 /// same system prompt for each set of skills that are not core (ADR
 /// `skills-behind-a-catalog`).
@@ -188,15 +191,20 @@ fn stacked(
     skilled(
         recapped(
             masked(
-                steady(
-                    // The task skill filter reads the real tool names, so
-                    // it sits outside the lens that turns a catalog call
-                    // into `execute_tool`.
-                    task_skilled(lensed(
-                        ruled(crate::owner_profile::wrap(provider, &config.user)),
-                        tools,
-                    )),
-                    config,
+                // The cap sits outside the steady head, so that wrapper reads
+                // the window as the engine trims it.
+                crate::window_cap::wrap(
+                    steady(
+                        // The task skill filter reads the real tool names, so
+                        // it sits outside the lens that turns a catalog call
+                        // into `execute_tool`.
+                        task_skilled(lensed(
+                            ruled(crate::owner_profile::wrap(provider, &config.user)),
+                            tools,
+                        )),
+                        config,
+                    ),
+                    config.window,
                 ),
                 config,
                 cap,
@@ -505,9 +513,18 @@ fn notes_of(
     (held, notes)
 }
 
-/// The harness of the assistant. With `memory`, the assistant keeps notes
-/// and an episode log in that store. `db` is the database that the
-/// consolidation dispatcher reads. `delivery` keeps the engine notice of
+/// The databases that the harness of the assistant works on.
+#[derive(Debug, Clone)]
+pub struct Databases<'a> {
+    /// The stores of the memory, and the database that the consolidation
+    /// dispatcher reads. With none, the assistant keeps no notes.
+    pub memory: Option<(crate::memory::Stores, &'a Path)>,
+    /// The database of the runs, where an undo reads the history.
+    pub runtime: &'a Path,
+}
+
+/// The harness of the assistant. With the memory of `databases`, the
+/// assistant keeps notes and an episode log in that store. `delivery` keeps the engine notice of
 /// each call that waits, and with a brief it sends the answer of each
 /// heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
@@ -527,12 +544,13 @@ fn notes_of(
 pub fn harness(
     config: &Config,
     models: &crate::batch::Models,
-    memory: Option<(crate::memory::Stores, &Path)>,
+    databases: Databases<'_>,
     delivery: crate::notices::Notices,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
     holds: crate::guard::Holds,
 ) -> AgentHarness {
+    let Databases { memory, runtime } = databases;
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
         .system(config.system.as_str())
         .window(config.window)
@@ -604,6 +622,11 @@ pub fn harness(
         );
     }
     let unattended = models.unattended();
+    // The tools that only read, for the waivers of `enforce`.
+    #[cfg(feature = "reversibility")]
+    let reads = reversibility::read_tools(tools.all());
+    #[cfg(not(feature = "reversibility"))]
+    let reads = std::collections::BTreeSet::new();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -660,35 +683,49 @@ pub fn harness(
     if !delivery.is_empty() {
         harness = harness.delivery(Arc::new(delivery));
     }
-    opted_in(harness, profile, config)
+    opted_in(harness, profile, config, runtime, reads)
 }
 
 /// `harness` with the assistant of `profile`, in the reversibility mode of
-/// `config` (ADR `write-reversibility-in-shadow`). Under `shadow`, the
-/// profile opts in and the ceiling of the worker allows it, so the engine
-/// records the class of each call and counts what `enforce` would do. No
-/// decision changes. With no section or `off`, the profile stays as it
-/// was, so an op records no new patch marker.
+/// `config`.
+///
+/// Under `shadow`, the profile opts in and the ceiling of the worker allows
+/// it, so the engine records the class of each call and counts what
+/// `enforce` would do (ADR `write-reversibility-in-shadow`). Under
+/// `enforce`, the gate acts too (ADR `the-owner-undoes-a-step`). The
+/// harness then reads the history in `runtime` for an undo, and the
+/// profile waives the cell of each tool of `reads`. With no section or
+/// `off`, the profile stays as it was, so an op records no new patch
+/// marker.
 #[cfg(feature = "reversibility")]
-fn opted_in(harness: AgentHarness, mut profile: AgentProfile, config: &Config) -> AgentHarness {
+fn opted_in(
+    harness: AgentHarness,
+    mut profile: AgentProfile,
+    config: &Config,
+    runtime: &Path,
+    reads: std::collections::BTreeSet<String>,
+) -> AgentHarness {
     use autumn_harvest_agent::reversibility::RevMode;
     use littleguy_core::ReversibilityMode;
 
-    let mode = config
-        .reversibility
-        .map_or(ReversibilityMode::Off, |section| section.mode);
-    if mode == ReversibilityMode::Off {
-        return harness.agent(profile);
-    }
-    match harness.clone().reversibility_ceiling(RevMode::Shadow) {
+    let (mode, harness) = match reversibility::mode_of(config) {
+        ReversibilityMode::Off => return harness.agent(profile),
+        ReversibilityMode::Shadow => (RevMode::Shadow, harness),
+        ReversibilityMode::Enforce => {
+            profile.waivers.extend(reversibility::read_waivers(reads));
+            let source = Arc::new(sqlite::Sources::open(runtime));
+            (RevMode::Enforce, harness.undo_source(source))
+        }
+    };
+    match harness.clone().reversibility_ceiling(mode) {
         Ok(raised) => {
-            profile.reversibility = Some(RevMode::Shadow);
+            profile.reversibility = Some(mode);
             raised.agent(profile)
         }
-        // The engine refuses only a mode of a newer release, never
-        // `Shadow`. So this arm keeps the assistant as it was.
+        // The engine refuses only a mode of a newer release, never `Shadow`
+        // or `Enforce`. So this arm keeps the assistant as it was.
         Err(error) => {
-            tracing::warn!(%error, "the engine refused the shadow ceiling, so reversibility is off");
+            tracing::warn!(%error, "the engine refused the ceiling, so reversibility is off");
             harness.agent(profile)
         }
     }
@@ -697,7 +734,13 @@ fn opted_in(harness: AgentHarness, mut profile: AgentProfile, config: &Config) -
 /// A build without reversibility adds the assistant as it is. A config
 /// with the section fails the start ([`crate::features::check`]).
 #[cfg(not(feature = "reversibility"))]
-fn opted_in(harness: AgentHarness, profile: AgentProfile, _config: &Config) -> AgentHarness {
+fn opted_in(
+    harness: AgentHarness,
+    profile: AgentProfile,
+    _config: &Config,
+    _runtime: &Path,
+    _reads: std::collections::BTreeSet<String>,
+) -> AgentHarness {
     harness.agent(profile)
 }
 
@@ -735,6 +778,15 @@ fn tick_base(profile: AgentProfile, notes: bool, actions: bool) -> AgentProfile 
     beat.allow_memory_writes = notes;
     beat.allow_actions = actions;
     profile.heartbeat(beat)
+}
+
+/// The answer to a request that decides nothing yet: its text, or why it
+/// did not go through.
+fn noted(answer: Result<String, String>) -> Response {
+    match answer {
+        Ok(text) => Response::Noted { text },
+        Err(message) => Response::Error { message },
+    }
 }
 
 /// The most bytes of one workspace file that a request shows.
@@ -1423,6 +1475,9 @@ pub struct Daemon {
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
+    /// The memory upkeep of `lg run`, which stops with the daemon.
+    #[cfg(feature = "aletheia")]
+    catch_up: Option<one_shot::CatchUp>,
     /// The commit count of the runtime database (ADR
     /// `a-quiet-tick-replays-nothing`).
     commits: littleguy_stores::runtime_state::Commits,
@@ -1703,6 +1758,8 @@ impl Daemon {
             disk: None,
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
+            #[cfg(feature = "aletheia")]
+            catch_up: None,
             commits,
             quiet: None,
             listed: None,
@@ -2087,6 +2144,20 @@ impl Daemon {
                 self.decide_and_resume(id, crate::approvals::Choice::Deny(reason))
                     .await
             }
+            Request::Undo { id, call } => {
+                let by = self.kit.config.owner.to_string();
+                self.undo(id, &call, &by).map(noted)
+            }
+            Request::Reconcile { id, happened } => {
+                let by = self.kit.config.owner.to_string();
+                self.reconcile(id, happened, &by).map(noted)
+            }
+            #[cfg(feature = "reversibility")]
+            Request::ReversibilityClear { tool } => self.clear_demotion(&tool).await,
+            #[cfg(not(feature = "reversibility"))]
+            Request::ReversibilityClear { .. } => Ok(Response::Off {
+                message: crate::features::missing("reversibility", "reversibility"),
+            }),
             Request::Reload => self.reload_file().map(|merge| reload::reloaded(&merge)),
             Request::UiLink => Ok(self.logins.as_ref().map_or_else(
                 || Response::Error {
@@ -4406,6 +4477,13 @@ impl Handle {
         self
     }
 
+    /// Why the memory is off although the config turns it on, for the alert
+    /// of the pages (ADR `a-memory-that-does-not-open`).
+    #[must_use]
+    pub fn memory_down(&self) -> Option<String> {
+        self.reads.as_ref()?.memory_down()
+    }
+
     /// Streams chats with the readers of `live`.
     #[must_use]
     pub fn with_live(mut self, live: Arc<live::Live>) -> Self {
@@ -6249,6 +6327,16 @@ mod tests {
         let Response::Error { message } = daemon.handle_request(UID, Request::MemoryHealth).await
         else {
             panic!("the health says why the memory is off");
+        };
+        assert!(message.contains("a temporal rule was violated"));
+        let recall = Request::Recall {
+            query: "tea".into(),
+            what: None,
+            limit: None,
+            as_of: None,
+        };
+        let Response::Error { message } = daemon.handle_request(UID, recall).await else {
+            panic!("a recall says why the memory is off");
         };
         assert!(message.contains("a temporal rule was violated"));
         // No write went to memory.db in place of the store.
@@ -12846,4 +12934,7 @@ mod tests {
     mod tick_model;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
+    #[cfg(all(feature = "reversibility", feature = "notes"))]
+    mod undo;
+    mod window;
 }

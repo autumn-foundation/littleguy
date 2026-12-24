@@ -286,6 +286,8 @@ shelf = ["gate"]
 # tool call of the assistant and counts what the gate of `enforce` would
 # ask and deny, and `lg reversibility` and the Reversibility page show the
 # counts (ADR `write-reversibility-in-shadow`). No decision changes.
+# `mode = "enforce"` turns the gate on, and the owner undoes a step from
+# an approval card or with `lg undo` (ADR `the-owner-undoes-a-step`).
 reversibility = []
 # `lg sources` and the Sources page: the hosts that `web_fetch` read in a
 # window, from the fetch log, the most pages first, with the pages that

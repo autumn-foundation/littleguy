@@ -533,7 +533,7 @@ Each call picks one `view`, and most views run an engine of AletheiaDB:
 | `thread` | Horizon | How far a `topic` reaches through the episodes and facts, and where it turns into something else |
 | `about` | The hybrid query | What the memory holds about one `entity`, as subject, object or mention, best first for an optional `topic` |
 | `duplicates` | The filtered vector search | Which current facts say the same thing twice |
-| `typical` | Archetype | The `core` and the `outliers` of a `topic` |
+| `typical` | Archetype | The `core` of a `topic`, and the `outliers` that stand apart |
 | `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
 | `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning, so a fact may have left the memory by mistake |
 | `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |
@@ -576,7 +576,8 @@ view, and past the cap the call is refused whole. The `explore-copy`
 feature holds these views, on by default. `related` and `unlinked` also
 need `entity-graph`, and `explore-history` holds `drift`, whose centres count
 ended facts too, though no ended fact shows as a row, and `changes`,
-which needs no copy.
+which needs no copy. Facts from outside text never count in `drift` or
+`related`. The other views show them with `"outside": true`.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
 explains the copy and the views that come next,
 [ADR: related through shared entities](docs/adr/related-through-shared-entities.md)
@@ -1381,6 +1382,10 @@ the op, as the first tick of
   or `[council]`, rather than ignore it. The Discord and Slack tokens in
   the environment are not read. A heartbeat, a brief and the nightly
   memory pass act on ticks, so they never run in a task.
+- **The memory.** Before the op, `lg run` links the entities and fills the
+  vectors that wait in the memory, such as after a move from `memory.db`.
+  It waits at most five seconds for that. A longer pass goes on beside the
+  op, and the next run on the same `--db` does the rest.
 - **Retries.** The engine retries a model call that fails with a rate
   limit, an outage or a timeout. `lg run` waits out the backoff and
   drives the op on, so a task does not end on one bad answer.

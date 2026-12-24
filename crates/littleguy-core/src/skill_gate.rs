@@ -153,8 +153,9 @@ pub fn tells_apart(with: &[u32], without: &[u32]) -> bool {
     // mirror-end tells_apart
 }
 
-/// Whether the mean `sum / n` is above `margin`. A trial can fall more than
-/// the margin below such a mean, so a case with it can show harm. A margin
+/// Whether the mean `sum / n` is above `margin`.
+///
+/// A trial can fall more than the margin below such a mean, so a case with it can show harm. A margin
 /// of [`FULL`] sets no floor on purpose, so there each mean counts.
 #[must_use]
 pub const fn above_margin(sum: u64, n: u64, margin: u32) -> bool {
@@ -339,6 +340,16 @@ pub const MAX_DIFFERS_CHARS: usize = 500;
 pub const MAX_HYPOTHESIS_CHARS: usize = 2_000;
 
 impl EvalCase {
+    /// A case of `task` and `checks` that does not test for harm.
+    #[must_use]
+    pub const fn new(task: String, checks: Vec<Check>) -> Self {
+        Self {
+            task,
+            checks,
+            differs: None,
+        }
+    }
+
     /// The score of `answer`, for a trial that ended (`ok`) or not.
     #[must_use]
     pub fn score(&self, answer: &str, ok: bool) -> u32 {
@@ -406,7 +417,9 @@ pub fn refusal(hypothesis: &str, cases: &[EvalCase]) -> Option<String> {
 }
 
 /// Why `hypothesis` and `cases` do not make the eval set of a skill draft,
-/// or `None`. Beside the rules of [`refusal`], a skill draft needs a
+/// or `None`.
+///
+/// Beside the rules of [`refusal`], a skill draft needs a
 /// do-no-harm case: `SkillNet` (arXiv 2603.04448) saw skills override what
 /// the task asked for.
 #[must_use]

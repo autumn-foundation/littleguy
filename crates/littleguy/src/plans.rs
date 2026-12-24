@@ -1950,7 +1950,7 @@ mod tests {
             .unwrap_err();
         assert!(error.message().contains("does no harm"), "{error}");
         assert!(error.message().contains("`differs`"), "{error}");
-        assert!(stores.skill_drafts().unwrap().is_empty());
+        assert_eq!(stores.skill_drafts().unwrap(), []);
         let harm = json!({
             "task": "Write the digest as one sentence, with no table.",
             "checks": [{"absent": "|"}],

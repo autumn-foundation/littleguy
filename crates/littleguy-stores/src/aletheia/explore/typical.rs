@@ -143,7 +143,11 @@ impl AletheiaStores {
             .into_iter()
             .map(|(_, _, hit)| hit)
             .collect();
-        let (core, outliers) = split(ranked.len(), apart(&ranked), typical.limit);
+        let distances: Vec<u16> = ranked
+            .iter()
+            .map(|hit| FULL - permille(hit.score))
+            .collect();
+        let (core, outliers) = split(ranked.len(), apart(&distances), typical.limit);
         Ok(Shape {
             core: ranked[..core].to_vec(),
             outliers: ranked[outliers..].iter().rev().cloned().collect(),
@@ -152,16 +156,37 @@ impl AletheiaStores {
     }
 }
 
-/// How many rows of `ranked`, the purest first, stand apart from the rest.
-/// They are the last ones.
-fn apart(ranked: &[Recalled]) -> usize {
-    let distance = |hit: &Recalled| FULL - permille(hit.score);
-    let Some(median) = ranked.get(ranked.len() / 2).map(distance) else {
+/// How many rows of a ranked pool stand apart from the rest: the last ones.
+/// `distances` holds the distance of each row from the centre in
+/// thousandths, the purest row first.
+fn apart(distances: &[u16]) -> usize {
+    let half = distances.len() / 2;
+    let Some(upper) = distances.get(half).copied() else {
         return 0;
     };
-    ranked
+    // An even pool has two middle rows, and its median lies between them.
+    let lower = if distances.len().is_multiple_of(2) {
+        distances[half - 1]
+    } else {
+        upper
+    };
+    let median = lower.midpoint(upper);
+    distances
         .iter()
         .rev()
-        .take_while(|hit| far(distance(hit), median))
+        .take_while(|distance| far(**distance, median))
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apart;
+
+    #[test]
+    fn an_even_pool_takes_the_median_between_its_two_middle_rows() {
+        assert_eq!(apart(&[]), 0);
+        // The median is 15, not 20.
+        assert_eq!(apart(&[10, 10, 10, 20, 31, 32]), 2);
+        assert_eq!(apart(&[10, 10, 20, 31, 41]), 1);
+    }
 }

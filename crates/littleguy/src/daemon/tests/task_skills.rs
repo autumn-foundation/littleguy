@@ -375,7 +375,7 @@ async fn with_no_refine_section_the_owner_sees_and_edits_the_metaskill() {
         let refused = daemon.handle_request(UID, request).await;
         assert!(
             matches!(&refused, Response::Error { message } if message.contains("[refine]")),
-            "{refused:?}"
+            "a kept-skill request without `[refine]` is refused"
         );
     }
 }
@@ -389,9 +389,9 @@ fn assert_metaskill_only(listed: &Response) {
         ..
     } = listed
     else {
-        panic!("no listing with the metaskill: {listed:?}");
+        panic!("no listing with the metaskill and the reason");
     };
-    assert!(failure.contains("[refine]"), "{failure}");
+    assert!(failure.contains("[refine]"), "the reason names the section");
 }
 
 /// In shelf mode nothing writes a task skill, so with no `[refine]` the

@@ -328,7 +328,9 @@ fn render_recalled(
 )]
 pub fn render(response: &Response) -> (String, bool) {
     match response {
-        Response::Reply { text, .. } | Response::MemoryMerged { text } => (text.clone(), true),
+        Response::Reply { text, .. }
+        | Response::MemoryMerged { text }
+        | Response::Noted { text } => (text.clone(), true),
         Response::Duplicate { last_answer } => (
             format!(
                 "(already delivered) {}",
@@ -555,9 +557,14 @@ pub fn render(response: &Response) -> (String, bool) {
             render_rhythm(zone, *days, *partial, rhythm, heartbeat.as_ref()),
             true,
         ),
-        Response::Reversibility { mode, counters } => {
-            (render_reversibility(mode, counters.as_deref()), true)
-        }
+        Response::Reversibility {
+            mode,
+            counters,
+            demoted,
+        } => (
+            render_reversibility(mode, counters.as_deref(), demoted),
+            true,
+        ),
         Response::Shelf {
             now_ms,
             days,
@@ -1356,20 +1363,29 @@ fn render_rhythm(
 }
 
 /// The reversibility counters (ADR `write-reversibility-in-shadow`): the
-/// mode, the share of the calls that `enforce` would have stopped, then
-/// each cell and rule that would have stopped one.
+/// mode, each demoted tool with its clear, the share of the calls that
+/// `enforce` stops, then each cell and rule that stops one.
 fn render_reversibility(
     mode: &str,
     counters: Option<&autumn_harvest_agent::reversibility::RevCounters>,
+    demoted: &[crate::protocol::DemotedTool],
 ) -> String {
     use littleguy_core::reversibility::{Tally, cell_name};
 
     let mut lines = vec![format!("reversibility: {mode}")];
+    lines.extend(demoted.iter().map(|entry| {
+        format!(
+            "`{tool}` broke its class {count} times, so no call of it can be undone. Trust it \
+             again with `lg reversibility clear {tool}`",
+            tool = entry.tool,
+            count = entry.violations
+        )
+    }));
     let Some(counters) = counters else {
         lines.push(String::from(if mode == "off" {
             "no counters: set [reversibility] mode = \"shadow\" to count what enforce would do"
         } else {
-            "no counters yet: they start with the first op in shadow"
+            "no counters yet: they start with the next op"
         }));
         return lines.join("\n");
     };
@@ -1965,7 +1981,7 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
     entries
         .iter()
         .map(|e| {
-            e.connect.as_ref().map_or_else(
+            let text = e.connect.as_ref().map_or_else(
                 || format!("#{} {}\n{}", e.id, e.tool, e.text),
                 |need| {
                     format!(
@@ -1976,7 +1992,11 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
                         connect_steps(e.id, need)
                     )
                 },
-            )
+            );
+            match crate::approvals::Extras::of(e).text(e.id, usize::MAX) {
+                Some(more) => format!("{text}\n{more}"),
+                None => text,
+            }
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -2383,14 +2403,19 @@ mod tests {
         use autumn_harvest_agent::reversibility::RevCounters;
 
         assert_eq!(
-            render_reversibility("off", None),
+            render_reversibility("off", None, &[]),
             "reversibility: off\n\
              no counters: set [reversibility] mode = \"shadow\" to count what enforce would do"
         );
-        assert!(
-            render_reversibility("shadow", None)
-                .ends_with("they start with the first op in shadow")
-        );
+        assert!(render_reversibility("shadow", None, &[]).ends_with("they start with the next op"));
+
+        let demoted = [crate::protocol::DemotedTool {
+            tool: String::from("note"),
+            violations: 2,
+        }];
+        let text = render_reversibility("enforce", None, &demoted);
+        assert!(text.contains("`note` broke its class 2 times"), "{text}");
+        assert!(text.contains("`lg reversibility clear note`"), "{text}");
 
         let mut counters = RevCounters::default();
         counters.calls.declared.write_irreversible = 3;
@@ -2401,7 +2426,7 @@ mod tests {
         counters.units = 2;
         counters.unknown.rerun = 1;
         counters.shadow_starts = 2;
-        let text = render_reversibility("shadow", Some(&counters));
+        let text = render_reversibility("shadow", Some(&counters), &[]);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "reversibility: shadow");
         assert_eq!(
@@ -3645,6 +3670,9 @@ mod tests {
                 tool: String::from("api_get"),
                 text: String::from("Connect `acme`, then the call goes on."),
                 connect: need(),
+                undo: Vec::new(),
+                approval_ends_undo: false,
+                happened: Vec::new(),
             }],
         };
         for (response, succeeds) in [(waiting, true), (busy, false), (listed, true)] {

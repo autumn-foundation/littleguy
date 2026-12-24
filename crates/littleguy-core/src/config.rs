@@ -638,9 +638,6 @@ pub enum ConfigError {
     /// The disk section is not valid.
     #[error("the disk section is not valid: {0}")]
     Disk(String),
-    /// The reversibility section is not valid.
-    #[error("the reversibility section is not valid: {0}")]
-    Reversibility(String),
     /// The approvals section is not valid.
     #[error("the approvals section is not valid: {0}")]
     Approvals(String),
@@ -4989,10 +4986,7 @@ impl Config {
             scripts: scripts_section,
             jobs: jobs_section,
             disk: raw.disk.map(disk::disk).transpose()?,
-            reversibility: raw
-                .reversibility
-                .map(reversibility::reversibility)
-                .transpose()?,
+            reversibility: raw.reversibility.map(reversibility::reversibility),
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),

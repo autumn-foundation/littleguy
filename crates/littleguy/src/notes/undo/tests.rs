@@ -89,6 +89,41 @@ async fn an_undo_after_another_write_conflicts_and_keeps_it() {
     assert_eq!(text_of(&stores, "drinks").as_deref(), Some("water"));
 }
 
+/// The engine takes back two writes of one note, the newest first.
+#[tokio::test]
+async fn the_undo_of_two_writes_of_one_note_reaches_the_text_before_both() {
+    let stores = stores();
+    stores.write_note("drinks", "green tea", 1).unwrap();
+    let tool = NoteTool::new(Arc::clone(&stores), None);
+    let first = forward(&tool, write("drinks", "coffee"), "c1").await;
+    let second = forward(&tool, write("drinks", "water"), "c2").await;
+    for ((ctx, token), text) in [(&second, "coffee"), (&first, "green tea")] {
+        let status = tool.compensate(token, ctx).await.unwrap();
+        assert_eq!(status, CompensationStatus::Restored);
+        assert_eq!(text_of(&stores, "drinks").as_deref(), Some(text));
+    }
+    let again = tool.compensate(&first.1, &first.0).await.unwrap();
+    assert_eq!(again, CompensationStatus::AlreadyRestored);
+    let late = tool.compensate(&second.1, &second.0).await.unwrap();
+    assert_eq!(late, CompensationStatus::Conflict, "it moved on again");
+    assert_eq!(text_of(&stores, "drinks").as_deref(), Some("green tea"));
+}
+
+/// Another write between the two undos still wins.
+#[tokio::test]
+async fn a_write_between_two_undos_stops_the_second() {
+    let stores = stores();
+    stores.write_note("drinks", "green tea", 1).unwrap();
+    let tool = NoteTool::new(Arc::clone(&stores), None);
+    let first = forward(&tool, write("drinks", "coffee"), "c1").await;
+    let second = forward(&tool, write("drinks", "water"), "c2").await;
+    tool.compensate(&second.1, &second.0).await.unwrap();
+    stores.write_note("drinks", "juice", 2).unwrap();
+    let status = tool.compensate(&first.1, &first.0).await.unwrap();
+    assert_eq!(status, CompensationStatus::Conflict);
+    assert_eq!(text_of(&stores, "drinks").as_deref(), Some("juice"));
+}
+
 #[tokio::test]
 async fn an_undo_of_a_new_note_leaves_no_note() {
     let stores = stores();

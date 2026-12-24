@@ -513,9 +513,18 @@ fn notes_of(
     (held, notes)
 }
 
-/// The harness of the assistant. With `memory`, the assistant keeps notes
-/// and an episode log in that store. `db` is the database that the
-/// consolidation dispatcher reads. `delivery` keeps the engine notice of
+/// The databases that the harness of the assistant works on.
+#[derive(Debug, Clone)]
+pub struct Databases<'a> {
+    /// The stores of the memory, and the database that the consolidation
+    /// dispatcher reads. With none, the assistant keeps no notes.
+    pub memory: Option<(crate::memory::Stores, &'a Path)>,
+    /// The database of the runs, where an undo reads the history.
+    pub runtime: &'a Path,
+}
+
+/// The harness of the assistant. With the memory of `databases`, the
+/// assistant keeps notes and an episode log in that store. `delivery` keeps the engine notice of
 /// each call that waits, and with a brief it sends the answer of each
 /// heartbeat tick to the owner. The daemon arms each tick.
 /// `tools` gives the assistant its tools, and a workspace when the file
@@ -535,12 +544,13 @@ fn notes_of(
 pub fn harness(
     config: &Config,
     models: &crate::batch::Models,
-    memory: Option<(crate::memory::Stores, &Path)>,
+    databases: Databases<'_>,
     delivery: crate::notices::Notices,
     tools: crate::tools::Tools,
     guard: Option<crate::guard::Guard>,
     holds: crate::guard::Holds,
 ) -> AgentHarness {
+    let Databases { memory, runtime } = databases;
     let mut profile = AgentProfile::new(ASSISTANT_KIND)
         .system(config.system.as_str())
         .window(config.window)
@@ -612,6 +622,11 @@ pub fn harness(
         );
     }
     let unattended = models.unattended();
+    // The tools that only read, for the waivers of `enforce`.
+    #[cfg(feature = "reversibility")]
+    let reads = reversibility::read_tools(tools.all());
+    #[cfg(not(feature = "reversibility"))]
+    let reads = std::collections::BTreeSet::new();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -668,35 +683,49 @@ pub fn harness(
     if !delivery.is_empty() {
         harness = harness.delivery(Arc::new(delivery));
     }
-    opted_in(harness, profile, config)
+    opted_in(harness, profile, config, runtime, reads)
 }
 
 /// `harness` with the assistant of `profile`, in the reversibility mode of
-/// `config` (ADR `write-reversibility-in-shadow`). Under `shadow`, the
-/// profile opts in and the ceiling of the worker allows it, so the engine
-/// records the class of each call and counts what `enforce` would do. No
-/// decision changes. With no section or `off`, the profile stays as it
-/// was, so an op records no new patch marker.
+/// `config`.
+///
+/// Under `shadow`, the profile opts in and the ceiling of the worker allows
+/// it, so the engine records the class of each call and counts what
+/// `enforce` would do (ADR `write-reversibility-in-shadow`). Under
+/// `enforce`, the gate acts too (ADR `the-owner-undoes-a-step`). The
+/// harness then reads the history in `runtime` for an undo, and the
+/// profile waives the cell of each tool of `reads`. With no section or
+/// `off`, the profile stays as it was, so an op records no new patch
+/// marker.
 #[cfg(feature = "reversibility")]
-fn opted_in(harness: AgentHarness, mut profile: AgentProfile, config: &Config) -> AgentHarness {
+fn opted_in(
+    harness: AgentHarness,
+    mut profile: AgentProfile,
+    config: &Config,
+    runtime: &Path,
+    reads: std::collections::BTreeSet<String>,
+) -> AgentHarness {
     use autumn_harvest_agent::reversibility::RevMode;
     use littleguy_core::ReversibilityMode;
 
-    let mode = config
-        .reversibility
-        .map_or(ReversibilityMode::Off, |section| section.mode);
-    if mode == ReversibilityMode::Off {
-        return harness.agent(profile);
-    }
-    match harness.clone().reversibility_ceiling(RevMode::Shadow) {
+    let (mode, harness) = match reversibility::mode_of(config) {
+        ReversibilityMode::Off => return harness.agent(profile),
+        ReversibilityMode::Shadow => (RevMode::Shadow, harness),
+        ReversibilityMode::Enforce => {
+            profile.waivers.extend(reversibility::read_waivers(reads));
+            let source = Arc::new(sqlite::Sources::open(runtime));
+            (RevMode::Enforce, harness.undo_source(source))
+        }
+    };
+    match harness.clone().reversibility_ceiling(mode) {
         Ok(raised) => {
-            profile.reversibility = Some(RevMode::Shadow);
+            profile.reversibility = Some(mode);
             raised.agent(profile)
         }
-        // The engine refuses only a mode of a newer release, never
-        // `Shadow`. So this arm keeps the assistant as it was.
+        // The engine refuses only a mode of a newer release, never `Shadow`
+        // or `Enforce`. So this arm keeps the assistant as it was.
         Err(error) => {
-            tracing::warn!(%error, "the engine refused the shadow ceiling, so reversibility is off");
+            tracing::warn!(%error, "the engine refused the ceiling, so reversibility is off");
             harness.agent(profile)
         }
     }
@@ -705,7 +734,13 @@ fn opted_in(harness: AgentHarness, mut profile: AgentProfile, config: &Config) -
 /// A build without reversibility adds the assistant as it is. A config
 /// with the section fails the start ([`crate::features::check`]).
 #[cfg(not(feature = "reversibility"))]
-fn opted_in(harness: AgentHarness, profile: AgentProfile, _config: &Config) -> AgentHarness {
+fn opted_in(
+    harness: AgentHarness,
+    profile: AgentProfile,
+    _config: &Config,
+    _runtime: &Path,
+    _reads: std::collections::BTreeSet<String>,
+) -> AgentHarness {
     harness.agent(profile)
 }
 
@@ -743,6 +778,15 @@ fn tick_base(profile: AgentProfile, notes: bool, actions: bool) -> AgentProfile 
     beat.allow_memory_writes = notes;
     beat.allow_actions = actions;
     profile.heartbeat(beat)
+}
+
+/// The answer to a request that decides nothing yet: its text, or why it
+/// did not go through.
+fn noted(answer: Result<String, String>) -> Response {
+    match answer {
+        Ok(text) => Response::Noted { text },
+        Err(message) => Response::Error { message },
+    }
 }
 
 /// The most bytes of one workspace file that a request shows.
@@ -2100,6 +2144,20 @@ impl Daemon {
                 self.decide_and_resume(id, crate::approvals::Choice::Deny(reason))
                     .await
             }
+            Request::Undo { id, call } => {
+                let by = self.kit.config.owner.to_string();
+                self.undo(id, &call, &by).map(noted)
+            }
+            Request::Reconcile { id, happened } => {
+                let by = self.kit.config.owner.to_string();
+                self.reconcile(id, happened, &by).map(noted)
+            }
+            #[cfg(feature = "reversibility")]
+            Request::ReversibilityClear { tool } => self.clear_demotion(&tool).await,
+            #[cfg(not(feature = "reversibility"))]
+            Request::ReversibilityClear { .. } => Ok(Response::Off {
+                message: crate::features::missing("reversibility", "reversibility"),
+            }),
             Request::Reload => self.reload_file().map(|merge| reload::reloaded(&merge)),
             Request::UiLink => Ok(self.logins.as_ref().map_or_else(
                 || Response::Error {
@@ -12876,5 +12934,7 @@ mod tests {
     mod tick_model;
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
     mod ticks;
+    #[cfg(all(feature = "reversibility", feature = "notes"))]
+    mod undo;
     mod window;
 }

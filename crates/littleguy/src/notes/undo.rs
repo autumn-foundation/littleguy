@@ -16,6 +16,9 @@
 //!   version, so a late write fails for good. At any other version it
 //!   writes nothing and gives `Conflict`. A second undo gives
 //!   `AlreadyRestored`.
+//!   The version now can be one that an undo of a later write left. It
+//!   then counts as the version whose text that undo brought back, so an
+//!   undo of two writes of one note, newest first, reaches both.
 //! - The case of the fence runs the tool over a fresh store, whose writes
 //!   another writer can cut into. `conformance::check` runs it in a test.
 //!
@@ -213,10 +216,18 @@ impl NoteTool {
         if prior.as_ref().is_some_and(|prior| prior.name != name) {
             return Ok(CompensationStatus::Unsupported);
         }
-        let current = stores.note_version(name)?;
+        let now = stores.note_version(name)?;
         let undone = prior.as_ref().and_then(|prior| prior.undone);
+        // The undo of this write is the newest one, so the step reads it.
+        let current = if undone == Some(now) {
+            now
+        } else {
+            stores.note_settled(name, now)?
+        };
         let step = note_undo::step(before, post, current, undone);
-        let Some(expect) = note_undo::guard(step, before, post) else {
+        // The guard of a step that writes is `current`. The note is at
+        // `now`, which holds the same text, so the write lands only there.
+        let Some(expect) = note_undo::guard(step, before, post).map(|_| now) else {
             return Ok(match step {
                 Step::AlreadyRestored => CompensationStatus::AlreadyRestored,
                 _ => CompensationStatus::Conflict,

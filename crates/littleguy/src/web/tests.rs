@@ -1606,6 +1606,54 @@ async fn the_reversibility_page_answers_the_owner() {
     page.assert_selector_count("main#reversibility[data-mode=\"off\"]", 1);
 }
 
+/// The undo, the answer about an unknown outcome and the clear of a tool
+/// need the session of the owner and its CSRF token (ADR
+/// `the-owner-undoes-a-step`).
+#[cfg(feature = "reversibility")]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_presses_an_undo_an_answer_or_a_clear() {
+    let paths = [
+        "/approvals/7/undo/1:0",
+        "/approvals/7/happened/ran",
+        "/chat/approvals/7/undo/1:0",
+        "/chat/approvals/7/happened/not-run",
+        "/reversibility/clear",
+    ];
+    let rig = rig(&config(false)).await;
+    let token = sign_in(&rig).await;
+    for path in paths {
+        let forged = rig.client.post(path).form("tool=note").send().await;
+        forged.assert_status(403);
+        let pressed = rig
+            .client
+            .post(path)
+            .header("X-CSRF-Token", &token)
+            .form("tool=note")
+            .send()
+            .await;
+        pressed.assert_status(200);
+        assert_eq!(pressed.selector_count("p.error"), 1, "{path}");
+    }
+    let unknown = rig
+        .client
+        .post("/approvals/7/happened/maybe")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    unknown.assert_status(404);
+    rig.client.log_out();
+    for path in paths {
+        let refused = rig
+            .client
+            .post(path)
+            .header("X-CSRF-Token", &token)
+            .form("tool=note")
+            .send()
+            .await;
+        assert!(matches!(refused.status.as_u16(), 401 | 403), "{path}");
+    }
+}
+
 #[cfg(feature = "shelf")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shelf_page_answers_the_owner() {
@@ -3519,7 +3567,7 @@ const QUERY: &str = "before=1&key=x&turns=1&tail=1&kept=1&hidden=1&days=7";
 
 /// A form with each field that a page reads, so the handler of each POST
 /// route runs, and not only its extractor.
-const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x";
+const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
 
 /// `pattern` with each `{name}` part as `1`, as a caller would send it.
 fn filled(pattern: &str) -> String {

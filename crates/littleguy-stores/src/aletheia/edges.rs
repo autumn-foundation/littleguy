@@ -50,8 +50,9 @@ pub const EDGES_VERSION: i64 = 1;
 /// The labels whose new version records the old one in `replaces`.
 pub const VERSIONED: [&str; 7] = [FACT, NOTE, IDEA, GOAL, SKILL, SCRIPT, TOOL];
 
-/// The most edges that one write of the backfill or of a clear holds. A
-/// transaction holds at most 50 000 operations.
+/// The most edges or nodes that one write of the backfill or of a clear
+/// holds. It stays below the entries of one commit
+/// ([`LOG_ENTRIES`](super::LOG_ENTRIES)).
 pub const EDGES_PER_WRITE: usize = 10_000;
 
 /// The most nodes that one read of the backfill holds.

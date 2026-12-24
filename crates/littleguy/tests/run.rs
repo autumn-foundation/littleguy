@@ -896,7 +896,10 @@ mod on_a_provider {
         assert!(answer.starts_with("Half of the answer."), "{output:?}");
         assert!(answer.contains("I stopped early"), "{output:?}");
         assert!(!answer.contains("All tests pass"), "{output:?}");
+        // The database is gone, so there is nothing to go on from (#578).
+        assert!(!answer.contains("go on"), "{output:?}");
         let log = stderr(&output);
+        assert!(log.contains("Raise --max-steps"), "{log}");
         assert!(log.contains("lg run: steps_exhausted, 2 rounds"), "{log}");
         assert_eq!(provider.requests()?.len(), 3);
         Ok(())

@@ -82,8 +82,9 @@ pub(super) fn answer(kept: Vec<Kept>, state: Option<&AgentState>) -> Response {
 ///
 /// The window drops whole ops from the start. So the ops that it holds are
 /// the last ones, in order. The walk goes back from the newest op and finds
-/// the message of each in the window. The first op that it does not find is
-/// the newest that the window dropped.
+/// the message and the answers of each in the window. The answers tell it
+/// from the same words on Slack or Discord. The first op that it does not
+/// find is the newest that the window dropped.
 ///
 /// The history can hold no state after an op, so a miss of that op says
 /// nothing. The newest ops with no state still wait. The walk skips them:
@@ -91,19 +92,14 @@ pub(super) fn answer(kept: Vec<Kept>, state: Option<&AgentState>) -> Response {
 fn joined(mut kept: Vec<Kept>, window: Vec<Turn>) -> Vec<Turn> {
     let done = kept.iter().rposition(|op| op.stated).map_or(0, |at| at + 1);
     kept.truncate(done);
-    let mut said = window
-        .iter()
-        .rev()
-        .filter(|turn| turn.from == Speaker::Person);
+    let mut end = window.len();
     let mut older = 0;
     for (index, op) in kept.iter().enumerate().rev() {
-        let Some(message) = op.turns.first() else {
-            continue;
-        };
-        // A miss reads the rest of the window, so look on a copy.
-        let mut ahead = said.clone();
-        if ahead.any(|turn| turn.text == message.text) {
-            said = ahead;
+        let held = window[..end]
+            .windows(op.turns.len().max(1))
+            .rposition(|turns| turns == op.turns);
+        if let Some(at) = held {
+            end = at;
         } else if op.stated {
             older = index + 1;
             break;
@@ -165,6 +161,18 @@ mod tests {
         let window = [flat(&[op("slack")]), flat(&ops[1..])].concat();
         let shown = joined(ops.to_vec(), window.clone());
         assert_eq!(shown, [flat(&ops[..1]), window].concat());
+    }
+
+    /// The same words on a chat service, with another answer, are not the
+    /// op that the window dropped.
+    #[test]
+    fn the_same_words_on_a_chat_service_hide_no_older_op() {
+        let window = vec![
+            turn(Speaker::Person, "continue"),
+            turn(Speaker::Assistant, "from slack"),
+        ];
+        let shown = joined(vec![op("continue")], window.clone());
+        assert_eq!(shown, [flat(&[op("continue")]), window].concat());
     }
 
     /// The newest message waits for its answer, so no window holds it.

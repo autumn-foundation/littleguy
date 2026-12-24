@@ -40,8 +40,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       LG_REQUIRE_PRIVATE_FILES: "1"
-    # A run with no cache builds for about 16 minutes, and the tests take 4.
-    timeout-minutes: 30
+    # With no cache, the build alone takes about 17 minutes. A job that times
+    # out saves no cache, so a lower limit keeps each later run cold and red.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1

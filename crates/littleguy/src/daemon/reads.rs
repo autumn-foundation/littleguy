@@ -880,6 +880,12 @@ fn decode_snapshot(text: &str) -> Result<Committed> {
     Ok(Committed::State(Box::new(state)))
 }
 
+/// The longest time that a spend request takes to arrive. The client sets
+/// the start of the window before the daemon reads its own clock. Without
+/// this margin, a window equal to `[runs] keep_days` always looks longer.
+#[cfg(feature = "self-debug")]
+const SPEND_LAG_MS: i64 = 60_000;
+
 /// What the assistant spent since `since_ms`. The ledger read blocks,
 /// so it runs on a blocking thread. The purge of `[runs] keep_days` takes
 /// the calls of an old run, so an older window says that it is partial.
@@ -897,7 +903,9 @@ async fn spend(
     .await
     .context("the spend read stopped")?
     .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let asked_ms = jiff::Timestamp::now()
+        .as_millisecond()
+        .saturating_sub(SPEND_LAG_MS);
     let count = |n: i64| u64::try_from(n).unwrap_or(0);
     let models = rows
         .into_iter()
@@ -914,7 +922,7 @@ async fn spend(
     Ok(Response::Spend {
         since_ms,
         models,
-        partial: super::runs::lost(since_ms, now_ms, keep_days, first_ms),
+        partial: super::runs::lost(since_ms, asked_ms, keep_days, first_ms),
     })
 }
 

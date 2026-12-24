@@ -108,9 +108,10 @@ fn joined(mut kept: Vec<Kept>, window: Vec<Turn>) -> Vec<Turn> {
     if let Some(last) = kept.last_mut() {
         // An op larger than the window loses only its start. The window
         // still shows its last answer, so do not show that twice.
+        // An unprompted turn is the answer of a tick, never of the op.
         let mut rest = window
             .iter()
-            .take_while(|turn| turn.from != Speaker::Person);
+            .take_while(|turn| turn.from == Speaker::Assistant);
         if last.turns.len() > 1
             && last
                 .turns
@@ -216,6 +217,14 @@ mod tests {
         let shown = joined(vec![op("a"), op("b")], window.clone());
         let before = [flat(&[op("a")]), vec![turn(Speaker::Person, "b")]].concat();
         assert_eq!(shown, [before, window].concat());
+    }
+
+    /// A tick that says the same words is not the answer of the op.
+    #[test]
+    fn a_tick_with_the_same_words_hides_no_answer() {
+        let window = vec![turn(Speaker::Unprompted, "re a")];
+        let shown = joined(vec![op("a")], window.clone());
+        assert_eq!(shown, [flat(&[op("a")]), window].concat());
     }
 
     #[test]

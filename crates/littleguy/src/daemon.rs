@@ -8350,7 +8350,7 @@ mod tests {
                 outside_source("bo", "mail-out", false),
             ],
         };
-        let answer = daemon.handle_request(UID, ask).await;
+        let answer = daemon.handle_request(UID, ask.clone()).await;
         let Response::Skills {
             consolidation: Some(standing),
             ..
@@ -8421,10 +8421,12 @@ mod tests {
             "each source by its name on its agent"
         );
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
-        assert_eq!(
-            stores.outside_merge(1).unwrap().unwrap().state,
-            littleguy_stores::outside_merges::ACCEPTED
-        );
+        let state = stores.outside_merge(1).unwrap().unwrap().state;
+        assert_eq!(state, littleguy_stores::outside_merges::ACCEPTED);
+        // Issue 544: zerg sends the ask again after a lost answer.
+        let again = daemon.handle_request(UID, ask).await;
+        assert!(matches!(again, Response::Skills { .. }));
+        assert_eq!(stores.open_outside_merges().unwrap(), [], "no second ask");
     }
 
     #[cfg(feature = "skills")]

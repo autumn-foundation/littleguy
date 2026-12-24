@@ -340,6 +340,11 @@ Step 4 stores `validated_on` on the kept evals:
 - lg keeps the ask in `outside_merges` (schema 35). A retry with the same
   key, or an open ask of the same digest, keeps one ask. Closed asks keep
   the newest 20.
+- An accepted ask stands for a later ask of its key or digest while its
+  merge is in place, since no draft could answer a second ask. The merge
+  is in place while the merged skill is kept. It is undone once the owner
+  retires that skill, or writes back the source text that had its name.
+  A declined or undone ask frees its key, so the owner may ask again.
 - `skill_consolidation` lists each open ask in `asks`, with its number,
   digest, sources and draft, also while the consolidation is off. The
   Skills tab shows Keep apart on an ask that no draft answers (issue 545).

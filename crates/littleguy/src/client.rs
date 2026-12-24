@@ -485,7 +485,9 @@ pub fn render(response: &Response) -> (String, bool) {
             notes,
             held,
         } => (render_reload(applied, restart, notes, held.as_ref()), true),
-        Response::History { turns } => (render_history(turns), true),
+        Response::History { turns } | Response::EditorReplay { turns, .. } => {
+            (render_history(turns), true)
+        }
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
@@ -1387,7 +1389,7 @@ fn render_reversibility(
     counters: Option<&autumn_harvest_agent::reversibility::RevCounters>,
     demoted: &[crate::protocol::DemotedTool],
 ) -> String {
-    use littleguy_core::reversibility::{Tally, cell_name};
+    use littleguy_core::reversibility::{OLD_COUNTS, Tally, cell_name};
 
     let mut lines = vec![format!("reversibility: {mode}")];
     lines.extend(demoted.iter().map(|entry| {
@@ -1406,6 +1408,9 @@ fn render_reversibility(
         }));
         return lines.join("\n");
     };
+    if mode == "off" {
+        lines.push(String::from(OLD_COUNTS));
+    }
     let tally = Tally::of(counters);
     lines.push(tally.headline());
     if tally.calls > 0 {
@@ -2506,7 +2511,13 @@ mod tests {
         counters.units = 2;
         counters.unknown.rerun = 1;
         counters.shadow_starts = 2;
+        let off = render_reversibility("off", Some(&counters), &[]);
+        assert_eq!(
+            off.lines().nth(1),
+            Some("the mode is off: these counts are from earlier ops, and no new call counts")
+        );
         let text = render_reversibility("shadow", Some(&counters), &[]);
+        assert!(!text.contains("earlier ops"), "{text}");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "reversibility: shadow");
         assert_eq!(

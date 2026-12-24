@@ -116,13 +116,6 @@ pub struct Versions {
     /// The versions stored as a change to the one before. More deltas
     /// per anchor is better compression.
     pub deltas: u64,
-    /// True when the engine counted a replayed version two times, and the
-    /// recount at open did not repair it (issue #228). The anchors and
-    /// the deltas then do not add up to the versions. A debug build of
-    /// the engine reads none of these counts, so each is 0. Every other
-    /// count of the health stays correct. An older lg sends no field.
-    #[serde(default)]
-    pub miscounted: bool,
 }
 
 /// The temporal vector index.

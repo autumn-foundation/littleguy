@@ -63,12 +63,11 @@ whole transaction.
   limited number of versions, and the clears change the `Meta` node. So
   the store writes it as it writes a scope node or a log node: a new node,
   and the old one ends.
-- **A write that ends an edge also writes the `Meta` node.**
-  AletheiaDB 0.4 replays a log with an edge retract and then gives a new
-  edge version an id that the retract holds already. Its counters of the
-  edge versions then disagree, and a debug build panics in `stats`. A node
-  version after the retract moves the next id past it. Remove this at the
-  engine upgrade that fixes the replay.
+- **A write that ends an edge needs no other write.** (Amended
+  2026-12-24.) AletheiaDB 0.4 replayed a log with an edge retract and then
+  gave a new edge version an id that the retract held already. So such a
+  write also wrote the `Meta` node. AletheiaDB 0.5.0 skips the ids that the
+  log holds, and the extra write is gone.
 - **The backfill.** At the first open of an older directory, the store
   writes each `REPLACES` that a `replaces` property records, each `FROM`
   that the `run` of a fact names, and the `NEXT` chain of each scope. It

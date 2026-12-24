@@ -119,5 +119,19 @@ pub fn with_tag(entry: &str) -> String {
     )
 }
 
+/// Whether the held texts `a` and `b` say the same.
+///
+/// The date, the outside tag and the episode list do not count, since each
+/// nightly pass can write them anew for one change. Any other difference
+/// counts, letter case included, so the owner decides on each of the two.
+#[must_use]
+pub fn same_text(a: &str, b: &str) -> bool {
+    fn body(entry: &str) -> &str {
+        let (text, _, _) = crate::conflict::split(entry.trim());
+        text[..text.len() - crate::conflict::date_len(text)].trim()
+    }
+    body(a) == body(b)
+}
+
 #[cfg(test)]
 mod tests;

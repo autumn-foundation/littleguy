@@ -344,6 +344,7 @@ impl Kit {
             crate::tools::search_key(&self.keys).as_deref(),
             fetch_log,
         )
+        .workspace_codecs(self.keys.workspace_codecs())
         .with(self.mcp.clone())
         .with(outside);
         // A fresh reading of the time inside a long run (ADR 0065).
@@ -1582,7 +1583,12 @@ impl Daemon {
             // when it is armed.
             #[cfg(feature = "reflection")]
             let pending = self.planned_waits();
-            self.wake = built.wake;
+            let old = std::mem::replace(&mut self.wake, built.wake);
+            // The tick of a due wake can still be open. The new plan waits
+            // for it.
+            if let (Some(wake), Some(old)) = (self.wake.as_mut(), old) {
+                wake.keep_due(&old, (self.clock)());
+            }
             #[cfg(feature = "reflection")]
             if let Some(planned) = pending {
                 self.plan(planned);

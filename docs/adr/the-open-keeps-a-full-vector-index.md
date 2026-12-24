@@ -15,8 +15,8 @@ no index files, the temporal vector index makes the index from the nodes.
 The plugin setting `auto_vector_index` then runs `rebuild_vector_index`
 on every open. It adds the vector of each node again. The engine takes
 each one as an update: it removes the old entry and inserts a new one.
-An open that recounts (ADR `the-memory-recounts-after-a-replay`) opens the
-store twice, so it pays twice.
+An open that recounts (ADR `the-memory-recounts-after-a-replay`, superseded
+2026-12-24) opens the store twice, so it pays twice.
 
 `cargo xtask profile daemon --messages 300 --restart` put a number on it.
 The memory held 315 vectors. The start added 945, three for each, and that
@@ -35,7 +35,7 @@ files. A whole save writes the nodes, then the vectors, then the manifest.
 When the times show another order, a save did not end, and the function
 removes the vector index files.
 
-After the open and its recount, `index::ready` compares the length of the
+After the open, `index::ready` compares the length of the
 index with the number of nodes that have a vector:
 
 - the same number: the index stays as it is;

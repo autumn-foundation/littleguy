@@ -1799,6 +1799,7 @@ pub(super) fn eval_run_entry(
             rounds: trial.rounds,
             tokens: trial.tokens,
             ms: trial.ms,
+            skill_load: trial.skill_load.map(|seen| seen.label().to_owned()),
         };
         match trial.arm {
             Arm::With => case.with.push(entry),

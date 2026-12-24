@@ -142,14 +142,12 @@ fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn A
 }
 
 /// `model` behind the skill lens, when the build has the `skill-catalog`
-/// feature and `[skills] catalog` is on (ADR `skills-behind-a-catalog`).
+/// feature (ADR `skills-behind-a-catalog`). With `[skills] catalog` off, no
+/// run offers `discover_skills`, so the lens hides no skill. It still says
+/// that the request wins over a skill.
 #[cfg(feature = "skill-catalog")]
 fn skilled(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    if config.skills.catalog_on() {
-        crate::skill_catalog::wrap(model, &config.skills.catalog_keep)
-    } else {
-        model
-    }
+    crate::skill_catalog::wrap(model, &config.skills.catalog_keep)
 }
 
 /// A build without the `skill-catalog` feature lists each skill.
@@ -622,11 +620,11 @@ pub fn harness(
         );
     }
     let unattended = models.unattended();
-    // The tools that only read, for the waivers of `enforce`.
+    // The tools whose table cell the waivers lower.
     #[cfg(feature = "reversibility")]
-    let reads = reversibility::read_tools(tools.all());
+    let waived = reversibility::waived_tools(config, tools.all());
     #[cfg(not(feature = "reversibility"))]
-    let reads = std::collections::BTreeSet::new();
+    let waived = std::collections::BTreeSet::new();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -683,7 +681,7 @@ pub fn harness(
     if !delivery.is_empty() {
         harness = harness.delivery(Arc::new(delivery));
     }
-    opted_in(harness, profile, config, runtime, reads)
+    opted_in(harness, profile, config, runtime, waived)
 }
 
 /// `harness` with the assistant of `profile`, in the reversibility mode of
@@ -693,17 +691,17 @@ pub fn harness(
 /// it, so the engine records the class of each call and counts what
 /// `enforce` would do (ADR `write-reversibility-in-shadow`). Under
 /// `enforce`, the gate acts too (ADR `the-owner-undoes-a-step`). The
-/// harness then reads the history in `runtime` for an undo, and the
-/// profile waives the cell of each tool of `reads`. With no section or
-/// `off`, the profile stays as it was, so an op records no new patch
-/// marker.
+/// harness then reads the history in `runtime` for an undo. In both modes
+/// the profile waives the cell of each tool of `waived`, so `shadow`
+/// counts the asks that `enforce` makes. With no section or `off`, the
+/// profile stays as it was, so an op records no new patch marker.
 #[cfg(feature = "reversibility")]
 fn opted_in(
     harness: AgentHarness,
     mut profile: AgentProfile,
     config: &Config,
     runtime: &Path,
-    reads: std::collections::BTreeSet<String>,
+    waived: std::collections::BTreeSet<String>,
 ) -> AgentHarness {
     use autumn_harvest_agent::reversibility::RevMode;
     use littleguy_core::ReversibilityMode;
@@ -712,11 +710,11 @@ fn opted_in(
         ReversibilityMode::Off => return harness.agent(profile),
         ReversibilityMode::Shadow => (RevMode::Shadow, harness),
         ReversibilityMode::Enforce => {
-            profile.waivers.extend(reversibility::read_waivers(reads));
             let source = Arc::new(sqlite::Sources::open(runtime));
             (RevMode::Enforce, harness.undo_source(source))
         }
     };
+    profile.waivers.extend(reversibility::waivers(waived));
     match harness.clone().reversibility_ceiling(mode) {
         Ok(raised) => {
             profile.reversibility = Some(mode);
@@ -739,7 +737,7 @@ fn opted_in(
     profile: AgentProfile,
     _config: &Config,
     _runtime: &Path,
-    _reads: std::collections::BTreeSet<String>,
+    _waived: std::collections::BTreeSet<String>,
 ) -> AgentHarness {
     harness.agent(profile)
 }
@@ -890,12 +888,16 @@ fn shown_text(data: &[u8]) -> Option<String> {
     std::str::from_utf8(data).ok().map(str::to_owned)
 }
 
+/// What a person in a chat can do about an op that used its tool rounds.
+/// `lg run` has no chat, so it puts its own words there (issue #578).
+pub const GO_ON: &str = ". Ask me to go on";
+
 /// Why an op stopped before its answer, in words for the owner.
 fn stopped_early(stop: autumn_harvest_agent::AgentStop) -> String {
     use autumn_harvest_agent::AgentStop;
     match stop {
         AgentStop::StepsExhausted => {
-            String::from("I used every tool round that one message gets. Ask me to go on")
+            format!("I used every tool round that one message gets{GO_ON}")
         }
         AgentStop::TokensExhausted | AgentStop::BudgetExceeded => {
             String::from("I ran out of my token budget")
@@ -1253,6 +1255,32 @@ fn tick_outcome(
         1 => format!("{ran}; ended 1 booked wake"),
         n => format!("{ran}; ended {n} booked wakes"),
     }
+}
+
+/// Writes the row of the tick of `wake`, its due time and its kind, that
+/// the daemon saw end at `now`. [`tick_outcome`] names the other values.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot write.
+#[cfg(feature = "self-debug")]
+fn log_tick(
+    stores: &SqliteStores,
+    wake: (Timestamp, crate::wake::Kind),
+    now: Timestamp,
+    skipped: Option<bool>,
+    finished: usize,
+    trace: Option<&crate::trace::TickTrace>,
+) -> Result<()> {
+    let (due, kind) = wake;
+    let concluded = tick_concluded(stores, trace);
+    stores.record_tick(&littleguy_stores::tick_log::Tick {
+        kind: kind.label().to_owned(),
+        due_ms: due.as_millisecond(),
+        seen_ms: now.as_millisecond(),
+        outcome: tick_outcome(skipped, finished, trace, concluded.as_deref()),
+    })?;
+    Ok(())
 }
 
 /// The time of the first pending wake in `stores`.
@@ -1981,6 +2009,7 @@ impl Daemon {
             stores: self.kit.stores.clone(),
             approvals: self.approvals.clone(),
             db: self.kit.db.clone(),
+            workspace_codecs: self.kit.keys.workspace_codecs(),
             runtime: Arc::clone(&self.owner_reads),
             state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
@@ -2331,6 +2360,7 @@ impl Daemon {
                 },
             )),
             Request::History => self.history().await,
+            Request::EditorReplay { conversation } => self.editor_replay(conversation).await,
             Request::Reversibility => self.reversibility().await,
             Request::Unread => self.unread().await,
             Request::MarkSeen { mark, shown } => self.mark_seen(&mark, shown).await,
@@ -2605,7 +2635,8 @@ impl Daemon {
             #[cfg(not(feature = "clock"))]
             let text = headed.as_str();
             let op = AgentOp::message_with_id(text, key);
-            let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))?;
+            let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))
+                .map_err(crate::message_cap::explain)?;
             Ok((mark, outcome.signal_delivered))
         });
         #[cfg(feature = "camel")]
@@ -2984,6 +3015,34 @@ impl Daemon {
         }
     }
 
+    /// The turns that a reopened thread of an editor shows, read by the
+    /// loop when the snapshot cannot give the state.
+    #[cfg(feature = "acp-load")]
+    fn editor_replay(
+        &self,
+        conversation: Option<i64>,
+    ) -> impl Future<Output = Result<Response>> + Send + 'static {
+        // Read the kept ops before the state. Then the window is at least as
+        // new as each op.
+        let view = self.view();
+        let kept = replay::kept(&view.runtime, &view.assistant, conversation);
+        // The query starts now, so the future holds no borrow of the daemon.
+        let query = self.state();
+        async move { Ok(replay::answer(kept?, query.await?.as_ref())) }
+    }
+
+    /// The replay is off in a build without it.
+    #[cfg(not(feature = "acp-load"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with the replay reads the state of the daemon"
+    )]
+    fn editor_replay(&self, _conversation: Option<i64>) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Error {
+            message: crate::features::missing("reopening an editor thread", "acp-load"),
+        }))
+    }
+
     /// The reversibility counters of the assistant, read by the loop when
     /// the snapshot cannot give the state (ADR
     /// `write-reversibility-in-shadow`).
@@ -3095,15 +3154,12 @@ impl Daemon {
     /// of outside text holds across a restart (ADR 0033), and so does the
     /// colleague mark (ADR `a-colleague-is-not-the-owner`). A restart
     /// builds both clear, and the next op may come after a drive. The same
-    /// read tells the delivery which kind of wake the engine timer holds.
+    /// read tells the delivery which kind of wake the engine timer holds,
+    /// and gives the plan a wake that came due while the daemon was down.
     ///
     /// # Errors
     ///
     /// Returns an error when the runtime cannot read the state.
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the job loop future must be Send, and the daemon is not Sync"
-    )]
     pub(super) async fn know_marks(&mut self) -> Result<()> {
         let colleague = Arc::clone(self.kit.untrusted.colleague());
         // Each reset of the colleague mark resets the mark of outside text
@@ -3117,13 +3173,25 @@ impl Daemon {
             Ok(state) => {
                 // A wake that came due while the daemon was down fires in
                 // the first drive, before this process arms one. So the
-                // delivery takes its kind from the timer of the engine.
+                // delivery takes its kind from the timer of the engine, and
+                // the plan waits for its tick. Else the daemon never sees
+                // that the tick ran, and a booked wake runs again (issue
+                // #585).
                 if let Some(state) = &state
                     && self.wake.as_ref().and_then(Wake::armed_at).is_none()
                 {
                     self.kit
                         .armed_kind
                         .set(crate::wake::held_kind(&state.heartbeat));
+                    let now = (self.clock)();
+                    if let Some((kind, at)) =
+                        Wake::overdue(&state.heartbeat, state.next_heartbeat_ms, now)
+                    {
+                        let armed_kind = Arc::clone(&self.kit.armed_kind);
+                        self.wake
+                            .get_or_insert_with(|| Wake::idle(armed_kind))
+                            .take_over(kind, at, now, state.ticks, self.kit.config.tools.plans);
+                    }
                 }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
@@ -3168,7 +3236,10 @@ impl Daemon {
     ) -> impl Future<Output = Result<autumn_harvest_agent::Workspace>> + Send + 'static {
         // The query starts now, so the future holds no borrow of the daemon.
         let query = self.state();
-        let store = crate::tools::workspace_store(crate::tools::workspace_for(&self.kit.db));
+        let store = crate::workspace_blobs::reader(
+            crate::tools::workspace_for(&self.kit.db),
+            self.kit.keys.workspace_codecs(),
+        );
         let scope = autumn_harvest_agent::WorkspaceMount::agent_scope(self.assistant().as_str());
         async move {
             let head = query.await?.and_then(|state| state.workspace);
@@ -3318,8 +3389,9 @@ impl Daemon {
             tracing::info!("no brief and no heartbeat: the engine timer stops");
             return self.apply_arm(&id, arm).await;
         };
-        // The state query replays the run, so it runs only after a wake.
-        let state = if wake.waits_for_tick(now) {
+        // The state query replays the run, so it runs only after a wake and
+        // before a first arm.
+        let state = if wake.needs_ticks(now) {
             sqlite::state(&self.rt, &id).await?
         } else {
             None
@@ -3376,13 +3448,16 @@ impl Daemon {
                 #[cfg(not(feature = "heartbeat"))]
                 let skipped = None;
                 let trace = tick_trace(self.live.traces(), state.as_ref());
-                let concluded = tick_concluded(stores, trace.as_ref());
-                stores.record_tick(&littleguy_stores::tick_log::Tick {
-                    kind: kind.label().to_owned(),
-                    due_ms: due.as_millisecond(),
-                    seen_ms: now.as_millisecond(),
-                    outcome: tick_outcome(skipped, finished, trace.as_ref(), concluded.as_deref()),
-                })?;
+                // A restart forgets the pass of a reflection, so the precheck
+                // skips its tick. Only a trace says that the tick ran.
+                #[cfg(feature = "reflection")]
+                let lost =
+                    kind == crate::wake::Kind::Reflection && wake.taken_over() && trace.is_none();
+                #[cfg(not(feature = "reflection"))]
+                let lost = false;
+                if !lost {
+                    log_tick(stores, (due, kind), now, skipped, finished, trace.as_ref())?;
+                }
             }
             // Only the tick log reads the kind and the count.
             #[cfg(not(feature = "self-debug"))]
@@ -5859,6 +5934,8 @@ mod whose;
 pub use discord::DiscordLink;
 #[cfg(feature = "chat-relay")]
 mod relay;
+#[cfg(feature = "acp-load")]
+mod replay;
 #[cfg(feature = "chat-relay")]
 pub use relay::{RelayAnswer, RelayInbox};
 #[cfg(feature = "slack")]
@@ -8103,7 +8180,7 @@ mod tests {
         request(
             key,
             &format!(
-                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]}}"#
+                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]}}"#
             ),
         )
     }
@@ -8199,7 +8276,7 @@ mod tests {
         request(
             key,
             &format!(
-                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
+                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
             ),
         )
     }
@@ -8241,6 +8318,7 @@ mod tests {
                 checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
                     "sent",
                 ))],
+                differs: None,
             }],
             here,
         }
@@ -8297,7 +8375,7 @@ mod tests {
                 UID,
                 request(
                     "om-1",
-                    r##"use propose_skill {"name": "mail", "description": "Send a mail.", "body": "# Mail\n\n## Send\n\nSend it.", "record": {"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}, "scope": "procedure", "null_hypothesis": "Two agents mail apart.", "evals": [{"task": "Mail it.", "checks": [{"contains": "sent"}]}], "merge": {"outside": 1, "sources": ["ana/send-mail", "bo/mail-out"], "sections": [{"heading": "Mail", "from": ["ana/send-mail"]}, {"heading": "Mail / Send", "from": ["ana/send-mail", "bo/mail-out"]}]}}"##,
+                    r##"use propose_skill {"name": "mail", "description": "Send a mail.", "body": "# Mail\n\n## Send\n\nSend it.", "record": {"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}, "scope": "procedure", "null_hypothesis": "Two agents mail apart.", "evals": [{"task": "Mail it.", "checks": [{"contains": "sent"}], "differs": "It asks for one word."}], "merge": {"outside": 1, "sources": ["ana/send-mail", "bo/mail-out"], "sections": [{"heading": "Mail", "from": ["ana/send-mail"]}, {"heading": "Mail / Send", "from": ["ana/send-mail", "bo/mail-out"]}]}}"##,
                 ),
             )
             .await;
@@ -9069,9 +9147,21 @@ mod tests {
         /// The system prompt of the last call that offered tools: the
         /// memory snapshot that the assistant saw.
         seen: std::sync::Mutex<String>,
+        /// How many of the next chat calls fail as an overloaded provider.
+        fails: std::sync::atomic::AtomicU64,
     }
 
     impl MemoryModel {
+        /// Whether this call fails. Each call takes one failure.
+        fn overloaded(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            self.fails
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        }
+
         fn text(message: &autumn_harvest_agent::ChatMessage) -> String {
             message
                 .content
@@ -9263,6 +9353,12 @@ mod tests {
             use std::sync::atomic::Ordering;
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                if !request.tools.is_empty() && self.overloaded() {
+                    return Err(autumn_harvest_agent::AgentError::new(
+                        autumn_harvest_agent::ErrorKind::Unavailable,
+                        "overloaded",
+                    ));
+                }
                 let content = Self::reply(request);
                 if request.tools.is_empty() {
                     self.passes.fetch_add(1, Ordering::SeqCst);
@@ -10838,6 +10934,145 @@ mod tests {
         }
     }
 
+    /// Issue #585: a wake that comes due while the daemon is down runs once
+    /// at the next start, and the tick log has its row.
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_booked_wake_that_came_due_while_the_daemon_was_down_runs_once() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        // The tool reads the wall clock, so the daemon clock starts there.
+        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
+        // No nightly pass: on the wall clock, one can fall in this test.
+        let mut quiet = config();
+        quiet.memory.enabled = false;
+        let open = |clock: &HandClock| {
+            let hand = clock.clone();
+            Daemon::open(
+                &db,
+                &quiet,
+                Arc::clone(&model) as Arc<dyn AgentModel>,
+                UID,
+                false,
+            )
+            .unwrap()
+            .with_clock(move || hand.now())
+        };
+        {
+            let mut daemon = open(&clock);
+            let book = r#"use wake {"action": "book", "in_minutes": 1, "about": "look once"}"#;
+            daemon.handle_request(UID, request("o-1", book)).await;
+            daemon.tick().await.unwrap();
+        }
+
+        // The wake passes while no daemon runs, by more than the grace time.
+        let start = clock.now() + jiff::SignedDuration::from_hours(8);
+        clock.set(&crate::stamp::rfc3339(start));
+        let before = model.calls.load(Ordering::SeqCst);
+        let mut daemon = open(&clock);
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let booked = stores.pending_wakes().unwrap();
+        assert_eq!(booked.len(), 1);
+        for seconds in [0, 1, 30, 61, 62, 130, 200] {
+            clock.set(&crate::stamp::rfc3339(
+                start + jiff::SignedDuration::from_secs(seconds),
+            ));
+            daemon.tick().await.unwrap();
+        }
+        assert_eq!(model.calls.load(Ordering::SeqCst), before + 1);
+        assert_eq!(stores.pending_wakes().unwrap(), []);
+
+        #[cfg(feature = "self-debug")]
+        {
+            let ticks = stores.recent_ticks(5).unwrap();
+            assert_eq!(ticks.len(), 1);
+            assert_eq!(ticks[0].kind, "follow-up");
+            assert!(trails(booked[0].at_ms, ticks[0].due_ms));
+            assert!(ticks[0].outcome.ends_with("; ended 1 booked wake"));
+        }
+    }
+
+    /// The owner turns `[tools] plans` off while the daemon is down. The
+    /// overdue tick then cannot read the booked wake, so the wake stays
+    /// until plans are on again.
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overdue_wake_stays_when_plans_went_off_while_the_daemon_was_down() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
+        let open = |config: &Config| {
+            let hand = clock.clone();
+            let model = Arc::clone(&model) as Arc<dyn AgentModel>;
+            Daemon::open(&db, config, model, UID, false)
+                .unwrap()
+                .with_clock(move || hand.now())
+        };
+        // The memory keeps the stores open with plans off.
+        let mut config = config();
+        {
+            let mut daemon = open(&config);
+            let book = r#"use wake {"action": "book", "in_minutes": 1, "about": "look once"}"#;
+            daemon.handle_request(UID, request("p-1", book)).await;
+            daemon.tick().await.unwrap();
+        }
+        config.tools.plans = false;
+        let start = clock.now() + jiff::SignedDuration::from_mins(5);
+        clock.set(&crate::stamp::rfc3339(start));
+        let before = model.calls.load(Ordering::SeqCst);
+        let mut daemon = open(&config);
+        for _ in 0..3 {
+            daemon.tick().await.unwrap();
+        }
+        assert!(model.calls.load(Ordering::SeqCst) > before, "the tick ran");
+        let stores = daemon.kit.stores().unwrap();
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+    }
+
+    /// Issue #585: the tick log has a brief and a heartbeat that came due
+    /// while the daemon was down.
+    #[cfg(all(
+        feature = "heartbeat",
+        feature = "self-debug",
+        any(feature = "discord", feature = "sandbox")
+    ))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tick_log_has_a_wake_that_came_due_while_the_daemon_was_down() {
+        for (config, label) in [
+            (brief_config("Morning.", None), "brief"),
+            (heartbeat_config(), "heartbeat"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("lg.db");
+            let clock = HandClock::at("2026-11-09T07:00:00Z");
+            let open = || {
+                let hand = clock.clone();
+                let model = Arc::new(MemoryModel::default()) as Arc<dyn AgentModel>;
+                Daemon::open(&db, &config, model, UID, false)
+                    .unwrap()
+                    .with_clock(move || hand.now())
+            };
+            open().tick().await.unwrap();
+            clock.set("2026-11-09T08:05:00Z");
+            let mut daemon = open();
+            for _ in 0..3 {
+                daemon.tick().await.unwrap();
+            }
+            let stores = daemon.kit.stores().unwrap();
+            let ticks = stores.recent_ticks(5).unwrap();
+            assert_eq!(ticks.len(), 1, "{label}: {ticks:?}");
+            assert_eq!(ticks[0].kind, label);
+            let due = utc("2026-11-09T08:00:00Z").as_millisecond();
+            assert!(trails(due, ticks[0].due_ms), "{label}: {ticks:?}");
+        }
+    }
+
     /// A model that moves the hand clock once, during the next call it
     /// gets, so a timer comes due in the middle of an op.
     #[cfg(all(feature = "heartbeat", any(feature = "discord", feature = "sandbox")))]
@@ -11425,6 +11660,84 @@ mod tests {
             .handle_request(UID, request("l-2", "show notes/long.md"))
             .await;
         assert_eq!(reply_text(&shown).len(), long.len(), "the read is whole");
+    }
+
+    /// Whether each snapshot of the workspace beside `db` is a codec
+    /// envelope. The workspace must have one or more.
+    #[cfg(feature = "sealed-keys")]
+    fn all_snapshots_encrypted(db: &Path) -> bool {
+        let files: Vec<_> = std::fs::read_dir(crate::tools::workspace_for(db))
+            .unwrap()
+            .flat_map(|scope| std::fs::read_dir(scope.unwrap().path()).unwrap())
+            .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+            .collect();
+        assert_ne!(files.len(), 0, "the workspace has a snapshot");
+        files.iter().all(|bytes| {
+            serde_json::from_slice(bytes)
+                .is_ok_and(|value| autumn_harvest::payload_codec::is_codec_envelope(&value))
+        })
+    }
+
+    /// A workspace from before the key loads, and one read encrypts it. A
+    /// rotation of the ring keeps it (ADR
+    /// `the-workspace-is-encrypted-at-rest`).
+    #[cfg(feature = "sealed-keys")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plain_workspace_is_encrypted_after_a_read_and_survives_a_rotation() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let key = |byte: u8| base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+        let open = |vars: Vec<(&'static str, String)>| {
+            let env: crate::house_keys::Env = Arc::new(move |name: &str| {
+                let found = vars.iter().find(|(var, _)| *var == name);
+                found.map(|(_, value)| value.clone())
+            });
+            let extras = Extras {
+                keys: Arc::new(crate::house_keys::HouseKeys::open(&db, &env).unwrap()),
+                ..Extras::default()
+            };
+            let model = Arc::new(MemoryModel::default());
+            Daemon::open_with(&db, &config(), model, UID, false, extras).unwrap()
+        };
+        let listed = |response: &Response| matches!(response, Response::Workspace { files } if files.len() == 1);
+
+        let mut daemon = open(Vec::new());
+        daemon
+            .handle_request(UID, request("w-1", "save notes/tea.md green tea"))
+            .await;
+        assert!(!all_snapshots_encrypted(&db));
+        drop(daemon);
+
+        let mut daemon = open(vec![(crate::house_keys::KEY_VAR, key(1))]);
+        assert!(listed(
+            &daemon.handle_request(UID, Request::Workspace).await
+        ));
+        assert!(!all_snapshots_encrypted(&db), "a page writes nothing");
+        let shown = daemon
+            .handle_request(UID, request("w-2", "show notes/tea.md"))
+            .await;
+        assert_eq!(reply_text(&shown), "green tea");
+        assert!(all_snapshots_encrypted(&db));
+        drop(daemon);
+
+        let mut daemon = open(vec![
+            (crate::house_keys::KEY_VAR, key(2)),
+            (crate::house_keys::KEY_ID_VAR, String::from("k2")),
+            (crate::house_keys::RETIRED_VAR, format!("k1={}", key(1))),
+        ]);
+        assert!(listed(
+            &daemon.handle_request(UID, Request::Workspace).await
+        ));
+        let saved = daemon
+            .handle_request(UID, request("w-3", "save notes/tea.md black tea"))
+            .await;
+        assert_eq!(reply_text(&saved), "noted");
+        assert!(all_snapshots_encrypted(&db));
+        let shown = daemon
+            .handle_request(UID, request("w-4", "show notes/tea.md"))
+            .await;
+        assert_eq!(reply_text(&shown), "black tea");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -12301,7 +12614,7 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -12559,7 +12872,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["web_fetch"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["web_fetch"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]{extra}}}"#
                 ),
             )
         };
@@ -12829,7 +13142,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -12911,7 +13224,7 @@ mod tests {
                 UID,
                 request(
                     "s-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -13014,7 +13327,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;

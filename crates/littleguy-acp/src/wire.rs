@@ -86,6 +86,13 @@ pub enum Request {
         /// The session id of the thread.
         session: String,
     },
+    /// The last turns of the conversation that goes on, also those that
+    /// the window dropped, for a load.
+    EditorReplay {
+        /// The id of that conversation in the listing, if it has one.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        conversation: Option<i64>,
+    },
 }
 
 impl Request {
@@ -359,13 +366,17 @@ enum Known {
     EditorThread {
         joined: bool,
     },
+    EditorReplay {
+        turns: Vec<Turn>,
+        older: usize,
+    },
     Error {
         message: String,
     },
 }
 
 /// The kinds of [`Known`], as the wire spells them.
-const KNOWN: [&str; 14] = [
+const KNOWN: [&str; 15] = [
     "answered",
     "stopped",
     "reply",
@@ -379,6 +390,7 @@ const KNOWN: [&str; 14] = [
     "history",
     "conversations",
     "editor_thread",
+    "editor_replay",
     "error",
 ];
 
@@ -445,6 +457,13 @@ pub enum Response {
         /// thread.
         joined: bool,
     },
+    /// The answer to an [`Request::EditorReplay`].
+    EditorReplay {
+        /// The last turns, oldest first.
+        turns: Vec<Turn>,
+        /// How many turns come before them.
+        older: usize,
+    },
     /// The request failed.
     Error {
         /// What went wrong.
@@ -473,6 +492,7 @@ impl From<Known> for Response {
             Known::History { turns } => Self::History { turns },
             Known::Conversations { entries, partial } => Self::Conversations { entries, partial },
             Known::EditorThread { joined } => Self::EditorThread { joined },
+            Known::EditorReplay { turns, older } => Self::EditorReplay { turns, older },
             Known::Error { message } => Self::Error { message },
         }
     }

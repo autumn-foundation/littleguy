@@ -170,6 +170,14 @@ pub enum Request {
         /// The session id of the thread.
         session: String,
     },
+    /// The last turns of the conversation that goes on, for a thread of an
+    /// editor that reopens. It also holds the turns that the window
+    /// dropped (issue #590). It changes nothing. Only the owner may.
+    EditorReplay {
+        /// The id of that conversation in the listing, if it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<i64>,
+    },
     /// A message for the assistant from a colleague: an agent that is not
     /// the owner, such as the agent that raised this one on zerg. The
     /// daemon frames the text with the name of the colleague. While it is
@@ -1000,6 +1008,11 @@ pub struct TrialEntry {
     pub tokens: Option<u64>,
     /// How long it took, in milliseconds.
     pub ms: u64,
+    /// Whether it loaded the measured skill: `not_seen`, `requested` or
+    /// `succeeded`. Absent when nobody knows. No verdict reads it (ADR
+    /// `a-trial-says-whether-it-loaded-the-skill`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_load: Option<String>,
 }
 
 /// The trials of one eval case.
@@ -1509,7 +1522,8 @@ pub struct SectionChange {
 pub struct SkillConsolidation {
     /// Whether the gates run.
     pub on: bool,
-    /// The overlap, from 0 to 1000, that links two skills.
+    /// The overlap, from 0 to 1000, that every two skills of a cluster have
+    /// at least.
     pub cluster_at: u32,
     /// The members that a cluster needs before a merge.
     pub cluster_min: u32,
@@ -1617,12 +1631,12 @@ pub struct MergeRow {
     pub sections: Vec<String>,
 }
 
-/// Skills that link through an overlap at or above `cluster_at`.
+/// Skills that all overlap each other at or above `cluster_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillCluster {
     /// The members, in name order.
     pub members: Vec<ClusterMember>,
-    /// Each pair of members that links, with its overlap.
+    /// Each pair of members, with its overlap.
     pub links: Vec<ClusterLink>,
     /// Whether the cluster has `cluster_min` members.
     pub mergeable: bool,
@@ -2907,6 +2921,13 @@ pub enum Response {
         /// thread.
         joined: bool,
     },
+    /// The answer to an [`Request::EditorReplay`].
+    EditorReplay {
+        /// The last turns, oldest first.
+        turns: Vec<Turn>,
+        /// How many turns come before them.
+        older: usize,
+    },
     /// The answer to an [`Request::EditorStop`].
     Stopped {
         /// Whether the op of the message ran and now stops.
@@ -3592,6 +3613,7 @@ mod tests {
                 checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
                     "placed",
                 ))],
+                differs: None,
             }],
             with_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("w"))]),
             without_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("o"))]),

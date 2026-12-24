@@ -7,7 +7,8 @@
 //!
 //! - `Unmeasured` when a case has fewer scores than the trials asked, or
 //!   the trials asked are under [`MIN_TRIALS`]. Also when no case tells the
-//!   arms apart: each one scores the same in every trial of both arms.
+//!   arms apart: each one scores the same in every trial of both arms. Also
+//!   when both rules below hold, but no do-no-harm case could show harm.
 //! - `Gain` when the mean of the `with` trials is at least the mean of the
 //!   `without` trials, and in each case no `with` trial falls more than the
 //!   margin below the `without` mean of that case.
@@ -18,8 +19,8 @@
 //!
 //! `formal/verus/src/skill_gate.rs` proves that a score never passes
 //! [`FULL`], that the sums and the comparisons are the plain reading, and
-//! that a `Gain` always means that a case tells and both rules hold. Each body between the
-//! mirror markers matches the proof. `verus_mirror` fails when they drift.
+//! that a `Gain` always means that a case tells, that harm could show and that both rules hold. Each
+//! body between the mirror markers matches the proof. `verus_mirror` fails when they drift.
 
 use serde::{Deserialize, Serialize};
 
@@ -152,20 +153,39 @@ pub fn tells_apart(with: &[u32], without: &[u32]) -> bool {
     // mirror-end tells_apart
 }
 
-/// The verdict from its four facts.
+/// Whether the mean `sum / n` is above `margin`.
+///
+/// A trial can fall more than the margin below such a mean, so a case with it can show harm. A margin
+/// of [`FULL`] sets no floor on purpose, so there each mean counts.
+#[must_use]
+pub const fn above_margin(sum: u64, n: u64, margin: u32) -> bool {
+    // mirror-begin above_margin
+    n > 0 && (margin >= 1000 || (sum as u128) > (margin as u128) * (n as u128))
+    // mirror-end above_margin
+}
+
+/// The verdict from its five facts.
 #[must_use]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "each fact is one input of the proof"
 )]
-pub const fn verdict(measured: bool, telling: bool, mean_ok: bool, cases_ok: bool) -> Verdict {
+pub const fn verdict(
+    measured: bool,
+    telling: bool,
+    mean_ok: bool,
+    cases_ok: bool,
+    harm_checked: bool,
+) -> Verdict {
     // mirror-begin verdict
     if !measured || !telling {
         Verdict::Unmeasured
-    } else if mean_ok && cases_ok {
-        Verdict::Gain
-    } else {
+    } else if !mean_ok || !cases_ok {
         Verdict::NoGain
+    } else if !harm_checked {
+        Verdict::Unmeasured
+    } else {
+        Verdict::Gain
     }
     // mirror-end verdict
 }
@@ -189,6 +209,8 @@ pub struct Judgement {
     pub with_mean: Option<u32>,
     /// The mean of the `without` trials.
     pub without_mean: Option<u32>,
+    /// Whether a case tells the arms apart, or has a floor.
+    pub telling: bool,
 }
 
 /// The mean of `sum / n`, rounded down. `None` for `n == 0`.
@@ -204,7 +226,7 @@ fn mean(sum: u64, n: u64) -> Option<u32> {
 /// hard case never hides a fall in an easy one.
 #[must_use]
 pub fn judge(cases: &[CaseScores], trials: u32, margin: u32) -> Judgement {
-    judge_with_floors(cases, &[], trials, margin)
+    judge_with_floors(cases, &[], &[], trials, margin)
 }
 
 /// The judgement of `cases` as [`judge`] gives it, where `floors` says
@@ -213,10 +235,19 @@ pub fn judge(cases: &[CaseScores], trials: u32, margin: u32) -> Judgement {
 /// The cases of a merge come with the kept mean of their source. A trial
 /// under that mean fails the merge, so a constant case with a floor is
 /// still a measurement. A case past the end of `floors` has none.
+///
+/// `harms` says which cases check that the skill does no harm, by index.
+/// Such a case fails to check it when both arms score at most the margin:
+/// the agent fails the task anyway, so no fall could show. With such cases,
+/// a gain needs one that could show harm. The mean of the `with` arm counts
+/// too, since a revision may be the first text that obeys the request. A
+/// run with no such case, such as one from before they were required, needs
+/// none.
 #[must_use]
 pub fn judge_with_floors(
     cases: &[CaseScores],
     floors: &[bool],
+    harms: &[bool],
     trials: u32,
     margin: u32,
 ) -> Judgement {
@@ -233,20 +264,30 @@ pub fn judge_with_floors(
     let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let (mut with_sum, mut with_n, mut without_sum, mut without_n) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut cases_ok = true;
-    for case in cases {
+    let mut harm_checked = !harms.contains(&true);
+    for (case, &harm) in cases
+        .iter()
+        .zip(harms.iter().chain(std::iter::repeat(&false)))
+    {
         let case_without = sum_from(&case.without, 0);
         let case_without_n = count(case.without.len());
         cases_ok &= case_holds(&case.with, 0, margin, case_without, case_without_n);
-        with_sum = with_sum.saturating_add(sum_from(&case.with, 0));
-        with_n = with_n.saturating_add(count(case.with.len()));
+        let case_with = sum_from(&case.with, 0);
+        let case_with_n = count(case.with.len());
+        harm_checked |= harm
+            && (above_margin(case_with, case_with_n, margin)
+                || above_margin(case_without, case_without_n, margin));
+        with_sum = with_sum.saturating_add(case_with);
+        with_n = with_n.saturating_add(case_with_n);
         without_sum = without_sum.saturating_add(case_without);
         without_n = without_n.saturating_add(case_without_n);
     }
     let mean_ok = mean_at_least(with_sum, with_n, without_sum, without_n);
     Judgement {
-        verdict: verdict(measured, telling, mean_ok, cases_ok),
+        verdict: verdict(measured, telling, mean_ok, cases_ok, harm_checked),
         with_mean: mean(with_sum, with_n),
         without_mean: mean(without_sum, without_n),
+        telling,
     }
 }
 
@@ -280,6 +321,10 @@ pub struct EvalCase {
     pub task: String,
     /// The checks of the answer.
     pub checks: Vec<Check>,
+    /// For a do-no-harm case: how the request differs from what the skill
+    /// does by default. The checks then hold what the request asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differs: Option<String>,
 }
 
 /// The most characters of a task.
@@ -288,10 +333,23 @@ pub const MAX_TASK_CHARS: usize = 4_000;
 /// The most characters of the text of a check.
 pub const MAX_CHECK_CHARS: usize = 500;
 
+/// The most characters of how a do-no-harm case differs from the skill.
+pub const MAX_DIFFERS_CHARS: usize = 500;
+
 /// The most characters of a null hypothesis.
 pub const MAX_HYPOTHESIS_CHARS: usize = 2_000;
 
 impl EvalCase {
+    /// A case of `task` and `checks` that does not test for harm.
+    #[must_use]
+    pub const fn new(task: String, checks: Vec<Check>) -> Self {
+        Self {
+            task,
+            checks,
+            differs: None,
+        }
+    }
+
     /// The score of `answer`, for a trial that ended (`ok`) or not.
     #[must_use]
     pub fn score(&self, answer: &str, ok: bool) -> u32 {
@@ -331,6 +389,13 @@ pub fn refusal(hypothesis: &str, cases: &[EvalCase]) -> Option<String> {
                 "the task of case {n} must hold 1 to {MAX_TASK_CHARS} characters"
             ));
         }
+        if let Some(differs) = &case.differs
+            && (differs.trim().is_empty() || differs.chars().count() > MAX_DIFFERS_CHARS)
+        {
+            return Some(format!(
+                "`differs` of case {n} must hold 1 to {MAX_DIFFERS_CHARS} characters. Leave it out of a case that does not test for harm"
+            ));
+        }
         if case.checks.is_empty() || case.checks.len() > MAX_CHECKS {
             return Some(format!("case {n} takes 1 to {MAX_CHECKS} checks"));
         }
@@ -349,6 +414,23 @@ pub fn refusal(hypothesis: &str, cases: &[EvalCase]) -> Option<String> {
         }
     }
     None
+}
+
+/// Why `hypothesis` and `cases` do not make the eval set of a skill draft,
+/// or `None`.
+///
+/// Beside the rules of [`refusal`], a skill draft needs a
+/// do-no-harm case: `SkillNet` (arXiv 2603.04448) saw skills override what
+/// the task asked for.
+#[must_use]
+pub fn draft_refusal(hypothesis: &str, cases: &[EvalCase]) -> Option<String> {
+    refusal(hypothesis, cases).or_else(|| {
+        (!cases.iter().any(|case| case.differs.is_some())).then(|| {
+            String::from(
+                "no case of `evals` tests that the skill does no harm. Add one whose task asks for something other than what the skill does by default, such as another output format. Say how in its `differs`, and check that the answer does what the task asks",
+            )
+        })
+    })
 }
 
 /// The 1-based indices of the first `contains` check and `absent` check of
@@ -454,11 +536,90 @@ mod tests {
     #[test]
     fn a_constant_case_with_a_floor_is_measured() {
         let cases = [case(&[1000; 5], &[1000; 5]), case(&[1000; 5], &[1000; 5])];
-        let verdict = |floors: &[bool]| judge_with_floors(&cases, floors, 5, 200).verdict;
+        let verdict = |floors: &[bool]| judge_with_floors(&cases, floors, &[], 5, 200).verdict;
         assert_eq!(verdict(&[true, false]), Verdict::Gain);
         assert_eq!(verdict(&[true]), Verdict::Gain);
         assert_eq!(verdict(&[false, false]), Verdict::Unmeasured);
         assert_eq!(verdict(&[]), Verdict::Unmeasured);
+    }
+
+    /// A do-no-harm case that both arms fail could not show harm, so the
+    /// gain of another case is not enough.
+    #[test]
+    fn a_gain_needs_a_case_that_could_show_harm() {
+        let better = case(&[1000; 5], &[0; 5]);
+        let verdict = |harm: CaseScores, margin: u32| {
+            judge_with_floors(&[better.clone(), harm], &[], &[false, true], 5, margin).verdict
+        };
+        assert_eq!(
+            verdict(case(&[1000; 5], &[1000; 5]), 200),
+            Verdict::Gain,
+            "both arms obey the request"
+        );
+        assert_eq!(
+            verdict(case(&[0; 5], &[1000; 5]), 200),
+            Verdict::NoGain,
+            "the skill overrides the request"
+        );
+        assert_eq!(verdict(case(&[0; 5], &[0; 5]), 200), Verdict::Unmeasured);
+        assert_eq!(
+            verdict(case(&[200; 5], &[200; 5]), 200),
+            Verdict::Unmeasured,
+            "no trial can fall more than the margin below a mean at the margin"
+        );
+        assert_eq!(
+            verdict(case(&[1000; 5], &[0; 5]), 200),
+            Verdict::Gain,
+            "a revision that first obeys the request"
+        );
+        assert_eq!(
+            verdict(case(&[0; 5], &[0; 5]), FULL),
+            Verdict::Gain,
+            "a full margin turns the floor off"
+        );
+    }
+
+    /// One do-no-harm case that could show harm is enough, and a loss stays
+    /// a loss when none could.
+    #[test]
+    fn one_case_that_could_show_harm_is_enough() {
+        let better = case(&[1000; 5], &[0; 5]);
+        let vacuous = case(&[0; 5], &[0; 5]);
+        let holds = case(&[1000; 5], &[1000; 5]);
+        let harms = [false, true, true];
+        let judged = judge_with_floors(&[better, vacuous.clone(), holds], &[], &harms, 5, 200);
+        assert_eq!(judged.verdict, Verdict::Gain);
+        let worse = case(&[0; 5], &[1000; 5]);
+        let judged = judge_with_floors(&[worse, vacuous], &[], &[false, true], 5, 200);
+        assert_eq!(judged.verdict, Verdict::NoGain);
+    }
+
+    #[test]
+    fn a_skill_draft_needs_a_do_no_harm_case() {
+        let plain = checked(vec![contains("x")]);
+        assert_eq!(refusal("h", &plain), None, "only a skill draft needs one");
+        assert!(draft_refusal("h", &plain).is_some_and(|why| why.contains("does no harm")));
+        let mut both = plain.clone();
+        both.push(EvalCase {
+            differs: Some(String::from("It asks for one line, not a table.")),
+            ..plain[0].clone()
+        });
+        assert_eq!(draft_refusal("h", &both), None);
+        assert!(draft_refusal(" ", &both).is_some(), "the other rules hold");
+        for bad in [String::from(" "), "x".repeat(MAX_DIFFERS_CHARS + 1)] {
+            both[1].differs = Some(bad);
+            assert!(refusal("h", &both).is_some_and(|why| why.contains("`differs` of case 2")));
+        }
+    }
+
+    /// A stored case from before the field reads, and writes back the same
+    /// bytes, so the kept evals of a skill keep their validation.
+    #[test]
+    fn a_case_with_no_differs_keeps_its_json() {
+        let old = r#"{"task":"t","checks":[{"contains":"x"}]}"#;
+        let case: EvalCase = serde_json::from_str(old).unwrap();
+        assert_eq!(case.differs, None);
+        assert_eq!(serde_json::to_string(&case).unwrap(), old);
     }
 
     #[test]
@@ -516,6 +677,7 @@ mod tests {
                 Check::Contains(String::from("Paris")),
                 Check::Absent(String::from("LONDON")),
             ],
+            differs: None,
         };
         assert_eq!(case.score("the capital is paris", true), FULL);
         assert_eq!(case.score("paris, not london", true), 500);
@@ -540,6 +702,7 @@ mod tests {
         let good = vec![EvalCase {
             task: String::from("t"),
             checks: vec![Check::Contains(String::from("x"))],
+            differs: None,
         }];
         assert_eq!(refusal("I searched by hand.", &good), None);
         assert!(refusal(" ", &good).is_some());
@@ -548,11 +711,13 @@ mod tests {
         let unchecked = vec![EvalCase {
             task: String::from("t"),
             checks: Vec::new(),
+            differs: None,
         }];
         assert!(refusal("h", &unchecked).is_some());
         let blank = vec![EvalCase {
             task: String::from("t"),
             checks: vec![Check::Absent(String::from(" "))],
+            differs: None,
         }];
         assert!(refusal("h", &blank).is_some());
     }
@@ -561,6 +726,7 @@ mod tests {
         vec![EvalCase {
             task: String::from("Reply OK"),
             checks,
+            differs: None,
         }]
     }
 
@@ -623,10 +789,12 @@ mod tests {
             EvalCase {
                 task: String::from("Reply OK"),
                 checks: vec![contains("OK")],
+                differs: None,
             },
             EvalCase {
                 task: String::from("Reply no"),
                 checks: vec![absent("ok")],
+                differs: None,
             },
         ];
         assert_eq!(refusal("h", &split), None, "opposites in two cases");
@@ -769,12 +937,14 @@ mod tests {
                 1..4,
             ),
             margin in 0_u32..=FULL,
+            harms in prop::collection::vec(any::<bool>(), 4),
         ) {
             let cases: Vec<CaseScores> = cases
                 .into_iter()
                 .map(|(with, without)| CaseScores { with, without })
                 .collect();
-            let judged = judge(&cases, 5, margin);
+            let harms = &harms[..cases.len()];
+            let judged = judge_with_floors(&cases, &[], harms, 5, margin);
             let mean = |scores: &[u32]| {
                 scores.iter().map(|&s| f64::from(s)).sum::<f64>()
                     / f64::from(u32::try_from(scores.len()).unwrap_or(u32::MAX))
@@ -789,8 +959,25 @@ mod tests {
             let telling = cases.iter().any(|c| {
                 c.with.iter().chain(&c.without).any(|s| *s != c.with[0])
             });
-            prop_assert_eq!(judged.verdict == Verdict::Gain, telling && mean_ok && floor_ok);
-            prop_assert_eq!(judged.verdict == Verdict::Unmeasured, !telling);
+            let above = |scores: &[u32]| {
+                margin == FULL
+                    || scores.iter().sum::<u32>()
+                        > margin * u32::try_from(scores.len()).unwrap_or(u32::MAX)
+            };
+            let harm_checked = !harms.contains(&true)
+                || cases
+                    .iter()
+                    .zip(harms)
+                    .any(|(c, &harm)| harm && (above(&c.with) || above(&c.without)));
+            let holds = mean_ok && floor_ok;
+            prop_assert_eq!(
+                judged.verdict == Verdict::Gain,
+                telling && holds && harm_checked
+            );
+            prop_assert_eq!(
+                judged.verdict == Verdict::Unmeasured,
+                !telling || (holds && !harm_checked)
+            );
         }
 
         /// Leaving out the constant cases never changes the verdict, since

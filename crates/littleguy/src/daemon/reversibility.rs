@@ -66,23 +66,59 @@ fn demoted_tools(state: &AgentState) -> Vec<DemotedTool> {
         .collect()
 }
 
-/// The names of the tools of `tools` that only read.
-pub(super) fn read_tools(tools: &[std::sync::Arc<dyn Tool>]) -> BTreeSet<String> {
+/// The names of the tools of `tools` whose `(internal, irreversible)` cell
+/// `config` waives.
+///
+/// - Under `enforce`, each tool that only reads.
+/// - Under `shadow`, also each tool that [`enforce_lifts`]. The engine
+///   keeps the class clamp in a shadow run, because such a run holds no
+///   undo token. So without the waiver it counts a stop that `enforce`
+///   would not make.
+/// - Under `off`, none.
+pub(super) fn waived_tools(
+    config: &Config,
+    tools: &[std::sync::Arc<dyn Tool>],
+) -> BTreeSet<String> {
+    let waives: fn(&dyn Tool) -> bool = match mode_of(config) {
+        ReversibilityMode::Off => return BTreeSet::new(),
+        ReversibilityMode::Shadow => |tool| reads(tool) || enforce_lifts(tool),
+        ReversibilityMode::Enforce => reads,
+    };
     tools
         .iter()
-        .filter(|tool| tool.effect() == ToolEffect::ReadOnly)
+        .filter(|tool| waives(tool.as_ref()))
         .map(|tool| tool.name().to_owned())
         .collect()
 }
 
-/// The waivers of the tools `reads`, for each kind of run.
+/// Whether `tool` only reads.
+fn reads(tool: &dyn Tool) -> bool {
+    tool.effect() == ToolEffect::ReadOnly
+}
+
+/// Whether `enforce` runs each call of `tool` with no ask of its table,
+/// because the tool takes back its own write.
+///
+/// The table allows an `Internal` call below irreversible in each kind of
+/// run. A `Write` that leaves a residue, such as a mail draft, still asks
+/// when no person watches, so it gets no waiver.
+fn enforce_lifts(tool: &dyn Tool) -> bool {
+    tool.effect() == ToolEffect::Internal
+        && tool.compensates()
+        && matches!(
+            tool.reversibility(),
+            Reversibility::Clean | Reversibility::Residue
+        )
+}
+
+/// The waivers of the tools of [`waived_tools`], for each kind of run.
 ///
 /// The engine cannot verify the class of a tool of `lg`, so a read counts
 /// as `(internal, irreversible)`, and the table asks for that cell. A read
 /// changes nothing, so the owner of the config waives the cell of each
 /// one. A waiver never lowers the ask of a point of no return.
-pub(super) fn read_waivers(reads: BTreeSet<String>) -> Vec<Waiver> {
-    reads
+pub(super) fn waivers(waived: BTreeSet<String>) -> Vec<Waiver> {
+    waived
         .into_iter()
         .map(|tool| Waiver::Native {
             tool,

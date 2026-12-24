@@ -95,6 +95,7 @@ mod jobs;
 mod masking;
 mod memory;
 mod memory_health;
+mod message_cap;
 #[cfg(feature = "skills")]
 mod metaskill;
 #[cfg(feature = "aletheia")]
@@ -194,6 +195,7 @@ mod watched;
 mod web;
 mod window;
 mod window_cap;
+mod workspace_blobs;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -2755,7 +2757,10 @@ async fn start_owner(
         socket,
     } = owner;
     // The house keys open first: each secret below reads through them.
-    let keys = Arc::new(house_keys::HouseKeys::load(&db, house_keys::process_env())?);
+    let keys = Arc::new(house_keys::HouseKeys::open(
+        &db,
+        &house_keys::process_env(),
+    )?);
     let secret = |var: &str| keys.get(var);
     let model = build_model(args, &db, secret)?;
     let links = links(

@@ -2,7 +2,7 @@
 //! morning brief waits each day before the owner writes, and the time
 //! that would have it ready just before them.
 //!
-//! The `[brief]` schedule says when the brief lands. The history says
+//! The tick log says when each brief ran. The history says
 //! when the owner first wrote each morning. This kernel puts the two side
 //! by side for each local day of a window: the minute of the brief, the
 //! minute of the first turn of the owner after the start of the day, and
@@ -111,8 +111,11 @@ pub fn median(values: &[u32]) -> Option<u32> {
 pub struct Day {
     /// The local date, such as `2026-12-14`.
     pub date: String,
-    /// The minute of the day of the first brief slot.
+    /// The minute of the day of the first brief that ran.
     pub brief: u32,
+    /// Whether the brief ran at another time than the first slot that the
+    /// schedule has on that date now.
+    pub moved: bool,
     /// The minute of the day of each turn of the owner on that date.
     pub turns: Vec<u32>,
 }
@@ -124,6 +127,10 @@ pub struct Morning {
     pub date: String,
     /// The minute of the day of the brief.
     pub brief: u32,
+    /// Whether the brief ran at another time than the schedule has now. It
+    /// says nothing about the schedule of today.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     /// The minute of the day of the first turn, when the owner wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<u32>,
@@ -154,10 +161,11 @@ pub struct BriefWait {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub median_wait: Option<u32>,
     /// The median minute of the first turn, over the mornings with a
-    /// turn.
+    /// turn and a brief on the schedule of today.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub median_first: Option<u32>,
-    /// The median minute of the brief.
+    /// The median minute of the brief, over the mornings with a brief on
+    /// the schedule of today.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub median_brief: Option<u32>,
 }
@@ -168,6 +176,23 @@ impl BriefWait {
     pub const fn written(&self) -> u64 {
         self.after.saturating_add(self.before)
     }
+
+    /// The mornings with a turn and a brief on the schedule of today. Only
+    /// they tell how that schedule fits the owner.
+    #[must_use]
+    pub fn timed(&self) -> u64 {
+        count(
+            self.mornings
+                .iter()
+                .filter(|morning| !morning.moved && morning.first.is_some())
+                .count(),
+        )
+    }
+}
+
+/// `n` as the wire counts it.
+fn count(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// The mornings of `days`, in any order.
@@ -178,19 +203,17 @@ pub fn tally(days: &[Day]) -> BriefWait {
         .map(|day| Morning {
             date: day.date.clone(),
             brief: day.brief,
+            moved: day.moved,
             first: first_turn(day.brief, &day.turns),
         })
         .collect();
     mornings.sort_by(|a, b| b.date.cmp(&a.date));
     let waits: Vec<u32> = mornings.iter().filter_map(Morning::waited).collect();
-    let firsts: Vec<u32> = mornings
-        .iter()
-        .filter_map(|morning| morning.first)
-        .collect();
-    let briefs: Vec<u32> = mornings.iter().map(|morning| morning.brief).collect();
-    let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let on_time = || mornings.iter().filter(|morning| !morning.moved);
+    let firsts: Vec<u32> = on_time().filter_map(|morning| morning.first).collect();
+    let briefs: Vec<u32> = on_time().map(|morning| morning.brief).collect();
     let after = count(waits.len());
-    let written = count(firsts.len());
+    let written = count(mornings.iter().filter(|m| m.first.is_some()).count());
     BriefWait {
         after,
         before: written.saturating_sub(after),
@@ -254,9 +277,9 @@ pub fn span(minutes: u32) -> String {
 pub enum Advice {
     /// `lg.toml` has no `[brief]`.
     NoBrief,
-    /// Too few mornings with a turn to tell a time.
+    /// Too few mornings with a turn on the schedule of today to tell a time.
     Few {
-        /// The mornings with a turn.
+        /// The mornings with a turn on the schedule of today.
         written: u64,
     },
     /// The brief lands close enough before the owner.
@@ -285,15 +308,12 @@ pub fn advice(wait: &BriefWait, brief: Option<&Brief>) -> Advice {
     let Some(brief) = brief else {
         return Advice::NoBrief;
     };
+    let written = wait.timed();
     let (Some(first), Some(now)) = (wait.median_first, wait.median_brief) else {
-        return Advice::Few {
-            written: wait.written(),
-        };
+        return Advice::Few { written };
     };
-    if wait.written() < MIN_MORNINGS {
-        return Advice::Few {
-            written: wait.written(),
-        };
+    if written < MIN_MORNINGS {
+        return Advice::Few { written };
     }
     let at = slot_before(first);
     if at.abs_diff(now) < MIN_SHIFT_MINUTES {
@@ -316,7 +336,7 @@ impl Advice {
                 "lg.toml has no [brief], so no brief waits. Add one to get a morning brief.",
             ),
             Self::Few { written } => format!(
-                "{written} mornings with a turn are too few to time the brief. \
+                "{written} mornings with a turn on this schedule are too few to time the brief. \
                  {MIN_MORNINGS} mornings or more tell it."
             ),
             Self::Fits { first, .. } => format!(
@@ -383,6 +403,7 @@ mod tests {
         Day {
             date: String::from(date),
             brief,
+            moved: false,
             turns: turns.to_vec(),
         }
     }
@@ -525,11 +546,45 @@ mod tests {
         );
         let few = advice(&tally(&days[..4]), Some(&brief("30 7 * * *")));
         assert_eq!(few, Advice::Few { written: 4 });
-        assert!(few.text().starts_with("4 mornings with a turn are too few"));
+        assert!(
+            few.text()
+                .starts_with("4 mornings with a turn on this schedule are too few")
+        );
         assert_eq!(advice(&tally(&[]), None), Advice::NoBrief);
         assert_eq!(
             advice(&tally(&[]), Some(&brief("30 7 * * *"))),
             Advice::Few { written: 0 }
+        );
+    }
+
+    #[test]
+    fn a_moved_brief_keeps_its_old_waits_and_tells_nothing_of_the_new_time() {
+        // Six mornings at 07:30, then the owner moved the brief to 08:55.
+        let mut days: Vec<Day> = (1..=6)
+            .map(|n| Day {
+                moved: true,
+                ..day(&format!("2026-12-0{n}"), BRIEF, &[9 * 60 + 10])
+            })
+            .collect();
+        let new = brief("55 8 * * *");
+        let wait = tally(&days);
+        assert_eq!((wait.after, wait.median_wait), (6, Some(100)));
+        assert_eq!((wait.median_first, wait.median_brief), (None, None));
+        assert_eq!(advice(&wait, Some(&new)), Advice::Few { written: 0 });
+        // Four mornings on the new schedule are still too few. The fifth
+        // tells, and the old mornings do not count.
+        days.extend((10..=13).map(|n| day(&format!("2026-12-{n}"), 535, &[550])));
+        assert_eq!(
+            advice(&tally(&days), Some(&new)),
+            Advice::Few { written: 4 }
+        );
+        days.push(day("2026-12-14", 535, &[550]));
+        assert_eq!(
+            advice(&tally(&days), Some(&new)),
+            Advice::Fits {
+                first: 550,
+                at: 535
+            }
         );
     }
 

@@ -78,9 +78,9 @@ fn brief_wait_body(days: u32, partial: bool, brief: Option<&Brief>, wait: &Brief
                     h1 { "Brief wait" }
                     @if let Some(brief) = brief {
                         p {
-                            "How long the brief at " code { (brief.schedule) } " in " (brief.zone)
-                            " waited before you first wrote, on each morning of the last "
-                            (days) " days."
+                            "How long the brief waited before you first wrote, on each morning of the last "
+                            (days) " days when it ran. It runs at " code { (brief.schedule) }
+                            " in " (brief.zone) " now."
                         }
                     }
                 }
@@ -94,7 +94,7 @@ fn brief_wait_body(days: u32, partial: bool, brief: Option<&Brief>, wait: &Brief
             }
             @if partial {
                 p.muted #partial {
-                    "The runtime keeps the runs of [runs] keep_days only, so older turns may be gone."
+                    "Old runs or old briefs are gone, so mornings of the window may miss turns or be missing."
                 }
             }
             @if brief.is_some() {
@@ -119,7 +119,12 @@ fn brief_wait_body(days: u32, partial: bool, brief: Option<&Brief>, wait: &Brief
                             @for morning in &wait.mornings {
                                 tr data-early=[(morning.first.is_some() && morning.waited().is_none()).then_some("true")] {
                                     th scope="row" { (morning.date) }
-                                    td { (clock(morning.brief)) }
+                                    td {
+                                        (clock(morning.brief))
+                                        @if morning.moved {
+                                            " " span.muted { "(not the slot of today)" }
+                                        }
+                                    }
                                     td { (morning.first.map_or_else(|| String::from("-"), clock)) }
                                     td { (waited(morning)) }
                                 }
@@ -158,12 +163,14 @@ mod tests {
             .map(|n| Day {
                 date: format!("2026-12-0{n}"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             })
             .collect();
         days.push(Day {
             date: String::from("2026-12-08"),
-            brief: 450,
+            brief: 435,
+            moved: true,
             turns: vec![400],
         });
         let html = brief_wait_body(28, true, Some(&brief()), &tally(&days)).into_string();
@@ -175,6 +182,7 @@ mod tests {
         assert_eq!(html.matches("data-early=\"true\"").count(), 1);
         assert!(html.contains("<td>1h 40m</td>"));
         assert!(html.contains("you wrote first"));
+        assert_eq!(html.matches("(not the slot of today)").count(), 1);
         assert!(html.contains("id=\"partial\""));
         assert!(html.contains("The median wait is 1h 40m."));
         assert!(html.contains("schedule = &quot;55 8 * * 1-5&quot;"));

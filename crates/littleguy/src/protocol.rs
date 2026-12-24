@@ -2673,7 +2673,8 @@ pub enum Response {
         now_ms: i64,
         /// The days of the window.
         days: u32,
-        /// Whether a purge took turns of the window.
+        /// Whether a purge took turns of the window, or the tick log
+        /// trimmed briefs of it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         partial: bool,
         /// The brief, when `lg.toml` has one.
@@ -4008,12 +4009,14 @@ mod tests {
             wait: littleguy_core::brief_wait::tally(&[littleguy_core::brief_wait::Day {
                 date: String::from("2026-12-14"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             }]),
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("partial"), "a whole window leaves it out");
         assert!(!line.contains("\"brief\":{"), "no brief leaves it out");
+        assert!(!line.contains("moved"), "a brief on its slot leaves it out");
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

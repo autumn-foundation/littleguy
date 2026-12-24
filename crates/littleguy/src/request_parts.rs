@@ -35,13 +35,6 @@ pub const fn with_parts(
 }
 
 /// `request` with `messages` in place of its own.
-#[cfg(any(
-    feature = "masking",
-    feature = "op-plan",
-    feature = "skill-catalog",
-    feature = "skills",
-    feature = "steady-window"
-))]
 #[must_use]
 pub fn with_messages(request: &ChatRequest, messages: Vec<ChatMessage>) -> ChatRequest {
     with_parts(request, messages, request.tools.clone())

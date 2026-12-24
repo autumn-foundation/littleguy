@@ -783,7 +783,7 @@ impl From<rusqlite::Error> for StoreError {
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The
 /// version of each moved note starts again at 0.
-const TABLES: [&str; 42] = [
+const TABLES: [&str; 43] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",

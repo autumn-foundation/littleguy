@@ -139,6 +139,21 @@ impl Reads {
         })
     }
 
+    /// Why the memory is off although the config turns it on. `None` when it
+    /// works, when the config turns it off, and before the first view.
+    #[cfg(feature = "aletheia")]
+    pub fn memory_down(&self) -> Option<String> {
+        let now = self.now.read().unwrap_or_else(PoisonError::into_inner);
+        now.as_ref()?.memory_down.clone()
+    }
+
+    /// A build without the store has no memory that fails to open.
+    #[cfg(not(feature = "aletheia"))]
+    pub const fn memory_down(&self) -> Option<String> {
+        let _ = self;
+        None
+    }
+
     /// The answer to `request` from `uid`, when it is a read that needs no
     /// loop. `None` sends it through the loop.
     pub async fn answer(&self, uid: u32, request: &Request) -> Option<Response> {
@@ -732,6 +747,10 @@ impl View {
             limit: *limit,
             as_of: as_of.as_deref(),
         };
+        // A store that did not open is not off: the config asks for it.
+        if let Some(why) = &self.memory_down {
+            return crate::memory_health::down_answer(why);
+        }
         crate::recall::answer(self.recaller.as_ref(), &ask).await
     }
 

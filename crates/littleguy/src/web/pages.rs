@@ -46,6 +46,16 @@ mod shelf;
 mod sources;
 mod sql;
 mod unread;
+#[cfg(any(
+    feature = "ahead",
+    feature = "brief-wait",
+    feature = "diary",
+    feature = "lately",
+    feature = "rhythm",
+    feature = "shelf",
+    feature = "sources",
+))]
+mod window;
 use crate::client::render;
 use crate::protocol::{
     ApprovalEntry, ConnectionEntry, OverlayEntry, PairEntry, PastTurn, PatchEntry, Request,
@@ -367,6 +377,24 @@ fn bar(csrf: &str, current: &str, count: u64) -> Markup {
     }
 }
 
+/// The alert that the memory is off although the config turns it on (ADR
+/// `a-memory-that-does-not-open`). It shows nothing when the memory works.
+/// Without it, the owner chats with an assistant that forgets, and only the
+/// log says so (issue #493).
+fn memory_alert(web: &Owner) -> Markup {
+    let down = web.handle.memory_down();
+    html! {
+        @if let Some(why) = down {
+            div #memory-down.alert role="alert" {
+                strong { "The memory is off." }
+                " It did not open at the start, so the assistant remembers nothing new. \
+                 Fix the cause, then start lg again."
+                p.error { (why) }
+            }
+        }
+    }
+}
+
 /// One turn of the thread. The assistant writes markdown, so its turn
 /// renders as markdown, and raw HTML in it shows as text. A person's turn
 /// shows as it was typed.
@@ -439,6 +467,7 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
     let pending = pending(&web).await;
     let body = html! {
         (bar(csrf.token(), "/", count))
+        (memory_alert(&web))
         main.chat {
             // The thread holds no control, so only Chromium lets the
             // keyboard scroll it without a tab stop. The name says what
@@ -678,6 +707,7 @@ async fn manage(State(state): State<AppState>, session: Session, csrf: CsrfToken
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/manage", count))
+        (memory_alert(&web))
         main.manage {
             (approvals)
             (pairs)
@@ -895,6 +925,7 @@ async fn workspace(
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/workspace", count))
+        (memory_alert(&web))
         main.workspace {
             (tabs(tab, &counts, false))
             (view)
@@ -985,6 +1016,7 @@ async fn history(
     if let Some(found) = found_past(&web, words.as_deref()).await {
         let body = html! {
             (bar(csrf.token(), "/history", count))
+            (memory_alert(&web))
             main.history { (found) }
         };
         return page(&unread::titled("History", count), Some(csrf.token()), &body).into_response();
@@ -992,6 +1024,7 @@ async fn history(
     let listing = ask(&web, Request::Conversations).await;
     let body = html! {
         (bar(csrf.token(), "/history", count))
+        (memory_alert(&web))
         main.history {
             (find_box(None))
             @match &listing {
@@ -1086,6 +1119,7 @@ async fn past(
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/history", count))
+        (memory_alert(&web))
         main.chat.past {
             p.note.past-head {
                 a href="/history" { "← All conversations" }

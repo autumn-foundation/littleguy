@@ -54,6 +54,7 @@ pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
 pub mod permissions;
+pub mod plural;
 pub mod project_sprite;
 pub mod projection;
 pub mod prompt_gate;
@@ -94,6 +95,7 @@ pub mod trace_context;
 pub mod undo_reach;
 pub mod unread;
 pub mod vet_verdict;
+pub mod window_start;
 pub mod word_cut;
 
 pub use config::{

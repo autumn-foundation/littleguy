@@ -57,7 +57,8 @@ No upkeep of the memory blocks a read or a write.
   embedder also cuts each text to 8,000 characters and quotes the reason
   of the provider in its error.
 - **`lg serve` runs the fill beside the loop**, at the start and then
-  every five minutes. A failed pass only logs.
+  every five minutes. A failed pass only logs. `lg run` runs one pass
+  (ADR `one-task-from-the-command-line`).
 - **The health reports the fill** (`embedding` in `memory_health`):
   whether a pass runs, how many nodes waited, how many it filled, how
   many it skipped, and the last error. `lg memory` prints it.

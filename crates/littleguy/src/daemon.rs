@@ -167,7 +167,10 @@ fn skilled(model: Arc<dyn AgentModel>, _config: &Config) -> Arc<dyn AgentModel> 
 /// prompt, so a refine overlay cannot drop it (ADR 0066). The steady head
 /// and the lens sit inside the mask and the recap, so the mask reads the
 /// whole window and both see the real tool names (ADRs
-/// `the-window-moves-in-halves` and `tools-behind-a-catalog`). The skill
+/// `the-window-moves-in-halves` and `tools-behind-a-catalog`). The cap of
+/// the window sits between the mask and the steady head, so a smaller
+/// window binds the next call (ADR
+/// `a-smaller-window-binds-the-next-call`). The skill
 /// lens sits outside them all, so each wrapper and the provider see the
 /// same system prompt for each set of skills that are not core (ADR
 /// `skills-behind-a-catalog`).
@@ -188,15 +191,20 @@ fn stacked(
     skilled(
         recapped(
             masked(
-                steady(
-                    // The task skill filter reads the real tool names, so
-                    // it sits outside the lens that turns a catalog call
-                    // into `execute_tool`.
-                    task_skilled(lensed(
-                        ruled(crate::owner_profile::wrap(provider, &config.user)),
-                        tools,
-                    )),
-                    config,
+                // The cap sits outside the steady head, so that wrapper reads
+                // the window as the engine trims it.
+                crate::window_cap::wrap(
+                    steady(
+                        // The task skill filter reads the real tool names, so
+                        // it sits outside the lens that turns a catalog call
+                        // into `execute_tool`.
+                        task_skilled(lensed(
+                            ruled(crate::owner_profile::wrap(provider, &config.user)),
+                            tools,
+                        )),
+                        config,
+                    ),
+                    config.window,
                 ),
                 config,
                 cap,
@@ -1467,6 +1475,9 @@ pub struct Daemon {
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
+    /// The memory upkeep of `lg run`, which stops with the daemon.
+    #[cfg(feature = "aletheia")]
+    catch_up: Option<one_shot::CatchUp>,
     /// The commit count of the runtime database (ADR
     /// `a-quiet-tick-replays-nothing`).
     commits: littleguy_stores::runtime_state::Commits,
@@ -1747,6 +1758,8 @@ impl Daemon {
             disk: None,
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
+            #[cfg(feature = "aletheia")]
+            catch_up: None,
             commits,
             quiet: None,
             listed: None,
@@ -4464,6 +4477,13 @@ impl Handle {
         self
     }
 
+    /// Why the memory is off although the config turns it on, for the alert
+    /// of the pages (ADR `a-memory-that-does-not-open`).
+    #[must_use]
+    pub fn memory_down(&self) -> Option<String> {
+        self.reads.as_ref()?.memory_down()
+    }
+
     /// Streams chats with the readers of `live`.
     #[must_use]
     pub fn with_live(mut self, live: Arc<live::Live>) -> Self {
@@ -6307,6 +6327,16 @@ mod tests {
         let Response::Error { message } = daemon.handle_request(UID, Request::MemoryHealth).await
         else {
             panic!("the health says why the memory is off");
+        };
+        assert!(message.contains("a temporal rule was violated"));
+        let recall = Request::Recall {
+            query: "tea".into(),
+            what: None,
+            limit: None,
+            as_of: None,
+        };
+        let Response::Error { message } = daemon.handle_request(UID, recall).await else {
+            panic!("a recall says why the memory is off");
         };
         assert!(message.contains("a temporal rule was violated"));
         // No write went to memory.db in place of the store.
@@ -12906,4 +12936,5 @@ mod tests {
     mod ticks;
     #[cfg(all(feature = "reversibility", feature = "notes"))]
     mod undo;
+    mod window;
 }

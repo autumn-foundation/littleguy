@@ -784,7 +784,7 @@ impl From<rusqlite::Error> for StoreError {
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The
 /// version of each moved note starts again at 0.
-const TABLES: [&str; 43] = [
+const TABLES: &[&str] = &[
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -956,12 +956,12 @@ impl SqliteStores {
     /// the copy fails.
     pub fn import(&self, old: &Path) -> Result<bool, StoreError> {
         // A store with rows takes nothing, so it does not open `old`.
-        if !self.connected(|conn| tables_empty(conn, &TABLES))? {
+        if !self.connected(|conn| tables_empty(conn, TABLES))? {
             return Ok(false);
         }
         // The open brings an older file up to the current schema.
         drop(Self::open(old)?);
-        self.connected(|conn| import_tables(conn, old, &TABLES))
+        self.connected(|conn| import_tables(conn, old, TABLES))
     }
 
     /// Whether these stores hold each row of the stores in the file at
@@ -975,7 +975,7 @@ impl SqliteStores {
     pub fn holds(&self, old: &Path) -> Result<bool, StoreError> {
         // The open brings an older file up to the current schema.
         drop(Self::open(old)?);
-        self.connected(|conn| holds_rows(conn, old, &TABLES))
+        self.connected(|conn| holds_rows(conn, old, TABLES))
     }
 
     /// The memory rows of the file: the blocks, the edit keys, the episode

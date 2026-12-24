@@ -2083,6 +2083,7 @@ mod tests {
         let (text, _) = render(&Response::Reloaded {
             applied: Vec::new(),
             restart: vec![String::from("ui")],
+            notes: Vec::new(),
         });
         assert!(!text.contains("applied:"), "{text}");
     }

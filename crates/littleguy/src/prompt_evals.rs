@@ -824,6 +824,7 @@ impl Step<'_> {
             task_skill: false,
             shelf: false,
             mcp_meta: None,
+            target: None,
         };
         let result = self.trials.run(spec).await;
         if result.stale {

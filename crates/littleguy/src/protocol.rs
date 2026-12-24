@@ -1000,6 +1000,11 @@ pub struct TrialEntry {
     pub tokens: Option<u64>,
     /// How long it took, in milliseconds.
     pub ms: u64,
+    /// Whether it loaded the measured skill: `not_seen`, `requested` or
+    /// `succeeded`. Absent when nobody knows. No verdict reads it (ADR
+    /// `a-trial-says-whether-it-loaded-the-skill`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_load: Option<String>,
 }
 
 /// The trials of one eval case.

@@ -514,3 +514,26 @@ async fn a_camel_message_behind_a_decision_keeps_its_goal() {
         stop(daemon).await;
     }
 }
+
+/// The model fails before any tool call, so the op waits for its next try
+/// with no run that lg knows. The later call still has the goal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_retry_keeps_the_goal_of_its_message() {
+    for mut home in Home::each().await {
+        home.config.heartbeat = None;
+        let clock = noon();
+        let model = Arc::new(MemoryModel::default());
+        model.fails.store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut daemon = home.open_on(&clock, model).await;
+        home.connect(daemon.connections.as_ref().unwrap()).await;
+        daemon.handle_request(UID, request("c-1", GET)).await;
+        assert_eq!(home.sent("GET"), 0, "the model call failed");
+        // The ticker drives the next try.
+        clock.set("2026-11-14T12:01:00Z");
+        daemon.tick().await.unwrap();
+        let logged = home.purposes(daemon.connections.as_ref()).await;
+        let goals: Vec<_> = logged.iter().map(|(goal, _)| goal.as_str()).collect();
+        assert_eq!(goals, [GET]);
+        stop(daemon).await;
+    }
+}

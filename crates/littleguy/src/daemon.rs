@@ -2110,6 +2110,7 @@ impl Daemon {
     #[cfg(feature = "camel")]
     async fn camel(&mut self, apply: crate::camel::Apply) {
         let applied = apply.batch.apply(&mut self.rt);
+        let senders = crate::camel::taken(&applied, apply.senders);
         // The writes are durable now, so the camel task may ack them.
         let _ = apply.reply.send(applied);
         // Camel text comes from outside (ADR 0054). The drive below runs
@@ -2120,15 +2121,27 @@ impl Daemon {
             tracing::warn!(error = %format!("{error:#}"), "reading the marks failed");
         }
         self.kit.untrusted.see();
-        self.kit.presence.goals.expect_batch(apply.senders);
-        if let Err(error) = self.tick().await {
+        let id = self.routing.assistant().clone();
+        let before = match self.op_state(&id).await {
+            Ok(before) => before,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "reading the assistant failed");
+                None
+            }
+        };
+        // As in `attend`, no run takes a message that a paused assistant
+        // holds.
+        if before
+            .as_ref()
+            .is_none_or(|state| state.status == autumn_harvest_agent::AgentStatus::Open)
+        {
+            self.kit.presence.goals.expect_batch(senders);
+        }
+        let ticked = self.tick().await;
+        self.settle_goals(&id, before.as_ref()).await;
+        if let Err(error) = ticked {
             tracing::warn!(error = %format!("{error:#}"), "driving after a camel batch failed");
             return;
-        }
-        // Behind a run that waits for a decision, the ops of the batch run
-        // after the decision. They keep their goal until then.
-        if self.waiting.is_none() {
-            self.kit.presence.goals.end_batch();
         }
         match sqlite::state(&self.rt, self.routing.assistant()).await {
             Ok(Some(state)) => tracing::debug!(
@@ -2578,7 +2591,9 @@ impl Daemon {
     /// the op and runs it later, in a run that nobody can know now. So
     /// with `paused`, no run takes the goal.
     fn attend(&self, attendance: crate::ticks::Attendance, ask: String, paused: bool) {
-        if !paused {
+        if paused {
+            self.kit.presence.goals.end();
+        } else {
             let run = match &attendance {
                 crate::ticks::Attendance::First => None,
                 crate::ticks::Attendance::Run(run) => Some(run.clone()),
@@ -2592,6 +2607,31 @@ impl Daemon {
         match attendance {
             crate::ticks::Attendance::First => attended.first(true),
             crate::ticks::Attendance::Run(run) => attended.name(&run),
+        }
+    }
+
+    /// Settles the goals of the ops that this drive ran, on the assistant
+    /// `id` with the state `before` the drive (ADR
+    /// `a-provider-call-says-why`).
+    async fn settle_goals(
+        &mut self,
+        id: &AgentId,
+        before: Option<&autumn_harvest_agent::AgentState>,
+    ) {
+        let goals = Arc::clone(&self.kit.presence.goals);
+        match self.op_state(id).await {
+            Ok(Some(state)) => {
+                let ran = before
+                    .filter(|before| before.incarnation == state.incarnation)
+                    .map_or(0, |before| before.segments);
+                let ended = state.segments.saturating_sub(ran);
+                goals.settle(&state.incarnation, state.segments, ended);
+            }
+            Ok(None) => goals.end(),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "the run of an op is not known");
+                goals.end();
+            }
         }
     }
 
@@ -2806,7 +2846,7 @@ impl Daemon {
         };
         // The first mode ends with the op, also when the op failed.
         self.kit.presence.attended.first(false);
-        self.kit.presence.goals.end_first();
+        self.settle_goals(&id, before.as_ref()).await;
         let (mark, run) = run?;
         self.op_words = Some(inbound.text.clone());
         let Some(run) = run else {

@@ -50,11 +50,11 @@ fn a_tick_never_takes_the_ask() {
 fn the_first_mode_ends_with_its_op() {
     let goals = Goals::default();
     goals.expect(None, String::from("find tea"));
-    goals.end_first();
+    goals.end();
     goals.note("1:s0", false);
     assert_eq!(goals.of("1:s0").unwrap(), UNKNOWN);
     goals.expect(Some(String::from("1:s1")), String::from("find milk"));
-    goals.end_first();
+    goals.end();
     goals.note("1:s1", false);
     assert_eq!(goals.of("1:s1").unwrap(), "find milk", "a later try");
 }
@@ -129,28 +129,73 @@ fn a_followup_names_its_wakes() {
     assert_eq!(followup(&[3, 5]), "follow-up on wakes 3, 5");
 }
 
+/// An op whose model call failed waits for its next try.
+#[test]
+fn an_op_that_waits_past_its_drive_keeps_its_goal() {
+    let goals = Goals::default();
+    goals.expect(None, String::from("find tea"));
+    goals.settle("1", 0, 0);
+    // The next message comes before the next try. The state still names
+    // the run of the first op.
+    goals.expect(Some(String::from("1:s0")), String::from("find milk"));
+    goals.settle("1", 0, 0);
+    goals.note("1:s0", false);
+    goals.note("1:s1", false);
+    assert_eq!(goals.of("1:s0").unwrap(), "find tea");
+    assert_eq!(goals.of("1:s1").unwrap(), "find milk");
+    goals.expect(None, String::from("find jam"));
+    goals.settle("1", 3, 1);
+    goals.note("1:s3", false);
+    assert_eq!(goals.of("1:s3").unwrap(), UNKNOWN, "the op ended");
+}
+
+/// The state of a new assistant has no life until its first op ends.
+#[test]
+fn an_op_of_a_new_assistant_keeps_its_goal() {
+    let goals = Goals::default();
+    goals.expect(None, String::from("find tea"));
+    goals.settle("", 0, 0);
+    goals.expect(Some(String::from(":s0")), String::from("find milk"));
+    goals.settle("", 0, 0);
+    goals.note("1:s0", false);
+    goals.note("1:s0:helper", true);
+    assert_eq!(goals.of("1:s0").unwrap(), "find tea");
+    assert_eq!(goals.of("1:s0:helper").unwrap(), "find tea");
+    // The next op ends, so the names get the life. Another life has none.
+    goals.expect(Some(String::from("1:s2")), String::from("find jam"));
+    goals.settle("1", 1, 1);
+    goals.note("2:s1", false);
+    goals.note("1:s1", false);
+    assert_eq!(goals.of("2:s1").unwrap(), UNKNOWN);
+    assert_eq!(goals.of("1:s1").unwrap(), "find milk");
+}
+
 #[cfg(feature = "camel")]
 #[test]
 fn each_run_of_a_camel_batch_names_its_senders() {
     let sender = |id: &str| SenderId::new(id).unwrap();
     let goals = Goals::default();
     goals.expect(Some(String::from("1:s1")), String::from("find tea"));
-    goals.expect_batch(vec![sender("inbox"), sender("inbox")]);
+    goals.expect_batch(vec![sender("mail"), sender("inbox"), sender("inbox")]);
     goals.note("1:s1", false);
     goals.note("1:s2", true);
     goals.note("1:s3", false);
     assert_eq!(goals.of("1:s1").unwrap(), "find tea", "a later try");
     assert_eq!(goals.of("1:s2").unwrap(), TIMER);
-    assert_eq!(goals.of("1:s3").unwrap(), "a message from inbox");
+    let both = "messages from inbox, mail";
+    assert_eq!(goals.of("1:s3").unwrap(), both);
+    // One run ended, one waits after its first call, and one is next.
+    goals.settle("1", 3, 1);
+    goals.expect(Some(String::from("1:s4")), String::from("find milk"));
+    goals.settle("1", 3, 0);
+    for run in ["1:s4", "1:s5", "1:s6"] {
+        goals.note(run, false);
+    }
+    assert_eq!(goals.of("1:s4").unwrap(), both);
+    assert_eq!(goals.of("1:s5").unwrap(), "find milk");
+    assert_eq!(goals.of("1:s6").unwrap(), UNKNOWN);
     goals.expect_batch(vec![sender("mail")]);
-    goals.note("1:s4", false);
-    assert_eq!(goals.of("1:s4").unwrap(), "messages from inbox, mail");
-    goals.end_batch();
-    goals.note("1:s5", false);
-    assert_eq!(goals.of("1:s5").unwrap(), UNKNOWN);
-    goals.expect_batch(vec![sender("mail")]);
-    goals.expect(None, String::from("find milk"));
-    goals.end_first();
-    goals.note("1:s6", false);
-    assert_eq!(goals.of("1:s6").unwrap(), UNKNOWN, "another op ends it");
+    goals.settle("1", 8, 1);
+    goals.note("1:s8", false);
+    assert_eq!(goals.of("1:s8").unwrap(), UNKNOWN, "the batch ended");
 }

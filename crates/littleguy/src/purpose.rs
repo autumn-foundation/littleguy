@@ -36,10 +36,28 @@ struct Expected {
     ask: String,
 }
 
+/// The part of `run_id` after the life of the assistant, such as `:s3`.
+fn segment_of(run_id: &str) -> &str {
+    run_id.find(':').map_or(run_id, |at| &run_id[at..])
+}
+
+/// `run_id` as `named` writes it. A new assistant has no life in its state
+/// until its first op ends. A run that is named before that starts with
+/// `:`, and it matches by its segment.
+fn like<'a>(named: &str, run_id: &'a str) -> &'a str {
+    if named.starts_with(':') {
+        segment_of(run_id)
+    } else {
+        run_id
+    }
+}
+
 #[derive(Debug, Default)]
 struct Known {
-    expected: Option<Expected>,
-    /// The senders of the camel messages that wait for their runs. One
+    /// The runs that wait for their first tool call, the oldest first. At
+    /// most one has no run, and it is the last.
+    expected: VecDeque<Expected>,
+    /// The sender of each camel message whose run is not known yet. One
     /// batch can start more than one run.
     #[cfg(feature = "camel")]
     batch: Vec<SenderId>,
@@ -52,22 +70,71 @@ impl Known {
     /// The goal of the attended run `run_id`, or `None` when no op that lg
     /// sent takes it.
     fn ask(&mut self, run_id: &str) -> Option<String> {
-        let ours = self.expected.as_ref().filter(|expected| {
-            expected
-                .run
-                .as_deref()
-                .is_none_or(|named| starts(named, run_id))
-        });
-        if let Some(expected) = ours {
-            let ask = expected.ask.clone();
-            self.expected.take_if(|expected| expected.run.is_none());
-            return Some(ask);
+        if let Some(named) = self.named(run_id) {
+            return Some(named.ask.clone());
+        }
+        if let Some(first) = self.take_first() {
+            return Some(first);
         }
         #[cfg(feature = "camel")]
         if !self.batch.is_empty() {
             return Some(from_senders(&self.batch));
         }
         None
+    }
+
+    /// The op that takes `run_id`, or the run that started it.
+    fn named(&self, run_id: &str) -> Option<&Expected> {
+        self.expected.iter().find(|expected| {
+            expected
+                .run
+                .as_deref()
+                .is_some_and(|named| starts(named, like(named, run_id)))
+        })
+    }
+
+    /// Takes the ask of the op whose run is not known.
+    fn take_first(&mut self) -> Option<String> {
+        self.expected
+            .pop_back_if(|expected| expected.run.is_none())
+            .map(|expected| expected.ask)
+    }
+
+    fn expect(&mut self, run: Option<String>, ask: String) {
+        self.expected.push_back(Expected { run, ask });
+        while self.expected.len() > MAX_WATCHED_RUNS {
+            self.expected.pop_front();
+        }
+    }
+
+    /// Names the next `count` runs of the assistant life `life` that no
+    /// other op takes, from the segment `next` on.
+    fn name(&mut self, life: &str, next: u64, count: usize, ask: &str) {
+        // The life is known now, so each older name gets it.
+        if !life.is_empty() {
+            for run in self.expected.iter_mut().filter_map(|e| e.run.as_mut()) {
+                if run.starts_with(':') {
+                    run.insert_str(0, life);
+                }
+            }
+        }
+        let mut left = count;
+        for segment in next.. {
+            if left == 0 {
+                return;
+            }
+            let run = format!("{life}:s{segment}");
+            let noted = self.runs.iter().find(|(id, _)| like(&run, id) == run);
+            if let Some((_, goal)) = noted {
+                // The run called a tool already, so it has its goal.
+                if goal == ask {
+                    left -= 1;
+                }
+            } else if self.named(&run).is_none() {
+                self.expect(Some(run), ask.to_owned());
+                left -= 1;
+            }
+        }
     }
 
     fn keep(&mut self, run_id: &str, goal: String) {
@@ -90,42 +157,59 @@ impl Goals {
     }
 
     /// The op of a message with the goal `ask` takes `run`. With `None`,
-    /// the first attended run that calls a tool is the run of the op.
+    /// the first attended run that calls a tool is the run of the op. An
+    /// older op that waits to try again keeps its run, so then the run of
+    /// this op is not known either.
     pub fn expect(&self, run: Option<String>, ask: String) {
         let mut known = self.known();
-        known.expected = Some(Expected { run, ask });
+        known.take_first();
+        #[cfg(feature = "camel")]
+        known.batch.clear();
+        let run = run.filter(|run| known.named(run).is_none());
+        known.expect(run, ask);
+        drop(known);
+    }
+
+    /// The attended runs from now on answer the camel messages of
+    /// `senders`, one run for each message. Nobody can know which message a
+    /// run takes, so with more than one sender the goal names each of them.
+    #[cfg(feature = "camel")]
+    pub fn expect_batch(&self, senders: Vec<SenderId>) {
+        self.known().batch = senders;
+    }
+
+    /// Ends the wait for runs that nobody knows, when no op of lg can take
+    /// the next run.
+    pub fn end(&self) {
+        let mut known = self.known();
+        known.take_first();
         #[cfg(feature = "camel")]
         known.batch.clear();
         drop(known);
     }
 
-    /// The attended runs from now on answer the camel messages of
-    /// `senders`, until [`Self::end_batch`] or the op of another message.
-    /// Nobody can know which message a run takes, so with more than one
-    /// sender the goal names each of them.
-    #[cfg(feature = "camel")]
-    pub fn expect_batch(&self, senders: Vec<SenderId>) {
+    /// Settles the ops of [`Self::expect`] and [`Self::expect_batch`] after
+    /// their drive. An op can wait past the drive: for the next try of a
+    /// failed model call, or behind a decision. Its run is known now, so it
+    /// keeps its goal until then.
+    ///
+    /// `life` is the incarnation of the assistant, or empty before its
+    /// first op ends. `next` is the segment of the next run, and `ended` is
+    /// how many runs ended in the drive. A tick in the drive counts too, so
+    /// an op can lose its goal, but no run gets the goal of another op.
+    pub fn settle(&self, life: &str, next: u64, ended: u64) {
+        let ended = usize::try_from(ended).unwrap_or(usize::MAX);
         let mut known = self.known();
-        for sender in senders {
-            if !known.batch.contains(&sender) {
-                known.batch.push(sender);
-            }
+        let first = known.take_first();
+        let left = usize::from(first.is_some()).saturating_sub(ended);
+        known.name(life, next, left, first.as_deref().unwrap_or_default());
+        #[cfg(feature = "camel")]
+        {
+            let batch = std::mem::take(&mut known.batch);
+            let left = batch.len().saturating_sub(ended);
+            known.name(life, next, left, &from_senders(&batch));
         }
         drop(known);
-    }
-
-    /// Ends the wait of [`Self::expect_batch`], when each run ended.
-    #[cfg(feature = "camel")]
-    pub fn end_batch(&self) {
-        self.known().batch.clear();
-    }
-
-    /// Ends the wait for the first run, when the op ended. A named run
-    /// keeps its goal, because the engine can try the op again later.
-    pub fn end_first(&self) {
-        self.known()
-            .expected
-            .take_if(|expected| expected.run.is_none());
     }
 
     /// Each unattended run from now on has the goal `timer`.
@@ -202,7 +286,9 @@ pub fn ask_of(inbound: &Inbound) -> String {
 /// The goal of a run on camel messages from `senders`.
 #[cfg(feature = "camel")]
 fn from_senders(senders: &[SenderId]) -> String {
-    let names: Vec<_> = senders.iter().map(ToString::to_string).collect();
+    let mut names: Vec<_> = senders.iter().map(ToString::to_string).collect();
+    names.sort_unstable();
+    names.dedup();
     match names.as_slice() {
         [one] => fit(&format!("a message from {one}")),
         many => fit(&format!("messages from {}", many.join(", "))),

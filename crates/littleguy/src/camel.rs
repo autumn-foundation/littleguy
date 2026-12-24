@@ -41,8 +41,8 @@ use anyhow::{Context, Result};
 use autumn_harvest::entity::ENTITY_OP_SIGNAL;
 use autumn_harvest_agent::{AGENT_WORKFLOW_NAME, Agent, AgentId, AgentOp};
 use autumn_harvest_plugin::connector::{
-    ConnectorError, EventSource, MappedMessage, MappingError, MessageCoordinates, MessageCtx,
-    PassSummary, SourceBinding,
+    ConnectorError, DispatchOutcome, EventSource, MappedMessage, MappingError, MessageCoordinates,
+    MessageCtx, PassSummary, SourceBinding,
 };
 use autumn_harvest_sqlite::SqliteAuthStore;
 use camel_api::{Body, CamelError, Exchange, RuntimeCommand, Value};
@@ -242,6 +242,25 @@ impl Mapper {
 /// The senders of the messages that the mapper mapped since the last take.
 /// A batch hides its messages, so the mapper keeps the senders beside it.
 type Heard = Arc<Mutex<Vec<SenderId>>>;
+
+/// The senders of the messages that `applied` wrote as new ops. `senders`
+/// has the sender of each mapped message, in the order of the batch. A
+/// message that came again writes nothing, so no run answers it.
+#[must_use]
+pub fn taken(applied: &AppliedBatch, senders: Vec<SenderId>) -> Vec<SenderId> {
+    applied
+        .outcomes()
+        .filter(|outcome| {
+            !matches!(
+                outcome,
+                DispatchOutcome::Malformed(_) | DispatchOutcome::MappingRejected(_)
+            )
+        })
+        .zip(senders)
+        .filter(|(outcome, _)| matches!(outcome, DispatchOutcome::Dispatched { .. }))
+        .map(|(_, sender)| sender)
+        .collect()
+}
 
 /// The receiving end of the bridge. One loop reads it.
 #[derive(Debug, Clone)]

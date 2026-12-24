@@ -151,6 +151,14 @@ follows the window and clears with a new conversation.
   store adds. A block that is only full now still holds the edit, because
   the owner can make room before the keep. The check reads the block and
   writes nothing, so the guarantee of `"hold"` stays.
+- **Amended 2026-12-24: a keep changes only the entry that the owner
+  read** (issue 571). The entry must still have the exact text of the hold.
+  Before this, a keep took any entry that contained that text. So it ended
+  a newer entry that quoted the old one. Now the edit ends as `stale`, and
+  the newer entry stays. The conflict check of ADR
+  `a-fact-ends-what-it-makes-false` follows the same rule for an entry that
+  changes during its model call. A held edit from before issue 332 can name
+  only a part of an entry. It ends as `stale` too.
 - **Notes keep today's rule.** `read_note` is outside text as a whole, so
   a note never marks a run as clean. A note can hold what a page said, and
   its reader is marked. The clean-up of ADR `memory-makes-room` moves

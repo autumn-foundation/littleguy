@@ -4,7 +4,6 @@
 //! first, then the parts in order. So one byte that changes makes every
 //! later byte a miss.
 
-use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -64,9 +63,40 @@ pub fn order(bundle: &PromptBundle, found: &mut Vec<Diagnostic>) {
     }
 }
 
+/// The first place where the names that both lists have come in another
+/// order: the old name there, then the new one.
+///
+/// A name that comes or goes is a real change of the prompt, not an
+/// unstable order. The order of the rest still counts.
+fn moved(old: &[String], new: &[String]) -> Option<(String, String)> {
+    old.iter()
+        .filter(|name| new.contains(name))
+        .zip(new.iter().filter(|name| old.contains(name)))
+        .find(|(was, is)| was != is)
+        .map(|(was, is)| (was.clone(), is.clone()))
+}
+
+/// The names of the static parts, in order.
+fn static_parts(bundle: &PromptBundle) -> Vec<String> {
+    bundle
+        .segments
+        .iter()
+        .filter(|segment| segment.stability == Stability::Static)
+        .map(|segment| segment.origin.clone())
+        .collect()
+}
+
 /// What differs between two renders of one prompt.
 pub fn drift(first: &PromptBundle, second: &PromptBundle, found: &mut Vec<Diagnostic>) {
     tools_drift(&first.tools, &second.tools, found);
+    if let Some((was, is)) = moved(&static_parts(first), &static_parts(second)) {
+        found.push(Diagnostic::new(
+            Rule::Cache001,
+            &is,
+            Span::of("", 0, 0),
+            format!("the order of the static parts changed: `{is}` is where `{was}` was"),
+        ));
+    }
     for segment in &second.segments {
         let before = first
             .segments
@@ -90,19 +120,7 @@ pub fn drift(first: &PromptBundle, second: &PromptBundle, found: &mut Vec<Diagno
 fn tools_drift(first: &[Tool], second: &[Tool], found: &mut Vec<Diagnostic>) {
     let names =
         |tools: &[Tool]| -> Vec<String> { tools.iter().map(|tool| tool.name.clone()).collect() };
-    let (old, new) = (names(first), names(second));
-    let set = |names: &[String]| names.iter().cloned().collect::<BTreeSet<_>>();
-    // A tool that comes or goes is a real change of the prompt, not an
-    // unstable order. The order of the rest still counts.
-    let both: BTreeSet<String> = set(&old).intersection(&set(&new)).cloned().collect();
-    let shared = |names: Vec<String>| -> Vec<String> {
-        names
-            .into_iter()
-            .filter(|name| both.contains(name))
-            .collect()
-    };
-    let (old, new) = (shared(old), shared(new));
-    if let Some((was, is)) = old.iter().zip(&new).find(|(was, is)| was != is) {
+    if let Some((was, is)) = moved(&names(first), &names(second)) {
         found.push(Diagnostic::new(
             Rule::Cache002,
             "tools",

@@ -11,6 +11,7 @@
         "properties": {
           "action": {"type": "string", "enum": ["write", "append"], "description": "One of `write` or `append`."},
           "name": {"type": "string", "description": "The name, such as `plan` or `log`."},
+          "mode": {"type": "string", "anyOf": [{"const": "a"}, {"const": "b"}], "description": "One of `a` or `b`."},
           "text": {"type": "string", "description": "The text."}
         },
         "required": ["action", "name"]

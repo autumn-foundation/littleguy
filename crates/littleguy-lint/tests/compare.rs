@@ -86,3 +86,25 @@ fn a_tool_with_another_schema_is_found() {
     assert_eq!(rules(&found), [Rule::Cache002]);
     assert!(found[0].message.contains("definition"), "{found:?}");
 }
+
+#[test]
+fn static_parts_in_another_order_are_found() {
+    let part = |origin: &str| {
+        json!({"origin": origin, "role": "system", "stability": "static",
+               "trust": "owner", "kind": "other", "text": origin})
+    };
+    let render = |order: [&str; 2]| -> PromptBundle {
+        serde_json::from_value(json!({"segments": order.map(part)})).unwrap()
+    };
+    let found = compare(
+        &render(["charter", "project"]),
+        &render(["project", "charter"]),
+    );
+    assert_eq!(rules(&found), [Rule::Cache001]);
+    assert!(
+        found[0]
+            .message
+            .contains("`project` is where `charter` was"),
+        "{found:?}"
+    );
+}

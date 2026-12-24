@@ -84,12 +84,15 @@ fn object(schema: &Value, path: &str, report: &mut impl FnMut(String)) {
     }
 }
 
-/// Whether `property` takes any string.
+/// Whether `property` takes any string. A composed schema or a reference
+/// can hold the choices elsewhere, so it does not count.
 fn is_free_string(property: &Value) -> bool {
     property["type"] == "string"
-        && ["enum", "const", "pattern", "format"]
-            .iter()
-            .all(|key| property.get(key).is_none())
+        && [
+            "enum", "const", "pattern", "format", "anyOf", "oneOf", "allOf", "not", "if", "$ref",
+        ]
+        .iter()
+        .all(|key| property.get(key).is_none())
 }
 
 /// Finds the name of a tool that the catalog does not have. A bundle with

@@ -46,6 +46,25 @@ pub(super) fn nap(now_ms: i64, wake_ms: Option<i64>) -> Duration {
     Duration::from_millis(until).clamp(NAP_FLOOR, NAP_CAP)
 }
 
+/// The longest that `lg run` waits for the memory to catch up before the
+/// op. A local embedder needs far less. A slow remote one goes on beside
+/// the op, so it never holds the task.
+#[cfg(feature = "aletheia")]
+const HEAD_START: Duration = Duration::from_secs(5);
+
+/// The pass that catches the memory up. It stops when the daemon drops,
+/// so a pass that waits on the embedder never holds the exit.
+#[cfg(feature = "aletheia")]
+#[derive(Debug)]
+pub(super) struct CatchUp(tokio::task::JoinHandle<()>);
+
+#[cfg(feature = "aletheia")]
+impl Drop for CatchUp {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Whether the op sent after `before` ended in `state`. The state is the
 /// committed one, so it moves only when an op ends: the agent marks the
 /// end of each op, counts a failure, opens a segment, or begins a new
@@ -95,6 +114,35 @@ impl Daemon {
         #[cfg(feature = "skills")]
         self.sync_skills().await;
         Ok(())
+    }
+
+    /// Links the entities and fills the vectors that wait, once, as the
+    /// start of `lg serve` does (ADR `one-task-from-the-command-line`). A
+    /// memory that moved from `memory.db` has neither, so no search finds
+    /// it before this pass (issue #507). It waits at most `HEAD_START` for
+    /// the pass, which then goes on beside the op. A failed pass only logs,
+    /// and the next run tries again.
+    #[cfg(feature = "aletheia")]
+    pub async fn catch_up_memory(&mut self) {
+        self.catch_up_within(HEAD_START).await;
+    }
+
+    /// [`catch_up_memory`](Self::catch_up_memory), with a wait of at most
+    /// `head_start`.
+    #[cfg(feature = "aletheia")]
+    pub(super) async fn catch_up_within(&mut self, head_start: Duration) {
+        let Some(memory) = self.kit.aletheia.clone() else {
+            return;
+        };
+        let mut pass = CatchUp(crate::sprite_task::spawn(async move {
+            #[cfg(feature = "entity-graph")]
+            crate::memory::link_entities(std::sync::Arc::clone(&memory)).await;
+            crate::memory::fill_once(&memory).await;
+        }));
+        if tokio::time::timeout(head_start, &mut pass.0).await.is_err() {
+            tracing::info!("the memory still catches up; the task starts beside it");
+        }
+        self.catch_up = Some(pass);
     }
 
     /// The refine state that `lg run --overlay` puts its overlay in.

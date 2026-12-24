@@ -438,6 +438,21 @@ pub fn regression(cases: &[CaseScores], merge: &MergeOf, margin: u32) -> Option<
     None
 }
 
+/// Which cases of `merge` have a floor: the kept mean of their source. A
+/// merge that holds a floor is measured, also when every trial ties.
+#[must_use]
+pub fn floors(merge: &MergeOf) -> Vec<bool> {
+    merge
+        .case_sources
+        .iter()
+        .map(|source| {
+            source
+                .and_then(|at| merge.sources.get(at))
+                .is_some_and(|source| source.kept_mean.is_some())
+        })
+        .collect()
+}
+
 /// The merge of `draft`, if it is one and its JSON reads.
 #[must_use]
 pub fn of(draft: &SkillDraft) -> Option<MergeOf> {

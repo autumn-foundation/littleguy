@@ -848,23 +848,35 @@ fn turn_key(before: &[Value], visible: &[Value]) -> String {
 /// before the boundary does. The fallback block is an audit marker only.
 ///
 /// A blank text block does not go back either: the API refuses it.
+///
+/// A cut turn with text ends at its last text and holds no call. The engine
+/// runs no call of a cut turn, and it drops the whole turn when one is
+/// there, so the person would not see the text (issue #463). The API takes
+/// no turn that ends in a thinking block, so what came after the text goes
+/// too. A cut turn with no text stays as it is.
 fn turn_blocks(body: &Value) -> Vec<Value> {
-    let blocks: Vec<Value> = body["content"]
+    let mut blocks: Vec<Value> = body["content"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|b| b["type"] != "text" || !b["text"].as_str().is_some_and(is_blank))
         .cloned()
         .collect();
-    let Some(boundary) = blocks.iter().rposition(|b| b["type"] == "fallback") else {
-        return blocks;
-    };
-    blocks[..boundary]
-        .iter()
-        .filter(|b| b["type"] == "text")
-        .chain(&blocks[boundary + 1..])
-        .cloned()
-        .collect()
+    if let Some(boundary) = blocks.iter().rposition(|b| b["type"] == "fallback") {
+        blocks = blocks[..boundary]
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .chain(&blocks[boundary + 1..])
+            .cloned()
+            .collect();
+    }
+    if body["stop_reason"].as_str().is_some_and(capped)
+        && let Some(last) = blocks.iter().rposition(|b| b["type"] == "text")
+    {
+        blocks.truncate(last + 1);
+        blocks.retain(|block| block["type"] != "tool_use");
+    }
+    blocks
 }
 
 /// The text and tool-call blocks of `blocks`, as a request sends them.
@@ -1710,6 +1722,36 @@ mod tests {
             parse_response(&body).unwrap().stop_reason,
             StopReason::MaxTokens
         );
+    }
+
+    // Regression for issue #463: a whole call in a cut turn kept the engine
+    // from using the text of the turn, so the person never saw it.
+    #[test]
+    fn a_capped_turn_ends_at_its_text_and_holds_no_call() {
+        let thinking = |text: &str| json!({"type": "thinking", "thinking": text, "signature": "s"});
+        let text = json!({"type": "text", "text": "Running it."});
+        let call = json!({"type": "tool_use", "id": "t", "name": "now", "input": {}});
+        let body = |stop: &str, content: Vec<Value>| {
+            json!({"type": "message", "stop_reason": stop, "content": content,
+                   "usage": {"input_tokens": 1, "output_tokens": 1}})
+        };
+        let blocks = vec![thinking("a"), text.clone(), thinking("b"), call.clone()];
+        for stop in ["max_tokens", "model_context_window_exceeded"] {
+            let cut = body(stop, blocks.clone());
+            assert_eq!(
+                parse_response(&cut).unwrap().content,
+                vec![ContentPart::Text("Running it.".into())],
+                "{stop}"
+            );
+            // The raw turn that a later request replays matches it.
+            let (_, raw) = replayable(&[], &cut, DEFAULT_MODEL, &[]).unwrap();
+            assert_eq!(raw.blocks, vec![thinking("a"), text.clone()], "{stop}");
+            // With no text, the call stays, so the turn is not empty.
+            let silent = body(stop, vec![call.clone()]);
+            assert_eq!(parse_response(&silent).unwrap().content.len(), 1, "{stop}");
+        }
+        let whole = body("tool_use", blocks);
+        assert_eq!(parse_response(&whole).unwrap().content.len(), 2);
     }
 
     /// The events of a stream whose last tool input stops at `stop`, cut

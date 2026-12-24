@@ -1,5 +1,6 @@
 //! Tests of the steady window head, over a simulated engine window.
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use autumn_harvest_agent::StopReason;

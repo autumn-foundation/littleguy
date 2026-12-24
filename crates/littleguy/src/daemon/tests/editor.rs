@@ -1174,29 +1174,25 @@ async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
         }
         // The bridge dies with the call open.
         drop(lines);
-        let started = std::time::Instant::now();
         let ping = Request::Chat {
             message_id: String::from("probe-1"),
             text: String::from("ping"),
         };
+        // One abandoned editor call waits 60 s (`ANSWER_WAIT`). So an answer
+        // within 20 s proves that none waited, also on a loaded machine.
         let answer =
             tokio::time::timeout(Duration::from_secs(20), crate::client::send(&socket, &ping))
                 .await;
-        let waited = started.elapsed();
         stop_tx.send(()).unwrap();
-        (answer, waited)
+        answer
     });
     run(daemon, listener, Links::default(), None, jobs(uid).1, stop)
         .await
         .unwrap();
-    let (answer, waited) = client.await.unwrap();
+    let answer = client.await.unwrap();
     let answer = answer
         .expect("the next message waits for no editor")
         .unwrap();
-    assert!(
-        waited < Duration::from_secs(5),
-        "the next message waited {waited:?}"
-    );
     assert!(matches!(&answer, Response::Reply { .. }), "{answer:?}");
     let seen = model.seen.lock().unwrap().clone();
     let results = model.results.lock().unwrap().clone();
@@ -1248,28 +1244,24 @@ async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
         }
         // The HTTP client disconnects with the call open.
         drop(pieces);
-        let started = std::time::Instant::now();
         let ping = Request::Chat {
             message_id: String::from("probe-1"),
             text: String::from("ping"),
         };
+        // One abandoned editor call waits 60 s (`ANSWER_WAIT`). So an answer
+        // within 20 s proves that none waited, also on a loaded machine.
         let answer = tokio::time::timeout(Duration::from_secs(20), handle.ask(ping)).await;
-        let waited = started.elapsed();
         stop_tx.send(()).unwrap();
-        (answer, waited)
+        answer
     });
     run(daemon, listener, Links::default(), None, jobs, stop)
         .await
         .unwrap();
-    let (answer, waited) = client.await.unwrap();
+    let answer = client.await.unwrap();
     let answer = answer
         .expect("the next message waits for no editor")
         .unwrap();
     assert!(matches!(&answer, Response::Reply { .. }), "{answer:?}");
-    assert!(
-        waited < Duration::from_secs(5),
-        "the next message waited {waited:?}"
-    );
     let results = model.results.lock().unwrap().clone();
     assert_eq!(results.len(), 2, "{results:?}");
     for result in &results {

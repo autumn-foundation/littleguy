@@ -740,16 +740,27 @@ impl Wake {
     /// The wait counts from `now`, because the time while the daemon was
     /// down says nothing about the tick.
     ///
-    /// Only a follow-up ends booked wakes here. The arm of another kind may
-    /// have held none, and a wake that did not run must stay.
-    pub fn take_over(&mut self, kind: Kind, at: Timestamp, now: Timestamp, ticks: u64) {
+    /// Only a follow-up ends booked wakes here, and only with `plans` on.
+    /// The arm of another kind may have held none. With plans off, the tick
+    /// has no tool that reads the wakes. A wake that nobody looked at must
+    /// stay.
+    pub fn take_over(
+        &mut self,
+        kind: Kind,
+        at: Timestamp,
+        now: Timestamp,
+        ticks: u64,
+        plans: bool,
+    ) {
+        #[cfg(not(feature = "followups"))]
+        let _ = plans;
         self.armed = Some(Armed {
             at,
             kind,
             ticks,
             since: now,
             #[cfg(feature = "followups")]
-            booked: kind == Kind::Followup,
+            booked: plans && kind == Kind::Followup,
         });
         self.armed_kind.set(kind.delivered());
     }
@@ -1784,7 +1795,7 @@ pub mod tests {
         let due = at("2026-11-14T00:00:00Z");
         let now = at("2026-11-14T08:00:00Z");
         let mut wake = Wake::idle(Arc::<ArmedKind>::default());
-        wake.take_over(Kind::Followup, due, now, 4);
+        wake.take_over(Kind::Followup, due, now, 4, true);
         wake.set_followup(Some(due), now);
         // The tick is open, also long after its time. Nothing arms.
         let open = now + jiff::SignedDuration::from_mins(59);
@@ -1808,7 +1819,7 @@ pub mod tests {
         let now = at("2026-11-14T08:00:00Z");
         let kind = Arc::<ArmedKind>::default();
         let mut wake = Wake::idle(Arc::clone(&kind));
-        wake.take_over(Kind::Brief, due, now, 0);
+        wake.take_over(Kind::Brief, due, now, 0, true);
         assert_eq!(kind.get(), TickKind::Brief);
         assert_eq!(wake.ran(now, 1), Some((due, Kind::Brief, false)));
     }

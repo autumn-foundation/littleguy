@@ -2138,7 +2138,27 @@ pub struct ConnectionEntry {
     pub refresh_exhausted: bool,
 }
 
-/// One call that waits for an approval.
+/// The connected account that a call waits for (ADR
+/// `a-call-waits-for-a-connect`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectNeed {
+    /// The integration key. A wait can name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<String>,
+}
+
+impl ConnectNeed {
+    /// The command that connects the account.
+    #[must_use]
+    pub fn command(&self) -> String {
+        format!(
+            "lg connect {}",
+            self.integration.as_deref().unwrap_or("<integration>")
+        )
+    }
+}
+
+/// One call that waits for an approval or for a connect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalEntry {
     /// The request number.
@@ -2147,6 +2167,10 @@ pub struct ApprovalEntry {
     pub tool: String,
     /// What the call does, as the approver sees it.
     pub text: String,
+    /// The account that the call needs, when it waits for a connect
+    /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<ConnectNeed>,
 }
 
 /// One allowed sender.
@@ -2466,15 +2490,23 @@ pub enum Response {
         /// Whether the connection existed.
         removed: bool,
     },
-    /// The op waits until a person approves a call.
+    /// The op waits until a person approves a call or connects an account.
     Waiting {
         /// The request number.
         approval: i64,
+        /// The account that the call needs, when it waits for a connect
+        /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connect: Option<ConnectNeed>,
     },
-    /// A call waits for an approval, so the daemon took no new message.
+    /// A call waits for a person, so the daemon took no new message.
     Busy {
         /// The request number of the call that waits.
         approval: i64,
+        /// The account that the call needs, when it waits for a connect
+        /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connect: Option<ConnectNeed>,
     },
     /// The calls that wait for an approval.
     Approvals {

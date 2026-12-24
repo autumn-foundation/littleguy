@@ -62,7 +62,7 @@ async fn http() -> HttpServer {
 
 fn waiting_id(response: &Response) -> i64 {
     match response {
-        Response::Waiting { approval } => *approval,
+        Response::Waiting { approval, .. } => *approval,
         _ => panic!("the call does not wait"),
     }
 }
@@ -90,7 +90,13 @@ async fn a_call_that_completes_the_rule_of_two_waits_then_runs_once_approved() {
     );
 
     let busy = daemon.handle_request(UID, request("f-2", "hello")).await;
-    assert_eq!(busy, Response::Busy { approval: id });
+    assert_eq!(
+        busy,
+        Response::Busy {
+            approval: id,
+            connect: None
+        }
+    );
 
     let listed = daemon.handle_request(UID, Request::Approvals).await;
     let Response::Approvals { entries } = listed else {

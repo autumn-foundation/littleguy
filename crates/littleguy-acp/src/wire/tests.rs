@@ -47,7 +47,7 @@ fn each_known_response_reads() {
         ),
         (r#"{"kind":"dropped"}"#, Response::Dropped),
         (
-            r#"{"kind":"waiting","approval":3}"#,
+            r#"{"kind":"waiting","approval":3,"connect":{"integration":"acme"}}"#,
             Response::Waiting { approval: 3 },
         ),
         (
@@ -68,6 +68,7 @@ fn each_known_response_reads() {
                     id: 1,
                     tool: String::from("run_code"),
                     text: String::from("Runtime: bash"),
+                    connect: None,
                 }],
             },
         ),

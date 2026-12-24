@@ -492,6 +492,7 @@ pub fn render(response: &Response) -> (String, bool) {
             timer_ms,
             heartbeat,
             entries,
+            ..
         } => (
             render_ahead(*now_ms, *hours, *timer_ms, heartbeat.as_ref(), entries),
             true,
@@ -2589,6 +2590,7 @@ mod tests {
                 at_ms: now + hour,
                 reason: Reason::Heartbeat,
                 id: None,
+                slot: None,
                 about: String::new(),
                 spends: Some(false),
             },
@@ -2596,6 +2598,7 @@ mod tests {
                 at_ms: now + 3 * hour,
                 reason: Reason::Booked,
                 id: Some(4),
+                slot: None,
                 about: String::from("the deploy"),
                 spends: None,
             },
@@ -2619,6 +2622,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("check \u{202e}ih\u{200b}"),
             spends: None,
         }];
@@ -2640,6 +2644,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("a\nb\tc\rd"),
             spends: None,
         }];

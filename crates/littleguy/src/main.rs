@@ -28,6 +28,9 @@
 //! Each integration is a cargo feature ([`features`]). A config that needs
 //! a feature that this build leaves out fails at start.
 
+// `println!` panics when the reader of a pipe is gone. Print with [`out`].
+#![deny(clippy::print_stdout)]
+
 // The allocator of each `lg` process (ADR `lg-allocates-with-mimalloc`).
 // Valgrind tools that replace malloc, such as DHAT and memcheck, see no
 // call of it. `cargo xtask profile` builds those runs without the feature.
@@ -81,6 +84,8 @@ mod gate;
 mod guard;
 #[cfg(feature = "aletheia")]
 mod harvest;
+#[cfg(feature = "heartbeat-chat")]
+mod heartbeat_chat;
 #[cfg(feature = "held-memory")]
 mod held;
 mod house_keys;
@@ -104,6 +109,7 @@ mod oauth;
 mod one_shot;
 #[cfg(feature = "op-plan")]
 mod op_plan;
+mod out;
 mod owner_profile;
 mod pairs;
 #[cfg(feature = "patches")]
@@ -123,14 +129,6 @@ mod recap;
 mod refine;
 #[cfg(feature = "reflection")]
 mod reflection;
-#[cfg(any(
-    feature = "catalog",
-    feature = "masking",
-    feature = "op-plan",
-    feature = "skill-catalog",
-    feature = "skills",
-    feature = "steady-window"
-))]
 mod request_parts;
 #[cfg(feature = "research")]
 mod research;
@@ -183,6 +181,10 @@ mod tool_pairs;
 mod tools;
 #[cfg(feature = "self-debug")]
 mod trace;
+#[cfg(feature = "masking")]
+mod uncopied;
+#[cfg(feature = "reversibility")]
+mod undo_steps;
 mod unread;
 mod wake;
 #[cfg(feature = "research")]
@@ -191,6 +193,7 @@ mod warm;
 mod watched;
 mod web;
 mod window;
+mod window_cap;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -287,7 +290,7 @@ enum Command {
         /// The connection id, from `lg connections`.
         connection: String,
     },
-    /// List the calls that wait for an approval.
+    /// List the calls that wait for an approval or for a connect.
     Approvals,
     /// Show what wakes the assistant next: its booked wakes, the goal
     /// checks, the brief slots and the armed heartbeat, and whether that
@@ -313,8 +316,13 @@ enum Command {
     /// Show the reversibility counters of the assistant: each tool call
     /// that ran under `[reversibility] mode = "shadow"`, and what the gate
     /// of `enforce` would have asked or denied (ADR
-    /// `write-reversibility-in-shadow`). It changes nothing.
-    Reversibility,
+    /// `write-reversibility-in-shadow`). With `clear`, trust the class of a
+    /// tool again (ADR `the-owner-undoes-a-step`).
+    Reversibility {
+        /// Without a command, it shows the counters and changes nothing.
+        #[command(subcommand)]
+        command: Option<ReversibilityCommand>,
+    },
     /// Show the diary: what each local day cost, beside the ticks that ran
     /// on their own that day (ADR `the-owner-reads-the-diary`).
     Diary {
@@ -349,9 +357,10 @@ enum Command {
     /// Show what the assistant spent on models, by model, from its cost
     /// ledger (ADR spend-of-an-agent).
     Spend {
-        /// The window in days, up to now. The ledger keeps the runs of
-        /// `[runs] keep_days`.
-        #[arg(long, default_value_t = 1)]
+        /// The window in days, up to now, 1 at least. The ledger keeps the
+        /// runs of `[runs] keep_days`, and the answer says when the window
+        /// is longer.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         days: u32,
     },
     /// List the past conversations of the web and the CLI, or show one by
@@ -367,7 +376,8 @@ enum Command {
         #[arg(long, conflicts_with = "id", value_name = "WORDS")]
         find: Option<String>,
     },
-    /// Run the call that waits as request `id`.
+    /// Run the call that waits as request `id`. A call that waits for an
+    /// account needs `lg connect` instead, and goes on by itself after it.
     Approve {
         /// The request number, from `lg approvals`.
         id: i64,
@@ -379,6 +389,27 @@ enum Command {
         /// Why, for the assistant.
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Undo an earlier step of the op that waits, and each step after it.
+    /// It needs `[reversibility] mode = "enforce"`. The undo runs before
+    /// the next turn of the assistant, so then approve or deny the request
+    /// (ADR `the-owner-undoes-a-step`).
+    Undo {
+        /// The step, from `lg approvals`: its `round:position` or its call
+        /// id.
+        call: String,
+        /// The request number. Without it, the request that waits.
+        #[arg(long)]
+        request: Option<i64>,
+    },
+    /// Say what happened to an earlier call whose outcome nobody knows. It
+    /// lifts the hold on its tool. Then approve or deny the request (ADR
+    /// `the-owner-undoes-a-step`).
+    Reconcile {
+        /// The request number, from `lg approvals`.
+        id: i64,
+        /// What happened.
+        happened: protocol::Happened,
     },
     /// Print a one-time link that signs a browser in to the web pages.
     Ui,
@@ -500,7 +531,7 @@ fn embeddings(args: &EmbeddingsArgs, env: &Env) -> Result<bool> {
         .text_config(args.config.as_deref(), env.user.as_deref())?
         .or_else(|| load_config(args.config.as_deref(), env).ok());
     let dir = memory::directory(config.as_ref(), &db);
-    println!("{}", memory::move_status(&dir, args.json)?);
+    out::line(&memory::move_status(&dir, args.json)?)?;
     Ok(true)
 }
 
@@ -538,8 +569,19 @@ fn keys(args: KeysArgs, env: &Env) -> Result<bool> {
         &house_keys::process_env(),
         std::io::stdin().lock(),
     )?;
-    println!("{text}");
+    out::line(&text)?;
     Ok(true)
+}
+
+/// The `lg reversibility` commands.
+#[derive(Debug, Subcommand)]
+enum ReversibilityCommand {
+    /// Trust the class of `tool` again, after it broke that class (ADR
+    /// `the-owner-undoes-a-step`).
+    Clear {
+        /// The tool, from `lg reversibility`.
+        tool: String,
+    },
 }
 
 /// The `lg refine` commands. Each one needs a `[refine]` section.
@@ -702,26 +744,25 @@ async fn patch(socket: &Path, command: PatchCommand) -> Result<bool> {
     let listing = client::send(socket, &Request::Patches).await?;
     let Response::Patches { patches, .. } = &listing else {
         let (text, _) = client::render(&listing);
-        println!("{text}");
+        out::line(&text)?;
         return Ok(false);
     };
     let Some(found) = patches.iter().find(|patch| patch.id == id) else {
-        println!("error: there is no patch {id}. Run `lg patches`");
+        out::line(&format!("error: there is no patch {id}. Run `lg patches`"))?;
         return Ok(false);
     };
     match command {
         PatchCommand::Show { .. } => {
-            println!("{}", client::render_patch(found));
+            out::line(&client::render_patch(found))?;
             Ok(true)
         }
         PatchCommand::Open { .. } => {
-            println!("{}", client::render_patch(found));
-            print!("Open patch {id} as a draft PR? [y/N] ");
-            std::io::Write::flush(&mut std::io::stdout())?;
+            out::line(&client::render_patch(found))?;
+            out::raw(&format!("Open patch {id} as a draft PR? [y/N] "))?;
             let mut line = String::new();
             std::io::stdin().read_line(&mut line)?;
             if !line.trim().eq_ignore_ascii_case("y") {
-                println!("patch {id} still waits");
+                out::line(&format!("patch {id} still waits"))?;
                 return Ok(false);
             }
             let request = Request::OpenPatch {
@@ -756,7 +797,9 @@ enum HeldCommand {
     },
     /// List the entries that a newer fact ended in the last 30 days.
     Ended,
-    /// Write an ended entry into its block again.
+    /// Write an ended entry into its block again, with its old date. A newer
+    /// fact with the same subject and relation ends, and `lg memory ended`
+    /// lists it.
     Restore {
         /// The end id, from `lg memory ended`.
         id: i64,
@@ -793,20 +836,21 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
     let listing = client::send(socket, &Request::MemoryHeld).await?;
     let Response::MemoryHeld { entries } = &listing else {
         let (text, _) = client::render(&listing);
-        println!("{text}");
+        out::line(&text)?;
         return Ok(false);
     };
     let Some(found) = entries.iter().find(|entry| entry.id == id) else {
-        println!("error: no held write {id} waits. Run `lg memory held`");
+        out::line(&format!(
+            "error: no held write {id} waits. Run `lg memory held`"
+        ))?;
         return Ok(false);
     };
-    println!("{}", client::render_held_item(found));
-    print!("Keep held write {id} in memory? [y/N] ");
-    std::io::Write::flush(&mut std::io::stdout())?;
+    out::line(&client::render_held_item(found))?;
+    out::raw(&format!("Keep held write {id} in memory? [y/N] "))?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     if !line.trim().eq_ignore_ascii_case("y") {
-        println!("held write {id} still waits");
+        out::line(&format!("held write {id} still waits"))?;
         return Ok(false);
     }
     let request = Request::MemoryKeep {
@@ -887,7 +931,8 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
         } => {
             let text = std::fs::read_to_string(&file)
                 .with_context(|| format!("reading {}", file.display()))?;
-            ask(socket, &Request::SetMetaskill { text }).await
+            let request = Request::SetMetaskill { text };
+            change_metaskill(socket, &request, "the metaskill is written").await
         }
         SkillsCommand::Metaskill {
             accept: Some(id),
@@ -899,7 +944,8 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
                 accept: true,
                 anyway,
             };
-            ask(socket, &request).await
+            let done = format!("edit {id} is accepted, and the metaskill is written");
+            change_metaskill(socket, &request, &done).await
         }
         SkillsCommand::Metaskill {
             decline: Some(id), ..
@@ -909,13 +955,27 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
                 accept: false,
                 anyway: false,
             };
-            ask(socket, &request).await
+            change_metaskill(socket, &request, &format!("edit {id} is declined")).await
         }
         SkillsCommand::Metaskill { compare: true, .. } => {
-            ask(socket, &Request::CompareSkillModes).await
+            let done = "the comparison of the skill modes is queued";
+            change_metaskill(socket, &Request::CompareSkillModes, done).await
         }
         SkillsCommand::Metaskill { .. } => ask(socket, &Request::Metaskill).await,
     }
+}
+
+/// Sends one change of the metaskill, and prints `done` when the daemon
+/// made it.
+///
+/// # Errors
+///
+/// Returns an error when the daemon is down.
+async fn change_metaskill(socket: &Path, request: &Request, done: &str) -> Result<bool> {
+    let response = client::send(socket, request).await?;
+    let (text, ok) = client::render_metaskill_done(&response, done);
+    out::line(&text)?;
+    Ok(ok)
 }
 
 /// One saved script of the assistant (ADR 0046).
@@ -965,26 +1025,27 @@ async fn script(socket: &Path, command: ScriptCommand) -> Result<bool> {
     let listing = client::send(socket, &Request::Scripts).await?;
     let Response::Scripts { drafts, .. } = &listing else {
         let (text, _) = client::render(&listing);
-        println!("{text}");
+        out::line(&text)?;
         return Ok(false);
     };
     let Some(found) = drafts.iter().find(|draft| draft.id == id) else {
-        println!("error: no script draft {id} waits. Run `lg scripts`");
+        out::line(&format!(
+            "error: no script draft {id} waits. Run `lg scripts`"
+        ))?;
         return Ok(false);
     };
-    println!("{}", client::render_script_draft(found));
+    out::line(&client::render_script_draft(found))?;
     if matches!(command, ScriptCommand::Show { .. }) {
         return Ok(true);
     }
-    print!(
+    out::raw(&format!(
         "Accept script {}? A tick may then run it. [y/N] ",
         littleguy_core::code_text::text(&found.name)
-    );
-    std::io::Write::flush(&mut std::io::stdout())?;
+    ))?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     if !line.trim().eq_ignore_ascii_case("y") {
-        println!("draft {id} still waits");
+        out::line(&format!("draft {id} still waits"))?;
         return Ok(false);
     }
     // A flagged draft needs each flag named (ADR
@@ -995,15 +1056,14 @@ async fn script(socket: &Path, command: ScriptCommand) -> Result<bool> {
         .map(|vet| vet.flags.clone())
         .unwrap_or_default();
     if !flags.is_empty() {
-        print!(
+        out::raw(&format!(
             "The vet flagged {}. Type `accept flagged` to accept it all the same: ",
             flags.join(", ")
-        );
-        std::io::Write::flush(&mut std::io::stdout())?;
+        ))?;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         if line.trim() != "accept flagged" {
-            println!("draft {id} still waits");
+            out::line(&format!("draft {id} still waits"))?;
             return Ok(false);
         }
     }
@@ -2491,7 +2551,7 @@ async fn shared_extras(
     let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
-    let window = model_window(config, args, db).await;
+    let window = model_window(config, args, db, &|var| keys.get(var)).await;
     #[cfg(not(any(
         feature = "auto-approve",
         feature = "council",
@@ -2547,8 +2607,9 @@ async fn shared_extras(
 
 /// The window of the main model of `args` (ADR
 /// `the-window-of-the-model-bounds-the-op`): the model list of OpenRouter,
-/// kept beside `db`, the table of lg, or the default window. A retired
-/// `[model] window` key only warns.
+/// read from the base URL first with the key that `key` gives, kept beside
+/// `db`, the table of lg, or the default window. A retired `[model] window`
+/// key only warns.
 #[cfg_attr(
     not(feature = "openai"),
     expect(
@@ -2556,7 +2617,12 @@ async fn shared_extras(
         reason = "the build with openai reads the model list of OpenRouter"
     )
 )]
-async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<window::Window> {
+async fn model_window(
+    config: &Config,
+    args: &ServeArgs,
+    db: &Path,
+    key: &(dyn Fn(&str) -> Option<String> + Sync),
+) -> Option<window::Window> {
     let name = match args.model {
         ModelChoice::Offline => None,
         #[cfg(feature = "claude")]
@@ -2569,26 +2635,20 @@ async fn model_window(config: &Config, args: &ServeArgs, db: &Path) -> Option<wi
     };
     // An old key still loads, so the agent starts (ADR
     // `one-permission-model`). Each note says what to write instead.
-    for note in &config.retired {
+    for note in config.retired_notes() {
         tracing::warn!("{note}");
-    }
-    if let Some(key) = config.model.window {
-        tracing::warn!(
-            window = key,
-            "[model] window is retired and lg ignores it. The window comes from the model. \
-             Remove the key"
-        );
     }
     #[cfg(feature = "openai")]
     let listed = if args.model == ModelChoice::OpenRouter {
-        window::openrouter_list(db.parent()).await
+        let key = key(Provider::OpenRouter.key_var()).filter(|key| !key.trim().is_empty());
+        window::openrouter_list(db.parent(), args.base_url.as_deref(), key.as_deref()).await
     } else {
         None
     };
     #[cfg(not(feature = "openai"))]
     let listed: Option<std::collections::HashMap<String, u64>> = None;
     #[cfg(not(feature = "openai"))]
-    let _ = db;
+    let _ = (db, key);
     // The offline model has no name and no window. Any named model has one.
     let found = name.map(|_| window::resolve_or_default(name, listed.as_ref()));
     if let Some(found) = found {
@@ -2977,7 +3037,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
 async fn ask(socket: &Path, request: &Request) -> Result<bool> {
     let response = client::send(socket, request).await?;
     let (text, ok) = client::render(&response);
-    println!("{text}");
+    out::line(&text)?;
     Ok(ok)
 }
 
@@ -2988,10 +3048,19 @@ async fn ask(socket: &Path, request: &Request) -> Result<bool> {
 async fn ahead_calendar(socket: &Path, hours: u32) -> Result<bool> {
     let response = client::send(socket, &Request::Ahead { hours: Some(hours) }).await?;
     if let Response::Ahead {
-        now_ms, entries, ..
+        now_ms,
+        entries,
+        cancelled,
+        calendar,
+        ..
     } = &response
     {
-        print!("{}", ahead_ics::calendar(*now_ms, entries));
+        out::raw(&ahead_ics::calendar(
+            *now_ms,
+            calendar.as_deref(),
+            entries,
+            cancelled,
+        ))?;
         Ok(true)
     } else {
         let (text, _) = client::render(&response);
@@ -3044,7 +3113,7 @@ async fn run(cli: Cli) -> Result<bool> {
                 eprintln!("Continue with ChatGPT in a browser on this computer:\n{url}");
             }))
             .await?;
-            println!("Connected. Run lg chatgpt-models to see available models.");
+            out::line("Connected. Run lg chatgpt-models to see available models.")?;
             return Ok(true);
         }
         #[cfg(all(unix, feature = "chatgpt-plan"))]
@@ -3058,7 +3127,7 @@ async fn run(cli: Cli) -> Result<bool> {
                 .and_then(|_| var("LG_BASE_URL"));
             let grant = plan_grant(base.as_deref(), &var)?;
             for slug in Box::pin(models(&grant)).await? {
-                println!("{slug}");
+                out::line(&slug)?;
             }
             return Ok(true);
         }
@@ -3134,7 +3203,10 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
-        Command::Reversibility => ask(&socket, &Request::Reversibility).await,
+        Command::Reversibility { command: None } => ask(&socket, &Request::Reversibility).await,
+        Command::Reversibility {
+            command: Some(ReversibilityCommand::Clear { tool }),
+        } => ask(&socket, &Request::ReversibilityClear { tool }).await,
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
         Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
         Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
@@ -3143,6 +3215,10 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::History { id, find } => ask(&socket, &history_request(id, find)).await,
         Command::Approve { id } => ask(&socket, &Request::Approve { id }).await,
         Command::Deny { id, reason } => ask(&socket, &Request::Deny { id, reason }).await,
+        Command::Undo { call, request } => ask(&socket, &Request::Undo { id: request, call }).await,
+        Command::Reconcile { id, happened } => {
+            ask(&socket, &Request::Reconcile { id, happened }).await
+        }
         Command::Refine(command) => ask(&socket, &command.request()?).await,
         Command::Recall {
             query,
@@ -3252,6 +3328,7 @@ async fn main() -> ExitCode {
     match Box::pin(run(empty_vars::parse::<Cli>())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
+        Err(error) if error.is::<out::ReaderGone>() => ExitCode::from(out::READER_GONE),
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::from(2)
@@ -3512,14 +3589,45 @@ mod tests {
     }
 
     #[test]
-    fn reversibility_takes_no_argument() {
+    fn reversibility_shows_the_counters_or_clears_one_tool() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
         assert!(matches!(
-            Cli::try_parse_from(["lg", "reversibility"])
-                .unwrap()
-                .command,
-            Command::Reversibility
+            command(&["lg", "reversibility"]).unwrap(),
+            Command::Reversibility { command: None }
         ));
-        assert!(Cli::try_parse_from(["lg", "reversibility", "--days", "3"]).is_err());
+        assert!(matches!(
+            command(&["lg", "reversibility", "clear", "note"]).unwrap(),
+            Command::Reversibility {
+                command: Some(ReversibilityCommand::Clear { tool })
+            } if tool == "note"
+        ));
+        assert!(command(&["lg", "reversibility", "clear"]).is_err());
+        assert!(command(&["lg", "reversibility", "--days", "3"]).is_err());
+    }
+
+    #[test]
+    fn undo_takes_a_step_and_reconcile_takes_an_answer() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        assert!(matches!(
+            command(&["lg", "undo", "3:0"]).unwrap(),
+            Command::Undo { call, request: None } if call == "3:0"
+        ));
+        assert!(matches!(
+            command(&["lg", "undo", "n1", "--request", "4"]).unwrap(),
+            Command::Undo { call, request: Some(4) } if call == "n1"
+        ));
+        // The words of the buttons and of the notice are the words here.
+        for happened in [
+            protocol::Happened::Ran,
+            protocol::Happened::NotRun,
+            protocol::Happened::Clear,
+        ] {
+            assert!(matches!(
+                command(&["lg", "reconcile", "4", happened.word()]).unwrap(),
+                Command::Reconcile { id: 4, happened: read } if read == happened
+            ));
+        }
+        assert!(command(&["lg", "reconcile", "4", "maybe"]).is_err());
     }
 
     #[test]
@@ -3581,6 +3689,9 @@ mod tests {
             Command::Spend { days } => assert_eq!(days, 1),
             _ => panic!("not spend"),
         }
+        // Zero days hold nothing, and the answer would read as a fact
+        // about the ledger (issue #522).
+        assert!(Cli::try_parse_from(["lg", "spend", "--days", "0"]).is_err());
         assert_eq!(super::spend_since(10 * 86_400_000, 7), 3 * 86_400_000);
         assert_eq!(super::spend_since(0, 1), -86_400_000);
     }

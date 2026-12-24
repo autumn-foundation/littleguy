@@ -13,6 +13,7 @@
 //! of littleguy. So the owner allows each one, in each mode.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -158,12 +159,16 @@ fn outside(path: &str) -> EditorAnswer {
 }
 
 /// Does `call` through the editor of `session`, with the folder `cwd`.
+///
+/// It sets `writing` right before the first write of an edit. From then on
+/// a cancel of the call must let it end, so the edit stays all or none.
 pub async fn run(
     peer: &Peer,
     session: &str,
     cwd: &Path,
     mode: Mode,
     call: EditorCall,
+    writing: &AtomicBool,
 ) -> EditorAnswer {
     match call.op {
         EditorOp::Read { path, line, limit } => {
@@ -173,11 +178,20 @@ pub async fn run(
             }
             read(peer, session, &full, line, limit).await
         }
-        EditorOp::Write { files } => write(peer, session, cwd, mode, &call.tool_call, &files).await,
+        EditorOp::Write { files } => {
+            let edit = Edit {
+                tool_call: &call.tool_call,
+                files: &files,
+                writing,
+            };
+            write(peer, session, cwd, mode, &edit).await
+        }
         EditorOp::Run { command, args } => {
             let line = Command { command, args, cwd };
             execute(peer, session, &call.tool_call, &line, RUN_LIMIT).await
         }
+        // The bridge takes a cancel itself, so none comes here.
+        EditorOp::Cancel => failed("a cancel is no work for the editor"),
     }
 }
 
@@ -405,14 +419,26 @@ async fn unchanged(
     Ok(())
 }
 
+/// The files that one `editor_edit` writes.
+struct Edit<'a> {
+    tool_call: &'a str,
+    files: &'a [FileWrite],
+    /// Set right before the first write.
+    writing: &'a AtomicBool,
+}
+
 async fn write(
     peer: &Peer,
     session: &str,
     cwd: &Path,
     mode: Mode,
-    tool_call: &str,
-    files: &[FileWrite],
+    edit: &Edit<'_>,
 ) -> EditorAnswer {
+    let Edit {
+        tool_call,
+        files,
+        writing,
+    } = *edit;
     let mut full = Vec::with_capacity(files.len());
     for file in files {
         let path = join(cwd, &file.path);
@@ -452,6 +478,7 @@ async fn write(
         Ok(Err(answer)) => return answer,
         Err(_) => return failed(LATE),
     }
+    writing.store(true, Ordering::Relaxed);
     for (done, (path, file)) in full.iter().enumerate() {
         if let Err(error) = put(peer, session, path, &file.new).await {
             let undone = undo(peer, session, &full[..done]).await;

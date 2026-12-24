@@ -199,9 +199,11 @@ fn ctx() -> ToolContext {
 type Layer = Box<dyn Fn(Arc<dyn Tool>) -> Arc<dyn Tool>>;
 
 /// The wrappers of this build, each alone, then all of them in the order
-/// of `daemon::reload`: traced, then watched, then spanned.
+/// of `daemon::reload`: uncopied, then traced, then watched, then spanned.
 fn wrappings(inner: &Arc<Declares>) -> Vec<(&'static str, Arc<dyn Tool>)> {
     let layers: Vec<(&'static str, Layer)> = vec![
+        #[cfg(feature = "masking")]
+        ("uncopied", Box::new(crate::uncopied::Uncopied::wrap)),
         #[cfg(feature = "self-debug")]
         ("traced", {
             let traces = Arc::new(crate::trace::Traces::default());

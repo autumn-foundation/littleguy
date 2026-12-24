@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 75] = [
+pub const ALL: [Feature; 76] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -151,6 +151,10 @@ pub const ALL: [Feature; 75] = [
     Feature {
         name: "heartbeat",
         on: cfg!(feature = "heartbeat"),
+    },
+    Feature {
+        name: "heartbeat-chat",
+        on: cfg!(feature = "heartbeat-chat"),
     },
     Feature {
         name: "followups",
@@ -467,7 +471,6 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "tick-model",
         ),
         (config.refine.is_some(), "[refine]", "refine"),
-        (config.heartbeat.is_some(), "[heartbeat]", "heartbeat"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
         (
@@ -488,8 +491,22 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         ),
     ]
     .into_iter()
+    .chain(heartbeat_needs(config))
     .chain(context_needs(config))
     .collect()
+}
+
+/// The parts of `[heartbeat]` that need a feature, as [`needs`] lists them.
+fn heartbeat_needs(config: &Config) -> [(bool, &'static str, &'static str); 2] {
+    let beat = config.heartbeat.as_ref();
+    [
+        (beat.is_some(), "[heartbeat]", "heartbeat"),
+        (
+            beat.is_some_and(|beat| beat.deliver.chat().is_some()),
+            "[heartbeat] deliver",
+            "heartbeat-chat",
+        ),
+    ]
 }
 
 /// The parts of `config` that shape the context or the memory and need a
@@ -727,6 +744,11 @@ mod tests {
             "tick-model",
         ),
         ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),
+        (
+            "owner = \"mark\"\n[heartbeat]\ndeliver = \"discord:42\"",
+            "[heartbeat] deliver",
+            "heartbeat-chat",
+        ),
         (
             "owner = \"mark\"\n[skills]\ndir = \"/tmp/skills\"",
             "[skills]",

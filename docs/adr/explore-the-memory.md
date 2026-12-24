@@ -19,6 +19,10 @@ store are the kinds of one owner: facts, episodes, notes, plans, skills
 and research. The reasons below now say what crowds an answer: ended
 versions and other kinds.
 
+Amended 2026-12-24 (issue #471): `typical` lists as an outlier only a
+node that stands apart, and `about` finds a name typed without its
+accents.
+
 ## Context
 
 littleguy reads its memory in AletheiaDB with two tools. `recall` finds
@@ -107,8 +111,12 @@ outside text. So they are one family with one effect and one label.
 - **`about`** takes an `entity`, an optional `topic` and a `limit` (1 to
   20, 10 by default). It needs the entity graph.
   1. The name finds its entity and its `SAME_AS` group in the facts
-     scope (ADR `memory-is-an-entity-graph`). A name with no entity
-     answers `no_entity`.
+     scope (ADR `memory-is-an-entity-graph`). A name with no exact key finds
+     the entity whose key differs only in accents, so `Sao Paulo` finds
+     `São Paulo`. A clean entity goes before one that only outside text
+     names. A name with no entity, or with two that fit and are not
+     merged, answers `no_entity`. `related` and `connect` read names the
+     same way. A merge takes exact names only.
   2. Each role reads the facts that name the group as subject
      (`SUBJECT`) or object (`OBJECT`), or the episodes that mention it
      (`MENTIONS`). With a topic, one hybrid query per role filters by
@@ -119,7 +127,8 @@ outside text. So they are one family with one effect and one label.
      guard fails a query past its cap, and never cuts it short, so the
      listing does not use it.
   3. Each row names its `role`: `subject`, `object` or `mentions`. A
-     fact that is outside text says `"outside": true`.
+     fact that is outside text says `"outside": true`. So does the row
+     of such a fact in every other view (issue #507).
 - **`duplicates`** takes an optional `topic`, a `threshold` of 0.8 to
   0.99 (0.92 by default) and a `limit` of pairs (1 to 20, 10 by
   default).
@@ -141,8 +150,14 @@ outside text. So they are one family with one effect and one label.
      `recall` finds them.
   2. Archetype scores the purity of each: its closeness to the centroid
      of the pool, from 0 to 1.
-  3. The answer is `core`, the purest, and `outliers`, the least pure.
-     No row is in both: with a small pool, each side takes at most half.
+  3. The answer is `core`, the purest, and `outliers`, the least pure of
+     the nodes that stand apart. A node stands apart when its distance
+     from the centroid, `1 - purity`, is at least twice the median
+     distance of the pool and at least 0.01 past it. The ratio fits an
+     embedder of any spread. The gap keeps near copies together.
+  4. So an even pool has no outliers, and neither has a pool under 4
+     nodes. No row is in both sides, and the core never holds a node that
+     stands apart.
 - **`stale`** takes a `limit` of 1 to 20 (10 by default).
   1. Each version of each fact of the facts scope is one observation. An
      ended version lived from its add time to its end. A current version
@@ -176,6 +191,7 @@ outside text. So they are one family with one effect and one label.
 
 - `bound`: an asked value falls in its range, and no value means the
   default.
+- `far`: which nodes of `typical` stand apart. The median node never does.
 - `split`: the core and the outliers of `typical` never share a row, and
   each holds at most `limit`.
 - `pair_key` and `kept`: a pair of `duplicates` shows once, never a node

@@ -220,7 +220,7 @@ fn off() -> Response {
 
 /// The answer while the memory store does not open: why, and what lg does.
 #[cfg(feature = "aletheia")]
-fn down_answer(why: &str) -> Response {
+pub fn down_answer(why: &str) -> Response {
     Response::Error {
         message: format!(
             "the memory does not open: {why}. lg serves with the memory off and leaves the \

@@ -85,6 +85,30 @@ fn a_bad_usage_is_refused() {
     assert!(refusal(&silent).unwrap().contains("needs a meaning"));
 }
 
+/// Issue 344: a comment of `(?x)` runs to the end of its line, so it must
+/// not take in the end of the wrapper.
+#[test]
+fn a_pattern_that_ends_in_a_comment_matches_the_whole_argument() {
+    for pattern in ["(?x)a#", "(?x) a # the letter"] {
+        let usage = Usage {
+            args: vec![arg("letter", pattern, true)],
+            exits: Vec::new(),
+        };
+        assert_eq!(refusal(&usage), None, "{pattern}");
+        assert_eq!(check(&usage, &args(&["a"])), Ok(()), "{pattern}");
+        for given in ["ab", "ba", "a\n", ""] {
+            assert!(check(&usage, &args(&[given])).is_err(), "{given:?}");
+        }
+    }
+    // A `#` outside `(?x)` is a plain character.
+    let plain = Usage {
+        args: vec![arg("tag", "a#", true)],
+        exits: Vec::new(),
+    };
+    assert_eq!(check(&plain, &args(&["a#"])), Ok(()));
+    assert!(check(&plain, &args(&["a#\n"])).is_err());
+}
+
 #[test]
 fn the_line_and_the_exits_read_as_declared() {
     assert_eq!(line(&walk()), "<repo> [depth]");

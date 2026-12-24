@@ -13,10 +13,11 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
 use littleguy_core::lately::ago;
+use littleguy_core::plural::counted;
 use littleguy_core::shelf::{DEFAULT_DAYS, MAX_DAYS, Shelf, advice};
 use serde::Deserialize;
 
-use super::{Answer, Request, ask, bar, note, page, signed, skill_url, unread};
+use super::{Answer, Request, ask, bar, note, page, signed, skill_url, unread, window};
 
 /// The windows that the page offers, in days.
 const WINDOWS: [u32; 4] = [7, DEFAULT_DAYS, 60, MAX_DAYS];
@@ -25,6 +26,7 @@ const WINDOWS: [u32; 4] = [7, DEFAULT_DAYS, 60, MAX_DAYS];
 #[derive(Debug, Deserialize)]
 pub(super) struct Window {
     /// The window in days.
+    #[serde(default, deserialize_with = "window::or_default")]
     days: Option<u32>,
 }
 
@@ -61,8 +63,8 @@ fn shelf_body(now_ms: i64, days: u32, partial: bool, catalog: bool, shelf: &Shel
                 div {
                     h1 { "Shelf" }
                     p {
-                        "Each kept skill beside the conversations of the last " (days)
-                        " days that read it. An idle skill sat on the shelf the whole time."
+                        "Each kept skill beside the conversations of the last "
+                        (counted(days.into(), "day")) " that read it. An idle skill sat on the shelf the whole time."
                     }
                 }
                 nav aria-label="Window" {

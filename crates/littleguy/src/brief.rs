@@ -6,15 +6,14 @@
 //! silent: the engine keeps it out of the transcript and delivers nothing.
 //!
 //! Any other answer goes to [`BriefDelivery`] through the recorded
-//! `agent_deliver` activity. The delivery sends it as a direct message to
+//! `agent_deliver` activity and [`crate::notices`]. The delivery sends it as a direct message to
 //! `brief.to`, on Discord or Slack, and keeps the report key in
 //! `memory.db`. The engine delivers at least once, so the key check makes
 //! one DM per brief.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use autumn_harvest_agent::{AgentError, BoxFuture, Delivery, ErrorKind, Report, ReportSource};
+use autumn_harvest_agent::{AgentError, ErrorKind, Report};
 use littleguy_channels::ChannelError;
 use littleguy_core::{BriefConfig, SenderId};
 use littleguy_stores::SqliteStores;
@@ -23,15 +22,12 @@ use crate::chats::Chats;
 
 /// Sends each brief as a direct message to the owner, once.
 ///
-/// It ignores every report that is not a heartbeat, because the channels
-/// send those answers themselves. It also ignores a heartbeat tick that
-/// was not a brief: the wake plan says which one it armed, and a heartbeat
-/// speaks in the web chat.
+/// [`crate::notices`] gives it only the answers of brief ticks: the wake
+/// plan says which kind it armed.
 pub struct BriefDelivery {
     stores: Arc<SqliteStores>,
     chats: Arc<Chats>,
     to: Option<SenderId>,
-    brief_armed: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for BriefDelivery {
@@ -44,24 +40,23 @@ impl std::fmt::Debug for BriefDelivery {
 
 impl BriefDelivery {
     /// A delivery to `config.to`. The chat client arrives later in
-    /// `chats`, when its channel starts. `brief_armed` is the flag of the
-    /// wake plan.
+    /// `chats`, when its channel starts.
     #[must_use]
-    pub fn new(
-        config: &BriefConfig,
-        stores: Arc<SqliteStores>,
-        chats: Arc<Chats>,
-        brief_armed: Arc<AtomicBool>,
-    ) -> Self {
+    pub fn new(config: &BriefConfig, stores: Arc<SqliteStores>, chats: Arc<Chats>) -> Self {
         Self {
             stores,
             chats,
             to: config.to.clone(),
-            brief_armed,
         }
     }
 
-    async fn send(&self, report: &Report) -> Result<(), AgentError> {
+    /// Sends `report`, unless it went out before.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the chat does not take it, so the engine tries
+    /// again, or when the store fails.
+    pub async fn send(&self, report: &Report) -> Result<(), AgentError> {
         let key = report.key();
         if self.stores.was_sent(&key)? {
             return Ok(());
@@ -84,29 +79,30 @@ impl BriefDelivery {
         });
         let text = with_ended(&text, &ended);
         tracing::debug!(%text, "the morning brief");
-        if let Some(user) = &self.to {
-            match self.chats.dm(user, &text, &[]).await {
-                Ok(()) => {}
-                Err(ChannelError::Off(service)) => {
-                    tracing::warn!(%service, "the brief names a user of a service that is off");
-                }
-                Err(error) => return Err(transport(&error)),
-            }
+        match &self.to {
+            Some(user) => dm_once(&self.stores, &self.chats, user, &key, &text).await,
+            None => self.stores.mark_sent(&key),
         }
-        self.stores.mark_sent(&key)
     }
 }
 
-impl Delivery for BriefDelivery {
-    fn deliver<'a>(&'a self, report: &'a Report) -> BoxFuture<'a, Result<(), AgentError>> {
-        Box::pin(async move {
-            if report.source != ReportSource::Heartbeat || !self.brief_armed.load(Ordering::SeqCst)
-            {
-                return Ok(());
-            }
-            self.send(report).await
-        })
+/// Sends `text` to `user`, then keeps `key` as sent. A service that is off
+/// gets no second try: the web chat holds the text.
+pub async fn dm_once(
+    stores: &SqliteStores,
+    chats: &Chats,
+    user: &SenderId,
+    key: &str,
+    text: &str,
+) -> Result<(), AgentError> {
+    match chats.dm(user, text, &[]).await {
+        Ok(()) => {}
+        Err(ChannelError::Off(service)) => {
+            tracing::warn!(%service, "a tick answers a user of a service that is off");
+        }
+        Err(error) => return Err(transport(&error)),
     }
+    stores.mark_sent(key)
 }
 
 /// `text` with a line that counts the `held` memory writes that wait for
@@ -163,7 +159,7 @@ fn with_ended(text: &str, ends: &[littleguy_stores::conflict::FactEnd]) -> Strin
 fn transport(error: &ChannelError) -> AgentError {
     AgentError::new(
         ErrorKind::Transport,
-        format!("the brief did not reach its chat: {error}"),
+        format!("the answer of a tick did not reach its chat: {error}"),
     )
 }
 
@@ -183,6 +179,7 @@ mod tests {
             at_ms: 1,
             restored_ms: restored.then_some(2),
             attempt: None,
+            displaced: None,
         }
     }
 

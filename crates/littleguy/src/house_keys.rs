@@ -253,7 +253,10 @@ pub fn config_names(config: &littleguy_core::Config) -> Vec<String> {
                 .iter()
                 .filter_map(|i| i.client_secret_env.clone()),
         );
-        names.extend(section.remote.iter().map(|r| r.bearer_env.clone()));
+        names.extend(section.remote.iter().map(|r| r.token_var().to_owned()));
+    }
+    if let Some(projects) = &config.projects {
+        names.push(projects.git_token_env.clone());
     }
     if let Some(relay) = &config.chat_relay {
         names.push(relay.bearer_env.clone());

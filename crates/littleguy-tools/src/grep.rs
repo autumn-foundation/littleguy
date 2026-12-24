@@ -81,11 +81,7 @@ fn hits(path: &str, text: &str, regex: &Regex, room: usize) -> (Vec<Hit>, bool) 
 fn grep(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
     let regex = pattern(input)?;
     let prefix = input["path"].as_str().unwrap_or_default();
-    let limit = input["limit"]
-        .as_u64()
-        .and_then(|limit| usize::try_from(limit).ok())
-        .unwrap_or(DEFAULT_GREP_MATCHES)
-        .max(1);
+    let limit = crate::limit_or(input, DEFAULT_GREP_MATCHES)?;
     let workspace = ctx
         .workspace
         .as_ref()

@@ -63,7 +63,9 @@ more than the engine keeps. It can only hide more from the front.
 - **A cargo feature, `steady-window`, on by default** (ADR 0026). The
   top-level key `steady_window = false` turns it off in a build with it. A
   build without it refuses `steady_window = true` at start and at a reload.
-  A reload applies a new window or switch from the next op.
+  A reload applies a new window or switch from the next op. ADR
+  `a-smaller-window-binds-the-next-call` makes that true for a smaller
+  window.
 - **`config_summary` shows the switch**, false when the build or the config
   sends the whole window.
 

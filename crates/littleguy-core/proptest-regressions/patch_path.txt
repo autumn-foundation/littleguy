@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 848390652c0ea39cccf9c5dd99f3c680858fe925843a9149b7e8dcf5ffa92fc1 # shrinks to parts = [".github", ".github", "Git~3"], tails = ["", "", "", ""]

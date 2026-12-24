@@ -151,10 +151,12 @@ fn trials_keep_their_answers_until_the_run_ends() {
     assert_eq!(trials[0].arm, "base");
     assert_eq!(trials[0].answer.as_deref(), Some("hi there"));
     assert_eq!(stores.prompt_trials_since(150).unwrap(), 1);
-    let spend = stores.prompt_trial_spend(0).unwrap();
+    let spend = stores
+        .off_ledger_spend(&[crate::off_ledger::PROMPT_EVALS], 0)
+        .unwrap();
     assert_eq!(spend.len(), 1);
-    assert_eq!(spend[0].cost_usd_micros, 800);
-    assert_eq!(spend[0].calls, 4);
+    assert_eq!(spend[0].1.cost_usd_micros, 800);
+    assert_eq!(spend[0].1.calls, 4);
     assert_eq!(stores.prompt_trial_mean_cost(10).unwrap(), Some(400));
 
     let version = RunEnd {

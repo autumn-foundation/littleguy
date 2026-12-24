@@ -37,10 +37,13 @@ midnight.
   `recorded_at`. Every offset of the tz database is a whole quarter hour,
   so no slot crosses a midnight. Thirty days are 2,880 slots at most, so
   the read never carries one row per call.
-- **Skill trials count.** Each eval trial of a skill runs on its own
-  temporary database, so its calls miss the ledger of the runtime. The
-  diary adds the trial usage that the stores keep, in the same slots, as
-  the spend does (ADR `a-skill-proves-its-gain`).
+- **Calls outside the ledger count.** Each eval trial of a skill or a
+  prompt runs on its own temporary database, and a vet or a task skill
+  calls the model outside a run. These calls miss the ledger of the
+  runtime, so a store keeps their usage. The diary adds them in the same
+  slots. The spend and the diary read one list,
+  `littleguy_stores::off_ledger::ALL`, so a new store reaches both
+  (ADR `a-skill-proves-its-gain`).
 - **The bar.** The bar of a day is its share of the busiest day, in whole
   percent, rounded up so a day that spent anything shows. It measures the
   cost, or the calls when no day has a price, as with the offline model.

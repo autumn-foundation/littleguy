@@ -76,9 +76,11 @@ fn each_vet_call_counts_as_spend_of_its_model() {
             ..vet(Some(3), "c", "clear", 30)
         })
         .unwrap();
-    let spend = stores.vet_spend(0).unwrap();
+    let spend = stores
+        .off_ledger_spend(&[crate::off_ledger::SKILL_VETS], 0)
+        .unwrap();
     assert_eq!(spend.len(), 1);
-    let row = &spend[0];
+    let row = &spend[0].1;
     assert_eq!(
         (
             row.calls,
@@ -89,7 +91,14 @@ fn each_vet_call_counts_as_spend_of_its_model() {
         ),
         (2, 101, 21, 7, 1)
     );
-    assert_eq!(stores.vet_spend(15).unwrap()[0].calls, 1);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[crate::off_ledger::SKILL_VETS], 15)
+            .unwrap()[0]
+            .1
+            .calls,
+        1
+    );
 }
 
 #[test]

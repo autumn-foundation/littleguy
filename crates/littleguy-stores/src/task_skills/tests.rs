@@ -99,14 +99,16 @@ fn the_spend_counts_each_call_and_the_unpriced_ones() {
     stores.add_task_skill(&skill(10, Some(7))).unwrap();
     stores.add_task_skill(&skill(20, None)).unwrap();
     stores.add_task_skill(&skill(5, Some(100))).unwrap();
-    let spend = stores.task_skill_spend(10).unwrap();
+    let spend = stores
+        .off_ledger_spend(&[crate::off_ledger::TASK_SKILLS], 10)
+        .unwrap();
     assert_eq!(spend.len(), 1);
     assert_eq!(
         (
-            spend[0].calls,
-            spend[0].input_tokens,
-            spend[0].cost_usd_micros,
-            spend[0].unpriced
+            spend[0].1.calls,
+            spend[0].1.input_tokens,
+            spend[0].1.cost_usd_micros,
+            spend[0].1.unpriced
         ),
         (2, 200, 7, 1)
     );

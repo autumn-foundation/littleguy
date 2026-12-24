@@ -55,8 +55,10 @@ Nothing sets them beside the brief.
   time is the median first turn less 15 minutes, down to a round five
   minutes. When it is 30 minutes or more from the median brief, the
   answer names it. When the schedule has one plain minute and one plain
-  hour, the answer gives the `[brief] schedule` line to paste, with the
-  day fields of the old schedule kept. Otherwise it asks the owner to
+  hour, the answer gives the `[brief] schedule` line to set, with the
+  day fields of the old schedule kept. It gives the line alone, not a
+  section: a pasted section would drop the `timezone`, `to` and `prompt`
+  of the owner (issue #414). Otherwise it asks the owner to
   move the morning slot by hand.
 - **It changes nothing.** The owner reads the line, edits `lg.toml` and
   runs `lg reload`. The read never writes the config and never changes

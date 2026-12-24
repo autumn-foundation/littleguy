@@ -152,7 +152,8 @@ mod tests {
         assert!(html.contains("title=\"Mon 09:00, 2 turns\""));
         assert!(html.contains("32 turns in the last 28 days"));
         assert!(html.contains("id=\"partial\""));
-        assert!(html.contains("quiet = &quot;23:00-07:00&quot;"));
+        assert!(html.contains("<code>quiet = &quot;23:00-07:00&quot;</code>"));
+        assert!(html.contains("in the [heartbeat] section of lg.toml"));
         assert!(
             html.contains("aria-current=\"page\" href=\"/rhythm?days=28\"")
                 || html.contains("href=\"/rhythm?days=28\" aria-current=\"page\"")

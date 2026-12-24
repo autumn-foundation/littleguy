@@ -366,7 +366,8 @@ impl Advice {
                 };
                 let then = if schedule.is_some() {
                     format!(
-                        " To have it ready at {}, put this in lg.toml and run lg reload:",
+                        " To have it ready at {}, set this in the [brief] section of lg.toml, \
+                         keep its other keys, and run lg reload:",
                         clock(*at)
                     )
                 } else {
@@ -380,14 +381,16 @@ impl Advice {
         }
     }
 
-    /// The lines to paste into `lg.toml`, when there are any.
+    /// The line to set in the `[brief]` section of `lg.toml`, when there is
+    /// one. It has no section header: a pasted section would replace the
+    /// `timezone`, `to` and `prompt` of the owner (issue #414).
     #[must_use]
     pub fn snippet(&self) -> Option<String> {
         match self {
             Self::Move {
                 schedule: Some(schedule),
                 ..
-            } => Some(format!("[brief]\nschedule = \"{schedule}\"")),
+            } => Some(format!("schedule = \"{schedule}\"")),
             _ => None,
         }
     }
@@ -505,12 +508,38 @@ mod tests {
         assert_eq!(
             advice.text(),
             "The brief lands at 07:30 and you first write at about 09:10, so it waits 1h 40m. \
-             To have it ready at 08:55, put this in lg.toml and run lg reload:"
+             To have it ready at 08:55, set this in the [brief] section of lg.toml, \
+             keep its other keys, and run lg reload:"
         );
         assert_eq!(
             advice.snippet().as_deref(),
-            Some("[brief]\nschedule = \"55 8 * * 1-5\"")
+            Some("schedule = \"55 8 * * 1-5\"")
         );
+    }
+
+    /// Issue #414: a whole `[brief]` section to paste dropped the zone and
+    /// the chat user of the brief.
+    #[test]
+    fn a_brief_that_follows_the_advice_keeps_its_zone_and_its_user() {
+        let toml = |line: &str| {
+            format!(
+                "owner = \"mark\"\n[memory]\ntimezone = \"Europe/Paris\"\n\
+                 [brief]\n{line}\ntimezone = \"UTC\"\nto = \"discord:123\"\n"
+            )
+        };
+        let old = "schedule = \"0 6 * * *\"";
+        let days: Vec<Day> = (1..=5)
+            .map(|n| day(&format!("2026-12-0{n}"), 6 * 60, &[9 * 60 + 10]))
+            .collect();
+        let line = advice(&tally(&days), Some(&brief("0 6 * * *")))
+            .snippet()
+            .unwrap();
+        let parse = |text: &str| crate::config::Config::parse(text).unwrap().brief.unwrap();
+        let before = parse(&toml(old));
+        let after = parse(&toml(&line));
+        assert_eq!(after.schedule, "55 8 * * *");
+        assert_eq!(after.timezone, before.timezone);
+        assert_eq!(after.to, before.to);
     }
 
     #[test]

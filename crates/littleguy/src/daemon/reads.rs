@@ -278,6 +278,25 @@ impl View {
         }))
     }
 
+    /// A request of the prompt coach (ADR `the-coach-checks-its-quotes`).
+    /// It waits on the model. Beside the loop, it holds no chat back.
+    #[cfg(feature = "coach")]
+    async fn coach(&self, request: &Request) -> Result<Response> {
+        super::coach::answer(self.refine.as_deref(), request).await
+    }
+
+    /// The coach is off in a build without it.
+    #[cfg(not(feature = "coach"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with the coach reads the model of the view"
+    )]
+    fn coach(&self, _request: &Request) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("the prompt coach", "coach"),
+        }))
+    }
+
     /// The spend or the diary, the two reads of the cost ledger.
     async fn ledger(&self, request: &Request) -> Result<Response> {
         match request {
@@ -592,6 +611,7 @@ impl View {
             // A dry run waits on one model call per item. Beside the loop,
             // it holds no chat, approval or timer back.
             Request::VetKept { name } => self.vet_kept(name.as_deref()).await,
+            Request::CoachQuotes { .. } | Request::CoachTidy { .. } => self.coach(request).await,
             #[cfg(feature = "refine")]
             Request::Overlays | Request::OverlayShow { .. } => {
                 super::refine::read(self.refine.as_deref(), request.clone()).await

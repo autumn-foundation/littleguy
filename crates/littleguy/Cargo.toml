@@ -70,7 +70,7 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 reqwest_13 = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -369,6 +369,11 @@ refine = []
 # overlay per cause and judge it on held-out cases (ADR
 # `a-prompt-edit-proves-itself`).
 prompt-optimizer = ["skills", "trajectory", "littleguy-stores/prompts"]
+# The two model requests of the prompt coach in zerg: which words of a text
+# cover an item, and an edit that fits an answer into the text. Code checks
+# both (ADR `the-coach-checks-its-quotes`). They use the model of `refine`
+# through the prompt optimizer. It adds no crate.
+coach = ["refine", "prompt-optimizer"]
 # `[[camel.route]]`: Apache Camel routes that feed the assistant. A route
 # with `reply` waits for the answer and returns it (ADR 0054). A route with
 # `tool` is a route that the assistant calls (ADR 0055).

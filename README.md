@@ -505,6 +505,10 @@ got. Set the old model back to roll back a move that has not switched yet
 what it removes, so `recall` no longer finds it now. The history stays, as
 AletheiaDB keeps it immutable.
 
+AletheiaDB 0.5 opens a directory of 0.4 in place, but 0.4 cannot open it
+again. To keep a way back to an older `lg`, stop `lg serve` and copy
+`memory.aletheia` before the upgrade.
+
 `history` under `[memory]` turns on the temporal vector index of AletheiaDB.
 A recall with `as_of` then also finds what a clear removed after that time,
 as far back as the snapshots reach. Each write that changes a vector takes a
@@ -656,7 +660,8 @@ tools = []                      # more tools, such as "fleet__fleet_chat"
   Seal the key as `LG_BRAVE_API_KEY` (see [House keys](#house-keys)), or
   set it in the environment; without it there is no search tool.
 - The workspace keeps its files in `workspace/`, next to `lg.db`, and they
-  survive a restart. A path stays inside the workspace. `search_notes`
+  survive a restart. With `LG_SAN_MATEO_KEY` they are encrypted on disk
+  (see [House keys](#house-keys)). A path stays inside the workspace. `search_notes`
   finds the files that hold some words, so littleguy can find a file
   whose path it forgot. It reads no note: `read_note` with a query
   searches those. It only reads, so a heartbeat may use it. It comes
@@ -1329,6 +1334,11 @@ lg run "summarize the files in this folder"
 echo "fix the failing test" | lg run -    # `-` reads the task from stdin
 ```
 
+A task is one message, and one message holds at most 256 KiB, counted as
+JSON, where a line break takes two bytes. The lines that `lg` puts over
+the task, such as the time, count too. A longer task fails and says so.
+Put the long part in a file, and name the file in the task.
+
 It reads the config as `lg serve` does (`--config`, `LG_CONFIG_TOML` or
 the default file) and takes the same model flags: `--model`,
 `--model-name`, `--base-url`, `--reasoning` and the rest. When the
@@ -1355,7 +1365,10 @@ the op, as the first tick of
   `--message-id` on it runs nothing again. A run of an earlier version
   does not count: its key had no `cli-id-` prefix. `LG_DB` does not
   apply: only `--db` names a database, so a task never lands in the
-  conversation of `lg serve` by accident.
+  conversation of `lg serve` by accident. An op is durable, so a task
+  that `--timeout` or a signal cut in a model call is not lost on a kept
+  `--db`: the next task there finishes it first. That takes time, which
+  counts toward the `--timeout` of the next task, and tokens.
 - **Flags of its own.** `--message-id` names the task, and the session of
   its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
   tool rounds and wins over `max_steps` of the config.
@@ -1376,8 +1389,8 @@ the op, as the first tick of
   text that the model wrote beside a tool round that ran, if any), a call that
   waits for an approval (`lg run` cannot approve one), `--timeout`, or an
   answer that cannot be written to stdout. `2` when the task could not
-  start, such as a bad config, a missing key or a database that another
-  `lg` holds. `SIGINT`, `SIGTERM` and `SIGHUP` stop the task as
+  start, such as a bad config, a missing key, a task too long for one
+  message or a database that another `lg` holds. `SIGINT`, `SIGTERM` and `SIGHUP` stop the task as
   `--timeout` does, and the status is 128 and the number of the signal,
   such as `143` for `SIGTERM`.
 - **Processes.** Before it exits, `lg run` kills each process that it
@@ -1438,7 +1451,8 @@ files = false                      # the files are in /app: run_code reads and w
 
 The command line, as the manifest of the Harness Leaderboard would run it,
 with the key of the meter in `OPENAI_API_KEY`. The task comes on stdin,
-because Linux caps one argument at 128 KiB:
+because Linux caps one argument at 128 KiB. On stdin, the 256 KiB of one
+message is the cap:
 
 ```sh
 lg run --config /installed-agent/lg.toml \
@@ -1483,7 +1497,8 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
 - **Commands.** `/new`, `/approvals`, `/ahead`, `/lately`, `/spend` and
   `/recall` run as `lg` runs them, and answer with the same text.
 - **Restarts.** After Zed or `lg serve` restarts, the last thread reopens
-  with its turns, and your next message goes on in it. That needs the
+  with its last 200 turns, and your next message goes on in it. A longer
+  thread first says how many older turns stay in `lg history`. That needs the
   thread to be in the conversation that goes on now. A thread that a
   `/new` left behind, or one where you typed nothing since the `/new`,
   does not reopen. Start a new thread then: it goes on with the current
@@ -2367,7 +2382,7 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | none | `DISCORD_BOT_TOKEN` | unset: no Discord |
 | none | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | unset: no Slack |
 | none | `SLACK_SIGNING_SECRET` | unset: Slack over Socket Mode, if at all |
-| none | `LG_SAN_MATEO_KEY` | required with `[san_mateo]` or a `house-keys.json` |
+| none | `LG_SAN_MATEO_KEY` | required with a local `[san_mateo]` or a `house-keys.json`. It also encrypts the workspace |
 | none | `LG_SAN_MATEO_KEY_ID`, `LG_SAN_MATEO_KEY_RETIRED` | `k1`, unset: only for a rotation |
 | none | `LG_HOOK_TOKEN` | required with `[hooks]` |
 | none | `LG_REPLICA_ACCESS_KEY_ID`, `LG_REPLICA_SECRET_ACCESS_KEY` | required with `[durability.replica.s3]` |
@@ -2403,6 +2418,17 @@ both. A name that is not sealed still comes from the environment, so a
 setup with no file works as before. A value never comes from an argument.
 `lg serve` reads the file at start, so a change applies at the next start.
 A sealed key that does not open stops the start and names the key.
+
+The ring also encrypts the workspace. The first start with
+`LG_SAN_MATEO_KEY` makes a data key and seals it in `house-keys.json` as
+`workspace-key`. Each new snapshot in `workspace/` is then encrypted, and
+an older plain one is encrypted when a file tool first reads it. So keep
+`house-keys.json` and `workspace/` together in a backup: without the key,
+the files are lost. `lg keys remove workspace-key` refuses while
+`workspace/` exists or an `lg` runs. An `lg` from before this change cannot read an
+encrypted workspace. With no `LG_SAN_MATEO_KEY`, the snapshots stay plain
+and the log says so
+([ADR](docs/adr/the-workspace-is-encrypted-at-rest.md)).
 
 To rotate the ring, keep the old key as retired under its id, set a new
 key with a new id, and seal each key again:

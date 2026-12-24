@@ -762,12 +762,8 @@ fn propose_outside(
             "the consolidation needs the memory store",
         )));
     };
-    let present: Vec<String> = skills::load(dir)?
-        .skills
-        .into_iter()
-        .map(|skill| skill.name)
-        .collect();
-    Ok(crate::skill_merge::outside::take(stores, &present, config.on, key, sources)?.err())
+    let kept = skills::load(dir)?.skills;
+    Ok(crate::skill_merge::outside::take(stores, &kept, config.on, key, sources)?.err())
 }
 
 /// Declines the waiting draft `draft`, or a merge draft that the gate
@@ -1799,6 +1795,7 @@ pub(super) fn eval_run_entry(
             rounds: trial.rounds,
             tokens: trial.tokens,
             ms: trial.ms,
+            skill_load: trial.skill_load.map(|seen| seen.label().to_owned()),
         };
         match trial.arm {
             Arm::With => case.with.push(entry),

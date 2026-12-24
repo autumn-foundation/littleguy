@@ -270,6 +270,21 @@ dimensions:
 0.4 also fixes an open that failed with "a temporal rule was violated"
 after a retract (AletheiaDB#3950).
 
+### AletheiaDB 0.5 (amended 2026-12-24)
+
+`autumn-plugin-aletheiadb` 0.6.0 brings AletheiaDB 0.5.0. A stored string
+stays the same after a kill (AletheiaDB#4021), and a replay counts each
+version one time (AletheiaDB#4072).
+
+- **There is no way back.** 0.5.0 opens a directory of 0.4.0 in place. But
+  0.4.0 refuses a directory after 0.5.0 wrote to it
+  (`Unsupported WAL version: 17`). To go back to an older `lg`, stop
+  `lg serve` and copy the directory before the upgrade.
+- **The engine locks the directory too.** A second open fails, also from a
+  tool such as `aletheia` that does not know the lock file of littleguy.
+  The open then says that another process holds the directory. It does not
+  take that error for a change of the temporal index settings.
+
 ### A recall with no time (amended 2026-12-08)
 
 Issue 128: a recall with no `as_of` kept only the current facts. The tool

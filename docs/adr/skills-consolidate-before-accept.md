@@ -96,7 +96,8 @@ revision. The owner can still split it with "Keep as a new skill",
 which records the choice.
 
 **The cluster gate.** lg groups the kept skills and waiting drafts by
-overlap, with single-link clustering at `cluster_at` (default 450). A
+overlap, with complete-link clustering at `cluster_at` (default 550):
+every two members of a cluster overlap at or above the line. A
 cluster of three or more queues a merge proposal on its own:
 
 1. One model call writes the merged skill and its record. The prompt
@@ -163,7 +164,7 @@ their matrices. zerg renders it (zerg ADR `skills-merge-with-evidence`).
 |---|---|---|---|
 | `on` | `true` | | Off: no gates, no merges, drafts as today |
 | `distinct_below` | `600` | 0 to 1000 | Above this, a draft is a variant |
-| `cluster_at` | `450` | 0 to 1000 | The link of a cluster |
+| `cluster_at` | `550` | 0 to 1000 | The least overlap of each two members of a cluster |
 | `cluster_min` | `3` | 2 to 10 | A merge needs this many members |
 | `per_category` | `5` | 1 to 32 | Kept skills per category |
 
@@ -174,7 +175,8 @@ their matrices. zerg renders it (zerg ADR `skills-merge-with-evidence`).
   construction.
 - A merge costs one model call and the eval trials of up to 15 cases.
   The trials are charged to the agent, as all eval trials are.
-- The thresholds are guesses. The cheap first experiment is to take an
+- `distinct_below` is a guess, and `cluster_at` is checked on synthetic
+  skills only (see the build notes). The cheap first experiment is to take an
   agent's accepted skills, cluster them, and run the route evals of the
   context gate (`gate_log`) before and after the merge. That is about 20
   queries, not a power study. lg exposes it as `lg skills cluster
@@ -233,6 +235,29 @@ the merges:
 - The council accepts and declines a merge draft the same way.
 - `propose_merge`, the owner request for a cluster across agents, ships
   in its own PR, before the zerg side. Its build notes follow step 4.
+
+The cluster rule changed after the build (issue #560). It was a single
+link at 450. On synthetic libraries of 39 skills over lg's own tools, one
+chance link joined two procedures in 50 of 50 libraries, and each such
+cluster queued a merge:
+
+- **Each two members must overlap at the line.** One skill between two
+  procedures no longer joins them. The nearest clusters join first.
+- **The kept skills cluster first, and the waiting drafts then join.** So
+  a draft never splits a cluster of kept skills. A merge draft is near all
+  of its sources, and it must not take one from the others.
+- **The line is 550.** At 450 the new rule still mixed 7 of 50 libraries
+  of a second corpus, over the limit of 5. The line of 550 was then fixed
+  before the first score on a third corpus. It mixed 4 of 50 with traces
+  and 5 of 50 without. The test `skill_clusters` holds all three.
+- The mixes that stay are skills with the same tools, such as a news
+  digest and a fact check that lost its last step. The score reads tools
+  only, so it cannot tell them apart. The eval gate and the owner still
+  check each merge.
+- The cost is a merge that comes later: about one procedure in four keeps
+  its three variants in two clusters. The old rule split or mixed more.
+- `distinct_below` stays at 600. The assay left it undetermined, with a
+  recall of 0.76 and almost no false variant.
 
 Step 3 ships in two parts. Part 3a adds `usage` to scripts:
 
@@ -315,6 +340,11 @@ Step 4 stores `validated_on` on the kept evals:
 - lg keeps the ask in `outside_merges` (schema 35). A retry with the same
   key, or an open ask of the same digest, keeps one ask. Closed asks keep
   the newest 20.
+- An accepted ask stands for a later ask of its key or digest while its
+  merge is in place, since no draft could answer a second ask. The merge
+  is in place while the merged skill is kept. It is undone once the owner
+  retires that skill, or writes back the source text that had its name.
+  A declined or undone ask frees its key, so the owner may ask again.
 - `skill_consolidation` lists each open ask in `asks`, with its number,
   digest, sources and draft, also while the consolidation is off. The
   Skills tab shows Keep apart on an ask that no draft answers (issue 545).

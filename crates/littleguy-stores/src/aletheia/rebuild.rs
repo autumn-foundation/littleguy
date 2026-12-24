@@ -1,7 +1,7 @@
 //! The rebuild of a scope whose stored blocks do not decode (ADR
 //! `a-scope-that-does-not-decode`).
 //!
-//! AletheiaDB 0.4.0 can give back another string for a stored property
+//! AletheiaDB 0.4.0 could give back another string for a stored property
 //! (AletheiaDB#4021). Then the `blocks` of a `MemoryScope` node do not
 //! decode, and each edit of that scope fails. The live `Fact` nodes of the
 //! scope hold the same entries, one node for each entry. So a read makes
@@ -11,7 +11,10 @@
 //! new label on an entry, ends the old fact and adds a new fact last. So
 //! such an entry can move to the end of its block.
 //!
-//! Remove this module when a release has AletheiaDB#4022.
+//! AletheiaDB 0.5.0 keeps each string. But it opens a directory that 0.4.0
+//! wrote, and that directory can hold a changed string already. So this
+//! module stays until each memory started once on 0.5.0 or later: that
+//! start writes the repair.
 
 use std::collections::{BTreeMap, BTreeSet};
 

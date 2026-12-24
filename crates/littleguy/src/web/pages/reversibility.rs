@@ -14,7 +14,7 @@ use autumn_web::prelude::*;
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
-use littleguy_core::reversibility::{Tally, cell_name};
+use littleguy_core::reversibility::{OLD_COUNTS, Tally, cell_name};
 
 use crate::protocol::DemotedTool;
 
@@ -132,7 +132,10 @@ fn reversibility_body(
                     " in lg.toml and restart to count what enforce would do."
                 },
                 None => p.empty { "No counters yet. They start with the next op." },
-                Some(counters) => (tally_body(&Tally::of(counters))),
+                Some(counters) => {
+                    @if mode == "off" { p #old-counts { (OLD_COUNTS) "." } }
+                    (tally_body(&Tally::of(counters)))
+                },
             }
         }
     }
@@ -213,6 +216,16 @@ mod tests {
         assert_eq!(html.matches("data-rule=\"deny\"").count(), 1);
         assert!(html.contains("write, irreversible"));
         assert!(html.contains("Unknown outcomes: timeout 1"));
+    }
+
+    #[test]
+    fn off_says_that_the_counts_are_old() {
+        let mut counters = RevCounters::default();
+        counters.calls.declared.write_irreversible = 1;
+        let off = reversibility_body("off", Some(&counters), &[], None).into_string();
+        assert!(off.contains(OLD_COUNTS), "{off}");
+        let shadow = reversibility_body("shadow", Some(&counters), &[], None).into_string();
+        assert!(!shadow.contains(OLD_COUNTS), "{shadow}");
     }
 
     #[test]

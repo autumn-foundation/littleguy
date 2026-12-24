@@ -119,7 +119,8 @@ outside text. So they are one family with one effect and one label.
      guard fails a query past its cap, and never cuts it short, so the
      listing does not use it.
   3. Each row names its `role`: `subject`, `object` or `mentions`. A
-     fact that is outside text says `"outside": true`.
+     fact that is outside text says `"outside": true`. So does the row
+     of such a fact in every other view (issue #507).
 - **`duplicates`** takes an optional `topic`, a `threshold` of 0.8 to
   0.99 (0.92 by default) and a `limit` of pairs (1 to 20, 10 by
   default).

@@ -1423,6 +1423,9 @@ pub struct Daemon {
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
+    /// The memory upkeep of `lg run`, which stops with the daemon.
+    #[cfg(feature = "aletheia")]
+    catch_up: Option<one_shot::CatchUp>,
     /// The commit count of the runtime database (ADR
     /// `a-quiet-tick-replays-nothing`).
     commits: littleguy_stores::runtime_state::Commits,
@@ -1703,6 +1706,8 @@ impl Daemon {
             disk: None,
             state_reader: Arc::default(),
             finish: one_shot::Finish::Ticker,
+            #[cfg(feature = "aletheia")]
+            catch_up: None,
             commits,
             quiet: None,
             listed: None,

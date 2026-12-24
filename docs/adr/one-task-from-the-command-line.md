@@ -76,6 +76,19 @@ only a tick or a skill request does that otherwise, and `lg run` never
 ticks. It drives no run and fires no schedule. The roll to a new profile
 needs no step here: each message rolls the run itself.
 
+**The memory catches up once** (amended 2026-12-24, issue #507). A memory
+that moved from `memory.db` has no vectors and no entities, so `recall`
+and `explore` find nothing in it. The daemon of `lg serve` fills both in
+the background, and `lg run` started neither, so a memory that only
+`lg run` used stayed empty to each search. Now `lg run` links the entities
+and fills the vectors that wait, one pass each, before the op. It waits at
+most five seconds. A pass that needs longer, as with a slow remote
+embedder, goes on beside the op and stops with the daemon. Each batch that
+it wrote stays, and the next run on that `--db` goes on from there. On a
+fresh database nothing waits, so the pass calls no embedder. The fresh
+assistant of an editor runs the loop of `lg serve`, which has its own
+upkeep.
+
 **A section whose service `lg run` never starts is refused by name**, as a
 config section of a missing feature is (ADR 0026), rather than ignored:
 `[durability]`, `[hooks]`, `[chat_relay]`, `[[camel.route]]`, `[jobs]`,
@@ -215,7 +228,8 @@ dropped) skips the export. Either way, no file is written, and stderr
 says why. A failed export does not change the exit status.
 
 **`lg run` never starts** a socket, the pages or the hooks, the ticker, a
-chat, a camel route, San Mateo, the config watcher, the memory upkeep, the
+chat, a camel route, San Mateo, the config watcher, the memory health
+samples, the
 council or a background job. The daemon goes before the process ends, and
 its runtime lock with it. The MCP servers of `[[mcp.server]]` start as in
 `lg serve`. A server that runs as a child dies before `lg` exits, on

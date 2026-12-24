@@ -210,3 +210,150 @@ async fn a_one_shot_daemon_reads_the_marks_before_its_op() {
         "the one-shot daemon read the mark"
     );
 }
+
+/// The hashing embedder. A call that embeds the moved fact waits `delay`,
+/// and `fills` counts such calls in flight. The op embeds its own episode,
+/// so no other call waits.
+#[cfg(feature = "aletheia")]
+#[derive(Debug)]
+struct SlowHash {
+    inner: littleguy_core::embed::HashingEmbedder,
+    delay: Duration,
+    fills: Arc<AtomicU64>,
+}
+
+/// One call in flight. A call that stops counts down too.
+#[cfg(feature = "aletheia")]
+struct InFlight(Arc<AtomicU64>);
+
+#[cfg(feature = "aletheia")]
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "aletheia")]
+impl littleguy_core::embed::Embedder for SlowHash {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn dimensions(&self) -> u32 {
+        self.inner.dimensions()
+    }
+
+    fn embed<'a>(
+        &'a self,
+        texts: &'a [String],
+    ) -> autumn_harvest_agent::BoxFuture<'a, Result<Vec<Vec<f32>>, AgentError>> {
+        Box::pin(async move {
+            if texts.iter().any(|text| text.contains("carol")) {
+                self.fills.fetch_add(1, Ordering::SeqCst);
+                let _call = InFlight(Arc::clone(&self.fills));
+                tokio::time::sleep(self.delay).await;
+            }
+            self.inner.embed(texts).await
+        })
+    }
+}
+
+/// A store that holds the one fact `bob | knows | carol`, moved from
+/// `memory.db`, so it waits for its vector and its entities.
+#[cfg(feature = "aletheia")]
+async fn moved_memory(
+    delay: Duration,
+    fills: &Arc<AtomicU64>,
+) -> Arc<littleguy_stores::aletheia::AletheiaStores> {
+    use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryStore};
+    let stores = littleguy_stores::aletheia::AletheiaStores::open_in_memory(
+        Arc::new(SlowHash {
+            inner: littleguy_core::embed::HashingEmbedder::default(),
+            delay,
+            fills: Arc::clone(fills),
+        }),
+        0,
+    )
+    .await
+    .unwrap();
+    let old = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+    let op = MemoryOp::Add {
+        block: String::from("memory"),
+        text: String::from("bob | knows | carol"),
+    };
+    old.apply(&crate::recall::scope_of("mark"), op, &EditKey::new("k1"))
+        .await
+        .unwrap();
+    assert!(stores.import(old.memory_rows().unwrap()).await.unwrap());
+    Arc::new(stores)
+}
+
+#[cfg(feature = "aletheia")]
+fn open_on(
+    dir: &tempfile::TempDir,
+    stores: &Arc<littleguy_stores::aletheia::AletheiaStores>,
+) -> Daemon {
+    Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config(),
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        Extras {
+            aletheia: Some(Arc::clone(stores)),
+            ..Extras::default()
+        },
+    )
+    .unwrap()
+    .finishing_ops()
+}
+
+/// Issue 507: only `lg serve` filled the vectors and linked the entities,
+/// so a memory that moved from `memory.db` stayed empty under `lg run`.
+#[cfg(feature = "aletheia")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_shot_daemon_makes_a_moved_memory_searchable_before_its_op() {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = moved_memory(Duration::ZERO, &Arc::default()).await;
+    let mut daemon = open_on(&dir, &stores);
+    let scope = crate::recall::scope_of("mark");
+    let ask = serde_json::json!({"query": "who does bob know", "kind": "facts"});
+    let recall = crate::recall::parse(&ask, &scope).unwrap();
+    assert_eq!(stores.recall(&recall).await.unwrap().len(), 0);
+    daemon.catch_up_memory().await;
+    let hits = stores.recall(&recall).await.unwrap();
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    #[cfg(all(feature = "explore", feature = "entity-graph"))]
+    {
+        let ask = serde_json::json!({"view": "about", "entity": "bob"});
+        let view = crate::explore::parse(&ask, &scope, 0).unwrap();
+        let reply = crate::explore::run(&stores, &view).await.unwrap();
+        assert_eq!(reply["rows"].as_array().map(Vec::len), Some(1), "{reply}");
+    }
+}
+
+/// A slow embedder never holds the task, and the pass stops with the
+/// daemon.
+#[cfg(feature = "aletheia")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_catch_up_goes_on_beside_the_op_and_stops_with_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let fills = Arc::new(AtomicU64::new(0));
+    let stores = moved_memory(Duration::from_secs(600), &fills).await;
+    let mut daemon = open_on(&dir, &stores);
+    daemon.catch_up_within(Duration::from_millis(200)).await;
+    let reply = daemon.handle_request(UID, request("k-1", "hello")).await;
+    assert!(
+        matches!(reply, Response::Reply { .. }),
+        "the op has a reply"
+    );
+    assert_eq!(fills.load(Ordering::SeqCst), 1, "the pass goes on");
+    drop(daemon);
+    for _ in 0..200 {
+        if fills.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the pass outlived its daemon");
+}

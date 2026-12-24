@@ -2,6 +2,10 @@
 
 ## Status
 
+Superseded, 2026-12-24. AletheiaDB 0.5.0 counts a replayed version one time
+(AletheiaDB#4072), so the `miscounted` flag is gone. A zerg that knows the
+flag reads a missing one as false.
+
 Accepted, 2026-12-16. Roadmap entry
 [a-miscount-never-fails-the-health](../roadmap/a-miscount-never-fails-the-health.md).
 It amends one decision of

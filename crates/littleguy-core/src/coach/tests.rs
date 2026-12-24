@@ -96,7 +96,7 @@ fn a_tidy_may_use_a_name_of_the_text_and_a_strict_word_of_the_answer() {
 #[test]
 fn a_tidy_holds_the_mark_before_a_name() {
     for name in [
-        ".env", "--force", "-f", "$home", "../up", "./here", "~/notes",
+        ".env", "--force", "-f", "$home", "../up", "./here", "~/notes", "/",
     ] {
         let with = format!("Use `{name}`.");
         let edit = edit("Be brief.", &with);

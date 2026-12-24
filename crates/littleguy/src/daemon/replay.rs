@@ -10,12 +10,11 @@
 //! The kept turns are those of the web, the CLI and the editor. A Slack or
 //! Discord message shows only while the window holds it.
 
-use std::path::Path;
-
 use anyhow::Result;
 use autumn_harvest_agent::{AgentId, AgentState};
 use littleguy_acp::load::{MAX_REPLAY, replay_from};
 use littleguy_stores::conversations;
+use littleguy_stores::runtime_reads::RuntimeReads;
 
 use super::history;
 use crate::protocol::{Response, Speaker, Turn};
@@ -38,7 +37,11 @@ pub(super) struct Kept {
 ///
 /// Returns an error when the database cannot be read or a snapshot does
 /// not decode.
-pub(super) fn kept(db: &Path, assistant: &AgentId, conversation: Option<i64>) -> Result<Vec<Kept>> {
+pub(super) fn kept(
+    db: &RuntimeReads,
+    assistant: &AgentId,
+    conversation: Option<i64>,
+) -> Result<Vec<Kept>> {
     let ops = conversation
         .map(|id| conversations::conversation(db, history::agent(assistant), id))
         .transpose()?

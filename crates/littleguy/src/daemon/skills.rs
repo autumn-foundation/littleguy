@@ -9,6 +9,7 @@
 //!
 //! The module comes with the `skills` feature, which needs `refine`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
@@ -586,10 +587,18 @@ fn current_vet(
     let Some((found, _)) = stores.skill_draft_any(draft)? else {
         return Ok(None);
     };
-    let digest = crate::skill_vet::Subject::of_draft(&found).digest();
     Ok(stores
         .draft_vet(littleguy_stores::skill_vets::SKILL, draft)?
-        .filter(|vet| vet.digest == digest))
+        .filter(|vet| vets_text(vet, &found)))
+}
+
+/// Whether `vet` holds for the text of `draft` now. The vet of an older
+/// revision does not.
+fn vets_text(
+    vet: &littleguy_stores::skill_vets::Vet,
+    draft: &littleguy_stores::skill_drafts::SkillDraft,
+) -> bool {
+    vet.digest == crate::skill_vet::Subject::of_draft(draft).digest()
 }
 
 /// Writes the draft `found` into `dir` as the skill of `author`, and
@@ -989,22 +998,18 @@ fn listing(
         None => Vec::new(),
     };
     let path = |path: &std::path::Path| path.display().to_string();
-    let run_entry = |run: littleguy_stores::skill_evals::EvalRun| -> Result<_> {
-        let trials = match stores {
-            Some(stores) => stores.eval_run_trials(run.id)?,
-            None => Vec::new(),
-        };
-        Ok(eval_run_entry(run, &trials))
+    let mut parts = match stores {
+        Some(stores) => ListingParts::read(stores, &drafts)?,
+        None => ListingParts::default(),
     };
     let mut entries = Vec::with_capacity(drafts.len());
     for draft in drafts {
-        let (run, vet) = match stores {
-            Some(stores) => (
-                stores.draft_eval_run(draft.id)?,
-                current_vet(stores, draft.id)?.map(vet_entry),
-            ),
-            None => (None, None),
-        };
+        let run = parts.draft_runs.remove(&draft.id);
+        let vet = parts
+            .draft_vets
+            .remove(&draft.id)
+            .filter(|vet| vets_text(vet, &draft))
+            .map(vet_entry);
         let variant_diff = variant_diff(&found.skills, &draft);
         entries.push(SkillDraftEntry {
             revises: found.skills.iter().any(|skill| skill.name == draft.name),
@@ -1018,17 +1023,17 @@ fn listing(
             body: draft.body,
             created_ms: draft.created_ms,
             null_hypothesis: draft.null_hypothesis,
-            evals: run.map(run_entry).transpose()?,
+            evals: run.map(|run| parts.run_entry(run)),
             vet,
         });
     }
     let (gate, eval_runs, kept_evals) = match stores {
         Some(stores) => {
             let gate = eval_gate(stores, evals)?;
-            let runs = with_kept_runs(stores.eval_runs(LISTED_RUNS)?, stores.kept_skill_runs()?)
+            let runs = std::mem::take(&mut parts.runs)
                 .into_iter()
-                .map(run_entry)
-                .collect::<Result<Vec<_>>>()?;
+                .map(|run| parts.run_entry(run))
+                .collect();
             let kept = stores.kept_skill_evals()?;
             (Some(gate), runs, kept)
         }
@@ -1060,14 +1065,58 @@ fn listing(
     })
 }
 
+/// The runs, the vets and the trials that a listing shows, each kind read
+/// at once. A read per draft and per run would grow with the library (ADR
+/// `sql-profiling`).
+#[derive(Default)]
+struct ListingParts {
+    /// The newest run of each waiting draft, by draft.
+    draft_runs: HashMap<i64, littleguy_stores::skill_evals::EvalRun>,
+    /// The newest vet of each waiting draft, by draft. It can be of an
+    /// older text.
+    draft_vets: HashMap<i64, littleguy_stores::skill_vets::Vet>,
+    /// The log of the gate, with the run of each kept skill.
+    runs: Vec<littleguy_stores::skill_evals::EvalRun>,
+    /// The trials of every run above, by run.
+    trials: HashMap<i64, Vec<littleguy_stores::skill_evals::Trial>>,
+}
+
+impl ListingParts {
+    /// The parts of the listing of the waiting `drafts` and of the log.
+    fn read(
+        stores: &littleguy_stores::SqliteStores,
+        drafts: &[littleguy_stores::skill_drafts::SkillDraft],
+    ) -> Result<Self> {
+        let ids: Vec<i64> = drafts.iter().map(|draft| draft.id).collect();
+        let draft_runs = stores.draft_eval_runs(&ids)?;
+        let runs = with_kept_runs(stores.eval_runs(LISTED_RUNS)?, stores.kept_skill_runs()?);
+        let shown: Vec<i64> = draft_runs.values().chain(&runs).map(|run| run.id).collect();
+        Ok(Self {
+            draft_vets: stores.skill_draft_vets(&ids)?,
+            trials: stores.trials_of_runs(&shown)?,
+            draft_runs,
+            runs,
+        })
+    }
+
+    /// The entry of `run` with its trials.
+    fn run_entry(
+        &self,
+        run: littleguy_stores::skill_evals::EvalRun,
+    ) -> crate::protocol::EvalRunEntry {
+        let trials = self.trials.get(&run.id).map_or(&[][..], Vec::as_slice);
+        eval_run_entry(run, trials)
+    }
+}
+
 /// Why the kept skills of a listing do not load: no `[refine]` section, or
 /// `sync_failure`, the reason the last sync failed. `None` when they load.
 pub(super) fn unloaded(has_refine: bool, sync_failure: Option<&str>) -> Option<String> {
     off_for(true, has_refine).or_else(|| sync_failure.map(str::to_owned))
 }
 
-/// `listed` with `failure`, the reason that the kept skills do not load. A listing of
-/// another kind stays as it is.
+/// `listed` with `failure`, the reason that the kept skills do not load. A
+/// listing of another kind stays as it is.
 pub(super) fn with_sync_failure(mut listed: Response, failure: Option<String>) -> Response {
     if let Response::Skills { sync_failure, .. } = &mut listed {
         *sync_failure = failure;
@@ -1509,11 +1558,9 @@ fn kept_skill_subject(
     skill: &skills::Skill,
 ) -> Result<crate::skill_vet::Subject> {
     let kept = crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body);
-    let drafted = matches!(
-        skill.author.as_deref(),
-        Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
-    );
-    if drafted && let Some(draft) = stores.accepted_skill_draft(&skill.name)? {
+    if is_drafted(skill)
+        && let Some(draft) = stores.accepted_skill_draft(&skill.name)?
+    {
         return Ok(crate::skill_vet::Subject {
             declared_use: crate::skill_vet::Subject::of_draft(&draft).declared_use,
             text: kept.text,
@@ -1522,60 +1569,74 @@ fn kept_skill_subject(
     Ok(kept)
 }
 
-/// The vet of the kept text of `skill`: the vet of its own digest, or,
-/// for a skill of the assistant or the council, the vet of its accepted
-/// draft. A draft declares more in its use, and an accept fills the
-/// script docs of its body, so the kept text can differ from the vetted
-/// draft. A skill of the owner whose text has no vet yet shows none (ADR
-/// `a-skill-is-vetted-for-its-use`).
-fn kept_skill_vet(
-    stores: &littleguy_stores::SqliteStores,
-    skill: &skills::Skill,
-) -> Result<Option<littleguy_stores::skill_vets::Vet>> {
-    let digest =
-        crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body).digest();
-    let kept = littleguy_stores::skill_vets::KeptText {
-        digest: &digest,
-        draft: None,
-    };
-    if let Some(vet) = stores.kept_vet(littleguy_stores::skill_vets::SKILL, &skill.name, &kept)? {
-        return Ok(Some(vet));
-    }
-    if matches!(
+/// Whether the assistant or the council wrote `skill`, so its text came
+/// from a draft.
+fn is_drafted(skill: &skills::Skill) -> bool {
+    matches!(
         skill.author.as_deref(),
         Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
-    ) {
-        return Ok(stores.accepted_skill_vet(&skill.name)?);
-    }
-    Ok(None)
+    )
 }
 
-/// The kept skills that the text of `skill` absorbed, when the accepted
-/// draft that wrote the kept text is a merge. The draft is the newest
+/// The vet of the kept text of each skill of `kept`, by name: the vet of
+/// its own digest, or, for a skill of the assistant or the council, the
+/// vet of its accepted draft. A draft declares more in its use, and an
+/// accept fills the script docs of its body, so the kept text can differ
+/// from the vetted draft. A skill of the owner whose text has no vet yet
+/// shows none (ADR `a-skill-is-vetted-for-its-use`).
+fn kept_skill_vets(
+    stores: &littleguy_stores::SqliteStores,
+    kept: &[skills::Skill],
+) -> Result<HashMap<String, littleguy_stores::skill_vets::Vet>> {
+    let texts: Vec<(String, String)> = kept
+        .iter()
+        .map(|skill| {
+            let subject =
+                crate::skill_vet::Subject::of_skill(&skill.name, &skill.description, &skill.body);
+            (skill.name.clone(), subject.digest())
+        })
+        .collect();
+    let mut vets = stores.kept_skill_vets(&texts)?;
+    let unvetted: Vec<&str> = kept
+        .iter()
+        .filter(|skill| is_drafted(skill) && !vets.contains_key(&skill.name))
+        .map(|skill| skill.name.as_str())
+        .collect();
+    vets.extend(stores.accepted_skill_vets(&unvetted)?);
+    Ok(vets)
+}
+
+/// The accepted drafts of each skill of `kept` whose text came from a
+/// draft, by name, newest id first.
+fn accepted_drafts(
+    stores: &littleguy_stores::SqliteStores,
+    kept: &[skills::Skill],
+) -> Result<HashMap<String, Vec<littleguy_stores::skill_drafts::SkillDraft>>> {
+    let names: Vec<&str> = kept
+        .iter()
+        .filter(|skill| is_drafted(skill))
+        .map(|skill| skill.name.as_str())
+        .collect();
+    Ok(stores.accepted_drafts_of(&names)?)
+}
+
+/// The kept skills that the text of `skill` absorbed, when the draft of
+/// `accepted` that wrote the kept text is a merge. The draft is the newest
 /// accepted one whose text is the kept text: the owner may accept an older
 /// draft over a newer one, so the id alone does not say. A skill of any
 /// other author is an add over the merge, so it names no sources.
 fn merged_from(
-    stores: &littleguy_stores::SqliteStores,
+    accepted: &[littleguy_stores::skill_drafts::SkillDraft],
     skill: &skills::Skill,
-) -> Result<Vec<crate::protocol::MergedSource>> {
-    if !matches!(
-        skill.author.as_deref(),
-        Some(ASSISTANT_AUTHOR | COUNCIL_AUTHOR)
-    ) {
-        return Ok(Vec::new());
-    }
-    let Some(draft) = stores
-        .accepted_skill_drafts(&skill.name)?
-        .into_iter()
+) -> Vec<crate::protocol::MergedSource> {
+    let Some(merge) = accepted
+        .iter()
         .find(|draft| wrote(draft, skill))
+        .and_then(crate::skill_merge::of)
     else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    let Some(merge) = crate::skill_merge::of(&draft) else {
-        return Ok(Vec::new());
-    };
-    Ok(merge
+    merge
         .sources
         .into_iter()
         .map(|source| {
@@ -1590,7 +1651,7 @@ fn merged_from(
                 agent: source.agent,
             }
         })
-        .collect())
+        .collect()
 }
 
 /// Whether the accepted `draft` wrote the text of `skill`. An accept fills
@@ -1620,21 +1681,20 @@ fn skill_entries(
     stores: Option<&littleguy_stores::SqliteStores>,
     kept_evals: &[littleguy_stores::skill_evals::KeptEvals],
 ) -> Result<Vec<SkillEntry>> {
-    let kept_parts = match stores {
-        Some(stores) => kept_parts(stores)?,
-        None => KeptParts::default(),
+    let (kept_parts, mut vets, accepted) = match stores {
+        Some(stores) => (
+            kept_parts(stores)?,
+            kept_skill_vets(stores, &found)?,
+            accepted_drafts(stores, &found)?,
+        ),
+        None => (KeptParts::default(), HashMap::new(), HashMap::new()),
     };
     let mut skills = Vec::with_capacity(found.len());
     for skill in found {
-        let (vet, merged_from) = match stores {
-            Some(stores) => (
-                kept_skill_vet(stores, &skill)?.map(vet_entry),
-                merged_from(stores, &skill)?,
-            ),
-            None => (None, Vec::new()),
-        };
+        let vet = vets.remove(&skill.name).map(vet_entry);
+        let accepted = accepted.get(&skill.name).map_or(&[][..], Vec::as_slice);
         skills.push(SkillEntry {
-            merged_from,
+            merged_from: merged_from(accepted, &skill),
             record: kept_parts.record(&skill.name),
             kept_cases: kept_cases(kept_evals, &skill.name),
             kept_mean: kept_parts.mean(&skill.name),
@@ -1922,6 +1982,24 @@ mod tests {
     use littleguy_core::config::SkillMode;
 
     use super::*;
+
+    /// The vet of the kept text of `skill` alone.
+    fn kept_skill_vet(
+        stores: &littleguy_stores::SqliteStores,
+        skill: &skills::Skill,
+    ) -> Result<Option<littleguy_stores::skill_vets::Vet>> {
+        Ok(kept_skill_vets(stores, std::slice::from_ref(skill))?.remove(&skill.name))
+    }
+
+    /// The sources of `skill` alone.
+    fn merged_from(
+        stores: &littleguy_stores::SqliteStores,
+        skill: &skills::Skill,
+    ) -> Result<Vec<crate::protocol::MergedSource>> {
+        let accepted = accepted_drafts(stores, std::slice::from_ref(skill))?;
+        let accepted = accepted.get(&skill.name).map_or(&[][..], Vec::as_slice);
+        Ok(super::merged_from(accepted, skill))
+    }
 
     /// A skill that reads a secret and a script that sends out form a
     /// chain, named by the ops that link them. A skill alone forms none,

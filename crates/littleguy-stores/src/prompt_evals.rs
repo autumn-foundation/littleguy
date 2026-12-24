@@ -132,22 +132,7 @@ pub struct PromptTrial {
     pub trajectory: Option<String>,
 }
 
-/// The model calls of one trial, for one model.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrialUsage {
-    /// The model.
-    pub model: String,
-    /// The calls.
-    pub calls: u64,
-    /// The input tokens.
-    pub input_tokens: u64,
-    /// The output tokens.
-    pub output_tokens: u64,
-    /// The cost of the priced calls, in micro dollars.
-    pub cost_usd_micros: u64,
-    /// The calls with no price.
-    pub unpriced: u64,
-}
+pub use crate::off_ledger::TrialUsage;
 
 /// The end of a run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -493,33 +478,6 @@ impl SqliteStores {
                 |row| row.get(0),
             )?;
             Ok(u32::try_from(n).unwrap_or(u32::MAX))
-        })
-    }
-
-    /// The model calls of the prompt trials since `since_ms`, by model.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the store fails.
-    pub fn prompt_trial_spend(&self, since_ms: i64) -> Result<Vec<TrialUsage>, AgentError> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT model, SUM(calls), SUM(input_tokens), SUM(output_tokens), \
-                 SUM(cost_usd_micros), SUM(unpriced) FROM prompt_trial_usage \
-                 WHERE at_ms >= ?1 GROUP BY model ORDER BY model",
-            )?;
-            let unsigned = |n: i64| u64::try_from(n).unwrap_or(0);
-            let rows = statement.query_map(params![since_ms], |row| {
-                Ok(TrialUsage {
-                    model: row.get(0)?,
-                    calls: unsigned(row.get(1)?),
-                    input_tokens: unsigned(row.get(2)?),
-                    output_tokens: unsigned(row.get(3)?),
-                    cost_usd_micros: unsigned(row.get(4)?),
-                    unpriced: unsigned(row.get(5)?),
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
     }
 

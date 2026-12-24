@@ -99,18 +99,22 @@ impl PairStore {
         self.save()
     }
 
-    /// Removes the paired entry of `sender`. An entry that the config file
-    /// allows stays. Returns whether a paired entry went.
+    /// Ends the pairing of `sender`. An entry that the config file allows
+    /// stays. Returns whether a pairing ended.
+    ///
+    /// The entry stays, so the daemon still knows whose chat `reply_to` is.
+    /// An answer that comes later then does not go there (ADR
+    /// `an-answer-goes-to-its-asker`).
     ///
     /// # Errors
     ///
     /// Returns an error when the file does not save.
     pub fn unpair(&mut self, channel: &ChannelId, sender: &SenderId) -> Result<bool> {
         let key = (channel.clone(), sender.clone());
-        if !self.entries.get(&key).is_some_and(|e| e.paired) {
+        let Some(entry) = self.entries.get_mut(&key).filter(|entry| entry.paired) else {
             return Ok(false);
-        }
-        self.entries.remove(&key);
+        };
+        entry.paired = false;
         self.save()?;
         Ok(true)
     }
@@ -251,7 +255,9 @@ mod tests {
         assert!(!store.unpair(&discord(), &sender("discord:2")).unwrap());
         assert!(store.unpair(&discord(), &sender("discord:1")).unwrap());
         assert!(!store.unpair(&discord(), &sender("discord:1")).unwrap());
-        assert_eq!(store.entries().count(), 1);
+        // The entry stays, because it names the chat of the sender.
+        let entry = store.get(&discord(), &sender("discord:1")).unwrap();
+        assert_eq!((entry.paired, entry.reply_to.as_str()), (false, "dm"));
     }
 
     #[test]

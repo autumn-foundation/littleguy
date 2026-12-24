@@ -2583,7 +2583,7 @@ pub enum Response {
     },
     /// The message id was delivered before. Nothing ran again.
     Duplicate {
-        /// The last answer of the assistant, if it has one.
+        /// The answer to that message, if the conversation still tells it.
         last_answer: Option<String>,
     },
     /// The op ran, but it ended without an answer.

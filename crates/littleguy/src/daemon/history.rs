@@ -12,12 +12,11 @@
 //! chat had them. An op that adds more messages than the window keeps
 //! loses its start, and then only the answer shows.
 
-use std::path::Path;
-
 use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, ChatMessage, ChatRole, ContentPart};
 use littleguy_core::Config;
 use littleguy_stores::conversations::{self, Agent, PastOp};
+use littleguy_stores::runtime_reads::RuntimeReads;
 
 use crate::protocol::{ConversationEntry, PastCall, PastTurn, Response, Speaker};
 
@@ -37,7 +36,7 @@ pub(super) fn agent(id: &AgentId) -> Agent<'_> {
 /// # Errors
 ///
 /// Returns an error when the file cannot be read.
-pub(super) fn listing(config: &Config, db: &Path, assistant: &AgentId) -> Result<Response> {
+pub(super) fn listing(config: &Config, db: &RuntimeReads, assistant: &AgentId) -> Result<Response> {
     let found = conversations::conversations(db, agent(assistant))?;
     Ok(Response::Conversations {
         entries: found
@@ -67,7 +66,11 @@ pub(super) fn listing(config: &Config, db: &Path, assistant: &AgentId) -> Result
 ///
 /// Returns an error when the file cannot be read.
 #[cfg(feature = "acp-load")]
-pub(super) fn editor_thread(db: &Path, assistant: &AgentId, session: &str) -> Result<Response> {
+pub(super) fn editor_thread(
+    db: &RuntimeReads,
+    assistant: &AgentId,
+    session: &str,
+) -> Result<Response> {
     let prefix = format!("{}{session}-", littleguy_acp::bridge::MESSAGE_ID_PREFIX);
     let thread = Agent {
         key_prefix: &prefix,
@@ -84,7 +87,7 @@ pub(super) fn editor_thread(db: &Path, assistant: &AgentId, session: &str) -> Re
 ///
 /// Returns an error when the file cannot be read or a snapshot does not
 /// decode.
-pub(super) fn conversation(db: &Path, assistant: &AgentId, id: i64) -> Result<Response> {
+pub(super) fn conversation(db: &RuntimeReads, assistant: &AgentId, id: i64) -> Result<Response> {
     let Some(ops) = conversations::conversation(db, agent(assistant), id)? else {
         return Ok(Response::Error {
             message: format!("no past conversation has the id {id}"),
@@ -107,7 +110,7 @@ pub(super) fn conversation(db: &Path, assistant: &AgentId, id: i64) -> Result<Re
 ///
 /// Returns an error when the file cannot be read.
 #[cfg(feature = "history-find")]
-pub(super) fn find(db: &Path, assistant: &AgentId, words: &str) -> Result<Response> {
+pub(super) fn find(db: &RuntimeReads, assistant: &AgentId, words: &str) -> Result<Response> {
     use littleguy_core::find::{self, Hit, MAX_HITS, MAX_PHRASE_CHARS};
     let Some(phrase) = find::phrase(words) else {
         return Ok(Response::Error {

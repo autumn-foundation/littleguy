@@ -92,7 +92,9 @@ async fn a_plain_link_or_a_huge_backup_is_not_read() {
     tls();
     let http = client().unwrap();
     let path = std::env::temp_dir().join("never-written");
-    for url in ["http://169.254.169.254/x", "file:///etc/passwd", "x"] {
+    // This check only parses the link, so no client sees a plain one.
+    assert!(!allowed("http://169.254.169.254/x"));
+    for url in ["file:///etc/passwd", "x"] {
         let error = fetch(&http, &source("a", url.to_owned(), b"m"), &path)
             .await
             .unwrap_err();

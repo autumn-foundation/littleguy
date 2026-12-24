@@ -280,7 +280,7 @@ async fn the_owner_ends_a_wrong_entry_and_restores_it() {
     };
     // A part of an entry ends nothing.
     let part = daemon.handle_request(UID, end("Mark lives")).await;
-    assert!(matches!(part, Response::Error { .. }), "{part:?}");
+    assert!(matches!(part, Response::Error { .. }), "a part ended it");
     assert_eq!(notes(&db).len(), 2);
 
     let stores = littleguy_stores::SqliteStores::open(crate::memory::path_for(&db)).unwrap();
@@ -330,7 +330,10 @@ async fn the_owner_ends_a_wrong_entry_and_restores_it() {
             .unwrap();
     }
     let answer = daemon.handle_request(UID, end("Mark likes tea")).await;
-    assert!(matches!(answer, Response::MemoryEnded { .. }), "{answer:?}");
+    assert!(
+        matches!(answer, Response::MemoryEnded { .. }),
+        "the entry did not end"
+    );
     let left = notes(&db);
     assert!(!left.contains(&String::from("Mark likes tea")), "{left:?}");
     assert!(left.contains(&String::from("Mark likes tea with a cat")));

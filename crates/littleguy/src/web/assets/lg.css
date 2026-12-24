@@ -203,6 +203,15 @@ button:disabled {
   gap: 0.5rem;
 }
 
+.approval .undo ul {
+  list-style: none;
+  padding: 0;
+}
+
+.approval .undo li {
+  overflow-wrap: anywhere;
+}
+
 .approval button.approve {
   background: var(--accent);
   color: var(--accent-text);
@@ -462,6 +471,20 @@ button.quiet:hover {
 
 .error {
   color: var(--error);
+}
+
+/* What the owner must fix, below the bar of each page. */
+#memory-down {
+  flex: none;
+  margin: 0.6rem 1rem;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--error);
+  border-radius: 0.5rem;
+}
+
+#memory-down p {
+  margin: 0.3rem 0 0;
+  overflow-wrap: anywhere;
 }
 
 .signin {

@@ -183,10 +183,7 @@ async fn a_tick_that_may_write_still_sends_nothing() {
         {
             let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
             let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
-            assert!(
-                outcome.contains("no one is present on this tick"),
-                "{outcome}"
-            );
+            assert!(outcome.contains("has not named this tool"), "{outcome}");
         }
     }
 }
@@ -213,21 +210,23 @@ async fn a_person_keeps_every_tool_while_ticks_may_write() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_op_just_before_a_tick_gets_the_tick_rule() {
+async fn an_op_just_before_a_tick_keeps_every_tool() {
     let dir = tempfile::tempdir().unwrap();
     let outside = Outside::default();
-    let config = tick_config(TickWrites::Workspace, "check in");
+    let config = tick_config(TickWrites::Workspace, "use send {}");
     let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
     // The heartbeat is due in two seconds. The tick may take the run that
-    // the op expects, so the daemon names no run, and the op gets the
-    // rule of a tick.
+    // the op expects, so the op names its run when it asks for its first
+    // tool (issue #370).
     clock.set("2026-11-14T12:59:58Z");
-    daemon
+    let near = daemon
         .handle_request(UID, request("p-2", "use send {}"))
         .await;
-    assert_eq!(outside.calls(), 0, "the op sent");
-    // Past the tick, a person gets every tool again.
+    assert_eq!(reply_text(&near), "got: done");
+    assert_eq!(outside.calls(), 1);
+    // The tick itself still gets the tick rule.
     run_the_tick(&mut daemon, &clock).await;
+    assert_eq!(outside.calls(), 1, "the tick sent");
     let later = daemon
         .handle_request(UID, request("p-3", "use send {}"))
         .await;
@@ -499,10 +498,7 @@ async fn a_tick_cannot_act_outside_through_execute_tool() {
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
         // The rule of the tick refused `send`. `execute_tool` did not.
-        assert!(
-            outcome.contains("no one is present on this tick"),
-            "{outcome}"
-        );
+        assert!(outcome.contains("has not named this tool"), "{outcome}");
         assert!(!outcome.contains("execute_tool"), "{outcome}");
     }
     // A person still sends through the catalog.
@@ -540,4 +536,42 @@ async fn a_tick_cap_holds_through_execute_tool() {
         let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
         assert!(outcome.contains("which is its cap"), "{outcome}");
     }
+}
+
+/// A tick under `enforce`: the notes and a read ask nothing new, because
+/// each read tool has a waiver (ADR `the-owner-undoes-a-step`). A second
+/// read asks until autumn-harvest#3191 changes the pivot rule.
+#[cfg(all(feature = "reversibility", feature = "notes"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_under_enforce_writes_and_reads_notes_without_an_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let mut config = tick_config(TickWrites::Workspace, "tidy the notes");
+    config.tools.catalog = Some(false);
+    config.reversibility = Some(littleguy_core::ReversibilityConfig {
+        mode: littleguy_core::ReversibilityMode::Enforce,
+    });
+    let model = undo::Scripted::new([
+        // The op of `noon_on`.
+        undo::done(),
+        undo::write("n1", "coffee"),
+        undo::call("r1", "read_note", serde_json::json!({"name": "drinks"})),
+        undo::done(),
+    ]);
+    let (mut daemon, clock) = noon_on(
+        dir.path(),
+        &config,
+        &outside,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+    )
+    .await;
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    // An open idea gives the heartbeat work.
+    stores.add_idea("k", "Docs", "Links rot.", 1).unwrap();
+    run_the_tick(&mut daemon, &clock).await;
+    assert_eq!(stores.open_approvals().unwrap(), Vec::new(), "no new wait");
+    assert_eq!(stores.note("drinks").unwrap().unwrap().text, "coffee");
+    assert_eq!(model.asked(), 4, "each call of the tick ran");
+    assert!(!model.answered("denied"), "no call was refused");
+    assert!(model.answered("coffee"), "the read got the note");
 }

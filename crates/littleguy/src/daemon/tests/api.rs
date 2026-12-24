@@ -108,7 +108,7 @@ async fn a_get_runs_at_once_and_a_send_waits_then_goes_out_once() {
     assert_eq!(fake.requests_to(&items).len(), 1);
 
     let waiting = daemon.handle_request(UID, request("a-2", SEND)).await;
-    let Response::Waiting { approval: id } = waiting else {
+    let Response::Waiting { approval: id, .. } = waiting else {
         panic!("the send does not wait");
     };
     let posts = || {
@@ -174,7 +174,11 @@ async fn a_get_with_no_connection_waits_and_goes_on_after_the_connect() {
     let mut daemon = open_api(dir.path(), &fake, false).await;
 
     let waiting = daemon.handle_request(UID, request("c-1", GET)).await;
-    let Response::Waiting { approval: id } = waiting else {
+    let Response::Waiting {
+        approval: id,
+        connect: asked,
+    } = waiting
+    else {
         panic!("a read with no connection does not wait");
     };
     assert_eq!(
@@ -188,6 +192,11 @@ async fn a_get_with_no_connection_waits_and_goes_on_after_the_connect() {
     assert_eq!(entries[0].tool, "api_get");
     assert!(entries[0].text.contains("Connect `acme`"));
     assert!(entries[0].text.contains("lg connect acme"));
+    let need = Some(crate::protocol::ConnectNeed {
+        integration: Some(String::from("acme")),
+    });
+    assert_eq!(entries[0].connect, need, "the entry says what it needs");
+    assert_eq!(asked, need, "the requester reads what the call needs");
     assert!(
         !entries[0].text.contains("connect_session_token"),
         "the record holds no connect link"
@@ -196,7 +205,7 @@ async fn a_get_with_no_connection_waits_and_goes_on_after_the_connect() {
     // A message waits for the request, as it does for an approval.
     let busy = daemon.handle_request(UID, request("c-2", "hello")).await;
     assert!(
-        matches!(busy, Response::Busy { approval } if approval == id),
+        matches!(&busy, Response::Busy { approval, connect } if *approval == id && *connect == need),
         "a message waits for the request"
     );
 
@@ -231,7 +240,8 @@ async fn a_denied_connect_ends_the_wait_and_no_call_goes_out() {
     let fake = MemoryTransport::new();
     let items = format!("{ACME}/v1/items");
     let mut daemon = open_api(dir.path(), &fake, false).await;
-    let Response::Waiting { approval: id } = daemon.handle_request(UID, request("d-1", GET)).await
+    let Response::Waiting { approval: id, .. } =
+        daemon.handle_request(UID, request("d-1", GET)).await
     else {
         panic!("a read with no connection does not wait");
     };
@@ -262,15 +272,19 @@ async fn an_approve_with_no_connection_asks_again() {
     let fake = MemoryTransport::new();
     let items = format!("{ACME}/v1/items");
     let mut daemon = open_api(dir.path(), &fake, false).await;
-    let Response::Waiting { approval: first } =
-        daemon.handle_request(UID, request("e-1", GET)).await
+    let Response::Waiting {
+        approval: first, ..
+    } = daemon.handle_request(UID, request("e-1", GET)).await
     else {
         panic!("a read with no connection does not wait");
     };
     let again = daemon
         .handle_request(UID, Request::Approve { id: first })
         .await;
-    let Response::Waiting { approval: second } = again else {
+    let Response::Waiting {
+        approval: second, ..
+    } = again
+    else {
         panic!("a false connect does not ask again");
     };
     assert_ne!(first, second, "the second wait is a new request");
@@ -279,6 +293,33 @@ async fn an_approve_with_no_connection_asks_again() {
         0,
         "no call goes out with no credential"
     );
+    stop(&mut daemon).await;
+}
+
+/// A press on a connect notice answers for a connect, not for an approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_press_on_a_connect_notice_names_the_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = MemoryTransport::new();
+    let approver = littleguy_core::slack_sender("U9").unwrap();
+    let mut config = api_config();
+    config.approvals.approver = Some(approver.clone());
+    let mut daemon = open_api_with(dir.path(), &fake, false, config).await;
+    for (key, choice, said) in [("p-1", "approve", "goes on"), ("p-2", "deny", "Skipped")] {
+        // The false "connected" of the first round asks again, so its new
+        // request is the one that the second round skips.
+        if daemon.waiting.is_none() {
+            daemon.handle_request(UID, request(key, GET)).await;
+        }
+        let id = daemon.waiting.unwrap();
+        let (answer, record) = daemon.press(&approver, &format!("lg:{choice}:{id}"));
+        let gate::PressAnswer::Update(text) = answer else {
+            panic!("the press does not decide");
+        };
+        assert!(text.contains(said) && !text.contains("Approved"), "{text}");
+        daemon.resume(&record.unwrap()).await.unwrap();
+    }
+    assert_eq!(daemon.waiting, None);
     stop(&mut daemon).await;
 }
 

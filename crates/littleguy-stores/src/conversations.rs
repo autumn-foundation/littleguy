@@ -252,6 +252,43 @@ const CLEARS: &str = "\
     WHERE s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
     AND coalesce(json_extract(s.payload_json, '$.op.action'), '') = 'clear_transcript'";
 
+/// Whether the conversation of `agent` that goes on holds a turn of its
+/// prefix. A file with no run holds none.
+///
+/// The search for the last clear walks back from the newest signal and
+/// stops there, and the second walk starts at it. So the read grows with
+/// the conversation and not with the history. The plan names the first walk
+/// a scan, because no bound tells where it stops.
+///
+/// # Errors
+///
+/// Returns a `Tool` error when the file cannot be read.
+pub fn joined(db: &Path, agent: Agent<'_>) -> Result<bool, AgentError> {
+    if !db.exists() {
+        return Ok(false);
+    }
+    let conn = open(db)?;
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 \
+         FROM harvest_signals AS s \
+         CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
+         WHERE s.signal_seq >= coalesce( \
+             (SELECT s.signal_seq {CLEARS} \
+              ORDER BY s.signal_seq DESC LIMIT 1), \
+             -9223372036854775808) \
+         AND +s.name = ?4 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
+         AND json_extract(s.payload_json, '$.op.type') = 'user_message' \
+         AND s.idempotency_key LIKE ?3 ESCAPE '\\') \
+         /* scan: from the newest signal back to the last clear, where it stops */"
+    );
+    conn.query_row(
+        &sql,
+        params![agent.workflow, agent.id, like(agent.key_prefix), OP_SIGNAL],
+        |row| row.get(0),
+    )
+    .map_err(|e| read_error(&e))
+}
+
 /// One turn of a part: its `signal_seq`, its text, its run and its key.
 type PartTurn = (i64, String, String, Option<String>);
 
@@ -568,6 +605,35 @@ mod tests {
         // Only the first turn of a conversation is its id.
         assert_eq!(conversation(&db, AGENT, ops[1].seq).unwrap(), None);
         assert_eq!(conversation(&db, AGENT, 999).unwrap(), None);
+    }
+
+    /// Issue #516: only a turn after the last clear counts, and the prefix
+    /// is no pattern.
+    #[test]
+    fn a_thread_joined_only_the_conversation_that_holds_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let joined = |key_prefix| {
+            let thread = Agent {
+                key_prefix,
+                ..AGENT
+            };
+            joined(&db, thread).unwrap()
+        };
+        assert!(!joined("cli-acp-a-"), "no turn at all");
+        say(&conn, "cli-acp-a-0", "one", 10);
+        assert!(joined("cli-acp-a-"), "no clear yet");
+        clear(&conn, "new-conversation:1", 20);
+        assert!(!joined("cli-acp-a-"), "a clear ended its conversation");
+        say(&conn, "cli-acp-b-0", "two", 30);
+        assert!(joined("cli-acp-b-"));
+        assert!(!joined("cli-acp-a-"));
+        assert!(!joined("cli-acp-_-"), "`_` is no wildcard");
+        // A thread that ran the clear itself goes on in the next one.
+        say(&conn, "cli-acp-a-1", "three", 40);
+        assert!(joined("cli-acp-a-"));
+        let missing = dir.path().join("none.db");
+        assert!(!super::joined(&missing, AGENT).unwrap());
     }
 
     /// Adds the event `event` at `seq` of the run `exec`.

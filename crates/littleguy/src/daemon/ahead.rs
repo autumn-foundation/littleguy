@@ -18,14 +18,16 @@
 
 use anyhow::Result;
 use autumn_harvest::policy::Schedule;
-use autumn_harvest::schedule_plan::next_fire_after;
+use autumn_harvest::schedule_plan::SlotWalker;
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 use littleguy_core::Config;
 use littleguy_core::ahead::{
     DEFAULT_HOURS, Entry, MAX_ENTRIES, MAX_HOURS, Reason, beat_spends, horizon_ms, plan,
 };
 use littleguy_stores::SqliteStores;
 use littleguy_stores::plans::GoalStatus;
+use littleguy_stores::wakes::PendingWake;
 
 use crate::protocol::{AheadBeat, Response};
 
@@ -56,20 +58,27 @@ pub(super) fn answer(
 ) -> Result<Response> {
     let hours = hours.unwrap_or(DEFAULT_HOURS).clamp(1, MAX_HOURS);
     let horizon = horizon_ms(hours);
+    let until_ms = now_ms.saturating_add(horizon);
     let mut entries = Vec::new();
+    let mut cancelled = Vec::new();
     // The heartbeat precheck runs every tick when goals and ideas are off.
     let mut first_check = None;
     let mut ideas = false;
     let plans_on = config.tools.plans && stores.is_some();
+    // A calendar may hold a wake from an earlier file. So the cancelled
+    // wakes do not depend on goals and ideas. With these off, no pending
+    // wake runs, so each one is off the calendar too.
+    if let Some(stores) = stores {
+        let mut gone = stores.cancelled_wakes(now_ms, until_ms, MAX_ENTRIES)?;
+        if !plans_on {
+            let ahead = |wake: &PendingWake| wake.at_ms > now_ms && wake.at_ms <= until_ms;
+            gone.extend(stores.pending_wakes()?.into_iter().filter(ahead));
+        }
+        cancelled.extend(gone.into_iter().map(booked));
+    }
     // The daemon arms a booked wake only with goals and ideas on.
     if let Some(stores) = stores.filter(|_| plans_on) {
-        entries.extend(stores.pending_wakes()?.into_iter().map(|wake| Entry {
-            at_ms: wake.at_ms,
-            reason: Reason::Booked,
-            id: Some(wake.id),
-            about: wake.about,
-            spends: None,
-        }));
+        entries.extend(stores.pending_wakes()?.into_iter().map(booked));
         {
             let plans = stores.current_plans()?;
             ideas = !plans.ideas.is_empty();
@@ -88,13 +97,13 @@ pub(super) fn answer(
                     at_ms,
                     reason: Reason::Goal,
                     id: Some(goal.id),
+                    slot: None,
                     about: goal.title,
                     spends: None,
                 });
             }
         }
     }
-    let until_ms = now_ms.saturating_add(horizon);
     if let Some(brief) = &config.brief {
         entries.extend(slots(
             &brief.schedule,
@@ -136,6 +145,7 @@ pub(super) fn answer(
             at_ms,
             reason: Reason::Heartbeat,
             id: None,
+            slot: None,
             about: String::new(),
             spends: Some(spends),
         });
@@ -146,38 +156,86 @@ pub(super) fn answer(
         timer_ms: timers.engine_ms,
         heartbeat,
         entries: plan(entries, now_ms, horizon, MAX_ENTRIES),
+        cancelled,
+        calendar: stores.map(SqliteStores::calendar_id).transpose()?,
     })
+}
+
+/// The entry of a booked `wake`.
+fn booked(wake: PendingWake) -> Entry {
+    Entry {
+        at_ms: wake.at_ms,
+        reason: Reason::Booked,
+        id: Some(wake.id),
+        slot: None,
+        about: wake.about,
+        spends: None,
+    }
 }
 
 /// The slots of `schedule` in `timezone` after `now_ms` and no later than
 /// `until_ms`, each with `reason`. A schedule that does not parse has
 /// none: the daemon refuses it at start.
+///
+/// Each slot has the name of its place in its local day. So the walk starts
+/// with the day: the slot at 18:00 stays the second one after the slot at
+/// 08:00 ran.
 fn slots(schedule: &str, timezone: &str, reason: Reason, now_ms: i64, until_ms: i64) -> Vec<Entry> {
-    let schedule = Schedule::CronInTimezone {
+    // The walker parses the schedule once, not once for each slot.
+    let walker = SlotWalker::new(&Schedule::CronInTimezone {
         expr: schedule.to_owned(),
         tz: timezone.to_owned(),
-    };
-    let Ok(mut at) = Timestamp::from_millisecond(now_ms) else {
+    });
+    let Some((tz, mut at)) = day_start(timezone, now_ms) else {
         return Vec::new();
     };
     let mut slots = Vec::new();
+    let mut day = None;
+    let mut place = 0_u32;
     while slots.len() < MAX_SLOTS {
-        let Some(next) = next_fire_after(&schedule, at) else {
+        let Some(next) = walker.next_after(at) else {
             break;
         };
-        if next.as_millisecond() > until_ms {
+        let at_ms = next.as_millisecond();
+        if at_ms > until_ms {
             break;
         }
+        at = next;
+        let date = next.to_zoned_datetime(tz.clone()).date();
+        place = if day == Some(date) { place + 1 } else { 1 };
+        day = Some(date);
+        if at_ms <= now_ms {
+            continue;
+        }
+        let mut slot = date.strftime("%Y%m%d").to_string();
+        if place > 1 {
+            slot = format!("{slot}-{place}");
+        }
         slots.push(Entry {
-            at_ms: next.as_millisecond(),
+            at_ms,
             reason,
             id: None,
+            slot: Some(slot),
             about: String::new(),
             spends: None,
         });
-        at = next;
     }
     slots
+}
+
+/// The zone `timezone`, and the last millisecond before the local day of
+/// `now_ms` in it. A zone may skip midnight, so the zone says where the
+/// day starts.
+fn day_start(timezone: &str, now_ms: i64) -> Option<(TimeZone, Timestamp)> {
+    let tz = TimeZone::get(timezone).ok()?;
+    let now = Timestamp::from_millisecond(now_ms).ok()?;
+    let start = now
+        .to_zoned_datetime(tz.clone())
+        .start_of_day()
+        .ok()?
+        .timestamp()
+        .as_millisecond();
+    Some((tz, Timestamp::from_millisecond(start - 1).ok()?))
 }
 
 #[cfg(test)]
@@ -401,6 +459,15 @@ mod tests {
         let filled = slots("* * * * *", "UTC", Reason::Brief, NOW, NOW + 24 * HOUR);
         assert_eq!(filled.len(), MAX_SLOTS);
         assert_eq!(slots("not cron", "UTC", Reason::Brief, NOW, NOW + HOUR), []);
+        // Late in the day the walk passes each slot that ran.
+        let late = slots(
+            "* * * * *",
+            "UTC",
+            Reason::Brief,
+            NOW + 17 * HOUR,
+            NOW + 24 * HOUR,
+        );
+        assert_eq!(late[0].slot.as_deref(), Some("20261109-1382"));
     }
 
     /// Issue 237: the engine timer aims at the nightly memory pass, so the
@@ -423,5 +490,99 @@ mod tests {
         config.memory.enabled = false;
         let off = answer(&config, None, Timers::default(), None, NOW).unwrap();
         assert_eq!(entries(&off), []);
+    }
+
+    /// The names of the slots of `schedule` in New York for two days.
+    fn names(schedule: &str, now_ms: i64) -> Vec<String> {
+        slots(
+            schedule,
+            "America/New_York",
+            Reason::Brief,
+            now_ms,
+            now_ms + 48 * HOUR,
+        )
+        .into_iter()
+        .filter_map(|entry| entry.slot)
+        .collect()
+    }
+
+    /// Issue 353: a slot has the name of its local day, so a new time of
+    /// the day keeps the name. A slot that ran does not rename the next.
+    #[test]
+    fn a_slot_has_the_name_of_its_place_in_its_local_day() {
+        // `NOW` is 01:00 in New York. 23:00 there is the next day in UTC.
+        assert_eq!(names("0 23 * * *", NOW), ["20261109", "20261110"]);
+        assert_eq!(names("0 8 * * *", NOW), names("0 23 * * *", NOW));
+        assert_eq!(
+            names("0 8,18 * * *", NOW),
+            ["20261109", "20261109-2", "20261110", "20261110-2"]
+        );
+        // At 13:00 the slot of 08:00 ran.
+        assert_eq!(
+            names("0 8,18 * * *", NOW + 12 * HOUR),
+            ["20261109-2", "20261110", "20261110-2", "20261111"]
+        );
+        // A slot at midnight is the first of its day.
+        assert_eq!(
+            names("0 0,8 * * *", NOW),
+            ["20261109-2", "20261110", "20261110-2", "20261111"]
+        );
+    }
+
+    /// Issue 353: the answer names the cancelled wakes of the window apart
+    /// from the list, and the id of the calendar.
+    #[test]
+    fn a_cancelled_wake_is_off_the_list_and_named_for_a_calendar() {
+        let stores = stores();
+        let near = stores.add_wake("k1", NOW + HOUR, "near", NOW).unwrap();
+        let far = stores.add_wake("k2", NOW + 9 * HOUR, "far", NOW).unwrap();
+        for id in [near, far] {
+            assert!(stores.cancel_wake(id, NOW).unwrap());
+        }
+        let on = answer(
+            &config(true),
+            Some(&stores),
+            Timers::default(),
+            Some(4),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(entries(&on), []);
+        let Response::Ahead {
+            cancelled,
+            calendar,
+            ..
+        } = on
+        else {
+            panic!("not a list");
+        };
+        let ids: Vec<_> = cancelled.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, [Some(near)], "the window bounds them");
+        assert_eq!(calendar, Some(stores.calendar_id().unwrap()));
+    }
+
+    /// Issue 353: with goals and ideas off, no wake runs. So a calendar
+    /// drops the pending wakes, and still drops the cancelled ones.
+    #[test]
+    fn with_goals_off_a_calendar_drops_every_wake() {
+        let stores = stores();
+        let gone = stores.add_wake("k1", NOW + HOUR, "gone", NOW).unwrap();
+        assert!(stores.cancel_wake(gone, NOW).unwrap());
+        let held = stores.add_wake("k2", NOW + HOUR, "held", NOW).unwrap();
+        stores.add_wake("k3", NOW + 9 * HOUR, "far", NOW).unwrap();
+        let off = answer(
+            &config(false),
+            Some(&stores),
+            Timers::default(),
+            Some(4),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(entries(&off), []);
+        let Response::Ahead { cancelled, .. } = off else {
+            panic!("not a list");
+        };
+        let ids: Vec<_> = cancelled.iter().map(|entry| entry.id).collect();
+        assert_eq!(ids, [Some(gone), Some(held)]);
     }
 }

@@ -75,6 +75,49 @@ impl Toolchain {
     }
 }
 
+/// The channel that the text of a Rust toolchain file names.
+///
+/// The file is a `rust-toolchain.toml` or a `rust-toolchain`. The second one
+/// can also hold the name alone, on one line. It is `None` when the file names none, such as a file with only a `path`.
+#[must_use]
+pub fn rust_channel(text: &str) -> Option<String> {
+    let channel = toml::from_str::<toml::Table>(text).map_or_else(
+        |_| {
+            let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+            lines
+                .next()
+                .filter(|_| lines.next().is_none())
+                .map(str::to_owned)
+        },
+        |file| {
+            file.get("toolchain")?
+                .get("channel")?
+                .as_str()
+                .map(str::to_owned)
+        },
+    )?;
+    let is_name = !channel.is_empty()
+        && channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    is_name.then_some(channel)
+}
+
+/// Whether the rustup toolchain folder `toolchain` holds `channel`.
+///
+/// The folder name is the channel, or the channel and the host.
+/// A date after the channel is another toolchain: `nightly-2026-01-01` is
+/// not `nightly`.
+#[must_use]
+pub fn is_rust_channel(toolchain: &str, channel: &str) -> bool {
+    toolchain.strip_prefix(channel).is_some_and(|rest| {
+        rest.is_empty()
+            || rest
+                .strip_prefix('-')
+                .is_some_and(|host| host.starts_with(|c: char| c.is_ascii_alphabetic()))
+    })
+}
+
 impl RunEnv {
     /// Whether the owner set nothing.
     #[must_use]
@@ -219,6 +262,51 @@ mod tests {
         match run_env(path, env) {
             Err(ConfigError::Sandbox(text)) => text,
             other => panic!("not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_toolchain_file_names_its_channel() {
+        for text in [
+            "[toolchain]\nchannel = \"1.99.1\"\ncomponents = [\"clippy\"]\n",
+            "\n1.99.1\n",
+            "1.99.1",
+        ] {
+            assert_eq!(rust_channel(text).as_deref(), Some("1.99.1"), "{text:?}");
+        }
+        assert_eq!(rust_channel("stable\n").as_deref(), Some("stable"));
+        for text in [
+            "",
+            "[toolchain]\npath = \"/opt/rust\"\n",
+            "[toolchain]\nchannel = \"\"\n",
+            "[toolchain]\nchannel = 1\n",
+            "stable\nbeta\n",
+            "not a name",
+        ] {
+            assert_eq!(rust_channel(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_toolchain_folder_is_its_channel() {
+        for (folder, channel) in [
+            ("stable", "stable"),
+            ("stable-x86_64-unknown-linux-gnu", "stable"),
+            ("1.99.1-aarch64-unknown-linux-gnu", "1.99.1"),
+            (
+                "nightly-2026-01-01-x86_64-unknown-linux-gnu",
+                "nightly-2026-01-01",
+            ),
+        ] {
+            assert!(is_rust_channel(folder, channel), "{folder} {channel}");
+        }
+        for (folder, channel) in [
+            ("stable-x86_64-unknown-linux-gnu", "1.99.1"),
+            ("1.99.1-x86_64-unknown-linux-gnu", "1.99"),
+            ("nightly-2026-01-01-x86_64-unknown-linux-gnu", "nightly"),
+            ("stable-", "stable"),
+        ] {
+            assert!(!is_rust_channel(folder, channel), "{folder} {channel}");
         }
     }
 

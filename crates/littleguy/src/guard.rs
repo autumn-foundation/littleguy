@@ -22,7 +22,7 @@ use autumn_harvest_agent::{
 };
 use littleguy_core::colleague::Verdict;
 
-use crate::sandbox::{ASK_REASON, Runtime, is_code};
+use crate::sandbox::{ASK_REASON, Runtime, empty_call, is_code};
 
 /// The reason that a `run_code` call waits under `approve = "untrusted"`.
 pub const UNTRUSTED_CODE_REASON: &str =
@@ -106,7 +106,7 @@ impl Preapproved {
 /// The tools that the engine adds to the harness itself, and `run_code`.
 /// None brings outside text that the mark counts. A sweep returns the
 /// answer of a quarantined run (ADR 0044).
-const ENGINE_TOOLS: [&str; 7] = [
+pub const ENGINE_TOOLS: [&str; 7] = [
     autumn_harvest_agent::memory::MEMORY_TOOL,
     autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
     autumn_harvest_agent::context_reset::SAVE_PROGRESS_TOOL,
@@ -559,6 +559,9 @@ pub struct ReadOnlyRuns {
     /// The mark of outside text, set before a call that brings it runs
     /// (ADR `outside-text-is-held-apart`).
     marking: Option<Arc<Untrusted>>,
+    /// Where the policy notes who watches each run, for the provider calls
+    /// (ADR `calls-through-a-grant`).
+    watched: Arc<crate::ticks::Watched>,
 }
 
 impl ReadOnlyRuns {
@@ -571,7 +574,15 @@ impl ReadOnlyRuns {
             rules: ToolRules::only_effects(&BTreeSet::from([ToolEffect::ReadOnly])),
             colleague: None,
             marking: None,
+            watched: Arc::default(),
         }
+    }
+
+    /// Notes in `watched` whether a person watches the run of each call.
+    #[must_use]
+    pub fn noting(mut self, watched: Arc<crate::ticks::Watched>) -> Self {
+        self.watched = watched;
+        self
     }
 
     /// Marks `mark` before each call that brings outside text, with or
@@ -614,6 +625,10 @@ impl ToolPolicy for ReadOnlyRuns {
             if let Some(mark) = &self.marking {
                 mark.see_call(call.name.as_str(), tool);
             }
+            // The learn mode takes the first run that asks, so ask once.
+            let run = info.run_id.as_str();
+            let held = self.runs.holds(run);
+            self.watched.note(run, !info.unattended && !held);
             if let Some(colleague) = &self.colleague
                 && colleague.verdict(tool, false) == Verdict::Refuse
             {
@@ -621,11 +636,19 @@ impl ToolPolicy for ReadOnlyRuns {
                     reason: String::from(COLLEAGUE_REFUSED),
                 };
             }
-            if self.runs.holds(info.run_id.as_str()) {
+            if held {
                 let decision = self.rules.decide(call, tool, info).await;
                 if matches!(decision, ToolDecision::Deny { .. }) {
                     return decision;
                 }
+            }
+            // A code call with nothing to run asks no person and takes no
+            // place in a cap of the inner policy (issue #463).
+            if is_code(&call.name)
+                && tool.is_some()
+                && let Some(reason) = empty_call(&call.name, &call.arguments, tool)
+            {
+                return ToolDecision::Deny { reason };
             }
             self.inner.decide(call, tool, info).await
         })
@@ -880,6 +903,86 @@ mod tests {
             id: format!("c-{name}"),
             name: name.to_owned(),
             arguments: json!({}),
+        }
+    }
+
+    /// Only a run that the engine calls attended, and that lg does not hold
+    /// read-only, is watched (ADR `calls-through-a-grant`).
+    #[tokio::test]
+    async fn the_outer_policy_notes_who_watches_each_run() {
+        let runs = Arc::new(Unattended::default());
+        runs.hold("life:s2");
+        let watched = Arc::new(crate::ticks::Watched::default());
+        let policy = ReadOnlyRuns::new(Arc::new(autumn_harvest_agent::AllowAll), runs)
+            .noting(Arc::clone(&watched));
+        let read = tool("read", ToolEffect::ReadOnly, &[]);
+        for (run, unattended, is_watched) in [
+            ("life:s0", false, true),
+            ("life:s1", true, false),
+            ("life:s2", false, false),
+        ] {
+            let mut info = info(run);
+            info.unattended = unattended;
+            policy
+                .decide(&call_of("read"), Some(read.as_ref()), &info)
+                .await;
+            assert_eq!(watched.holds(run), is_watched, "{run}");
+        }
+    }
+
+    // Regression for issue #463: an empty code call raised an approval card
+    // for a call that could never run.
+    #[tokio::test]
+    async fn a_code_call_with_nothing_to_run_asks_nobody() {
+        let gate = ApprovalGate::new(Code::Always, Always::default());
+        let policy = ReadOnlyRuns::new(Arc::new(gate), Arc::default());
+        for name in [TOOL, crate::sandbox::JOB_TOOL] {
+            let schema = json!({"properties": {"runtime": {"enum": ["python3", "sh"]}}});
+            let code: Arc<dyn Tool> = Arc::new(
+                FnTool::new(name, "Runs code.", schema, |_| async {
+                    Ok(serde_json::Value::Null)
+                })
+                .effect(ToolEffect::Write)
+                .uses_workspace(),
+            );
+            for (arguments, missing) in [
+                (json!({}), "`runtime` and `code`"),
+                (serde_json::Value::Null, "`runtime` and `code`"),
+                (json!({"runtime": "python3"}), "`code`"),
+                (json!({"runtime": "python3", "code": " \n"}), "`code`"),
+                (json!({"code": "print(1)"}), "`runtime`"),
+            ] {
+                let call = ToolCall {
+                    arguments: arguments.clone(),
+                    ..call_of(name)
+                };
+                let decision = policy
+                    .decide(&call, Some(code.as_ref()), &info("life:s1"))
+                    .await;
+                let ToolDecision::Deny { reason } = decision else {
+                    panic!("{name} {arguments}: {decision:?}");
+                };
+                assert!(
+                    reason.starts_with(&format!("{name} got no {missing}, so nothing ran")),
+                    "{reason}"
+                );
+                assert!(reason.contains("one of python3, sh"), "{reason}");
+                // Each call starts clean, so no file of a part stays.
+                assert!(!reason.contains("in parts"), "{reason}");
+            }
+            let whole = ToolCall {
+                arguments: json!({"runtime": "sh", "code": "ls"}),
+                ..call_of(name)
+            };
+            assert_eq!(
+                policy
+                    .decide(&whole, Some(code.as_ref()), &info("life:s1"))
+                    .await,
+                ToolDecision::RequireApproval {
+                    reason: String::from(ASK_REASON)
+                },
+                "a whole {name} call still asks"
+            );
         }
     }
 

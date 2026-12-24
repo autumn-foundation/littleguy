@@ -10,7 +10,7 @@
 //! With [`Bridge::fresh`], each session opens its own assistant instead,
 //! at its first prompt, as `lg acp --run` does.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -39,7 +39,8 @@ use crate::schema::{
 use crate::schema::{LoadSessionRequest, LoadSessionResponse};
 use crate::text::{self, Answer};
 use crate::wire::{
-    EditorAnswer, EditorFolder, Line, Piece, Request, Response, ToolPhase, ToolPiece,
+    EditorAnswer, EditorCall, EditorFolder, EditorOp, Line, Piece, Request, Response, ToolPhase,
+    ToolPiece,
 };
 #[cfg(feature = "load")]
 use crate::wire::{Speaker, Turn};
@@ -69,12 +70,13 @@ pub const STREAM_LINES: usize = 256;
 /// The error of a load of a thread whose conversation ended.
 #[cfg(feature = "load")]
 pub const ENDED_THREAD: &str = "the conversation of this thread ended: a /new started another one. \
-     Start a new thread to go on with the current conversation.";
+     Its turns stay in `lg history`. Start a new thread to go on with the current conversation.";
 
-/// The error of a load of a thread that names no conversation.
+/// The error of a load of a thread that names no conversation and has no
+/// message in the one that goes on.
 #[cfg(feature = "load")]
 pub const UNKNOWN_THREAD: &str = "this thread names no conversation of the assistant, so it \
-     cannot reopen. Start a new thread: it goes on with the current conversation.";
+     cannot reopen. Past turns stay in `lg history`. Start a new thread: it goes on with the current conversation.";
 
 /// The reason of a denial from the editor.
 pub const DENY_REASON: &str = "the owner denied this call in the editor";
@@ -217,6 +219,11 @@ fn replayed(session: &str, turn: &Turn) -> SessionNotification {
         session_id: session.to_owned(),
         update,
     }
+}
+
+/// Whether `line` is the editor call `id`.
+fn calls(line: &Result<Line, DaemonError>, id: &str) -> bool {
+    matches!(line, Ok(Line::Piece(Piece::EditorCall(call))) if call.call == id)
 }
 
 /// The update that shows a tool call as it starts or ends.
@@ -485,6 +492,39 @@ impl<D: Daemon> Bridge<D> {
         }
     }
 
+    /// Whether the conversation that goes on holds a message of the thread
+    /// `session`. An assistant that does not know the request says no, so
+    /// the id of the thread alone decides, as before.
+    #[cfg(feature = "load")]
+    async fn joined(&self, session: &str) -> Result<bool, RpcError> {
+        let Source::Shared(daemon) = &self.source else {
+            return Ok(false);
+        };
+        let request = Request::EditorThread {
+            session: session.to_owned(),
+        };
+        match daemon.call(request).await.map_err(|e| daemon_error(&e))? {
+            Response::EditorThread { joined } => Ok(joined),
+            Response::Error { message } if message.contains(UNKNOWN_REQUEST) => Ok(false),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// The conversation that goes on, and what a load of `session` does.
+    /// The id decides first. Only an id that does not reopen costs the
+    /// second read.
+    #[cfg(feature = "load")]
+    async fn standing(&self, session: &str) -> Result<(Live, Load), RpcError> {
+        let asked = load::conversation_of(session);
+        let live = self.live().await?;
+        let mut verdict = load::verdict(asked, live.id, live.open_start, false);
+        if verdict != Load::Attach {
+            let joined = self.joined(session).await?;
+            verdict = load::verdict(asked, live.id, live.open_start, joined);
+        }
+        Ok((live, verdict))
+    }
+
     /// Opens a thread of the editor again, while its conversation goes on.
     /// It shows the turns again, then answers (ADR
     /// `an-editor-thread-outlives-a-restart`).
@@ -495,15 +535,8 @@ impl<D: Daemon> Bridge<D> {
         let Source::Shared(daemon) = &self.source else {
             return Err(RpcError::no_method("session/load"));
         };
-        let asked = load::conversation_of(&request.session_id);
-        let live = match asked {
-            Some(_) => self.live().await?,
-            None => Live {
-                id: None,
-                open_start: false,
-            },
-        };
-        match load::verdict(asked, live.id, live.open_start) {
+        let (live, verdict) = self.standing(&request.session_id).await?;
+        match verdict {
             Load::Attach => {}
             Load::Ended => return Err(RpcError::new(crate::rpc::INVALID_PARAMS, ENDED_THREAD)),
             Load::Unknown => {
@@ -521,8 +554,8 @@ impl<D: Daemon> Bridge<D> {
         // The two reads are apart, and another client may start a new
         // conversation between them. So the conversation must still go on
         // after the history read, or the turns may belong to another one.
-        let after = self.live().await?;
-        if after.id != live.id || load::verdict(asked, after.id, after.open_start) != Load::Attach {
+        let (after, verdict) = self.standing(&request.session_id).await?;
+        if after.id != live.id || verdict != Load::Attach {
             return Err(RpcError::new(crate::rpc::INVALID_PARAMS, ENDED_THREAD));
         }
         let id = request.session_id;
@@ -568,6 +601,7 @@ impl<D: Daemon> Bridge<D> {
             read,
             write: read && self.writes.load(Ordering::Relaxed),
             terminal,
+            cancels: true,
         })
     }
 
@@ -831,7 +865,16 @@ impl<D: Daemon> Bridge<D> {
         mut lines: mpsc::Receiver<Result<Line, DaemonError>>,
     ) -> Result<Response, RpcError> {
         let mut answer = Answer::default();
-        while let Some(line) = lines.recv().await {
+        // The lines that came while the bridge did an editor call.
+        let mut held = VecDeque::new();
+        loop {
+            let next = match held.pop_front() {
+                Some(line) => Some(line),
+                None => lines.recv().await,
+            };
+            let Some(line) = next else {
+                break;
+            };
             match line.map_err(|e| daemon_error(&e))? {
                 Line::Piece(Piece::Restart) => answer.restart(),
                 Line::Piece(Piece::Delta { text }) => {
@@ -844,21 +887,17 @@ impl<D: Daemon> Bridge<D> {
                     answer.restart();
                     peer.notify("session/update", tool_update(id, &piece));
                 }
-                // The op waits for this answer, so the stream holds no
-                // line until it goes.
+                // The call of this cancel ended before the cancel came.
+                Line::Piece(Piece::EditorCall(EditorCall {
+                    op: EditorOp::Cancel,
+                    ..
+                })) => {}
                 Line::Piece(Piece::EditorCall(call)) => {
                     let name = call.call.clone();
-                    let cwd = PathBuf::from(&session.cwd);
-                    let calling = || {
-                        session
-                            .calling
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                    };
-                    *calling() = Some(name.clone());
-                    let answer = files::run(peer, id, &cwd, session.mode(), call).await;
-                    calling().take();
-                    self.give(session, name, answer).await?;
+                    let done = Self::work(peer, id, session, call, &mut lines, &mut held).await;
+                    if let Some(answer) = done {
+                        self.give(session, name, answer).await?;
+                    }
                 }
                 Line::Response(Response::Reply { text }) => {
                     if let Some(rest) = answer.missing(&text) {
@@ -872,6 +911,81 @@ impl<D: Daemon> Bridge<D> {
             }
         }
         Err(daemon_error(&DaemonError::Closed))
+    }
+
+    /// Does the editor call `call`, and returns its answer.
+    ///
+    /// It reads `lines` meanwhile, because a cancel of the call can come.
+    /// Each other line goes to `held`, for the relay to show in order. A
+    /// cancel returns `None`: no one waits for an answer. It drops the work,
+    /// and the drop kills a command and releases its terminal (issue 322).
+    async fn work(
+        peer: &Peer,
+        id: &str,
+        session: &Session<D>,
+        call: EditorCall,
+        lines: &mut mpsc::Receiver<Result<Line, DaemonError>>,
+        held: &mut VecDeque<Result<Line, DaemonError>>,
+    ) -> Option<EditorAnswer> {
+        let name = call.call.clone();
+        let tool_call = call.tool_call.clone();
+        let cwd = PathBuf::from(&session.cwd);
+        let calling = || {
+            session
+                .calling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        *calling() = Some(name.clone());
+        let writing = AtomicBool::new(false);
+        let mut wanted = true;
+        let mut open = true;
+        {
+            let mut work =
+                std::pin::pin!(files::run(peer, id, &cwd, session.mode(), call, &writing));
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    answer = &mut work => {
+                        calling().take();
+                        return wanted.then_some(answer);
+                    }
+                    line = lines.recv(), if open => line,
+                };
+                match line {
+                    Some(Ok(Line::Piece(Piece::EditorCall(EditorCall {
+                        call: gone,
+                        op: EditorOp::Cancel,
+                        ..
+                    })))) => {
+                        if gone != name {
+                            // A call that waits for its turn never starts.
+                            held.retain(|line| !calls(line, &gone));
+                            continue;
+                        }
+                        calling().take();
+                        wanted = false;
+                        // An edit that writes already ends whole.
+                        if !writing.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    Some(line) => held.push_back(line),
+                    None => open = false,
+                }
+            }
+        }
+        // The tool of the assistant is gone, so it sends no end of the call.
+        let mut ended = ToolCallUpdate::new(tool_call);
+        ended.status = Some(ToolCallStatus::Failed);
+        peer.notify(
+            "session/update",
+            SessionNotification {
+                session_id: id.to_owned(),
+                update: SessionUpdate::ToolCallUpdate(ended),
+            },
+        );
+        None
     }
 
     /// What a prompt does after `response`. A reply that came through
@@ -921,7 +1035,8 @@ impl<D: Daemon> Bridge<D> {
             | Response::Answered
             | Response::Stopped { .. }
             | Response::History { .. }
-            | Response::Conversations { .. } => Next::Stop(StopReason::EndTurn),
+            | Response::Conversations { .. }
+            | Response::EditorThread { .. } => Next::Stop(StopReason::EndTurn),
             Response::Error { message } if message.contains(UNKNOWN_REQUEST) => {
                 say(String::from(
                     "This assistant is too old for an editor. Upgrade `lg` where it runs.",
@@ -955,6 +1070,13 @@ impl<D: Daemon> Bridge<D> {
             }
             _ => None,
         };
+        let connect = entry.as_ref().is_some_and(|entry| entry.connect.is_some());
+        // An approval of a connect request says that the owner connected.
+        let (verb, yes, no) = if connect {
+            ("Connect an account for", "Connected", "Skip")
+        } else {
+            ("Approve", "Approve", "Deny")
+        };
         let (tool, shown) = entry.map_or_else(
             || {
                 (
@@ -965,7 +1087,7 @@ impl<D: Daemon> Bridge<D> {
             |entry| (entry.tool, entry.text),
         );
         let mut call = ToolCallUpdate::new(format!("approval-{approval}"));
-        call.title = Some(format!("Approve request #{approval}: {tool}"));
+        call.title = Some(format!("{verb} request #{approval}: {tool}"));
         call.kind = Some(text::kind(&tool, ""));
         call.status = Some(ToolCallStatus::Pending);
         call.content = Some(vec![ToolCallContent::text(shown)]);
@@ -978,8 +1100,8 @@ impl<D: Daemon> Bridge<D> {
             session_id: id.to_owned(),
             tool_call: call,
             options: vec![
-                option(APPROVE, "Approve", PermissionOptionKind::AllowOnce),
-                option(DENY, "Deny", PermissionOptionKind::RejectOnce),
+                option(APPROVE, yes, PermissionOptionKind::AllowOnce),
+                option(DENY, no, PermissionOptionKind::RejectOnce),
             ],
         };
         let answer = peer.request("session/request_permission", request).await?;

@@ -117,6 +117,25 @@ async fn a_topic_that_changed_its_facts_jumps_once_with_its_new_facts() {
     assert!(jump.rows.iter().all(|hit| !hit.text.contains("soil")));
 }
 
+/// Issue 507: a page that the assistant read must not move a topic.
+#[tokio::test]
+async fn outside_text_never_moves_a_topic() {
+    let store = store().await;
+    let start = now_ms();
+    facts(&store, &SOIL).await;
+    let took = u64::try_from(now_ms() - start).unwrap();
+    tokio::time::sleep(Duration::from_millis(100.max(2 * took + 50))).await;
+    let tagged: Vec<String> = ROBOTS.map(|fact| format!("{fact} [outside]")).into();
+    let tagged: Vec<&str> = tagged.iter().map(String::as_str).collect();
+    facts(&store, &tagged).await;
+    let found = store.drift(&query(now_ms() + 50, 2)).await.unwrap();
+    assert_eq!((found.pool, found.outside), (4, 4), "{found:?}");
+    assert_eq!((found.undated, found.waiting), (0, 0));
+    assert_eq!(found.jumps, Vec::new());
+    assert!(found.net.unwrap().abs() < 1e-4, "{found:?}");
+    assert_eq!(found.buckets[1].entered, 0, "{found:?}");
+}
+
 #[tokio::test]
 async fn a_topic_that_holds_the_same_facts_does_not_move() {
     let store = store().await;
@@ -270,34 +289,55 @@ const POND: [&str; 4] = [
     "the garden pond needs a pump for the fish",
 ];
 
-#[tokio::test]
-async fn each_jump_lists_the_facts_that_came_in_since_the_jump_before() {
+/// A store whose garden was soil, then robots, then a pond, and the time
+/// of its first fact. Era `n` holds at the end of bucket `n` of `span` ms.
+///
+/// The store stamps each fact with the wall clock, so a slow runner can
+/// write past the end of a bucket. Then it gives none.
+async fn three_eras(span: i64) -> Option<(AletheiaStores, i64)> {
     let store = store().await;
     let eras: [&[&str]; 3] = [&SOIL, &ROBOTS, &POND];
-    let mut before: Option<&[&str]> = None;
-    for era in eras {
-        if let Some(old) = before {
-            for fact in old {
-                store
-                    .apply(&scope(), remove(fact), &EditKey::new(format!("end:{fact}")))
-                    .await
-                    .unwrap();
-            }
+    let mut before: &[&str] = &[];
+    let mut first = None;
+    for (end, era) in (1..).zip(eras) {
+        for fact in before {
+            store
+                .apply(&scope(), remove(fact), &EditKey::new(format!("end:{fact}")))
+                .await
+                .unwrap();
         }
         facts(&store, era).await;
-        before = Some(era);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        before = era;
+        let written = now_ms();
+        let from = match first {
+            Some(from) => from,
+            None => store.drift(&query(written, 3)).await.unwrap().from_ms?,
+        };
+        first = Some(from);
+        let end_ms = from + end * span;
+        if written >= end_ms {
+            return None;
+        }
+        // The next era starts after the end of this bucket.
+        while now_ms() <= end_ms {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
-    // The eras switch about 500 and 1 000 ms after the first fact. A span
-    // of 1 250 ms puts each end of three buckets inside one era, at least
-    // 80 ms from a switch.
-    let from = store
-        .drift(&query(now_ms(), 3))
-        .await
-        .unwrap()
-        .from_ms
-        .unwrap();
-    let found = store.drift(&query(from + 1_250, 3)).await.unwrap();
+    first.map(|from| (store, from))
+}
+
+#[tokio::test]
+async fn each_jump_lists_the_facts_that_came_in_since_the_jump_before() {
+    // A runner too slow for one span gets a longer one.
+    let mut span = 400;
+    let (store, from) = loop {
+        if let Some(eras) = three_eras(span).await {
+            break eras;
+        }
+        span *= 2;
+        assert!(span < 60_000, "the writes of one era take over 30 s");
+    };
+    let found = store.drift(&query(from + 3 * span, 3)).await.unwrap();
     assert_eq!(found.jumps.len(), 2, "{found:?}");
     let texts =
         |jump: &Jump| -> Vec<String> { jump.rows.iter().map(|hit| hit.text.clone()).collect() };

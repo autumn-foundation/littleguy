@@ -62,19 +62,24 @@ fn an_end_keeps_the_state_of_its_restore_attempt() {
     let stores = SqliteStores::open_in_memory().unwrap();
     let id = stores.record_end(SCOPE, "memory", "old", "new", 1).unwrap();
     assert_eq!(stores.fact_end(id).unwrap().unwrap().attempt, None);
-    assert!(stores.save_end_attempt(id, Some(u64::MAX)).unwrap());
+    assert!(
+        stores
+            .save_end_attempt(id, Some(u64::MAX), Some("newer"))
+            .unwrap()
+    );
     assert_eq!(
         stores.fact_end(id).unwrap().unwrap().attempt,
         Some(u64::MAX)
     );
-    assert!(stores.save_end_attempt(id, None).unwrap());
+    assert!(stores.save_end_attempt(id, None, Some("newer")).unwrap());
     assert_eq!(stores.fact_end(id).unwrap().unwrap().attempt, None);
+    assert_eq!(stores.fact_end(id).unwrap().unwrap().displaced, None);
     stores.restore_end(id, 2).unwrap();
     assert!(
-        !stores.save_end_attempt(id, Some(1)).unwrap(),
+        !stores.save_end_attempt(id, Some(1), None).unwrap(),
         "a restored end takes no attempt"
     );
-    assert!(!stores.save_end_attempt(99, Some(1)).unwrap());
+    assert!(!stores.save_end_attempt(99, Some(1), None).unwrap());
 }
 
 #[test]
@@ -96,6 +101,31 @@ fn an_old_file_gains_the_attempt_of_its_ends() {
     }
     let stores = SqliteStores::open(&path).unwrap();
     assert_eq!(stores.fact_end(1).unwrap().unwrap().attempt, None);
-    assert!(stores.save_end_attempt(1, Some(7)).unwrap());
+    assert!(stores.save_end_attempt(1, Some(7), None).unwrap());
     assert_eq!(stores.fact_end(1).unwrap().unwrap().attempt, Some(7));
+}
+
+#[test]
+fn a_restore_gives_the_fact_that_it_replaced_an_end_once() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = stores.record_end(SCOPE, "memory", "old", "new", 1).unwrap();
+    assert!(stores.save_end_attempt(id, Some(7), Some("newer")).unwrap());
+    assert_eq!(stores.ends_since(0).unwrap().len(), 1);
+    assert!(stores.restore_end(id, 2).unwrap());
+    assert!(!stores.restore_end(id, 3).unwrap());
+    let ends = stores.ends_since(2).unwrap();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(
+        (ends[0].scope.as_str(), ends[0].block.as_str()),
+        (SCOPE, "memory")
+    );
+    assert_eq!(
+        (ends[0].entry.as_str(), ends[0].ended_by.as_str()),
+        ("newer", "old")
+    );
+    assert_eq!((ends[0].at_ms, ends[0].restored_ms), (2, None));
+    assert_eq!(
+        (ends[0].attempt, ends[0].displaced.as_deref()),
+        (None, None)
+    );
 }

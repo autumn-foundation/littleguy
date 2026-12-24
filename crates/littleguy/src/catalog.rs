@@ -14,6 +14,12 @@
 //! - It writes each marked call in the history as the `execute_tool` call
 //!   that the model sent. It removes each mark.
 //!
+//! A refine overlay can guide a catalog tool. The lens then shows the tool
+//! in the tool list, with the guidance. The meta tools do not see the
+//! request, so the lens notes such tools on each `discover_tools` and
+//! `describe_tool` call (issue #273). It removes the note from the history
+//! in the same way as a mark.
+//!
 //! So the next request shows each call exactly as the model sent it. The
 //! Claude adapter needs this to replay a thinking block.
 //!
@@ -33,7 +39,7 @@ use autumn_harvest_agent::{
     ErrorKind, TokenUsage, Tool, ToolContext, ToolDefinition, ToolEffect,
 };
 use littleguy_core::catalog::{
-    self as kernel, CORE_TOOLS, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL,
+    self as kernel, CORE_TOOLS, DESCRIBE_TOOL, DISCOVER_TOOLS, EXECUTE_TOOL, IN_TOOL_LIST,
 };
 use serde_json::{Map, Value, json};
 
@@ -174,6 +180,27 @@ impl Catalog {
         }
     }
 
+    /// The answer for `name` when it is no catalog tool but can be in the
+    /// tool list of the model: a kept tool, a meta tool or an engine tool.
+    /// The engine adds its own tools to a run after the daemon builds the
+    /// catalog. So the catalog cannot know whether this run has one. `None`
+    /// means that no such tool exists.
+    fn by_own_name(&self, name: &str) -> Option<String> {
+        if self.kept.contains(name) {
+            Some(format!(
+                "{} is in your tool list. Call it by its own name.",
+                self.quoted(name)
+            ))
+        } else if kernel::is_meta(name) || crate::guard::ENGINE_TOOLS.contains(&name) {
+            Some(format!(
+                "`{name}` is not a catalog tool. If it is in your tool list, call it by its \
+                 own name."
+            ))
+        } else {
+            None
+        }
+    }
+
     /// The entries that match `query` by the words or by the meaning, best
     /// first, as [`kernel::fuse`] ranks them. With no meaning search, or
     /// when it fails, the words rank alone.
@@ -229,12 +256,27 @@ pub fn unmatched<'a>(tools: &[Arc<dyn Tool>], keep: &'a [String]) -> Vec<&'a str
 }
 
 /// The first sentence of `description`, at most [`MAX_SUMMARY_CHARS`]
-/// characters.
+/// characters. A longer sentence ends after a whole word, with `…`.
 #[must_use]
 pub fn summary(description: &str) -> String {
     let line = description.lines().next().unwrap_or_default().trim();
     let sentence = line.find(". ").map_or(line, |end| &line[..=end]);
-    sentence.chars().take(MAX_SUMMARY_CHARS).collect()
+    littleguy_core::word_cut::cut(sentence, MAX_SUMMARY_CHARS)
+}
+
+/// What `discover_tools` says of a tool that the request also shows.
+const LISTED: &str = "This tool is in your tool list. Call it by its own name.";
+
+/// The names that the lens noted on the call `call_id` with `input`: the
+/// catalog tools that the request also shows in the tool list. A call with
+/// no note gives none, so a key that the model sent has no effect.
+fn noted_names<'a>(input: &'a Value, call_id: &str) -> BTreeSet<&'a str> {
+    kernel::unnoted(call_id)
+        .and_then(|_| input.get(IN_TOOL_LIST)?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 /// A tool error with `message`.
@@ -265,18 +307,25 @@ struct Discover {
 }
 
 impl Discover {
-    async fn run(&self, input: &Value) -> Result<Value, AgentError> {
+    async fn run(&self, input: &Value, call_id: &str) -> Result<Value, AgentError> {
         let ask = Ask::parse(input)?;
+        let listed = noted_names(input, call_id);
         let found = self.catalog.search(ask.query).await;
         let (start, end) = ask.page(found.len());
-        let tools: Vec<Value> = found
-            .get(start..end)
-            .unwrap_or_default()
+        let page = found.get(start..end).unwrap_or_default();
+        let tools: Vec<Value> = page
             .iter()
             .map(|entry| {
+                // The tool list shows the guidance of the owner. The
+                // description of the catalog is the text that it replaced.
+                let summary = if listed.contains(entry.name()) {
+                    LISTED.to_owned()
+                } else {
+                    summary(&entry.definition.description)
+                };
                 json!({
                     "name": entry.name(),
-                    "summary": summary(&entry.definition.description),
+                    "summary": summary,
                     "effect": entry.effect.as_str(),
                 })
             })
@@ -286,10 +335,16 @@ impl Discover {
         } else if found.is_empty() {
             format!("No tool matches. Call {DISCOVER_TOOLS} with no query to list all.")
         } else {
-            let use_it = format!(
-                "Call {DESCRIBE_TOOL} with a name to read its input schema. \
-                 Then call {EXECUTE_TOOL} with the name and the arguments."
-            );
+            let all_listed =
+                !page.is_empty() && page.iter().all(|entry| listed.contains(entry.name()));
+            let use_it = if all_listed {
+                String::from("Call each tool by its own name.")
+            } else {
+                format!(
+                    "Call {DESCRIBE_TOOL} with a name to read its input schema. \
+                     Then call {EXECUTE_TOOL} with the name and the arguments."
+                )
+            };
             match more_hint(DISCOVER_TOOLS, start, end, found.len()) {
                 Some(more) => format!("{more} {use_it}"),
                 None => use_it,
@@ -327,9 +382,9 @@ impl Tool for Discover {
     fn execute<'a>(
         &'a self,
         input: Value,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
-        Box::pin(async move { self.run(&input).await })
+        Box::pin(async move { self.run(&input, &ctx.call_id).await })
     }
 
     fn effect(&self) -> ToolEffect {
@@ -353,14 +408,18 @@ struct Describe {
 }
 
 impl Describe {
-    fn run(&self, input: &Value) -> Result<Value, AgentError> {
+    fn run(&self, input: &Value, call_id: &str) -> Result<Value, AgentError> {
         let name = littleguy_core::tool_args::text(input, "name").map_err(refuse)?;
+        // The same rule as for a kept tool, below.
+        if self.catalog.contains(name) && noted_names(input, call_id).contains(name) {
+            return Err(refuse(format!(
+                "{} is in your tool list. Call it by its own name.",
+                self.catalog.quoted(name)
+            )));
+        }
         let Some(entry) = self.catalog.get(name) else {
-            if self.catalog.kept.contains(name) {
-                return Err(refuse(format!(
-                    "{} is in your tool list. Call it by its own name.",
-                    self.catalog.quoted(name)
-                )));
+            if let Some(why) = self.catalog.by_own_name(name) {
+                return Err(refuse(why));
             }
             return Err(refuse(format!(
                 "{} is not in the catalog. Call {DISCOVER_TOOLS} to find a tool.",
@@ -405,9 +464,9 @@ impl Tool for Describe {
     fn execute<'a>(
         &'a self,
         input: Value,
-        _ctx: &'a ToolContext,
+        ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Value, AgentError>> {
-        Box::pin(std::future::ready(self.run(&input)))
+        Box::pin(std::future::ready(self.run(&input, &ctx.call_id)))
     }
 
     fn effect(&self) -> ToolEffect {
@@ -437,20 +496,14 @@ impl Execute {
         let Some(name) = input.get("name").and_then(Value::as_str) else {
             return refuse("`name` must be text: the name of a catalog tool");
         };
-        if kernel::is_meta(name) {
-            return refuse(format!("call `{name}` by its own name"));
-        }
-        if self.catalog.kept.contains(name) {
-            return refuse(format!(
-                "{} is in your tool list. Call it by its own name.",
-                self.catalog.quoted(name)
-            ));
-        }
         if !self.catalog.contains(name) {
-            return refuse(format!(
-                "the catalog has no tool {}. Call {DISCOVER_TOOLS} to find a tool.",
-                self.catalog.quoted(name)
-            ));
+            // The model gives the name, so the message does not repeat an
+            // unknown one.
+            return refuse(self.catalog.by_own_name(name).unwrap_or_else(|| {
+                format!(
+                    "the catalog has no tool of that name. Call {DISCOVER_TOOLS} to find a tool."
+                )
+            }));
         }
         if !matches!(input.get("arguments"), Some(Value::Object(_))) {
             return refuse("`arguments` must be a JSON object. Give {} for no arguments.");
@@ -543,27 +596,101 @@ fn hidden<'a>(request: &'a ChatRequest, catalog: &Catalog) -> BTreeSet<&'a str> 
         .collect()
 }
 
+/// The catalog tools that the lens shows in the tool list of `request`: an
+/// overlay guides each one. Empty with the lens off.
+fn guided<'a>(request: &'a ChatRequest, catalog: &Catalog) -> BTreeSet<&'a str> {
+    if !lens_on(&request.tools) {
+        return BTreeSet::new();
+    }
+    request
+        .tools
+        .iter()
+        .filter(|tool| catalog.contains(&tool.name) && !catalog.hides(tool))
+        .map(|tool| tool.name.as_str())
+        .collect()
+}
+
+/// `part` with the `guided` names that concern it, when it is a
+/// `discover_tools` or a `describe_tool` call. Each other part stays. So
+/// does a call that already has the key, because the history must show it
+/// as the model sent it.
+fn note_part(part: ContentPart, guided: &BTreeSet<&str>) -> ContentPart {
+    let ContentPart::ToolCall {
+        id,
+        name,
+        arguments: Value::Object(mut input),
+    } = part
+    else {
+        return part;
+    };
+    let names: Vec<&str> = match name.as_str() {
+        DISCOVER_TOOLS => guided.iter().copied().collect(),
+        DESCRIBE_TOOL => input
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(|asked| guided.get(asked).copied())
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let id = if names.is_empty() || input.contains_key(IN_TOOL_LIST) {
+        id
+    } else {
+        input.insert(IN_TOOL_LIST.to_owned(), json!(names));
+        kernel::noted(&id)
+    };
+    ContentPart::ToolCall {
+        id,
+        name,
+        arguments: Value::Object(input),
+    }
+}
+
+/// `input` without the note of the lens.
+fn without_note(input: &Value) -> Value {
+    input.as_object().map_or_else(
+        || input.clone(),
+        |input| {
+            input
+                .iter()
+                .filter(|(key, _)| *key != IN_TOOL_LIST)
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect()
+        },
+    )
+}
+
 /// `part` as the provider sees it. A marked call becomes the
-/// `execute_tool` call that the model sent. A marked result loses the
-/// mark. Each other part stays.
+/// `execute_tool` call that the model sent. A noted call loses its note. A
+/// marked or a noted result loses the mark. Each other part stays.
 fn shown_part(part: &ContentPart) -> Option<ContentPart> {
     match part {
         ContentPart::ToolCall {
             id,
             name,
             arguments,
-        } => kernel::unmarked(id).map(|id| ContentPart::ToolCall {
-            id: id.to_owned(),
-            name: EXECUTE_TOOL.to_owned(),
-            arguments: json!({"name": name, "arguments": arguments}),
-        }),
+        } => kernel::unmarked(id)
+            .map(|id| ContentPart::ToolCall {
+                id: id.to_owned(),
+                name: EXECUTE_TOOL.to_owned(),
+                arguments: json!({"name": name, "arguments": arguments}),
+            })
+            .or_else(|| {
+                kernel::unnoted(id).map(|id| ContentPart::ToolCall {
+                    id: id.to_owned(),
+                    name: name.clone(),
+                    arguments: without_note(arguments),
+                })
+            }),
         ContentPart::ToolResult {
             tool_call_id,
             content,
-        } => kernel::unmarked(tool_call_id).map(|id| ContentPart::ToolResult {
-            tool_call_id: id.to_owned(),
-            content: content.clone(),
-        }),
+        } => kernel::unmarked(tool_call_id)
+            .or_else(|| kernel::unnoted(tool_call_id))
+            .map(|id| ContentPart::ToolResult {
+                tool_call_id: id.to_owned(),
+                content: content.clone(),
+            }),
         ContentPart::Text(_) => None,
     }
 }
@@ -647,8 +774,9 @@ fn unwrap_part(
 }
 
 /// `content` of an answer to `request`, with each valid `execute_tool` call
-/// unwrapped. `request` is the request of the engine, so it offers each
-/// tool of the run.
+/// unwrapped. A meta call that a guided tool concerns gets its note.
+/// `request` is the request of the engine, so it offers each tool of the
+/// run.
 #[must_use]
 pub fn unwrapped(
     content: Vec<ContentPart>,
@@ -662,9 +790,10 @@ pub fn unwrapped(
         .map(|tool| tool.name.as_str())
         .collect();
     let hidden = hidden(request, catalog);
+    let guided = guided(request, catalog);
     content
         .into_iter()
-        .map(|part| unwrap_part(part, lens, &offered, &hidden))
+        .map(|part| note_part(unwrap_part(part, lens, &offered, &hidden), &guided))
         .collect()
 }
 

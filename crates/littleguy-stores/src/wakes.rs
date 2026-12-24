@@ -283,6 +283,73 @@ impl SqliteStores {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+
+    /// The cancelled wakes with a time after `after_ms` and no later than
+    /// `until_ms`, the first due first, at most `max`. A calendar that
+    /// holds one of them must drop it (issue #353).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn cancelled_wakes(
+        &self,
+        after_ms: i64,
+        until_ms: i64,
+        max: usize,
+    ) -> Result<Vec<PendingWake>, AgentError> {
+        let max = i64::try_from(max).unwrap_or(i64::MAX);
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, at_ms, about FROM wakes \
+                 WHERE status = 'cancelled' AND at_ms > ?1 AND at_ms <= ?2 \
+                 ORDER BY at_ms, id LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![after_ms, until_ms, max], |row| {
+                Ok(PendingWake {
+                    id: row.get(0)?,
+                    at_ms: row.get(1)?,
+                    about: row.get(2)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The id of the calendar of this store: 32 random hex digits. It
+    /// keeps the events of two daemons apart in one calendar (issue #353).
+    ///
+    /// The first call makes the id, and the store keeps it. The id lives
+    /// beside the wakes, as a new store counts its wakes from 1 again. A
+    /// new id then keeps the new wakes off the old events. The id is not
+    /// made at the open: an import copies into empty tables only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn calendar_id(&self) -> Result<String, AgentError> {
+        if let Some(id) = self.read(|conn| Ok(calendar_id_in(conn)?))? {
+            return Ok(id);
+        }
+        self.write(|tx| {
+            // Another call may make the id first. Then its id stays.
+            tx.execute(
+                "INSERT OR IGNORE INTO calendar_ids (id, calendar) \
+                 VALUES (1, lower(hex(randomblob(16))))",
+                [],
+            )?;
+            Ok(calendar_id_in(tx)?.unwrap_or_default())
+        })
+    }
+}
+
+/// The id of the calendar, from `conn`.
+fn calendar_id_in(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT calendar FROM calendar_ids WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 #[cfg(test)]
@@ -352,6 +419,46 @@ mod tests {
         assert!(stores.cancel_wake(later, 10 * MINUTE).unwrap());
         assert!(!stores.cancel_wake(later, 10 * MINUTE).unwrap());
         assert_eq!(stores.pending_wakes().unwrap(), []);
+    }
+
+    /// Issue #353: a calendar drops a wake that the assistant cancelled.
+    #[test]
+    fn the_cancelled_wakes_of_a_window_are_listed() {
+        let stores = stores();
+        let mut ids = Vec::new();
+        for (key, at) in [("a", 10), ("b", 20), ("c", 30), ("d", 40)] {
+            ids.push(stores.add_wake(key, at * MINUTE, key, 0).unwrap());
+        }
+        for id in &ids[..3] {
+            assert!(stores.cancel_wake(*id, 0).unwrap());
+        }
+        let listed = |after: i64, until: i64, max| -> Vec<i64> {
+            let wakes = stores
+                .cancelled_wakes(after * MINUTE, until * MINUTE, max)
+                .unwrap();
+            wakes.iter().map(|wake| wake.id).collect()
+        };
+        assert_eq!(listed(0, 60, 9), ids[..3], "a pending wake is not in it");
+        assert_eq!(listed(10, 20, 9), [ids[1]], "after 10 and up to 20");
+        assert_eq!(listed(0, 60, 2), ids[..2]);
+    }
+
+    /// Issue #353: each store has a calendar id of its own, and keeps it.
+    #[test]
+    fn each_store_keeps_a_calendar_id_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let first = SqliteStores::open(&path).unwrap().calendar_id().unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let again = SqliteStores::open(&path).unwrap();
+        assert_eq!(again.calendar_id().unwrap(), first);
+        // The id moves with the wakes into another file.
+        let moved = stores();
+        assert!(moved.import(&path).unwrap());
+        assert_eq!(moved.calendar_id().unwrap(), first);
+        assert!(moved.holds(&path).unwrap());
+        assert_ne!(stores().calendar_id().unwrap(), first);
     }
 
     #[test]

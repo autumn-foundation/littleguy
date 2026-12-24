@@ -107,9 +107,12 @@ that costs more than it saves.
   meta tools that find nothing. They cost about the same on each call and
   read from the cache.
 - `discover_skills` reads the folder, and `load_skill` reads the overlay.
-  The daemon syncs the overlay from the folder at each tick and at each
-  skill request. A skill that is new in the folder can show in
-  `discover_skills` before `load_skill` loads it.
+  The daemon syncs the overlay from the folder at each tick, at each
+  skill request and before the op of each message. So a skill that is in
+  the folder when a message starts loads in that message. The engine reads
+  the overlay once per op. So only a skill that arrives during an op can
+  show in `discover_skills` before `load_skill` loads it. The next message
+  loads it.
 - With no skill at all, the engine writes no listing and offers no
   `load_skill`. So the first skill changes the tools block and Tier 0
   once, and so does the removal of the last skill. Each other skill that

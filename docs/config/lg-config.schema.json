@@ -2815,7 +2815,7 @@
         },
         {
           "const": "code",
-          "description": "Run code with `run_code`, `start_job` and `run_script`, even outside\na project.",
+          "description": "Run code with `run_code` and `start_job`, even outside a project. A\nsaved script needs no grant: `run_script` runs one that you accepted.",
           "type": "string"
         }
       ]

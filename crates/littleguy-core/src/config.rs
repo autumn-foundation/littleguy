@@ -242,7 +242,8 @@
 //! The `[skills]` section names the folder of the `SKILL.md` files, as
 //! Claude Code and Codex keep them. By default it is `skills/` next to the
 //! config file. The skills reach the assistant through the refine overlay,
-//! so they need a `[refine]` section.
+//! so they need a `[refine]` section. The task skills of
+//! `mode = "metaskill"` go into the turn, so they need none.
 //!
 //! `[skills] catalog` keeps only the core skills in the skill listing of
 //! the system prompt. The model finds each other skill with
@@ -4632,8 +4633,9 @@ pub struct Config {
     /// What the owner grants to the runs that no person watches (ADR
     /// `one-permission-model`).
     pub permissions: crate::permissions::PermissionsConfig,
-    /// A note for each retired key that the file still sets. The daemon
-    /// logs each one at start.
+    /// A note for each retired key that the file still sets.
+    /// [`Config::retired_notes`] gives them with the note of `[model]
+    /// window`.
     pub retired: Vec<String>,
     /// The `run_code` tool, when the config has the section.
     pub sandbox: Option<SandboxConfig>,
@@ -4788,6 +4790,21 @@ impl Config {
         self.projects
             .as_ref()
             .is_some_and(|section| section.projects.iter().any(|p| p.unattended))
+    }
+
+    /// A note for each retired key that the file still sets, with what to
+    /// write instead. An old key still loads, so the agent starts (ADR
+    /// `one-permission-model`). The daemon logs each note at start and at
+    /// each reload, and `lg reload` prints it.
+    #[must_use]
+    pub fn retired_notes(&self) -> Vec<String> {
+        let window = self.model.window.map(|window| {
+            format!(
+                "[model] window = {window} is retired and lg ignores it. The window comes \
+                 from the model. Remove the key"
+            )
+        });
+        self.retired.iter().cloned().chain(window).collect()
     }
 
     /// Whether the tick rule decides the runs that no person watches. Then

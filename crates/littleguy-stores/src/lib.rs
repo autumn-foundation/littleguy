@@ -117,7 +117,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 37;
+pub const SCHEMA_VERSION: i64 = 38;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -413,6 +413,7 @@ CREATE TABLE IF NOT EXISTS tick_log (
     seen_ms INTEGER NOT NULL,
     outcome TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS tick_log_kind ON tick_log (kind);
 CREATE TABLE IF NOT EXISTS fetch_log (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     at_ms INTEGER NOT NULL,
@@ -569,6 +570,15 @@ CREATE TABLE IF NOT EXISTS script_runs (
     key         TEXT UNIQUE,
     runs        INTEGER NOT NULL DEFAULT 0
 );
+-- The exit codes of each script (issue 341). `script_runs` keeps few rows,
+-- so a code would age out of it. `at_ms` is the start of the newest run
+-- that returned the code.
+CREATE TABLE IF NOT EXISTS script_exits (
+    name  TEXT NOT NULL,
+    code  INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (name, code)
+);
 CREATE TABLE IF NOT EXISTS wakes (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     at_ms      INTEGER NOT NULL,
@@ -580,6 +590,10 @@ CREATE TABLE IF NOT EXISTS wakes (
 CREATE TABLE IF NOT EXISTS wake_chain (
     id        INTEGER PRIMARY KEY CHECK (id = 1),
     last_wake INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS calendar_ids (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    calendar TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS seen_marks (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
@@ -704,7 +718,9 @@ CREATE INDEX IF NOT EXISTS prompt_trials_started ON prompt_trials (started_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_at ON prompt_trial_usage (at_ms);
 CREATE INDEX IF NOT EXISTS prompt_trial_usage_trial ON prompt_trial_usage (trial);
 CREATE INDEX IF NOT EXISTS script_drafts_status ON script_drafts (status, name);
-CREATE INDEX IF NOT EXISTS script_runs_name ON script_runs (name, outcome, at_ms);
+-- Version 38 reads the exit codes from `script_exits`, so this index
+-- serves no read.
+DROP INDEX IF EXISTS script_runs_name;
 CREATE INDEX IF NOT EXISTS patches_status ON patches (status, id);
 CREATE INDEX IF NOT EXISTS patches_pr ON patches (pr, status);
 CREATE INDEX IF NOT EXISTS patches_updated ON patches (updated_ms, id);
@@ -750,7 +766,7 @@ impl From<rusqlite::Error> for StoreError {
 /// The tables of the stores, in the order an import copies them.
 ///
 /// Some rows change after a copy, such as the one row of `seen_marks` or
-/// of `wake_chain`, and the rows of `kept_news`.
+/// of `wake_chain`, and the rows of `kept_news` and `script_exits`.
 /// Then [`holds_rows`] is false, and the daemon keeps the old file.
 ///
 /// `fetch_log` is not copied. It only counts pages, and a fetch after the
@@ -767,7 +783,7 @@ impl From<rusqlite::Error> for StoreError {
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The
 /// version of each moved note starts again at 0.
-const TABLES: [&str; 41] = [
+const TABLES: [&str; 42] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -780,6 +796,7 @@ const TABLES: [&str; 41] = [
     "goal_notes",
     "wakes",
     "wake_chain",
+    "calendar_ids",
     "skill_drafts",
     "skill_eval_runs",
     "skill_trials",
@@ -799,6 +816,7 @@ const TABLES: [&str; 41] = [
     "script_drafts",
     "scripts",
     "script_runs",
+    "script_exits",
     "seen_marks",
     "kept_news",
     "camel_replies",
@@ -1514,6 +1532,17 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
     }
     if found < 34 {
         drop_policy_records(conn)?;
+    }
+    if found < 38 {
+        // Version 38 (issue 341): the codes that the run log still holds.
+        // The compare skips an outcome that is no code.
+        conn.execute(
+            "INSERT OR IGNORE INTO script_exits (name, code, at_ms) \
+             SELECT name, CAST(substr(outcome, 8) AS INTEGER) AS code, MAX(at_ms) \
+             FROM script_runs WHERE outcome = 'exited ' || CAST(substr(outcome, 8) AS INTEGER) \
+             GROUP BY name, code /* scan: the upgrade reads the run log once */",
+            [],
+        )?;
     }
     #[cfg(feature = "plans")]
     plans::repair_goals(conn, sql_profile::now_ms())?;

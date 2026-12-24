@@ -70,7 +70,8 @@ pub fn listed(tools: &[Arc<dyn Tool>]) -> Vec<(String, String)> {
 }
 
 /// The request of the writer: the metaskill, the task, the tools and the
-/// names of the kept skills.
+/// names of the kept skills. The metaskill goes under the heading of the
+/// request, so its own title is cut.
 #[must_use]
 pub fn request(metaskill: &str, task: &str, tools: &[(String, String)], kept: &[String]) -> String {
     let task: String = task.trim().chars().take(MAX_TASK_CHARS).collect();
@@ -91,7 +92,7 @@ pub fn request(metaskill: &str, task: &str, tools: &[(String, String)], kept: &[
     };
     format!(
         "# Metaskill\n\n{}\n\n# Task\n\n{task}\n\n# Tools\n\n{tools}\n\n# Kept skills\n\n{kept}\n",
-        metaskill.trim()
+        littleguy_core::metaskill::untitled(metaskill)
     )
 }
 
@@ -152,6 +153,7 @@ pub struct Writer {
     model: Arc<dyn AgentModel>,
     stores: Arc<SqliteStores>,
     skills: SkillsDir,
+    kept_load: bool,
     tools: Arc<std::sync::RwLock<Vec<(String, String)>>>,
 }
 
@@ -166,13 +168,21 @@ impl std::fmt::Debug for Writer {
 
 impl Writer {
     /// A writer that asks `model`, keeps its rows in `stores`, and reads the
-    /// metaskill and the kept skills of `skills`.
+    /// metaskill and the kept skills of `skills`. It names the kept skills
+    /// only when `kept_load`: with no `[refine]` section the run has no
+    /// `load_skill`, so a task skill must not send the assistant to one.
     #[must_use]
-    pub fn new(model: Arc<dyn AgentModel>, stores: Arc<SqliteStores>, skills: SkillsDir) -> Self {
+    pub fn new(
+        model: Arc<dyn AgentModel>,
+        stores: Arc<SqliteStores>,
+        skills: SkillsDir,
+        kept_load: bool,
+    ) -> Self {
         Self {
             model,
             stores,
             skills,
+            kept_load,
             tools: Arc::default(),
         }
     }
@@ -223,9 +233,13 @@ impl Writer {
             .get()
             .ok_or_else(|| String::from("the agent has no skills folder"))?;
         let metaskill = crate::metaskill::load(&dir).map_err(|error| format!("{error:#}"))?;
-        let kept: Vec<String> = crate::skills::load(&dir)
-            .map(|shelf| shelf.skills.into_iter().map(|skill| skill.name).collect())
-            .unwrap_or_default();
+        let kept: Vec<String> = if self.kept_load {
+            crate::skills::load(&dir)
+                .map(|shelf| shelf.skills.into_iter().map(|skill| skill.name).collect())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let user = request(metaskill.in_use(), task, &self.tools(), &kept);
         let written = ask(self.model.as_ref(), user).await?;
         let digest = format!("{:016x}", crate::fnv::fnv1a(task.trim()));

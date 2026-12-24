@@ -83,6 +83,9 @@ its engine fix is on crates.io.
   diagnostics, the pricing or the replay rules of littleguy. The Claude
   adapter in `littleguy-models` stays until the engine has hooks for them
   (autumn-harvest #3162, [entry](roadmap/the-engine-claude-model.md)).
+- autumn-web 0.12 tries the volume lock once at the release of the slots.
+  A forked child makes that try fail. `durability/release.rs` tries again,
+  until the engine waits for the lock itself (issue #366).
 
 The Slack channel uses `autumn-plugin-slack` 0.4 for the signature check
 of the Events API only. The plugin has no Socket Mode, its Web API client

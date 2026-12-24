@@ -25,6 +25,10 @@ pub struct Merge {
     /// A part of a section that changed on the host waits too. Its name is
     /// `<section>.<part>`, such as `sandbox.toolchains`.
     pub restart: Vec<&'static str>,
+    /// A note for each retired key of the new config
+    /// ([`Config::retired_notes`]). An owner who adds an old key and reloads
+    /// reads it then, not only at the next start.
+    pub notes: Vec<String>,
 }
 
 impl Merge {
@@ -71,12 +75,16 @@ impl Merge {
 /// `telemetry` starts the exporters. `reversibility` sets the ceiling of
 /// the worker, which the engine reads only at start.
 ///
+/// `retired` is no section. Its notes go into [`Merge::notes`].
+///
 /// Two keys wait inside a live section: `[skills.vet] model` and
 /// `[research] judge`. Each one names a side model, and the daemon builds
 /// its client at start. A changed name keeps its old value until the
 /// next start, so the running model always matches the config.
 #[must_use]
 pub fn merge(current: &Config, mut next: Config) -> Merge {
+    // Read before the merge: `model` keeps its old value, with its old notes.
+    let notes = next.retired_notes();
     let mut applied = Vec::new();
     let mut restart = Vec::new();
     macro_rules! live {
@@ -116,7 +124,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
     // `patches` and `api` name San Mateo integrations and shape the tools,
     // so they apply at once with `tools`. The others shape a turn or a
     // sweep and apply at once too.
-    live!(research, patches, api, editor, gate, plan, retired, disk);
+    live!(research, patches, api, editor, gate, plan, disk);
     keep!(mcp);
     live!(refine, council, runs);
     keep!(ui, hooks, chat_relay, durability, telemetry, reversibility);
@@ -124,6 +132,7 @@ pub fn merge(current: &Config, mut next: Config) -> Merge {
         config: next,
         applied,
         restart,
+        notes,
     }
 }
 
@@ -309,6 +318,29 @@ mod tests {
         assert!(!merge.is_empty(), "the owner is told that it changed");
         assert_eq!(merge.applied, ["research"]);
         assert_eq!(merge.restart, [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_reload_carries_the_note_of_each_retired_key() {
+        let old = "[tools]\ntick_writes = \"workspace\"\n[model]\nwindow = 8000";
+        let added = merge(&parse(""), parse(old));
+        assert_eq!(added.notes.len(), 2, "{:?}", added.notes);
+        assert!(added.notes[0].contains("[permissions] unattended"));
+        assert!(added.notes[1].contains("[model] window"));
+        assert_eq!(added.config.model.window, None, "`model` waits");
+        // The same file again still sets the keys, so it still says so.
+        assert_eq!(merge(&parse(old), parse(old)).notes, added.notes);
+        assert_eq!(merge(&parse(old), parse("")).notes, [] as [&str; 0]);
+    }
+
+    /// The new name of a key gives the same grant, so nothing that runs
+    /// changes, and no section with the name `retired` applies.
+    #[test]
+    fn a_retired_key_is_no_section() {
+        let old = parse("[tools]\ntick_writes = \"workspace\"");
+        let new = parse("[permissions]\nunattended = [\"workspace\"]");
+        assert_eq!(merge(&new, old.clone()).applied, [] as [&str; 0]);
+        assert_eq!(merge(&old, new).applied, [] as [&str; 0]);
     }
 
     #[test]

@@ -16,7 +16,6 @@ use autumn_harvest_agent::AgentError;
 use rusqlite::params;
 
 use super::SqliteStores;
-use super::scripts::exit_code;
 #[cfg(feature = "skills")]
 use super::skill_vets::{COLUMNS as VET_COLUMNS, SCRIPT, Vet, vet_of};
 
@@ -30,19 +29,14 @@ impl SqliteStores {
     /// Returns an error when the store fails.
     pub fn kept_script_exit_codes(&self) -> Result<HashMap<String, BTreeSet<i32>>, AgentError> {
         self.read(|conn| {
-            // The log keeps few rows, so a repeated outcome goes here and
-            // not in a sort of the statement.
             let mut statement = conn.prepare_cached(
-                "SELECT r.name, r.outcome FROM scripts AS s CROSS JOIN script_runs AS r \
-                 WHERE s.usage <> '' AND r.name = s.name AND r.at_ms >= s.accepted_ms \
-                 AND r.outcome LIKE 'exited %'",
+                "SELECT e.name, e.code FROM scripts AS s CROSS JOIN script_exits AS e \
+                 WHERE s.usage <> '' AND e.name = s.name AND e.at_ms >= s.accepted_ms",
             )?;
             let mut rows = statement.query([])?;
             let mut found: HashMap<String, BTreeSet<i32>> = HashMap::new();
             while let Some(row) = rows.next()? {
-                if let Some(code) = exit_code(&row.get::<_, String>(1)?) {
-                    found.entry(row.get(0)?).or_default().insert(code);
-                }
+                found.entry(row.get(0)?).or_default().insert(row.get(1)?);
             }
             Ok(found)
         })

@@ -449,7 +449,11 @@ pub fn render(response: &Response) -> (String, bool) {
             ),
             false,
         ),
-        Response::Reloaded { applied, restart } => (render_reload(applied, restart), true),
+        Response::Reloaded {
+            applied,
+            restart,
+            notes,
+        } => (render_reload(applied, restart, notes), true),
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
@@ -492,6 +496,7 @@ pub fn render(response: &Response) -> (String, bool) {
             timer_ms,
             heartbeat,
             entries,
+            ..
         } => (
             render_ahead(*now_ms, *hours, *timer_ms, heartbeat.as_ref(), entries),
             true,
@@ -780,6 +785,29 @@ fn metaskill_line(metaskill: &crate::protocol::MetaskillEntry) -> String {
         "metaskill · {source} · version {version} · mode {}",
         metaskill.mode
     )
+}
+
+/// The answer to a command that changes the metaskill, as the CLI prints
+/// it: `done` and the version line in place of the skills listing. A
+/// failed sync still goes first, as in the listing. Any other answer, such
+/// as a refusal, prints as [`render`] does.
+#[must_use]
+pub fn render_metaskill_done(response: &Response, done: &str) -> (String, bool) {
+    let Response::Skills {
+        metaskill,
+        sync_failure,
+        ..
+    } = response
+    else {
+        return render(response);
+    };
+    let lines: Vec<String> = sync_failure
+        .iter()
+        .map(|failure| format!("error: {failure}"))
+        .chain(std::iter::once(done.to_owned()))
+        .chain(metaskill.iter().map(|metaskill| metaskill_line(metaskill)))
+        .collect();
+    (lines.join("\n"), true)
 }
 
 /// The metaskill, its version line first, and each problem of a refused
@@ -1498,8 +1526,13 @@ fn render_brief_wait(
                     )
                 },
             );
+            let moved = if morning.moved {
+                " (not the slot of today)"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{}  brief {}  {first}",
+                "{}  brief {}{moved}  {first}",
                 morning.date,
                 clock(morning.brief)
             ));
@@ -1507,7 +1540,7 @@ fn render_brief_wait(
     }
     if partial {
         lines.push(String::from(
-            "the runtime purged old runs, so older turns of the window are gone",
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing",
         ));
     }
     let advice = advice(wait, brief);
@@ -1838,8 +1871,9 @@ fn render_past(turns: &[PastTurn]) -> String {
         .join("\n\n")
 }
 
-/// The sections a reload applied, and the sections that wait.
-fn render_reload(applied: &[String], restart: &[String]) -> String {
+/// The sections a reload applied, the sections that wait, and what to
+/// write for each retired key.
+fn render_reload(applied: &[String], restart: &[String], notes: &[String]) -> String {
     let mut lines = vec![if applied.is_empty() {
         String::from("the config changed nothing that runs")
     } else {
@@ -1851,6 +1885,7 @@ fn render_reload(applied: &[String], restart: &[String]) -> String {
             restart.join(", ")
         ));
     }
+    lines.extend(notes.iter().map(|note| format!("note: {note}")));
     lines.join("\n")
 }
 
@@ -2004,15 +2039,18 @@ mod tests {
         let (text, ok) = render(&Response::Reloaded {
             applied: names(&["system", "camel"]),
             restart: names(&["ui"]),
+            notes: names(&["[tools] tick_writes is retired"]),
         });
         assert!(ok);
         assert_eq!(
             text,
-            "applied: system, camel\nat the next start of `lg serve`: ui"
+            "applied: system, camel\nat the next start of `lg serve`: ui\n\
+             note: [tools] tick_writes is retired"
         );
         let (text, _) = render(&Response::Reloaded {
             applied: Vec::new(),
             restart: Vec::new(),
+            notes: Vec::new(),
         });
         assert_eq!(text, "the config changed nothing that runs");
     }
@@ -2058,6 +2096,7 @@ mod tests {
             Response::Reloaded {
                 applied: Vec::new(),
                 restart: Vec::new(),
+                notes: Vec::new(),
             }
         );
     }
@@ -2090,6 +2129,34 @@ mod tests {
             kept: 1,
         });
         assert_eq!(text, "littleguy (on its own, earlier): The build broke.");
+    }
+
+    /// Issue #384: a write of the metaskill says so, and prints no list
+    /// of the skills. A failed sync and a refusal still show.
+    #[test]
+    fn a_metaskill_command_says_what_it_did() {
+        let mut listing = serde_json::json!({
+            "kind": "skills", "skills": [], "invalid": [], "drafts": [],
+            "metaskill": {"text": "# Metaskill\n", "shipped": false,
+                          "digest": "0123456789abcdef", "sections": [],
+                          "max_section_chars": 1500},
+        });
+        let read = |value: &serde_json::Value| serde_json::from_value::<Response>(value.clone());
+        let done = render_metaskill_done(&read(&listing).unwrap(), "the metaskill is written");
+        let line = "the metaskill is written\n\
+                    metaskill · edited · version 0123456789ab · mode shelf";
+        assert_eq!(done, (line.to_owned(), true));
+
+        listing["sync_failure"] = "no space".into();
+        let (text, ok) =
+            render_metaskill_done(&read(&listing).unwrap(), "the metaskill is written");
+        assert!(ok);
+        assert_eq!(text, format!("error: no space\n{line}"));
+
+        let refused = Response::Error {
+            message: String::from("the metaskill is not written: x"),
+        };
+        assert_eq!(render_metaskill_done(&refused, "done"), render(&refused));
     }
 
     #[test]
@@ -2376,17 +2443,20 @@ mod tests {
             .map(|n| Day {
                 date: format!("2026-12-0{n}"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             })
             .collect();
         days.push(Day {
             date: String::from("2026-12-06"),
             brief: 450,
+            moved: false,
             turns: vec![400],
         });
         days.push(Day {
             date: String::from("2026-12-07"),
-            brief: 450,
+            brief: 435,
+            moved: true,
             turns: Vec::new(),
         });
         let brief = Brief {
@@ -2401,7 +2471,10 @@ mod tests {
              you wrote after it on 5, before it on 1, not at all on 1"
         );
         assert_eq!(lines[1], "median wait 1h 40m");
-        assert_eq!(lines[2], "2026-12-07  brief 07:30  no turn");
+        assert_eq!(
+            lines[2],
+            "2026-12-07  brief 07:15 (not the slot of today)  no turn"
+        );
         assert_eq!(
             lines[3],
             "2026-12-06  brief 07:30  first turn 06:40, before the brief"
@@ -2410,11 +2483,16 @@ mod tests {
             lines[4],
             "2026-12-05  brief 07:30  first turn 09:10 (+1h 40m)"
         );
-        assert_eq!(lines[lines.len() - 2], "[brief]");
+        assert!(
+            lines[lines.len() - 2].ends_with(
+                "set this in the [brief] section of lg.toml, keep its other keys, and run lg reload:"
+            ),
+            "{text}"
+        );
         assert_eq!(lines[lines.len() - 1], "schedule = \"55 8 * * *\"");
         assert_eq!(
             render_brief_wait(28, true, None, &tally(&[])),
-            "the runtime purged old runs, so older turns of the window are gone\n\
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing\n\
              lg.toml has no [brief], so no brief waits. Add one to get a morning brief."
         );
     }
@@ -2434,7 +2512,7 @@ mod tests {
         };
         assert_eq!(
             render_rhythm("UTC", 28, true, &rhythm, Some(&beat)),
-            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, put this in lg.toml and run lg reload:\n[heartbeat]\nquiet = \"23:00-07:00\""
+            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, set this in the [heartbeat] section of lg.toml, keep its other keys, and run lg reload:\nquiet = \"23:00-07:00\""
         );
     }
 
@@ -2578,6 +2656,7 @@ mod tests {
                 at_ms: now + hour,
                 reason: Reason::Heartbeat,
                 id: None,
+                slot: None,
                 about: String::new(),
                 spends: Some(false),
             },
@@ -2585,6 +2664,7 @@ mod tests {
                 at_ms: now + 3 * hour,
                 reason: Reason::Booked,
                 id: Some(4),
+                slot: None,
                 about: String::from("the deploy"),
                 spends: None,
             },
@@ -2608,6 +2688,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("check \u{202e}ih\u{200b}"),
             spends: None,
         }];
@@ -2629,6 +2710,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("a\nb\tc\rd"),
             spends: None,
         }];

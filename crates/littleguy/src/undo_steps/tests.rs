@@ -239,3 +239,19 @@ fn the_reason_of_a_hold_names_the_signal_of_the_unknown_call() {
     ));
     assert!(!owner_decides("the assistant wants to run code"));
 }
+
+/// A provider can give two calls of one turn the same id. Each keeps its
+/// own step, and an undo ends the newest one first.
+#[test]
+fn two_calls_of_one_turn_with_one_id_are_two_steps() {
+    let mut events = [
+        turn("r", &[("n1", "note", true), ("n1", "note", true)]),
+        ran("r", 0, "n1", true),
+        ran("r", 0, "n1", true),
+        turn("r", &[("p1", "pause", true)]),
+    ]
+    .concat();
+    assert_eq!(places(&events, &[], 0), ["6:1", "6:0"]);
+    events.extend(undone(0, "n1", "restored"));
+    assert_eq!(places(&events, &[], 0), ["6:0"]);
+}

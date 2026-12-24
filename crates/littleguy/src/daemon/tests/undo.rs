@@ -251,9 +251,9 @@ async fn waiting(daemon: &mut Daemon) -> ApprovalEntry {
     let beside = daemon.reads().answer(UID, &Request::Approvals).await;
     assert_eq!(beside.as_ref(), Some(&looped));
     let Response::Approvals { mut entries } = looped else {
-        panic!("no listing: {looped:?}");
+        panic!("no listing");
     };
-    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries.len(), 1);
     entries.remove(0)
 }
 
@@ -294,7 +294,7 @@ async fn the_owner_undoes_a_note_while_a_later_call_waits() {
     let entry = waiting(&mut daemon).await;
     assert_eq!(entry.undo.len(), 1, "only the live op: {entry:?}");
     assert_eq!(entry.undo[0].tool, "note");
-    assert!(entry.undo[0].text.contains("coffee"), "{entry:?}");
+    assert!(entry.undo[0].text.contains("coffee"));
     assert!(!entry.approval_ends_undo);
 
     // A colleague or another user never sends one.
@@ -307,9 +307,9 @@ async fn the_owner_undoes_a_note_while_a_later_call_waits() {
 
     let asked = daemon.handle_request(UID, undo(&entry.undo[0].call)).await;
     let Response::Noted { text } = asked else {
-        panic!("the undo did not go through: {asked:?}");
+        panic!("the undo did not go through");
     };
-    assert!(text.contains("approve or deny request #1"), "{text}");
+    assert!(text.contains("approve or deny request #1"));
     assert_eq!(drinks(&daemon), "coffee", "it runs before the next turn");
     assert!(waiting(&mut daemon).await.undo.is_empty(), "it is asked");
     let again = daemon.handle_request(UID, undo("n1")).await;
@@ -340,12 +340,9 @@ async fn an_undo_in_a_committed_unit_moves_nothing() {
     let mut daemon = open_paused(dir.path(), &config, &model, false);
     daemon.handle_request(UID, request("u-1", "note it")).await;
     let entry = waiting(&mut daemon).await;
-    assert!(entry.approval_ends_undo, "{entry:?}");
+    assert!(entry.approval_ends_undo);
     let asked = daemon.handle_request(UID, undo("n1")).await;
-    assert!(
-        matches!(&asked, Response::Noted { text } if text.contains("Now deny request #1")),
-        "{asked:?}"
-    );
+    assert!(matches!(&asked, Response::Noted { text } if text.contains("Now deny request #1")));
     daemon.handle_request(UID, Request::Approve { id: 1 }).await;
     assert_eq!(drinks(&daemon), "coffee", "nothing moved");
     let note = model.undo_note();
@@ -366,7 +363,7 @@ async fn an_undo_then_a_denial_puts_the_note_back() {
     let mut daemon = open_paused(dir.path(), &config, &model, false);
     daemon.handle_request(UID, request("u-1", "note it")).await;
     let steps = waiting(&mut daemon).await.undo;
-    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(steps.len(), 2);
     assert!(steps[0].text.contains("water"), "newest first: {steps:?}");
     // The undo of the older step takes the newer one back too.
     daemon.handle_request(UID, undo(&steps[1].call)).await;
@@ -470,10 +467,7 @@ async fn a_clear_of_a_trusted_tool_changes_nothing() {
         tool: String::from("note"),
     };
     let answer = daemon.handle_request(UID, clear).await;
-    assert!(
-        matches!(&answer, Response::Error { message } if message.contains("nothing to clear")),
-        "{answer:?}"
-    );
+    assert!(matches!(&answer, Response::Error { message } if message.contains("nothing to clear")));
 }
 
 /// An answer about an unknown outcome needs a request that one holds.
@@ -490,8 +484,7 @@ async fn an_answer_needs_an_unknown_outcome() {
     };
     let refused = daemon.handle_request(UID, answer).await;
     assert!(
-        matches!(&refused, Response::Error { message } if message.contains("no unknown outcome")),
-        "{refused:?}"
+        matches!(&refused, Response::Error { message } if message.contains("no unknown outcome"))
     );
 }
 
@@ -530,13 +523,10 @@ async fn the_owner_answers_an_unknown_outcome() {
     );
     let answer = |happened| Request::Reconcile { id: 2, happened };
     let noted = daemon.handle_request(UID, answer(Happened::NotRun)).await;
-    assert!(
-        matches!(&noted, Response::Noted { text } if text.contains("request #2")),
-        "{noted:?}"
-    );
+    assert!(matches!(&noted, Response::Noted { text } if text.contains("request #2")));
     assert_eq!(waiting(&mut daemon).await.happened, []);
     let twice = daemon.handle_request(UID, answer(Happened::Ran)).await;
-    assert!(matches!(twice, Response::Error { .. }), "{twice:?}");
+    assert!(matches!(twice, Response::Error { .. }));
     let end = daemon.handle_request(UID, Request::Approve { id: 2 }).await;
     assert_eq!(reply_text(&end), "Done.");
 }
@@ -556,19 +546,19 @@ async fn the_owner_clears_a_demotion() {
     daemon.handle_request(UID, Request::Approve { id: 1 }).await;
     let demoted = |answer: Response| {
         let Response::Reversibility { demoted, .. } = answer else {
-            panic!("no counters: {answer:?}");
+            panic!("no counters");
         };
         demoted
     };
     let listed = daemon.handle_request(UID, Request::Reversibility).await;
     let tools = demoted(listed);
-    assert_eq!(tools.len(), 1, "{tools:?}");
+    assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].tool, "pause");
     let clear = Request::ReversibilityClear {
         tool: String::from("pause"),
     };
     let cleared = daemon.handle_request(UID, clear).await;
-    assert!(matches!(cleared, Response::Noted { .. }), "{cleared:?}");
+    assert!(matches!(cleared, Response::Noted { .. }));
     // The clear applies at the start of the next op.
     daemon.handle_request(UID, request("u-2", "hi")).await;
     let after = daemon.handle_request(UID, Request::Reversibility).await;

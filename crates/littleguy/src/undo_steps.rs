@@ -17,7 +17,7 @@ use autumn_harvest_agent::reversibility::{
     CallClass, CompensateRequest, Compensated, OutcomeKind, Role,
 };
 use autumn_harvest_agent::{
-    ContentPart, ModelTurn, ModelTurnRequest, ToolCallRequest, ToolOutcome,
+    ContentPart, ModelTurn, ModelTurnRequest, ToolCall, ToolCallRequest, ToolOutcome,
 };
 use autumn_harvest_sqlite::WorkflowEvent;
 use littleguy_core::undo_reach;
@@ -111,6 +111,9 @@ struct Call {
     class: Option<CallClass>,
     /// The step of its request, once it ran.
     step: Option<u32>,
+    /// Whether it ran to its end. A call that waits for a connect runs
+    /// again.
+    ended: bool,
     /// Whether nobody can take the call back, once it ran.
     pivot: bool,
     /// The end of the undo window, when the outcome holds a token.
@@ -165,6 +168,7 @@ fn calls_of(turn: &ModelTurn) -> Vec<Call> {
             arguments: arguments.clone(),
             class: turn.classes.get(position).cloned(),
             step: None,
+            ended: false,
             pivot: false,
             until_ms: None,
             token: TokenState::Open,
@@ -177,25 +181,36 @@ const fn is_pivot(class: Option<&CallClass>) -> bool {
     matches!(role_in(class, true), Role::P | Role::R)
 }
 
+/// The call of one turn that `ran` names. A turn can hold two calls with
+/// one id. The calls run in order, so the first one that has not ended is
+/// the one, and equal arguments win: a call that the owner denied never
+/// ends.
+fn occurrence<'a>(calls: &'a mut [Call], ran: &ToolCall) -> Option<&'a mut Call> {
+    let waits = |call: &Call| call.id == ran.id && !call.ended;
+    let at = calls
+        .iter()
+        .position(|call| waits(call) && call.arguments == ran.arguments)
+        .or_else(|| calls.iter().position(waits))
+        .or_else(|| calls.iter().rposition(|call| call.id == ran.id))?;
+    calls.get_mut(at)
+}
+
 /// Notes `outcome` of the call that `request` ran.
 fn note_outcome(turns: &mut [Turn], request: &ToolCallRequest, outcome: &ToolOutcome) {
-    // A provider can use one call id again, so the newest call with the id
+    // A provider can use one call id again, so the newest turn with the id
     // is the one that ran.
-    let Some(call) = turns
-        .iter_mut()
-        .rev()
-        .filter(|turn| turn.run_id == request.run_id)
-        .find_map(|turn| {
-            turn.calls
-                .iter_mut()
-                .find(|call| call.id == request.call.id)
-        })
-    else {
+    let Some(turn) = turns.iter_mut().rev().find(|turn| {
+        turn.run_id == request.run_id && turn.calls.iter().any(|call| call.id == request.call.id)
+    }) else {
+        return;
+    };
+    let Some(call) = occurrence(&mut turn.calls, &request.call) else {
         return;
     };
     // A person can edit the arguments, so the request says what ran.
     call.arguments.clone_from(&request.call.arguments);
     call.step = Some(request.step);
+    call.ended = outcome.kind != Some(OutcomeKind::AwaitingAuthorization);
     if outcome.class.is_some() {
         call.class.clone_from(&outcome.class);
     }
@@ -250,9 +265,13 @@ fn turns_of(events: &[WorkflowEvent]) -> Vec<Turn> {
                     let call = turns
                         .iter_mut()
                         .rev()
-                        .flat_map(|turn| &mut turn.calls)
+                        // The engine takes the newest call back first.
+                        .flat_map(|turn| turn.calls.iter_mut().rev())
                         .find(|call| {
-                            call.id == request.call.call_id && call.step == Some(request.call.step)
+                            call.id == request.call.call_id
+                                && call.step == Some(request.call.step)
+                                && call.until_ms.is_some()
+                                && call.token == TokenState::Open
                         });
                     if let (Ok(status), Some(call)) = (status, call) {
                         call.token = fold_token(call.token, status.kernel());

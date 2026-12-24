@@ -172,5 +172,8 @@ name = "kept_news_settle_skips_the_trim"
 [[test]]
 name = "kept_news_settle_once"
 
+[[test]]
+name = "kept_news_read_once"
+
 [lints]
 workspace = true

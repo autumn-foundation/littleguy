@@ -65,8 +65,9 @@ pub struct SqlArgs {
     #[arg(long)]
     pub write: Option<std::path::PathBuf>,
     /// After the measured reads, list the past conversations, open each
-    /// one, find each phrase of the find phase, and write each answer to
-    /// this file, so a change can show the same answers.
+    /// one, find each phrase of the find phase, read the plans, the chat
+    /// thread and the unread count, and write each answer to this file, so
+    /// a change can show the same answers.
     #[arg(long)]
     pub answers: Option<std::path::PathBuf>,
     /// Profile the skills listing alone, with this many kept skills and no
@@ -810,6 +811,11 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
             )?);
         }
         all.push(ask(&socket, &serde_json::json!({"kind": "plans"}))?);
+        // The thread names each kept news row that left the window, and the
+        // unread count reads the rows too. So a change to the kept news
+        // shows the same rows.
+        all.push(ask(&socket, &serde_json::json!({"kind": "thread"}))?);
+        all.push(ask(&socket, &serde_json::json!({"kind": "unread"}))?);
         fs::write_string(root.join(path), &serde_json::to_string_pretty(&all)?)?;
         println!("{} answers: {}", all.len(), path.display());
     }

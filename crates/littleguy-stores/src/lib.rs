@@ -858,6 +858,9 @@ pub struct SqliteStores {
     /// The last keyed settle of the kept news that changed nothing
     /// ([`SqliteStores::settle_news_keyed`]).
     news: Mutex<Option<seen::Settled>>,
+    /// The kept news rows of the last read, served again while the rows
+    /// stay the same ([`SqliteStores::kept_news`]).
+    kept: Mutex<Option<seen::Read>>,
 }
 
 impl std::fmt::Debug for SqliteStores {
@@ -907,6 +910,7 @@ impl SqliteStores {
             source: Source::Shared(path),
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 
@@ -944,6 +948,7 @@ impl SqliteStores {
             source: Source::Held(Mutex::new(conn)),
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 

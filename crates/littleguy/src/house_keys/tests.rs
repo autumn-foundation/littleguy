@@ -426,6 +426,36 @@ provider = "github"
 }
 
 #[test]
+fn config_names_holds_the_grant_token_and_the_git_token() {
+    let config = littleguy_core::Config::parse(
+        r#"
+owner = "mark"
+
+[san_mateo]
+remote = { url = "https://zerg.example.com", token_env = "ZERG_GRANT_TOKEN" }
+
+[[san_mateo.integration]]
+key = "github"
+provider = "github"
+
+[projects]
+git_url = "https://zerg.example.com/git"
+git_token_env = "ZERG_GIT_TOKEN"
+
+[[projects.project]]
+name = "app"
+integration = "github"
+repo = "acme/app"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        config_names(&config),
+        ["ZERG_GIT_TOKEN", "ZERG_GRANT_TOKEN"]
+    );
+}
+
+#[test]
 fn config_names_holds_the_bearer_of_the_chat_relay() {
     let config = littleguy_core::Config::parse(
         r#"

@@ -113,6 +113,10 @@ name = "plans_fixture"
 required-features = ["plans"]
 
 [[example]]
+name = "scripts_fixture"
+required-features = ["scripts", "skills"]
+
+[[example]]
 name = "heartbeat_precheck"
 required-features = ["plans"]
 

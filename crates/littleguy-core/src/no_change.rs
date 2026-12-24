@@ -22,6 +22,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::patch_path::is_tree_path;
+use crate::tool_args::{whole, whole_u64};
 
 /// The most handles of evidence that one call names.
 pub const MAX_EVIDENCE: usize = 8;
@@ -238,8 +239,7 @@ pub fn is_post_id(id: &str) -> bool {
 }
 
 fn number(value: &Value, what: &str) -> Result<u64, String> {
-    value
-        .as_u64()
+    whole_u64(value)
         .filter(|n| *n > 0)
         .ok_or_else(|| format!("`{what}` is a number from 1"))
 }
@@ -268,8 +268,7 @@ fn subject_of(value: &Value) -> Result<Subject, String> {
                 Err(String::from("`subject.post` is the id of a board post"))
             }
         }
-        "idea" => value
-            .as_i64()
+        "idea" => whole(value)
             .filter(|n| *n > 0)
             .map(Subject::Idea)
             .ok_or_else(|| String::from("`subject.idea` is the id of an idea")),

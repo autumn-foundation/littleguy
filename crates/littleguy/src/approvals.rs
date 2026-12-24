@@ -17,6 +17,8 @@ use autumn_harvest_agent::{Approval, AuthorizationAnswer};
 use littleguy_channels::{Button, ButtonStyle, Service};
 use littleguy_stores::ApprovalRecord;
 
+use crate::protocol::{ConnectNeed, Happened, UndoStep};
+
 /// The custom id prefix of the buttons.
 pub const BUTTON_PREFIX: &str = "lg";
 
@@ -119,10 +121,20 @@ pub const CONNECT_REASON: &str = "the assistant needs a connected account";
 /// wait is on an authorization signal of the engine.
 #[must_use]
 pub fn is_connect(record: &ApprovalRecord) -> bool {
-    record
-        .signal
-        .as_deref()
-        .is_some_and(|signal| authorization_call_id(signal).is_some())
+    record.signal.as_deref().is_some_and(is_connect_signal)
+}
+
+/// Whether `signal` names a connect wait: of a call, or of the undo of a
+/// call (ADR `the-owner-undoes-a-step`).
+#[must_use]
+pub fn is_connect_signal(signal: &str) -> bool {
+    authorization_call_id(signal).is_some() || is_undo_connect(signal)
+}
+
+/// Whether `signal` names the connect wait of an undo.
+#[must_use]
+pub fn is_undo_connect(signal: &str) -> bool {
+    signal.starts_with(autumn_harvest_agent::reserved::UNDO_AUTHORIZATION_PREFIX)
 }
 
 /// The integration that the connect request `record` names, if any.
@@ -133,10 +145,25 @@ pub fn connect_integration(record: &ApprovalRecord) -> Option<&str> {
         .filter(|key| !key.is_empty())
 }
 
+/// The account that `record` waits for, if it is a connect request.
+#[must_use]
+pub fn connect_need(record: &ApprovalRecord) -> Option<ConnectNeed> {
+    is_connect(record).then(|| ConnectNeed {
+        integration: connect_integration(record).map(str::to_owned),
+    })
+}
+
 /// The arguments of a connect request for `integration`.
 #[must_use]
 pub fn connect_arguments(integration: &str) -> serde_json::Value {
     serde_json::json!({ CONNECT_KEY: integration })
+}
+
+/// The record key of the connect wait on `signal` of the run `run`. A run
+/// waits on a signal once.
+#[must_use]
+pub fn connect_key(run: &str, signal: &str) -> String {
+    format!("connect:{run}:{signal}")
 }
 
 /// The signal payload of `choice` on a connect request. An approval says
@@ -176,6 +203,157 @@ pub fn parse_custom_id(custom_id: &str) -> Option<(Choice, i64)> {
     };
     let id = parts.next()?.parse().ok()?;
     Some((choice, id))
+}
+
+/// What the owner can do on a request beside the decision (ADR
+/// `the-owner-undoes-a-step`). It is empty unless `[reversibility]` is
+/// `enforce`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extras {
+    /// The earlier steps that an undo reaches, newest first.
+    pub undo: Vec<UndoStep>,
+    /// Whether an approval ends the undo of those steps.
+    pub approval_ends_undo: bool,
+    /// The answers about an earlier call with an unknown outcome.
+    pub happened: Vec<Happened>,
+}
+
+/// The most buttons of one message. Discord takes five in a row.
+const MAX_BUTTONS: usize = 5;
+
+/// The most steps that a chat notice names. `lg approvals` and the web
+/// card name each one.
+const MAX_NOTICE_STEPS: usize = 5;
+
+impl Extras {
+    /// What `entry` of a listing offers.
+    #[must_use]
+    pub fn of(entry: &crate::protocol::ApprovalEntry) -> Self {
+        Self {
+            undo: entry.undo.clone(),
+            approval_ends_undo: entry.approval_ends_undo,
+            happened: entry.happened.clone(),
+        }
+    }
+
+    /// The buttons after the decision buttons, `room` at most. An unknown
+    /// outcome comes first, because it holds the call.
+    fn buttons(&self, id: i64, room: usize) -> Vec<Button> {
+        let happened = self.happened.iter().map(|happened| Button {
+            custom_id: format!("{BUTTON_PREFIX}:happened:{id}:{}", happened.word()),
+            label: String::from(happened.label()),
+            style: ButtonStyle::Secondary,
+        });
+        let undo = self.undo.iter().map(|step| Button {
+            custom_id: format!("{BUTTON_PREFIX}:undo:{id}:{}", step.call),
+            label: undo_label(step),
+            style: ButtonStyle::Secondary,
+        });
+        happened.chain(undo).take(room).collect()
+    }
+
+    /// What a person can do beside the decision, with the commands of
+    /// request `id`. At most `max` steps show. `None` when there is
+    /// nothing.
+    #[must_use]
+    pub fn text(&self, id: i64, max: usize) -> Option<String> {
+        let mut lines = Vec::new();
+        if !self.happened.is_empty() {
+            let commands: Vec<String> = self
+                .happened
+                .iter()
+                .map(|happened| format!("`lg reconcile {id} {}`", happened.word()))
+                .collect();
+            lines.push(format!(
+                "An earlier call of this tool ended with an unknown outcome. Say what happened \
+                 with {}, then decide this request.",
+                commands.join(" or ")
+            ));
+        }
+        if let Some(first) = self.undo.first() {
+            lines.push(String::from(
+                "You can undo back to an earlier step. It also undoes each later one:",
+            ));
+            for step in self.undo.iter().take(max) {
+                lines.push(format!("  {} {} ({})", step.call, step.tool, step.text));
+            }
+            if let Some(more) = self.undo.len().checked_sub(max).filter(|more| *more > 0) {
+                lines.push(format!("  and {more} more: run `lg approvals`"));
+            }
+            lines.push(format!("Undo with `lg undo {}`.", first.call));
+            if self.approval_ends_undo {
+                lines.push(String::from(
+                    "Nobody can take the call of this request back. An approval of it ends the \
+                     undo of these steps. To undo, ask for the undo, then deny this request.",
+                ));
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+/// The label of the undo button of `step`.
+#[must_use]
+pub fn undo_label(step: &UndoStep) -> String {
+    let (tool, cut) = cut(&step.tool, 24);
+    let dots = if cut { "…" } else { "" };
+    format!("Undo back to {tool}{dots} {}", step.call)
+}
+
+/// What a button press asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Press {
+    /// A decision on a request.
+    Decide(Choice, i64),
+    /// The undo of a step while request `id` waits.
+    Undo {
+        /// The request.
+        id: i64,
+        /// The step, as `round:position`.
+        call: String,
+    },
+    /// The answer about a call with an unknown outcome.
+    Happened {
+        /// The request that waits.
+        id: i64,
+        /// What happened.
+        happened: Happened,
+    },
+}
+
+impl Press {
+    /// The request of the press.
+    #[must_use]
+    pub const fn id(&self) -> i64 {
+        match self {
+            Self::Decide(_, id) | Self::Undo { id, .. } | Self::Happened { id, .. } => *id,
+        }
+    }
+
+    /// What the button `custom_id` asks for.
+    #[must_use]
+    pub fn parse(custom_id: &str) -> Option<Self> {
+        if let Some((choice, id)) = parse_custom_id(custom_id) {
+            return Some(Self::Decide(choice, id));
+        }
+        let (verb, rest) = custom_id
+            .strip_prefix(BUTTON_PREFIX)?
+            .strip_prefix(':')?
+            .split_once(':')?;
+        let (id, rest) = rest.split_once(':')?;
+        let id = id.parse().ok()?;
+        match verb {
+            "undo" => Some(Self::Undo {
+                id,
+                call: rest.to_owned(),
+            }),
+            "happened" => Some(Self::Happened {
+                id,
+                happened: Happened::from_word(rest)?,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// The buttons of the notice of `id`.
@@ -248,7 +426,7 @@ fn known_parts(record: &ApprovalRecord) -> Option<(String, String)> {
             }
             Some((text("body"), header))
         }
-        "calendar_create" => {
+        "calendar_create" | "calendar_invite" => {
             let header = [
                 line("Event", &arguments["summary"]),
                 line("Start", &arguments["start"]),
@@ -369,20 +547,31 @@ fn describe_within(record: &ApprovalRecord, shown: Option<usize>) -> String {
 }
 
 /// The buttons of the notice of `record`. A record that a person can only
-/// deny gets only the deny button.
+/// deny gets no approve button. The buttons of `extras` come after.
 #[must_use]
-pub fn buttons_for(record: &ApprovalRecord) -> Vec<Button> {
+pub fn buttons_for(record: &ApprovalRecord, extras: &Extras) -> Vec<Button> {
     let [approve, deny] = buttons(record.id);
-    if deny_only(record) {
+    let mut all = if deny_only(record) {
         vec![deny]
     } else {
         vec![approve, deny]
+    };
+    all.extend(extras.buttons(record.id, MAX_BUTTONS - all.len()));
+    all
+}
+
+/// The notice that asks the approver, with what `extras` offers.
+#[must_use]
+pub fn notice(record: &ApprovalRecord, extras: &Extras) -> String {
+    let text = decision_notice(record);
+    match extras.text(record.id, MAX_NOTICE_STEPS) {
+        Some(more) => format!("{text}\n{more}"),
+        None => text,
     }
 }
 
-/// The notice that asks the approver.
-#[must_use]
-pub fn notice(record: &ApprovalRecord) -> String {
+/// The part of the notice of `record` that asks for the decision.
+fn decision_notice(record: &ApprovalRecord) -> String {
     if deny_only(record) {
         return format!(
             "Request #{}: {} (`{}`).\n{}\nThe engine cut the arguments or sent no notice. \
@@ -407,9 +596,14 @@ pub fn notice(record: &ApprovalRecord) -> String {
 
 /// What a connect request asks, for a person.
 fn connect_text(record: &ApprovalRecord) -> String {
+    let what = if record.signal.as_deref().is_some_and(is_undo_connect) {
+        "undo"
+    } else {
+        "call"
+    };
     connect_integration(record).map_or_else(
-        || String::from("Connect the account that the call needs."),
-        |key| format!("Connect `{key}`, then the call goes on."),
+        || format!("Connect the account that the {what} needs."),
+        |key| format!("Connect `{key}`, then the {what} goes on."),
     )
 }
 
@@ -470,6 +664,115 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    fn plain_notice(record: &ApprovalRecord) -> String {
+        notice(record, &Extras::default())
+    }
+
+    fn step(call: &str) -> UndoStep {
+        UndoStep {
+            call: call.to_owned(),
+            tool: String::from("note"),
+            text: String::from("action: write, name: drinks"),
+        }
+    }
+
+    #[test]
+    fn a_notice_offers_each_undo_and_says_what_an_approval_ends() {
+        let extras = Extras {
+            undo: vec![step("4:0"), step("3:0")],
+            approval_ends_undo: true,
+            happened: Vec::new(),
+        };
+        let call = record(json!({"code": "a"}));
+        let text = notice(&call, &extras);
+        assert!(text.contains("  4:0 note (action: write"), "{text}");
+        assert!(text.contains("`lg undo 4:0`"), "{text}");
+        assert!(text.contains("then deny this request"), "{text}");
+        let ids: Vec<String> = buttons_for(&call, &extras)
+            .into_iter()
+            .map(|button| button.custom_id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "lg:approve:7",
+                "lg:deny:7",
+                "lg:undo:7:4:0",
+                "lg:undo:7:3:0"
+            ]
+        );
+        let open = Extras {
+            approval_ends_undo: false,
+            ..extras
+        };
+        assert!(!notice(&call, &open).contains("deny this request"));
+    }
+
+    #[test]
+    fn a_notice_holds_five_buttons_and_five_steps_at_most() {
+        let extras = Extras {
+            undo: (0..9).rev().map(|n| step(&format!("{n}:0"))).collect(),
+            approval_ends_undo: false,
+            happened: vec![Happened::Ran, Happened::NotRun],
+        };
+        let call = record(json!({"code": "a"}));
+        let shown = buttons_for(&call, &extras);
+        assert_eq!(shown.len(), 5);
+        assert_eq!(shown[2].custom_id, "lg:happened:7:ran");
+        assert_eq!(shown[4].custom_id, "lg:undo:7:8:0");
+        assert!(
+            shown
+                .iter()
+                .all(|button| button.label.chars().count() <= 80)
+        );
+        let text = notice(&call, &extras);
+        assert!(text.contains("and 4 more"), "{text}");
+        assert!(text.contains("`lg reconcile 7 not-run`"), "{text}");
+    }
+
+    #[test]
+    fn a_press_names_a_decision_an_undo_or_an_answer() {
+        assert_eq!(
+            Press::parse("lg:approve:3"),
+            Some(Press::Decide(Choice::Approve, 3))
+        );
+        assert_eq!(
+            Press::parse("lg:undo:3:4:0"),
+            Some(Press::Undo {
+                id: 3,
+                call: String::from("4:0")
+            })
+        );
+        assert_eq!(
+            Press::parse("lg:happened:3:not-run"),
+            Some(Press::Happened {
+                id: 3,
+                happened: Happened::NotRun
+            })
+        );
+        for bad in [
+            "lg:undo:3",
+            "lg:undo:x:1:0",
+            "lg:happened:3:maybe",
+            "xx:undo:3:1:0",
+            "lg:run:3:1",
+        ] {
+            assert_eq!(Press::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_connect_of_an_undo_is_a_connect() {
+        let undo = ApprovalRecord {
+            signal: Some(String::from("undo_authorization:exec:1:call-1:0")),
+            arguments: connect_arguments("google"),
+            ..record(Value::Null)
+        };
+        assert!(is_connect(&undo));
+        assert!(!deny_only(&undo));
+        assert!(describe(&undo).starts_with("Connect `google`, then the undo goes on."));
+    }
 
     fn record(arguments: Value) -> ApprovalRecord {
         ApprovalRecord {
@@ -549,7 +852,7 @@ mod tests {
             "{mail}"
         );
         let invite = describe(&record(
-            "calendar_create",
+            "calendar_invite",
             serde_json::json!({"summary": "Sync", "start": "9", "end": "10", "attendees": ["a@x.org", "b@x.org"]}),
         ));
         assert_eq!(
@@ -634,12 +937,16 @@ mod tests {
         };
         for record in [cut, record(Value::Null)] {
             assert!(deny_only(&record));
-            let shown = buttons_for(&record);
+            let shown = buttons_for(&record, &Extras::default());
             assert_eq!(shown.len(), 1);
             assert_eq!(shown[0].custom_id, "lg:deny:7");
-            assert!(notice(&record).contains("only deny"), "{}", notice(&record));
+            assert!(
+                notice(&record, &Extras::default()).contains("only deny"),
+                "{}",
+                notice(&record, &Extras::default())
+            );
         }
-        assert_eq!(buttons_for(&record(json!({}))).len(), 2);
+        assert_eq!(buttons_for(&record(json!({})), &Extras::default()).len(), 2);
     }
 
     #[test]
@@ -655,7 +962,7 @@ mod tests {
 
     #[test]
     fn a_notice_shows_the_code_in_a_fence_that_holds() {
-        let text = notice(&record(json!({
+        let text = plain_notice(&record(json!({
             "runtime": "python3",
             "code": "print('```')\nprint(2)",
             "stdin": "x",
@@ -676,7 +983,7 @@ mod tests {
         let text = describe(&call);
         assert!(text.contains(&long), "the listing holds the whole call");
         assert!(!text.contains("(cut:"));
-        let sent = notice(&call);
+        let sent = notice(&call, &Extras::default());
         assert!(sent.contains("(cut: the call holds more."), "{sent}");
         assert!(sent.contains("lg approvals"), "{sent}");
         assert!(sent.chars().count() < MAX_SHOWN_CHARS + 300);

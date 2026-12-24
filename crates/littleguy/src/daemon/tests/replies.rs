@@ -59,8 +59,18 @@ impl Serving {
     }
 
     async fn start_daemon(db: &Path, config: &Config, daemon: Daemon) -> Self {
+        Self::start_asking(db, config, daemon, Jobs::asker).await
+    }
+
+    /// A daemon whose camel routes send each ask through `asker`.
+    async fn start_asking(
+        db: &Path,
+        config: &Config,
+        daemon: Daemon,
+        asker: impl FnOnce(&Jobs) -> crate::camel::Asker,
+    ) -> Self {
         let (handle, jobs) = jobs(UID);
-        let camel = Camel::start(daemon.camel_mapper(config), db, jobs.asker())
+        let camel = Camel::start(daemon.camel_mapper(config), db, asker(&jobs))
             .await
             .unwrap();
         let producer = camel.producer(&format!("direct:{ROUTE}")).unwrap();
@@ -195,6 +205,52 @@ impl AgentModel for Slow {
     }
 }
 
+/// An asker that holds the reply of each ask open until the daemon answers.
+/// The daemon takes an ask only between its jobs and ticks. Under load a
+/// tick can outlast the timeout of the caller, and the daemon then drops
+/// the ask of a caller that left without its op (`Daemon::ask`). This asker
+/// takes that race out: the op of each ask runs. Each answer of the daemon
+/// also goes to `answered`, and then to the caller if it still waits.
+fn holding_asker(
+    jobs: &Jobs,
+    answered: mpsc::UnboundedSender<Result<String, String>>,
+) -> crate::camel::Asker {
+    let queue = jobs.tx.downgrade();
+    crate::camel::Asker::new(move |ask: crate::camel::Ask| {
+        let queue = queue.clone();
+        let answered = answered.clone();
+        Box::pin(async move {
+            let Some(tx) = queue.upgrade() else {
+                return false;
+            };
+            let (reply, answer) = oneshot::channel();
+            let caller = ask.reply;
+            let held = crate::camel::Ask {
+                inbound: ask.inbound,
+                actions: ask.actions,
+                reply,
+            };
+            if tx.send(Sent::from(Job::Ask(held))).await.is_err() {
+                return false;
+            }
+            tokio::spawn(async move {
+                let answer = answer
+                    .await
+                    .unwrap_or_else(|_| Err(String::from("the daemon dropped the ask")));
+                let _ = answered.send(answer.clone());
+                let _ = caller.send(answer);
+            });
+            true
+        })
+    })
+}
+
+/// The caller of a slow op gets the timeout of its route. The op runs on,
+/// the store keeps its reply, and a redelivery gets that reply with no
+/// second op. The caller of the redelivery has the same short timeout, so
+/// the test reads the answer of the daemon, not the body of the exchange.
+/// `a_redelivered_exchange_gets_the_same_reply_also_after_a_restart` reads
+/// the body of a redelivery.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reply_route_fails_after_its_timeout_and_keeps_the_late_reply() {
     let dir = tempfile::tempdir().unwrap();
@@ -204,23 +260,32 @@ async fn a_reply_route_fails_after_its_timeout_and_keeps_the_late_reply() {
         pause: Duration::from_millis(2_500),
         inner: OfflineModel::new(),
     });
-    let serving = Serving::start(&db, &config, model).await;
+    let daemon = Daemon::open(
+        &db,
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap();
+    let (answered, mut answers) = mpsc::unbounded_channel();
+    let serving =
+        Serving::start_asking(&db, &config, daemon, |jobs| holding_asker(jobs, answered)).await;
+    let said = "littleguy (offline): you said 'slow'";
     let late = call(&serving.producer, "q-1", "slow").await;
     assert!(
         late.as_ref()
             .is_err_and(|error| error.contains("no answer within 1 s")),
         "{late:?}"
     );
-    // The op runs on. The store keeps its reply, and a redelivery gets it.
+    // The op runs on after the caller left, and the store keeps its reply.
+    assert_eq!(answers.recv().await.unwrap().as_deref(), Ok(said));
     let stores = crate::memory::open(&db, None).unwrap();
-    for _ in 0..200 {
-        if stores.camel_reply("camel:ask:q-1").unwrap().is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let kept = call(&serving.producer, "q-1", "slow").await;
-    assert_eq!(kept.as_deref(), Ok("littleguy (offline): you said 'slow'"));
+    assert!(stores.camel_reply("camel:ask:q-1").unwrap().is_some());
+    // A redelivery gets the kept reply, and the model runs no second op.
+    let _ = call(&serving.producer, "q-1", "slow").await;
+    assert_eq!(answers.recv().await.unwrap().as_deref(), Ok(said));
+    assert_eq!(model.inner.calls(), 1, "a redelivery runs no op");
     serving.stop().await;
 }
 
@@ -383,6 +448,43 @@ async fn a_sender_that_no_route_names_is_dropped_and_not_kept() {
     assert_eq!(model.calls(), 0);
     let stores = daemon.kit.stores().unwrap();
     assert_eq!(stores.camel_reply("camel:other:1").unwrap(), None);
+}
+
+/// The daemon runs no op for an ask whose caller left before the daemon
+/// took it, and keeps no reply. A redelivery runs the op. A tick that
+/// outlasts the timeout of the caller leads here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ask_whose_caller_left_runs_no_op_and_a_redelivery_runs_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let config = ask_config(None, read_only(30));
+    let model = Arc::new(OfflineModel::new());
+    let mut daemon = Daemon::open(
+        &db,
+        &config,
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap();
+    let ask = |reply| crate::camel::Ask {
+        inbound: inbound("camel:ask", "camel:ask:1", "hi"),
+        actions: false,
+        reply,
+    };
+    let (reply, left) = oneshot::channel();
+    drop(left);
+    daemon.ask(ask(reply)).await;
+    assert_eq!(model.calls(), 0, "the ask of a caller that left runs no op");
+    let stores = daemon.kit.stores().unwrap();
+    assert_eq!(stores.camel_reply("camel:ask:1").unwrap(), None);
+    let (reply, answer) = oneshot::channel();
+    daemon.ask(ask(reply)).await;
+    assert_eq!(
+        answer.await.unwrap().as_deref(),
+        Ok("littleguy (offline): you said 'hi'")
+    );
+    assert_eq!(model.calls(), 1, "a redelivery runs the op");
 }
 
 #[cfg(feature = "followups")]

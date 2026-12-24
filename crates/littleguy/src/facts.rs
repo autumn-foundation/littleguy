@@ -323,6 +323,20 @@ pub fn wrap_dated(store: Arc<dyn MemoryStore>, dating: Dating) -> Arc<dyn Memory
 /// The blocks whose entries take a date.
 const DATED_BLOCKS: [&str; 2] = ["memory", "user"];
 
+/// The fact of `entries` that an add of `text` replaces: the current fact
+/// of the same key.
+///
+/// The engine replaces only an entry whose text no other entry holds. So the
+/// older fact must be in one entry alone. Otherwise `text` goes in beside it.
+#[must_use]
+pub fn replaced<'a>(entries: &'a [String], text: &str) -> Option<&'a String> {
+    let old = entries
+        .iter()
+        .find(|entry| fact_key::same_fact(entry, text))?;
+    let holders = entries.iter().filter(|entry| entry.contains(old.as_str()));
+    (holders.count() == 1).then_some(old)
+}
+
 /// The prefix of the edit keys of a consolidation pass in the engine.
 const PASS_KEY: &str = "consolidate:";
 
@@ -330,10 +344,8 @@ impl Superseding {
     /// The edit that `op` becomes: a replace of the current fact of its
     /// key, or `None` to apply `op` as it came.
     ///
-    /// The engine replaces only an entry whose text no other entry holds. So
-    /// the older fact must be in one entry alone. Otherwise the newer fact
-    /// goes in beside it. An edit key keeps the outcome of its first edit,
-    /// so there is no second try under the same key.
+    /// [`replaced`] finds that fact. An edit key keeps the outcome of its
+    /// first edit, so there is no second try under the same key.
     async fn edit(
         &self,
         scope: &MemoryScope,
@@ -349,20 +361,7 @@ impl Superseding {
         let Some(held) = blocks.iter().find(|held| held.label == *block) else {
             return Ok(None);
         };
-        let Some(old) = held
-            .entries
-            .iter()
-            .find(|entry| fact_key::same_fact(entry, text))
-        else {
-            return Ok(None);
-        };
-        let alone = held
-            .entries
-            .iter()
-            .filter(|entry| entry.contains(old.as_str()))
-            .count()
-            == 1;
-        Ok(alone.then(|| MemoryOp::Replace {
+        Ok(replaced(&held.entries, text).map(|old| MemoryOp::Replace {
             block: block.clone(),
             old: old.clone(),
             text: text.clone(),

@@ -291,9 +291,18 @@ fn every_other_answer_fails() {
     );
     assert!(failure(Response::Dropped).contains("dropped"));
     assert!(failure(Response::Duplicate { last_answer: None }).contains("--message-id"));
-    assert!(failure(Response::Busy { approval: 4 }).contains("#4"));
+    assert!(
+        failure(Response::Busy {
+            approval: 4,
+            connect: None
+        })
+        .contains("#4")
+    );
     let waits = Ending::of(
-        Ok(&Response::Waiting { approval: 3 }),
+        Ok(&Response::Waiting {
+            approval: 3,
+            connect: None,
+        }),
         None,
         Some("`run_code` (rm -rf /)"),
     );
@@ -302,6 +311,14 @@ fn every_other_answer_fails() {
     assert!(text.contains("#3"), "{text}");
     assert!(text.contains("cannot approve"), "{text}");
     assert_eq!(waits.stop, "waiting");
+    let connect = failure(Response::Waiting {
+        approval: 3,
+        connect: Some(crate::protocol::ConnectNeed {
+            integration: Some(String::from("acme")),
+        }),
+    });
+    assert!(connect.contains("`lg connect acme`"), "{connect}");
+    assert!(!connect.contains("[sandbox]"), "{connect}");
     assert_eq!(waits.answer, None);
 }
 
@@ -401,7 +418,10 @@ fn the_model_of_a_trajectory_names_its_provider() {
 #[test]
 fn only_an_answer_before_the_op_means_that_the_task_ran_no_op() {
     for response in [
-        Response::Busy { approval: 1 },
+        Response::Busy {
+            approval: 1,
+            connect: None,
+        },
         Response::Duplicate { last_answer: None },
         Response::Dropped,
     ] {
@@ -410,7 +430,10 @@ fn only_an_answer_before_the_op_means_that_the_task_ran_no_op() {
     // These ran an op, or may have: the export checks its message id.
     for response in [
         reply("ok"),
-        Response::Waiting { approval: 1 },
+        Response::Waiting {
+            approval: 1,
+            connect: None,
+        },
         Response::Error {
             message: String::from("x"),
         },

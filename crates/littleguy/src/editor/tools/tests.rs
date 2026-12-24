@@ -17,6 +17,7 @@ fn folder(write: bool) -> EditorFolder {
         read: true,
         write,
         terminal: true,
+        cancels: true,
     }
 }
 
@@ -726,7 +727,10 @@ async fn the_reads_of_an_edit_share_one_wait() {
     let calls = tokio::spawn(async move {
         let mut calls = 0;
         while let Some(piece) = rx.recv().await {
-            if let Piece::EditorCall(call) = piece {
+            // The second read ends with no answer, so its cancel comes too.
+            if let Piece::EditorCall(call) = piece
+                && call.op != EditorOp::Cancel
+            {
                 calls += 1;
                 tokio::time::sleep(EDIT_READS_WAIT * 2 / 3).await;
                 slow.answer(
@@ -1173,4 +1177,113 @@ fn unrooted_cuts_the_kernel_root_of_each_path() {
     };
     assert_eq!(unrooted(other.clone()), other);
     assert_eq!(unrooted(EditError::Empty), EditError::Empty);
+}
+
+/// Reads the next editor call of `rx`.
+async fn next_call(rx: &mut mpsc::Receiver<Piece>) -> EditorCall {
+    let next = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    match next {
+        Ok(Some(Piece::EditorCall(call))) => call,
+        other => panic!("not an editor call: {other:?}"),
+    }
+}
+
+/// Issue 322: the engine drops the tool call at its time limit, or before
+/// it when the deadline of the run is near. The bridge gets a cancel of
+/// that call, so it kills the command. A reader with no room gets it too.
+#[tokio::test]
+async fn a_dropped_call_sends_a_cancel_also_to_a_full_reader() {
+    let (live, mut rx) = attached(Some(folder(true)));
+    let run = tool(&live, "editor_run");
+    let input = json!({"command": "sleep", "args": ["600"]});
+    let ctx = ctx();
+    let mut running = run.execute(input, &ctx);
+    let waits =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(running.as_mut().poll(cx).is_pending()));
+    assert!(waits.await, "no one answered the call");
+    // The model text fills each place that is left.
+    for _ in 0..16 {
+        live.tool(
+            "r",
+            crate::protocol::ToolPiece {
+                call: String::from("other"),
+                tool: String::from("t"),
+                effect: String::from("read_only"),
+                phase: crate::protocol::ToolPhase::Start,
+                input: None,
+                output: None,
+            },
+        );
+    }
+    drop(running);
+    let call = next_call(&mut rx).await;
+    assert!(matches!(call.op, EditorOp::Run { .. }));
+    let mut last = None;
+    while let Ok(piece) = rx.try_recv() {
+        last = Some(piece);
+    }
+    match last {
+        Some(Piece::EditorCall(cancel)) => {
+            assert_eq!(cancel.op, EditorOp::Cancel);
+            assert_eq!(cancel.call, call.call);
+            assert_eq!(cancel.tool_call, call.tool_call);
+        }
+        other => panic!("not a cancel: {other:?}"),
+    }
+    assert!(
+        !live.answer(&call.call, EditorAnswer::Done),
+        "a dropped call waits for no answer"
+    );
+    live.forget("m-1");
+}
+
+/// Issue 322: a tool that gives up at its own limit cancels its call too.
+#[tokio::test(start_paused = true)]
+async fn a_call_past_its_wait_sends_a_cancel() {
+    let (live, mut rx) = attached(Some(folder(true)));
+    let error = tool(&live, "editor_run")
+        .execute(json!({"command": "sleep"}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("did not answer"), "{error}");
+    let call = next_call(&mut rx).await;
+    let cancel = next_call(&mut rx).await;
+    assert_eq!((cancel.call, cancel.op), (call.call, EditorOp::Cancel));
+    live.forget("m-1");
+}
+
+/// A call that got its answer sends no cancel. A bridge that takes no
+/// cancel gets none, because it cannot read one.
+#[tokio::test(start_paused = true)]
+async fn an_answered_call_and_an_older_bridge_get_no_cancel() {
+    let (live, mut rx) = attached(Some(folder(true)));
+    let answers = Arc::clone(&live);
+    let editor = tokio::spawn(async move {
+        let call = next_call(&mut rx).await;
+        assert!(answers.answer(&call.call, EditorAnswer::Missing));
+        rx
+    });
+    let read = tool(&live, "editor_read")
+        .execute(json!({"path": "a.rs"}), &ctx())
+        .await;
+    assert!(read.is_err());
+    assert!(editor.await.unwrap().try_recv().is_err());
+
+    let mut old = folder(true);
+    old.cancels = false;
+    let (live, mut rx) = attached(Some(old));
+    let read = tool(&live, "editor_read")
+        .execute(json!({"path": "a.rs"}), &ctx())
+        .await;
+    assert!(read.is_err());
+    next_call(&mut rx).await;
+    assert!(rx.try_recv().is_err());
+}
+
+/// A bridge from before the `cancels` field takes no cancel.
+#[test]
+fn a_folder_without_cancels_takes_no_cancel() {
+    let folder: EditorFolder =
+        serde_json::from_value(json!({"cwd": "/w", "write": false})).unwrap();
+    assert!(!folder.cancels);
 }

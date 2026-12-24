@@ -382,7 +382,6 @@ impl Kit {
             }
             tools
         };
-        tracing::info!(tools = ?tools.names(), "the assistant tools");
         self.untrusted.learn(tools.all());
         Ok((tools, always))
     }
@@ -490,6 +489,7 @@ impl Kit {
             Arc::clone(&self.writer_model),
             Arc::clone(&stores),
             self.skills_dir.clone(),
+            config.refine.is_some(),
         );
         self.task_writer = Some(writer.clone());
         // A trial writes the task skill before its op, and it measures the
@@ -539,8 +539,9 @@ impl Kit {
                 &self.stores()?,
                 #[cfg(feature = "followups")]
                 &self.wake_links,
+                // With no `[refine]`, the owner cannot accept a draft.
                 #[cfg(feature = "skills")]
-                &self.skills_dir,
+                config.refine.is_some().then_some(&self.skills_dir),
             ));
         }
         #[cfg(feature = "patches")]
@@ -737,9 +738,9 @@ impl Kit {
             tracing::warn!("the project tools are off: San Mateo did not start");
             return None;
         };
-        let remote = config.san_mateo.as_ref()?.remote.as_ref()?;
-        let Some(token) = self.keys.get(&remote.bearer_env) else {
-            tracing::warn!(var = %remote.bearer_env, "the project tools are off: the token is unset");
+        config.san_mateo.as_ref()?.remote.as_ref()?;
+        let Some(token) = self.keys.get(&section.git_token_env) else {
+            tracing::warn!(var = %section.git_token_env, "the project tools are off: the token is unset");
             return None;
         };
         self.set_projects_dir(config);
@@ -933,12 +934,18 @@ impl Kit {
         crate::guard::Always,
     ) {
         type Tools = Vec<Arc<dyn autumn_harvest_agent::Tool>>;
+        #[cfg(any(feature = "google", feature = "api"))]
+        let reaches: Arc<dyn littleguy_tools::Reaches> = Arc::new(crate::ticks::CallReach {
+            watched: Arc::clone(&self.presence.watched),
+            grants: config.permissions.clone(),
+        });
         #[cfg(feature = "google")]
-        let google = crate::tools::google_tools(config.google.as_ref(), self.google.clone());
+        let google =
+            crate::tools::google_tools(config.google.as_ref(), self.google.clone(), &reaches);
         #[cfg(not(feature = "google"))]
         let google: Tools = Vec::new();
         #[cfg(feature = "api")]
-        let api = crate::tools::api_tools(config.api.as_ref(), self.api.as_ref());
+        let api = crate::tools::api_tools(config.api.as_ref(), self.api.as_ref(), &reaches);
         #[cfg(not(feature = "api"))]
         let api: Tools = Vec::new();
         #[cfg(feature = "camel")]
@@ -1034,6 +1041,9 @@ impl Kit {
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
         let tools = crate::config_view::with_summary(tools, config, &self.boot, self.window);
+        // The line comes after the summary, so it lists `config_summary` as
+        // the catalog line does.
+        tracing::info!(tools = ?tools.names(), "the assistant tools");
         // Each tool that is not core waits behind the meta tools (ADR
         // `tools-behind-a-catalog`). The summary joins the catalog too.
         #[cfg(feature = "catalog")]
@@ -1044,6 +1054,10 @@ impl Kit {
         // The mark counts a call of a tool that it does not know, so it
         // learns the final list, with the summary and the meta tools.
         self.untrusted.learn(tools.all());
+        // The mask leaves a placeholder in an earlier call. No tool takes
+        // it as a text.
+        #[cfg(feature = "masking")]
+        let tools = tools.uncopied();
         // Each tool call goes in the traces, so the tick log can say what a
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]
@@ -1082,7 +1096,8 @@ impl Kit {
             &flow,
             tools.all(),
             runtime.is_some() || always.any() || sprite_code,
-        ) || can_ask_for_a_connect(config);
+        ) || can_ask_for_a_connect(config)
+            || enforces(config);
         let stores = needs_stores(config, asks)
             .then(|| self.stores())
             .transpose()?;
@@ -1162,7 +1177,10 @@ impl Kit {
         let assistant = harness(
             config,
             &models,
-            memory,
+            super::Databases {
+                memory,
+                runtime: &self.runtime,
+            },
             delivery,
             tools,
             guard,
@@ -1269,15 +1287,26 @@ fn arm_gate(
     (gate, listed)
 }
 
-/// Whether a tool of `config` can ask for a connect: a local San Mateo
-/// with the API tools or the Google tools. The remote mode keeps one
+/// Whether a tool of `config` can ask for a connect: a local San Mateo, or
+/// a remote with a grant, with the API tools, the Google tools or the
+/// project tools. With `bearer_env`, San Mateo in memory keeps one
 /// connection for each integration, so no tool asks there.
 fn can_ask_for_a_connect(config: &Config) -> bool {
-    let local = config
-        .san_mateo
-        .as_ref()
-        .is_some_and(|section| section.remote.is_none());
-    local && (config.api.is_some() || config.google.is_some())
+    let grants = config.san_mateo.as_ref().is_some_and(|section| {
+        section
+            .remote
+            .as_ref()
+            .is_none_or(littleguy_core::RemoteSanMateo::is_grant)
+    });
+    grants && (config.api.is_some() || config.google.is_some() || config.projects.is_some())
+}
+
+/// Whether the gate of `[reversibility] mode = "enforce"` can make a call
+/// wait (ADR `the-owner-undoes-a-step`).
+fn enforces(config: &Config) -> bool {
+    config
+        .reversibility
+        .is_some_and(|section| section.mode == littleguy_core::ReversibilityMode::Enforce)
 }
 
 /// Whether a load of `config` opens the memory store. The brief and a
@@ -1399,6 +1428,7 @@ pub(super) fn reloaded(merge: &Merge) -> Response {
     Response::Reloaded {
         applied: names(&merge.applied),
         restart: names(&merge.restart),
+        notes: merge.notes.clone(),
     }
 }
 
@@ -1510,6 +1540,9 @@ impl Daemon {
     pub fn reload(&mut self, next: Config) -> Result<Merge> {
         let merge = merge(&self.kit.config, next);
         let merge = self.kit.with_new_toolchain(merge);
+        for note in &merge.notes {
+            tracing::warn!("{note}");
+        }
         if merge.is_empty() {
             if !merge.restart.is_empty() {
                 tracing::warn!(restart = ?merge.restart, "these parts apply at the next start");

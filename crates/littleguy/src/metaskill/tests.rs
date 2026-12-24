@@ -65,3 +65,18 @@ fn a_file_that_passes_is_the_text_in_use() {
     write(dir.path(), &edited).unwrap();
     assert_eq!(load(dir.path()).unwrap().in_use(), edited);
 }
+
+/// Issue #384: some Windows editors start a file with a byte order mark.
+#[test]
+fn a_byte_order_mark_goes_from_a_write_and_from_a_hand_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let marked = format!("\u{feff}{STARTING}");
+    assert_eq!(write(dir.path(), &marked).unwrap(), Vec::<String>::new());
+    assert_eq!(std::fs::read_to_string(path(dir.path())).unwrap(), STARTING);
+
+    std::fs::write(path(dir.path()), &marked).unwrap();
+    let found = load(dir.path()).unwrap();
+    assert_eq!(found.problems, Vec::<String>::new());
+    assert_eq!(found.in_use(), STARTING);
+    assert_eq!(found.digest, digest(STARTING));
+}

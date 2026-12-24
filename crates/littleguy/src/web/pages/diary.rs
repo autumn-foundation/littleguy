@@ -14,7 +14,7 @@ use autumn_web::session::Session;
 use littleguy_core::diary::{DEFAULT_DAYS, Day, MAX_DAYS};
 use serde::Deserialize;
 
-use super::{Answer, Request, ask, bar, note, page, signed, unread};
+use super::{Answer, Request, ask, bar, note, page, signed, unread, window};
 
 /// The lengths that the page offers, in days.
 const LENGTHS: [u32; 3] = [DEFAULT_DAYS, 14, MAX_DAYS];
@@ -23,6 +23,7 @@ const LENGTHS: [u32; 3] = [DEFAULT_DAYS, 14, MAX_DAYS];
 #[derive(Debug, Deserialize)]
 pub(super) struct Length {
     /// The days.
+    #[serde(default, deserialize_with = "window::or_default")]
     days: Option<u32>,
 }
 
@@ -126,7 +127,7 @@ mod tests {
         assert_eq!(html.matches("data-empty=\"true\"").count(), 1);
         assert!(html.contains("<td>Thu 2026-12-10</td>"));
         assert!(html.contains("value=\"100\""));
-        assert!(html.contains("<td>$0.05</td>"));
+        assert!(html.contains("<td>$0.042</td>"));
         assert!(html.contains("the cost"));
         assert!(html.contains("in Europe/Paris"));
         assert!(html.contains("id=\"partial\""));

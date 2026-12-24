@@ -395,6 +395,56 @@ async fn a_stream_passes_each_text_delta_and_returns_the_message() -> TestResult
     Ok(())
 }
 
+/// A conversation goes on after a turn that a limit cut inside its only
+/// tool call (issue #462).
+#[tokio::test]
+async fn a_conversation_goes_on_after_a_turn_cut_inside_its_only_call() -> TestResult {
+    let events = [
+        json!({"type": "message_start", "message": {"type": "message", "role": "assistant",
+            "content": [], "stop_reason": null, "usage": {"input_tokens": 9, "output_tokens": 1}}}),
+        json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "t", "name": "write_file", "input": {}}}),
+        json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"path\": \"a.txt\", \"con"}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": 9}}),
+        json!({"type": "message_stop"}),
+    ];
+    let mut wire = String::new();
+    for event in &events {
+        write!(wire, "event: x\ndata: {event}\n\n")?;
+    }
+    let cut = Canned {
+        status: 200,
+        content_type: "text/event-stream",
+        body: wire,
+    };
+    let (endpoint, log) = serve(vec![cut, Canned::json(200, &answer("Hello."))]).await?;
+    let model = ClaudeModel::new("key").endpoint(endpoint);
+
+    let mut request = ask("Write a file.");
+    let first = model.chat_stream(&request, &|_| {}).await?;
+    assert_eq!(first.stop_reason, StopReason::MaxTokens);
+    request.messages.push(ChatMessage {
+        role: ChatRole::Assistant,
+        content: first.content,
+    });
+    request
+        .messages
+        .push(ChatMessage::text(ChatRole::User, "next"));
+    model.chat(&request).await?;
+
+    let seen = seen(&log)?;
+    let messages = seen[1].body["messages"].as_array().ok_or("no messages")?;
+    assert_eq!(messages.len(), 3);
+    for message in messages {
+        let blocks = message["content"].as_array().ok_or("no content")?;
+        assert!(!blocks.is_empty(), "the API refuses {message}");
+    }
+    Ok(())
+}
+
 /// A plain answer with the id `id` and the text `text`.
 fn answer_with_id(id: &str, text: &str) -> Value {
     json!({

@@ -3353,8 +3353,9 @@ impl Daemon {
             tracing::info!("no brief and no heartbeat: the engine timer stops");
             return self.apply_arm(&id, arm).await;
         };
-        // The state query replays the run, so it runs only after a wake.
-        let state = if wake.waits_for_tick(now) {
+        // The state query replays the run, so it runs only after a wake and
+        // before a first arm.
+        let state = if wake.needs_ticks(now) {
             sqlite::state(&self.rt, &id).await?
         } else {
             None
@@ -9055,9 +9056,21 @@ mod tests {
         /// The system prompt of the last call that offered tools: the
         /// memory snapshot that the assistant saw.
         seen: std::sync::Mutex<String>,
+        /// How many of the next chat calls fail as an overloaded provider.
+        fails: std::sync::atomic::AtomicU64,
     }
 
     impl MemoryModel {
+        /// Whether this call fails. Each call takes one failure.
+        fn overloaded(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            self.fails
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        }
+
         fn text(message: &autumn_harvest_agent::ChatMessage) -> String {
             message
                 .content
@@ -9249,6 +9262,12 @@ mod tests {
             use std::sync::atomic::Ordering;
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                if !request.tools.is_empty() && self.overloaded() {
+                    return Err(autumn_harvest_agent::AgentError::new(
+                        autumn_harvest_agent::ErrorKind::Unavailable,
+                        "overloaded",
+                    ));
+                }
                 let content = Self::reply(request);
                 if request.tools.is_empty() {
                     self.passes.fetch_add(1, Ordering::SeqCst);

@@ -489,6 +489,7 @@ impl Kit {
             Arc::clone(&self.writer_model),
             Arc::clone(&stores),
             self.skills_dir.clone(),
+            config.refine.is_some(),
         );
         self.task_writer = Some(writer.clone());
         // A trial writes the task skill before its op, and it measures the

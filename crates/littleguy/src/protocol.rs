@@ -2895,7 +2895,9 @@ pub enum Response {
         /// Why the last sync of the skills folder did not reach the
         /// assistant, or `None` when it did. The assistant then runs on an
         /// older skill set, so the owner must see it, not only the log
-        /// (autumn-harvest issue #3163). An older daemon sends none.
+        /// (autumn-harvest issue #3163). It also says when no `[refine]`
+        /// section is there, so no kept skill loads and only the metaskill
+        /// works (issue #383). An older daemon sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sync_failure: Option<String>,
     },

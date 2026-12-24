@@ -317,3 +317,99 @@ async fn the_metaskill_mode_offers_the_edit_tool() {
     assert_eq!(edits[0].section, "Repair once");
     assert_eq!(edits[0].run_state.as_deref(), Some("queued"));
 }
+
+/// Issue #383: with no `[refine]`, task skills were written and billed, but
+/// the owner was told that skills are off.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_refine_section_the_owner_sees_and_edits_the_metaskill() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Arc::new(Scripted::new(|_| Some(String::from(WRITTEN))));
+    let mut config = metaskill_config(false);
+    config.refine = None;
+    let mut daemon = open_writer(dir.path(), &config, &writer).await;
+    let shelf = dir.path().join("skills");
+    crate::skills::write(&shelf, "triage-inbox", "Sort.", "\"x\"", "mark").unwrap();
+    let edit = "use propose_metaskill_edit {\"section\": \"Repair once\", \"text\": \"Retry once with another tool.\", \"null_hypothesis\": \"No retry.\", \"evals\": [{\"task\": \"t\", \"checks\": [{\"contains\": \"x\"}]}]}";
+    daemon.handle_request(UID, request("r-1", edit)).await;
+    let task = "use write_task_skill {\"task\": \"Sort the inbox by date.\"}";
+    daemon.handle_request(UID, request("r-2", task)).await;
+    let seen = writer.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].contains("# Kept skills\n\n(none)"),
+        "the run has no load_skill, so the writer names no kept skill: {}",
+        seen[0]
+    );
+
+    let Response::Metaskill { metaskill } = daemon.handle_request(UID, Request::Metaskill).await
+    else {
+        panic!("the metaskill is off");
+    };
+    assert_eq!(metaskill.mode, "metaskill");
+    assert_eq!(metaskill.task_skills.len(), 1);
+    assert_eq!(metaskill.edits.len(), 1);
+
+    daemon.publish();
+    let beside = daemon.reads().answer(UID, &Request::Skills).await.unwrap();
+    for listed in [daemon.handle_request(UID, Request::Skills).await, beside] {
+        assert_metaskill_only(&listed);
+    }
+    let id = metaskill.edits[0].id;
+    let decline = Request::DecideMetaskillEdit {
+        id,
+        accept: false,
+        anyway: false,
+    };
+    assert_metaskill_only(&daemon.handle_request(UID, decline).await);
+    let text = format!("{}\n", metaskill.text.trim_end());
+    let text = text.replacen("# Metaskill", "# My metaskill", 1);
+    let write = Request::SetMetaskill { text: text.clone() };
+    assert_metaskill_only(&daemon.handle_request(UID, write).await);
+    assert_eq!(crate::metaskill::load(&shelf).unwrap().text, text);
+
+    // The rest works on kept skills, which load only through the overlay.
+    let retire = Request::RetireSkill {
+        name: String::from("triage-inbox"),
+    };
+    for request in [retire, Request::CompareSkillModes] {
+        let refused = daemon.handle_request(UID, request).await;
+        assert!(
+            matches!(&refused, Response::Error { message } if message.contains("[refine]")),
+            "{refused:?}"
+        );
+    }
+}
+
+/// Checks that `listed` carries the metaskill and says that no kept skill
+/// loads.
+fn assert_metaskill_only(listed: &Response) {
+    let Response::Skills {
+        metaskill: Some(_),
+        sync_failure: Some(failure),
+        ..
+    } = listed
+    else {
+        panic!("no listing with the metaskill: {listed:?}");
+    };
+    assert!(failure.contains("[refine]"), "{failure}");
+}
+
+/// In shelf mode nothing writes a task skill, so with no `[refine]` the
+/// metaskill is off with the skills.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shelf_mode_with_no_refine_section_has_skills_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = Arc::new(Scripted::new(|_| Some(String::from(WRITTEN))));
+    let mut config = metaskill_config(false);
+    config.refine = None;
+    config.skills.mode = littleguy_core::config::SkillMode::Shelf;
+    let mut daemon = open_writer(dir.path(), &config, &writer).await;
+    assert!(matches!(
+        daemon.handle_request(UID, Request::Skills).await,
+        Response::Off { message } if message.contains("[refine]")
+    ));
+    assert!(matches!(
+        daemon.handle_request(UID, Request::Metaskill).await,
+        Response::Error { message } if message.contains("[refine]")
+    ));
+}

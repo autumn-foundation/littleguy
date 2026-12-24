@@ -242,7 +242,8 @@
 //! The `[skills]` section names the folder of the `SKILL.md` files, as
 //! Claude Code and Codex keep them. By default it is `skills/` next to the
 //! config file. The skills reach the assistant through the refine overlay,
-//! so they need a `[refine]` section.
+//! so they need a `[refine]` section. The task skills of
+//! `mode = "metaskill"` go into the turn, so they need none.
 //!
 //! `[skills] catalog` keeps only the core skills in the skill listing of
 //! the system prompt. The model finds each other skill with

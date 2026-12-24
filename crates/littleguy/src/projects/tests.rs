@@ -676,20 +676,22 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
         .await;
     assert!(refusal.contains("house key"), "{refusal}");
     assert!(rig.remote_branch("lg/mark/key").is_none());
-    // The scan reads whole files: a key past the cut of display output,
-    // and the token that display output redacts, are both found.
+    // The scan reads every byte: a key past the cut of display output, a
+    // key that two parts of the stream share, and the token that display
+    // output redacts, are all found.
     let named = format!("{SECRET}.txt");
     for (file, tail) in [
         ("big.txt", SECRET),
+        ("shared.txt", SECRET),
         ("token.txt", TOKEN),
         (named.as_str(), ""),
     ] {
         rig.ok("project_sync", json!({"project": "app", "discard": true}))
             .await;
-        let filler = if file == "big.txt" {
-            5 * 1024 * 1024
-        } else {
-            0
+        let filler = match file {
+            "big.txt" => 5 * 1024 * 1024,
+            "shared.txt" => 64 * 1024 - 5,
+            _ => 0,
         };
         let text = format!("{}{tail}\n", "a".repeat(filler));
         std::fs::write(rig.checkout().join(file), text).unwrap();

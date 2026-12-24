@@ -852,6 +852,17 @@ async fn a_branch_from_a_project_sprite_keeps_every_check() {
         .await;
     assert!(refused.contains(".github"), "{refused}");
     std::fs::write(fake.tree().join(".github/workflows/ci.yml"), "on: push\n").unwrap();
+    // Windows reads `.github.` as `.github`: the push refuses it too.
+    std::fs::create_dir_all(fake.tree().join(".github./workflows")).unwrap();
+    std::fs::write(fake.tree().join(".github./workflows/x.yml"), "on: evil\n").unwrap();
+    let refused = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "x", "message": "m"}),
+        )
+        .await;
+    assert!(refused.contains(".github./workflows/x.yml"), "{refused}");
+    std::fs::remove_dir_all(fake.tree().join(".github.")).unwrap();
     // A house key in a file is refused.
     std::fs::write(fake.tree().join("key.txt"), "sk-live-0123456789").unwrap();
     let refused = rig

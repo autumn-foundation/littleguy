@@ -2595,6 +2595,11 @@ pub enum Response {
         /// Whether the oldest one began before the runs that stay, so its
         /// first turns are gone.
         partial: bool,
+        /// The owner whose conversations these are. The default owner is
+        /// `$USER`, so a start under another user reads another history
+        /// (issue #424). `None` from a daemon that is older than the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
     },
     /// One past conversation, oldest first.
     Conversation {

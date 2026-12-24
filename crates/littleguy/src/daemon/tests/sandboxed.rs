@@ -177,6 +177,30 @@ async fn a_code_call_waits_then_runs_once_approved() {
     assert_eq!(reply_text(&next), "ok: hello");
 }
 
+/// Issue #463: the model reads why an empty call ran nothing. The owner
+/// gets no request, and the assistant takes the next message.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_code_call_raises_no_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut daemon = open_sandboxed(
+        &dir.path().join("lg.db"),
+        &sandbox_config(None, 3600),
+        &backend,
+    );
+    for (id, call) in [
+        ("e-1", "use run_code {}"),
+        ("e-2", r#"use run_code {"runtime": "python3"}"#),
+    ] {
+        let answer = daemon.handle_request(UID, request(id, call)).await;
+        let text = reply_text(&answer);
+        assert!(text.contains("so nothing ran"), "{call}: {text}");
+    }
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+    let listed = approval_entries(&daemon.handle_request(UID, Request::Approvals).await);
+    assert_eq!(listed.len(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_denied_call_never_runs() {
     let dir = tempfile::tempdir().unwrap();

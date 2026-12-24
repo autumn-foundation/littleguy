@@ -90,7 +90,7 @@ pub const fn close(_path: &Path, _meta: &std::fs::Metadata) -> std::io::Result<(
 /// # Errors
 ///
 /// Returns an error when the folder does not open or sync.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "sealed-keys"))]
 pub fn sync_folder(folder: &Path) -> std::io::Result<()> {
     std::fs::File::open(folder)?.sync_all()
 }
@@ -101,7 +101,7 @@ pub fn sync_folder(folder: &Path) -> std::io::Result<()> {
 /// # Errors
 ///
 /// None. The Unix side can fail.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "sealed-keys"))]
 #[expect(
     clippy::unnecessary_wraps,
     reason = "the Unix side can fail, and both share one signature"

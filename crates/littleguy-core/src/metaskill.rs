@@ -43,7 +43,7 @@ static PATHS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         // A relative path that starts from here or from above.
         r#"(?:^|[\s"'=(\[`])\.\.?/"#,
         // A path of folders, or a folder and a file.
-        r"\b[\w.-]+/[\w.-]+/[\w.-]+|\b[\w-]+/[\w-]+\.[A-Za-z0-9]{1,5}\b",
+        r"\b[\w.-]+(?:/[\w.-]+){2,}|\b[\w-]+/[\w-]+\.[A-Za-z0-9]{1,5}\b",
         // A file name with a known extension.
         r"\b[\w-]+\.(?:rs|py|ipynb|js|mjs|ts|tsx|jsx|go|java|kt|rb|php|c|h|cc|cpp|hpp|cs|swift|md|toml|json|jsonl|ya?ml|xml|csv|tsv|txt|sh|bash|ps1|sql|db|sqlite|xlsx?|parquet|html?|css|lock|log|env|ini|cfg|conf|pdf|docx?|pptx?)\b",
     ]
@@ -52,12 +52,69 @@ static PATHS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
+/// The folder names that mark a path among plain words. A word that a
+/// guide can also use as a step, such as "build" or "test", is not here.
+const FOLDERS: [&str; 18] = [
+    "apps",
+    "assets",
+    "bin",
+    "crates",
+    "desktop",
+    "dist",
+    "docs",
+    "documents",
+    "downloads",
+    "lib",
+    "libs",
+    "mnt",
+    "packages",
+    "src",
+    "tests",
+    "tmp",
+    "usr",
+    "vendor",
+];
+
+/// The product names that end in a file extension. The case matters, so
+/// `node.js` is still a file.
+const PRODUCTS: [&str; 10] = [
+    "Chart.js",
+    "D3.js",
+    "Express.js",
+    "Next.js",
+    "Node.js",
+    "Nuxt.js",
+    "React.js",
+    "Three.js",
+    "Vue.js",
+    "Vuex.js",
+];
+
+/// `text` without the byte order mark that some Windows editors put
+/// first. The mark does not show, so the owner cannot see it.
+#[must_use]
+pub fn without_mark(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// `text`, trimmed and without its title line, for a reader that puts it
+/// under a heading of its own.
+#[must_use]
+pub fn untitled(text: &str) -> &str {
+    let text = without_mark(text).trim();
+    if text.starts_with("# ") {
+        text.split_once('\n').map_or("", |(_, rest)| rest.trim())
+    } else {
+        text
+    }
+}
+
 /// Reads the six sections of `text`, or names every problem of it.
 ///
-/// A title line `# ...` may come first. Then each heading of [`SECTIONS`]
-/// comes once, in its order, as a `## ` line. A deeper heading belongs to
-/// its section. Each section has text, of at most [`MAX_SECTION_CHARS`]
-/// characters. No line names a path or a file.
+/// A byte order mark may come first, and then a title line `# ...`. Then
+/// each heading of [`SECTIONS`] comes once, in its order, as a `## ` line.
+/// A deeper heading belongs to its section. Each section has text, of at
+/// most [`MAX_SECTION_CHARS`] characters. No line names a path or a file.
 ///
 /// # Errors
 ///
@@ -67,7 +124,7 @@ pub fn parse(text: &str) -> Result<Vec<Section>, Vec<String>> {
     let mut found: Vec<(String, Vec<&str>)> = Vec::new();
     // Only the first line with text may be the title.
     let mut title_may_come = true;
-    for (index, line) in text.lines().enumerate() {
+    for (index, line) in without_mark(text).lines().enumerate() {
         let number = index + 1;
         if let Some(matched) = names_a_path(line) {
             problems.push(format!(
@@ -183,7 +240,10 @@ pub fn with_section(text: &str, heading: &str, body: &str) -> Result<String, Vec
 /// The word of `line` that holds the first path or file name, when it
 /// names one.
 fn names_a_path(line: &str) -> Option<&str> {
-    let found = PATHS.iter().find_map(|rule| rule.find(line))?;
+    let found = PATHS.iter().find_map(|rule| {
+        rule.find_iter(line)
+            .find(|found| !is_prose(line, found.start(), found.end()))
+    })?;
     // The match can start on the space before the path, so the word is
     // the one that holds its last character. Each offset stays on a
     // character boundary, since a path or a space can be more than one
@@ -201,6 +261,36 @@ fn names_a_path(line: &str) -> Option<&str> {
         .find(char::is_whitespace)
         .map_or(line.len(), |space| last + space);
     Some(&line[start..end])
+}
+
+/// Whether the match at `start..end` of `line` is prose and not a path: a
+/// product name, or plain words that slashes join, such as
+/// "read/write/run". Letters alone make a plain word, and none of the
+/// words is a common folder name.
+///
+/// A path of plain words can pass, such as "reports/sales/north". The
+/// owner reads each edit, so a missed path costs less than a refusal of
+/// plain words.
+fn is_prose(line: &str, start: usize, end: usize) -> bool {
+    // A sentence can end right after the match.
+    let found = line[start..end].trim_end_matches('.');
+    let before = line[..start].chars().next_back();
+    let opens = before.is_none_or(|ch| ch.is_whitespace() || "\"'`([*“‘—".contains(ch));
+    let after = &line[start + found.len()..];
+    let rest = after.split(char::is_whitespace).next().unwrap_or(after);
+    let closes = rest.starts_with(['-', '—', '\'', '’'])
+        || rest.chars().all(|ch| "\"`)]*”,;:.!?…".contains(ch));
+    if !(opens && closes) {
+        return false;
+    }
+    let mut words = found.split('/');
+    PRODUCTS.contains(&found)
+        || (found.contains('/')
+            && words.all(|word| {
+                !word.is_empty()
+                    && word.chars().all(char::is_alphabetic)
+                    && !FOLDERS.contains(&word.to_lowercase().as_str())
+            }))
 }
 
 #[cfg(test)]

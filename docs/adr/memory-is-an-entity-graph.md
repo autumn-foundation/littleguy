@@ -94,6 +94,9 @@ The research behind this ADR:
 - Two names with one key in one scope are one entity. This is a lookup,
   not a merge. It cannot split: for two people called Mark, the owner
   writes another subject, such as "Mark (plumber)".
+- The key keeps its accents, so "Zoë" and "Zoé" are two entities. A read
+  that finds no exact key looks for the one entity whose key differs only
+  in accents (issue #471). No write does.
 - Other names of one thing ("Mark" and "the owner") join only by an owner
   request: `memory_merge` writes a `SAME_AS` edge. `memory_unmerge` ends
   each `SAME_AS` edge of one entity. Nothing else changes, so an unmerge
@@ -149,7 +152,7 @@ The research behind this ADR:
 
 - A background pass links each fact that has a triple and no `SUBJECT`
   edge, the ended facts too. It reads 512 nodes at a time. It runs at
-  each open and does not block the open. So a fact that an older build
+  each open of `lg serve` and `lg run`, and does not block the open. So a fact that an older build
   or a build without the feature wrote gets its edges at the next open.
   It reads each fact at each open: the engine gives no sure order of node
   ids, so a mark of the last fact read could skip one.

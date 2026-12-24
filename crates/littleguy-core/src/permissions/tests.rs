@@ -187,6 +187,7 @@ fn case_grants() -> Vec<Grants> {
     for ask in [CodeAsk::Never, CodeAsk::AfterOutside] {
         sets.push(grants_of(0, ask));
         sets.push(grants_of(4, ask));
+        sets.push(grants_of(36, ask));
     }
     sets
 }
@@ -286,4 +287,68 @@ fn an_owner_cap_binds_unattended_code_that_a_grant_lets_run() {
         };
         assert_eq!(decide(Capability::Code, false, free), (Answer::Allow, why));
     }
+}
+
+/// A cap on `run_code` binds contained code too, which needs no grant.
+#[test]
+fn an_owner_cap_binds_contained_unattended_code() {
+    let capped = Grants {
+        contained: true,
+        capped: true,
+        code_ask: CodeAsk::Never,
+        ..Grants::default()
+    };
+    assert_eq!(
+        decide(Capability::Code, false, capped),
+        (Answer::Capped, Why::CodeContained)
+    );
+    // The cap counts unattended calls only.
+    assert_eq!(
+        decide(Capability::Code, true, capped),
+        (Answer::Allow, Why::CodeUnasked)
+    );
+}
+
+#[test]
+fn no_capped_unattended_code_runs_uncounted() {
+    for (_, _, g) in
+        every().filter(|(c, attended, g)| *c == Capability::Code && !*attended && g.capped)
+    {
+        assert_ne!(decide(Capability::Code, false, g).0, Answer::Allow, "{g:?}");
+    }
+}
+
+/// Each reason that the kernel gives for a refusal, with the grants of the
+/// refused call.
+fn refusals() -> impl Iterator<Item = (Why, Grants)> {
+    every().filter_map(|(capability, attended, g)| {
+        let (answer, why) = decide(capability, attended, g);
+        (answer == Answer::Deny).then_some((why, g))
+    })
+}
+
+/// The model tells the owner what a refusal says, so each one names the
+/// key that the owner changes.
+#[test]
+fn each_refusal_names_the_key_that_the_owner_changes() {
+    for (why, _) in refusals() {
+        let key = match why {
+            Why::WorkspaceOff => "adds \"workspace\" to [permissions] unattended",
+            Why::CodeOff => "adds \"code\" to [permissions] unattended",
+            Why::ProjectOff => "sets unattended = true on the project",
+            Why::Unnamed => "adds it to [permissions] tools",
+            other => panic!("{other:?} refuses a call, so give it a key here"),
+        };
+        assert!(refusal(why).contains(key), "{why:?}: {}", refusal(why));
+    }
+}
+
+/// A refused act reads the same with the workspace grant and without it.
+/// So its text says nothing of the workspace (issue #368).
+#[test]
+fn the_refusal_of_an_unnamed_tool_says_nothing_of_the_workspace() {
+    for workspace in [true, false] {
+        assert!(refusals().any(|(why, g)| why == Why::Unnamed && g.workspace == workspace));
+    }
+    assert!(!refusal(Why::Unnamed).contains("workspace"));
 }

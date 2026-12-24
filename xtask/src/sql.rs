@@ -24,6 +24,9 @@
 //! twice, and the run reports the second, which finds the mirror of the
 //! plans level.
 //!
+//! With `--scripts`, the run profiles the scripts listing alone, on a
+//! library of that many kept scripts (`sql/scripts.rs`).
+//!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
 //! per statement: runs, VM steps, full-scan steps, sorts and rows of an
@@ -45,6 +48,8 @@ use smop::prelude::*;
 
 use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
+mod scripts;
+
 /// Arguments of `cargo xtask profile sql`.
 #[derive(Debug, Args)]
 pub struct SqlArgs {
@@ -59,6 +64,10 @@ pub struct SqlArgs {
     /// this file, so a change can show the same answers.
     #[arg(long)]
     pub answers: Option<std::path::PathBuf>,
+    /// Profile the scripts listing alone, with this many kept scripts and
+    /// no history.
+    #[arg(long, conflicts_with = "turns")]
+    pub scripts: Option<u32>,
 }
 
 /// The lengths of the conversations, in turns, in a fixed cycle. Most
@@ -385,17 +394,20 @@ fn seed_news(root: &Path, home: &Path, turns: u32) -> Result<()> {
     Ok(())
 }
 
-/// Starts `lg serve` with the offline model in a fresh `home`, with the
-/// goals, the ideas and the kept news of `turns` turns.
-fn serve(root: &Path, lg_bin: &Path, home: &Path, log: &Path, turns: u32) -> Result<Daemon> {
+/// Clears `home` of the last run.
+fn fresh(home: &Path) -> Result<()> {
     if home.exists() {
         std::fs::remove_dir_all(home).context("clearing the last home")?;
     }
     fs::create_dir_all(home)?;
-    seed_plans(root, home, turns)?;
-    seed_news(root, home, turns)?;
+    Ok(())
+}
+
+/// Starts `lg serve` with the offline model in `home`, with `config` as
+/// its config file.
+fn serve(lg_bin: &Path, home: &Path, log: &Path, config_text: &str) -> Result<Daemon> {
     let config = home.join("lg.toml");
-    fs::write_string(&config, crate::profile::DAEMON_CONFIG)?;
+    fs::write_string(&config, config_text)?;
     let socket = home.join("lg.sock");
     let mut serve = Process::new(lg_bin);
     serve
@@ -642,7 +654,14 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     let out = out_dir(root);
     let home = out.join("sql-home");
     let socket = home.join("lg.sock");
-    let daemon = serve(root, &lg_bin, &home, &out.join("sql.stderr"), args.turns)?;
+    let log = out.join("sql.stderr");
+    fresh(&home)?;
+    if let Some(scripts) = args.scripts {
+        return scripts::run(root, &lg_bin, &home, &log, scripts, args);
+    }
+    seed_plans(root, &home, args.turns)?;
+    seed_news(root, &home, args.turns)?;
+    let daemon = serve(&lg_bin, &home, &log, crate::profile::DAEMON_CONFIG)?;
 
     let started = Instant::now();
     let before_seed = snapshot(&socket)?;

@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted, 2026-11-09.
+Accepted, 2026-11-09. ADR `heartbeat-news-reaches-a-chat` amends how the
+delivery knows a brief tick: by the kind of the armed wake, also after a
+restart.
 
 ## Context
 

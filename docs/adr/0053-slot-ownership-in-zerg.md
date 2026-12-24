@@ -95,6 +95,13 @@ sequenceDiagram
   tenant files decide the release, because the autumn-web fleet reports
   their unshipped writes. The runtime is the history of the engine. Its
   last frames ship in the same close, before the release.
+- The autumn-web fleet releases only when it gets the volume lock alone,
+  and it tries once. A child that `lg serve` forks at that moment holds a
+  copy of the lock file until it execs, so the try fails. The close then
+  waits up to two seconds for the lock and releases the slots itself
+  (issue #366). A new `lg serve` on the volume holds the lock for longer,
+  so it keeps the slots. A fleet with unshipped writes keeps its own lock,
+  so its slots stay too.
 - A Sprite in a warm pause keeps its monotonic clock. When it wakes, its
   local lease can look lapsed. ADR `a-lapsed-lease-renews` changes what
   happens then: the host renews at once and serves on. Only a renewal

@@ -15,9 +15,10 @@
 use std::sync::{Mutex, PoisonError};
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
-use autumn_plugin_aletheiadb::{AletheiaDbError, NodeView};
+use autumn_plugin_aletheiadb::{AletheiaDbError, NodeView, WriteTx};
 use serde_json::Value;
 
+use super::edges::EDGES_PER_WRITE;
 use super::graph::{EMBEDDING, Reads, find_all, patch, vector};
 use super::reembed::{EMBEDDED, Settings, input};
 use super::{AletheiaStores, agent, now_ms};
@@ -234,15 +235,20 @@ impl AletheiaStores {
             .map_err(|e| agent(&e))
     }
 
-    /// Takes the vector off each node that has one, in one write. A start
-    /// with a new model of the same dimensions calls it: an old vector and
-    /// a new query do not compare, so the node waits for the fill instead.
-    /// Returns how many vectors it took off.
+    /// Takes the vector off each node that has one. A start with a new model
+    /// of the same dimensions calls it: an old vector and a new query do not
+    /// compare, so the node waits for the fill instead. Returns how many
+    /// vectors it took off.
+    ///
+    /// It writes at most [`EDGES_PER_WRITE`] nodes at a time. The caller
+    /// records the new model after it, so a start that stops between two
+    /// writes runs it again.
     pub(super) async fn clear_vectors(&self) -> Result<usize, AgentError> {
         let _writer = self.writer.lock().await;
-        self.db
-            .write(move |tx| {
-                let mut cleared = 0;
+        let held: Vec<u64> = self
+            .db
+            .read(|tx| {
+                let mut held = Vec::new();
                 for label in EMBEDDED {
                     for node in find_all(tx, label, "kind", label)? {
                         if node
@@ -250,14 +256,29 @@ impl AletheiaStores {
                             .get(EMBEDDING)
                             .is_some_and(|value| !value.is_null())
                         {
-                            tx.update_node(node.id, &patch(vec![(EMBEDDING, Value::Null)]))?;
-                            cleared += 1;
+                            held.push(node.id);
                         }
                     }
                 }
-                Ok(cleared)
+                Ok(held)
             })
             .await
-            .map_err(|e| agent(&e))
+            .map_err(|e| agent(&e))?;
+        for chunk in held.chunks(EDGES_PER_WRITE) {
+            let chunk = chunk.to_vec();
+            self.db
+                .write(move |tx| take_off(tx, &chunk))
+                .await
+                .map_err(|e| agent(&e))?;
+        }
+        Ok(held.len())
     }
+}
+
+/// Takes the vector off each node of `ids`.
+pub(super) fn take_off(tx: &mut WriteTx<'_>, ids: &[u64]) -> Result<(), AletheiaDbError> {
+    for id in ids {
+        tx.update_node(*id, &patch(vec![(EMBEDDING, Value::Null)]))?;
+    }
+    Ok(())
 }

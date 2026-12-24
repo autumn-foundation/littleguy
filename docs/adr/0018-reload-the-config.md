@@ -59,6 +59,8 @@ profile again and ends the run, so the next run uses the new profile.
 - **Two triggers.** A watch reads the size and the modification time of
   the file every 2 s and sends a reload when either changes. `lg reload`
   sends one at once and prints the answer. Only the owner may reload.
+- **A retired key gets a note.** Each reload logs what to write instead of
+  each retired key that the file still sets, and `lg reload` prints it.
 
 ```mermaid
 flowchart LR

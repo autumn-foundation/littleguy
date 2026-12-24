@@ -113,7 +113,9 @@ revision was written, nothing is pushed, and littleguy proposes it again.
 - **No edit under `.github/`, and no path out of the tree.** The path
   kernel `littleguy_core::patch_path` refuses an empty, absolute or
   `..` path, a `.git` segment and a first segment of `.github` in any
-  case. `formal/verus/src/patch_path.rs` proves that the kernel is that
+  case. It also refuses a name that Windows reads as one of the two: a last
+  dot or space (`.git.`), a stream (`.git::$INDEX_ALLOCATION`) or a short
+  name (`GITHUB~1`). `formal/verus/src/patch_path.rs` proves that the kernel is that
   reading. The token also lacks the Workflows permission, so GitHub
   refuses a workflow edit too.
 - **No house key in a patch.** The tool and the open refuse a title, a

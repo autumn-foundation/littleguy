@@ -901,6 +901,83 @@ async fn a_merge_that_holds_each_source_gains() {
     assert_eq!(run.note, None);
 }
 
+/// A runner that gives the same answer with the skill and without it.
+struct Same;
+
+impl Trials for Same {
+    fn run<'a>(&'a self, _: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async {
+            TrialResult {
+                answer: String::from("done"),
+                status: 0,
+                rounds: Some(1),
+                tokens: Some(10),
+                usage: Vec::new(),
+                stale: false,
+                trajectory: None,
+            }
+        })
+    }
+}
+
+/// Issue #510: cases that every answer passes measure nothing, so the
+/// draft waits for the owner with the reason and never reads as a gain.
+#[tokio::test]
+async fn a_run_whose_every_trial_scores_the_same_is_unmeasured() {
+    let (dir, stores, draft) = setup();
+    let settings = settings(dir.path());
+    pass(&stores, &settings, &fixed(&settings), &Same, clock)
+        .await
+        .unwrap();
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    assert_eq!(run.state, "unmeasured");
+    assert_eq!(run.note.as_deref(), Some(NO_CASE_TELLS));
+    assert_eq!((run.with_mean, run.without_mean), (Some(1000), Some(1000)));
+    assert_eq!(
+        stores.skill_drafts().unwrap().len(),
+        1,
+        "it waits for the owner"
+    );
+}
+
+/// The state of a merge of `ship` whose every trial passes, with the kept
+/// mean `kept_mean` of `ship` as JSON.
+async fn tied_merge(kept_mean: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    crate::skills::write(dir.path(), "ship", "Ship.", "1. Ship.", "mark").unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let merge = format!(
+        r#"{{"cluster":"d","sources":[{{"name":"ship","kept_mean":{kept_mean}}}],"case_sources":[0,null],"sections":[]}}"#
+    );
+    let draft = stores
+        .add_shaped_skill_draft(
+            "k",
+            "deploy",
+            "Ship the site.",
+            "## Ship\n\n1. Build.",
+            evals(),
+            littleguy_stores::skill_drafts::DraftShape {
+                merge_of: &merge,
+                ..littleguy_stores::skill_drafts::DraftShape::NONE
+            },
+            1,
+        )
+        .unwrap();
+    let settings = settings(dir.path());
+    pass(&stores, &settings, &fixed(&settings), &Same, clock)
+        .await
+        .unwrap();
+    stores.draft_eval_run(draft).unwrap().unwrap().state
+}
+
+/// The `without` arm of a merge has its sources, so a good merge ties. The
+/// kept mean of a source is a floor that the merge held.
+#[tokio::test]
+async fn a_merge_that_ties_gains_only_with_a_floor() {
+    assert_eq!(tied_merge("1000").await, "gain");
+    assert_eq!(tied_merge("null").await, "unmeasured");
+}
+
 /// ADR `a-skill-is-vetted-for-its-use`: a draft whose vet flags waits for
 /// the owner with no trial, and a run that starts again reuses the vet.
 #[tokio::test]

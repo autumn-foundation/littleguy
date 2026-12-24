@@ -256,6 +256,19 @@ pub fn written(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::mem
     }
 }
 
+/// The memory store below [`crate::facts::Superseding`]: an edit keeps its
+/// text and its date, and replaces only what it names. A restore of an end
+/// writes here (issue 331).
+#[cfg(feature = "fact-conflicts")]
+#[must_use]
+pub fn undated(stores: &Stores) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    match stores {
+        Stores::Sqlite(stores) => recorded(stores.clone(), stores),
+        #[cfg(feature = "aletheia")]
+        Stores::Aletheia(stores, log) => recorded(stores.clone(), log),
+    }
+}
+
 /// The memory and the episode stores of the harness. The hold wraps the
 /// memory store, and [`crate::tidy`] wraps the hold, so the hold sees the
 /// tidy edit.
@@ -501,7 +514,14 @@ async fn import_once(
         return Ok(Moved::Marked);
     };
     let digest = source.memory_digest()?;
-    if stores.import(source.memory_rows()?).await? {
+    let rows = source.memory_rows()?;
+    let imported = stores.import(rows).await.with_context(|| {
+        format!(
+            "moving the memory rows of {} into AletheiaDB",
+            from.display()
+        )
+    })?;
+    if imported {
         tracing::info!(from = %from.display(), to = %to.display(), "the memory moved into AletheiaDB");
     }
     stores.set_moved_digest(&digest).await?;
@@ -702,16 +722,23 @@ pub const FILL_EVERY: std::time::Duration = std::time::Duration::from_mins(5);
 /// again.
 #[cfg(feature = "aletheia")]
 pub async fn fill_forever(stores: Arc<littleguy_stores::aletheia::AletheiaStores>) {
-    let settings = littleguy_stores::aletheia::reembed::Settings::default();
     let mut ticker = tokio::time::interval(FILL_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         // A pause in the middle of a pass froze its read, and the read
         // timed out at the next wake (issue #289).
-        if let Err(error) = crate::sprite_task::while_busy(stores.fill(&settings)).await {
-            tracing::warn!(%error, "the vectors that wait fill at the next tick");
-        }
+        crate::sprite_task::while_busy(fill_once(&stores)).await;
+    }
+}
+
+/// Runs one pass of the fill. A failed pass only logs, and the next pass
+/// tries again.
+#[cfg(feature = "aletheia")]
+pub async fn fill_once(stores: &littleguy_stores::aletheia::AletheiaStores) {
+    let settings = littleguy_stores::aletheia::reembed::Settings::default();
+    if let Err(error) = stores.fill(&settings).await {
+        tracing::warn!(%error, "the vectors that wait fill at the next pass");
     }
 }
 

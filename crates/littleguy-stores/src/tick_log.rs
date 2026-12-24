@@ -11,8 +11,17 @@ use rusqlite::params;
 
 use super::SqliteStores;
 
-/// The most rows that the log keeps. Older rows go.
+/// The newest rows that the log keeps, of any kind. Older rows go, except the
+/// newest [`MAX_BRIEFS`] briefs.
 pub const MAX_TICKS: i64 = 500;
+
+/// The most briefs that the log keeps. A heartbeat every half hour fills
+/// [`MAX_TICKS`] in about ten days, and the brief wait reads up to ninety
+/// days of briefs (ADR `the-brief-meets-the-owner`).
+pub const MAX_BRIEFS: i64 = 500;
+
+/// The `kind` of a brief.
+pub const BRIEF: &str = "brief";
 
 /// One tick that ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +37,8 @@ pub struct Tick {
 }
 
 impl SqliteStores {
-    /// Records one tick, and keeps the newest [`MAX_TICKS`].
+    /// Records one tick. The log keeps the newest [`MAX_TICKS`] ticks, and
+    /// the newest [`MAX_BRIEFS`] briefs also when they are older.
     ///
     /// # Errors
     ///
@@ -40,8 +50,17 @@ impl SqliteStores {
                 params![tick.kind, tick.due_ms, tick.seen_ms, tick.outcome],
             )?;
             tx.execute(
-                "DELETE FROM tick_log WHERE id <= (SELECT MAX(id) FROM tick_log) - ?1",
-                params![MAX_TICKS],
+                "DELETE FROM tick_log
+                 WHERE id <= (SELECT MAX(id) FROM tick_log) - ?1 AND kind <> ?2",
+                params![MAX_TICKS, BRIEF],
+            )?;
+            tx.execute(
+                "DELETE FROM tick_log
+                 WHERE kind = ?1 AND id <= (
+                     SELECT id FROM tick_log WHERE kind = ?1
+                     ORDER BY id DESC LIMIT 1 OFFSET ?2
+                 )",
+                params![BRIEF, MAX_BRIEFS],
             )?;
             Ok(())
         })
@@ -65,6 +84,21 @@ impl SqliteStores {
                     outcome: row.get(3)?,
                 })
             })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// When each brief that the log keeps was due, in epoch milliseconds,
+    /// newest first. At most [`MAX_BRIEFS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn briefs_due(&self) -> Result<Vec<i64>, AgentError> {
+        self.read(|conn| {
+            let mut statement =
+                conn.prepare("SELECT due_ms FROM tick_log WHERE kind = ?1 ORDER BY id DESC")?;
+            let rows = statement.query_map(params![BRIEF], |row| row.get(0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -95,5 +129,30 @@ mod tests {
         let all = stores.recent_ticks(u32::MAX).unwrap();
         assert_eq!(all.len(), usize::try_from(MAX_TICKS).unwrap());
         assert_eq!(all.last().unwrap(), &tick(1), "the oldest row went");
+    }
+
+    #[test]
+    fn a_brief_outlives_the_heartbeats_after_it() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let brief = |n: i64| Tick {
+            kind: String::from(BRIEF),
+            ..tick(n)
+        };
+        stores.record_tick(&brief(0)).unwrap();
+        for n in 1..=MAX_TICKS {
+            stores.record_tick(&tick(n)).unwrap();
+        }
+        assert_eq!(stores.briefs_due().unwrap(), [0]);
+        // The newest rows are the same as with no old brief.
+        let limit = u32::try_from(MAX_TICKS).unwrap();
+        let recent = stores.recent_ticks(limit).unwrap();
+        assert_eq!(recent.last().unwrap(), &tick(1));
+        // The briefs have their own bound.
+        for n in 1..=MAX_BRIEFS {
+            stores.record_tick(&brief(n)).unwrap();
+        }
+        let due = stores.briefs_due().unwrap();
+        assert_eq!(due.len(), usize::try_from(MAX_BRIEFS).unwrap());
+        assert_eq!((due[0], due.last()), (MAX_BRIEFS, Some(&1)));
     }
 }

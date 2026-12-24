@@ -7077,10 +7077,17 @@ mod tests {
         );
     }
 
+    /// Sends `line` as it is, and reads one line. A Unix socket tells the
+    /// daemon the end of a line with no newline. A pipe of Windows cannot,
+    /// so there such a line gets one.
     async fn raw(socket: &Path, line: &[u8]) -> Response {
+        let mut line = line.to_vec();
+        if cfg!(windows) && !line.ends_with(b"\n") {
+            line.push(b'\n');
+        }
         let stream = local::connect(socket).await.unwrap();
         let (read, mut write) = stream.into_split();
-        write.write_all(line).await.unwrap();
+        write.write_all(&line).await.unwrap();
         write.shutdown().await.unwrap();
         let mut answer = String::new();
         BufReader::new(read).read_line(&mut answer).await.unwrap();

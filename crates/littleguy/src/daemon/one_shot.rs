@@ -103,38 +103,63 @@ pub fn state_in(event: &WorkflowEvent) -> Option<AgentState> {
     serde_json::from_value(state.clone()).ok()
 }
 
-/// The first state of the life `incarnation` of `id` with `segments` runs,
-/// in the runtime database `db`. It reads the newest page of executions:
-/// each op ends its execution, and a drive runs few ticks.
-fn snapshot_at(
+/// The states of the life `incarnation` of `id`, oldest first, from the
+/// runtime database `db`. They reach back to the state with `segments`
+/// runs. It reads the newest page of executions: each op ends its
+/// execution, and a drive runs few ticks.
+fn states_since(
     db: &Path,
     id: &AgentId,
     incarnation: &str,
     segments: u64,
-) -> Result<Option<AgentState>> {
+) -> Result<Vec<AgentState>> {
     let reader = SqliteReader::open(db)?;
     let filter = ExecutionFilter::new()
         .workflow_name(AGENT_WORKFLOW_NAME)
         .workflow_id(id.as_str());
     let page = reader.list_executions(&filter)?;
-    let mut found = None;
+    let mut runs = Vec::new();
     for exec in page
         .executions
         .iter()
         .filter_map(autumn_harvest_sqlite::ExecutionSummary::execution_id)
     {
         let events = reader.load_history(exec)?;
-        let mut states = events.iter().filter_map(state_in).peekable();
+        let states: Vec<_> = events
+            .iter()
+            .filter_map(state_in)
+            .filter(|state| state.incarnation == incarnation)
+            .collect();
         // An execution that starts before the op is the last one to read.
-        let starts_before = states.peek().is_some_and(|state| state.segments < segments);
-        let first =
-            states.find(|state| state.incarnation == incarnation && state.segments == segments);
-        found = first.or(found);
+        let starts_before = states
+            .first()
+            .is_some_and(|state| state.segments <= segments);
+        runs.push(states);
         if starts_before {
             break;
         }
     }
-    Ok(found)
+    Ok(runs.into_iter().rev().flatten().collect())
+}
+
+/// How the message op after `before` stopped, or `None` when it failed.
+/// `states` holds the state after each op, oldest first. A wake can run
+/// before the message or after it. A heartbeat adds to `ticks`, and a
+/// follow-up adds to `chain`. A message adds to neither, and it sets
+/// `chain` to zero.
+fn stop_of_message(before: AgentState, states: Vec<AgentState>) -> Option<AgentStop> {
+    let start = before.segments;
+    let mut last = before;
+    for state in states {
+        let ran = state.segments > start && state.segments > last.segments;
+        if ran && state.ticks == last.ticks && state.chain == 0 {
+            return (state.failures <= last.failures)
+                .then_some(state.last_stop)
+                .flatten();
+        }
+        last = state;
+    }
+    None
 }
 
 impl Daemon {
@@ -154,11 +179,12 @@ impl Daemon {
         self.op_stop
     }
 
-    /// How the op after `before` stopped, when a tick ran after it in the
-    /// same drive. `state` then names the stop of the tick, so this reads
-    /// the snapshot after the op from the history. `None` when the op
-    /// failed. `lg serve` reads no such stop, so its daemon skips the read.
-    pub(super) fn stop_before_ticks(
+    /// How the message op after `before` stopped, when a tick ran in the
+    /// same drive, before the op or after it. `state` can then name the stop
+    /// of the tick, so this reads the state after the op from the history.
+    /// `None` when the op failed. `lg serve` reads no such stop, so its
+    /// daemon skips the read.
+    pub(super) fn stop_beside_ticks(
         &self,
         id: &AgentId,
         before: Option<&AgentState>,
@@ -167,22 +193,13 @@ impl Daemon {
         if self.finish == Finish::Ticker {
             return None;
         }
-        let (segments, failures) =
-            before.map_or((0, 0), |before| (before.segments, before.failures));
-        let after = snapshot_at(
-            &self.kit.runtime,
-            id,
-            &state.incarnation,
-            segments.saturating_add(1),
-        )
-        .inspect_err(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "the stop of the op is not known");
-        })
-        .ok()
-        .flatten()?;
-        (after.failures <= failures)
-            .then_some(after.last_stop)
-            .flatten()
+        let before = before.cloned().unwrap_or_default();
+        let states = states_since(&self.kit.runtime, id, &state.incarnation, before.segments)
+            .inspect_err(|error| {
+                tracing::warn!(error = %format!("{error:#}"), "the stop of the op is not known");
+            })
+            .ok()?;
+        stop_of_message(before, states)
     }
 
     /// Holds every run of this daemon read-only: the daemon of an eval

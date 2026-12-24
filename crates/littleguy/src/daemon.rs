@@ -2848,7 +2848,7 @@ impl Daemon {
             .inspect_err(|error| tracing::warn!(%error, "the usage of an op is not known"))
             .ok();
         if !alone {
-            self.op_stop = self.stop_before_ticks(&id, before.as_ref(), &state);
+            self.op_stop = self.stop_beside_ticks(&id, before.as_ref(), &state);
             return Ok(with_usage(
                 answer_in(&state.transcript, &inbound.text),
                 usage,

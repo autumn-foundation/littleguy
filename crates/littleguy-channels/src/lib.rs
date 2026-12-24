@@ -19,7 +19,9 @@ pub mod slack;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use chat::{Button, ButtonStyle, ChannelError, DmMessage, Service, split_message};
+pub use chat::{
+    Button, ButtonStyle, ChannelError, DmMessage, Service, first_message, split_message,
+};
 #[cfg(feature = "discord")]
 pub use discord::{ButtonPress, DiscordRest, GatewayEvent};
 #[cfg(feature = "relay")]

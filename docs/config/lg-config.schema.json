@@ -165,7 +165,7 @@
               "type": "null"
             }
           ],
-          "description": "The reasoning effort, as `--reasoning`."
+          "description": "The reasoning effort of the main model, as `--reasoning`. The\ncouncil, the reviewer and the tick model do not take it."
         },
         "reviewer_name": {
           "description": "The model of the reviewer, as `--reviewer-model-name`.",
@@ -180,6 +180,17 @@
             "string",
             "null"
           ]
+        },
+        "tick_reasoning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelReasoning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The reasoning effort of the tick model, as `--tick-reasoning`.\nEmpty is the own default of that model, never `reasoning`. It needs\n`tick_name`, and provider `openai` or `openrouter`."
         }
       },
       "type": "object"
@@ -2125,7 +2136,7 @@
           ]
         },
         "catalog": {
-          "description": "A `providers.yaml` whose providers join the built-in catalog.",
+          "description": "A `providers.yaml` whose providers join the built-in catalog. `~`\nis the home folder. A relative path starts at the folder of the\nconfig.",
           "type": [
             "string",
             "null"

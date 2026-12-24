@@ -622,11 +622,11 @@ pub fn harness(
         );
     }
     let unattended = models.unattended();
-    // The tools that only read, for the waivers of `enforce`.
+    // The tools whose table cell the waivers lower.
     #[cfg(feature = "reversibility")]
-    let reads = reversibility::read_tools(tools.all());
+    let waived = reversibility::waived_tools(config, tools.all());
     #[cfg(not(feature = "reversibility"))]
-    let reads = std::collections::BTreeSet::new();
+    let waived = std::collections::BTreeSet::new();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -683,7 +683,7 @@ pub fn harness(
     if !delivery.is_empty() {
         harness = harness.delivery(Arc::new(delivery));
     }
-    opted_in(harness, profile, config, runtime, reads)
+    opted_in(harness, profile, config, runtime, waived)
 }
 
 /// `harness` with the assistant of `profile`, in the reversibility mode of
@@ -693,17 +693,17 @@ pub fn harness(
 /// it, so the engine records the class of each call and counts what
 /// `enforce` would do (ADR `write-reversibility-in-shadow`). Under
 /// `enforce`, the gate acts too (ADR `the-owner-undoes-a-step`). The
-/// harness then reads the history in `runtime` for an undo, and the
-/// profile waives the cell of each tool of `reads`. With no section or
-/// `off`, the profile stays as it was, so an op records no new patch
-/// marker.
+/// harness then reads the history in `runtime` for an undo. In both modes
+/// the profile waives the cell of each tool of `waived`, so `shadow`
+/// counts the asks that `enforce` makes. With no section or `off`, the
+/// profile stays as it was, so an op records no new patch marker.
 #[cfg(feature = "reversibility")]
 fn opted_in(
     harness: AgentHarness,
     mut profile: AgentProfile,
     config: &Config,
     runtime: &Path,
-    reads: std::collections::BTreeSet<String>,
+    waived: std::collections::BTreeSet<String>,
 ) -> AgentHarness {
     use autumn_harvest_agent::reversibility::RevMode;
     use littleguy_core::ReversibilityMode;
@@ -712,11 +712,11 @@ fn opted_in(
         ReversibilityMode::Off => return harness.agent(profile),
         ReversibilityMode::Shadow => (RevMode::Shadow, harness),
         ReversibilityMode::Enforce => {
-            profile.waivers.extend(reversibility::read_waivers(reads));
             let source = Arc::new(sqlite::Sources::open(runtime));
             (RevMode::Enforce, harness.undo_source(source))
         }
     };
+    profile.waivers.extend(reversibility::waivers(waived));
     match harness.clone().reversibility_ceiling(mode) {
         Ok(raised) => {
             profile.reversibility = Some(mode);
@@ -739,7 +739,7 @@ fn opted_in(
     profile: AgentProfile,
     _config: &Config,
     _runtime: &Path,
-    _reads: std::collections::BTreeSet<String>,
+    _waived: std::collections::BTreeSet<String>,
 ) -> AgentHarness {
     harness.agent(profile)
 }

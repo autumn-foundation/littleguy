@@ -149,7 +149,7 @@ The research behind this ADR:
 
 - A background pass links each fact that has a triple and no `SUBJECT`
   edge, the ended facts too. It reads 512 nodes at a time. It runs at
-  each open and does not block the open. So a fact that an older build
+  each open of `lg serve` and `lg run`, and does not block the open. So a fact that an older build
   or a build without the feature wrote gets its edges at the next open.
   It reads each fact at each open: the engine gives no sure order of node
   ids, so a mark of the last fact read could skip one.

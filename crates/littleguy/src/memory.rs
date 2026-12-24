@@ -715,16 +715,23 @@ pub const FILL_EVERY: std::time::Duration = std::time::Duration::from_mins(5);
 /// again.
 #[cfg(feature = "aletheia")]
 pub async fn fill_forever(stores: Arc<littleguy_stores::aletheia::AletheiaStores>) {
-    let settings = littleguy_stores::aletheia::reembed::Settings::default();
     let mut ticker = tokio::time::interval(FILL_EVERY);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         // A pause in the middle of a pass froze its read, and the read
         // timed out at the next wake (issue #289).
-        if let Err(error) = crate::sprite_task::while_busy(stores.fill(&settings)).await {
-            tracing::warn!(%error, "the vectors that wait fill at the next tick");
-        }
+        crate::sprite_task::while_busy(fill_once(&stores)).await;
+    }
+}
+
+/// Runs one pass of the fill. A failed pass only logs, and the next pass
+/// tries again.
+#[cfg(feature = "aletheia")]
+pub async fn fill_once(stores: &littleguy_stores::aletheia::AletheiaStores) {
+    let settings = littleguy_stores::aletheia::reembed::Settings::default();
+    if let Err(error) = stores.fill(&settings).await {
+        tracing::warn!(%error, "the vectors that wait fill at the next pass");
     }
 }
 

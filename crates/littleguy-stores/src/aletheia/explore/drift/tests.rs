@@ -117,6 +117,25 @@ async fn a_topic_that_changed_its_facts_jumps_once_with_its_new_facts() {
     assert!(jump.rows.iter().all(|hit| !hit.text.contains("soil")));
 }
 
+/// Issue 507: a page that the assistant read must not move a topic.
+#[tokio::test]
+async fn outside_text_never_moves_a_topic() {
+    let store = store().await;
+    let start = now_ms();
+    facts(&store, &SOIL).await;
+    let took = u64::try_from(now_ms() - start).unwrap();
+    tokio::time::sleep(Duration::from_millis(100.max(2 * took + 50))).await;
+    let tagged: Vec<String> = ROBOTS.map(|fact| format!("{fact} [outside]")).into();
+    let tagged: Vec<&str> = tagged.iter().map(String::as_str).collect();
+    facts(&store, &tagged).await;
+    let found = store.drift(&query(now_ms() + 50, 2)).await.unwrap();
+    assert_eq!((found.pool, found.outside), (4, 4), "{found:?}");
+    assert_eq!((found.undated, found.waiting), (0, 0));
+    assert_eq!(found.jumps, Vec::new());
+    assert!(found.net.unwrap().abs() < 1e-4, "{found:?}");
+    assert_eq!(found.buckets[1].entered, 0, "{found:?}");
+}
+
 #[tokio::test]
 async fn a_topic_that_holds_the_same_facts_does_not_move() {
     let store = store().await;

@@ -167,7 +167,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args, mcp_meta), overlay.as_deref()) => opened,
+        opened = open_caught_up(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args, mcp_meta), overlay.as_deref()) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -365,6 +365,31 @@ pub async fn open(
     }
     #[cfg(not(feature = "prompt-optimizer"))]
     let _ = overlay;
+    Ok(daemon)
+}
+
+/// [`open`], then the memory catches up (issue #507). The fresh assistant
+/// of an editor calls [`open`] alone: its loop runs the upkeep itself.
+///
+/// # Errors
+///
+/// As [`open`].
+async fn open_caught_up(
+    config: &Config,
+    folder: Option<&Path>,
+    serve: &ServeArgs,
+    db: &Path,
+    uid: u32,
+    trial: Trial,
+    overlay: Option<&str>,
+) -> Result<daemon::Daemon> {
+    #[cfg_attr(
+        not(feature = "aletheia"),
+        expect(unused_mut, reason = "only a memory in AletheiaDB catches up")
+    )]
+    let mut daemon = open(config, folder, serve, db, uid, trial, overlay).await?;
+    #[cfg(feature = "aletheia")]
+    daemon.catch_up_memory().await;
     Ok(daemon)
 }
 

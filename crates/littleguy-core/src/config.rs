@@ -298,7 +298,7 @@
 //!
 //! `catalog` in `[san_mateo]` names a `providers.yaml` in the Nango
 //! format, or a `.toml` file with the same keys. Its providers join the
-//! built-in ones.
+//! built-in ones. A relative path starts at the folder of the config file.
 //!
 //! The `[google]` section gives the assistant Gmail and Google Calendar
 //! tools on one San Mateo integration with the `google` provider. Each send
@@ -638,9 +638,6 @@ pub enum ConfigError {
     /// The disk section is not valid.
     #[error("the disk section is not valid: {0}")]
     Disk(String),
-    /// The reversibility section is not valid.
-    #[error("the reversibility section is not valid: {0}")]
-    Reversibility(String),
     /// The approvals section is not valid.
     #[error("the approvals section is not valid: {0}")]
     Approvals(String),
@@ -1450,7 +1447,8 @@ pub struct ModelConfig {
     /// Name the base model: a `:batch` name answers 404 for a chat, so
     /// lg calls the base model. Set `batch` for the batch price.
     pub name: Option<String>,
-    /// The reasoning effort, as `--reasoning`.
+    /// The reasoning effort of the main model, as `--reasoning`. The
+    /// council, the reviewer and the tick model do not take it.
     pub reasoning: Option<ModelReasoning>,
     /// The model of the council, as `--council-model-name`.
     pub council_name: Option<String>,
@@ -1463,6 +1461,10 @@ pub struct ModelConfig {
     /// `a-tick-runs-on-a-cheaper-model`). With `batch`, the batches name
     /// this model.
     pub tick_name: Option<String>,
+    /// The reasoning effort of the tick model, as `--tick-reasoning`.
+    /// Empty is the own default of that model, never `reasoning`. It needs
+    /// `tick_name`, and provider `openai` or `openrouter`.
+    pub tick_reasoning: Option<ModelReasoning>,
     /// Which calls go through the batch API of OpenRouter, at about half
     /// the price (ADR `unhurried-turns-go-by-batch`). `unattended` batches
     /// the heartbeat, each reflection, each memory pass and the council.
@@ -1697,7 +1699,8 @@ pub enum OutsidePolicy {
     #[default]
     Hold,
     /// The write goes into the block with an ` [outside]` tag. A replace or
-    /// a remove of an entry with no tag still waits for the owner.
+    /// a remove of an entry with no tag still waits for the owner. A fact of
+    /// the nightly pass goes in over the older fact of its key.
     Tag,
     /// The write goes into the block, as before the ADR.
     Off,
@@ -4989,10 +4992,7 @@ impl Config {
             scripts: scripts_section,
             jobs: jobs_section,
             disk: raw.disk.map(disk::disk).transpose()?,
-            reversibility: raw
-                .reversibility
-                .map(reversibility::reversibility)
-                .transpose()?,
+            reversibility: raw.reversibility.map(reversibility::reversibility),
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),
@@ -7616,6 +7616,9 @@ mod tests {
         assert_eq!(parse("").unwrap().model.tick_name, None);
         let set = parse("[model]\ntick_name = \" vendor/cheap \"").unwrap();
         assert_eq!(set.model.tick_name.as_deref(), Some("vendor/cheap"));
+        assert_eq!(set.model.tick_reasoning, None);
+        let low = parse("[model]\ntick_name = \"v\"\ntick_reasoning = \"low\"").unwrap();
+        assert_eq!(low.model.tick_reasoning, Some(ModelReasoning::Low));
         let empty = parse("[model]\ntick_name = \" \"").unwrap_err();
         assert!(empty.to_string().contains("model.tick_name"), "{empty}");
     }

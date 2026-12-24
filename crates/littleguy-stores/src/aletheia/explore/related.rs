@@ -33,7 +33,7 @@ use littleguy_core::explore::{hub, pair_key, related_shown, thousandths};
 use littleguy_core::projection::admit;
 use littleguy_core::recall_window::Window;
 
-use super::super::entities::{group, lookup, outside_of};
+use super::super::entities::{group, lookup_read, outside_of};
 use super::super::graph::{ENTITY, OBJECT, SUBJECT, flag, text};
 use super::super::projection::{Link, Row};
 use super::super::recall::keep;
@@ -372,7 +372,7 @@ fn rank(found: &mut [(u64, f64, usize)]) {
 /// neighbours than a copy holds is refused before the read of each
 /// neighbour.
 fn ego(tx: &ReadTx<'_>, scopes: &Recall, entity: &str) -> Result<Option<Ego>, AletheiaDbError> {
-    let Some((id, _)) = lookup(tx, scopes.facts.as_str(), entity)? else {
+    let Some((id, _)) = lookup_read(tx, scopes.facts.as_str(), entity)? else {
         return Ok(None);
     };
     let mut groups = Groups::new();

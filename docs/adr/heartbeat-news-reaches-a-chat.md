@@ -39,7 +39,9 @@ apart by a flag, which the wake plan set when it armed a brief.
   timer, so one tick never writes twice.
 - **Once per report.** Each send keeps the report key in `memory.db`, as
   the brief does. The engine delivers at least once, so a retry finds the
-  key. The store opens for this also with memory off.
+  key. The store opens for this also with memory off. A retry of long news
+  that failed in its middle sends only the rest (ADR
+  `a-retry-sends-only-what-is-left`).
 - **An early stop is no news.** When a bound or a failure ends a tick, the
   engine reports "The agent stopped early". The brief sends that text, at
   most once a day. A heartbeat does not: with the provider down, it would

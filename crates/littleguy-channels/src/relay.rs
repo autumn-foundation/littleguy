@@ -5,7 +5,7 @@
 //! brings each message in through a hook of `lg serve`. [`RelayApi`] is the
 //! way out: each reply, notice and brief goes to zerg, and zerg posts it.
 //!
-//! lg sends the whole text. zerg splits it and escapes it for its service.
+//! zerg splits a text over the limit of its service and escapes it.
 
 use serde_json::{Value, json};
 
@@ -33,6 +33,7 @@ const fn style_name(style: ButtonStyle) -> &'static str {
     match style {
         ButtonStyle::Success => "success",
         ButtonStyle::Danger => "danger",
+        ButtonStyle::Secondary => "secondary",
     }
 }
 

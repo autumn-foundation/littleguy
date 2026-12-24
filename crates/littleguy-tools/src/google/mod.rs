@@ -178,8 +178,7 @@ fn gmail_id<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
 
 /// The bound `max` of `input`, from 1 to `most`, the maximum of the API.
 fn bound(input: &Value, most: u64) -> u64 {
-    input["max"]
-        .as_u64()
+    littleguy_core::tool_args::whole_u64(&input["max"])
         .unwrap_or(DEFAULT_RESULTS)
         .clamp(1, most)
 }

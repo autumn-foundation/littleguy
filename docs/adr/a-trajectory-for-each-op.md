@@ -93,7 +93,10 @@ the whole op:
   one row, the tokens and the cost are the sums of the rows.
   `final_metrics` sums the agent steps.
 - **The end of the op.** The answer and the engine stop go in the `extra`
-  of the trajectory and of the last agent step.
+  of the trajectory and of the last agent step. A failed op has neither:
+  the engine leaves the answer, the stop and the transcript of the op
+  before it in the state. So when the state after the run counts more
+  failures than the state before it, the reader takes nothing from it.
 - **The API for `lg run`:** `atif::export(db, agent, op, info)` and
   `atif::write(path, trajectory)`. `write` makes the folder, and writes
   pretty JSON through a scratch file and a rename. `Info` carries the

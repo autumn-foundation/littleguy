@@ -498,12 +498,8 @@ pub fn changed_since(stores: &SqliteStores, dir: &Path, merge: &MergeOf) -> Resu
     if merge.outside.is_some() {
         return outside::changed_here(dir, merge);
     }
-    let present: Vec<String> = crate::skills::load(dir)?
-        .skills
-        .into_iter()
-        .map(|skill| skill.name)
-        .collect();
-    let rivals = crate::skill_consolidate::rivals(stores, &present)?;
+    let kept = crate::skills::load(dir)?.skills;
+    let rivals = crate::skill_consolidate::rivals(stores, &kept)?;
     if !stands(&rivals, merge) {
         return Ok(Some(String::from(
             "a skill that this merge absorbs changed or is gone since the merge was \
@@ -642,7 +638,7 @@ pub fn waiting(stores: &SqliteStores) -> Result<Vec<(SkillDraft, MergeOf)>, Agen
         .collect())
 }
 
-/// The consolidation of the kept skills `kept` (name and category), marked
+/// The consolidation of the kept skills `kept`, marked
 /// with each merge state, and each waiting merge with its evidence.
 ///
 /// # Errors
@@ -650,12 +646,15 @@ pub fn waiting(stores: &SqliteStores) -> Result<Vec<(SkillDraft, MergeOf)>, Agen
 /// Returns an error when the store fails.
 pub fn standing(
     stores: &SqliteStores,
-    kept: &[(String, Option<String>)],
+    kept: &[crate::skills::Skill],
     config: SkillConsolidateConfig,
 ) -> Result<SkillConsolidation, AgentError> {
-    let present: Vec<String> = kept.iter().map(|(name, _)| name.clone()).collect();
-    let rivals = crate::skill_consolidate::rivals(stores, &present)?;
-    let mut consolidation = crate::skill_consolidate::consolidation(&rivals, kept, config);
+    let rivals = crate::skill_consolidate::rivals(stores, kept)?;
+    let categories: Vec<(String, Option<String>)> = kept
+        .iter()
+        .map(|skill| (skill.name.clone(), skill.category.clone()))
+        .collect();
+    let mut consolidation = crate::skill_consolidate::consolidation(&rivals, &categories, config);
     let waiting = waiting(stores)?;
     let sources: Vec<Vec<String>> = waiting
         .iter()

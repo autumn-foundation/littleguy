@@ -19,6 +19,7 @@ pub mod call_purpose;
 pub mod catalog;
 pub mod changes;
 pub mod clock;
+pub mod coach;
 pub mod code_text;
 pub mod colleague;
 pub mod compaction;

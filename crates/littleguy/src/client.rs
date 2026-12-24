@@ -429,6 +429,25 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::PromptCaseDraft { task, checks } => {
             (crate::client_prompts::render_draft(task, checks), true)
         }
+        Response::CoachQuotes { quotes } => (
+            if quotes.is_empty() {
+                String::from("no words of the text cover an item")
+            } else {
+                quotes
+                    .iter()
+                    .map(|found| format!("{}: \"{}\"", found.id, found.quote))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            true,
+        ),
+        Response::CoachTidy { edit, why } => (
+            edit.as_ref().map_or_else(
+                || format!("no edit: {}", why.as_deref().unwrap_or("no reason")),
+                |edit| format!("- {}\n+ {}", edit.replace, edit.with),
+            ),
+            true,
+        ),
         Response::PromptRunQueued { id } => (
             format!(
                 "prompt run {id} waits. It runs beside the assistant. \

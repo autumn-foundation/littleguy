@@ -320,6 +320,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
     },
+    /// Which words of `text` cover each item of the prompt coach. One model
+    /// call quotes, and code checks each quote. Only the owner may (ADR
+    /// `the-coach-checks-its-quotes`).
+    CoachQuotes {
+        /// The charter or the skill, as it stands in the form.
+        text: String,
+        /// The items, at most eight.
+        items: Vec<CoachItem>,
+    },
+    /// Fit `answer` into `text`. The model writes one edit, and code checks
+    /// its limits. Nothing is saved. Only the owner may.
+    CoachTidy {
+        /// The text, without the answer.
+        text: String,
+        /// The question.
+        ask: String,
+        /// The answer of the owner.
+        answer: String,
+    },
     /// Start a run of the prompt optimizer. Only the owner may.
     PromptOptimize {
         /// The key of the request. A second request with the same key gets
@@ -1033,6 +1052,34 @@ pub struct CaseTrials {
     pub with: Vec<TrialEntry>,
     /// The trials without it.
     pub without: Vec<TrialEntry>,
+}
+
+/// One item that the prompt coach looks for in a text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoachItem {
+    /// The name of the item, such as `sources`.
+    pub id: String,
+    /// The question that the item answers.
+    pub ask: String,
+}
+
+/// The words of a text that cover one item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoachQuote {
+    /// The item.
+    pub id: String,
+    /// The words. The text holds them, up to white space and the form of
+    /// quotation marks and dashes.
+    pub quote: String,
+}
+
+/// One edit that the coach offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoachEdit {
+    /// The passage, which the text holds exactly once.
+    pub replace: String,
+    /// The new words.
+    pub with: String,
 }
 
 /// One prompt case (ADR `a-prompt-edit-proves-itself`).
@@ -2729,6 +2776,21 @@ pub enum Response {
         /// The checks.
         checks: Vec<littleguy_core::skill_gate::Check>,
     },
+    /// The words that cover the items of the coach. An item that no words
+    /// cover is not in the list.
+    CoachQuotes {
+        /// The quotes, in the order of the items.
+        quotes: Vec<CoachQuote>,
+    },
+    /// The edit that fits an answer into the text, when one passed.
+    CoachTidy {
+        /// The edit, or `None` when no edit stayed inside the limits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edit: Option<CoachEdit>,
+        /// Why there is no edit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
     /// A prompt run waits. For a retry with a key, it names the first run.
     /// That run can be finished.
     PromptRunQueued {
@@ -3863,6 +3925,62 @@ mod tests {
             serde_json::to_string(&Request::OpenMutantBranch { id: 6 }).unwrap(),
             r#"{"kind":"open_mutant_branch","id":6}"#
         );
+    }
+
+    /// zerg writes these names on its side.
+    #[test]
+    fn the_coach_requests_and_answers_keep_their_wire() {
+        let quotes = Request::CoachQuotes {
+            text: String::from("Be kind."),
+            items: vec![CoachItem {
+                id: String::from("reader"),
+                ask: String::from("Who reads it?"),
+            }],
+        };
+        let tidy = Request::CoachTidy {
+            text: String::from("Be kind."),
+            ask: String::from("Who reads it?"),
+            answer: String::from("me"),
+        };
+        for (request, wire) in [
+            (
+                quotes,
+                r#"{"kind":"coach_quotes","text":"Be kind.","items":[{"id":"reader","ask":"Who reads it?"}]}"#,
+            ),
+            (
+                tidy,
+                r#"{"kind":"coach_tidy","text":"Be kind.","ask":"Who reads it?","answer":"me"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Request>(wire).unwrap(), request);
+        }
+        let found = Response::CoachQuotes {
+            quotes: vec![CoachQuote {
+                id: String::from("reader"),
+                quote: String::from("for me alone"),
+            }],
+        };
+        let edit = Response::CoachTidy {
+            edit: Some(CoachEdit {
+                replace: String::from("kind"),
+                with: String::from("kind to me"),
+            }),
+            why: None,
+        };
+        for (answer, wire) in [
+            (
+                found,
+                r#"{"kind":"coach_quotes","quotes":[{"id":"reader","quote":"for me alone"}]}"#,
+            ),
+            (
+                edit,
+                r#"{"kind":"coach_tidy","edit":{"replace":"kind","with":"kind to me"}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Response>(wire).unwrap(), answer);
+        }
     }
 
     #[test]

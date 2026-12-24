@@ -2410,6 +2410,8 @@ impl Daemon {
             | Request::MemoryNode { .. }
             | Request::Disk
             | Request::DiskSweep { .. }
+            | Request::CoachQuotes { .. }
+            | Request::CoachTidy { .. }
             | Request::Plans
             | Request::Conversations
             | Request::Conversation { .. }
@@ -6014,6 +6016,8 @@ pub mod one_shot;
 #[cfg(feature = "skills")]
 mod task_skills;
 pub use reads::Reads;
+#[cfg(feature = "coach")]
+mod coach;
 #[cfg(feature = "skills")]
 mod lessons;
 mod mutants;

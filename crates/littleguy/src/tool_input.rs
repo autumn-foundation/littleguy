@@ -6,6 +6,8 @@
 //! field and reported success.
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
+#[cfg(any(feature = "plans", feature = "patches"))]
+use littleguy_core::tool_args::whole;
 use serde_json::Value;
 
 fn refuse(message: impl Into<String>) -> AgentError {
@@ -18,14 +20,14 @@ fn refuse(message: impl Into<String>) -> AgentError {
 /// # Errors
 ///
 /// Returns a `Tool` error when the field is not null and not an integer
-/// that fits in an `i64`. A float such as `60.0` is not an integer.
+/// that fits in an `i64`. `60.0` is an integer, as JSON Schema says.
 #[cfg(any(feature = "plans", feature = "patches"))]
 pub fn optional_whole(input: &Value, name: &str) -> Result<Option<i64>, AgentError> {
     match &input[name] {
         Value::Null => Ok(None),
-        value => value.as_i64().map(Some).ok_or_else(|| {
+        value => whole(value).map(Some).ok_or_else(|| {
             refuse(format!(
-                "`{name}` must be an integer, such as 60 and not 60.0 or \"60\", or absent"
+                "`{name}` must be an integer, such as 60 and not \"60\", or absent"
             ))
         }),
     }
@@ -73,10 +75,12 @@ mod tests {
     #[cfg(any(feature = "plans", feature = "patches"))]
     #[test]
     fn an_integer_passes_and_null_is_absent() {
-        let input = json!({"a": 7, "b": null, "c": -2, "min": i64::MIN, "max": i64::MAX});
+        let input =
+            json!({"a": 7, "b": null, "c": -2, "f": 60.0, "min": i64::MIN, "max": i64::MAX});
         assert_eq!(optional_whole(&input, "a").unwrap(), Some(7));
         assert_eq!(optional_whole(&input, "b").unwrap(), None);
         assert_eq!(optional_whole(&input, "c").unwrap(), Some(-2));
+        assert_eq!(optional_whole(&input, "f").unwrap(), Some(60));
         assert_eq!(optional_whole(&input, "min").unwrap(), Some(i64::MIN));
         assert_eq!(optional_whole(&input, "max").unwrap(), Some(i64::MAX));
         assert_eq!(optional_whole(&input, "none").unwrap(), None);
@@ -85,8 +89,8 @@ mod tests {
     #[cfg(any(feature = "plans", feature = "patches"))]
     #[test]
     fn another_type_is_refused() {
-        let input = json!({"a": 1.5, "b": "60", "c": true, "d": [1], "e": u64::MAX, "f": 60.0});
-        for name in ["a", "b", "c", "d", "e", "f"] {
+        let input = json!({"a": 1.5, "b": "60", "c": true, "d": [1], "e": u64::MAX});
+        for name in ["a", "b", "c", "d", "e"] {
             let error = optional_whole(&input, name).unwrap_err();
             assert!(error.message().contains(&format!("`{name}`")), "{error}");
         }

@@ -435,6 +435,45 @@ pub(super) fn lookup(
     }
 }
 
+/// The entity that a read means by `name` in `scope` and its group, or
+/// `None`. The exact key goes first. With no such key, it is the entity
+/// whose key is `name` but for the accents (issue #471).
+///
+/// Outside text cannot take the place of a clean entity: an outside entity
+/// counts only when no clean one fits. When the entities that fit are not
+/// one group, the read does not guess, and gives `None`.
+///
+/// A write, such as a merge, uses [`lookup`]: a guess must not join two
+/// entities.
+#[cfg(any(feature = "explore", feature = "semantic-reasoning"))]
+pub(super) fn lookup_read(
+    tx: &impl Reads,
+    scope: &str,
+    name: &str,
+) -> Result<Option<(u64, Vec<u64>)>, AletheiaDbError> {
+    if let Some(found) = lookup(tx, scope, name)? {
+        return Ok(Some(found));
+    }
+    let Some(asked) = key(name).map(|key| littleguy_core::entity::unaccented(&key)) else {
+        return Ok(None);
+    };
+    let (outside, clean): (Vec<_>, Vec<_>) = find_all(tx, ENTITY, "scope", scope)?
+        .into_iter()
+        .filter(|node| {
+            text(node, "key").is_some_and(|key| littleguy_core::entity::unaccented(&key) == asked)
+        })
+        .partition(|node| flag(node, "outside"));
+    let fits = if clean.is_empty() { outside } else { clean };
+    let Some(first) = fits.first() else {
+        return Ok(None);
+    };
+    let members = group(tx, first.id)?;
+    Ok(fits
+        .iter()
+        .all(|node| members.contains(&node.id))
+        .then_some((first.id, members)))
+}
+
 /// A score from 0 to 1 in thousandths.
 #[expect(
     clippy::cast_possible_truncation,

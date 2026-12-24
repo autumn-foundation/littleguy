@@ -55,9 +55,8 @@ pub fn learned(transcript: &[ChatMessage]) -> Vec<Learned> {
 
 /// The page of a `web_fetch` call, when it read the first window.
 fn page(call: &str, arguments: &Value, result: &Value) -> Option<Learned> {
-    let first = arguments["offset"]
-        .as_u64()
-        .is_none_or(|offset| offset == 0);
+    let first =
+        littleguy_core::tool_args::whole_u64(&arguments["offset"]).is_none_or(|offset| offset == 0);
     let text = result["text"]
         .as_str()
         .filter(|text| !text.trim().is_empty())?;

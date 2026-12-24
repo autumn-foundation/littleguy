@@ -638,9 +638,6 @@ pub enum ConfigError {
     /// The disk section is not valid.
     #[error("the disk section is not valid: {0}")]
     Disk(String),
-    /// The reversibility section is not valid.
-    #[error("the reversibility section is not valid: {0}")]
-    Reversibility(String),
     /// The approvals section is not valid.
     #[error("the approvals section is not valid: {0}")]
     Approvals(String),
@@ -1697,7 +1694,8 @@ pub enum OutsidePolicy {
     #[default]
     Hold,
     /// The write goes into the block with an ` [outside]` tag. A replace or
-    /// a remove of an entry with no tag still waits for the owner.
+    /// a remove of an entry with no tag still waits for the owner. A fact of
+    /// the nightly pass goes in over the older fact of its key.
     Tag,
     /// The write goes into the block, as before the ADR.
     Off,
@@ -4989,10 +4987,7 @@ impl Config {
             scripts: scripts_section,
             jobs: jobs_section,
             disk: raw.disk.map(disk::disk).transpose()?,
-            reversibility: raw
-                .reversibility
-                .map(reversibility::reversibility)
-                .transpose()?,
+            reversibility: raw.reversibility.map(reversibility::reversibility),
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),

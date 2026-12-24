@@ -114,7 +114,7 @@ async fn an_op_in_shadow_counts_each_call_and_what_enforce_would_do() {
         .handle_request(UID, request("r-2", "note milk"))
         .await;
     let looped = daemon.handle_request(UID, Request::Reversibility).await;
-    let Response::Reversibility { mode, counters } = looped.clone() else {
+    let Response::Reversibility { mode, counters, .. } = looped.clone() else {
         panic!("the read gives no counters");
     };
     assert_eq!(mode, "shadow");
@@ -169,6 +169,7 @@ async fn off_and_no_section_keep_no_counters() {
             Response::Reversibility {
                 mode: String::from("off"),
                 counters: None,
+                demoted: Vec::new(),
             }
         );
     }

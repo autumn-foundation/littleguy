@@ -115,7 +115,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 36;
+pub const SCHEMA_VERSION: i64 = 37;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -671,7 +671,8 @@ CREATE TABLE IF NOT EXISTS fact_ends (
     ended_by    TEXT NOT NULL,
     at_ms       INTEGER NOT NULL,
     restored_ms INTEGER,
-    attempt     INTEGER
+    attempt     INTEGER,
+    displaced   TEXT
 );
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE UNIQUE INDEX IF NOT EXISTS approvals_notice ON approvals (notice);
@@ -1606,6 +1607,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 35 (ADR `lessons-prove-their-gain`): the null hypothesis
     // and the `_meta` fields of each arm of a lesson run, as JSON.
     ("skill_eval_runs", "trial_meta", "TEXT"),
+    // Version 37 (issue 331): the newer fact that a restore replaces, so
+    // it gets an end of its own after a crash too.
+    ("fact_ends", "displaced", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

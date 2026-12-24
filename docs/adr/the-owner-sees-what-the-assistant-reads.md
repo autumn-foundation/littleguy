@@ -30,6 +30,9 @@ assistant leans on, or which sites fail it every time.
   than one thin page in twenty gives `browser`, and the rest give
   `enough`. The advice line names the share and, for `browser`, up to
   three hosts that are mostly thin. The thin reasons follow, most first.
+- **One verdict.** The `fetches` view of `run_log` reads the same
+  fourteen days by default and carries the same verdict. So the assistant
+  and the page answer "do we need a browser?" alike (issue #550).
 - **It changes nothing.** The read adds no tool and turns no browser on.
   Step 2 of ADR 0063 stays a decision for Mark, now with a number in
   front of him.

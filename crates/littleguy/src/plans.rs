@@ -1015,17 +1015,36 @@ fn propose_merge(
         },
         now_ms(),
     )?;
-    let sources: Vec<&str> = merge_of
+    Ok(merge_answer(id, &merge_of))
+}
+
+/// What an accept of `merge` retires, for the assistant.
+#[cfg(feature = "skills")]
+fn retires(merge: &crate::skill_merge::MergeOf) -> String {
+    if merge.outside.is_none() {
+        return String::from("an accept retires the sources");
+    }
+    let here = merge.local();
+    if here.is_empty() {
+        return String::from(
+            "an accept retires no skill, since each source is a skill of another agent",
+        );
+    }
+    format!(
+        "an accept retires only `{}`, your own source. The skills of the other agents stay",
+        here.join("`, `")
+    )
+}
+
+/// The answer of `propose_skill` for the merge draft `id` of `merge`.
+#[cfg(feature = "skills")]
+fn merge_answer(id: i64, merge: &crate::skill_merge::MergeOf) -> Value {
+    let sources: Vec<&str> = merge
         .sources
         .iter()
         .map(|source| source.name.as_str())
         .collect();
-    Ok(merge_answer(id, &sources, cases.len()))
-}
-
-/// The answer of `propose_skill` for the merge draft `id`.
-#[cfg(feature = "skills")]
-fn merge_answer(id: i64, sources: &[&str], cases: usize) -> Value {
+    let cases = merge.case_sources.len();
     json!({
         "skill_draft": id,
         "merges": sources,
@@ -1033,7 +1052,8 @@ fn merge_answer(id: i64, sources: &[&str], cases: usize) -> Value {
             "the harness measures the merge on {cases} cases, the kept cases of its \
              sources first. No trial on a case of a source may fall more than the margin \
              below that source's own mean. The owner sees each source beside the merge; \
-             an accept retires the sources"
+             {}",
+            retires(merge)
         ),
     })
 }
@@ -1043,12 +1063,7 @@ fn merge_answer(id: i64, sources: &[&str], cases: usize) -> Value {
 #[cfg(feature = "skills")]
 fn stored_answer(stored: &littleguy_stores::skill_drafts::SkillDraft) -> Value {
     if let Some(merge) = crate::skill_merge::of(stored) {
-        let sources: Vec<&str> = merge
-            .sources
-            .iter()
-            .map(|source| source.name.as_str())
-            .collect();
-        return merge_answer(stored.id, &sources, merge.case_sources.len());
+        return merge_answer(stored.id, &merge);
     }
     if stored.variant_of.is_empty() {
         return json!({
@@ -1113,8 +1128,9 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          skills into one: give `merge` with every source and, for each heading of your \
          body, the sources whose sections it replaces. Keep what each source does and its \
          boundary. The merge is measured on the kept evals of its sources too, and no trial \
-         may fall below a source's own mean; an accept retires the sources. To use a script, \
-         put the line `<!-- lg:script <name> -->` in the body: littleguy writes the section \
+         may fall below a source's own mean; an accept retires the sources that are \
+         your own skills. To use a script, put the line `<!-- lg:script <name> -->` in \
+         the body: littleguy writes the section \
          of the script after it, with its arguments and exit codes, and keeps it current. \
          Never write inside that section. Give its `scope`: `invariant` for a rule that \
          holds for every task, `procedure` for the steps of a kind of task.",
@@ -1422,6 +1438,39 @@ mod tests {
             step,
             ..ToolContext::new(autumn_harvest_agent::RunId::new("run-1"), call.to_owned())
         }
+    }
+
+    /// Issue 545: an accept of a merge across agents retires only the
+    /// sources of this agent, and the answer says so.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_merge_answer_names_what_an_accept_retires() {
+        let source = |agent: &str, here: Option<&str>| crate::skill_merge::MergeSource {
+            name: format!("{agent}/mail"),
+            agent: Some(agent.to_owned()),
+            here: here.map(str::to_owned),
+            ..Default::default()
+        };
+        let status = |outside, sources| {
+            let merge = crate::skill_merge::MergeOf {
+                sources,
+                outside,
+                ..Default::default()
+            };
+            merge_answer(1, &merge)["status"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let local = status(None, vec![source("ana", None)]);
+        assert!(local.ends_with("an accept retires the sources"), "{local}");
+        let some = status(
+            Some(1),
+            vec![source("ana", Some("mail")), source("bo", None)],
+        );
+        assert!(some.contains("retires only `mail`"), "{some}");
+        let none = status(Some(1), vec![source("bo", None), source("cy", None)]);
+        assert!(none.contains("retires no skill"), "{none}");
     }
 
     /// Calls `plan` with action `add_idea` in `ctx`, and returns the id of

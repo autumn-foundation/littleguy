@@ -3377,6 +3377,10 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
         }],
         "over_cap": [{"category": "ci", "kept": 6}],
         "unrecorded": ["old-one"],
+        "asks": [
+            {"id": 1, "digest": "a1", "sources": ["ana/mail", "bo/post"]},
+            {"id": 2, "digest": "a2", "sources": ["ana/log", "bo/logs"], "draft": 12}
+        ],
         "merges": [{
             "draft": 9, "name": "mend-ci-all", "evals": "no_gain",
             "trigger": "CI is red", "boundary": "not for flaky tests",
@@ -3395,6 +3399,14 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
     assert!(page.contains("mend-ci (draft)"), "{page}");
     assert!(page.contains("merge due"));
     assert!(page.contains("/skills/keep-merge-apart/d1"), "{page}");
+    assert!(page.contains("ana/mail, bo/post"), "{page}");
+    assert!(page.contains("/skills/keep-merge-apart/a1"), "{page}");
+    assert!(page.contains("ana/log, bo/logs"));
+    assert!(
+        !page.contains("/skills/keep-merge-apart/a2"),
+        "a draft answers it"
+    );
+    assert!(page.contains("id=12"), "{page}");
     assert!(page.contains("Merges that wait"));
     assert!(
         page.contains(r#"<tr class="regressed"><td>fix-ci</td>"#),

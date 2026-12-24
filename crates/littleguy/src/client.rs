@@ -709,6 +709,17 @@ fn render_consolidation(found: &crate::protocol::SkillConsolidation) -> String {
             let _ = writeln!(out, "  {} ~ {}: {}", link.a, link.b, link.score);
         }
     }
+    for ask in &found.asks {
+        let state = ask
+            .draft
+            .map_or_else(|| String::from("no draft"), |id| format!("draft {id}"));
+        let _ = writeln!(
+            out,
+            "ask {} across agents ({state}): {}",
+            ask.id,
+            ask.sources.join(", ")
+        );
+    }
     for merge in &found.merges {
         let _ = writeln!(
             out,
@@ -2020,6 +2031,26 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
+
+    /// Issue 545: the owner reads each open ask for a merge across agents.
+    #[test]
+    fn the_consolidation_lists_each_open_ask() {
+        let ask = |id, draft| crate::protocol::OpenMergeAsk {
+            id,
+            digest: String::from("d"),
+            sources: vec![String::from("ana/mail"), String::from("bo/post")],
+            draft,
+        };
+        let text = render_consolidation(&crate::protocol::SkillConsolidation {
+            asks: vec![ask(1, None), ask(2, Some(9))],
+            ..Default::default()
+        });
+        assert!(
+            text.contains("ask 1 across agents (no draft): ana/mail, bo/post"),
+            "{text}"
+        );
+        assert!(text.contains("ask 2 across agents (draft 9)"), "{text}");
+    }
 
     /// autumn-harvest issue #3163: a failed skill sync leads the listing.
     #[test]

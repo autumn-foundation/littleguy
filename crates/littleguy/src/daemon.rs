@@ -13676,6 +13676,7 @@ mod tests {
     #[cfg(feature = "patches")]
     mod patches;
     mod private_files;
+    mod prompt_lint;
     #[cfg(feature = "camel")]
     mod replies;
     mod reruns;

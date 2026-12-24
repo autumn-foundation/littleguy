@@ -1,0 +1,6 @@
+{
+  "segments": [
+    {"origin": "clock", "role": "system", "stability": "volatile", "trust": "owner", "kind": "other", "text": "It is 16:18."},
+    {"origin": "charter", "role": "system", "stability": "static", "trust": "owner", "kind": "charter", "text": "You are a helper."}
+  ]
+}

@@ -197,6 +197,12 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `testing` | no | The MCP test server that the tests of this crate and of the daemon run against. | `axum`, `rmcp`, `rustls`, `tracing`, `webpki-roots`, `rmcp/server`, `rmcp/transport-io`, `rmcp/transport-streamable-http-server` |
 | `web` | yes | `web_fetch` and `web_search`. | `reqwest`, `rustls`, `tracing`, `url`, `webpki-roots` |
 
+### `littleguy-lint`
+
+| Feature | Default | What it builds | Crates it adds |
+|---|---|---|---|
+| `cli` | yes | The `lg-lint` binary: `check` reads prompt files and captured requests, and `compare` finds what changes between two renders of one prompt (ADR `lg-lint`). A host that calls the library needs none of it. | `anyhow`, `clap` |
+
 <!-- features:end -->
 
 ## The build matrix

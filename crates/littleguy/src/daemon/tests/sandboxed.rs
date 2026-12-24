@@ -2328,7 +2328,7 @@ async fn the_host_backend_runs_native_commands_until_outside_text_arrives() {
     let waiting = daemon
         .handle_request(UID, request("host-3", "run touch approved.txt"))
         .await;
-    let Response::Waiting { approval } = waiting else {
+    let Response::Waiting { approval, .. } = waiting else {
         panic!("expected approval, got {waiting:?}");
     };
     let output = work.path().join("approved.txt");

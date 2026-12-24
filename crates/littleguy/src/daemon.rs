@@ -7914,7 +7914,7 @@ mod tests {
                 outside_source("bo", "mail-out", false),
             ],
         };
-        let answer = daemon.handle_request(UID, ask).await;
+        let answer = daemon.handle_request(UID, ask.clone()).await;
         assert!(matches!(answer, Response::Skills { .. }), "the ask is kept");
         let refused = daemon
             .handle_request(
@@ -7981,6 +7981,10 @@ mod tests {
             stores.outside_merge(1).unwrap().unwrap().state,
             littleguy_stores::outside_merges::ACCEPTED
         );
+        // Issue 544: zerg sends the ask again after a lost answer.
+        let answer = daemon.handle_request(UID, ask).await;
+        assert!(matches!(answer, Response::Skills { .. }), "a retry is fine");
+        assert_eq!(stores.open_outside_merges().unwrap(), [], "no second ask");
     }
 
     #[cfg(feature = "skills")]

@@ -6,6 +6,7 @@ use littleguy_stores::skill_drafts::{DraftEvals, DraftShape};
 use super::{Ask, asks, decline, digest, due, label, plan, refusal, take};
 use crate::protocol::OutsideSource;
 use crate::skill_merge::{MergeAsk, MergeContext, MergeSection};
+use crate::skills::Skill;
 
 fn record(trigger: &str) -> Record {
     Record {
@@ -47,6 +48,25 @@ fn pair() -> Vec<OutsideSource> {
 
 fn present() -> Vec<String> {
     vec![String::from("fix-ci"), String::from("deploy")]
+}
+
+/// The kept skills of [`present`].
+fn kept() -> Vec<Skill> {
+    present()
+        .iter()
+        .map(|name| skill(name, "Do it.", "1. Do it."))
+        .collect()
+}
+
+fn skill(name: &str, description: &str, body: &str) -> Skill {
+    Skill {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        body: body.to_owned(),
+        author: None,
+        category: None,
+        path: std::path::PathBuf::new(),
+    }
 }
 
 #[test]
@@ -254,13 +274,11 @@ fn draft_of(stores: &SqliteStores, id: i64, name: &str) -> i64 {
 #[test]
 fn an_ask_is_due_until_a_draft_answers_it_and_a_decline_closes_it() {
     let stores = SqliteStores::open_in_memory().unwrap();
-    let off = take(&stores, &present(), false, "k", &pair()).unwrap();
+    let off = take(&stores, &kept(), false, "k", &pair()).unwrap();
     assert!(off.unwrap_err().contains("consolidation off"));
-    let id = take(&stores, &present(), true, "k", &pair())
-        .unwrap()
-        .unwrap();
+    let id = take(&stores, &kept(), true, "k", &pair()).unwrap().unwrap();
     assert_eq!(
-        take(&stores, &present(), true, "k", &pair()).unwrap(),
+        take(&stores, &kept(), true, "k", &pair()).unwrap(),
         Ok(id),
         "a retry keeps one ask"
     );
@@ -287,9 +305,7 @@ fn an_ask_is_due_until_a_draft_answers_it_and_a_decline_closes_it() {
 #[test]
 fn a_keep_apart_closes_an_ask_that_no_draft_answers() {
     let stores = SqliteStores::open_in_memory().unwrap();
-    let id = take(&stores, &present(), true, "k", &pair())
-        .unwrap()
-        .unwrap();
+    let id = take(&stores, &kept(), true, "k", &pair()).unwrap().unwrap();
     assert!(!decline(&stores, "other").unwrap());
     assert!(decline(&stores, &digest(&pair())).unwrap());
     let state = stores.outside_merge(id).unwrap().unwrap().state;
@@ -307,7 +323,7 @@ fn an_accept_retires_only_the_source_here_and_closes_the_ask() {
     // The ask carries the text of the source here as it stands.
     sources[0].description = String::from("Do it.");
     sources[0].body = String::from("1. Do it.");
-    let id = take(&stores, &present(), true, "k", &sources)
+    let id = take(&stores, &kept(), true, "k", &sources)
         .unwrap()
         .unwrap();
     let draft = draft_of(&stores, id, "ci");
@@ -348,9 +364,7 @@ fn an_accept_retires_only_the_source_here_and_closes_the_ask() {
 #[test]
 fn a_decline_of_a_merge_that_showed_no_gain_closes_its_ask() {
     let stores = SqliteStores::open_in_memory().unwrap();
-    let id = take(&stores, &present(), true, "k", &pair())
-        .unwrap()
-        .unwrap();
+    let id = take(&stores, &kept(), true, "k", &pair()).unwrap().unwrap();
     let draft = draft_of(&stores, id, "ci");
     let run = stores.next_eval_run().unwrap().unwrap();
     assert!(stores.start_eval_run(run.id, 5, 100).unwrap());
@@ -376,8 +390,62 @@ fn a_decline_of_a_merge_that_showed_no_gain_closes_its_ask() {
     );
     crate::skill_merge::note_decline(&stores, &found).unwrap();
     assert_eq!(asks(&stores).unwrap(), [], "the decline closes the ask");
-    let again = take(&stores, &present(), true, "k", &pair())
-        .unwrap()
-        .unwrap();
+    let again = take(&stores, &kept(), true, "k", &pair()).unwrap().unwrap();
     assert_ne!(again, id, "the owner may ask for the merge again");
+}
+
+/// Takes the ask `k` of [`pair`], and accepts its merge as `name`.
+fn accepted(stores: &SqliteStores, name: &str) -> i64 {
+    let id = take(stores, &kept(), true, "k", &pair()).unwrap().unwrap();
+    let draft = draft_of(stores, id, name);
+    assert!(stores.accept_skill_draft(draft, 4).unwrap());
+    let state = littleguy_stores::outside_merges::ACCEPTED;
+    assert!(stores.close_outside_merge(id, state).unwrap());
+    id
+}
+
+/// Issue 544: a retry after the accept opened the merge again.
+#[test]
+fn a_retry_after_the_accept_keeps_the_accepted_ask() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = accepted(&stores, "ci");
+    // The accept retired `fix-ci`, the source here.
+    for merged in [
+        skill("ci", "Fix CI.", BODY),
+        skill("ci", "Fix CI.", "Revised."),
+    ] {
+        let now = [merged, skill("deploy", "Do it.", "1. Do it.")];
+        assert_eq!(take(&stores, &now, true, "k", &pair()).unwrap(), Ok(id));
+        assert_eq!(
+            take(&stores, &now, true, "k2", &pair()).unwrap(),
+            Ok(id),
+            "the same sources under a new key"
+        );
+    }
+    assert_eq!(asks(&stores).unwrap(), []);
+}
+
+#[test]
+fn a_retry_keeps_the_accepted_ask_of_a_merge_named_after_a_source() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = accepted(&stores, "fix-ci");
+    let now = [skill("fix-ci", "Fix CI.", BODY)];
+    assert_eq!(take(&stores, &now, true, "k", &pair()).unwrap(), Ok(id));
+    assert_eq!(asks(&stores).unwrap(), []);
+    // The owner writes the source back over the merged skill.
+    let source = &pair()[0];
+    let back = [skill("fix-ci", &source.description, &source.body)];
+    let again = take(&stores, &back, true, "k", &pair()).unwrap().unwrap();
+    assert_ne!(again, id, "the merge is undone");
+    assert_eq!(asks(&stores).unwrap().len(), 1);
+}
+
+#[test]
+fn the_owner_asks_again_after_the_merged_skill_is_gone() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = accepted(&stores, "ci");
+    let refused = take(&stores, &[], true, "k", &pair()).unwrap();
+    assert!(refused.unwrap_err().contains("not a kept skill"));
+    let again = take(&stores, &kept(), true, "k", &pair()).unwrap().unwrap();
+    assert_ne!(again, id);
 }

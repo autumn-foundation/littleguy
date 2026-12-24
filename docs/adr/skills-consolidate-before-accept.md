@@ -315,6 +315,11 @@ Step 4 stores `validated_on` on the kept evals:
 - lg keeps the ask in `outside_merges` (schema 35). A retry with the same
   key, or an open ask of the same digest, keeps one ask. Closed asks keep
   the newest 20.
+- An accepted ask stands for a later ask of its key or digest while its
+  merge is in place, since no draft could answer a second ask. The merge
+  is in place while the merged skill is kept. It is undone once the owner
+  retires that skill, or writes back the source text that had its name.
+  A declined or undone ask frees its key, so the owner may ask again.
 - `list_plans` lists each open ask that no draft answers in
   `merges_due`, with the text of each source, since `load_skill` reads
   only this agent's folder. The assistant answers with `propose_skill`

@@ -21,6 +21,8 @@ use littleguy_stores::SqliteStores;
 
 use super::{MergeAsk, MergeContext, MergeOf, MergeSource, cases_of, check_sections};
 use crate::protocol::OutsideSource;
+use crate::skill_evals::text_digest;
+use crate::skills::Skill;
 
 /// The fewest sources of an ask.
 pub const MIN_SOURCES: usize = 2;
@@ -123,7 +125,7 @@ fn source_refusal(source: &OutsideSource, present: &[String]) -> Option<String> 
         ));
     }
     let name = label(source);
-    if let Err(reason) = crate::skills::check(&crate::skills::Skill {
+    if let Err(reason) = crate::skills::check(&Skill {
         name: source.name.clone(),
         description: source.description.clone(),
         body: source.body.clone(),
@@ -166,16 +168,52 @@ fn source_refusal(source: &OutsideSource, present: &[String]) -> Option<String> 
     None
 }
 
+/// Whether the merge of the accepted ask `id` is still in place among the
+/// skills `kept`. It is while the merged skill is kept, also after a
+/// revision. It is not once that skill is gone, or once a source that gave
+/// it its name is back with the text of the ask.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+fn in_place(stores: &SqliteStores, kept: &[Skill], id: i64) -> Result<bool, AgentError> {
+    let accepted = stores
+        .accepted_skill_merges()?
+        .into_iter()
+        .find_map(|draft| {
+            super::of(&draft)
+                .filter(|merge| merge.outside == Some(id))
+                .map(|merge| (draft, merge))
+        });
+    let Some((draft, merge)) = accepted else {
+        return Ok(false);
+    };
+    let Some(skill) = kept.iter().find(|skill| skill.name == draft.name) else {
+        return Ok(false);
+    };
+    let now = text_digest(&skill.description, &skill.body);
+    let source_is_back = merge
+        .sources
+        .iter()
+        .any(|source| source.here.as_ref() == Some(&skill.name) && source.text == now);
+    // A merge may keep the text of that source as it was.
+    Ok(!source_is_back || now == text_digest(&draft.description, &draft.body))
+}
+
 /// Keeps the ask `key` with `sources` and returns its number, or the
-/// reason it is refused. `present` are the kept skills of this agent, and
+/// reason it is refused. `kept` are the kept skills of this agent, and
 /// `on` whether the owner turned the consolidation on.
+///
+/// A retry of an ask whose merge the owner accepted returns that ask while
+/// the merge is in place. That check comes first, since the accept retired
+/// the sources here that a new ask must name.
 ///
 /// # Errors
 ///
 /// Returns an error when the store fails.
 pub fn take(
     stores: &SqliteStores,
-    present: &[String],
+    kept: &[Skill],
     on: bool,
     key: &str,
     sources: &[OutsideSource],
@@ -185,7 +223,15 @@ pub fn take(
             "the owner turned the consolidation off on this agent",
         )));
     }
-    if let Some(reason) = refusal(key, sources, present) {
+    let digest = digest(sources);
+    let accepted = stores.accepted_outside_merge(key, &digest)?;
+    if let Some(ask) = &accepted
+        && in_place(stores, kept, ask.id)?
+    {
+        return Ok(Ok(ask.id));
+    }
+    let present: Vec<String> = kept.iter().map(|skill| skill.name.clone()).collect();
+    if let Some(reason) = refusal(key, sources, &present) {
         return Ok(Err(reason));
     }
     let encoded = serde_json::to_string(sources).map_err(|error| {
@@ -194,7 +240,8 @@ pub fn take(
     let id = stores.add_outside_merge(
         key,
         &encoded,
-        &digest(sources),
+        &digest,
+        accepted.map(|ask| ask.id),
         jiff::Timestamp::now().as_millisecond(),
     )?;
     tracing::info!(
@@ -327,7 +374,7 @@ pub fn plan(
                 trigger: source.record.trigger.clone(),
                 boundary: source.record.boundary.clone(),
                 text: if source.here {
-                    crate::skill_evals::text_digest(&source.description, &source.body)
+                    text_digest(&source.description, &source.body)
                 } else {
                     String::new()
                 },
@@ -359,7 +406,7 @@ pub fn changed_here(dir: &std::path::Path, merge: &MergeOf) -> anyhow::Result<Op
                  merge was drafted. Decline it, and ask for a new merge"
             )));
         };
-        let now = crate::skill_evals::text_digest(&skill.description, &skill.body);
+        let now = text_digest(&skill.description, &skill.body);
         if !source.text.is_empty() && source.text != now {
             return Ok(Some(format!(
                 "`{name}` changed since the merge was asked for. Decline it, and ask for \

@@ -603,8 +603,9 @@ pub enum Request {
     /// skill of this agent (ADR `skills-consolidate-before-accept`). zerg
     /// sends the source texts, records and kept cases. `list_plans` lists
     /// the ask in `merges_due`, and the merged draft waits for the owner
-    /// like any merge. A retry with the same `key` keeps one ask. It
-    /// answers with the skills listing. Only the owner may.
+    /// like any merge. A retry with the same `key` keeps one ask, also
+    /// after the owner accepted its merge. It answers with the skills
+    /// listing. Only the owner may.
     ProposeMerge {
         /// The key of the call, such as the digest of the cluster in zerg.
         key: String,

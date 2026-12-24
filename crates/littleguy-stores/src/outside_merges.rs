@@ -7,7 +7,7 @@
 //! `merges_due`, and the assistant writes the merged draft with
 //! `propose_skill`. A decline of that draft closes the ask, so it is not
 //! asked of the assistant again. A retry of the owner call with the same
-//! key keeps one ask.
+//! key keeps one ask, also after the owner accepted its merge.
 
 use autumn_harvest_agent::AgentError;
 use rusqlite::{OptionalExtension, params};
@@ -56,11 +56,32 @@ fn merge_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutsideMerge> {
 
 const COLUMNS: &str = "id, key, sources, digest, state, created_ms";
 
+/// The newest accepted ask of `key` or `digest`.
+fn accepted_of(
+    conn: &rusqlite::Connection,
+    key: &str,
+    digest: &str,
+) -> rusqlite::Result<Option<OutsideMerge>> {
+    conn.query_row(
+        &format!(
+            "SELECT {COLUMNS} FROM outside_merges WHERE (key = ?1 OR digest = ?2) \
+             AND state = 'accepted' ORDER BY id DESC LIMIT 1"
+        ),
+        params![key, digest],
+        merge_of,
+    )
+    .optional()
+}
+
 impl SqliteStores {
     /// Keeps the ask of the owner call `key` and returns its number. A
     /// retry of the call returns the open ask that the first one kept. An
-    /// open ask of the same `digest` stands for this one too. A closed ask
-    /// frees its key, so the owner may ask again after a decline.
+    /// open ask of the same `digest` stands for this one too.
+    ///
+    /// An accepted ask of the key or the digest also stands, since its merge
+    /// is done and no draft could answer a second ask. `undone` names an
+    /// accepted ask whose merge the owner took back, which stands no more.
+    /// A declined or undone ask frees its key, so the owner may ask again.
     ///
     /// # Errors
     ///
@@ -70,6 +91,7 @@ impl SqliteStores {
         key: &str,
         sources: &str,
         digest: &str,
+        undone: Option<i64>,
         now_ms: i64,
     ) -> Result<i64, AgentError> {
         self.write(|tx| {
@@ -82,6 +104,10 @@ impl SqliteStores {
                 )
                 .optional()?;
             if let Some(id) = found {
+                return Ok(id);
+            }
+            let accepted = accepted_of(tx, key, digest)?.map(|ask| ask.id);
+            if let Some(id) = accepted.filter(|id| undone != Some(*id)) {
                 return Ok(id);
             }
             tx.execute(
@@ -103,6 +129,20 @@ impl SqliteStores {
             )?;
             Ok(id)
         })
+    }
+
+    /// The newest accepted ask of the owner call `key` or of the same
+    /// `digest`, if the store keeps one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn accepted_outside_merge(
+        &self,
+        key: &str,
+        digest: &str,
+    ) -> Result<Option<OutsideMerge>, AgentError> {
+        self.read(|conn| Ok(accepted_of(conn, key, digest)?))
     }
 
     /// The ask `id`, if the store keeps it.

@@ -582,16 +582,15 @@ impl ReadOnlyRuns {
         }
     }
 
-    /// Notes in `watched` whether a person watches the run of each call.
+    /// Notes in `watched` whether a person watches the run of each call, and
+    /// gives that run its goal in `goals`.
     #[must_use]
-    pub fn noting(mut self, watched: Arc<crate::ticks::Watched>) -> Self {
+    pub fn noting(
+        mut self,
+        watched: Arc<crate::ticks::Watched>,
+        goals: Arc<crate::purpose::Goals>,
+    ) -> Self {
         self.watched = watched;
-        self
-    }
-
-    /// Gives the run of each call its goal in `goals`.
-    #[must_use]
-    pub fn with_goals(mut self, goals: Arc<crate::purpose::Goals>) -> Self {
         self.goals = goals;
         self
     }
@@ -926,7 +925,7 @@ mod tests {
         runs.hold("life:s2");
         let watched = Arc::new(crate::ticks::Watched::default());
         let policy = ReadOnlyRuns::new(Arc::new(autumn_harvest_agent::AllowAll), runs)
-            .noting(Arc::clone(&watched));
+            .noting(Arc::clone(&watched), Arc::default());
         let read = tool("read", ToolEffect::ReadOnly, &[]);
         for (run, unattended, is_watched) in [
             ("life:s0", false, true),

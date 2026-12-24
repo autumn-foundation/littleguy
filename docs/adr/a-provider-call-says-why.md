@@ -64,7 +64,7 @@ characters become one space. A long text ends after a whole word with `…`.
 
 **The goal outlives a restart.** The record of a waiting call keeps the goal
 of its run. After a restart, the approved call still says it. The memory
-store has schema version 39 for the new column.
+store has schema version 40 for the new column.
 
 **`[san_mateo] require_purpose` is off by default.** It sets the switch of
 the grant that lg mints. A change mints a new grant at the next start. With
@@ -79,6 +79,6 @@ the grant that lg mints. A change mints a new grant at the next start. With
   model claims, not a fact.
 - A camel step takes no grant yet (san-mateo#129), so it says no purpose. A
   remote that requires one refuses the camel steps.
-- An older lg does not open a memory store of version 39.
+- An older lg does not open a memory store of version 40.
 - zerg finds the new key in the config schema:
   `RawSanMateo.require_purpose`.

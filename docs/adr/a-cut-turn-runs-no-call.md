@@ -49,6 +49,14 @@ about the cause, and the model sent the same call again.
   the runtimes, says that a cut turn is the usual cause, and tells the
   model not to send the call again: send a shorter program, or write a
   long one to a file in parts.
+- **An empty turn goes back with a note** (issue #462). A turn cut inside
+  its only call holds nothing after the call goes. The Messages API
+  refuses an empty message, so each later message of the conversation
+  failed. The Claude adapter and the OpenAI-compatible adapter now send a
+  short text in its place, and leave out a blank text block. The note
+  keeps the user and assistant turns in order, and tells the model why
+  its answer is missing. The stored transcript does not change, so a
+  conversation that already failed works again.
 - **An empty code call asks nobody.** Amended 2026-12-24 (issue #463). On
   the process and Firecracker backends, an empty `run_code` or `start_job`
   call raised an approval card that could never run. A call with a
@@ -60,7 +68,7 @@ about the cause, and the model sent the same call again.
   see its text. Both adapters now drop every call of a cut turn that has
   text. A Claude turn also ends at its last text, because the API takes no
   turn that ends in a thinking block. A cut turn with no text keeps its
-  whole calls, so it never becomes an empty turn.
+  whole calls, so this rule never empties a turn.
 
 ## Consequences
 

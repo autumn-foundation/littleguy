@@ -12,9 +12,10 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
 use littleguy_core::lately::{DEFAULT_HOURS, MAX_HOURS, Tally, Tick, ago};
+use littleguy_core::plural::counted;
 use serde::Deserialize;
 
-use super::{Answer, Request, ask, bar, note, page, signed, unread, when};
+use super::{Answer, Request, ask, bar, note, page, signed, unread, when, window};
 
 /// The windows that the page offers, in hours.
 const WINDOWS: [u32; 4] = [6, DEFAULT_HOURS, 48, MAX_HOURS];
@@ -23,6 +24,7 @@ const WINDOWS: [u32; 4] = [6, DEFAULT_HOURS, 48, MAX_HOURS];
 #[derive(Debug, Deserialize)]
 pub(super) struct Window {
     /// The window in hours.
+    #[serde(default, deserialize_with = "window::or_default")]
     hours: Option<u32>,
 }
 
@@ -71,7 +73,7 @@ fn lately_body(
                 div {
                     h1 { "Lately" }
                     p {
-                        "What littleguy did on its own in the last " (hours) " hours, "
+                        "What littleguy did on its own in the last " (counted(hours.into(), "hour")) ", "
                         "the newest first. A tick with no model call cost nothing."
                     }
                 }

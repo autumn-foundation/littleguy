@@ -457,8 +457,7 @@ fn cut(text: &str, max: usize) -> String {
 fn number(input: &Value, key: &str) -> Result<Option<u32>, AgentError> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_u64()
+        Some(value) => littleguy_core::tool_args::whole_u64(value)
             .filter(|n| *n >= 1)
             .and_then(|n| u32::try_from(n).ok())
             .map(Some)

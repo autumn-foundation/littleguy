@@ -34,6 +34,9 @@ const APP_LINK: &str = "app_link";
 /// The key that makes the grant of lg refuse a call with no purpose.
 const REQUIRE_PURPOSE: &str = "require_purpose";
 
+/// The key of the token variable in the remote table.
+const TOKEN_ENV: &str = "token_env";
+
 /// The older name of `token_env` in the remote table.
 const BEARER_ENV: &str = "bearer_env";
 
@@ -57,7 +60,9 @@ schema_only! {
         remote: Option<RawRemote>,
         /// The loopback address of the connect pages and the OAuth callback.
         bind: Option<String>,
-        /// A `providers.yaml` whose providers join the built-in catalog.
+        /// A `providers.yaml` whose providers join the built-in catalog. `~`
+        /// is the home folder. A relative path starts at the folder of the
+        /// config.
         catalog: Option<String>,
         /// Makes the grant that lg mints refuse a call that says no goal
         /// and no intent. lg says both on each tool call. Not allowed with
@@ -167,9 +172,20 @@ impl<'de> Deserialize<'de> for SanMateoTable {
                 ));
             }
         };
-        let bearer = table
-            .get("remote")
-            .is_some_and(|remote| remote.get(BEARER_ENV).is_some());
+        let names = |key: &str| {
+            table
+                .get("remote")
+                .is_some_and(|remote| remote.get(key).is_some())
+        };
+        let bearer = names(BEARER_ENV);
+        // The shared table reads both keys as one field, so its error
+        // names `token_env` twice and never `bearer_env`.
+        if bearer && names(TOKEN_ENV) {
+            return Err(D::Error::custom(
+                "san_mateo.remote has both token_env and bearer_env: keep token_env for a \
+                 grant token, or bearer_env for the token of a proxy",
+            ));
+        }
         let settings = table.try_into().map_err(D::Error::custom)?;
         Ok(Self {
             settings,
@@ -247,6 +263,8 @@ pub struct SanMateoConfig {
     /// trailing slash.
     pub app_links: BTreeMap<String, String>,
     /// A provider catalog whose providers join the built-in ones.
+    /// [`super::Config::expand_folders`] expands `~` and joins a relative path
+    /// to the config folder.
     pub catalog: Option<PathBuf>,
     /// Whether the grant that lg mints refuses a call with no purpose (ADR
     /// `a-provider-call-says-why`).

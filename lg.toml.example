@@ -81,6 +81,8 @@ window = 80
 # provider = "openrouter"             # offline, claude, openai, openrouter or chatgpt-plan; --model
 # name = "vendor/model"               # --model-name
 # reasoning = "low"                   # none, minimal, low, medium or high; openai and openrouter only
+# tick_name = "vendor/small-model"    # heartbeat ticks, reflections and memory passes; --tick-model-name
+# tick_reasoning = "low"              # the effort of tick_name, which does not take reasoning; --tick-reasoning
 # council_name = "vendor/small-model" # the model of [council]; --council-model-name
 # reviewer_name = "vendor/judge"      # the model of approve = "auto"; --reviewer-model-name
 

@@ -48,8 +48,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Connect, AgentError> 
         .collect::<Result<Vec<_>, _>>()?;
     let limit = match &input["limit"] {
         Value::Null => DEFAULT_LIMIT,
-        value => value
-            .as_u64()
+        value => littleguy_core::tool_args::whole_u64(value)
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n > 0)
             .ok_or_else(|| refuse("`limit` must be a whole number from 1"))?,

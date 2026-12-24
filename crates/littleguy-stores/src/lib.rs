@@ -117,7 +117,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 39;
+pub const SCHEMA_VERSION: i64 = 40;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -469,7 +469,8 @@ CREATE TABLE IF NOT EXISTS note_priors (
     name     TEXT NOT NULL,
     text     TEXT,
     until_ms INTEGER NOT NULL,
-    undone   INTEGER
+    undone   INTEGER,
+    before   INTEGER
 );
 CREATE TABLE IF NOT EXISTS patches (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1642,7 +1643,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 37 (issue 331): the newer fact that a restore replaces, so
     // it gets an end of its own after a crash too.
     ("fact_ends", "displaced", "TEXT"),
-    // Version 39 (ADR `a-provider-call-says-why`): the goal of the run
+    // Version 39 (ADR `the-owner-undoes-a-step`): the version before each
+    // guarded write, so an undo of two writes of one note reaches both.
+    ("note_priors", "before", "INTEGER"),
+    // Version 40 (ADR `a-provider-call-says-why`): the goal of the run
     // that waits, so its approved call still says it after a restart.
     ("approvals", "goal", "TEXT"),
 ];

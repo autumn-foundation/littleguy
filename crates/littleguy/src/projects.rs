@@ -29,6 +29,7 @@ pub mod sprite;
 #[cfg(feature = "project-sprite")]
 pub mod zerg;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -449,6 +450,72 @@ async fn tree_holds_secret(
         }
     }
     Ok(false)
+}
+
+/// The empty tree of git. A commit with no parent changes it.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The first commit past `fork`, up to `head`, that holds the value of a
+/// house key in its message, in a file name or in a file. `checked` are
+/// the changes that [`tree_holds_secret`] already passed.
+///
+/// A push sends each of these commits, so a key that a later commit
+/// removes still reaches the remote (issue #453). The scan also reads the
+/// commits that a tracking ref holds. Such a ref can outlive its branch,
+/// and then the push would publish the key again.
+async fn commit_with_secret(
+    projects: &Projects,
+    git: &Git,
+    fork: &str,
+    head: &str,
+    checked: &[Change],
+) -> Result<Option<String>, AgentError> {
+    let range = format!("{fork}..{head}");
+    let commits = git
+        .bytes(&["rev-list", "--reverse", "--topo-order", "--parents", &range])
+        .await
+        .map_err(refuse)?;
+    let commits = String::from_utf8_lossy(&commits);
+    let mut read: HashSet<String> = checked.iter().filter_map(|c| c.blob.clone()).collect();
+    for line in commits.lines() {
+        let mut ids = line.split(' ');
+        let Some(commit) = ids.next() else { continue };
+        // The raw commit holds the message and the names of the people.
+        let raw = git
+            .bytes(&["cat-file", "commit", commit])
+            .await
+            .map_err(refuse)?;
+        if projects.bytes_hold_secret(&raw) {
+            return Ok(Some(commit.to_owned()));
+        }
+        let mut changes = tree_changes(git, ids.next().unwrap_or(EMPTY_TREE), commit).await?;
+        // A file that a merge takes from one parent is not new. That
+        // parent is in this range too, or the remote has it.
+        for parent in ids {
+            let other: HashSet<Vec<u8>> = tree_changes(git, parent, commit)
+                .await?
+                .into_iter()
+                .map(|change| change.path)
+                .collect();
+            changes.retain(|change| other.contains(&change.path));
+        }
+        // A submodule entry names a commit of another repository, so it
+        // has no blob here. Its name still counts.
+        for change in &mut changes {
+            if change.submodule
+                || change
+                    .blob
+                    .as_ref()
+                    .is_some_and(|b| !read.insert(b.clone()))
+            {
+                change.blob = None;
+            }
+        }
+        if tree_holds_secret(projects, git, &changes, "").await? {
+            return Ok(Some(commit.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// The description `text` of a project tool. With a project Sprite, it
@@ -1257,8 +1324,9 @@ struct Checked {
 }
 
 /// Writes the index as a tree and checks it against the fork point with
-/// `base_ref`: the earlier commits and the new changes together. It
-/// returns the checked tree, or why the tree may not be pushed.
+/// `base_ref`: the earlier commits and the new changes together. Then it
+/// checks each earlier commit for a house key, since the push sends them
+/// too. It returns the checked tree, or why the tree may not be pushed.
 async fn check_tree(
     projects: &Projects,
     git: &Git,
@@ -1312,6 +1380,13 @@ async fn check_tree(
         return Err(refuse(
             "the branch holds the value of a house key. Take it out before you push",
         ));
+    }
+    if let Some(commit) = commit_with_secret(projects, git, &fork, &head, &changes).await? {
+        return Err(refuse(format!(
+            "the earlier commit {commit} holds the value of a house key, and a push sends each \
+             commit, so a later commit cannot take it out. Call project_sync with `discard` and \
+             no `topic` to start again from {base}, then make the changes again without the key"
+        )));
     }
     Ok(Checked {
         head,

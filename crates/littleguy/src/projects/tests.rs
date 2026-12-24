@@ -819,6 +819,126 @@ async fn the_scan_reads_the_blob_of_each_name() {
     }
 }
 
+/// Runs plain git on the checkout of `rig`, past the checks of the tools.
+fn local_git(rig: &Rig, args: &[&str]) -> String {
+    let meta = rig.dir.join(".git/app");
+    let checkout = rig.checkout();
+    let mut all = vec![
+        "--git-dir",
+        meta.to_str().unwrap(),
+        "--work-tree",
+        checkout.to_str().unwrap(),
+    ];
+    all.extend(args);
+    sh_git(&checkout, &all)
+}
+
+/// Commits every change of the checkout, past the checks of the tools.
+fn local_commit(rig: &Rig, message: &str) -> String {
+    local_git(rig, &["add", "-A"]);
+    local_git(rig, &["commit", "-q", "--allow-empty", "-m", message]);
+    local_git(rig, &["rev-parse", "HEAD"]).trim().to_owned()
+}
+
+/// A push sends each commit past the fork point, so a key that a later
+/// commit removes still reaches the remote (issue #453).
+#[tokio::test]
+async fn a_key_that_a_later_commit_removes_is_refused() {
+    let named = format!("{SECRET}.txt");
+    let in_message = format!("use {SECRET}");
+    for (file, text, message) in [
+        ("key.txt", SECRET, "add"),
+        (named.as_str(), "clean", "add"),
+        ("clean.txt", "clean", in_message.as_str()),
+    ] {
+        let rig = rig(false);
+        rig.ok("project_sync", json!({"project": "app"})).await;
+        std::fs::write(rig.checkout().join(file), text).unwrap();
+        let bad = local_commit(&rig, message);
+        std::fs::remove_file(rig.checkout().join(file)).unwrap();
+        local_commit(&rig, "remove");
+        // One push makes a new commit, and one sends HEAD as it is.
+        for new_change in [true, false] {
+            std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+            if !new_change {
+                local_commit(&rig, "note");
+            }
+            let refusal = rig
+                .refused(
+                    "propose_branch",
+                    json!({"project": "app", "topic": "key", "message": "x"}),
+                )
+                .await;
+            assert!(refusal.contains("house key"), "{file}: {refusal}");
+            assert!(refusal.contains(&bad), "{file}: {refusal}");
+            assert!(!refusal.contains(SECRET), "{file}: {refusal}");
+            assert!(rig.remote_branch("lg/mark/key").is_none());
+        }
+        // The way out that the refusal names works.
+        rig.ok("project_sync", json!({"project": "app", "discard": true}))
+            .await;
+        std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+        rig.ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "key", "message": "x"}),
+        )
+        .await;
+    }
+}
+
+/// A merge of the base brings files that the remote has. Only what the
+/// merge itself adds is new.
+#[tokio::test]
+async fn a_merge_is_checked_for_what_it_adds_and_not_for_the_base() {
+    let rig = rig_with(
+        false,
+        &[("fixture.txt", SECRET)],
+        |config| config,
+        |projects| projects,
+    );
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let base = local_git(&rig, &["rev-parse", "HEAD"]).trim().to_owned();
+    // The history of the topic has another root, without the fixture.
+    let blank = local_git(&rig, &["hash-object", "-t", "tree", "-w", "/dev/null"]);
+    let root = local_git(&rig, &["commit-tree", blank.trim(), "-m", "root"]);
+    let tree = format!("{base}^{{tree}}");
+    let merge = local_git(
+        &rig,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            root.trim(),
+            "-p",
+            &base,
+            "-m",
+            "merge",
+        ],
+    );
+    local_git(&rig, &["reset", "-q", "--hard", merge.trim()]);
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "merged", "message": "x"}),
+    )
+    .await;
+    // The same merge with a key of its own is refused.
+    local_git(&rig, &["reset", "-q", "--hard", merge.trim()]);
+    std::fs::write(rig.checkout().join("own.txt"), SECRET).unwrap();
+    local_git(&rig, &["add", "-A"]);
+    local_git(&rig, &["commit", "-q", "--amend", "-m", "merge"]);
+    std::fs::remove_file(rig.checkout().join("own.txt")).unwrap();
+    std::fs::write(rig.checkout().join("note.txt"), "hi\n").unwrap();
+    let refusal = rig
+        .refused(
+            "propose_branch",
+            json!({"project": "app", "topic": "own", "message": "x"}),
+        )
+        .await;
+    assert!(refusal.contains("house key"), "{refusal}");
+    assert!(rig.remote_branch("lg/mark/own").is_none());
+}
+
 #[tokio::test]
 async fn a_branch_never_holds_a_submodule_even_one_that_git_ignores() {
     let rig = rig(false);

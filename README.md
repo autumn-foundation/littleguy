@@ -1044,12 +1044,11 @@ reaches its folder:
 
 - **Zed or another ACP editor.** Open the repository there and add
   `lg acp`. `editor_read` and `editor_edit` work on its files, and
-  `editor_run` runs commands with `[editor] run = true`. This is the way
-  on a Mac, where `[sandbox]` does not start. See
-  [In an editor](#in-an-editor).
-- **`backend = "host"`**, with `work_dir` as the folder of the clone, on a
-  throwaway Linux box. The assistant reads and changes the files with
-  `run_code`.
+  `editor_run` runs commands with `[editor] run = true`. It needs no
+  `[sandbox]`. See [In an editor](#in-an-editor).
+- **`backend = "host"`**, with `work_dir` as the folder of the clone. The
+  assistant reads and changes the files with `run_code`. The code runs as
+  you, with no isolation.
 - **`[projects]`**, for an agent behind zerg.
 
 With `backend = "process"`, `~` in a call is the work folder of that call,

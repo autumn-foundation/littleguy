@@ -76,6 +76,9 @@ compensate, and its rows had no version.
   irreversible)`. So under `shadow` the profile waives that cell for each
   `Internal` tool that compensates, and for each read, as `Enforce` does
   (issues #555 and #556). A waiver changes no decision in shadow.
+- A waiver names a tool, not a call. So `shadow` misses the one `note`
+  call that `Enforce` does stop: a name too long for a target, over about
+  500 bytes, whose write has no undo.
 - One limit stays. No waiver lowers the pivot rule, and in a shadow run a
   `note` write still ends its unit. So a later call of the same op can
   count as a pivot ask that `Enforce` would not make. Only the engine can

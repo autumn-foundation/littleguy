@@ -69,7 +69,7 @@ impl Drop for CatchUp {
 /// committed one, so it moves only when an op ends: the agent marks the
 /// end of each op, counts a failure, opens a segment, or begins a new
 /// life. While the op waits on a retry, the state is still `before`.
-fn ended(before: Option<&AgentState>, state: Option<&AgentState>) -> bool {
+pub(super) fn ended(before: Option<&AgentState>, state: Option<&AgentState>) -> bool {
     let Some(state) = state else {
         return true;
     };

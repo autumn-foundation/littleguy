@@ -1382,6 +1382,9 @@ pub struct Daemon {
     approver: Option<SenderId>,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
+    /// The state before the op of the last request that waited. `None`
+    /// until this daemon sees a wait.
+    before_wait: Option<gate::BeforeWait>,
     /// The words of the message whose op is in flight, for the reviewer of
     /// `approve = "auto"`. The state holds an op only once it ends.
     op_words: Option<String>,
@@ -1694,6 +1697,7 @@ impl Daemon {
             approvals: built.approvals,
             approver: built.approver,
             waiting,
+            before_wait: None,
             op_words: None,
             op_stop: None,
             held: VecDeque::new(),

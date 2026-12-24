@@ -309,4 +309,29 @@ async fn the_owner_ends_a_wrong_entry_and_restores_it() {
         .handle_request(UID, Request::MemoryRestore { id: ends[0].id })
         .await;
     assert_eq!(notes(&db).len(), 2);
+
+    // An entry of an older build has no date, so a longer entry can hold all
+    // of its text.
+    for (key, text) in [
+        ("old-1", "Mark likes tea"),
+        ("old-2", "Mark likes tea with a cat"),
+    ] {
+        let add = autumn_harvest_agent::memory::MemoryOp::Add {
+            block: String::from("memory"),
+            text: text.to_owned(),
+        };
+        stores
+            .apply(
+                &MemoryScope::new("agent:assistant/mark"),
+                add,
+                &autumn_harvest_agent::memory::EditKey::new(key),
+            )
+            .await
+            .unwrap();
+    }
+    let answer = daemon.handle_request(UID, end("Mark likes tea")).await;
+    assert!(matches!(answer, Response::MemoryEnded { .. }), "{answer:?}");
+    let left = notes(&db);
+    assert!(!left.contains(&String::from("Mark likes tea")), "{left:?}");
+    assert!(left.contains(&String::from("Mark likes tea with a cat")));
 }

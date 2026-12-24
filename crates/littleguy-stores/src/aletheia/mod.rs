@@ -858,13 +858,42 @@ impl AletheiaStores {
         }
     }
 
-    /// Applies one memory edit once for its key.
+    /// Removes the entry of `block` that is equal to `text`, once for
+    /// `key`. A longer entry that contains `text` stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when no entry is equal to `text`, or an error when
+    /// the store cannot write.
+    pub async fn remove_whole(
+        &self,
+        scope: &MemoryScope,
+        block: &str,
+        text: &str,
+        key: &EditKey,
+    ) -> Result<MemoryBlock, AgentError> {
+        let op = MemoryOp::Remove {
+            block: block.to_owned(),
+            old: text.to_owned(),
+        };
+        self.apply_now(
+            scope,
+            &op,
+            key,
+            &BTreeSet::new(),
+            crate::whole_entry::remove,
+        )
+        .await
+    }
+
+    /// Applies one memory edit by `rule`, once for its key.
     async fn apply_now(
         &self,
         scope: &MemoryScope,
         op: &MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
+        rule: crate::whole_entry::Rule,
     ) -> Result<MemoryBlock, AgentError> {
         let _writer = self.writer.lock().await;
         let scope = scope.as_str().to_owned();
@@ -893,7 +922,7 @@ impl AletheiaStores {
             );
         }
         let mut after = before.clone();
-        let result = autumn_harvest_agent::memory::apply_to(&mut after, op, labels);
+        let result = rule(&mut after, op, labels);
         let changes = if result.is_ok() {
             changes(&before, &after)
         } else {
@@ -1536,7 +1565,16 @@ impl MemoryStore for AletheiaStores {
         op: MemoryOp,
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(async move { self.apply_now(scope, &op, key, &BTreeSet::new()).await })
+        Box::pin(async move {
+            self.apply_now(
+                scope,
+                &op,
+                key,
+                &BTreeSet::new(),
+                autumn_harvest_agent::memory::apply_to,
+            )
+            .await
+        })
     }
 
     fn apply_labelled<'a>(
@@ -1546,7 +1584,16 @@ impl MemoryStore for AletheiaStores {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(async move { self.apply_now(scope, &op, key, labels).await })
+        Box::pin(async move {
+            self.apply_now(
+                scope,
+                &op,
+                key,
+                labels,
+                autumn_harvest_agent::memory::apply_to,
+            )
+            .await
+        })
     }
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {

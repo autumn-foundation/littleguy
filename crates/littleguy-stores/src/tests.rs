@@ -1075,3 +1075,23 @@ fn a_lock_that_does_not_come_is_busy_and_another_failure_is_not() {
     assert!(crate::is_busy(&busy));
     assert!(!crate::is_busy(&rusqlite::Error::QueryReturnedNoRows));
 }
+
+#[test]
+fn a_whole_entry_leaves_and_the_longer_one_that_holds_its_text_stays() {
+    let store = SqliteStores::open_in_memory().unwrap();
+    let (short, long) = ("Mark likes tea", "Mark likes tea with a cat");
+    for (key, text) in [("k1", long), ("k2", short)] {
+        now(store.apply(&scope(), add(text), &EditKey::new(key))).unwrap();
+    }
+    // The engine cannot tell the two apart by this text.
+    assert!(now(store.apply(&scope(), remove(short), &EditKey::new("k3"))).is_err());
+    let key = EditKey::new("k4");
+    for _ in 0..2 {
+        // The second call has the key of the first, and changes nothing.
+        store.remove_whole(&scope(), "memory", short, &key).unwrap();
+        assert_eq!(entries(&store), [long]);
+    }
+    let part = store.remove_whole(&scope(), "memory", "Mark likes", &EditKey::new("k5"));
+    assert!(part.is_err());
+    assert_eq!(entries(&store), [long]);
+}

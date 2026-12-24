@@ -90,15 +90,11 @@ impl Daemon {
         let Some(stores) = self.memory_stores()? else {
             return Ok(Response::Error { message: off() });
         };
-        let record = stores.record();
-        let store = crate::memory::undated(&stores);
         let scope = crate::memory::assistant_scope(self.kit.config.owner.as_str());
-        if let Err(message) =
-            crate::conflicts::end_for_owner(&record, store.as_ref(), &scope, block, text).await
-        {
+        if let Err(message) = crate::conflicts::end_for_owner(&stores, &scope, block, text).await {
             return Ok(Response::Error { message });
         }
-        listing(&self.kit.config, Some(&record))
+        listing(&self.kit.config, Some(&stores.record()))
     }
 
     /// Starts one batch of the conflict check beside the loop, when a pass

@@ -1349,3 +1349,36 @@ async fn a_store_that_links_no_mentions_resets_the_marker() {
     store.mark_mentions(false).await.unwrap();
     assert_eq!(marker(&store).await, 0);
 }
+
+#[tokio::test]
+async fn a_whole_entry_leaves_and_the_longer_one_that_holds_its_text_stays() {
+    let store = store().await;
+    let (short, long) = ("Mark likes tea", "Mark likes tea with a cat");
+    for (key, text) in [("k1", long), ("k2", short)] {
+        store
+            .apply(&scope(), add(text), &EditKey::new(key))
+            .await
+            .unwrap();
+    }
+    // The engine cannot tell the two apart by this text.
+    assert!(
+        store
+            .apply(&scope(), remove(short), &EditKey::new("k3"))
+            .await
+            .is_err()
+    );
+    let key = EditKey::new("k4");
+    for _ in 0..2 {
+        // The second call has the key of the first, and changes nothing.
+        store
+            .remove_whole(&scope(), "memory", short, &key)
+            .await
+            .unwrap();
+        assert_eq!(entries(&store).await, [long]);
+    }
+    let part = store
+        .remove_whole(&scope(), "memory", "Mark likes", &EditKey::new("k5"))
+        .await;
+    assert!(part.is_err());
+    assert_eq!(entries(&store).await, [long]);
+}

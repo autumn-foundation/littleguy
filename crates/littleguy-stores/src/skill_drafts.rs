@@ -95,6 +95,10 @@ pub struct KeptRecord {
     pub record: String,
     /// The tool calls of the turn that drafted it, as a JSON list.
     pub trace: String,
+    /// The description and the body that the record describes. The skills
+    /// folder can hold another text by now, since the owner edits it there.
+    /// `None` when a file from before version 40 does not say.
+    pub text: Option<(String, String)>,
 }
 
 /// The columns of a draft, in the order that [`draft_of`] reads them.
@@ -544,11 +548,13 @@ impl SqliteStores {
                 // The kept skill keeps its structure, so a later draft is
                 // compared with it (ADR `skills-consolidate-before-accept`).
                 tx.execute(
-                    "INSERT INTO skill_records (name, record, trace, kept_ms) \
-                     SELECT name, record, trace, ?2 FROM skill_drafts \
+                    "INSERT INTO skill_records \
+                     (name, record, trace, kept_ms, description, body) \
+                     SELECT name, record, trace, ?2, description, body FROM skill_drafts \
                      WHERE id = ?1 AND record <> '' \
                      ON CONFLICT (name) DO UPDATE SET record = excluded.record, \
-                     trace = excluded.trace, kept_ms = excluded.kept_ms",
+                     trace = excluded.trace, kept_ms = excluded.kept_ms, \
+                     description = excluded.description, body = excluded.body",
                     params![id, now_ms],
                 )?;
             }
@@ -556,20 +562,26 @@ impl SqliteStores {
         })
     }
 
-    /// The structure of each kept skill that has one, by name.
+    /// The structure of each kept skill that has one, by name. A record
+    /// can describe an older text than the skills folder holds, so compare
+    /// its [`KeptRecord::text`] before you use it.
     ///
     /// # Errors
     ///
     /// Returns an error when the store fails.
     pub fn skill_records(&self) -> Result<Vec<KeptRecord>, AgentError> {
         self.read(|conn| {
-            let mut statement =
-                conn.prepare("SELECT name, record, trace FROM skill_records ORDER BY name")?;
+            let mut statement = conn.prepare(
+                "SELECT name, record, trace, description, body FROM skill_records ORDER BY name",
+            )?;
             let rows = statement.query_map([], |row| {
                 Ok(KeptRecord {
                     name: row.get(0)?,
                     record: row.get(1)?,
                     trace: row.get(2)?,
+                    text: row
+                        .get::<_, Option<String>>(3)?
+                        .zip(row.get::<_, Option<String>>(4)?),
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -580,7 +592,12 @@ impl SqliteStores {
     /// none: an owner add, a shared skill or a skill from before records
     /// (ADR `skills-consolidate-before-accept`). The assistant derives it
     /// from the text, outside the turn that used the skill, so it has no
-    /// trace. A record that is kept stays. Returns whether it was kept.
+    /// trace. `text` is the description and the body that it describes.
+    ///
+    /// A record that is kept stays, unless it is `stale`: the record that
+    /// the caller read, of a text that the skill no longer has. An accept
+    /// between that read and this write keeps its own record. Returns
+    /// whether `record` was kept.
     ///
     /// # Errors
     ///
@@ -589,13 +606,24 @@ impl SqliteStores {
         &self,
         name: &str,
         record: &str,
+        text: (&str, &str),
+        stale: Option<&KeptRecord>,
         now_ms: i64,
     ) -> Result<bool, AgentError> {
         self.write(|tx| {
+            if let Some(stale) = stale {
+                let (description, body) = stale.text.clone().unzip();
+                tx.execute(
+                    "DELETE FROM skill_records WHERE name = ?1 AND record = ?2 \
+                     AND description IS ?3 AND body IS ?4",
+                    params![name, stale.record, description, body],
+                )?;
+            }
             Ok(tx.execute(
-                "INSERT INTO skill_records (name, record, trace, kept_ms) \
-                 VALUES (?1, ?2, '[]', ?3) ON CONFLICT (name) DO NOTHING",
-                params![name, record, now_ms],
+                "INSERT INTO skill_records \
+                 (name, record, trace, kept_ms, description, body) \
+                 VALUES (?1, ?2, '[]', ?3, ?4, ?5) ON CONFLICT (name) DO NOTHING",
+                params![name, record, now_ms, text.0, text.1],
             )? > 0)
         })
     }
@@ -802,8 +830,14 @@ mod tests {
             )
             .unwrap();
         assert!(stores.accept_skill_draft(id, 2).unwrap());
-        assert!(!stores.fill_skill_record("deploy", "{\"r\":2}", 3).unwrap());
-        assert!(stores.fill_skill_record("tidy", "{\"r\":3}", 3).unwrap());
+        let text = ("Tidy.", "1. Sort.");
+        let fill = |name: &str, record: &str, stale: Option<&KeptRecord>| {
+            stores
+                .fill_skill_record(name, record, text, stale, 3)
+                .unwrap()
+        };
+        assert!(!fill("deploy", "{\"r\":2}", None));
+        assert!(fill("tidy", "{\"r\":3}", None));
         let kept: Vec<(String, String, String)> = stores
             .skill_records()
             .unwrap()
@@ -824,6 +858,77 @@ mod tests {
                     String::from("[]")
                 ),
             ]
+        );
+    }
+
+    /// Issue 566: a record names the text that it describes, and only a
+    /// stale one that the caller read gives way.
+    #[test]
+    fn a_stale_record_gives_way_to_the_record_of_the_new_text() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let text = |body: &str| Some((String::from("Tidy."), String::from(body)));
+        let fill = |record: &str, body: &str, stale: Option<&KeptRecord>| {
+            stores
+                .fill_skill_record("tidy", record, ("Tidy.", body), stale, 1)
+                .unwrap()
+        };
+        assert!(fill("{\"r\":1}", "old", None));
+        let old = stores.skill_records().unwrap().remove(0);
+        assert_eq!(old.text, text("old"));
+        assert!(fill("{\"r\":2}", "new", Some(&old)));
+        // The record changed since a second caller read `old`, so it stays.
+        assert!(!fill("{\"r\":3}", "newer", Some(&old)));
+        let kept = stores.skill_records().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].record, "{\"r\":2}");
+        assert_eq!(kept[0].text, text("new"));
+    }
+
+    /// Issue 566: a file of version 38 takes the text of each record from
+    /// its accepted draft. A derived record has no draft, so it names no
+    /// text, and a fill replaces it.
+    #[test]
+    fn a_version_38_file_takes_the_text_of_a_record_from_its_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        {
+            let stores = SqliteStores::open(&path).unwrap();
+            let id = stores
+                .add_shaped_skill_draft(
+                    "k1",
+                    "deploy",
+                    "Ship the site.",
+                    "1. Build.",
+                    DraftEvals::NONE,
+                    shape("{\"r\":1}", "", ""),
+                    1,
+                )
+                .unwrap();
+            assert!(stores.accept_skill_draft(id, 2).unwrap());
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE skill_records DROP COLUMN description;
+                 ALTER TABLE skill_records DROP COLUMN body;
+                 INSERT INTO skill_records (name, record, trace, kept_ms)
+                     VALUES ('tidy', '{}', '[]', 3);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 38).unwrap();
+        }
+        let stores = SqliteStores::open(&path).unwrap();
+        let kept = stores.skill_records().unwrap();
+        assert_eq!(kept[0].name, "deploy");
+        assert_eq!(
+            kept[0].text,
+            Some((String::from("Ship the site."), String::from("1. Build.")))
+        );
+        assert_eq!((kept[1].name.as_str(), &kept[1].text), ("tidy", &None));
+        assert!(
+            stores
+                .fill_skill_record("tidy", "{}", ("Tidy.", "1. Sort."), Some(&kept[1]), 4)
+                .unwrap()
         );
     }
 

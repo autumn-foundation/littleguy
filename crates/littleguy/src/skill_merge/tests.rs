@@ -375,9 +375,16 @@ fn a_merge_that_found_no_gain_keeps_its_evidence_while_its_sources_stand() {
             .unwrap();
         assert!(stores.accept_skill_draft(id, 2).unwrap());
     }
-    let kept: Vec<(String, Option<String>)> = names
+    let kept: Vec<crate::skills::Skill> = names
         .iter()
-        .map(|name| ((*name).to_owned(), None))
+        .map(|name| crate::skills::Skill {
+            name: (*name).to_owned(),
+            description: String::from("Fix CI."),
+            body: String::from("1. Fix."),
+            author: None,
+            category: None,
+            path: std::path::PathBuf::new(),
+        })
         .collect();
     let digest = super::standing(&stores, &kept, config()).unwrap().clusters[0]
         .digest

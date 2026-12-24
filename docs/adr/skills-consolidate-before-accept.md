@@ -364,6 +364,13 @@ The record of a kept skill with none is derived:
   over the skill, is refused, so a record never describes another text.
   The record passes the record check of a draft. It has no trace, since
   the turn that derives it did not use the skill.
-- A kept record stays: only an accepted draft replaces it, and an owner
-  add forgets it, so the skill is due again. The same record again
+- Each record keeps the text that it describes: the text of its accepted
+  draft, or the text that `record_skill` read. An owner can also edit the
+  file in the skills folder (ADR 0024). A record whose text the skill no
+  longer has counts as no record: the listing, the clusters and the
+  distinctness gate leave it out, and the skill is due again (issue 566).
+  littleguy writes the script sections by itself, so a new section is no
+  edit. A derived record from before the text was kept is due once more.
+- A kept record of the current text stays: only an accepted draft replaces
+  it, and an owner add forgets it, so the skill is due again. The same record again
   answers as the first call did, since a restart may run the call again.

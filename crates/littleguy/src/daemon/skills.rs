@@ -139,14 +139,9 @@ fn consolidation_of(
     stores: &littleguy_stores::SqliteStores,
     config: &SkillsConfig,
 ) -> Result<Box<crate::protocol::SkillConsolidation>> {
-    let kept: Vec<(String, Option<String>)> = found
-        .skills
-        .iter()
-        .map(|skill| (skill.name.clone(), skill.category.clone()))
-        .collect();
     Ok(Box::new(crate::skill_merge::standing(
         stores,
-        &kept,
+        &found.skills,
         config.consolidate,
     )?))
 }
@@ -688,11 +683,7 @@ fn decline_merge(
         tracing::info!("the owner kept the skills of a merge across agents apart");
         return Ok(None);
     }
-    let kept: Vec<(String, Option<String>)> = skills::load(dir)?
-        .skills
-        .into_iter()
-        .map(|skill| (skill.name, skill.category))
-        .collect();
+    let kept = skills::load(dir)?.skills;
     let standing = crate::skill_merge::standing(stores, &kept, config)?;
     let Some(cluster) = standing
         .clusters
@@ -1597,20 +1588,7 @@ fn merged_from(
 /// the script sections again, so both bodies are compared with every
 /// section written the same way.
 fn wrote(draft: &littleguy_stores::skill_drafts::SkillDraft, skill: &skills::Skill) -> bool {
-    draft.description == skill.description
-        && unfilled(&draft.body).trim() == unfilled(&skill.body).trim()
-}
-
-/// `body` with each script section written as for a missing script.
-#[cfg(feature = "scripts")]
-fn unfilled(body: &str) -> String {
-    crate::script_docs::fill(body, &|_| None)
-}
-
-/// A build with no scripts writes no sections.
-#[cfg(not(feature = "scripts"))]
-fn unfilled(body: &str) -> String {
-    body.to_owned()
+    crate::skill_consolidate::same_text(&draft.description, &draft.body, skill)
 }
 
 /// The entry of each kept skill of `found`, with its vet, its validation,
@@ -1621,7 +1599,7 @@ fn skill_entries(
     kept_evals: &[littleguy_stores::skill_evals::KeptEvals],
 ) -> Result<Vec<SkillEntry>> {
     let kept_parts = match stores {
-        Some(stores) => kept_parts(stores)?,
+        Some(stores) => kept_parts(stores, &found)?,
         None => KeptParts::default(),
     };
     let mut skills = Vec::with_capacity(found.len());
@@ -1676,10 +1654,14 @@ impl KeptParts {
 }
 
 /// The kept records and means, as the consolidation reads them, so zerg
-/// can score and merge skills across agents.
-fn kept_parts(stores: &littleguy_stores::SqliteStores) -> Result<KeptParts> {
+/// can score and merge skills across agents. A record of an older text of
+/// one of `skills` is left out.
+fn kept_parts(
+    stores: &littleguy_stores::SqliteStores,
+    skills: &[skills::Skill],
+) -> Result<KeptParts> {
     Ok(KeptParts {
-        records: stores.skill_records()?,
+        records: crate::skill_consolidate::records(stores, skills)?,
         means: stores
             .kept_skill_runs()?
             .into_iter()

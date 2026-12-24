@@ -12,10 +12,12 @@ use autumn_harvest_agent::AgentError;
 use littleguy_core::config::SkillConsolidateConfig;
 use littleguy_core::skill_overlap::{self, Record, Sided};
 use littleguy_stores::SqliteStores;
+use littleguy_stores::skill_drafts::KeptRecord;
 
 use crate::protocol::{
     CategoryCount, ClusterLink, ClusterMember, SkillCluster, SkillConsolidation,
 };
+use crate::skills::Skill;
 
 /// One skill to compare a draft with.
 #[derive(Debug, Clone)]
@@ -118,31 +120,74 @@ pub fn check(
     }
 }
 
-/// The kept skills named in `present` and the waiting drafts, each with
-/// its record. A skill or a draft with no record that parses is left out.
+/// Whether `skill` has the text of `description` and `body`. littleguy
+/// writes the script sections again by itself, so both bodies are compared
+/// with every section written the same way.
+#[must_use]
+pub fn same_text(description: &str, body: &str, skill: &Skill) -> bool {
+    description.trim() == skill.description.trim()
+        && unfilled(body).trim() == unfilled(&skill.body).trim()
+}
+
+/// `body` with each script section written as for a missing script.
+#[cfg(feature = "scripts")]
+fn unfilled(body: &str) -> String {
+    crate::script_docs::fill(body, &|_| None)
+}
+
+/// A build with no scripts writes no sections.
+#[cfg(not(feature = "scripts"))]
+fn unfilled(body: &str) -> String {
+    body.to_owned()
+}
+
+/// Whether the record `kept` describes the text that `skill` has now. A
+/// record that names no text describes none, since nothing says which text
+/// it is of.
+#[must_use]
+pub fn describes(kept: &KeptRecord, skill: &Skill) -> bool {
+    kept.name == skill.name
+        && kept
+            .text
+            .as_ref()
+            .is_some_and(|(description, body)| same_text(description, body, skill))
+}
+
+/// The records of `skills`: each kept record whose text the skill still
+/// has. The skills folder is the one source (ADR 0024), so an edit there
+/// ends a record as an owner add does (issue 566).
 ///
 /// # Errors
 ///
 /// Returns an error when the store fails.
-pub fn rivals(stores: &SqliteStores, present: &[String]) -> Result<Vec<Rival>, AgentError> {
+pub fn records(stores: &SqliteStores, skills: &[Skill]) -> Result<Vec<KeptRecord>, AgentError> {
+    let mut records = stores.skill_records()?;
+    records.retain(|kept| skills.iter().any(|skill| describes(kept, skill)));
+    Ok(records)
+}
+
+/// The kept skills `skills` and the waiting drafts, each with its record.
+/// A skill or a draft with no record that parses is left out, and so is a
+/// skill whose text changed since its record.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub fn rivals(stores: &SqliteStores, skills: &[Skill]) -> Result<Vec<Rival>, AgentError> {
     let parse = |record: &str, trace: &str| {
         let record = serde_json::from_str(record).ok()?;
         let trace = serde_json::from_str(trace).unwrap_or_default();
         Some((record, trace))
     };
-    let kept = stores
-        .skill_records()?
-        .into_iter()
-        .filter(|kept| present.contains(&kept.name))
-        .filter_map(|kept| {
-            let (record, trace) = parse(&kept.record, &kept.trace)?;
-            Some(Rival {
-                name: kept.name,
-                kept: true,
-                record,
-                trace,
-            })
-        });
+    let kept = records(stores, skills)?.into_iter().filter_map(|kept| {
+        let (record, trace) = parse(&kept.record, &kept.trace)?;
+        Some(Rival {
+            name: kept.name,
+            kept: true,
+            record,
+            trace,
+        })
+    });
     let waiting = stores.skill_drafts()?.into_iter().filter_map(|draft| {
         let (record, trace) = parse(&draft.record, &draft.trace)?;
         Some(Rival {
@@ -321,6 +366,35 @@ pub fn section_diff(old: &str, new: &str) -> Vec<crate::protocol::SectionChange>
 mod tests {
     use super::*;
     use littleguy_core::skill_overlap::Step;
+
+    /// Issue 566: an edit of the owner changes the text. A script section
+    /// that littleguy writes again does not.
+    #[cfg(feature = "scripts")]
+    #[test]
+    fn a_new_script_section_is_the_same_text_and_an_edit_is_not() {
+        let skill = |description: &str, body: &str| Skill {
+            name: String::from("walk"),
+            description: description.to_owned(),
+            body: body.to_owned(),
+            author: None,
+            category: None,
+            path: std::path::PathBuf::new(),
+        };
+        let section =
+            |inner: &str| format!("1. Walk.\n<!-- lg:script w -->\n{inner}\n<!-- /lg:script w -->");
+        let old = section("Usage: `w a`");
+        let same = |now: &Skill| same_text("Walk it.", &old, now);
+        assert!(same(&skill("Walk it.", &old)));
+        assert!(same(&skill(
+            "Walk it.",
+            &format!("{}\n", section("Usage: `w b`"))
+        )));
+        assert!(!same(&skill(
+            "Walk it.",
+            &old.replace("1. Walk.", "1. Run.")
+        )));
+        assert!(!same(&skill("Run it.", &old)));
+    }
 
     fn record(tools: &[&str]) -> Record {
         Record {

@@ -344,6 +344,7 @@ impl Kit {
             crate::tools::search_key(&self.keys).as_deref(),
             fetch_log,
         )
+        .workspace_codecs(self.keys.workspace_codecs())
         .with(self.mcp.clone())
         .with(outside);
         // A fresh reading of the time inside a long run (ADR 0065).

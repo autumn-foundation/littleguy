@@ -48,6 +48,8 @@ pub struct View {
     pub(super) approvals: Option<Arc<SqliteStores>>,
     /// The database path of the owner, for the workspace beside it.
     pub(super) db: PathBuf,
+    /// The codecs of the workspace snapshots.
+    pub(super) workspace_codecs: autumn_harvest::payload_codec::PayloadCodecs,
     /// The runtime database, for the state of the assistant and its past
     /// conversations.
     /// The daemon keeps its connection and closes it.
@@ -785,7 +787,10 @@ impl View {
         &self,
         state: Option<AgentState>,
     ) -> Result<autumn_harvest_agent::Workspace> {
-        let store = crate::tools::workspace_store(crate::tools::workspace_for(&self.db));
+        let store = crate::workspace_blobs::reader(
+            crate::tools::workspace_for(&self.db),
+            self.workspace_codecs.clone(),
+        );
         let mount = WorkspaceMount {
             scope: WorkspaceMount::agent_scope(self.assistant.as_str()),
             head: state.and_then(|state| state.workspace),

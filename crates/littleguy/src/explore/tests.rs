@@ -45,6 +45,19 @@ fn each_view_parses_with_its_defaults() {
 }
 
 #[test]
+fn a_whole_number_can_come_as_a_float() {
+    let View::Thread(thread) =
+        view(&json!({"view": "thread", "topic": "tea", "limit": 2.0, "depth": 4.0}))
+    else {
+        panic!("thread");
+    };
+    assert_eq!((thread.limit, thread.depth), (2, 4));
+    let half = json!({"view": "thread", "topic": "tea", "limit": 2.5});
+    let refused = parse(&half, &scope(), NOW).unwrap_err();
+    assert!(refused.message().contains("whole number"), "{refused}");
+}
+
+#[test]
 fn a_value_out_of_range_is_held_in_it() {
     let View::Thread(thread) = view(&json!({
         "view": "thread", "topic": "tea", "depth": 99, "threshold": 0.01, "limit": 500,

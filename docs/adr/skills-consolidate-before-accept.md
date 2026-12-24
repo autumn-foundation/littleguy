@@ -315,10 +315,13 @@ Step 4 stores `validated_on` on the kept evals:
 - lg keeps the ask in `outside_merges` (schema 35). A retry with the same
   key, or an open ask of the same digest, keeps one ask. Closed asks keep
   the newest 20.
+- `skill_consolidation` lists each open ask in `asks`, with its number,
+  digest, sources and draft, also while the consolidation is off. The
+  Skills tab shows Keep apart on an ask that no draft answers (issue 545).
 - `list_plans` lists each open ask that no draft answers in
-  `merges_due`, with the text of each source, since `load_skill` reads
-  only this agent's folder. The assistant answers with `propose_skill`
-  and a `merge` whose `outside` is the number of the ask.
+  `merges_due`, the oldest 5 at once, with the text of each source, since
+  `load_skill` reads only this agent's folder. The assistant answers with
+  `propose_skill` and a `merge` whose `outside` is the number of the ask.
 - The merge is measured like a merge here. Its cases are the kept cases
   of the ask, one of each source first. Each case of a source keeps the
   floor of that source's kept mean, from the agent that keeps it. The

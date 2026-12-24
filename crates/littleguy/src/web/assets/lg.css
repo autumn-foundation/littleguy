@@ -74,12 +74,15 @@ button:disabled {
   cursor: default;
 }
 
-/* The bar on top of every page. */
+/* The bar on top of every page. In a narrow window, the nav takes its own
+   lines, so no control goes off screen (issue #559). */
 
 .bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 1rem;
+  justify-content: space-between;
+  gap: 0.4rem 1rem;
   padding: 0.6rem 1rem;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
@@ -98,9 +101,15 @@ button:disabled {
 
 .bar nav {
   display: flex;
-  gap: 1rem;
-  margin-left: auto;
+  flex-wrap: wrap;
+  gap: 0.4rem 1rem;
   align-items: center;
+}
+
+@media (max-width: 40rem) {
+  .bar nav {
+    column-gap: 0.75rem;
+  }
 }
 
 .bar nav a {
@@ -201,6 +210,15 @@ button:disabled {
 .approval .actions {
   display: flex;
   gap: 0.5rem;
+}
+
+.approval .undo ul {
+  list-style: none;
+  padding: 0;
+}
+
+.approval .undo li {
+  overflow-wrap: anywhere;
 }
 
 .approval button.approve {
@@ -487,11 +505,14 @@ button.quiet:hover {
 
 /* The workspace: the files on the left, the open file on the right. */
 
-/* Two rows: the tabs, and a view that takes the rest of the height. */
+/* Two rows: the tabs, and a view that takes the rest of the height. The
+   column can be narrower than its content, so the page never scrolls
+   sideways. */
 .workspace {
   flex: 1;
   min-height: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto 1fr;
   gap: 0.75rem;
   width: 100%;
@@ -502,6 +523,7 @@ button.quiet:hover {
 
 .workspace .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.25rem;
   border-bottom: 1px solid var(--line);
 }
@@ -622,7 +644,7 @@ button.quiet:hover {
 
 @media (max-width: 40rem) {
   .workspace .split {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto 1fr;
   }
 }
@@ -931,8 +953,14 @@ details.call pre {
   align-self: center;
 }
 
+/* A wide table scrolls in its own box, not with the page. */
+.table-wrap {
+  overflow-x: auto;
+}
+
 /* The SQL page (ADR sql-profiling). */
 #sql {
+  width: 100%;
   max-width: 72rem;
   margin: 0 auto;
   padding: 1rem;
@@ -941,10 +969,6 @@ details.call pre {
 #sql .muted {
   color: var(--muted);
   font-size: 0.85rem;
-}
-
-#sql .table-wrap {
-  overflow-x: auto;
 }
 
 #sql table {

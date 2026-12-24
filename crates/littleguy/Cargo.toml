@@ -113,7 +113,8 @@ openai = ["littleguy-models/openai"]
 batch = ["openai", "littleguy-models/batch", "littleguy-stores/batch"]
 # `[model] tick_name`: each heartbeat tick, each reflection and each memory
 # pass runs on a cheaper model of the same provider. A chat, the brief and
-# a booked wake keep the main model (ADR `a-tick-runs-on-a-cheaper-model`).
+# a booked wake keep the main model. `[model] tick_reasoning` sets how hard
+# it thinks (ADR `a-tick-runs-on-a-cheaper-model`).
 tick-model = []
 # The `web_fetch` and `web_search` tools.
 web = ["littleguy-tools/web"]
@@ -286,6 +287,8 @@ shelf = ["gate"]
 # tool call of the assistant and counts what the gate of `enforce` would
 # ask and deny, and `lg reversibility` and the Reversibility page show the
 # counts (ADR `write-reversibility-in-shadow`). No decision changes.
+# `mode = "enforce"` turns the gate on, and the owner undoes a step from
+# an approval card or with `lg undo` (ADR `the-owner-undoes-a-step`).
 reversibility = []
 # `lg sources` and the Sources page: the hosts that `web_fetch` read in a
 # window, from the fetch log, the most pages first, with the pages that

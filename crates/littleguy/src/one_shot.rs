@@ -441,8 +441,9 @@ async fn finish(
     alarm: &mut stop::Alarm,
 ) -> Done {
     let op = tokio::spawn(async move {
+        let before = daemon.state().await;
         let response = daemon.handle_request(uid, request).await;
-        (daemon, response)
+        (daemon, before, response)
     });
     let cap = async {
         match timeout {
@@ -460,7 +461,7 @@ async fn finish(
         () = cap => return cut(Cut::Timeout(timeout.unwrap_or_default())),
         signal = alarm.next() => return cut(Cut::Signal(signal)),
     };
-    let (mut daemon, response) = match joined {
+    let (mut daemon, before, response) = match joined {
         Ok(joined) => joined,
         Err(error) => {
             return Done {
@@ -480,6 +481,15 @@ async fn finish(
         })
         .ok()
         .flatten();
+    // An op that a bound ended can leave text beside its tool calls. With
+    // no state from before the op, nobody can tell whose text it is.
+    let part = match (&response, &before, &state) {
+        (Response::NoAnswer { .. }, Ok(before), Some(after)) => {
+            daemon::part_of_answer(before.as_ref(), after)
+        }
+        _ => None,
+    };
+    let response = part.unwrap_or(response);
     let call = match &response {
         Response::Waiting { approval, .. } | Response::Busy { approval, .. } => {
             waiting_call(&mut daemon, uid, *approval).await

@@ -73,6 +73,8 @@ pub(super) fn answer(
     let slots = first_slots(&brief.schedule, &zone, &tz, turns_ms, now);
     let found = times::since(db, super::history::agent(assistant), turns_ms)?;
     let mornings = mornings(briefs, &slots, &found.at_ms, &tz);
+    let today = now.to_zoned_datetime(tz).date();
+    let wait = tally(&mornings).on(&today.to_string());
     Ok(Response::BriefWait {
         now_ms,
         days,
@@ -83,7 +85,7 @@ pub(super) fn answer(
             schedule: brief.schedule.clone(),
             zone,
         }),
-        wait: tally(&mornings),
+        wait,
     })
 }
 
@@ -324,6 +326,15 @@ mod tests {
         let (partial, wait) = read("30 7 * * *", &[]);
         assert!(!partial);
         assert_eq!(wait, tally(&[]));
+    }
+
+    #[test]
+    fn a_brief_of_today_with_no_turn_is_not_a_silent_morning() {
+        // The brief ran at 05:00 on both days, and it is 06:00 today.
+        let today = NOW - 3_600_000;
+        let (_, wait) = read("0 5 * * *", &[today - DAY_MS, today]);
+        assert_eq!((wait.mornings.len(), wait.silent), (2, 1));
+        assert_eq!(wait.open.as_deref(), Some("2026-11-09"));
     }
 
     #[test]

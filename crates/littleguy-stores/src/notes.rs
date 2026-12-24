@@ -138,6 +138,35 @@ impl SqliteStores {
         self.read(|conn| Ok(version_of(conn, &name)?))
     }
 
+    /// The version whose text the version `version` of the note `name`
+    /// holds. An undo raises the version, and it brings back the text of an
+    /// older one. So the undo of the write before it can still tell that
+    /// nobody else changed the note (ADR `the-owner-undoes-a-step`).
+    ///
+    /// A version that no undo left is itself. The answer is always below an
+    /// undo that it followed, so the walk ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn note_settled(&self, name: &str, version: i64) -> Result<i64, AgentError> {
+        let name = name.trim().to_owned();
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT before FROM note_priors \
+                 WHERE name = ?1 AND undone = ?2 AND before < ?2",
+            )?;
+            let mut at = version;
+            while let Some(before) = statement
+                .query_row(params![name, at], |row| row.get(0))
+                .optional()?
+            {
+                at = before;
+            }
+            Ok(at)
+        })
+    }
+
     /// One write or delete of a note that lands only at a version, and
     /// keeps the prior text under the key of the call. A write that finds
     /// another version changes nothing (ADR
@@ -175,8 +204,9 @@ impl SqliteStores {
             }
             let version = raise(tx, name)?;
             tx.execute(
-                "INSERT INTO note_priors (key, name, text, until_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![change.key, name, prior, change.until_ms],
+                "INSERT INTO note_priors (key, name, text, until_ms, before) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![change.key, name, prior, change.until_ms, found],
             )?;
             Ok(Guarded::Landed {
                 version,
@@ -575,6 +605,39 @@ mod tests {
         assert_eq!(gone, Guarded::Gone { cut_in: None });
         assert_eq!(stores.note("todo").unwrap().unwrap().text, "new");
         assert_eq!(stores.note_version("todo").unwrap(), 2);
+    }
+
+    /// Two writes of one note, taken back newest first. Each undo settles
+    /// on the version before its write.
+    #[test]
+    fn an_undone_version_settles_on_the_text_that_it_brought_back() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores.write_note("todo", "old", 1).unwrap();
+        for (expect, key) in [(1, "k1"), (2, "k2")] {
+            stores
+                .change_note_if(&change("todo", Some(key), expect, key))
+                .unwrap();
+        }
+        assert_eq!(stores.note_settled("todo", 3).unwrap(), 3);
+        for (key, expect, settled) in [("k2", 3, 2), ("k1", 4, 1)] {
+            let restore = GuardedRestore {
+                name: "todo",
+                key,
+                expect,
+                put_back: true,
+                now_ms: 20,
+                cut_in: None,
+            };
+            stores.restore_note_if(&restore).unwrap();
+            let now = stores.note_version("todo").unwrap();
+            assert_eq!(now, expect + 1);
+            assert_eq!(stores.note_settled("todo", now).unwrap(), settled);
+        }
+        assert_eq!(stores.note("todo").unwrap().unwrap().text, "old");
+        assert_eq!(stores.note_settled("other", 5).unwrap(), 5);
+        // A write after the undo is a version of its own.
+        stores.write_note("todo", "theirs", 30).unwrap();
+        assert_eq!(stores.note_settled("todo", 6).unwrap(), 6);
     }
 
     #[test]

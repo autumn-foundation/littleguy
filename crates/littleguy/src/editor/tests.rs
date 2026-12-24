@@ -271,28 +271,6 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
         }
     );
     assert_eq!(
-        read(&Response::Approvals {
-            entries: vec![ApprovalEntry {
-                id: 1,
-                tool: String::from("run_code"),
-                text: String::from("x"),
-                connect: Some(crate::protocol::ConnectNeed {
-                    integration: Some(String::from("acme"))
-                }),
-            }],
-        }),
-        WireResponse::Approvals {
-            entries: vec![WireEntry {
-                id: 1,
-                tool: String::from("run_code"),
-                text: String::from("x"),
-                connect: Some(littleguy_acp::wire::ConnectNeed {
-                    integration: Some(String::from("acme"))
-                }),
-            }],
-        }
-    );
-    assert_eq!(
         read(&Response::Pairing { code: None }),
         WireResponse::Other {
             kind: String::from("pairing")
@@ -316,6 +294,46 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
     }
     let line = serde_json::to_string(&Piece::Restart).unwrap();
     assert_eq!(Line::parse(&line).unwrap(), Line::Piece(WirePiece::Restart));
+}
+
+/// The bridge shows the text and the connect of a request, and drops the
+/// undo steps that it does not know.
+#[test]
+fn a_listing_of_the_daemon_reads_in_the_bridge() {
+    let read = |response: &Response| {
+        let line = serde_json::to_string(response).unwrap();
+        WireResponse::parse(&line).unwrap()
+    };
+    assert_eq!(
+        read(&Response::Approvals {
+            entries: vec![ApprovalEntry {
+                id: 1,
+                tool: String::from("run_code"),
+                text: String::from("x"),
+                // An editor of an older `lg-acp` drops the undo steps.
+                undo: vec![crate::protocol::UndoStep {
+                    call: String::from("1:0"),
+                    tool: String::from("note"),
+                    text: String::new(),
+                }],
+                approval_ends_undo: true,
+                happened: vec![crate::protocol::Happened::Ran],
+                connect: Some(crate::protocol::ConnectNeed {
+                    integration: Some(String::from("acme"))
+                }),
+            }],
+        }),
+        WireResponse::Approvals {
+            entries: vec![WireEntry {
+                id: 1,
+                tool: String::from("run_code"),
+                text: String::from("x"),
+                connect: Some(littleguy_acp::wire::ConnectNeed {
+                    integration: Some(String::from("acme"))
+                }),
+            }],
+        }
+    );
 }
 
 #[test]

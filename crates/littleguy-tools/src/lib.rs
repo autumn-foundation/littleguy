@@ -135,8 +135,7 @@ fn window(text: &str, offset: usize, max: usize) -> (String, bool, usize) {
 fn offset_field(input: &serde_json::Value) -> Result<usize, AgentError> {
     match input.get("offset") {
         None | Some(serde_json::Value::Null) => Ok(0),
-        Some(value) => value
-            .as_u64()
+        Some(value) => littleguy_core::tool_args::whole_u64(value)
             .and_then(|offset| usize::try_from(offset).ok())
             .ok_or_else(|| refuse("`offset` must be a whole number of characters, from 0")),
     }

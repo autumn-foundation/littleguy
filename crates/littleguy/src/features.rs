@@ -437,6 +437,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "[model] tick_name",
             "tick-model",
         ),
+        (
+            config.model.tick_reasoning.is_some(),
+            "[model] tick_reasoning",
+            "tick-model",
+        ),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
         (config.council.is_some(), "[council]", "council"),
@@ -666,6 +671,11 @@ mod tests {
         (
             "owner = \"mark\"\n[model]\ntick_name = \"vendor/cheap\"",
             "[model] tick_name",
+            "tick-model",
+        ),
+        (
+            "owner = \"mark\"\n[model]\ntick_reasoning = \"low\"",
+            "[model] tick_reasoning",
             "tick-model",
         ),
         ("owner = \"mark\"\n[heartbeat]", "[heartbeat]", "heartbeat"),

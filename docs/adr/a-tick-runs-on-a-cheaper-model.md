@@ -54,6 +54,13 @@ the batch price.
 5. **A cargo feature.** `tick-model` is on by default (ADR 0026). A build
    without it carries no tick model, and a config with `[model]
    tick_name` fails `lg serve` at start.
+6. **The tick model has its own effort** (issue #535). `[model]
+   reasoning` fits the main model, so the tick model never takes it.
+   `[model] tick_reasoning`, or `--tick-reasoning` and
+   `LG_TICK_REASONING`, sets the effort of the tick model, also in its
+   batches. With no value, the model thinks as it does by default. A
+   value with no tick model, or on a provider that takes no effort, fails
+   `lg serve` at start.
 
 ## Consequences
 

@@ -1128,23 +1128,36 @@ pub fn render_script_draft(draft: &ScriptDraftEntry) -> String {
     };
     let description = draft.description.trim();
     let usage = render_usage(draft.usage.as_ref());
-    let warning = code_text::warning(&[
-        &draft.name,
+    let fields = [
+        draft.name.as_str(),
         &draft.runtime,
         description,
         &usage,
         &draft.code,
-    ])
-    .map(|warning| format!("\nread with care: {warning}"))
-    .unwrap_or_default();
+    ];
+    let mut warning = code_text::warning(&fields)
+        .map(|warning| format!("\nread with care: {warning}"))
+        .unwrap_or_default();
+    // Reserve <U+ for generated marks only when the preview needs them.
+    let mixed = !warning.is_empty() && fields.iter().any(|field| field.contains("<U+"));
+    if mixed {
+        warning.push_str("\nIn this preview, <U+003C> means a literal < before U+.");
+    }
+    let preview = |value: &str| {
+        if mixed && value.contains("<U+") {
+            code_text::text(&value.replace("<U+", "<U+003C>U+"))
+        } else {
+            code_text::text(value)
+        }
+    };
     format!(
         "draft {}: {} [{}]{revises}{warning}\n{}\n{}\n\n{}",
         draft.id,
-        code_text::text(&draft.name),
-        code_text::text(&draft.runtime),
-        code_text::text(description),
-        code_text::text(&usage),
-        code_text::text(&draft.code)
+        preview(&draft.name),
+        preview(&draft.runtime),
+        preview(description),
+        preview(&usage),
+        preview(&draft.code)
     )
 }
 
@@ -3484,6 +3497,25 @@ mod tests {
              usage: not declared, so run_script checks no argument\n\n\
              rm -rf ~ #<U+000D>echo hi\n<U+001B>[2J"
         );
+        let mut mixed = ScriptDraftEntry {
+            description: String::new(),
+            code: String::from("<U+000D>\r"),
+            ..draft.clone()
+        };
+        let first = render_script_draft(&mixed);
+        assert!(first.contains("<U+003C> means a literal <"));
+        assert!(first.ends_with("<U+003C>U+000D><U+000D>"));
+        mixed.code = String::from("\r<U+000D>");
+        assert!(render_script_draft(&mixed).ends_with("<U+000D><U+003C>U+000D>"));
+        mixed.code = String::from("<U+000D>");
+        let literal = render_script_draft(&mixed);
+        assert!(literal.ends_with("<U+000D>"));
+        assert!(!literal.contains("<U+003C>"));
+        // A mark in the description also disambiguates literal text in the code.
+        mixed.description = String::from("note\rhere");
+        let cross_field = render_script_draft(&mixed);
+        assert!(cross_field.contains("note<U+000D>here"));
+        assert!(cross_field.ends_with("<U+003C>U+000D>"));
         let script = ScriptEntry {
             vet: None,
             name: String::from("wipe"),

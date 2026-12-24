@@ -140,6 +140,25 @@ fn a_tidy_holds_the_mark_before_a_name() {
     assert!(tidied(TEXT, "be kind", &edit("Be brief.", "Be ...kind.")).is_ok());
 }
 
+/// An edit inside a word makes a word that neither side holds.
+#[test]
+fn a_tidy_changes_whole_words() {
+    let text = "Read /safe/file.\n(Be *brief*.) Run cut_text now.";
+    let tidy = |replace: &str, with: &str| tidied(text, "use few words", &edit(replace, with));
+    for (replace, with) in [
+        ("safe", "other"),
+        ("Read /safe", "Read"),
+        ("cut", "drop"),
+        ("text now.", "now."),
+        ("/file.", "."),
+    ] {
+        assert_eq!(tidy(replace, with), Err(Refusal::InsideWord), "{replace}");
+    }
+    for replace in ["Be *brief*.", "brief", "Read", "Run"] {
+        assert!(tidy(replace, "use few").is_ok(), "{replace}");
+    }
+}
+
 proptest! {
     /// Whatever the model says, an edit that passes changes one passage,
     /// stays in its length and brings no number.

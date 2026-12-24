@@ -35,6 +35,7 @@ changes this agent.
   and writes it again with the answer in it. The kernel refuses an edit
   when:
   - the text does not hold the passage exactly once,
+  - the passage starts or ends inside a word,
   - it has more words than the passage and the answer together,
   - it brings a number, a link, a path, a flag or a code name that neither the text
     nor the answer holds,

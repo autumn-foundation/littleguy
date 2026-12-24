@@ -29,6 +29,12 @@ pub const MAX_ASK_CHARS: usize = 300;
 /// The most characters of an answer that a tidy fits in.
 pub const MAX_ANSWER_CHARS: usize = 4000;
 
+/// The punctuation of prose that can stand right before a word.
+const OPENS: &str = "'\"\u{2018}\u{201c}`*([{<>|,;:!?";
+
+/// The punctuation of prose that can stand right after a word.
+const CLOSES: &str = "'\"\u{2019}\u{201d}`*)]}<>|,;:!?.\u{2026}";
+
 /// The words that make a rule stricter. An edit that adds one adds a rule
 /// that nobody asked for.
 const STRICT: [&str; 8] = [
@@ -72,6 +78,9 @@ pub enum Refusal {
     /// The text does not hold the passage exactly once.
     #[error("the text holds the passage to replace {0} times, not once")]
     NotOnce(usize),
+    /// The passage starts or ends inside a word.
+    #[error("the passage starts or ends inside a word")]
+    InsideWord,
     /// The edit changes nothing.
     #[error("the edit changes nothing")]
     Same,
@@ -111,6 +120,9 @@ pub fn tidied(text: &str, answer: &str, reply: &str) -> Result<Edit, Refusal> {
     if times != 1 {
         return Err(Refusal::NotOnce(times));
     }
+    if !on_word_edges(text, replace) {
+        return Err(Refusal::InsideWord);
+    }
     if replace == with {
         return Err(Refusal::Same);
     }
@@ -145,6 +157,20 @@ pub fn tidied(text: &str, answer: &str, reply: &str) -> Result<Edit, Refusal> {
     })
 }
 
+/// Whether `passage` starts and ends at the edge of a word of `text`. Only
+/// the punctuation of prose may touch it. Else an edit of `safe` in
+/// `/safe/file` makes a new path.
+fn on_word_edges(text: &str, passage: &str) -> bool {
+    let Some((before, after)) = text.split_once(passage) else {
+        return false;
+    };
+    let touches = |side: Option<&str>, marks: &str| {
+        side.is_none_or(|part| part.chars().all(|c| marks.contains(c)))
+    };
+    touches(before.rsplit(char::is_whitespace).next(), OPENS)
+        && touches(after.split(char::is_whitespace).next(), CLOSES)
+}
+
 /// The first JSON object of `reply`, when it parses.
 fn object_in(reply: &str) -> Option<Value> {
     let start = reply.find('{')?;
@@ -173,7 +199,7 @@ fn tokens(text: &str) -> Vec<String> {
 /// start stays, since `.env`, `../a` and `--force` are not `env`, `/a` and
 /// `force`.
 fn bare(word: &str) -> &str {
-    let word = word.trim_start_matches(|c: char| "'\"`*([{<>|,;:!?".contains(c));
+    let word = word.trim_start_matches(|c: char| OPENS.contains(c));
     // Dots right before a word are an ellipsis.
     let after = word.trim_start_matches('.');
     let ellipsis = word.starts_with("..") && after.starts_with(char::is_alphanumeric);

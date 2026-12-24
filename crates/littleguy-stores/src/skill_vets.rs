@@ -11,7 +11,6 @@ use autumn_harvest_agent::AgentError;
 use rusqlite::{OptionalExtension, params};
 
 use super::SqliteStores;
-use crate::skill_evals::TrialUsage;
 
 /// The vet of a skill.
 pub const SKILL: &str = "skill";
@@ -409,35 +408,6 @@ impl SqliteStores {
                     cleared: n(2)?,
                     passed: n(3)?,
                     declined: n(4)?,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    /// The vet calls since `since_ms`, one row per model, the most
-    /// expensive first. The `spend` answer adds them as `(skill vet)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the store fails.
-    pub fn vet_spend(&self, since_ms: i64) -> Result<Vec<TrialUsage>, AgentError> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT model, COUNT(*), SUM(COALESCE(input_tokens, 0)), \
-                 SUM(COALESCE(output_tokens, 0)), SUM(COALESCE(cost_usd_micros, 0)), \
-                 SUM(cost_usd_micros IS NULL) FROM skill_vets \
-                 WHERE at_ms >= ?1 AND model <> '' GROUP BY model ORDER BY 5 DESC, model",
-            )?;
-            let rows = statement.query_map(params![since_ms], |row| {
-                let n = |i: usize| row.get::<_, i64>(i).map(|n| u64::try_from(n).unwrap_or(0));
-                Ok(TrialUsage {
-                    model: row.get(0)?,
-                    calls: n(1)?,
-                    input_tokens: n(2)?,
-                    output_tokens: n(3)?,
-                    cost_usd_micros: n(4)?,
-                    unpriced: n(5)?,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)

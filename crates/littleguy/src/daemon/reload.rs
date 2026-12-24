@@ -19,14 +19,14 @@ use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentHarness, AgentModel, LiveSink, sqlite};
 use jiff::Timestamp;
 use littleguy_channels::Service;
-use littleguy_core::reload::{Merge, merge};
+use littleguy_core::reload::{Merge, merge, profile_changes};
 use littleguy_core::{Config, SenderId};
 use littleguy_stores::SqliteStores;
 
 use super::{Daemon, harness, routing, warn_unreachable};
 use crate::brief::BriefDelivery;
 use crate::chats::Chats;
-use crate::protocol::Response;
+use crate::protocol::{HeldSections, Response};
 #[cfg(any(feature = "heartbeat", feature = "reflection"))]
 use crate::wake::Due;
 use crate::wake::Wake;
@@ -1428,13 +1428,15 @@ pub(super) fn config_allowed(config: &Config) -> BTreeSet<SenderId> {
         .collect()
 }
 
-/// The answer to a reload.
-pub(super) fn reloaded(merge: &Merge) -> Response {
+/// The answer to a reload. `held` names what an op in a wait does not see
+/// yet ([`Daemon::held_sections`]).
+pub(super) fn reloaded(merge: &Merge, held: Option<HeldSections>) -> Response {
     let names = |list: &[&str]| list.iter().map(|name| (*name).to_owned()).collect();
     Response::Reloaded {
         applied: names(&merge.applied),
         restart: names(&merge.restart),
         notes: merge.notes.clone(),
+        held,
     }
 }
 
@@ -1603,7 +1605,10 @@ impl Daemon {
         {
             self.refine = built.refine;
         }
-        self.kit.config = config;
+        let old = std::mem::replace(&mut self.kit.config, config);
+        // Two reloads can come before the engine reads the profile again.
+        // The engine then still runs on the first config.
+        self.profile_read.get_or_insert_with(|| Box::new(old));
         // The engine reads the profile again before the next op.
         self.reload_due = true;
         // The refine loop or the skills folder may have changed.
@@ -1614,6 +1619,23 @@ impl Daemon {
         }
         tracing::info!(applied = ?merge.applied, restart = ?merge.restart, "the config reloaded");
         Ok(merge)
+    }
+
+    /// The profile sections that the op in a wait does not see, with the
+    /// request that it waits on. The op finishes on the profile of its
+    /// start (issue #487).
+    ///
+    /// It compares with the profile that the engine read last, not with the
+    /// config before this reload. The file watch often takes a save first,
+    /// and `lg reload` then changes nothing but must still say what waits.
+    pub(super) fn held_sections(&self) -> Option<HeldSections> {
+        let approval = self.waiting?;
+        let read = self.profile_read.as_deref()?;
+        let sections = profile_changes(read, &self.kit.config);
+        (!sections.is_empty()).then(|| HeldSections {
+            approval,
+            sections: sections.into_iter().map(String::from).collect(),
+        })
     }
 }
 
@@ -1741,7 +1763,7 @@ pub(super) async fn reload_job(
     }
     #[cfg(not(feature = "camel"))]
     let _ = (camel, tasks, jobs);
-    reloaded(&merge)
+    reloaded(&merge, daemon.held_sections())
 }
 
 /// Runs the camel routes of `mapper`. The first route starts camel, with

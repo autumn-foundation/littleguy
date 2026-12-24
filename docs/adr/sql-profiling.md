@@ -24,8 +24,8 @@ and signals.
   is a bound parameter, so a text holds no row. The profiler keeps 1,000
   texts at most.
 - **Each call reports its wait and its hold.** A store call takes its
-  caller with `#[track_caller]`. A read of the runtime database opens a
-  `Profiled` connection, which records its call when it drops.
+  caller with `#[track_caller]`. A read of the runtime database does too
+  (`RuntimeFile::read`, ADR `the-owner-reads-keep-a-connection`).
 - **A slow one is logged and kept.** At 50 ms or more (`LG_SLOW_QUERY_MS`)
   it logs at `warn` under the target `littleguy::sql`, with its call site.
   The last 100 stay in memory.
@@ -122,6 +122,15 @@ schema version. Four reads change:
   snapshot, and walks only the events after its last read. The engine
   gains the `harvest_entity_state` projection on SQLite in
   autumn-harvest#3088. littleguy reads it after the engine upgrade.
+
+- **The skills listing.** Each view of the goals, skills, patches and
+  scripts tabs reads it. It read the vet, the accepted drafts, the eval
+  run and the trials of each skill, each draft and each run alone: 211
+  statements for 32 kept skills. On a tenant database each of those reads
+  opened its own connection. Now `skill_listing` reads each kind once for
+  every item, by a JSON list of keys, so the count does not grow with the
+  library. `cargo xtask profile sql --skills 32` measures it, and
+  `docs/sql-profiles/skills-listing/` keeps the counters.
 
 ## Consequences
 

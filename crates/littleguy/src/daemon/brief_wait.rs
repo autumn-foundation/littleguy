@@ -14,7 +14,6 @@
 //! The rhythm reads the same turns, so this read shares its purge check.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use anyhow::Result;
 use autumn_harvest::policy::Schedule;
@@ -27,6 +26,7 @@ use littleguy_core::Config;
 use littleguy_core::brief_wait::{Brief, DEFAULT_DAYS, Day, MAX_DAYS, tally};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::conversations::times;
+use littleguy_stores::runtime_reads::RuntimeReads;
 use littleguy_stores::tick_log::MAX_BRIEFS;
 
 use crate::protocol::Response;
@@ -43,7 +43,7 @@ const DAY_MS: i64 = 86_400_000;
 /// Returns an error when the file or the tick log cannot be read.
 pub(super) fn answer(
     config: &Config,
-    db: &Path,
+    db: &RuntimeReads,
     stores: Option<&SqliteStores>,
     assistant: &AgentId,
     days: Option<u32>,
@@ -292,7 +292,7 @@ mod tests {
         let assistant = AgentId::new("littleguy", "assistant").unwrap();
         match answer(
             &config,
-            &dir.path().join("lg.db"),
+            &RuntimeReads::new(dir.path().join("lg.db")),
             Some(&stores),
             &assistant,
             Some(3),

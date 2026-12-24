@@ -17,6 +17,12 @@
 //! of [`FAILURES`] once, in a fresh home, and scores what `lg` prints. A
 //! message names the cause, states the fix and points to a doc: three
 //! booleans per failure. The inventory measures and does not fail the run.
+//!
+//! It also starts `lg serve` on each `toml` block of the README, as
+//! written ([`blocks`]). A block that stops the daemon with no next step
+//! fails the run.
+
+mod blocks;
 
 use std::fmt::Write as _;
 use std::fs::File;
@@ -154,7 +160,7 @@ pub const DOC_MARKS: [&str; 3] = ["README", "lg.toml.example", "docs/"];
 
 /// The failures of a first run. Each one is a step of the README or the
 /// config example done a little wrong, as a reader at 2am does it.
-pub const FAILURES: [Failure; 8] = [
+pub const FAILURES: [Failure; 9] = [
     Failure {
         name: "chat before serve",
         config: None,
@@ -214,6 +220,16 @@ pub const FAILURES: [Failure; 8] = [
         args: &["serve", "--model", "openai"],
         cause: "--model-name",
         fix: "--model-name",
+    },
+    Failure {
+        name: "a section of a feature that the build leaves out",
+        config: Some("[[camel.route]]\nid = \"inbox\"\nfrom = \"file:/tmp/lg-inbox\"\n"),
+        no_user: false,
+        env: &[],
+        daemon: false,
+        args: &["serve"],
+        cause: "`camel` feature",
+        fix: "--features camel",
     },
     Failure {
         name: "a second serve",
@@ -289,7 +305,10 @@ struct Background {
 
 impl Drop for Background {
     fn drop(&mut self) {
-        // The process can be gone already, and a drop cannot fail.
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        // The process can end right now, and a drop cannot fail.
         let _ = Process::new("kill")
             .args(["-TERM", &self.child.id().to_string()])
             .status();
@@ -614,6 +633,7 @@ pub fn run(root: &Path, args: &OnrampArgs) -> Result<()> {
         }
     }
     let (errors, full) = inventory(root, &mut log)?;
+    let (config_blocks, stuck) = blocks::run(root, &readme, &mut log)?;
     let target = root.join("target").join("onramp");
     fs::create_dir_all(&target)?;
     let path = target.join("onramp.log");
@@ -642,6 +662,8 @@ pub fn run(root: &Path, args: &OnrampArgs) -> Result<()> {
         "{full} of {} error messages name the cause, state the fix and point to a doc",
         FAILURES.len()
     );
+    println!();
+    print!("{config_blocks}");
     println!(
         "{} runs in {:.1}s; the log is {}",
         table.len(),
@@ -650,6 +672,9 @@ pub fn run(root: &Path, args: &OnrampArgs) -> Result<()> {
     );
     if failed > 0 {
         bail!("{failed} steps of the first-run journey failed");
+    }
+    if stuck > 0 {
+        bail!("{stuck} config blocks of README.md stop lg serve with no next step");
     }
     Ok(())
 }

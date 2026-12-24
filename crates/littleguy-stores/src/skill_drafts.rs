@@ -98,11 +98,11 @@ pub struct KeptRecord {
 }
 
 /// The columns of a draft, in the order that [`draft_of`] reads them.
-const DRAFT_COLUMNS: &str = "id, name, description, body, created_ms, null_hypothesis, evals, \
+pub(crate) const DRAFT_COLUMNS: &str = "id, name, description, body, created_ms, null_hypothesis, evals, \
                              record, trace, variant_of, proposed_name, merge_of, scope";
 
 /// Reads a draft from a row of [`DRAFT_COLUMNS`].
-fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
+pub(crate) fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
     Ok(SkillDraft {
         id: row.get(0)?,
         name: row.get(1)?,

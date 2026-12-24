@@ -804,8 +804,7 @@ impl Turns {
             return Ok(());
         };
         self.prune_if_due(dir);
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        crate::turn_store::private_dir(dir)?;
         crate::turn_store::write_atomic(&path, bytes.as_bytes())
     }
 
@@ -2487,6 +2486,24 @@ mod tests {
         assert!(model.finish(&talk(0), &sent, &answer).is_ok());
         // The memory keeps the turn.
         assert_eq!(replayed(&model.body(&talk(1))), [true]);
+    }
+
+    /// A raw turn holds what the assistant says to the owner.
+    #[test]
+    fn another_user_reads_no_turn_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let turns = dir.path().join("turns");
+        let model = ClaudeModel::new("sk-test").turn_dir(turns.clone());
+        finish(&model, &talk(0), &thought("s0", "answer 0", DEFAULT_MODEL));
+        assert_eq!(std::fs::read_dir(&turns).unwrap().count(), 1);
+        assert_eq!(mode(&turns), 0o700, "a new folder");
+        // An older daemon left the folder open to every user.
+        std::fs::set_permissions(&turns, std::fs::Permissions::from_mode(0o755)).unwrap();
+        finish(&model, &talk(1), &thought("s1", "answer 1", DEFAULT_MODEL));
+        assert_eq!(std::fs::read_dir(&turns).unwrap().count(), 2);
+        assert_eq!(mode(&turns), 0o700, "an old folder");
     }
 
     #[test]

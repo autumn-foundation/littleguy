@@ -19,6 +19,9 @@
 //! - `drift`: how what the memory held about a topic moved over time
 //!   (Kairos, Aura and Thermos on a copy that rebuilds a history, ADR
 //!   `drift-of-a-topic`).
+//! - `changes`: what came, went and changed in the memory between two
+//!   times, with the old words of an entry beside the new (ADR
+//!   `changes-between-two-times`).
 //! - `unlinked`: the memories close in meaning that no entity or run ties
 //!   together (Wormhole on an indexed copy, ADR `unlinked-memories`). It
 //!   needs the entity graph.
@@ -26,8 +29,9 @@
 //!   fact (Prophet on a copy of the entity graph, ADR
 //!   `related-through-shared-entities`). It needs the entity graph.
 //!
-//! Each view shows current nodes of the scopes of the owner only, and
-//! `audit` the ended entries of its flags. A fact or an episode can hold
+//! Each view shows current nodes of the scopes of the owner only. `audit`
+//! also shows the ended entries of its flags, and `changes` what the memory
+//! held at one of its two times. A fact or an episode can hold
 //! what a page said, so the tool carries the `untrusted_input` label, as
 //! `recall` does.
 //!
@@ -51,7 +55,7 @@ use littleguy_stores::aletheia::explore::{
     typical_limits,
 };
 #[cfg(feature = "explore-history")]
-use littleguy_stores::aletheia::explore::{Drift, Drifted, drift_limits};
+use littleguy_stores::aletheia::explore::{Changes, Diff, Drift, Drifted, Listed, drift_limits};
 #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
 use littleguy_stores::aletheia::explore::{Gaps, Related, Relation, Unlinked, unlinked_limits};
 #[cfg(feature = "explore-copy")]
@@ -76,6 +80,8 @@ pub const VIEWS: &[&str] = &[
     "unlinked",
     #[cfg(feature = "explore-history")]
     "drift",
+    #[cfg(feature = "explore-history")]
+    "changes",
 ];
 
 fn refuse(message: impl Into<String>) -> AgentError {
@@ -110,6 +116,9 @@ pub enum View {
     /// How what the memory held about a topic moved over time.
     #[cfg(feature = "explore-history")]
     Drift(Drift),
+    /// What changed in the memory between two times.
+    #[cfg(feature = "explore-history")]
+    Changes(Changes),
 }
 
 /// The whole number at `key`, held in `low..=high`, or `default` when the
@@ -275,6 +284,42 @@ fn drift(
     }))
 }
 
+/// How long before `until` a `changes` view starts when the call names no
+/// `since`: 7 days.
+#[cfg(feature = "explore-history")]
+const CHANGES_SPAN_MS: i64 = 7 * 86_400_000;
+
+/// The `changes` view that `input` asks for, in `scopes`, at `now_ms`. A
+/// date is a whole day, so `since` takes its start and `until` its end.
+#[cfg(feature = "explore-history")]
+fn changes(
+    input: &Value,
+    scopes: littleguy_stores::aletheia::Recall,
+    now_ms: i64,
+) -> Result<View, AgentError> {
+    use jiff::civil::Time;
+
+    use crate::recall::time_of;
+    let until_ms = maybe_words(input, "until")?
+        .filter(|text| !text.trim().eq_ignore_ascii_case("now"))
+        .map(|text| time_of("until", &text, Time::MAX))
+        .transpose()?
+        .map_or(now_ms, |until| until.min(now_ms));
+    let since_ms = maybe_words(input, "since")?
+        .map(|text| time_of("since", &text, Time::midnight()))
+        .transpose()?
+        .unwrap_or_else(|| until_ms.saturating_sub(CHANGES_SPAN_MS));
+    if since_ms >= until_ms {
+        return Err(refuse("`since` must be before `until`, and before now"));
+    }
+    Ok(View::Changes(Changes {
+        scopes,
+        since_ms,
+        until_ms,
+        limit: count(input, "limit", (1, MAX_ROWS, DEFAULT_ROWS))?,
+    }))
+}
+
 /// The `unlinked` view that `input` asks for, in `scopes`.
 #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
 fn unlinked(input: &Value, scopes: littleguy_stores::aletheia::Recall) -> Result<View, AgentError> {
@@ -302,6 +347,33 @@ fn unlinked(input: &Value, scopes: littleguy_stores::aletheia::Recall) -> Result
     }))
 }
 
+/// The `thread` view that `input` asks for, in `scopes`.
+fn thread(input: &Value, scopes: littleguy_stores::aletheia::Recall) -> Result<View, AgentError> {
+    Ok(View::Thread(Thread {
+        scopes,
+        topic: words(input, "topic", "the topic to follow")?,
+        depth: count(
+            input,
+            "depth",
+            (
+                thread_limits::MIN_DEPTH,
+                thread_limits::MAX_DEPTH,
+                thread_limits::DEFAULT_DEPTH,
+            ),
+        )?,
+        threshold: score(
+            input,
+            "threshold",
+            (
+                thread_limits::MIN_THRESHOLD,
+                thread_limits::MAX_THRESHOLD,
+                thread_limits::DEFAULT_THRESHOLD,
+            ),
+        )?,
+        limit: count(input, "limit", (1, MAX_ROWS, DEFAULT_ROWS))?,
+    }))
+}
+
 /// The view that `input` asks for, in the memory of `scope`, at `now_ms`.
 ///
 /// # Errors
@@ -312,29 +384,7 @@ pub fn parse(input: &Value, scope: &MemoryScope, now_ms: i64) -> Result<View, Ag
     let scopes = crate::recall::scopes(scope);
     let rows = (1, MAX_ROWS, DEFAULT_ROWS);
     match input["view"].as_str().unwrap_or_default() {
-        "thread" => Ok(View::Thread(Thread {
-            scopes,
-            topic: words(input, "topic", "the topic to follow")?,
-            depth: count(
-                input,
-                "depth",
-                (
-                    thread_limits::MIN_DEPTH,
-                    thread_limits::MAX_DEPTH,
-                    thread_limits::DEFAULT_DEPTH,
-                ),
-            )?,
-            threshold: score(
-                input,
-                "threshold",
-                (
-                    thread_limits::MIN_THRESHOLD,
-                    thread_limits::MAX_THRESHOLD,
-                    thread_limits::DEFAULT_THRESHOLD,
-                ),
-            )?,
-            limit: count(input, "limit", rows)?,
-        })),
+        "thread" => thread(input, scopes),
         #[cfg(feature = "entity-graph")]
         "about" => Ok(View::About(About {
             scopes,
@@ -398,6 +448,8 @@ pub fn parse(input: &Value, scope: &MemoryScope, now_ms: i64) -> Result<View, Ag
         })),
         #[cfg(feature = "explore-history")]
         "drift" => drift(input, scopes, now_ms),
+        #[cfg(feature = "explore-history")]
+        "changes" => changes(input, scopes, now_ms),
         #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
         "unlinked" => unlinked(input, scopes),
         other => Err(refuse(format!(
@@ -753,6 +805,53 @@ pub fn drift_reply(found: &Drifted) -> Value {
     })
 }
 
+/// `ms` as an RFC 3339 time in UTC, or null when it is out of range.
+#[cfg(feature = "explore-history")]
+fn stamped(ms: i64) -> Value {
+    crate::stamp::from_millis(ms).map_or(Value::Null, |at| {
+        json!(at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
+    })
+}
+
+/// One list of a `changes` reply, each row through `row`.
+#[cfg(feature = "explore-history")]
+fn listed<T>(list: &Listed<T>, row: impl Fn(&T) -> Value) -> Value {
+    json!({
+        "rows": list.rows.iter().map(row).collect::<Vec<_>>(),
+        "more": list.more,
+    })
+}
+
+/// The reply for what changed between the two times of `asked`.
+#[cfg(feature = "explore-history")]
+#[must_use]
+pub fn changes_reply(asked: &Changes, found: &Diff) -> Value {
+    json!({
+        "view": "changes",
+        "since": stamped(asked.since_ms),
+        "until": stamped(asked.until_ms),
+        "held_since": found.held_since,
+        "held_until": found.held_until,
+        "undated": found.undated,
+        "passed": found.passed,
+        "added": listed(&found.added, |hit| row_as(hit, None)),
+        "ended": listed(&found.ended, |ended| {
+            let mut row = row_as(&ended.entry, None);
+            row["ended"] = stamped(ended.ended_ms);
+            if let Some(by) = &ended.ended_by {
+                row["ended_by"] = json!(by);
+            }
+            row
+        }),
+        "changed": listed(&found.changed, |changed| {
+            json!({
+                "from": row_as(&changed.from, None),
+                "to": row_as(&changed.to, None),
+            })
+        }),
+    })
+}
+
 /// The reply for the memories that nothing ties together.
 #[cfg(all(feature = "explore-copy", feature = "entity-graph"))]
 #[must_use]
@@ -810,6 +909,8 @@ pub async fn run(stores: &AletheiaStores, view: &View) -> Result<Value, AgentErr
         View::Unlinked(unlinked) => unlinked_reply(&stores.unlinked(unlinked).await?),
         #[cfg(feature = "explore-history")]
         View::Drift(drift) => drift_reply(&stores.drift(drift).await?),
+        #[cfg(feature = "explore-history")]
+        View::Changes(changes) => changes_reply(changes, &stores.changes(changes).await?),
     })
 }
 
@@ -822,7 +923,8 @@ fn now_ms() -> i64 {
 fn description() -> String {
     let mut text = String::from(
         "Look at your memory in ways that `recall` cannot. It only reads, and shows current \
-         entries only. A fact with `outside: true` came from outside text. Pick one `view`: `thread` follows a `topic` through your episodes and \
+         entries only, unless a view says more. A fact with `outside: true` came from outside \
+         text. Pick one `view`: `thread` follows a `topic` through your episodes and \
          facts: `inside` stays on the topic, oldest first, and `edge` is where it turns into \
          something else. ",
     );
@@ -865,7 +967,14 @@ fn description() -> String {
              of `jumps` moved at least `threshold` from the jump before, with the `facts` that \
              came in since and still stand. Facts from outside text \
              never count, and `outside` says how many it left out. The times are when your \
-             memory held a fact, not when it was true.",
+             memory held a fact, not when it was true. `changes` says what your memory gained \
+             and lost between `since` and `until`, by default in the last 7 days: `added` and \
+             `ended` entries, and `changed` ones with their words `from` before `to` after. It \
+             covers facts, notes, ideas, goals, skills and scripts, and it does show entries \
+             that ended (`current: false`). `ended_by` is the newer fact that made one false, \
+             `passed` counts the versions that came and went in between, and `undated` the \
+             entries that may be newer than `since`. Use it for what is new, or what you \
+             dropped.",
         );
     }
     if cfg!(all(feature = "explore-copy", feature = "entity-graph")) {
@@ -908,7 +1017,10 @@ const fn max_pool() -> u64 {
 fn schema() -> Value {
     #[cfg_attr(
         not(feature = "explore-copy"),
-        expect(unused_mut, reason = "only `themes` and `drift` add a key")
+        expect(
+            unused_mut,
+            reason = "only the views on a copy and of the history add a key"
+        )
     )]
     let mut schema = json!({
         "type": "object",
@@ -943,6 +1055,14 @@ fn schema() -> Value {
             "minimum": drift_limits::MIN_BUCKETS,
             "maximum": drift_limits::MAX_BUCKETS,
             "description": "`drift`: the spans of time to compare. Default 6.",
+        });
+        schema["properties"]["since"] = json!({
+            "type": "string",
+            "description": "`changes`: the first time, RFC 3339 or a date (its start, in UTC). Default 7 days before `until`.",
+        });
+        schema["properties"]["until"] = json!({
+            "type": "string",
+            "description": "`changes`: the second time, RFC 3339 or a date (its end, in UTC). Default now.",
         });
         schema["properties"]["pool"]["description"] = json!(
             "`typical`: the nodes to shape, at most 50, default 20. `themes`: the entries to \

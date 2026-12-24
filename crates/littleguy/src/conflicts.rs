@@ -421,7 +421,12 @@ async fn meaning(
 }
 
 /// Writes the ended entry `id` into its block again, in `store`, the
-/// memory store below the hold. Returns the end.
+/// memory store below `facts::Superseding`. Returns the end.
+///
+/// The entry keeps the date that it had, so it never looks as new as the
+/// fact that ended it. A block holds one current fact for each key. So a
+/// newer fact with the key of the entry ends, and gets an end of its own
+/// that the owner can restore (issue 331).
 ///
 /// # Errors
 ///
@@ -437,18 +442,38 @@ pub async fn restore(
         Some(_) => return Err(format!("end {id} is restored already")),
         None => return Err(format!("{id} is not an end of a fact")),
     };
-    let add = MemoryOp::Add {
-        block: end.block.clone(),
-        text: conflict::without_date(&end.entry),
-    };
     let scope = MemoryScope::new(end.scope.clone());
+    // A saved attempt may be in the block already, so its row names the fact
+    // that it replaces.
+    let displaced = if end.attempt.is_some() {
+        end.displaced.clone()
+    } else {
+        store
+            .load(&scope)
+            .await
+            .map_err(|error| format!("end {id} did not restore: {error}"))?
+            .iter()
+            .find(|block| block.label == end.block)
+            .and_then(|block| crate::facts::replaced(&block.entries, &end.entry).cloned())
+    };
+    let op = match &displaced {
+        Some(old) => MemoryOp::Replace {
+            block: end.block.clone(),
+            old: old.clone(),
+            text: end.entry.clone(),
+        },
+        None => MemoryOp::Add {
+            block: end.block.clone(),
+            text: end.entry.clone(),
+        },
+    };
     crate::held::apply_once(
         store,
         &scope,
-        add,
+        op,
         &format!("restore:{id}"),
         end.attempt,
-        |state| record.save_end_attempt(id, state),
+        |state| record.save_end_attempt(id, state, displaced.as_deref()),
     )
     .await
     .map_err(|error| format!("end {id} did not restore: {error}"))?;

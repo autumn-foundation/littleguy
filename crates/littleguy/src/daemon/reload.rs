@@ -539,8 +539,9 @@ impl Kit {
                 &self.stores()?,
                 #[cfg(feature = "followups")]
                 &self.wake_links,
+                // With no `[refine]`, the owner cannot accept a draft.
                 #[cfg(feature = "skills")]
-                &self.skills_dir,
+                config.refine.is_some().then_some(&self.skills_dir),
             ));
         }
         #[cfg(feature = "patches")]
@@ -1050,6 +1051,10 @@ impl Kit {
         // The mark counts a call of a tool that it does not know, so it
         // learns the final list, with the summary and the meta tools.
         self.untrusted.learn(tools.all());
+        // The mask leaves a placeholder in an earlier call. No tool takes
+        // it as a text.
+        #[cfg(feature = "masking")]
+        let tools = tools.uncopied();
         // Each tool call goes in the traces, so the tick log can say what a
         // tick did (ADR 0028).
         #[cfg(feature = "self-debug")]

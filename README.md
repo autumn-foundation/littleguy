@@ -757,6 +757,8 @@ of a waiting draft revises it, and a name close to another one, such as
 `read-a-web-page` next to `read-a-page`, is refused unless littleguy says
 that the two differ. Skills reach the
 assistant through the refine overlay, so they need a `[refine]` section.
+Without one, no skill loads and littleguy drafts none, and the log of
+`lg serve` says so when the folder holds a skill.
 [ADR 0024](docs/adr/0024-skills.md) explains the design. Skills come with
 the `skills` feature, which is on by default and needs `refine`.
 
@@ -815,9 +817,9 @@ tick cannot act outside or write anything that people see, save a tool
 that you name in `[permissions] tools`. A coordinator can then ask its
 children how the work goes on each heartbeat, and a heartbeat can post to
 the board. A mail or another send still waits for you. There is no cap
-unless you set one in `[permissions.caps]`. The old keys
-`[tools] tick_writes`, `[tools.tick_calls]` and a project's `ticks` still
-load, with a note at start. When it has news, the answer waits in the web chat, labelled
+unless you set one in `[permissions.caps]`.
+The old keys `[tools] tick_writes`, `[tools.tick_calls]` and a project's
+`ticks` still load, with a note at start. When it has news, the answer waits in the web chat, labelled
 "littleguy, on its own". Each page then shows a badge on **Chat**, and
 the tab title gets a `(n)` prefix
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the
@@ -1144,6 +1146,12 @@ sandbox at the next start. A reload keeps the toolchain of the start,
 and names `sandbox.toolchains` as a part that waits.
 [ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
 
+The sandbox gets the `rustup default` of the host, not the toolchain that
+a project names in its `rust-toolchain.toml`. `lg serve` logs a warning at
+start for a `read_only` project that names another one. To build with it,
+make it the default (`rustup default 1.99.1`) and restart `lg serve`, or
+name it with the long form below.
+
 The long form names each path itself. With `files = "private"`,
 `read_only` mounts host folders in the new root of each call. `path` puts
 folders before the `PATH` of each call, and `[sandbox.env]` gives each
@@ -1171,7 +1179,10 @@ RUSTFLAGS = "-Clinker-features=-lld"
 ```
 
 The code then runs `cargo build --offline --locked --manifest-path
-/home/sprite/src/myproject/Cargo.toml --target-dir target`. The new root
+/home/sprite/src/myproject/Cargo.toml --target-dir target`. A read-only
+project needs its `Cargo.lock`: with none, cargo tries to write one and
+fails, with `Read-only file system (os error 30)` when `--locked` is off.
+Run `cargo generate-lockfile` in the project on the host first. The new root
 has no `/proc`, so three parts of the toolchain need help:
 
 - The rustup proxies in `~/.cargo/bin` do not start. `path` names the
@@ -1467,8 +1478,9 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each
   mode. No answer in 4 minutes counts as a refusal. The bridge stops a
-  command 8 minutes after the assistant asks for it. It is off by
-  default, and an editor that offers no terminal never gets one.
+  command 8 minutes after the assistant asks for it, or earlier when the
+  assistant gives up on the call. It is off by default, and an editor
+  that offers no terminal never gets one.
 - **Modes.** In `Ask` mode, the default, each edit shows its diff and
   waits for your permission in the editor. No answer in 4 minutes counts
   as a refusal. In `Edit` mode, edits go at once, and the editor still
@@ -1667,12 +1679,15 @@ scopes = [
 [google]
 integration = "google"   # the key of the integration above
 mail = true              # mail_search, mail_read, mail_draft, mail_send
-calendar = true          # calendar_events, calendar_create
+calendar = true          # calendar_events, calendar_create, calendar_invite
 ```
 
 Run `lg connect google` once to connect the account.
 
-Each send waits for a person, and so does each event that invites someone.
+Each send waits for a person, and so does each `calendar_invite`.
+`calendar_create` adds an event with no guests, and `mail_draft` and
+`calendar_create` can take back their own write
+([ADR](docs/adr/a-draft-and-an-event-take-back-their-own-write.md)).
 The approver sees the addresses, the subject and the whole body before
 anything goes out. Mail and events count as untrusted input and private
 data, so after a read the Rule of Two also holds each draft. Tokens stay in
@@ -1891,7 +1906,9 @@ over the keys. Each config reaches `lg run` as `LG_CONFIG_TOML`, so the
 Harbor agent must pass that variable through. You pay for the runs: it
 needs a model key, prints the estimate from `--price-in` and
 `--price-out`, and runs only with `--yes`. `--from <jobs>` makes the
-tables again from an earlier run. CI never runs it.
+tables again from an earlier run. It finds the job of each `--set` by its
+saved config, in any order, and refuses a `--set` or a base config that
+the run does not hold. CI never runs it.
 
 ## Web pages
 

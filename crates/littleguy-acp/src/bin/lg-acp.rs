@@ -11,6 +11,7 @@
 //!
 //! The Editor page of the agent in zerg gives this entry, with its token.
 
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -45,7 +46,9 @@ fn main() -> ExitCode {
     let url = match zerg_url(&args) {
         Ok(url) => url,
         Err((text, 0)) => {
-            println!("{text}");
+            // A reader that is gone, as in `lg-acp --help | head -1`, needs
+            // no text and no panic.
+            let _ = writeln!(std::io::stdout(), "{text}");
             return ExitCode::SUCCESS;
         }
         Err((text, code)) => {

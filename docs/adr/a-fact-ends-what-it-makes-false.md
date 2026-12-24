@@ -19,6 +19,10 @@ Built, 2026-12-12. The build changes these points of the decision below:
 - SQLite ranks by shared words: the share of the words of the shorter
   entry, three letters or more, that the other holds too. The same floor
   applies, so SQLite finds fewer candidates than meaning does.
+- The floor of 0.55 is for a model embedder. The local hashing embedder
+  scores shared words, and a changed fact often scores 0.4 to 0.5 there. So
+  the check finds few candidates at the default floor. `lg.toml.example`
+  names a lower floor for that embedder (issue 332).
 - A batch runs beside the daemon loop, once for each pass: when the
   newest fact of the backlog is newer than the last batch and has rested
   30 seconds. It holds the Sprite while it runs.
@@ -26,6 +30,20 @@ Built, 2026-12-12. The build changes these points of the decision below:
   not list them yet: a follow-up.
 - The live check of 30 cases in the shape of STALE needs a real model
   key, and this build ran none. It runs before the next release.
+
+Changed, 2026-12-23 (issue 331). A restore keeps the rule of one current
+fact for each key, and hides nothing:
+
+- The restored entry keeps the date that it had. So it never looks as new
+  as the fact that ended it.
+- When a newer fact has the subject and the relation of the restored fact,
+  the restore replaces it and records its end in the same transaction as
+  the restore. `memory_ended` and the brief list that end, and a restore of
+  it swaps the two back. Before, the newer fact left with no end on the
+  record.
+- Two designs lost. With both facts in the block, the prompt says two
+  things, and the next pass replaces only one of them. A refusal leaves the
+  owner no way to say that the older fact is the true one.
 
 ## Context
 
@@ -114,8 +132,8 @@ repaired only when it found a conflict changed 3%, at 0.723 against 0.736.
 - **The reflection and the brief say what ended.** The record of the pass
   lists each end, with the new fact. The brief says "2 facts ended: ...".
   `memory_ended` lists the ends of the last 30 days. `memory_restore`
-  writes an ended entry again as a new version, so an end that was wrong
-  costs one tap. A restore saves its block state before the apply, as a
+  writes an ended entry again as a new version, with the date it had, so
+  an end that was wrong costs one tap. A restore saves its block state before the apply, as a
   keep does (issue 315).
   CLI: `lg memory ended`, `lg memory restore <id>`.
 - **The key rule widens.** The rule of the pass (`facts::RULE`) adds one

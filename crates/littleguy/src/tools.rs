@@ -366,6 +366,19 @@ impl Tools {
         self.catalog.clone()
     }
 
+    /// Each tool, behind the refusal of a placeholder that the model copied
+    /// from a masked call (ADR `old-tool-results-are-masked`).
+    #[cfg(feature = "masking")]
+    #[must_use]
+    pub fn uncopied(mut self) -> Self {
+        self.list = self
+            .list
+            .into_iter()
+            .map(crate::uncopied::Uncopied::wrap)
+            .collect();
+        self
+    }
+
     /// Each tool, with its calls recorded in `traces` (ADR 0028).
     #[cfg(feature = "self-debug")]
     #[must_use]

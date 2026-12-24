@@ -403,7 +403,9 @@ pub enum Request {
     /// The entries that a newer fact ended in the last 30 days, newest
     /// first (ADR `a-fact-ends-what-it-makes-false`). Only the owner may.
     MemoryEnded,
-    /// Write the ended entry `id` into its block again. Only the owner may.
+    /// Write the ended entry `id` into its block again, with its old date.
+    /// A newer fact with the same subject and relation ends, and the answer
+    /// lists it. Only the owner may.
     MemoryRestore {
         /// The end, from `memory_ended`.
         id: i64,
@@ -1971,6 +1973,21 @@ pub struct RecallHit {
     /// `memory.db` wrote it, so it was added at or before `at`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undated: bool,
+    /// The verbatim quote of a finding (ADR `a-finding-quotes-its-source`).
+    /// It can differ from the quote in `text`: the support pass keeps a
+    /// better one here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// How well the quote backs a finding: `full`, `partial`, `none`,
+    /// `contradicted` or `unchecked`. `None` before the support pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<String>,
+    /// What the quote leaves out, for a `partial` grade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// Whether another finding of the same sweep contradicts it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disputed: bool,
     /// How the entity graph reached the hit. `None` for a hit of the
     /// vectors (ADR `memory-is-an-entity-graph`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2168,6 +2185,10 @@ pub enum Piece {
 /// The folder that an editor lends to an op (ADR
 /// `the-assistant-in-an-editor`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is its own capability of the editor, as the wire names it"
+)]
 pub struct EditorFolder {
     /// The folder of the session, as the editor names it.
     pub cwd: String,
@@ -2180,6 +2201,10 @@ pub struct EditorFolder {
     /// Whether the editor runs commands in its terminals.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
+    /// Whether the bridge takes an [`EditorOp::Cancel`]. An older bridge
+    /// does not read one, so it gets none (issue 322).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancels: bool,
 }
 
 /// The `read` of an [`EditorFolder`] that does not say.
@@ -2228,6 +2253,9 @@ pub enum EditorOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
+    /// Stop the editor call with the id of this one, because the assistant
+    /// no longer waits for it (issue 322). It gets no answer.
+    Cancel,
 }
 
 /// One file that an editor call writes.
@@ -2980,11 +3008,17 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: false,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: None,
         };
         let dated = serde_json::to_value(&hit).unwrap();
         assert!(dated.get("undated").is_none(), "{dated}");
-        assert!(dated.get("via").is_none(), "{dated}");
+        for absent in ["via", "quote", "support", "missing", "disputed"] {
+            assert!(dated.get(absent).is_none(), "{absent}: {dated}");
+        }
         let older: RecallHit = serde_json::from_value(dated).unwrap();
         assert_eq!(older, hit);
         let moved = RecallHit {

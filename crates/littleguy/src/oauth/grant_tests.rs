@@ -264,6 +264,8 @@ fn calls() -> Vec<(&'static str, Value)> {
         "start": "2026-12-24T10:00:00Z",
         "end": "2026-12-24T11:00:00Z",
     });
+    let mut invite = event.clone();
+    invite["attendees"] = json!(["ana@x.org"]);
     let mail = json!({"to": "ana@x.org", "subject": "Hi", "body": "Tea?"});
     vec![
         (
@@ -283,10 +285,17 @@ fn calls() -> Vec<(&'static str, Value)> {
             json!({"from": "2026-12-24T00:00:00Z", "to": "2026-12-25T00:00:00Z"}),
         ),
         ("calendar_create", event),
+        ("calendar_invite", invite),
     ]
 }
 
-const WRITES: [&str; 4] = ["api_send", "mail_draft", "mail_send", "calendar_create"];
+const WRITES: [&str; 5] = [
+    "api_send",
+    "mail_draft",
+    "mail_send",
+    "calendar_create",
+    "calendar_invite",
+];
 
 /// Answers of the providers for [`calls`].
 fn answers(fake: &MemoryTransport) {
@@ -412,7 +421,7 @@ async fn a_tool_that_the_owner_named_writes_on_a_tick_unless_it_always_asks() {
             let answer = bench.run(&WRITES, TICK, tool, input).await;
             assert_eq!(
                 answer.is_err(),
-                ["api_send", "mail_send"].contains(&tool),
+                ["api_send", "mail_send", "calendar_invite"].contains(&tool),
                 "{} {tool}",
                 bench.mode
             );

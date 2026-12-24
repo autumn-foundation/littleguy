@@ -294,27 +294,28 @@ fn list_plans_description() -> String {
 }
 
 /// The goal, idea, wake and skill tools over `stores`, as this build has
-/// them.
+/// them. With no `skills`, the skills are off: no tool drafts one, and
+/// `list_plans` lists none that loads.
 #[must_use]
 pub fn tools(
     stores: &Arc<SqliteStores>,
     #[cfg(feature = "followups")] wakes: &WakeLinks,
-    #[cfg(feature = "skills")] skills: &SkillsDir,
+    #[cfg(feature = "skills")] skills: Option<&SkillsDir>,
 ) -> Vec<Arc<dyn Tool>> {
     let tools = std::iter::empty::<Arc<dyn Tool>>();
     #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
     let tools = tools.chain(std::iter::once(list_plans(
         stores,
         #[cfg(feature = "skills")]
-        skills,
+        &skills.cloned().unwrap_or_default(),
     )));
     // The goal and idea tool comes right after `list_plans`.
     #[cfg(feature = "plans")]
     let tools = tools.chain(std::iter::once(plan_tool(stores)));
     #[cfg(feature = "skills")]
-    let tools = tools.chain(std::iter::once(propose_skill(stores, skills)));
+    let tools = tools.chain(skills.map(|skills| propose_skill(stores, skills)));
     #[cfg(feature = "skills")]
-    let tools = tools.chain(std::iter::once(record_skill(stores, skills)));
+    let tools = tools.chain(skills.map(|skills| record_skill(stores, skills)));
     #[cfg(feature = "followups")]
     let tools = tools.chain(std::iter::once(wake_tool(stores, wakes)));
     // A build with none of the tool groups has no tools here.
@@ -1954,6 +1955,21 @@ mod tests {
         assert_eq!(draft.scope, "invariant");
     }
 
+    /// Issue #261: with no `[refine]` the owner cannot accept a draft.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn no_tool_drafts_a_skill_when_the_skills_are_off() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let tools = tools(
+            &stores,
+            #[cfg(feature = "followups")]
+            &WakeLinks::default(),
+            None,
+        );
+        assert!(tools.iter().any(|tool| tool.name() == "list_plans"));
+        assert!(!tools.iter().any(|tool| tool.name().ends_with("_skill")));
+    }
+
     #[test]
     fn every_tool_is_safe_unattended_and_none_accepts() {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
@@ -1962,7 +1978,7 @@ mod tests {
             #[cfg(feature = "followups")]
             &WakeLinks::default(),
             #[cfg(feature = "skills")]
-            &SkillsDir::default(),
+            Some(&SkillsDir::default()),
         );
         let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
         let lists = cfg!(any(

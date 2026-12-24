@@ -519,10 +519,10 @@ fn notes_of(
 /// The cap follows the window of the model in `models` when the config
 /// sets none (ADR `the-window-of-the-model-bounds-the-op`). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
-/// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
-/// each run that `holds` does not name as attended gets the tick rule (ADR
-/// `a-tick-writes-its-workspace`). A tick may also call each tool of
-/// `holds.tick_calls` up to its cap (ADR `a-tick-calls-named-tools`).
+/// a grant of `[permissions]`, a tick may act, and each run that `holds`
+/// does not name as attended gets the tick rule (ADR
+/// `one-permission-model`). A tool of `holds.tick_calls` runs on a tick up
+/// to its cap (ADR `a-tick-calls-named-tools`).
 #[must_use]
 pub fn harness(
     config: &Config,
@@ -1350,6 +1350,10 @@ pub struct Daemon {
     /// The skills folder at the last sync. `None` syncs at the next tick.
     #[cfg(feature = "skills")]
     skills_stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
+    /// The skills folder at the last note that it loads nothing, because
+    /// the config has no `[refine]` section.
+    #[cfg(feature = "skills")]
+    skills_unused: Vec<(std::path::PathBuf, std::time::SystemTime, u64)>,
     /// Why the last sync did not reach the overlay, or `None`. The skills
     /// listing shows it to the owner.
     #[cfg(feature = "skills")]
@@ -1667,6 +1671,8 @@ impl Daemon {
             config_text: None,
             #[cfg(feature = "skills")]
             skills_stamp: None,
+            #[cfg(feature = "skills")]
+            skills_unused: Vec::new(),
             #[cfg(feature = "skills")]
             skills_sync_failure: None,
             chats,
@@ -3324,7 +3330,11 @@ impl Daemon {
         #[cfg(not(feature = "memory-cleanup"))]
         let room: Option<Room> = None;
         let reflection = if reflect {
-            crate::reflection::prompt_with(&passes, room.as_ref().map(|room| room.inside.as_str()))
+            crate::reflection::prompt_with(
+                &passes,
+                room.as_ref().map(|room| room.inside.as_str()),
+                self.kit.config.refine.is_some(),
+            )
         } else {
             None
         };
@@ -8015,6 +8025,31 @@ mod tests {
         assert!(sync_failure.is_none(), "a sync that works clears it");
     }
 
+    /// Issue #261: a skill in the folder loaded nothing, and the log said
+    /// nothing.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_with_no_refine_section_is_noted_once_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()))
+            .with_skills_dir(shelf.clone());
+        assert_eq!(daemon.unused_skills(&shelf), None, "no folder, no note");
+        let write = |name: &str| {
+            std::fs::create_dir_all(shelf.join(name)).unwrap();
+            let text = crate::skills::render(name, "Sort the inbox.", "Step.", None);
+            std::fs::write(shelf.join(name).join("SKILL.md"), text).unwrap();
+        };
+        write("one");
+        let note = daemon.unused_skills(&shelf).expect("the note");
+        assert!(note.contains("[refine]"), "{note}");
+        assert_eq!(daemon.unused_skills(&shelf), None, "one note a change");
+        write("two");
+        daemon.sync_skills().await;
+        assert_eq!(daemon.skills_unused.len(), 2, "the sync takes the note");
+        assert_eq!(daemon.unused_skills(&shelf), None);
+    }
+
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
     async fn an_accepted_merge_retires_its_sources_and_keeps_its_evidence() {
@@ -11305,6 +11340,25 @@ mod tests {
             calls >= 4,
             "each model turn so far is in the ledger: {usage}"
         );
+
+        // A placeholder of the mask, copied into a call, never runs (issue
+        // #261).
+        #[cfg(feature = "masking")]
+        {
+            let copied = daemon
+                .handle_request(
+                    UID,
+                    request(
+                        "r-3b",
+                        r#"use run_log {"view": "[littleguy hid this text from an earlier call to save room: 3000 characters. The call had the full text.]"}"#,
+                    ),
+                )
+                .await;
+            assert!(
+                reply_text(&copied).contains("Give the full text"),
+                "the tool refuses the copy"
+            );
+        }
 
         let failed = daemon
             .handle_request(UID, request("r-4", r#"use run_log {"view": "failures"}"#))

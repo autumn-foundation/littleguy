@@ -42,7 +42,7 @@
 //! `run_script` is `ReadOnly`, so a script that the owner accepted keeps
 //! what it changes (ADR 0046).
 //!
-//! With `[tools] tick_writes = "workspace"`, each arm lets the tick act
+//! With a grant of `[permissions]`, each arm lets the tick act
 //! ([`tick`]). The engine then keeps the workspace of the tick. The tick
 //! rule of [`crate::ticks`] refuses each other tool that writes or acts
 //! outside (ADR `a-tick-writes-its-workspace`).
@@ -99,7 +99,7 @@ pub const FOLLOWUP_PROMPT: &str = "A wake that you booked with wake is due. Call
 /// What a reflection tick does with the facts that its prompt lists. The
 /// prompt says what the pass did first ([`crate::reflection`]).
 #[cfg(all(feature = "reflection", feature = "skills"))]
-pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning or \
+pub const REFLECT_WITH_SKILLS: &str = "Call list_plans. For anything worth planning or \
      researching that is not an idea yet, file one with plan action add_idea. Add what \
      you now know to a related open idea with action research_idea. Do not file an idea \
      that exists. Propose a goal only when an idea is clearly worth doing. When what you \
@@ -108,8 +108,22 @@ pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning o
      doing something that you will need again, draft a skill with propose_skill. Reply \
      with exactly HEARTBEAT_OK unless the owner should know something now.";
 
-/// What a reflection tick does, in a build without skills.
-#[cfg(all(feature = "reflection", not(feature = "skills")))]
+/// What a reflection tick does: with a skill draft when `skills` are on.
+#[cfg(feature = "reflection")]
+#[must_use]
+pub const fn reflect_prompt(skills: bool) -> &'static str {
+    #[cfg(feature = "skills")]
+    if skills {
+        return REFLECT_WITH_SKILLS;
+    }
+    #[cfg(not(feature = "skills"))]
+    let _ = skills;
+    REFLECT_PROMPT
+}
+
+/// What a reflection tick does when the assistant has no skills: in a build
+/// without them, or with no `[refine]` section.
+#[cfg(feature = "reflection")]
 pub const REFLECT_PROMPT: &str = "Call list_plans. For anything worth planning or \
      researching that is not an idea yet, file one with plan action add_idea. Add what \
      you now know to a related open idea with action research_idea. Do not file an idea \
@@ -1087,7 +1101,7 @@ pub mod tests {
         #[cfg(feature = "followups")]
         let prompts = [prompts.as_slice(), &[FOLLOWUP_PROMPT]].concat();
         #[cfg(feature = "reflection")]
-        let prompts = [prompts.as_slice(), &[REFLECT_PROMPT]].concat();
+        let prompts = [prompts.as_slice(), &[REFLECT_PROMPT, reflect_prompt(true)]].concat();
         for prompt in prompts {
             for retired in RETIRED_TOOLS {
                 assert!(!prompt.contains(retired), "{retired} in {prompt}");

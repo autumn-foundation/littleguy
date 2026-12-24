@@ -216,3 +216,40 @@ async fn the_owner_lists_the_ends_and_restores_one() {
         "a restore runs once"
     );
 }
+
+/// A restore of a fact whose key holds a newer fact lists that newer fact
+/// as ended, and keeps the date of the restored one (issue 331).
+#[cfg(feature = "fact-conflicts")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_lists_the_newer_fact_that_it_ends() {
+    const ROME: &str = "snag | lives in | Rome (2026-12-11) [episodes: e1]";
+    const OSLO: &str = "snag | lives in | Oslo (2026-12-12) [episodes: e2]";
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let mut daemon =
+        Daemon::open(&db, &config(), Arc::new(MemoryModel::default()), UID, false).unwrap();
+    let stores = littleguy_stores::SqliteStores::open(crate::memory::path_for(&db)).unwrap();
+    let end = |entry: &str, by: &str| {
+        let now = jiff::Timestamp::now().as_millisecond();
+        stores
+            .record_end("agent:assistant/mark", "memory", entry, by, now)
+            .unwrap()
+    };
+    let oslo = end(OSLO, "x");
+    daemon
+        .handle_request(UID, Request::MemoryRestore { id: oslo })
+        .await;
+    let rome = end(ROME, "snag | moved | away from Rome [episodes: e1]");
+    let answer = daemon
+        .handle_request(UID, Request::MemoryRestore { id: rome })
+        .await;
+    let Response::MemoryEnded { ends } = answer else {
+        panic!("the response is not the list of ends");
+    };
+    let waiting: Vec<_> = ends.iter().filter(|end| !end.restored).collect();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        (waiting[0].entry.as_str(), waiting[0].ended_by.as_str()),
+        (OSLO, ROME)
+    );
+}

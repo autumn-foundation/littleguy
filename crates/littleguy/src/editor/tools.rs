@@ -10,6 +10,8 @@
 //! [`WRITE_WAIT`], because the owner may take a while to allow it. Each
 //! wait ends before the engine gives up on the tool call. A call also
 //! ends at once when the reader goes, for example when the editor closes.
+//! A call that ends with no answer sends an [`EditorOp::Cancel`], also when
+//! the engine drops it, so the bridge stops the work (issue 322).
 //!
 //! Outside the op of an editor message, no reader lends a folder. So a
 //! tick, a reflection or a colleague message never reaches the files of
@@ -26,6 +28,7 @@ use std::time::Duration;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
 use serde_json::{Value, json};
+use tokio::sync::mpsc::OwnedPermit;
 use tokio::time::Instant;
 
 use crate::daemon::live::{Live, Piece};
@@ -315,26 +318,72 @@ async fn ask_until(
     op: EditorOp,
     deadline: Instant,
 ) -> Result<EditorAnswer, AgentError> {
-    let (_, reader) = lent(live, ctx)?;
+    let (folder, reader) = lent(live, ctx)?;
+    // The place of the cancel is kept first. A drop cannot wait for room,
+    // so a cancel always fits.
+    let cancel = if folder.cancels {
+        Some(
+            reader
+                .clone()
+                .reserve_owned()
+                .await
+                .map_err(|_| refuse(GONE))?,
+        )
+    } else {
+        None
+    };
+    let place = reader.reserve().await.map_err(|_| refuse(GONE))?;
     // A call past its deadline goes nowhere, so the editor does no work
     // that no one reads.
     if Instant::now() >= deadline {
         return Err(refuse(LATE));
     }
     let (call, answer) = live.ask();
-    let piece = Piece::EditorCall(EditorCall {
+    // The key that `Watched` gives the call, so the editor finds it.
+    let tool_call = littleguy_core::call_key(ctx);
+    place.send(Piece::EditorCall(EditorCall {
         call: call.clone(),
-        // The key that `Watched` gives the call, so the editor finds it.
-        tool_call: littleguy_core::call_key(ctx),
+        tool_call: tool_call.clone(),
         op,
-    });
-    if reader.send(piece).await.is_err() {
-        live.drop_call(&call);
-        return Err(refuse(GONE));
-    }
+    }));
+    let mut open = Open {
+        live,
+        call,
+        tool_call,
+        cancel,
+    };
     let ended = wait_for_answer(answer, reader.closed(), deadline).await;
-    live.drop_call(&call);
+    if ended.is_ok() {
+        open.cancel = None;
+    }
     ended.map_err(refuse)
+}
+
+/// An editor call that waits for its answer.
+///
+/// The engine drops the tool call at its own time limit, or before it when
+/// the deadline of the run is near. The drop then sends a cancel, so the
+/// bridge kills the command and no late edit lands (issue 322). A call that
+/// ends with no answer cancels too.
+struct Open<'a> {
+    live: &'a Live,
+    call: String,
+    tool_call: String,
+    /// The place of the cancel. An answer clears it.
+    cancel: Option<OwnedPermit<Piece>>,
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.live.drop_call(&self.call);
+        if let Some(place) = self.cancel.take() {
+            place.send(Piece::EditorCall(EditorCall {
+                call: std::mem::take(&mut self.call),
+                tool_call: std::mem::take(&mut self.tool_call),
+                op: EditorOp::Cancel,
+            }));
+        }
+    }
 }
 
 /// Waits for an answer, the deadline, or the loss of the reader.

@@ -247,7 +247,25 @@ fn render_ended(ends: &[crate::protocol::EndItem]) -> String {
         .join("\n")
 }
 
-/// What `lg recall` prints: one line per hit, best first.
+/// The lines under a recalled finding: what its quote leaves out, and its
+/// quote when `text` does not show it. The support pass can keep a better
+/// quote than the one in the text. Both are outside text, so each stays on
+/// one line and shows each control character as a mark.
+fn grounding_lines(hit: &crate::protocol::RecallHit) -> String {
+    let shown = littleguy_core::quote::split(&hit.text).quote;
+    let quote = hit.quote.as_ref().filter(|_| hit.quote != shown);
+    [("missing", hit.missing.as_ref()), ("quote", quote)]
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let value = one_line(value?);
+            Some(format!("\n  {name}: {value}"))
+        })
+        .collect()
+}
+
+/// What `lg recall` prints: one line per hit, best first. A finding shows
+/// its support grade before its text, so a weak one does not read as an
+/// ordinary hit (issue #328).
 fn render_recalled(
     hits: &[crate::protocol::RecallHit],
     dropped: Option<&crate::protocol::RecallDropped>,
@@ -286,7 +304,15 @@ fn render_recalled(
                 .via
                 .as_ref()
                 .map_or_else(String::new, |via| format!(" (through {})", via.entity));
-            format!("[{}{at}{old}] {}{through}", hit.kind, hit.text)
+            let support = hit.support.as_deref().map_or_else(String::new, |support| {
+                format!(" (support: {})", code_text::text(support))
+            });
+            let disputed = if hit.disputed { " (disputed)" } else { "" };
+            let grounding = grounding_lines(hit);
+            format!(
+                "[{}{at}{old}{support}{disputed}] {}{through}{grounding}",
+                hit.kind, hit.text
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -2148,6 +2174,10 @@ mod tests {
             name: None,
             at: Some(String::from("2026-12-08T09:00:00Z")),
             undated: false,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: None,
         };
         assert_eq!(
@@ -2990,6 +3020,10 @@ mod tests {
             name: None,
             at: None,
             undated: false,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: Some(crate::protocol::RecallVia {
                 entity: String::from("littleguy"),
                 seed: String::from("zerg | depends on | littleguy"),
@@ -2999,6 +3033,55 @@ mod tests {
         assert_eq!(
             render_recalled(&[hit], None),
             "[fact] littleguy | runs on | AletheiaDB (through littleguy)"
+        );
+    }
+
+    /// Issue 328: `lg recall` shows the grade of a finding before its text.
+    #[test]
+    fn a_recalled_finding_shows_its_grade() {
+        let hit = |support: Option<&str>, disputed| crate::protocol::RecallHit {
+            kind: String::from("finding"),
+            text: String::from("It floods.\n> High tide is at noon."),
+            score_permille: 500,
+            current: true,
+            block: None,
+            name: Some(String::from("cove")),
+            at: Some(String::from("2026-12-08T09:00:00Z")),
+            undated: false,
+            quote: Some(String::from("High tide is at noon.")),
+            support: support.map(str::to_owned),
+            missing: None,
+            disputed,
+            via: None,
+        };
+        let text = "It floods.\n> High tide is at noon.";
+        assert_eq!(
+            render_recalled(&[hit(Some("none"), false)], None),
+            format!("[finding 2026-12-08T09:00:00Z (support: none)] {text}")
+        );
+        assert_eq!(
+            render_recalled(&[hit(Some("full"), true)], None),
+            format!("[finding 2026-12-08T09:00:00Z (support: full) (disputed)] {text}")
+        );
+        assert_eq!(
+            render_recalled(&[hit(None, false)], None),
+            format!("[finding 2026-12-08T09:00:00Z] {text}"),
+            "the support pass has not read it"
+        );
+        // The better quote of the support pass is not in the text. Both
+        // fields are outside text, so each stays on its line with no
+        // control character.
+        let better = crate::protocol::RecallHit {
+            quote: Some(String::from("The cove floods\u{1b}[2J.")),
+            missing: Some(String::from("the\nday")),
+            ..hit(Some("partial"), false)
+        };
+        assert_eq!(
+            render_recalled(&[better], None),
+            format!(
+                "[finding 2026-12-08T09:00:00Z (support: partial)] {text}\n  \
+                 missing: the<U+000A>day\n  quote: The cove floods<U+001B>[2J."
+            )
         );
     }
 
@@ -3014,6 +3097,10 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: true,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: None,
         };
         let (text, ok) = render(&Response::Recalled {

@@ -256,6 +256,19 @@ pub fn written(stores: &Stores, zone: &str) -> Arc<dyn autumn_harvest_agent::mem
     }
 }
 
+/// The memory store below [`crate::facts::Superseding`]: an edit keeps its
+/// text and its date, and replaces only what it names. A restore of an end
+/// writes here (issue 331).
+#[cfg(feature = "fact-conflicts")]
+#[must_use]
+pub fn undated(stores: &Stores) -> Arc<dyn autumn_harvest_agent::memory::MemoryStore> {
+    match stores {
+        Stores::Sqlite(stores) => recorded(stores.clone(), stores),
+        #[cfg(feature = "aletheia")]
+        Stores::Aletheia(stores, log) => recorded(stores.clone(), log),
+    }
+}
+
 /// The memory and the episode stores of the harness. The hold wraps the
 /// memory store, and [`crate::tidy`] wraps the hold, so the hold sees the
 /// tidy edit.

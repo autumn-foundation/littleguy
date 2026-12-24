@@ -355,6 +355,26 @@ A command takes at most 8 minutes in the bridge. This leaves 30 seconds
 to kill it and read its output. A command that the owner allows at once
 gets more time to run. Tests hold each of these sums.
 
+These sums do not cover each case. The engine gives a call less time when
+the deadline of the run is near. A call may also wait in line behind
+another one, and the bridge counts its limit from its own start. So a
+call that ends with no answer sends a cancel, also when the engine drops
+it (issue 322):
+
+- The cancel is an `editor_call` line with the id of that call and the op
+  `cancel`. It has the kind of a line that zerg already relays, so zerg
+  needs no change.
+- The tool keeps a place for the cancel before it sends the call. So a
+  stream that is full of text still takes it.
+- The bridge reads the stream while it does a call. A cancel ends the
+  permission wait or kills the command, and releases the terminal. The
+  tool call shows as failed in the editor. A call that waits in line
+  never starts.
+- An edit that already writes ends whole, so it stays all or none.
+- The bridge says `cancels: true` in the folder that it lends. An older
+  bridge does not say it and gets no cancel, because it would end the
+  prompt on a line that it does not read.
+
 The editor may close while an op runs. The daemon then closes the pieces
 of the op. Each editor call that waits, and each later one, fails at once
 with "the editor went away" (issue 317). The op goes on, and its text

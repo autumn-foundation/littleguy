@@ -1476,8 +1476,9 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each
   mode. No answer in 4 minutes counts as a refusal. The bridge stops a
-  command 8 minutes after the assistant asks for it. It is off by
-  default, and an editor that offers no terminal never gets one.
+  command 8 minutes after the assistant asks for it, or earlier when the
+  assistant gives up on the call. It is off by default, and an editor
+  that offers no terminal never gets one.
 - **Modes.** In `Ask` mode, the default, each edit shows its diff and
   waits for your permission in the editor. No answer in 4 minutes counts
   as a refusal. In `Edit` mode, edits go at once, and the editor still

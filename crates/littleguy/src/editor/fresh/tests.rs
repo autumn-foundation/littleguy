@@ -184,6 +184,7 @@ async fn a_session_that_goes_ends_the_wait_of_its_op() {
             read: true,
             write: true,
             terminal: false,
+            cancels: true,
         }),
     );
     live.begin("m-1");

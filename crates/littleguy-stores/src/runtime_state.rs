@@ -62,7 +62,7 @@ fn read_error(error: &rusqlite::Error) -> AgentError {
 
 /// A connection to `db` that cannot write, which reports to the SQL
 /// profile (ADR sql-profiling).
-fn open(db: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open(db: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let mut conn = Connection::open_with_flags(db, flags)?;
     sql_profile::global().attach(&mut conn, DbName::Runtime)?;

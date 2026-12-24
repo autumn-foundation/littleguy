@@ -22,6 +22,7 @@ use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, WorkspaceMount};
 use littleguy_core::Config;
 use littleguy_stores::SqliteStores;
+use littleguy_stores::runtime_reads::{RuntimeFile as _, RuntimeReads};
 use littleguy_stores::runtime_state::{EntityState, StateReader};
 
 use crate::protocol::{Request, Response, WorkspaceEntry};
@@ -49,7 +50,8 @@ pub struct View {
     pub(super) db: PathBuf,
     /// The runtime database, for the state of the assistant and its past
     /// conversations.
-    pub(super) runtime: PathBuf,
+    /// The daemon keeps its connection and closes it.
+    pub(super) runtime: Arc<RuntimeReads>,
     /// The reader of the state of the assistant, which the daemon keeps.
     pub(super) state_reader: Arc<StateReader>,
     pub(super) assistant: AgentId,
@@ -253,7 +255,7 @@ impl View {
     #[cfg(feature = "diary")]
     async fn diary(&self, days: Option<u32>) -> Result<Response> {
         super::diary::answer(
-            &self.runtime,
+            littleguy_stores::runlog::RunLog::over(Arc::clone(&self.runtime)),
             self.stores.as_deref(),
             &self.config.memory.timezone,
             days,
@@ -406,7 +408,7 @@ impl View {
         record: &littleguy_stores::ApprovalRecord,
     ) -> crate::approvals::Extras {
         super::reversibility::extras(&self.config, stores, record, |exec| {
-            let reader = autumn_harvest_sqlite::SqliteReader::open(&self.runtime)?;
+            let reader = autumn_harvest_sqlite::SqliteReader::open(self.runtime.path())?;
             Ok(reader.load_history(exec)?)
         })
     }
@@ -770,7 +772,7 @@ impl View {
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
     fn state(&self) -> Option<Result<Option<AgentState>>> {
-        match committed_state(&self.state_reader, &self.runtime, &self.assistant) {
+        match committed_state(&self.state_reader, self.runtime.path(), &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
             Ok(Committed::State(state)) => Some(Ok(Some(*state))),
             Ok(Committed::Unknown) => None,
@@ -923,12 +925,12 @@ const SPEND_LAG_MS: i64 = 60_000;
 /// the calls of an old run, so an older window says that it is partial.
 #[cfg(feature = "self-debug")]
 async fn spend(
-    runtime: &std::path::Path,
+    runtime: &Arc<RuntimeReads>,
     stores: Option<&littleguy_stores::SqliteStores>,
     since_ms: i64,
     keep_days: u32,
 ) -> Result<Response> {
-    let log = littleguy_stores::runlog::RunLog::new(runtime);
+    let log = littleguy_stores::runlog::RunLog::over(Arc::clone(runtime));
     let (rows, first_ms) = tokio::task::spawn_blocking(move || {
         Ok::<_, autumn_harvest_agent::AgentError>((log.usage(since_ms)?, log.first_call_ms()?))
     })
@@ -958,13 +960,11 @@ async fn spend(
     })
 }
 
-/// The model calls of the eval trials of skills since `since_ms`, one row
-/// per model with ` (skill evals)` after its name, then those of the
-/// prompt optimizer with ` (prompt evals)`, then the vet calls with
-/// ` (skill vet)`, then the writing calls of task skills with
-/// ` (task skills)`. The trials run on the model of this agent, so their
-/// cost is its own (ADR `a-skill-proves-its-gain`).
-#[cfg(all(feature = "self-debug", feature = "skills"))]
+/// The model calls since `since_ms` that the cost ledger does not hold,
+/// one row per store and model, with the label of the store after the
+/// model, such as ` (skill evals)`. The calls run on the model of this
+/// agent, so their cost is its own (ADR `a-skill-proves-its-gain`).
+#[cfg(feature = "self-debug")]
 fn trial_spend(
     stores: Option<&littleguy_stores::SqliteStores>,
     since_ms: i64,
@@ -972,76 +972,18 @@ fn trial_spend(
     let Some(stores) = stores else {
         return Ok(Vec::new());
     };
-    let rows =
-        stores
-            .skill_trial_spend(since_ms)?
-            .into_iter()
-            .map(|row| crate::protocol::ModelSpend {
-                model: format!("{} (skill evals)", row.model),
-                calls: row.calls,
-                input_tokens: row.input_tokens,
-                output_tokens: row.output_tokens,
-                cost_usd_micros: row.cost_usd_micros,
-                unpriced_calls: row.unpriced,
-            });
-    // The trials of the prompt optimizer run on the same model (ADR
-    // `a-prompt-edit-proves-itself`).
-    #[cfg(feature = "prompt-optimizer")]
-    let prompts: Vec<crate::protocol::ModelSpend> = stores
-        .prompt_trial_spend(since_ms)?
+    Ok(stores
+        .off_ledger_spend(littleguy_stores::off_ledger::ALL, since_ms)?
         .into_iter()
-        .map(|row| crate::protocol::ModelSpend {
-            model: format!("{} (prompt evals)", row.model),
+        .map(|(label, row)| crate::protocol::ModelSpend {
+            model: format!("{} ({label})", row.model),
             calls: row.calls,
             input_tokens: row.input_tokens,
             output_tokens: row.output_tokens,
             cost_usd_micros: row.cost_usd_micros,
             unpriced_calls: row.unpriced,
         })
-        .collect();
-    #[cfg(not(feature = "prompt-optimizer"))]
-    let prompts = Vec::new();
-    // Each vet of a draft is one call, charged to the agent (ADR
-    // `a-skill-is-vetted-for-its-use`).
-    let vets = stores
-        .vet_spend(since_ms)?
-        .into_iter()
-        .map(|row| crate::protocol::ModelSpend {
-            model: format!("{} (skill vet)", row.model),
-            calls: row.calls,
-            input_tokens: row.input_tokens,
-            output_tokens: row.output_tokens,
-            cost_usd_micros: row.cost_usd_micros,
-            unpriced_calls: row.unpriced,
-        });
-    // Each task skill is one writing call, charged to the agent (ADR
-    // `a-metaskill-writes-the-skill`).
-    let written =
-        stores
-            .task_skill_spend(since_ms)?
-            .into_iter()
-            .map(|row| crate::protocol::ModelSpend {
-                model: format!("{} (task skills)", row.model),
-                calls: row.calls,
-                input_tokens: row.input_tokens,
-                output_tokens: row.output_tokens,
-                cost_usd_micros: row.cost_usd_micros,
-                unpriced_calls: row.unpriced,
-            });
-    Ok(rows.chain(prompts).chain(vets).chain(written).collect())
-}
-
-/// A build without skills runs no eval trials.
-#[cfg(all(feature = "self-debug", not(feature = "skills")))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the build with skills reads the store, which can fail"
-)]
-const fn trial_spend(
-    _stores: Option<&littleguy_stores::SqliteStores>,
-    _since_ms: i64,
-) -> Result<Vec<crate::protocol::ModelSpend>> {
-    Ok(Vec::new())
+        .collect())
 }
 
 /// The spend answer of a build without the run log, which reads no ledger.
@@ -1051,7 +993,7 @@ const fn trial_spend(
     reason = "the run log build awaits a blocking read, and the caller awaits both"
 )]
 async fn spend(
-    _runtime: &std::path::Path,
+    _runtime: &Arc<RuntimeReads>,
     _stores: Option<&littleguy_stores::SqliteStores>,
     _since_ms: i64,
     _keep_days: u32,
@@ -1170,5 +1112,152 @@ mod tests {
         assert_eq!(written.len(), 1);
         assert_eq!((written[0].calls, written[0].cost_usd_micros), (1, 9));
         assert_eq!(trial_spend(Some(&stores), 51).unwrap().len(), 0);
+    }
+
+    /// Two prompt trial calls, of the models `p` (9) and `q` (5).
+    #[cfg(feature = "prompt-optimizer")]
+    fn add_prompt_trials(stores: &littleguy_stores::SqliteStores) -> Result<()> {
+        use littleguy_stores::prompt_evals::{NewRun, OPTIMIZE, PromptTrial};
+        let run = NewRun {
+            kind: OPTIMIZE,
+            reason: "owner",
+            trials: 5,
+            margin: 100,
+            k: 3,
+            key: None,
+        };
+        let id = stores
+            .queue_prompt_run(&run, 10)?
+            .context("the run is queued")?;
+        let trial = PromptTrial {
+            case_id: String::from("a"),
+            arm: String::from("base"),
+            side: String::from("train"),
+            round: 0,
+            score: 1000,
+            status: 0,
+            rounds: None,
+            tokens: None,
+            ms: 50,
+            started_ms: 40,
+            answer: None,
+            trajectory: None,
+        };
+        let usage =
+            |model: &str, cost_usd_micros: u64| littleguy_stores::prompt_evals::TrialUsage {
+                model: String::from(model),
+                calls: 1,
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd_micros,
+                unpriced: 0,
+            };
+        stores.record_prompt_trial(id, &trial, &[usage("p", 9), usage("q", 5)])?;
+        Ok(())
+    }
+
+    /// Each store of calls outside the ledger shows as its own rows, in
+    /// one order: skill evals, prompt evals, vets, then task skills.
+    #[test]
+    fn the_spend_shows_each_store_outside_the_ledger() {
+        use littleguy_stores::skill_drafts::DraftEvals;
+        use littleguy_stores::skill_evals::{Arm, Trial, TrialUsage};
+        use littleguy_stores::skill_vets::{NewVet, SKILL, VetUsage};
+
+        let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+        let used = |model: &str, cost_usd_micros: u64| TrialUsage {
+            model: String::from(model),
+            calls: 2,
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_usd_micros,
+            unpriced: 0,
+        };
+        let evals = DraftEvals {
+            null_hypothesis: "I searched by hand.",
+            evals: r#"[{"task":"t","checks":[{"contains":"x"}]}]"#,
+        };
+        stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals, 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let trial = Trial {
+            case_no: 0,
+            arm: Arm::With,
+            score: 1000,
+            status: 0,
+            rounds: Some(2),
+            tokens: Some(100),
+            ms: 50,
+            started_ms: 40,
+        };
+        stores
+            .record_skill_trial(run.id, &trial, &[used("a", 100), used("b", 300)])
+            .unwrap();
+        #[cfg(feature = "prompt-optimizer")]
+        add_prompt_trials(&stores).unwrap();
+        let vet = |model, at_ms| NewVet {
+            subject: SKILL,
+            name: "deploy",
+            draft: Some(1),
+            digest: "d",
+            verdict: "clear",
+            ops: "[]",
+            note: None,
+            prompt: "vet-1",
+            model,
+            usage: Some(VetUsage {
+                input_tokens: 3,
+                output_tokens: 1,
+                cost_usd_micros: None,
+            }),
+            at_ms,
+        };
+        stores.add_vet(&vet("v", 40)).unwrap();
+        // A vet with no call costs nothing and shows no row.
+        stores
+            .add_vet(&NewVet {
+                usage: None,
+                ..vet("", 41)
+            })
+            .unwrap();
+        stores
+            .add_task_skill(&NewTaskSkill {
+                key: "k",
+                source: FROM_GATE,
+                task_digest: "t",
+                metaskill: "m",
+                text: "1. Do.",
+                model: "w",
+                usage: None,
+                at_ms: 40,
+            })
+            .unwrap();
+        let rows: Vec<_> = trial_spend(Some(&stores), 0)
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.model,
+                    row.calls,
+                    row.input_tokens,
+                    row.cost_usd_micros,
+                    row.unpriced_calls,
+                )
+            })
+            .collect();
+        let mut want = vec![
+            (String::from("b (skill evals)"), 2, 10, 300, 0),
+            (String::from("a (skill evals)"), 2, 10, 100, 0),
+        ];
+        if cfg!(feature = "prompt-optimizer") {
+            want.push((String::from("p (prompt evals)"), 1, 1, 9, 0));
+            want.push((String::from("q (prompt evals)"), 1, 1, 5, 0));
+        }
+        want.push((String::from("v (skill vet)"), 1, 3, 0, 1));
+        want.push((String::from("w (task skills)"), 1, 0, 0, 1));
+        assert_eq!(rows, want);
+        assert_eq!(trial_spend(Some(&stores), 41).unwrap().len(), 0);
     }
 }

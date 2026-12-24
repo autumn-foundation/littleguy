@@ -12,23 +12,19 @@
 //! - **The id.** The id of a conversation is the `signal_seq` of its first
 //!   turn. It never changes, and no later row reuses it.
 //!
-//! Each read opens the file read only, as the run log does.
+//! Each read is read only, as the run log is. The daemon keeps one
+//! connection for them ([`crate::runtime_reads`]).
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
-use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::sql_profile::{DbName, Profiled};
+use crate::runtime_reads::RuntimeFile;
 
 #[cfg(feature = "history-find")]
 pub mod find;
 pub mod times;
-
-/// How long a read waits for a lock before it fails.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// The name of the signal that carries an entity op.
 const OP_SIGNAL: &str = "harvest.entity.op";
@@ -100,20 +96,6 @@ fn json_error(error: &serde_json::Error) -> AgentError {
         ErrorKind::Tool,
         format!("the keys of a read do not encode: {error}"),
     )
-}
-
-/// A connection to `db` that cannot write. The SQL profile records it
-/// under the caller (ADR sql-profiling).
-#[track_caller]
-fn open(db: &Path) -> Result<Profiled, AgentError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(db, flags).map_err(|e| read_error(&e))?;
-    let conn = Profiled::new(conn, DbName::Runtime).map_err(|e| read_error(&e))?;
-    conn.busy_timeout(BUSY_TIMEOUT)
-        .map_err(|e| read_error(&e))?;
-    conn.pragma_update(None, "query_only", true)
-        .map_err(|e| read_error(&e))?;
-    Ok(conn)
 }
 
 /// The `LIKE` pattern of the keys that start with `prefix`.
@@ -194,17 +176,25 @@ const LISTING: &str = "\
 /// # Errors
 ///
 /// Returns a `Tool` error when the file cannot be read.
-pub fn conversations(db: &Path, agent: Agent<'_>) -> Result<Listing, AgentError> {
-    if !db.exists() {
+pub fn conversations(
+    db: &(impl RuntimeFile + ?Sized),
+    agent: Agent<'_>,
+) -> Result<Listing, AgentError> {
+    if !db.path().exists() {
         return Ok(Listing {
             conversations: Vec::new(),
             partial: false,
         });
     }
-    let conn = open(db)?;
+    db.read(read_error, |conn| listing(conn, agent))
+}
+
+/// The conversations of `agent` over `conn`. The connection keeps each
+/// statement for the next read.
+fn listing(conn: &Connection, agent: Agent<'_>) -> Result<Listing, AgentError> {
     let sql =
         format!("WITH clears AS MATERIALIZED (SELECT s.signal_seq AS seq {CLEARS}), {LISTING}");
-    let mut statement = conn.prepare(&sql).map_err(|e| read_error(&e))?;
+    let mut statement = conn.prepare_cached(&sql).map_err(|e| read_error(&e))?;
     let rows = statement
         .query_map(
             params![agent.workflow, agent.id, like(agent.key_prefix), OP_SIGNAL],
@@ -226,13 +216,13 @@ pub fn conversations(db: &Path, agent: Agent<'_>) -> Result<Listing, AgentError>
     // The oldest run that the file keeps started with turns that it does
     // not hold: a purge took the runs before it.
     let partial: bool = conn
-        .query_row(
+        .prepare_cached(
             "SELECT coalesce(json_array_length(input_json, '$.state.transcript'), 0) > 0 \
              FROM harvest_executions WHERE workflow_name = ?1 AND workflow_id = ?2 \
              ORDER BY rowid LIMIT 1",
-            params![agent.workflow, agent.id],
-            |row| row.get(0),
         )
+        .map_err(|e| read_error(&e))?
+        .query_row(params![agent.workflow, agent.id], |row| row.get(0))
         .optional()
         .map_err(|e| read_error(&e))?
         .unwrap_or(false);
@@ -263,11 +253,10 @@ const CLEARS: &str = "\
 /// # Errors
 ///
 /// Returns a `Tool` error when the file cannot be read.
-pub fn joined(db: &Path, agent: Agent<'_>) -> Result<bool, AgentError> {
-    if !db.exists() {
+pub fn joined(db: &(impl RuntimeFile + ?Sized), agent: Agent<'_>) -> Result<bool, AgentError> {
+    if !db.path().exists() {
         return Ok(false);
     }
-    let conn = open(db)?;
     let sql = format!(
         "SELECT EXISTS (SELECT 1 \
          FROM harvest_signals AS s \
@@ -281,12 +270,15 @@ pub fn joined(db: &Path, agent: Agent<'_>) -> Result<bool, AgentError> {
          AND s.idempotency_key LIKE ?3 ESCAPE '\\') \
          /* scan: from the newest signal back to the last clear, where it stops */"
     );
-    conn.query_row(
-        &sql,
-        params![agent.workflow, agent.id, like(agent.key_prefix), OP_SIGNAL],
-        |row| row.get(0),
-    )
-    .map_err(|e| read_error(&e))
+    db.read(read_error, |conn| {
+        conn.prepare_cached(&sql)
+            .map_err(|e| read_error(&e))?
+            .query_row(
+                params![agent.workflow, agent.id, like(agent.key_prefix), OP_SIGNAL],
+                |row| row.get(0),
+            )
+            .map_err(|e| read_error(&e))
+    })
 }
 
 /// One turn of a part: its `signal_seq`, its text, its run and its key.
@@ -325,7 +317,7 @@ fn part_turns(
          AND s.idempotency_key LIKE ?3 ESCAPE '\\' \
          ORDER BY s.signal_seq"
     );
-    let mut statement = conn.prepare(&sql).map_err(|e| read_error(&e))?;
+    let mut statement = conn.prepare_cached(&sql).map_err(|e| read_error(&e))?;
     let turns = statement
         .query_map(
             params![
@@ -357,19 +349,27 @@ fn part_turns(
 ///
 /// Returns a `Tool` error when the file cannot be read.
 pub fn conversation(
-    db: &Path,
+    db: &(impl RuntimeFile + ?Sized),
     agent: Agent<'_>,
     id: i64,
 ) -> Result<Option<Vec<PastOp>>, AgentError> {
-    if !db.exists() {
+    if !db.path().exists() {
         return Ok(None);
     }
-    let conn = open(db)?;
-    let Some(turns) = part_turns(&conn, agent, id)? else {
+    db.read(read_error, |conn| past_ops(conn, agent, id))
+}
+
+/// The turns of conversation `id` of `agent` over `conn`.
+fn past_ops(
+    conn: &Connection,
+    agent: Agent<'_>,
+    id: i64,
+) -> Result<Option<Vec<PastOp>>, AgentError> {
+    let Some(turns) = part_turns(conn, agent, id)? else {
         return Ok(None);
     };
     let runs = snapshots(
-        &conn,
+        conn,
         turns.iter().map(|turn| turn.2.as_str()),
         agent.snapshot,
     )?;
@@ -381,7 +381,7 @@ pub fn conversation(
             Some((exec.as_str(), after))
         })
         .collect();
-    let states = states_at(&conn, at.iter().flatten().copied())?;
+    let states = states_at(conn, at.iter().flatten().copied())?;
     let after: Vec<Option<String>> = at
         .iter()
         .map(|at| at.and_then(|at| states.get(&at).cloned()))
@@ -431,7 +431,7 @@ fn snapshots<'a>(
     let execs: BTreeSet<&str> = execs.into_iter().collect();
     let execs = serde_json::to_string(&execs).map_err(|e| json_error(&e))?;
     let mut statement = conn
-        .prepare(
+        .prepare_cached(
             "SELECT exec_id, seq, json_extract(event_json, '$.type'), \
                     json_extract(event_json, '$.data.name'), \
                     json_extract(event_json, '$.data.payload.op.message_id') \
@@ -488,7 +488,7 @@ fn states_at<'a>(
     }
     let pairs = serde_json::to_string(&at).map_err(|e| json_error(&e))?;
     let mut statement = conn
-        .prepare(
+        .prepare_cached(
             "SELECT j.key, json_extract(e.event_json, '$.data.value.state') \
              FROM json_each(?1) AS j \
              CROSS JOIN harvest_events AS e \
@@ -514,7 +514,7 @@ fn states_at<'a>(
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use super::*;
 
@@ -566,6 +566,71 @@ mod tests {
             &serde_json::json!({"type": "control", "action": "clear_transcript"}),
             at,
         );
+    }
+
+    /// Makes the change `pick` at `at`: a turn of the owner, a turn of
+    /// another source, a clear, a purge of the oldest op, a checkpoint of
+    /// the WAL, or a new index, which changes the schema.
+    fn change(conn: &Connection, pick: u8, at: i64) {
+        match pick {
+            0 | 1 => say(conn, &format!("cli-{at}"), &format!("tea {at}"), at),
+            2 => say(conn, &format!("slack:{at}"), "tea", at),
+            3 => clear(conn, &format!("new-conversation:{at}"), at),
+            4 => {
+                conn.execute(
+                    "DELETE FROM harvest_signals \
+                     WHERE signal_seq = (SELECT min(signal_seq) FROM harvest_signals)",
+                    [],
+                )
+                .unwrap();
+            }
+            5 => conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap(),
+            _ => conn
+                .execute_batch(&format!(
+                    "CREATE INDEX extra_{at} ON harvest_timers (exec_id)"
+                ))
+                .unwrap(),
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(12))]
+
+        /// The kept connection answers what a new connection answers,
+        /// after each change of the writer.
+        #[test]
+        fn a_kept_connection_reads_what_a_new_one_reads(
+            picks in proptest::collection::vec(0u8..7, 1..12),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let (db, conn) = database(dir.path());
+            let kept = crate::runtime_reads::RuntimeReads::new(&db);
+            for (at, pick) in (1..).zip(picks) {
+                change(&conn, pick, at);
+                let listing = conversations(&db, AGENT).unwrap();
+                proptest::prop_assert_eq!(&conversations(&kept, AGENT).unwrap(), &listing);
+                proptest::prop_assert_eq!(
+                    times::since(&kept, AGENT, 3).unwrap(),
+                    times::since(&db, AGENT, 3).unwrap()
+                );
+                for found in &listing.conversations {
+                    proptest::prop_assert_eq!(
+                        conversation(&kept, AGENT, found.id).unwrap(),
+                        conversation(&db, AGENT, found.id).unwrap()
+                    );
+                }
+                #[cfg(feature = "history-find")]
+                {
+                    let tea = |text: &str| text.contains("tea").then(|| text.to_owned());
+                    proptest::prop_assert_eq!(
+                        find::find(&kept, AGENT, "tea", 3, tea).unwrap(),
+                        find::find(&db, AGENT, "tea", 3, tea).unwrap()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

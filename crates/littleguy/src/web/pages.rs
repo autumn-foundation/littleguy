@@ -1745,7 +1745,7 @@ pub(super) fn consolidation_doc(found: &crate::protocol::SkillConsolidation) -> 
             }
             p {
                 "Skills that call the same tools in the same order confuse the choice of a skill. "
-                "A cluster links each pair whose overlap is at or above the link."
+                "In a cluster, every two skills overlap at or above the link."
             }
             @if found.clusters.is_empty() { p.note { "No two skills overlap enough to cluster." } }
             @for cluster in &found.clusters {

@@ -1,0 +1,18 @@
+{
+  "families": {
+    "follow-a-topic": [["search_notes"], ["web_search"], ["web_fetch"], ["note"], ["wake"]],
+    "summarize-thread": [["mail_search"], ["mail_read"], ["note"]],
+    "invite-reply": [["mail_read"], ["calendar_list"], ["calendar_create"]],
+    "contact-notes": [["mail_search"], ["search_notes"], ["memory"], ["note"]],
+    "compare-products": [["web_search"], ["web_fetch"], ["sweep"], ["note"]],
+    "refactor-module": [["list_files"], ["read_file"], ["write_file"], ["run_code"]],
+    "write-tests": [["read_file"], ["grep_files"], ["write_file"], ["run_code"], ["propose_branch"]],
+    "log-triage": [["run_log"], ["grep_files"], ["read_file"], ["note"]],
+    "backup-notes": [["search_notes"], ["read_note"], ["write_file"]],
+    "plan-a-goal": [["recall"], ["list_plans"], ["plan"], ["wake"]],
+    "budget-watch": [["model_usage"], ["run_script"], ["wake"]],
+    "config-audit": [["config_summary"], ["run_log"], ["memory"]],
+    "bulk-rename": [["list_files"], ["run_script"], ["delete_file"], ["write_file"]]
+  },
+  "catalog": ["calendar_list", "calendar_create", "mail_search", "mail_read", "mail_draft", "read_note", "note", "recall", "memory", "list_plans", "plan", "wake", "web_search", "web_fetch", "sweep", "read_file", "write_file", "list_files", "delete_file", "grep_files", "search_notes", "run_log", "config_summary", "model_usage", "run_code", "run_script", "propose_branch"]
+}

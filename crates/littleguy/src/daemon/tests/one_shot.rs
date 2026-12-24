@@ -323,7 +323,7 @@ async fn a_one_shot_daemon_makes_a_moved_memory_searchable_before_its_op() {
     daemon.catch_up_memory().await;
     let hits = stores.recall(&recall).await.unwrap();
     assert_eq!(hits.len(), 1, "{hits:?}");
-    #[cfg(feature = "entity-graph")]
+    #[cfg(all(feature = "explore", feature = "entity-graph"))]
     {
         let ask = serde_json::json!({"view": "about", "entity": "bob"});
         let view = crate::explore::parse(&ask, &scope, 0).unwrap();

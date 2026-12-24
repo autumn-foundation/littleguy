@@ -3537,7 +3537,7 @@ fn host_keys(
         return Ok(());
     };
     if let Some(dir) = work_dir
-        && (!dir.is_absolute()
+        && (!rooted(dir)
             || dir
                 .components()
                 .any(|c| c == std::path::Component::ParentDir))
@@ -3562,6 +3562,13 @@ fn host_keys(
     Ok(())
 }
 
+/// Whether `path` of `[sandbox]` starts at a root. The backends run only on
+/// Linux, so `/opt` is a whole path on each system. Windows itself wants a
+/// drive before it.
+fn rooted(path: &Path) -> bool {
+    path.has_root()
+}
+
 /// Checks `files` and `read_only` of `[sandbox]` against `backend`.
 fn sandbox_files(
     backend: &SandboxBackend,
@@ -3578,7 +3585,7 @@ fn sandbox_files(
         ("private", read_only) => {
             let read_only = read_only.unwrap_or_default();
             if let Some(bad) = read_only.iter().find(|path| {
-                !path.is_absolute()
+                !rooted(path)
                     || path
                         .components()
                         .any(|c| c == std::path::Component::ParentDir)
@@ -5063,7 +5070,7 @@ mod tests {
             text.starts_with("cannot read /no/such/dir/lg.toml: "),
             "{text}"
         );
-        assert_eq!(text.matches("No such file").count(), 1, "{text}");
+        assert_eq!(text.matches("(os error ").count(), 1, "{text}");
         let bad = Config::parse("owner = [").unwrap_err();
         assert!(bad.to_string().starts_with("the config is not valid: "));
         assert_eq!(chain(&bad), bad.to_string());

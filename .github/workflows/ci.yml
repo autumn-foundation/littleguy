@@ -65,6 +65,11 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build lg on Windows, and run its tests there
+        env:
+          # The tests sync many small files. The disk of the work folder is
+          # faster than the system disk, which holds the default folder.
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo xtask windows
 
   features:

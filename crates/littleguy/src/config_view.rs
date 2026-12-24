@@ -503,12 +503,10 @@ mod tests {
 
     #[test]
     fn the_summary_names_the_sandbox_backend_and_its_approve() {
-        // A path with no drive is not absolute on Windows.
-        let drive = if cfg!(windows) { "C:" } else { "" };
-        let host = Config::parse(&format!(
+        let host = Config::parse(
             "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n\
-             work_dir = \"{drive}/private/app\"\napprove = \"dangerous\"",
-        ))
+             work_dir = \"/private/app\"\napprove = \"dangerous\"",
+        )
         .unwrap();
         let value = summary(&host, &boot(), None);
         assert_eq!(value["sandbox"]["backend"], "host");

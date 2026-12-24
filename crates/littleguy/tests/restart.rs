@@ -332,6 +332,8 @@ fn a_second_daemon_on_the_same_socket_leaves_the_first_one_its_socket() -> TestR
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8(output.stderr)?;
     assert!(stderr.contains("already answers"), "{stderr}");
+    // Windows has a pipe in place of the file.
+    #[cfg(unix)]
     assert!(mine.socket.exists(), "the failed start removed the socket");
     let reply = chat(&mine.socket, "m-1", "hello")?;
     assert!(reply.status.success(), "the first daemon answers");
@@ -780,9 +782,10 @@ fn a_config_without_owner_serves_as_the_user() -> TestResult {
             paths.port
         ),
     )?;
+    let user = if cfg!(windows) { "USERNAME" } else { "USER" };
     let mut failed = Running(
         serve_command(&paths, &paths.socket)
-            .env_remove("USER")
+            .env_remove(user)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -809,7 +812,7 @@ fn a_config_without_owner_serves_as_the_user() -> TestResult {
     let log = paths.db.with_file_name("serve.log");
     let child = Running(
         serve_command(&paths, &paths.socket)
-            .env("USER", "snag")
+            .env(user, "snag")
             .env("LG_LOG", "info")
             .env("NO_COLOR", "1")
             .stdin(Stdio::null())

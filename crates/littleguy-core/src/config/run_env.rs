@@ -177,7 +177,7 @@ pub(super) fn run_env(
     }
     for dir in &path {
         let text = dir.to_string_lossy();
-        if !dir.is_absolute() {
+        if !super::rooted(dir) {
             return refuse(format!("path folder `{text}` is not absolute"));
         }
         if text.contains(':') || text.contains('\0') {

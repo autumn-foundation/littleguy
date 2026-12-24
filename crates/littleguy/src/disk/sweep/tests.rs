@@ -266,8 +266,8 @@ fn a_low_disk_removes_the_oldest_builds_until_the_goal() {
     assert_eq!(
         paths,
         [
-            root.path().join("b/target").display().to_string(),
-            root.path().join("c/target").display().to_string()
+            root.path().join("b").join("target").display().to_string(),
+            root.path().join("c").join("target").display().to_string()
         ]
     );
     assert!(root.path().join("a/target").exists());

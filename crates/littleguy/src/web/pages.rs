@@ -46,6 +46,16 @@ mod shelf;
 mod sources;
 mod sql;
 mod unread;
+#[cfg(any(
+    feature = "ahead",
+    feature = "brief-wait",
+    feature = "diary",
+    feature = "lately",
+    feature = "rhythm",
+    feature = "shelf",
+    feature = "sources",
+))]
+mod window;
 use crate::client::render;
 use crate::protocol::{
     ApprovalEntry, ConnectionEntry, OverlayEntry, PairEntry, PastTurn, PatchEntry, Request,

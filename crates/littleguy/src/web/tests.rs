@@ -1450,11 +1450,10 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
         "{}",
         page.text()
     );
-    rig.client
-        .get("/ahead?hours=abc")
-        .send()
-        .await
-        .assert_status(400);
+    // Issue 415: a value that is no count is the default window too.
+    let page = rig.client.get("/ahead?hours=abc").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=48\"]", 1);
 }
 
 #[cfg(feature = "ahead-ics")]
@@ -1503,6 +1502,55 @@ async fn the_lately_page_shows_what_the_assistant_did_on_its_own() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=168\"]", 1);
     let page = rig.client.get("/lately").send().await;
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=24\"]", 1);
+}
+
+/// Issue 415: a stray window on a link still shows the page, with its bar
+/// and the default window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_that_is_no_count_is_the_default_window() {
+    /// Each page with a window: whether the build has it, its path and the
+    /// name of its count.
+    const PAGES: [(bool, &str, &str); 7] = [
+        (cfg!(feature = "ahead"), "/ahead", "hours"),
+        (cfg!(feature = "lately"), "/lately", "hours"),
+        (cfg!(feature = "diary"), "/diary", "days"),
+        (cfg!(feature = "rhythm"), "/rhythm", "days"),
+        (cfg!(feature = "shelf"), "/shelf", "days"),
+        (cfg!(feature = "sources"), "/sources", "days"),
+        (cfg!(feature = "brief-wait"), "/brief-wait", "days"),
+    ];
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    // The window bar of a page. The Shelf page has none here: the config
+    // has no skills.
+    let current = |text: &str| {
+        let at = text
+            .find("aria-label=\"Days\"")
+            .or_else(|| text.find("aria-label=\"Window\""))?;
+        let nav = &text[at..];
+        Some(nav[..nav.find("</nav>")?].to_owned())
+    };
+    for (built, path, name) in PAGES {
+        if !built {
+            continue;
+        }
+        let plain = rig.client.get(path).send().await;
+        plain.assert_status(200);
+        let bar = current(&plain.text());
+        assert!(
+            bar.is_some() || path == "/shelf",
+            "{path} has no window bar"
+        );
+        for value in ["", "abc", "-1", "1.5", "4294967296"] {
+            let stray = rig
+                .client
+                .get(&format!("{path}?{name}={value}"))
+                .send()
+                .await;
+            assert_eq!(stray.status, 200, "{path}?{name}={value}");
+            assert_eq!(current(&stray.text()), bar, "{path} {value}");
+        }
+    }
 }
 
 #[cfg(feature = "diary")]

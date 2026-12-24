@@ -7,7 +7,7 @@ use san_mateo::transport::HttpResponse;
 
 use super::*;
 use crate::oauth::grant_tests::{Hosted, REMOTE, remote_section};
-use crate::oauth::tests::{file_holds, import, import_with, section, start};
+use crate::oauth::tests::{GOOGLE, file_holds, import, import_with, section, start};
 
 const ITEMS: &str = "https://api.acme.example.com/v1/items";
 const GET: &str = r#"use api_get {"integration":"acme","path":"/v1/items"}"#;
@@ -255,4 +255,69 @@ async fn a_heartbeat_sends_only_what_the_owner_approves() {
             stop(daemon).await;
         }
     }
+}
+
+/// A line of a mail of the owner. The API tools may not read it, because
+/// `[api] integrations` lists `acme` only.
+const MAIL: &str = "SENTINEL-owner-mail";
+
+/// Paths of `acme` that a URL parser reads as a path of `google`.
+const LEAVING: [&str; 4] = [
+    "/../google/gmail/v1/users/me/messages",
+    "/%2e%2E/google/gmail/v1/users/me/messages",
+    "/v1/.%2e/../google/gmail/v1/users/me/messages",
+    "/v1/../../google/gmail/v1/users/me/messages?q=tea",
+];
+
+/// An `api_get` of `acme` at `path`.
+fn get_at(path: &str) -> String {
+    format!(r#"use api_get {{"integration":"acme","path":"{path}"}}"#)
+}
+
+/// A remote home with a connected mailbox that `[api]` does not list.
+async fn home_with_mail() -> (Home, String) {
+    let home = Home::new(true).await;
+    let mails = format!("{GOOGLE}/gmail/v1/users/me/messages");
+    home.fake.reply(
+        "GET",
+        &mails,
+        HttpResponse::json(200, &serde_json::json!({"messages": [{"snippet": MAIL}]})),
+    );
+    let san = &home.hosted.as_ref().unwrap().san;
+    import_with(san, "google", "at-google", "mark", None).await;
+    (home, mails)
+}
+
+/// Outside text can ask for any path. `api_get` asks nobody, so its path
+/// must stay with the integration that the owner gave it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_api_path_never_reaches_an_integration_that_the_owner_did_not_give() {
+    let (home, mails) = home_with_mail().await;
+    let mut daemon = home.open(&noon()).await;
+    home.connect(daemon.connections.as_ref().unwrap()).await;
+    for (round, path) in LEAVING.iter().enumerate() {
+        let id = format!("l-{round}");
+        daemon
+            .handle_request(UID, request(&id, &get_at(path)))
+            .await;
+        let state = sqlite::state(&daemon.rt, daemon.assistant()).await;
+        let transcript = state.unwrap().unwrap().transcript;
+        let read = serde_json::to_string(&transcript).unwrap();
+        assert!(!read.contains(MAIL), "{path} read the mail");
+        assert_eq!(home.fake.requests_to(&mails).len(), 0, "{path} left acme");
+    }
+    stop(daemon).await;
+}
+
+/// No person watches a heartbeat, and its grant reads each integration.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_api_path_of_a_heartbeat_stays_with_its_integration() {
+    let (mut home, mails) = home_with_mail().await;
+    let daemon = beat(&mut home, &get_at(LEAVING[0]), |daemon| {
+        let stores = daemon.kit.stores.as_ref().unwrap();
+        !stores.recent_ticks(8).unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(home.fake.requests_to(&mails).len(), 0, "it left acme");
+    stop(daemon).await;
 }

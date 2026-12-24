@@ -94,7 +94,10 @@ impl Hosted {
     }
 
     async fn answer(&self, request: HttpRequest) -> HttpResponse {
-        let path = request.url.strip_prefix(REMOTE).unwrap();
+        // The real client parses the URL before it sends the request, so the
+        // remote sees the parsed path.
+        let url = reqwest::Url::parse(&request.url).unwrap();
+        let path = url.as_str().strip_prefix(REMOTE).unwrap();
         let mut builder = axum::http::Request::builder()
             .method(request.method.as_str())
             .uri(path);

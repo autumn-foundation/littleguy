@@ -846,12 +846,16 @@ fn shown_text(data: &[u8]) -> Option<String> {
     std::str::from_utf8(data).ok().map(str::to_owned)
 }
 
+/// What a person in a chat can do about an op that used its tool rounds.
+/// `lg run` has no chat, so it puts its own words there (issue #578).
+pub const GO_ON: &str = ". Ask me to go on";
+
 /// Why an op stopped before its answer, in words for the owner.
 fn stopped_early(stop: autumn_harvest_agent::AgentStop) -> String {
     use autumn_harvest_agent::AgentStop;
     match stop {
         AgentStop::StepsExhausted => {
-            String::from("I used every tool round that one message gets. Ask me to go on")
+            format!("I used every tool round that one message gets{GO_ON}")
         }
         AgentStop::TokensExhausted | AgentStop::BudgetExceeded => {
             String::from("I ran out of my token budget")
@@ -2384,7 +2388,8 @@ impl Daemon {
             #[cfg(not(feature = "clock"))]
             let text = headed.as_str();
             let op = AgentOp::message_with_id(text, key);
-            let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))?;
+            let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))
+                .map_err(crate::message_cap::explain)?;
             Ok((mark, outcome.signal_delivered))
         });
         #[cfg(feature = "camel")]

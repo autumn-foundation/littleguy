@@ -1312,6 +1312,11 @@ lg run "summarize the files in this folder"
 echo "fix the failing test" | lg run -    # `-` reads the task from stdin
 ```
 
+A task is one message, and one message holds at most 256 KiB, counted as
+JSON, where a line break takes two bytes. The lines that `lg` puts over
+the task, such as the time, count too. A longer task fails and says so.
+Put the long part in a file, and name the file in the task.
+
 It reads the config as `lg serve` does (`--config`, `LG_CONFIG_TOML` or
 the default file) and takes the same model flags: `--model`,
 `--model-name`, `--base-url`, `--reasoning` and the rest. When the
@@ -1338,7 +1343,10 @@ the op, as the first tick of
   `--message-id` on it runs nothing again. A run of an earlier version
   does not count: its key had no `cli-id-` prefix. `LG_DB` does not
   apply: only `--db` names a database, so a task never lands in the
-  conversation of `lg serve` by accident.
+  conversation of `lg serve` by accident. An op is durable, so a task
+  that `--timeout` or a signal cut in a model call is not lost on a kept
+  `--db`: the next task there finishes it first. That takes time, which
+  counts toward the `--timeout` of the next task, and tokens.
 - **Flags of its own.** `--message-id` names the task, and the session of
   its trajectory. The id takes at most 121 bytes. `--max-steps` caps the
   tool rounds and wins over `max_steps` of the config.
@@ -1358,8 +1366,8 @@ the op, as the first tick of
   `--max-steps` (the part of the answer still goes to stdout), a call that
   waits for an approval (`lg run` cannot approve one), `--timeout`, or an
   answer that cannot be written to stdout. `2` when the task could not
-  start, such as a bad config, a missing key or a database that another
-  `lg` holds. `SIGINT`, `SIGTERM` and `SIGHUP` stop the task as
+  start, such as a bad config, a missing key, a task too long for one
+  message or a database that another `lg` holds. `SIGINT`, `SIGTERM` and `SIGHUP` stop the task as
   `--timeout` does, and the status is 128 and the number of the signal,
   such as `143` for `SIGTERM`.
 - **Processes.** Before it exits, `lg run` kills each process that it
@@ -1420,7 +1428,8 @@ files = false                      # the files are in /app: run_code reads and w
 
 The command line, as the manifest of the Harness Leaderboard would run it,
 with the key of the meter in `OPENAI_API_KEY`. The task comes on stdin,
-because Linux caps one argument at 128 KiB:
+because Linux caps one argument at 128 KiB. On stdin, the 256 KiB of one
+message is the cap:
 
 ```sh
 lg run --config /installed-agent/lg.toml \

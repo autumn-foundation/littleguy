@@ -95,6 +95,7 @@ mod jobs;
 mod masking;
 mod memory;
 mod memory_health;
+mod message_cap;
 #[cfg(feature = "skills")]
 mod metaskill;
 #[cfg(feature = "aletheia")]

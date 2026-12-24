@@ -270,6 +270,43 @@ fn a_reply_that_stopped_early_prints_its_text_and_fails() {
     assert_eq!(early.stop, "steps_exhausted");
 }
 
+/// The hint of a chat, "Ask me to go on", fits no caller of `lg run`. Only
+/// the hint of the daemon goes: the same words of the model stay.
+#[test]
+fn the_hint_to_go_on_becomes_the_flag_of_lg_run() {
+    let out = Response::NoAnswer {
+        reason: format!("I used every round{}", daemon::GO_ON),
+    };
+    let fresh = Ending::of(Ok(&out), None, None).advise(false);
+    assert_eq!(
+        fresh.failure.as_deref(),
+        Some("no answer: I used every round. Raise --max-steps to give the task more")
+    );
+    let kept = Ending::of(Ok(&out), None, None).advise(true);
+    let failure = kept.failure.unwrap();
+    assert!(failure.contains("same --db to go on"), "{failure}");
+
+    let part = reply(&format!(
+        "Ask me to go on.\n\n(I stopped early: no rounds{}.)",
+        daemon::GO_ON
+    ));
+    let part = Ending::of(
+        Ok(&part),
+        Some(&state(Some(AgentStop::StepsExhausted))),
+        None,
+    )
+    .advise(false);
+    assert_eq!(
+        part.answer.as_deref(),
+        Some("Ask me to go on.\n\n(I stopped early: no rounds.)")
+    );
+    assert!(part.failure.unwrap().contains("--max-steps"));
+
+    let done = Ending::of(Ok(&reply("Done. Ask me to go on")), None, None).advise(false);
+    assert_eq!(done.answer.as_deref(), Some("Done. Ask me to go on"));
+    assert_eq!(done.failure, None);
+}
+
 #[test]
 fn every_other_answer_fails() {
     let failure = |response: Response| {

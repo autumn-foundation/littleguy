@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use autumn_harvest_agent::{AgentError, AuthorizationRequest, ErrorKind};
 use littleguy_core::grant_reach::Reach;
+use littleguy_core::provider_path;
 use littleguy_stores::san_mateo::SanMateoStore;
 use san_mateo::caller::{GrantCaller, ProviderCaller, needs_connection};
 use san_mateo::service::{GrantCreated, GrantSpec, NarrowSpec};
@@ -330,9 +331,14 @@ impl Callers {
     /// owner, and a run that cannot wait reads the reason. The request
     /// holds no link, because the request goes into the history.
     ///
+    /// The path goes after a base URL that names `integration`. So a path
+    /// that a URL parser reads as a path above that base is refused here, for
+    /// each caller, before a grant sees it.
+    ///
     /// # Errors
     ///
-    /// Returns `authorization_required` with no connection, and a tool
+    /// Returns a tool error for a path that leaves its integration,
+    /// `authorization_required` with no connection, and a tool
     /// error for each other refusal.
     pub async fn send(
         &self,
@@ -348,6 +354,15 @@ impl Callers {
                 format!("the call did not reach {place}: {error}"),
             )
         };
+        if !provider_path::stays(&request.endpoint) {
+            return Err(AgentError::new(
+                ErrorKind::Tool,
+                format!(
+                    "the call did not go to {place}: its path has a . or .. segment, a space or \
+                     a control character, so it could leave {place}"
+                ),
+            ));
+        }
         request.purpose = crate::purpose::current();
         let mut caller = self.caller(reach).await.map_err(|e| failed(&e))?;
         let mut answer = caller.call(integration, request.clone()).await;

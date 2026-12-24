@@ -255,6 +255,9 @@ async fn a_call_that_could_leave_the_provider_is_refused_before_it_goes() {
         "/a b",
         "/a\nb",
         "/x?u=https://evil.example.com",
+        "/../other/x",
+        "/v1/%2E%2e/%2e./other/x",
+        "/v1/..?q=1",
     ] {
         let refused = run(&get, json!({"integration": "github", "path": path})).await;
         assert!(refused.is_err(), "the path {path:?} is refused");

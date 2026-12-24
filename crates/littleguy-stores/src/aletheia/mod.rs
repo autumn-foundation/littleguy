@@ -61,6 +61,7 @@ mod recall;
 mod recount;
 pub mod reembed;
 mod research;
+mod step;
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -99,6 +100,7 @@ use self::rebuild::Read;
 pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled, Via};
 pub use self::recount::{counters_agree, open_counted};
 pub use self::research::{Grade, Learned, Unchecked};
+use self::step::{At, MoveStep, named, stopped};
 pub use littleguy_core::recall_window::Window;
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.
@@ -147,6 +149,14 @@ pub enum OpenError {
         stored: u32,
         /// The dimensions of the embedder.
         configured: u32,
+    },
+    /// A step of the open failed after the database opened (issue #493).
+    #[error("the open stopped at {step}: {error}")]
+    Step {
+        /// The step.
+        step: &'static str,
+        /// Why it failed.
+        error: Box<Self>,
     },
     /// A store call failed while the store opened.
     #[error(transparent)]
@@ -264,7 +274,7 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
     config.vector_metric = VectorMetric::Cosine;
     config.timeout_ms = CALL_TIMEOUT_MS;
     config.auto_vector_index = true;
-    config.database = synchronous_log();
+    config.database = log_settings();
     if history > 0 {
         let mut temporal = TemporalVectorSettings::default();
         // A snapshot at each write that changes a vector, as the fill
@@ -278,17 +288,33 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
     config
 }
 
-/// The engine setting that syncs the write-ahead log on the thread of each
-/// write (ADR `the-memory-log-syncs-on-the-write`).
+/// The most entries that one commit puts in the write-ahead log.
+///
+/// The engine keeps its log entries in stripes, and one commit uses one
+/// stripe. A commit larger than its stripe fails (issue #493). The engine
+/// default is 16 stripes of 1 024 entries, for many writers. This store
+/// has one writer at a time, so it takes one stripe of the same total
+/// size, and no more memory.
+pub(super) const LOG_ENTRIES: usize = 16 * 1_024;
+
+// A commit adds a begin and a commit entry to its writes.
+const _: () = assert!(edges::EDGES_PER_WRITE + 2 < LOG_ENTRIES);
+
+/// The engine settings of the write-ahead log. A commit holds up to
+/// [`LOG_ENTRIES`], and each write syncs the log on its own thread (ADR
+/// `the-memory-log-syncs-on-the-write`).
 ///
 /// The engine default is group commit. A write then waits for a flusher
 /// thread, which wakes every 10 ms whether or not a write waits. One
 /// daemon is the only writer of the memory, and it writes a few times a
 /// message. So a batch holds one write, and the flusher spends most of an
 /// idle second. In both modes a write returns once its frames are synced.
-fn synchronous_log() -> toml::Table {
+pub(super) fn log_settings() -> toml::Table {
     let mut wal = toml::Table::new();
     wal.insert("durability_mode".into(), "Synchronous".into());
+    wal.insert("num_stripes".into(), 1.into());
+    let entries = i64::try_from(LOG_ENTRIES).unwrap_or(i64::MAX);
+    wal.insert("stripe_capacity".into(), entries.into());
     let mut database = toml::Table::new();
     database.insert("wal".into(), wal.into());
     database
@@ -541,15 +567,21 @@ impl AletheiaStores {
             history_from_ms: AtomicI64::new(NO_HISTORY),
             _lock: lock,
         };
-        let embedded_ms = store.check_meta().await?;
+        let embedded_ms = named("the check of the embedder", store.check_meta().await)?;
         #[cfg(feature = "entity-graph")]
-        entities::index(&store.db).await?;
-        store.mark_mentions(cfg!(feature = "entity-graph")).await?;
+        named(
+            "the index of the entities",
+            entities::index(&store.db).await,
+        )?;
+        named(
+            "the mark of the mentions",
+            store.mark_mentions(cfg!(feature = "entity-graph")).await,
+        )?;
         if history > 0 {
             store.history_from_ms.store(embedded_ms, Ordering::Relaxed);
         }
-        if store.needs_links().await? {
-            let wrote = store.link_existing().await?;
+        if named("the read of the edge layout", store.needs_links().await)? {
+            let wrote = named("the write of the edges", store.link_existing().await)?;
             tracing::info!(
                 wrote,
                 "the memory store wrote the edges that its nodes record"
@@ -651,6 +683,19 @@ impl AletheiaStores {
             })
             .await?;
         Ok(embedded_ms)
+    }
+
+    /// Retracts the nodes `ids`, in writes of at most
+    /// [`edges::EDGES_PER_WRITE`] nodes. A clear ends their edges first.
+    async fn forget(&self, ids: Vec<u64>) -> Result<(), AgentError> {
+        for chunk in ids.chunks(edges::EDGES_PER_WRITE) {
+            let chunk = chunk.to_vec();
+            self.db
+                .write(move |tx| edges::retract(tx, &chunk, now()?))
+                .await
+                .map_err(|e| agent(&e))?;
+        }
+        Ok(())
     }
 
     /// The blocks of a new scope.
@@ -1504,13 +1549,22 @@ impl MemoryStore for AletheiaStores {
                 .read(move |tx| tx.find(ENTITY, "scope", &Value::from(names)))
                 .await
                 .map_err(|e| agent(&e))?;
-            for chunk in entities.chunks(edges::EDGES_PER_WRITE) {
-                let chunk = chunk.to_vec();
-                self.db
-                    .write(move |tx| edges::retract(tx, &chunk, now()?))
-                    .await
-                    .map_err(|e| agent(&e))?;
-            }
+            self.forget(entities).await?;
+            // So do the ended facts, which no block holds. Their number
+            // grows with each edit, and one commit has a limit.
+            let facts = scope.clone();
+            let ended = self
+                .db
+                .read(move |tx| {
+                    Ok(find_all(tx, FACT, "scope", &facts)?
+                        .iter()
+                        .filter(|node| text(node, "live").is_none())
+                        .map(|node| node.id)
+                        .collect())
+                })
+                .await
+                .map_err(|e| agent(&e))?;
+            self.forget(ended).await?;
             self.db
                 .write(move |tx| {
                     let at = now()?;
@@ -1579,6 +1633,24 @@ impl EpisodeStore for AletheiaStores {
             }
             let layout = self.end_edges(EPISODE, &name).await?;
             let old = self.read_log(&name).await?;
+            // The episodes that left the log go in writes of their own.
+            // Their number grows with each op, and one commit has a limit.
+            let held: BTreeSet<String> = old.entries.iter().map(|e| e.episode_id.clone()).collect();
+            let scope = name.clone();
+            let left = self
+                .db
+                .read(move |tx| {
+                    Ok(find_all(tx, EPISODE, "scope", &scope)?
+                        .iter()
+                        .filter(|node| {
+                            text(node, "episode_id").is_none_or(|id| !held.contains(&id))
+                        })
+                        .map(|node| node.id)
+                        .collect())
+                })
+                .await
+                .map_err(|e| agent(&e))?;
+            self.forget(left).await?;
             let mut log = old.parts.log().map_err(undecodable)?;
             let cleared = log.clear();
             let new = Parts::of(&log).map_err(undecodable)?;
@@ -1624,6 +1696,40 @@ impl MemoryRows {
             && self.logs.is_empty()
             && self.clears.is_empty()
     }
+}
+
+/// The next edit key of each scope that [`import_edits`] wrote.
+type NextKeys = std::collections::BTreeMap<String, u64>;
+
+/// Writes each edit key of a move: the scope, the key and the error, oldest
+/// first. It records its place in `step`. Returns the next place of each
+/// scope.
+fn import_edits(
+    tx: &mut WriteTx<'_>,
+    edits: &[(String, String, Option<String>)],
+    step: &At,
+) -> Result<NextKeys, AletheiaDbError> {
+    let mut next: NextKeys = NextKeys::new();
+    for (n, (scope, key, error)) in (1..).zip(edits) {
+        step.set(MoveStep::EditKey(n));
+        let seq = next.entry(scope.clone()).or_insert(0);
+        tx.create_node(
+            EDIT_KEY,
+            &props(
+                EDIT_KEY,
+                scope,
+                vec![
+                    ("id", Value::from(join(&[scope, key]))),
+                    ("key", Value::from(key.clone())),
+                    ("error", error.clone().map_or(Value::Null, Value::from)),
+                    ("seq", Value::from(*seq)),
+                    ("slot", Value::from(join(&[scope, &seq.to_string()]))),
+                ],
+            ),
+        )?;
+        *seq += 1;
+    }
+    Ok(next)
 }
 
 impl AletheiaStores {
@@ -1675,34 +1781,27 @@ impl AletheiaStores {
             scopes.push((scope.clone(), encoded, blocks.clone()));
         }
         let edits = rows.edits;
+        // The error names the counts, because a commit has a limit
+        // ([`LOG_ENTRIES`]).
+        let counts = format!(
+            "{} edit keys, {} scopes, {} episode logs, {} clear records",
+            edits.len(),
+            scopes.len(),
+            logs.len(),
+            clears.len()
+        );
+        let place = At::default();
+        let step = place.clone();
         self.db
             .write(move |tx| {
                 let at = now()?;
-                let mut next: std::collections::BTreeMap<String, u64> =
-                    std::collections::BTreeMap::new();
-                for (scope, key, error) in &edits {
-                    let seq = next.entry(scope.clone()).or_insert(0);
-                    tx.create_node(
-                        EDIT_KEY,
-                        &props(
-                            EDIT_KEY,
-                            scope,
-                            vec![
-                                ("id", Value::from(join(&[scope, key]))),
-                                ("key", Value::from(key.clone())),
-                                ("error", error.clone().map_or(Value::Null, Value::from)),
-                                ("seq", Value::from(*seq)),
-                                ("slot", Value::from(join(&[scope, &seq.to_string()]))),
-                            ],
-                        ),
-                    )?;
-                    *seq += 1;
-                }
+                let next = import_edits(tx, &edits, &step)?;
                 let mut stored: std::collections::BTreeMap<String, Value> = next
                     .keys()
                     .map(|scope| (scope.clone(), Value::Null))
                     .collect();
-                for (scope, encoded, blocks) in &scopes {
+                for (n, (scope, encoded, blocks)) in (1..).zip(&scopes) {
+                    step.set(MoveStep::Facts(n));
                     stored.insert(scope.clone(), Value::from(encoded.clone()));
                     let added = Changes {
                         removed: Vec::new(),
@@ -1712,7 +1811,8 @@ impl AletheiaStores {
                     // undated.
                     write_facts(tx, scope, &added, &[], false, None, true)?;
                 }
-                for (scope, blocks) in stored {
+                for (n, (scope, blocks)) in (1..).zip(stored) {
+                    step.set(MoveStep::Blocks(n));
                     let seq = next.get(&scope).copied().unwrap_or(0);
                     put_version(
                         tx,
@@ -1723,14 +1823,19 @@ impl AletheiaStores {
                         at,
                     )?;
                 }
-                for (scope, parts) in &logs {
+                for (n, (scope, parts)) in (1..).zip(&logs) {
+                    step.set(MoveStep::Log(n));
                     write_log(tx, scope, &StoredLog::default(), parts, &[], false)?;
                 }
                 // The import writes no entity, so its episodes mention none.
                 // The next background pass links them.
                 #[cfg(feature = "entity-graph")]
-                set_marker(tx, 0)?;
-                for (scope, key, encoded) in &clears {
+                {
+                    step.set(MoveStep::Mentions);
+                    set_marker(tx, 0)?;
+                }
+                for (n, (scope, key, encoded)) in (1..).zip(&clears) {
+                    step.set(MoveStep::Clear(n));
                     tx.create_node(
                         CLEAR,
                         &props(
@@ -1743,13 +1848,18 @@ impl AletheiaStores {
                         ),
                     )?;
                 }
+                step.set(MoveStep::Mark);
                 if let Some(meta) = find_one(tx, META, "kind", META)? {
                     tx.update_node(meta.id, &patch(vec![("imported", Value::Bool(true))]))?;
                 }
+                step.set(MoveStep::Commit);
                 Ok(())
             })
             .await
-            .map_err(|e| agent(&e))?;
+            .map_err(|e| {
+                let place = format!("the move stopped at {} ({counts})", place.get());
+                stopped(place, &agent(&e))
+            })?;
         drop(writer);
         Ok(true)
     }

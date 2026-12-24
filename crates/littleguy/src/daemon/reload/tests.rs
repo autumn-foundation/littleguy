@@ -136,14 +136,14 @@ async fn a_reload_names_each_retired_key() {
     write(&file, "[tools]\ntick_writes = \"workspace\"");
     let answer = daemon.handle_request(UID, Request::Reload).await;
     let Response::Reloaded { applied, notes, .. } = answer else {
-        panic!("no reload: {answer:?}");
+        panic!("no reload");
     };
     assert!(
         applied.contains(&String::from("permissions")),
-        "{applied:?}"
+        "the old key granted nothing"
     );
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert!(notes[0].contains("[permissions] unattended"), "{notes:?}");
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("[permissions] unattended"));
     assert!(daemon.config().permissions.workspace);
 }
 

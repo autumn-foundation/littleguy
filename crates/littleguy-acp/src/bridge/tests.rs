@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 
 use super::*;
 use crate::rpc::serve;
-use crate::wire::ApprovalEntry;
+use crate::wire::{ApprovalEntry, ConnectNeed};
 
 type Held = Arc<Mutex<Vec<mpsc::Sender<Result<Line, DaemonError>>>>>;
 
@@ -273,6 +273,7 @@ async fn a_call_that_waits_asks_the_editor_and_an_approval_brings_the_answer() {
         id: 9,
         tool: String::from("run_code"),
         text: String::from("Runtime: bash"),
+        connect: None,
     };
     let script = Script::default()
         .stream(vec![
@@ -314,6 +315,38 @@ async fn a_call_that_waits_asks_the_editor_and_an_approval_brings_the_answer() {
         } => {}
         other => panic!("not an approval: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_wait_for_a_connect_offers_connected_and_skip() {
+    let script = Script::default()
+        .stream(vec![Line::Response(Response::Waiting { approval: 9 })])
+        .call(Response::Approvals {
+            entries: vec![ApprovalEntry {
+                id: 9,
+                tool: String::from("api_get"),
+                text: String::from("Connect `acme`, then the call goes on."),
+                connect: Some(ConnectNeed {
+                    integration: Some(String::from("acme")),
+                }),
+            }],
+        })
+        .stream(vec![Line::Response(reply("It went on."))]);
+    let mut editor = start(script);
+    let session = editor.session().await;
+    let id = editor.prompt(&session, "get it").await;
+    let ask = editor.next().await;
+    assert_eq!(
+        ask["params"]["toolCall"]["title"],
+        "Connect an account for request #9: api_get"
+    );
+    assert_eq!(ask["params"]["options"][0]["name"], "Connected");
+    assert_eq!(ask["params"]["options"][1]["name"], "Skip");
+    editor
+        .send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"outcome": {"outcome": "selected", "optionId": "approve"}}}))
+        .await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
 }
 
 #[tokio::test]
@@ -1616,6 +1649,16 @@ mod load {
         }
     }
 
+    fn joined(joined: bool) -> Response {
+        Response::EditorThread { joined }
+    }
+
+    fn asks(session: &str) -> Request {
+        Request::EditorThread {
+            session: session.to_owned(),
+        }
+    }
+
     fn turn(from: Speaker, text: &str) -> Turn {
         Turn {
             from,
@@ -1751,26 +1794,96 @@ mod load {
 
     #[tokio::test]
     async fn a_thread_of_an_ended_conversation_says_to_start_a_new_one() {
-        let script = Script::default().call(listing(Some(10)));
+        let script = Script::default()
+            .call(listing(Some(10)))
+            .call(joined(false));
         let mut editor = start_on(Bridge::new(script.clone()).loading());
         initialized(&mut editor).await;
         let (loaded, before) = load(&mut editor, "lg-conversation-9-x").await;
         assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
+        assert!(ENDED_THREAD.contains("`lg history`"));
         assert_eq!(before, Vec::<Value>::new());
-        assert_eq!(script.seen(), vec![Request::Conversations]);
+        assert_eq!(
+            script.seen(),
+            vec![Request::Conversations, asks("lg-conversation-9-x")]
+        );
         let id = editor.prompt("lg-conversation-9-x", "hi").await;
         let (done, _) = editor.until(id).await;
         assert!(done.get("error").is_some(), "an ended thread stays closed");
     }
 
     #[tokio::test]
-    async fn a_thread_that_names_no_conversation_asks_nothing() {
-        let script = Script::default();
+    async fn a_thread_with_no_conversation_and_no_message_cannot_reopen() {
+        let script = Script::default().call(listing(Some(9))).call(joined(false));
         let mut editor = start_on(Bridge::new(script.clone()).loading());
         initialized(&mut editor).await;
         let (loaded, _) = load(&mut editor, "18f3a2b-77-0").await;
         assert_eq!(loaded["error"]["message"], UNKNOWN_THREAD, "{loaded}");
-        assert_eq!(script.seen(), Vec::new());
+        assert!(UNKNOWN_THREAD.contains("`lg history`"));
+        assert_eq!(
+            script.seen(),
+            vec![Request::Conversations, asks("18f3a2b-77-0")]
+        );
+    }
+
+    /// A thread that ran `/new` itself keeps the id of the conversation
+    /// before (issue #516). A thread from before the first turn names none
+    /// (issue #517). Each one reopens by its message in the conversation
+    /// that goes on.
+    #[tokio::test]
+    async fn a_thread_with_a_message_in_the_live_conversation_reopens() {
+        for session in ["lg-conversation-3-x", "18f3a2b-77-0"] {
+            let script = Script::default()
+                .call(listing(Some(9)))
+                .call(joined(true))
+                .call(Response::History {
+                    turns: vec![turn(Speaker::Person, "b")],
+                })
+                .call(listing(Some(9)))
+                .call(joined(true));
+            let mut editor = start_on(Bridge::new(script.clone()).loading());
+            initialized(&mut editor).await;
+            let (loaded, before) = load(&mut editor, session).await;
+            assert!(loaded.get("error").is_none(), "{loaded}");
+            assert_eq!(
+                updates(&before),
+                vec![(String::from("user_message_chunk"), String::from("b"))]
+            );
+            assert_eq!(script.seen()[1], asks(session));
+        }
+    }
+
+    /// A `/new` between the reads ends the load of such a thread too, also
+    /// when the thread has a message in the newest conversation.
+    #[tokio::test]
+    async fn a_new_conversation_during_the_load_ends_a_joined_thread() {
+        let script = Script::default()
+            .call(listing(Some(9)))
+            .call(joined(true))
+            .call(Response::History { turns: Vec::new() })
+            .call(listing(Some(10)))
+            .call(joined(true));
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, before) = load(&mut editor, "lg-conversation-3-x").await;
+        assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
+        assert_eq!(before, Vec::<Value>::new());
+    }
+
+    /// An `lg serve` from before the request decides by the id alone.
+    #[tokio::test]
+    async fn an_older_assistant_decides_by_the_id_of_the_thread() {
+        let script = Script::default()
+            .call(listing(Some(9)))
+            .call(Response::Error {
+                message: String::from(
+                    "the request is not valid: unknown variant `editor_thread`, expected one of",
+                ),
+            });
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (loaded, _) = load(&mut editor, "lg-conversation-3-x").await;
+        assert_eq!(loaded["error"]["message"], ENDED_THREAD, "{loaded}");
     }
 
     #[tokio::test]
@@ -1805,7 +1918,8 @@ mod load {
             .call(Response::History {
                 turns: vec![turn(Speaker::Person, "the new one")],
             })
-            .call(listing(Some(10)));
+            .call(listing(Some(10)))
+            .call(joined(false));
         let mut editor = start_on(Bridge::new(script.clone()).loading());
         initialized(&mut editor).await;
         let (loaded, before) = load(&mut editor, "lg-conversation-9-x").await;
@@ -1816,7 +1930,8 @@ mod load {
             vec![
                 Request::Conversations,
                 Request::History,
-                Request::Conversations
+                Request::Conversations,
+                asks("lg-conversation-9-x"),
             ]
         );
     }
@@ -1844,16 +1959,18 @@ mod load {
         );
         // A purge with a conversation that ended in the listing is no open
         // start: the thread of an older id ended.
-        let script = Script::default().call(Response::Conversations {
-            entries: vec![
-                ConversationEntry { id: 40, live: true },
-                ConversationEntry {
-                    id: 20,
-                    live: false,
-                },
-            ],
-            partial: true,
-        });
+        let script = Script::default()
+            .call(Response::Conversations {
+                entries: vec![
+                    ConversationEntry { id: 40, live: true },
+                    ConversationEntry {
+                        id: 20,
+                        live: false,
+                    },
+                ],
+                partial: true,
+            })
+            .call(joined(false));
         let mut editor = start_on(Bridge::new(script).loading());
         initialized(&mut editor).await;
         let (loaded, _) = load(&mut editor, "lg-conversation-9-x").await;
@@ -1880,4 +1997,202 @@ mod load {
             "{loaded}"
         );
     }
+}
+
+/// A line of the daemon for the editor call `call`.
+fn call_line(call: &str, op: crate::wire::EditorOp) -> Line {
+    Line::Piece(Piece::EditorCall(crate::wire::EditorCall {
+        call: call.to_owned(),
+        tool_call: format!("t-{call}"),
+        op,
+    }))
+}
+
+/// A prompt whose stream the test feeds, on an editor with files and
+/// terminals.
+async fn fed(
+    dir: &std::path::Path,
+) -> (Script, Editor, u64, mpsc::Sender<Result<Line, DaemonError>>) {
+    let script = Script {
+        hang: true,
+        ..Script::default()
+    };
+    let mut editor = start(script.clone());
+    let caps = json!({"fs": {"readTextFile": true, "writeTextFile": true}, "terminal": true});
+    let session = editor.session_with(dir, caps).await;
+    let id = editor.prompt(&session, "go").await;
+    let feed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let feed = script.open.lock().unwrap().pop();
+            if let Some(feed) = feed {
+                break feed;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    (script, editor, id, feed)
+}
+
+/// A run of `sleep 600` as an editor call.
+fn sleep() -> crate::wire::EditorOp {
+    crate::wire::EditorOp::Run {
+        command: String::from("sleep"),
+        args: vec![String::from("600")],
+    }
+}
+
+/// The answer of an owner who allows.
+fn allowed() -> Value {
+    json!({"outcome": {"outcome": "selected", "optionId": "allow"}})
+}
+
+/// Issue 322: the assistant gives up on a command that runs. The bridge
+/// kills it, releases its terminal, ends the tool call in the editor and
+/// sends no answer. Then the prompt goes on, in order.
+#[tokio::test]
+async fn a_cancel_of_a_call_kills_its_command_and_the_prompt_goes_on() {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let (script, mut editor, id, feed) = fed(dir.path()).await;
+    match &script.seen()[0] {
+        Request::EditorChat {
+            editor: Some(folder),
+            ..
+        } => assert!(folder.cancels, "the bridge says that it takes a cancel"),
+        other => panic!("no folder: {other:?}"),
+    }
+    feed.send(Ok(call_line("e-0", sleep()))).await.unwrap();
+    let ask = editor.asked("session/request_permission").await;
+    editor.answer(&ask, allowed()).await;
+    let create = editor.asked("terminal/create").await;
+    editor
+        .answer(&create, json!({"terminalId": "term-1"}))
+        .await;
+    editor.asked("terminal/wait_for_exit").await;
+    // A cancel of another call changes nothing here.
+    for (call, op) in [("e-7", EditorOp::Cancel), ("e-0", EditorOp::Cancel)] {
+        feed.send(Ok(call_line(call, op))).await.unwrap();
+    }
+    feed.send(Ok(Line::Response(reply("Too slow."))))
+        .await
+        .unwrap();
+    let (done, seen) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
+    let shown: Vec<String> = seen
+        .iter()
+        .map(|m| match m["method"].as_str() {
+            Some("session/update") => {
+                let update = &m["params"]["update"];
+                let status = update["status"].as_str();
+                let text = update["content"]["text"].as_str();
+                status.or(text).unwrap_or("?").to_owned()
+            }
+            method => method.unwrap_or("?").to_owned(),
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        ["terminal/kill", "terminal/release", "failed", "Too slow."]
+    );
+    assert_eq!(seen[2]["params"]["update"]["toolCallId"], "t-e-0");
+    assert_eq!(
+        script.seen().len(),
+        1,
+        "no answer goes: {:?}",
+        script.seen()
+    );
+}
+
+/// Issue 322: a cancel while the owner still decides. An allow that comes
+/// after it starts no command.
+#[tokio::test]
+async fn an_allow_after_the_cancel_of_a_call_runs_nothing() {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let (_script, mut editor, id, feed) = fed(dir.path()).await;
+    feed.send(Ok(call_line("e-0", sleep()))).await.unwrap();
+    let ask = editor.asked("session/request_permission").await;
+    feed.send(Ok(call_line("e-0", EditorOp::Cancel)))
+        .await
+        .unwrap();
+    let ended = editor.next().await;
+    assert_eq!(ended["params"]["update"]["status"], "failed", "{ended}");
+    editor.answer(&ask, allowed()).await;
+    feed.send(Ok(Line::Response(reply("Late.")))).await.unwrap();
+    let (_, seen) = editor.until(id).await;
+    assert!(
+        seen.iter().all(|m| m["method"] != "terminal/create"),
+        "{seen:?}"
+    );
+}
+
+/// Issue 322: two calls of one round wait in line. A cancel of the second
+/// one, while the first one runs, means that the second one never starts.
+#[tokio::test]
+async fn a_cancel_of_a_call_that_waits_in_line_drops_it() {
+    use crate::wire::EditorOp;
+    let dir = tempfile::tempdir().unwrap();
+    let (_script, mut editor, id, feed) = fed(dir.path()).await;
+    for (call, op) in [
+        ("e-0", sleep()),
+        ("e-1", sleep()),
+        ("e-1", EditorOp::Cancel),
+        ("e-0", EditorOp::Cancel),
+    ] {
+        feed.send(Ok(call_line(call, op))).await.unwrap();
+    }
+    feed.send(Ok(Line::Response(reply("Done.")))).await.unwrap();
+    let (_, seen) = editor.until(id).await;
+    let asked = seen
+        .iter()
+        .filter(|m| m["method"] == "session/request_permission")
+        .count();
+    assert!(asked <= 1, "the second call never asks: {seen:?}");
+    assert!(
+        !seen.iter().any(|m| m.to_string().contains("t-e-1")),
+        "{seen:?}"
+    );
+}
+
+/// Issue 322: a cancel after the first write of an edit. The edit still
+/// writes each file, so it stays all or none.
+#[tokio::test]
+async fn an_edit_that_writes_ends_whole_after_its_cancel() {
+    use crate::wire::{EditorOp, FileWrite};
+    let dir = tempfile::tempdir().unwrap();
+    let (script, mut editor, id, feed) = fed(dir.path()).await;
+    let files = ["a.rs", "b.rs"]
+        .map(|path| FileWrite {
+            path: path.to_owned(),
+            old: None,
+            new: String::from("x"),
+        })
+        .to_vec();
+    feed.send(Ok(call_line("e-0", EditorOp::Write { files })))
+        .await
+        .unwrap();
+    let ask = editor.asked("session/request_permission").await;
+    editor.answer(&ask, allowed()).await;
+    editor.has_no_file().await;
+    editor.has_no_file().await;
+    let first = editor.asked("fs/write_text_file").await;
+    feed.send(Ok(call_line("e-0", EditorOp::Cancel)))
+        .await
+        .unwrap();
+    // The bridge takes the cancel before the editor answers the write.
+    while feed.capacity() < feed.max_capacity() {
+        tokio::task::yield_now().await;
+    }
+    editor.answer(&first, Value::Null).await;
+    let second = editor.asked("fs/write_text_file").await;
+    assert!(
+        second["params"]["path"].as_str().unwrap().ends_with("b.rs"),
+        "{second}"
+    );
+    editor.answer(&second, Value::Null).await;
+    feed.send(Ok(Line::Response(reply("Late.")))).await.unwrap();
+    editor.until(id).await;
+    assert_eq!(script.seen().len(), 1, "no one waits for an answer");
 }

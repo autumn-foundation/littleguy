@@ -20,7 +20,7 @@ use littleguy_core::Config;
 use littleguy_core::mcp_meta::McpMeta;
 
 use crate::paths::Env;
-use crate::protocol::{Request, Response};
+use crate::protocol::{ConnectNeed, Request, Response};
 use crate::{ServeArgs, client, daemon, house_keys};
 
 /// The owner of a task with no config file and no `USER`.
@@ -167,7 +167,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let serve = crate::with_model(&args.serve, &config.model);
     let uid = rustix::process::getuid().as_raw();
     let daemon = tokio::select! {
-        opened = open(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args, mcp_meta), overlay.as_deref()) => opened,
+        opened = open_caught_up(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args, mcp_meta), overlay.as_deref()) => opened,
         signal = alarm.next() => {
             stop::kill_children(&inherited);
             eprintln!("lg run: {} stopped the task before it began", signal.name());
@@ -368,6 +368,31 @@ pub async fn open(
     Ok(daemon)
 }
 
+/// [`open`], then the memory catches up (issue #507). The fresh assistant
+/// of an editor calls [`open`] alone: its loop runs the upkeep itself.
+///
+/// # Errors
+///
+/// As [`open`].
+async fn open_caught_up(
+    config: &Config,
+    folder: Option<&Path>,
+    serve: &ServeArgs,
+    db: &Path,
+    uid: u32,
+    trial: Trial,
+    overlay: Option<&str>,
+) -> Result<daemon::Daemon> {
+    #[cfg_attr(
+        not(feature = "aletheia"),
+        expect(unused_mut, reason = "only a memory in AletheiaDB catches up")
+    )]
+    let mut daemon = open(config, folder, serve, db, uid, trial, overlay).await?;
+    #[cfg(feature = "aletheia")]
+    daemon.catch_up_memory().await;
+    Ok(daemon)
+}
+
 /// Why a task stopped before its op ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cut {
@@ -453,7 +478,7 @@ async fn finish(
         .ok()
         .flatten();
     let call = match &response {
-        Response::Waiting { approval } | Response::Busy { approval } => {
+        Response::Waiting { approval, .. } | Response::Busy { approval, .. } => {
             waiting_call(&mut daemon, uid, *approval).await
         }
         _ => None,
@@ -755,8 +780,15 @@ impl Ending {
                 .filter(|stop| *stop != AgentStop::Completed)
                 .map_or_else(|| word.to_owned(), stop_name),
         };
-        let waits = |approval: i64, what: &str| {
+        let waits = |approval: i64, connect: Option<&ConnectNeed>, what: &str| {
             let call = call.unwrap_or("a call");
+            if let Some(need) = connect {
+                return format!(
+                    "{call} waits for an account as request #{approval}, and lg run cannot \
+                     connect it. Run `{}` while `lg serve` runs, then run the task again",
+                    need.command()
+                );
+            }
             format!(
                 "{call} {what} as request #{approval}, and lg run cannot approve it. \
                  Set the approve mode of [sandbox] so that no call waits"
@@ -795,11 +827,16 @@ impl Ending {
                     stop: stop_name(early),
                 },
             },
-            Response::Waiting { approval } => {
-                failed(waits(*approval, "waits for an approval"), "waiting")
-            }
-            Response::Busy { approval } => failed(
-                waits(*approval, "from an earlier op waits for an approval"),
+            Response::Waiting { approval, connect } => failed(
+                waits(*approval, connect.as_ref(), "waits for an approval"),
+                "waiting",
+            ),
+            Response::Busy { approval, connect } => failed(
+                waits(
+                    *approval,
+                    connect.as_ref(),
+                    "from an earlier op waits for an approval",
+                ),
                 "busy",
             ),
             Response::NoAnswer { reason } => failed(format!("no answer: {reason}"), "failed"),

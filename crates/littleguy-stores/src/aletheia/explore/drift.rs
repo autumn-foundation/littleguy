@@ -8,7 +8,9 @@
 //!
 //! - The pool is the facts nearest to the topic, ended ones included, with
 //!   a finite vector of the size of the store. A fact with no add time
-//!   came from `memory.db`, so the view counts it and leaves it out.
+//!   came from `memory.db`, so the view counts it and leaves it out. So it
+//!   does with a fact that holds the outside tag: a page that the assistant
+//!   read must not move the centre of a topic.
 //! - The span from the oldest add to now splits into equal buckets. At the
 //!   end of each bucket the memory held the facts added by then and not
 //!   ended by then. Their normalized mean is the centre of the topic then.
@@ -37,6 +39,7 @@ use autumn_plugin_aletheiadb::aletheiadb::experimental::thermos::Thermos;
 use autumn_plugin_aletheiadb::aletheiadb::index::vector::temporal::DriftMetric;
 use autumn_plugin_aletheiadb::aletheiadb::{self, PropertyMapBuilder, PropertyValue};
 use littleguy_core::explore::{bound, bucket_end};
+use littleguy_core::held::tagged;
 use littleguy_core::recall_window::{Window, fits};
 
 use super::super::graph::{EMBEDDING, FACT};
@@ -151,6 +154,8 @@ pub struct Drifted {
     pub pool: usize,
     /// The facts of the scope with no add time, left out.
     pub undated: usize,
+    /// The facts of the scope with the outside tag, left out.
+    pub outside: usize,
     /// The facts of the scope that wait for a vector, left out.
     pub waiting: usize,
     /// Whether the pool holds too little for two centres.
@@ -185,6 +190,7 @@ struct Point {
 struct Scan {
     pool: Vec<Point>,
     undated: usize,
+    outside: usize,
     waiting: usize,
 }
 
@@ -208,6 +214,10 @@ fn scan(
     let value = PropertyValue::from(facts);
     for node in engine.find_nodes_by_property(FACT, "scope", &value) {
         let read = engine.with_node(node, |node| {
+            let outside = node
+                .get_property("text")
+                .and_then(PropertyValue::as_str)
+                .is_some_and(tagged);
             let undated = node
                 .get_property("undated")
                 .and_then(PropertyValue::as_bool)
@@ -224,11 +234,15 @@ fn scan(
                 .and_then(PropertyValue::as_vector)
                 .filter(|vector| vector.len() == size && finite(vector))
                 .map(|vector| cosine_similarity(topic, vector).unwrap_or(0.0));
-            (added, ended, score)
+            (outside, added, ended, score)
         });
-        let Ok((added, ended, score)) = read else {
+        let Ok((outside, added, ended, score)) = read else {
             continue;
         };
+        if outside {
+            found.outside += 1;
+            continue;
+        }
         let Some(added) = added else {
             found.undated += 1;
             continue;
@@ -386,6 +400,7 @@ impl AletheiaStores {
             to_ms: drift.now_ms,
             pool: found.pool.len(),
             undated: found.undated,
+            outside: found.outside,
             waiting: found.waiting,
             ..Drifted::default()
         };

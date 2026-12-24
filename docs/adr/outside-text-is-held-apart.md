@@ -143,6 +143,14 @@ follows the window and clears with a new conversation.
   ends as `superseded`. A keep that finds its old entry gone from the
   block ends the edit as `stale`, and says so. Before this, a keep of
   one copy left each other copy to fail as "no entry contains".
+- **Amended 2026-12-23: an edit that can never apply is refused, not
+  held** (issue 332). An `old` that no entry or more than one entry holds,
+  an empty text, and a text longer than the whole block give the model the
+  error that a clean write gives. The model can fix the edit, and the owner
+  never decides one that fails on keep. The check counts the date that the
+  store adds. A block that is only full now still holds the edit, because
+  the owner can make room before the keep. The check reads the block and
+  writes nothing, so the guarantee of `"hold"` stays.
 - **Notes keep today's rule.** `read_note` is outside text as a whole, so
   a note never marks a run as clean. A note can hold what a page said, and
   its reader is marked. The clean-up of ADR `memory-makes-room` moves

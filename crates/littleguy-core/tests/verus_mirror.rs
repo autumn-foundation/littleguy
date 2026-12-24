@@ -3,203 +3,171 @@
 //!
 //! A file marks each mirrored body with `// mirror-begin <name>` and
 //! `// mirror-end <name>`. A file with one body may leave out the name.
+//!
+//! The guard finds each pair itself. A proof names its Rust file in its
+//! `// mirror: <path> <name>` lines, which `cargo xtask mirror` also reads.
+//! So a new proof needs no edit of this file. A hand list of pairs here was
+//! in 26 of 127 conflicted merges, and it missed 7 of 72 proofs.
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// Each mirrored body of the file at `path`, in order, with white space
-/// removed.
-fn mirrored_bodies(path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let text = std::fs::read_to_string(path)?;
+/// The marker that opens a mirrored body.
+const BEGIN: &str = "// mirror-begin";
+
+/// The marker that closes a mirrored body.
+const END: &str = "// mirror-end";
+
+/// The line prefix by which a proof names its Rust file.
+const NAMES: &str = "// mirror:";
+
+/// Each mirrored body of `text`, in order, with white space removed.
+fn mirrored_bodies(text: &str) -> Result<Vec<String>, Box<dyn Error>> {
     let mut bodies = Vec::new();
-    let mut rest = text.as_str();
-    while let Some(start) = rest.find("// mirror-begin") {
+    let mut rest = text;
+    while let Some(start) = rest.find(BEGIN) {
         let after = &rest[start..];
-        let end = after
-            .find("// mirror-end")
-            .ok_or("a mirror-begin has no mirror-end")?;
+        let end = after.find(END).ok_or("a mirror-begin has no mirror-end")?;
         let body: String = after[..end]
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
         bodies.push(body);
-        rest = &after[end + "// mirror-end".len()..];
-    }
-    if bodies.is_empty() {
-        return Err(format!("{} has no mirror markers", path.display()).into());
+        rest = &after[end + END.len()..];
     }
     Ok(bodies)
+}
+
+/// Whether a line of `text` opens a mirrored body.
+///
+/// Only a line that starts with the marker counts. A doc comment that
+/// quotes the marker is not a body.
+fn has_marker(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.trim_start().starts_with(BEGIN))
+}
+
+/// The Rust files that the `// mirror:` lines of `text` name, each once.
+fn named_sources(text: &str) -> Vec<&str> {
+    let mut sources: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix(NAMES))
+        .filter_map(|rest| rest.split_whitespace().next())
+        .collect();
+    sources.sort_unstable();
+    sources.dedup();
+    sources
 }
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Fails unless `source` and `proof` mirror the same bodies.
-fn mirrors(source: &str, proof: &str) -> TestResult {
-    let source_bodies = mirrored_bodies(&root().join(source))?;
-    let proof_bodies = mirrored_bodies(&root().join(proof))?;
-    assert_eq!(
-        source_bodies, proof_bodies,
-        "update {proof} with the new bodies of {source}"
+/// Every `.rs` file under `dir`, in path order.
+fn rust_files(dir: &Path) -> Result<Vec<PathBuf>, Box<dyn Error>> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(next) = dirs.pop() {
+        for entry in std::fs::read_dir(&next)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The path of `path` from the repository root, with `/` between parts.
+fn shown(path: &Path) -> String {
+    let root = root();
+    let relative = path.strip_prefix(&root).unwrap_or(path);
+    relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Each proof under `formal/verus/src` with a mirrored body, paired with the
+/// Rust file that its `// mirror:` lines name.
+///
+/// A proof with a body but no `// mirror:` line, or with lines that name two
+/// files, is a problem. A proof of two files would compare against neither.
+fn pairs(problems: &mut Vec<String>) -> Result<Vec<(String, PathBuf)>, Box<dyn Error>> {
+    let mut found = Vec::new();
+    for proof in rust_files(&root().join("formal/verus/src"))? {
+        let text = std::fs::read_to_string(&proof)?;
+        if !has_marker(&text) {
+            continue;
+        }
+        match named_sources(&text).as_slice() {
+            [source] => found.push(((*source).to_owned(), proof)),
+            [] => problems.push(format!("{} names no file in a {NAMES} line", shown(&proof))),
+            many => problems.push(format!(
+                "{} names more than one file: {many:?}",
+                shown(&proof)
+            )),
+        }
+    }
+    Ok(found)
+}
+
+/// Fails unless each proof mirrors the same bodies, in the same order, as
+/// the Rust file that it names. The Rust file may hold no other body, so a
+/// kernel never ships a marked body that no proof covers.
+#[test]
+fn every_proof_matches_the_source_that_it_names() -> TestResult {
+    let mut problems = Vec::new();
+    let pairs = pairs(&mut problems)?;
+    assert!(
+        !pairs.is_empty(),
+        "no proof under formal/verus/src holds a mirror body: the markers are gone"
     );
+    for (source, proof) in &pairs {
+        let Ok(source_text) = std::fs::read_to_string(root().join(source)) else {
+            problems.push(format!("{} names {source}, which is missing", shown(proof)));
+            continue;
+        };
+        let proof_bodies = mirrored_bodies(&std::fs::read_to_string(proof)?)?;
+        if mirrored_bodies(&source_text)? != proof_bodies {
+            problems.push(format!(
+                "update {} with the new bodies of {source}",
+                shown(proof)
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
     Ok(())
 }
 
+/// Fails when a Rust file under `crates` marks a body that no proof names.
+/// Such a body looks proved and is not.
 #[test]
-fn the_routing_proof_covers_the_shipped_decide() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/route.rs",
-        "formal/verus/src/route.rs",
-    )
+fn every_marked_source_has_a_proof() -> TestResult {
+    let mut problems = Vec::new();
+    let named: Vec<String> = pairs(&mut problems)?
+        .into_iter()
+        .map(|(source, _)| source)
+        .collect();
+    for path in rust_files(&root().join("crates"))? {
+        let source = shown(&path);
+        if has_marker(&std::fs::read_to_string(&path)?) && !named.contains(&source) {
+            problems.push(format!("{source} marks a mirror body that no proof names"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    Ok(())
 }
 
-#[test]
-fn the_pairing_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/pairing.rs",
-        "formal/verus/src/pairing.rs",
-    )
-}
-
-#[test]
-fn the_call_answer_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/call_answer.rs",
-        "formal/verus/src/call_answer.rs",
-    )
-}
-
-#[test]
-fn the_acp_load_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-acp/src/load.rs",
-        "formal/verus/src/acp_load.rs",
-    )
-}
-
-#[test]
-fn the_address_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/addr.rs",
-        "formal/verus/src/addr.rs",
-    )
-}
-
-#[test]
-fn the_house_key_proof_covers_the_shipped_kernels() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/house_keys.rs",
-        "formal/verus/src/house_keys.rs",
-    )
-}
-
-#[test]
-fn the_patch_path_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/patch_path.rs",
-        "formal/verus/src/patch_path.rs",
-    )
-}
-
-#[test]
-fn the_compaction_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/compaction.rs",
-        "formal/verus/src/compaction.rs",
-    )
-}
-
-#[test]
-fn the_scope_rebuild_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/scope_rebuild.rs",
-        "formal/verus/src/scope_rebuild.rs",
-    )
-}
-
-#[test]
-fn the_script_name_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/script_name.rs",
-        "formal/verus/src/script_name.rs",
-    )
-}
-
-#[test]
-fn the_tenant_name_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/tenant_name.rs",
-        "formal/verus/src/tenant_name.rs",
-    )
-}
-
-#[test]
-fn the_note_name_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/note_name.rs",
-        "formal/verus/src/note_name.rs",
-    )
-}
-
-#[test]
-fn the_argv_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/argv.rs",
-        "formal/verus/src/argv.rs",
-    )
-}
-
-#[test]
-fn the_code_text_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/code_text.rs",
-        "formal/verus/src/code_text.rs",
-    )
-}
-
-#[test]
-fn the_unread_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/unread.rs",
-        "formal/verus/src/unread.rs",
-    )
-}
-
-#[test]
-fn the_colleague_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/colleague.rs",
-        "formal/verus/src/colleague.rs",
-    )
-}
-
-#[test]
-fn the_reembed_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/reembed.rs",
-        "formal/verus/src/reembed.rs",
-    )
-}
-
-#[test]
-fn the_ref_clash_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/ref_clash.rs",
-        "formal/verus/src/ref_clash.rs",
-    )
-}
-
-#[test]
-fn the_plan_spend_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/op_plan.rs",
-        "formal/verus/src/op_plan.rs",
-    )
-}
-
+/// Fails when the proof of the plan spend holds another hint room than the
+/// shipped one. The constant sits outside the mirrored bodies, so the body
+/// check cannot see it.
 #[test]
 fn the_plan_spend_proof_has_the_shipped_hint_room() -> TestResult {
     let proof = std::fs::read_to_string(root().join("formal/verus/src/op_plan.rs"))?;
@@ -212,369 +180,38 @@ fn the_plan_spend_proof_has_the_shipped_hint_room() -> TestResult {
 }
 
 #[test]
-fn the_quiet_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/quiet.rs",
-        "formal/verus/src/quiet.rs",
-    )
+fn a_body_ignores_white_space_and_keeps_its_order() -> TestResult {
+    let text =
+        "a\n// mirror-begin f\nx  +  y\n// mirror-end f\n// mirror-begin g\nz\n// mirror-end g\n";
+    assert_eq!(
+        mirrored_bodies(text)?,
+        vec![
+            "//mirror-beginfx+y".to_owned(),
+            "//mirror-begingz".to_owned()
+        ]
+    );
+    Ok(())
 }
 
 #[test]
-fn the_permissions_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/permissions.rs",
-        "formal/verus/src/permissions.rs",
-    )
+fn a_body_with_no_end_is_an_error() {
+    assert!(mirrored_bodies("// mirror-begin f\nx\n").is_err());
 }
 
 #[test]
-fn the_tick_calls_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/tick_calls.rs",
-        "formal/verus/src/tick_calls.rs",
-    )
+fn a_quoted_marker_is_not_a_body() {
+    assert!(!has_marker(
+        "//! Mark a body with `// mirror-begin <name>`.\n"
+    ));
+    assert!(has_marker("    // mirror-begin f\n"));
 }
 
 #[test]
-fn the_latency_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/latency.rs",
-        "formal/verus/src/latency.rs",
-    )
-}
-
-#[test]
-fn the_batch_wait_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/batch_wait.rs",
-        "formal/verus/src/batch_wait.rs",
-    )
-}
-
-#[test]
-fn the_recall_window_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/recall_window.rs",
-        "formal/verus/src/recall_window.rs",
-    )
-}
-
-#[test]
-fn the_as_of_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/as_of.rs",
-        "formal/verus/src/as_of.rs",
-    )
-}
-
-#[test]
-fn the_memory_room_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/memory_room.rs",
-        "formal/verus/src/memory_room.rs",
-    )
-}
-
-#[test]
-fn the_entity_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/entity.rs",
-        "formal/verus/src/entity.rs",
-    )
-}
-
-#[test]
-fn the_fact_key_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/fact_key.rs",
-        "formal/verus/src/fact_key.rs",
-    )
-}
-
-#[test]
-fn the_run_key_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/run_key.rs",
-        "formal/verus/src/run_key.rs",
-    )
-}
-
-#[test]
-fn the_ahead_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/ahead.rs",
-        "formal/verus/src/ahead.rs",
-    )
-}
-
-#[test]
-fn the_slot_watch_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/slot_watch.rs",
-        "formal/verus/src/slot_watch.rs",
-    )
-}
-
-#[test]
-fn the_sprite_hold_proof_covers_the_shipped_kernels() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/sprite_hold.rs",
-        "formal/verus/src/sprite_hold.rs",
-    )
-}
-
-#[test]
-fn the_resend_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/resend.rs",
-        "formal/verus/src/resend.rs",
-    )
-}
-
-#[test]
-fn the_recount_proof_covers_the_shipped_kernels() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/recount.rs",
-        "formal/verus/src/recount.rs",
-    )
-}
-
-#[test]
-fn the_explore_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/explore.rs",
-        "formal/verus/src/explore.rs",
-    )
-}
-
-#[test]
-fn the_projection_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/projection.rs",
-        "formal/verus/src/projection.rs",
-    )
-}
-
-#[test]
-fn the_find_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/find.rs",
-        "formal/verus/src/find.rs",
-    )
-}
-
-#[test]
-fn the_lately_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/lately.rs",
-        "formal/verus/src/lately.rs",
-    )
-}
-
-#[test]
-fn the_catalog_proof_covers_the_shipped_kernels() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/catalog.rs",
-        "formal/verus/src/catalog.rs",
-    )
-}
-
-#[test]
-fn the_metaskill_gate_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/metaskill_gate.rs",
-        "formal/verus/src/metaskill_gate.rs",
-    )
-}
-
-#[test]
-fn the_skill_gate_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/skill_gate.rs",
-        "formal/verus/src/skill_gate.rs",
-    )
-}
-
-#[test]
-fn the_gate_proof_covers_the_shipped_kernels() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/gate.rs",
-        "formal/verus/src/gate.rs",
-    )
-}
-
-#[test]
-fn the_ics_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/ics.rs",
-        "formal/verus/src/ics.rs",
-    )
-}
-
-#[test]
-fn the_hold_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/held.rs",
-        "formal/verus/src/held.rs",
-    )
-}
-
-#[test]
-fn the_conflict_gate_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/conflict.rs",
-        "formal/verus/src/conflict_gate.rs",
-    )
-}
-
-#[test]
-fn the_prompt_gate_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/prompt_gate.rs",
-        "formal/verus/src/prompt_gate.rs",
-    )
-}
-
-#[test]
-fn the_diary_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/diary.rs",
-        "formal/verus/src/diary.rs",
-    )
-}
-
-#[test]
-fn the_build_sweep_proof_covers_the_shipped_kernels() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/build_sweep.rs",
-        "formal/verus/src/build_sweep.rs",
-    )
-}
-
-#[test]
-fn the_vet_verdict_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/vet_verdict.rs",
-        "formal/verus/src/vet_verdict.rs",
-    )
-}
-
-#[test]
-fn the_skill_chain_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/skill_chain.rs",
-        "formal/verus/src/skill_chain.rs",
-    )
-}
-
-#[test]
-fn the_rhythm_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/rhythm.rs",
-        "formal/verus/src/rhythm.rs",
-    )
-}
-
-#[test]
-fn the_brief_wait_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/brief_wait.rs",
-        "formal/verus/src/brief_wait.rs",
-    )
-}
-
-#[test]
-fn the_goal_check_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-stores/src/plans.rs",
-        "formal/verus/src/goal_check.rs",
-    )
-}
-
-#[test]
-fn the_folder_path_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/folder_path.rs",
-        "formal/verus/src/folder_path.rs",
-    )
-}
-
-#[test]
-fn the_shadow_load_proof_covers_the_shipped_share() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/reversibility.rs",
-        "formal/verus/src/shadow_load.rs",
-    )
-}
-
-#[test]
-fn the_shelf_proof_covers_the_shipped_standing() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/shelf.rs",
-        "formal/verus/src/shelf.rs",
-    )
-}
-
-#[test]
-fn the_tag_end_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/tag_end.rs",
-        "formal/verus/src/tag_end.rs",
-    )
-}
-
-#[test]
-fn the_byte_cut_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/byte_cut.rs",
-        "formal/verus/src/byte_cut.rs",
-    )
-}
-
-#[test]
-fn the_sources_proof_covers_the_shipped_verdict() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/sources.rs",
-        "formal/verus/src/sources.rs",
-    )
-}
-
-#[test]
-fn the_edit_attempt_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/edit_attempt.rs",
-        "formal/verus/src/edit_attempt.rs",
-    )
-}
-
-#[test]
-fn the_list_marker_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/list_marker.rs",
-        "formal/verus/src/list_marker.rs",
-    )
-}
-
-#[test]
-fn the_mutant_gate_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/mutant_gate.rs",
-        "formal/verus/src/mutant_gate.rs",
-    )
-}
-
-#[test]
-fn the_news_trim_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-stores/src/seen.rs",
-        "formal/verus/src/news_trim.rs",
-    )
-}
-
-#[test]
-fn the_tick_model_proof_covers_the_shipped_kernel() -> TestResult {
-    mirrors(
-        "crates/littleguy-core/src/tick_model.rs",
-        "formal/verus/src/tick_model.rs",
-    )
+fn the_names_of_a_proof_are_its_distinct_files() {
+    let text = "// mirror: a.rs f\n// mirror: a.rs g\n";
+    assert_eq!(named_sources(text), vec!["a.rs"]);
+    assert_eq!(
+        named_sources("// mirror: a.rs f\n// mirror: b.rs g\n"),
+        vec!["a.rs", "b.rs"]
+    );
 }

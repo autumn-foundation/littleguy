@@ -687,7 +687,7 @@ pub async fn pass(
     if let Some(note) = silent_side(&done) {
         return unmeasured(note);
     }
-    let (judged, verdict, fell) = verdict_of(stores, &run, &done, cases.len(), config)?;
+    let (judged, verdict, note) = verdict_of(stores, &run, &done, cases.len(), config)?;
     // A run restarts on a model change, so its trials ran on this model.
     // The `with` arm holds the text that they measured.
     stores.set_eval_run_model(run.id, &settings.model, &arms.measured(&run.name))?;
@@ -695,7 +695,7 @@ pub async fn pass(
         state: verdict.label(),
         with_mean: judged.with_mean,
         without_mean: judged.without_mean,
-        note: fell.as_deref(),
+        note: note.as_deref(),
     };
     if stores.finish_eval_run(run.id, ending, now())? {
         tracing::info!(run = run.id, skill = %run.name, verdict = judged.verdict.label(), "an eval run ended");
@@ -703,9 +703,14 @@ pub async fn pass(
     Ok(Pass::Ended)
 }
 
+/// The note of a run whose every case scored the same in each trial.
+pub const NO_CASE_TELLS: &str = "no case shows a difference: each case scored the same in every \
+     trial, with it and without it";
+
 /// The judgement of the trials `done` of `run` over its `cases`, the
-/// verdict, and why a merge fell below one of its sources. A merge that
-/// fell is no gain, whatever its means say.
+/// verdict, and its note: why a merge fell below one of its sources, or
+/// why complete trials measured nothing. A merge that fell is no gain,
+/// whatever its means say.
 fn verdict_of(
     stores: &SqliteStores,
     run: &EvalRun,
@@ -726,14 +731,22 @@ fn verdict_of(
         };
         return Ok((means, judged.verdict, Some(judged.note())));
     }
-    let judged = skill_gate::judge(&by_case, config.trials, config.margin());
-    let fell = merge_regression(stores, run, &by_case, config.margin())?;
-    let verdict = if fell.is_some() && judged.verdict == skill_gate::Verdict::Gain {
-        skill_gate::Verdict::NoGain
-    } else {
-        judged.verdict
-    };
-    Ok((judged, verdict, fell))
+    let merge = merge_of_run(stores, run)?;
+    let floors = merge
+        .as_ref()
+        .map(crate::skill_merge::floors)
+        .unwrap_or_default();
+    let judged = skill_gate::judge_with_floors(&by_case, &floors, config.trials, config.margin());
+    let fell =
+        merge.and_then(|merge| crate::skill_merge::regression(&by_case, &merge, config.margin()));
+    Ok(match judged.verdict {
+        skill_gate::Verdict::Gain if fell.is_some() => (judged, skill_gate::Verdict::NoGain, fell),
+        // Every trial ran, so no case told the arms apart.
+        skill_gate::Verdict::Unmeasured => {
+            (judged, judged.verdict, Some(String::from(NO_CASE_TELLS)))
+        }
+        verdict => (judged, verdict, fell),
+    })
 }
 
 /// Vets the draft of `run` before its trials (ADR
@@ -915,22 +928,19 @@ async fn vet_waiting(stores: &SqliteStores, settings: &Settings, now: fn() -> i6
     Ok(())
 }
 
-/// For the run of a merge draft, why the merge fell below one of its
-/// sources, if it did (ADR `skills-consolidate-before-accept`).
-fn merge_regression(
+/// The merge that the draft of `run` makes, if it makes one (ADR
+/// `skills-consolidate-before-accept`).
+fn merge_of_run(
     stores: &SqliteStores,
     run: &EvalRun,
-    by_case: &[CaseScores],
-    margin: u32,
-) -> Result<Option<String>> {
+) -> Result<Option<crate::skill_merge::MergeOf>> {
     let Some(draft) = run.draft else {
         return Ok(None);
     };
     let Some((found, _)) = stores.skill_draft_any(draft)? else {
         return Ok(None);
     };
-    Ok(crate::skill_merge::of(&found)
-        .and_then(|merge| crate::skill_merge::regression(by_case, &merge, margin)))
+    Ok(crate::skill_merge::of(&found))
 }
 
 /// The place of one trial in its run.

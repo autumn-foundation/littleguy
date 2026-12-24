@@ -152,10 +152,13 @@ permissions.rs` proves:
 - With no grant, an unattended run may only read and keep notes, and
   contained code.
 - Each unattended allow names the grant that allows it.
+- A cap that the owner sets on a code tool binds each unattended code
+  call that runs, contained code too.
 
 The tick rule asks the kernel for each call of an unattended run. Each
-refusal names its reason and where the owner changes it, such as "the
-owner has not turned on unattended coding for project app".
+refusal names its reason and the key that the owner changes, such as
+"the owner has not named this tool. The owner adds it to [permissions]
+tools". No refusal names a grant that the run may not have (issue #368).
 
 ## Consequences
 
@@ -168,5 +171,10 @@ owner has not turned on unattended coding for project app".
   `one-permission-model`). Its kernel mirrors this one. A shared list of
   cases, `permission-cases.json`, is the contract in both repos.
 - Engine 0.12 adds `RunInfo.unattended` (autumn-harvest#2930). The tick
-  rule then reads it in place of the run names of `ticks::Attended`. The
-  model does not change.
+  rule reads it, so a tick never gets the rules of a person. The run names
+  of `ticks::Attended` stay: the engine runs the op of a one-way camel
+  route attended too, and only the names tell it from the op of a person.
+  The model does not change.
+- The old keys still load, each with a note that says what to write
+  instead. The daemon logs the notes at start and at each reload, and
+  `lg reload` prints them.

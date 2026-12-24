@@ -1,11 +1,15 @@
 //! The Google API of the owner, through the San Mateo proxy. Feature
 //! `google`.
 
-use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind};
-use littleguy_tools::google::{ApiRequest, ApiResponse, GoogleApi};
-use san_mateo::{ConnectionKey, ProxyRequest, SanMateo};
+use std::sync::Arc;
 
-use super::{Connections, ENVIRONMENT};
+use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind};
+use littleguy_core::grant_reach::Reach;
+use littleguy_tools::google::{ApiRequest, ApiResponse, GoogleApi};
+use san_mateo::ProxyRequest;
+
+use super::Connections;
+use super::callers::Callers;
 
 impl Connections {
     /// The Google API of the owner, through the connection of
@@ -13,20 +17,19 @@ impl Connections {
     #[must_use]
     pub fn google(&self, integration: &str) -> GoogleProxy {
         GoogleProxy {
-            san: self.san.clone(),
+            callers: self.callers.clone(),
             integration: integration.to_owned(),
-            owner: self.owner.clone(),
         }
     }
 }
 
-/// Sends Google API calls through the San Mateo proxy. San Mateo adds the
-/// token of the owner and refreshes it, so no token leaves San Mateo.
+/// Sends Google API calls through a San Mateo grant (ADR
+/// `calls-through-a-grant`). San Mateo adds the token of the owner and
+/// refreshes it, so no token leaves San Mateo.
 #[derive(Clone)]
 pub struct GoogleProxy {
-    san: SanMateo,
+    callers: Option<Arc<Callers>>,
     integration: String,
-    owner: String,
 }
 
 impl std::fmt::Debug for GoogleProxy {
@@ -43,14 +46,15 @@ fn tool_error(message: impl Into<String>) -> AgentError {
 }
 
 impl GoogleProxy {
-    /// The newest connection of the integration for the owner.
-    async fn connection(&self) -> Result<ConnectionKey, AgentError> {
-        super::connection_or_ask(&self.san, &self.integration, &self.owner, "Google account").await
-    }
-
-    /// Sends `request` with the token of the owner.
-    async fn call(&self, request: ApiRequest) -> Result<ApiResponse, AgentError> {
-        let key = self.connection().await?;
+    /// Sends `request` with the token of the owner, through the grant for
+    /// `reach`.
+    async fn call(&self, request: ApiRequest, reach: Reach) -> Result<ApiResponse, AgentError> {
+        let callers = self.callers.as_ref().ok_or_else(|| {
+            tool_error(format!(
+                "the config has no integration `{}`",
+                self.integration
+            ))
+        })?;
         let mut proxy = ProxyRequest::new(request.method, request.endpoint);
         proxy.params = request.params;
         if let Some(body) = request.body {
@@ -58,11 +62,9 @@ impl GoogleProxy {
                 .map_err(|e| tool_error(format!("the request does not encode: {e}")))?;
             proxy = proxy.header("content-type", "application/json");
         }
-        let answer = self
-            .san
-            .proxy(ENVIRONMENT, &key, proxy)
-            .await
-            .map_err(|e| tool_error(format!("the call did not reach Google: {e}")))?;
+        let answer = callers
+            .send(reach, &self.integration, proxy, "Google account", "Google")
+            .await?;
         Ok(ApiResponse {
             status: answer.status,
             body: answer.body,
@@ -71,7 +73,11 @@ impl GoogleProxy {
 }
 
 impl GoogleApi for GoogleProxy {
-    fn send(&self, request: ApiRequest) -> BoxFuture<'_, Result<ApiResponse, AgentError>> {
-        Box::pin(self.call(request))
+    fn send_with(
+        &self,
+        request: ApiRequest,
+        reach: Reach,
+    ) -> BoxFuture<'_, Result<ApiResponse, AgentError>> {
+        Box::pin(self.call(request, reach))
     }
 }

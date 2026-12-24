@@ -179,7 +179,9 @@ Step 1, the metaskill file (2026-12-14):
   section other than a `# ` title, and a line that names a path or a
   file. The path rule finds an absolute, home, drive or relative path, a
   path of folders, and a file name with a known extension. It leaves
-  words like "and/or" alone. A rule cannot find every column or person,
+  words like "and/or" and "read/write/run" alone, and product names like
+  "Node.js" (issue #384). A path of plain words with no common folder
+  name in it passes too. A rule cannot find every column or person,
   so those stay with the owner and the eval gate.
 - `crates/littleguy/src/metaskill/METASKILL.md` is the starting text,
   written by hand from the fleet's skill authoring guide and the paper's
@@ -189,13 +191,14 @@ Step 1, the metaskill file (2026-12-14):
   file, the starting text counts. A file that the check refuses is shown
   with its problems, and the starting text counts until it is fixed. A
   write checks the text first, turns Windows line ends into Unix ones,
-  and moves the last file into `.metaskill/.retired/`. The digest of the
+  drops a byte order mark, and moves the last file into `.metaskill/.retired/`. The digest of the
   text in use names its version, for the `task_skills` rows of step 2.
 - The owner requests are `Metaskill` and `SetMetaskill { text }`. The
   skills listing carries the metaskill too. The Skills tab shows it as
   the item "Metaskill" with a form, and a refused save keeps the text
   that the owner sent. `lg skills metaskill` prints it, and
-  `lg skills metaskill --write FILE` writes it.
+  `lg skills metaskill --write FILE` writes it and prints its new
+  version.
 
 Step 2, task skills (2026-12-14):
 
@@ -321,5 +324,18 @@ Step 4, scope and the comparison of the modes (2026-12-14):
   `[skills] mode` key on the Config tab, and zerg renders it.
   `lg skills metaskill --compare` asks from the command line, and
   `lg skills metaskill` prints the result.
+
+Task skills with no `[refine]` section (issue #383, 2026-12-24):
+
+- A task skill goes into the turn, not into the profile overlay. So
+  `mode = "metaskill"` writes task skills with no `[refine]` section, and
+  the owner surfaces now agree: the metaskill, its edits, a write of it
+  and the task skills work there too. The skills listing carries them with
+  a line that says that no kept skill loads.
+- The writer names no kept skill there, since the run has no `load_skill`.
+- The actions on kept skills and drafts, the vet, the consolidation and
+  the comparison of the modes still need `[refine]`: they work on kept
+  skills, which load only through the overlay. In `shelf` mode with no
+  `[refine]`, all of it stays off.
 
 Left for zerg: the mode switch and the comparison on its Skills page.

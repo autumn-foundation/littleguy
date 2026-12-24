@@ -1412,6 +1412,43 @@ async fn the_pages_load_their_script_and_style_from_the_binary() {
     home.assert_selector_count("script[type=module][src*='markstream']", 1);
 }
 
+/// Whether a rule of `css` for exactly `selector` holds `declaration`.
+fn declares(css: &str, selector: &str, declaration: &str) -> bool {
+    css.split('}').any(|rule| {
+        let mut parts = rule.rsplitn(2, '{');
+        let body = parts.next().unwrap_or_default();
+        // The head can follow a comment or the brace of a media query.
+        let head = parts.next().unwrap_or_default();
+        let head = head.rsplit("*/").next().unwrap_or_default();
+        let head = head.rsplit('{').next().unwrap_or_default();
+        head.split(',').any(|one| one.trim() == selector)
+            && body.split(';').any(|one| one.trim() == declaration)
+    })
+}
+
+/// A page is as narrow as 320 px on a phone, or at 400% zoom. No page may
+/// scroll sideways there, because that hides Manage and Sign out (issue
+/// #559). The tests have no browser, so this test holds the rules that a
+/// browser measured.
+#[test]
+fn the_style_fits_each_page_in_a_narrow_window() {
+    let css = include_str!("assets/lg.css");
+    for (selector, declaration) in [
+        (".bar", "flex-wrap: wrap"),
+        (".bar nav", "flex-wrap: wrap"),
+        (".workspace", "grid-template-columns: minmax(0, 1fr)"),
+        (".workspace .tabs", "flex-wrap: wrap"),
+        // A wide table scrolls in its own box on every page.
+        (".table-wrap", "overflow-x: auto"),
+        ("#sql", "width: 100%"),
+    ] {
+        assert!(
+            declares(css, selector, declaration),
+            "`{selector}` has no `{declaration}`"
+        );
+    }
+}
+
 #[cfg(feature = "ahead")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_ahead_page_lists_what_wakes_the_assistant_next() {

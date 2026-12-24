@@ -16,6 +16,7 @@ pub mod busy_drive;
 pub mod byte_cut;
 pub mod call_answer;
 pub mod catalog;
+pub mod changes;
 pub mod clock;
 pub mod code_text;
 pub mod colleague;

@@ -2,9 +2,9 @@
 //!
 //! The assistant debugs its own runs with it: which runs ended how, which
 //! attempts failed and why, and which models it called at what cost. Each
-//! call opens the file read only, with `query_only` on, and runs one fixed
-//! query. So no call can write, and no call reaches a column outside its
-//! query.
+//! call reads over a connection that cannot write, with `query_only` on,
+//! and runs one fixed query. So no call can write, and no call reaches a
+//! column outside its query.
 //!
 //! The queries read no message text. Run inputs, outputs and events hold
 //! the conversation, so no query selects them. An error text comes whole:
@@ -14,16 +14,13 @@
 //! is in WAL mode. A reader therefore never blocks the writer, and the
 //! writer never blocks a reader.
 
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::Path;
+use std::sync::Arc;
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::params;
 
-use crate::sql_profile::{DbName, Profiled};
-
-/// How long a read waits for a lock before it fails.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+use crate::runtime_reads::{RuntimeFile, RuntimeReads};
 
 /// One workflow run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +97,7 @@ pub struct Slot {
 /// The run log of the runtime database at a path.
 #[derive(Debug, Clone)]
 pub struct RunLog {
-    db: PathBuf,
+    db: Arc<RuntimeReads>,
 }
 
 /// A read error as the error of a tool.
@@ -117,28 +114,26 @@ fn cap(limit: u32) -> u32 {
 }
 
 impl RunLog {
-    /// The run log of the runtime database `db`. It opens nothing yet.
+    /// The run log of the runtime database `db`. Each read opens its own
+    /// connection, so nothing must close the log.
     #[must_use]
     pub fn new(db: impl AsRef<Path>) -> Self {
         Self {
-            db: db.as_ref().to_path_buf(),
+            db: Arc::new(RuntimeReads::once(db.as_ref())),
         }
     }
 
-    /// A connection that cannot write. The SQL profile records it under
-    /// the caller (ADR sql-profiling).
-    #[track_caller]
-    fn open(&self) -> Result<Profiled, AgentError> {
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&self.db, flags).map_err(|e| read_error(&e))?;
-        let conn = Profiled::new(conn, DbName::Runtime).map_err(|e| read_error(&e))?;
-        conn.busy_timeout(BUSY_TIMEOUT)
-            .map_err(|e| read_error(&e))?;
-        // Read only twice: the flag above, and the pragma for any statement
-        // that the flag would let through.
-        conn.pragma_update(None, "query_only", true)
-            .map_err(|e| read_error(&e))?;
-        Ok(conn)
+    /// The run log over the reads that the daemon keeps and closes.
+    #[must_use]
+    pub const fn over(db: Arc<RuntimeReads>) -> Self {
+        Self { db }
+    }
+
+    /// Whether the runtime database exists. A daemon with no run yet has
+    /// none.
+    #[must_use]
+    pub fn exists(&self) -> bool {
+        self.db.path().exists()
     }
 
     /// The newest runs, newest first. With `failed_only`, only the runs
@@ -148,42 +143,43 @@ impl RunLog {
     ///
     /// Returns a `Tool` error when the file cannot be read.
     pub fn runs(&self, limit: u32, failed_only: bool) -> Result<Vec<Run>, AgentError> {
-        let conn = self.open()?;
-        // A run takes its row when it starts, so the row order is the start
-        // order. The newest rows come first with no sort of the table. The
-        // failed runs come through the state index of the engine, which
-        // indexes `cast(state as blob)` (ADR sql-profiling).
-        let filter = if failed_only {
-            "WHERE cast(state as blob) IN (cast('FAILED' as blob), cast('TIMED_OUT' as blob), \
+        self.db.read(read_error, |conn| {
+            // A run takes its row when it starts, so the row order is the start
+            // order. The newest rows come first with no sort of the table. The
+            // failed runs come through the state index of the engine, which
+            // indexes `cast(state as blob)` (ADR sql-profiling).
+            let filter = if failed_only {
+                "WHERE cast(state as blob) IN (cast('FAILED' as blob), cast('TIMED_OUT' as blob), \
                     cast('CANCELLED' as blob), cast('TERMINATED' as blob))"
-        } else {
-            ""
-        };
-        let mut statement = conn
-            .prepare(&format!(
-                "SELECT exec_id, workflow_name, state, started_at, closed_at, \
+            } else {
+                ""
+            };
+            let mut statement = conn
+                .prepare_cached(&format!(
+                    "SELECT exec_id, workflow_name, state, started_at, closed_at, \
                         workflow_attempt, schedule_name, error \
                  FROM harvest_executions {filter} \
                  ORDER BY rowid DESC \
                  LIMIT ?1"
-            ))
-            .map_err(|e| read_error(&e))?;
-        let rows = statement
-            .query_map(params![cap(limit)], |row| {
-                let micros = |at: Option<i64>| at.map(|at| at / 1000);
-                Ok(Run {
-                    id: row.get(0)?,
-                    workflow: row.get(1)?,
-                    state: row.get(2)?,
-                    started_ms: micros(row.get(3)?),
-                    closed_ms: micros(row.get(4)?),
-                    attempt: row.get(5)?,
-                    schedule: row.get(6)?,
-                    error: row.get(7)?,
+                ))
+                .map_err(|e| read_error(&e))?;
+            let rows = statement
+                .query_map(params![cap(limit)], |row| {
+                    let micros = |at: Option<i64>| at.map(|at| at / 1000);
+                    Ok(Run {
+                        id: row.get(0)?,
+                        workflow: row.get(1)?,
+                        state: row.get(2)?,
+                        started_ms: micros(row.get(3)?),
+                        closed_ms: micros(row.get(4)?),
+                        attempt: row.get(5)?,
+                        schedule: row.get(6)?,
+                        error: row.get(7)?,
+                    })
                 })
-            })
-            .map_err(|e| read_error(&e))?;
-        rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
+                .map_err(|e| read_error(&e))?;
+            rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
+        })
     }
 
     /// The newest activity attempts that failed, newest first.
@@ -192,29 +188,30 @@ impl RunLog {
     ///
     /// Returns a `Tool` error when the file cannot be read.
     pub fn failures(&self, limit: u32) -> Result<Vec<Failure>, AgentError> {
-        let conn = self.open()?;
-        let mut statement = conn
-            .prepare(
-                "SELECT a.exec_id, coalesce(e.workflow_name, ''), a.name, a.attempt, a.detail \
+        self.db.read(read_error, |conn| {
+            let mut statement = conn
+                .prepare_cached(
+                    "SELECT a.exec_id, coalesce(e.workflow_name, ''), a.name, a.attempt, a.detail \
                  FROM harvest_activity_attempts a \
                  LEFT JOIN harvest_executions e ON e.exec_id = a.exec_id \
                  WHERE a.ok = 0 \
                  ORDER BY a.attempt_seq DESC \
                  LIMIT ?1",
-            )
-            .map_err(|e| read_error(&e))?;
-        let rows = statement
-            .query_map(params![cap(limit)], |row| {
-                Ok(Failure {
-                    run: row.get(0)?,
-                    workflow: row.get(1)?,
-                    activity: row.get(2)?,
-                    attempt: row.get(3)?,
-                    error: row.get(4)?,
+                )
+                .map_err(|e| read_error(&e))?;
+            let rows = statement
+                .query_map(params![cap(limit)], |row| {
+                    Ok(Failure {
+                        run: row.get(0)?,
+                        workflow: row.get(1)?,
+                        activity: row.get(2)?,
+                        attempt: row.get(3)?,
+                        error: row.get(4)?,
+                    })
                 })
-            })
-            .map_err(|e| read_error(&e))?;
-        rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
+                .map_err(|e| read_error(&e))?;
+            rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
+        })
     }
 
     /// The model calls since `since_ms`, one row per model, the most
@@ -224,10 +221,10 @@ impl RunLog {
     ///
     /// Returns a `Tool` error when the file cannot be read.
     pub fn usage(&self, since_ms: i64) -> Result<Vec<Usage>, AgentError> {
-        let conn = self.open()?;
-        let mut statement = conn
-            .prepare(
-                "SELECT model, count(*), sum(input_tokens), sum(output_tokens), \
+        self.db.read(read_error, |conn| {
+            let mut statement = conn
+                .prepare_cached(
+                    "SELECT model, count(*), sum(input_tokens), sum(output_tokens), \
                         coalesce(sum(cost_usd_micros), 0), \
                         sum(cost_usd_micros IS NULL), \
                         cast(avg(latency_ms) AS INTEGER), max(latency_ms) \
@@ -235,23 +232,24 @@ impl RunLog {
                  WHERE recorded_at >= ?1 \
                  GROUP BY model \
                  ORDER BY 5 DESC, 2 DESC, model",
-            )
-            .map_err(|e| read_error(&e))?;
-        let rows = statement
-            .query_map(params![since_ms], |row| {
-                Ok(Usage {
-                    model: row.get(0)?,
-                    calls: row.get(1)?,
-                    input_tokens: row.get(2)?,
-                    output_tokens: row.get(3)?,
-                    cost_usd_micros: row.get(4)?,
-                    unpriced: row.get(5)?,
-                    mean_latency_ms: row.get(6)?,
-                    max_latency_ms: row.get(7)?,
+                )
+                .map_err(|e| read_error(&e))?;
+            let rows = statement
+                .query_map(params![since_ms], |row| {
+                    Ok(Usage {
+                        model: row.get(0)?,
+                        calls: row.get(1)?,
+                        input_tokens: row.get(2)?,
+                        output_tokens: row.get(3)?,
+                        cost_usd_micros: row.get(4)?,
+                        unpriced: row.get(5)?,
+                        mean_latency_ms: row.get(6)?,
+                        max_latency_ms: row.get(7)?,
+                    })
                 })
-            })
-            .map_err(|e| read_error(&e))?;
-        rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
+                .map_err(|e| read_error(&e))?;
+            rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
+        })
     }
 
     /// When the oldest model call that the ledger keeps ran, in epoch
@@ -261,13 +259,14 @@ impl RunLog {
     ///
     /// Returns a `Tool` error when the file cannot be read.
     pub fn first_call_ms(&self) -> Result<Option<i64>, AgentError> {
-        self.open()?
-            .query_row(
+        self.db.read(read_error, |conn| {
+            conn.query_row(
                 "SELECT min(recorded_at) FROM harvest_llm_ledger",
                 [],
                 |row| row.get(0),
             )
             .map_err(|e| read_error(&e))
+        })
     }
 
     /// The model calls since `since_ms` in slots of `slot_ms`, the oldest
@@ -278,34 +277,39 @@ impl RunLog {
     ///
     /// Returns a `Tool` error when the file cannot be read.
     pub fn slots(&self, since_ms: i64, slot_ms: i64) -> Result<Vec<Slot>, AgentError> {
-        let conn = self.open()?;
-        let mut statement = conn
-            .prepare(
-                "SELECT recorded_at / ?2 * ?2, count(*), \
+        self.db.read(read_error, |conn| {
+            let mut statement = conn
+                .prepare_cached(
+                    "SELECT recorded_at / ?2 * ?2, count(*), \
                         coalesce(sum(cost_usd_micros), 0), \
                         sum(cost_usd_micros IS NULL) \
                  FROM harvest_llm_ledger \
                  WHERE recorded_at >= ?1 \
                  GROUP BY 1 \
                  ORDER BY 1",
-            )
-            .map_err(|e| read_error(&e))?;
-        let rows = statement
-            .query_map(params![since_ms, slot_ms.max(1)], |row| {
-                Ok(Slot {
-                    start_ms: row.get(0)?,
-                    calls: row.get(1)?,
-                    cost_usd_micros: row.get(2)?,
-                    unpriced: row.get(3)?,
+                )
+                .map_err(|e| read_error(&e))?;
+            let rows = statement
+                .query_map(params![since_ms, slot_ms.max(1)], |row| {
+                    Ok(Slot {
+                        start_ms: row.get(0)?,
+                        calls: row.get(1)?,
+                        cost_usd_micros: row.get(2)?,
+                        unpriced: row.get(3)?,
+                    })
                 })
-            })
-            .map_err(|e| read_error(&e))?;
-        rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
+                .map_err(|e| read_error(&e))?;
+            rows.collect::<Result<_, _>>().map_err(|e| read_error(&e))
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use rusqlite::Connection;
+
     use super::*;
 
     /// A database with the schema of the runtime, made by the runtime.
@@ -474,8 +478,12 @@ mod tests {
         let _writer = autumn_harvest_sqlite::SqliteRuntime::open(&db).unwrap();
         let log = RunLog::new(&db);
         assert_eq!(log.runs(5, false).unwrap(), []);
-        let conn = log.open().unwrap();
-        assert!(conn.execute("DELETE FROM harvest_executions", []).is_err());
+        log.db
+            .read(read_error, |conn| {
+                assert!(conn.execute("DELETE FROM harvest_executions", []).is_err());
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

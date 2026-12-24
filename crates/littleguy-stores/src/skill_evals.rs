@@ -204,22 +204,7 @@ pub struct Trial {
     pub started_ms: i64,
 }
 
-/// The model calls of one trial, for one model.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrialUsage {
-    /// The model.
-    pub model: String,
-    /// The calls.
-    pub calls: u64,
-    /// The input tokens.
-    pub input_tokens: u64,
-    /// The output tokens.
-    pub output_tokens: u64,
-    /// The cost of the priced calls, in micro dollars.
-    pub cost_usd_micros: u64,
-    /// The calls with no price.
-    pub unpriced: u64,
-}
+pub use crate::off_ledger::TrialUsage;
 
 /// The evals that an accepted skill keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,7 +251,7 @@ pub struct Ending<'a> {
     pub note: Option<&'a str>,
 }
 
-const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trials, margin, \
+pub(crate) const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, state, trials, margin, \
                            with_mean, without_mean, note, created_ms, finished_ms, \
                            (SELECT d.status FROM skill_drafts d \
                             WHERE d.id = skill_eval_runs.draft), \
@@ -312,7 +297,7 @@ const STANDING_LESSONS: &str = "SELECT MAX(r.id) FROM skill_eval_runs r \
      WHERE r.state <> 'superseded' AND r.subject = 'lesson' \
      GROUP BY r.name";
 
-fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
+pub(crate) fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
     Ok(EvalRun {
         id: row.get(0)?,
         subject: row.get(1)?,
@@ -336,6 +321,26 @@ fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
         trial_meta: row
             .get::<_, Option<String>>(17)?
             .and_then(|text| serde_json::from_str(&text).ok()),
+    })
+}
+
+/// The columns of a trial, in the order that [`trial_of`] reads them.
+pub(crate) const TRIAL_COLUMNS: &str =
+    "case_no, arm, score, status, rounds, tokens, ms, started_ms";
+
+/// Reads a trial from a row of [`TRIAL_COLUMNS`].
+pub(crate) fn trial_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trial> {
+    let arm: String = row.get(1)?;
+    let unsigned = |n: Option<i64>| n.map(|n| u64::try_from(n).unwrap_or(0));
+    Ok(Trial {
+        case_no: row.get(0)?,
+        arm: Arm::parse(&arm),
+        score: row.get(2)?,
+        status: row.get(3)?,
+        rounds: unsigned(row.get(4)?),
+        tokens: unsigned(row.get(5)?),
+        ms: unsigned(row.get(6)?).unwrap_or(0),
+        started_ms: row.get(7)?,
     })
 }
 
@@ -937,24 +942,11 @@ impl SqliteStores {
     /// Returns an error when the store fails.
     pub fn eval_run_trials(&self, run: i64) -> Result<Vec<Trial>, AgentError> {
         self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT case_no, arm, score, status, rounds, tokens, ms, started_ms \
-                 FROM skill_trials WHERE run = ?1 ORDER BY case_no, arm, id",
-            )?;
-            let rows = statement.query_map(params![run], |row| {
-                let arm: String = row.get(1)?;
-                let unsigned = |n: Option<i64>| n.map(|n| u64::try_from(n).unwrap_or(0));
-                Ok(Trial {
-                    case_no: row.get(0)?,
-                    arm: Arm::parse(&arm),
-                    score: row.get(2)?,
-                    status: row.get(3)?,
-                    rounds: unsigned(row.get(4)?),
-                    tokens: unsigned(row.get(5)?),
-                    ms: unsigned(row.get(6)?).unwrap_or(0),
-                    started_ms: row.get(7)?,
-                })
-            })?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT {TRIAL_COLUMNS} FROM skill_trials WHERE run = ?1 \
+                 ORDER BY case_no, arm, id"
+            ))?;
+            let rows = statement.query_map(params![run], trial_of)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
@@ -1133,60 +1125,6 @@ impl SqliteStores {
                 params![key, value],
             )?;
             Ok(())
-        })
-    }
-
-    /// The model calls of the trials since `since_ms`, one row per model,
-    /// the most expensive first. The `spend` answer adds them.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the store fails.
-    pub fn skill_trial_spend(&self, since_ms: i64) -> Result<Vec<TrialUsage>, AgentError> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT model, SUM(calls), SUM(input_tokens), SUM(output_tokens), \
-                 SUM(cost_usd_micros), SUM(unpriced) FROM skill_trial_usage \
-                 WHERE at_ms >= ?1 GROUP BY model ORDER BY 5 DESC, model",
-            )?;
-            let rows = statement.query_map(params![since_ms], |row| {
-                let n = |i: usize| row.get::<_, i64>(i).map(|n| u64::try_from(n).unwrap_or(0));
-                Ok(TrialUsage {
-                    model: row.get(0)?,
-                    calls: n(1)?,
-                    input_tokens: n(2)?,
-                    output_tokens: n(3)?,
-                    cost_usd_micros: n(4)?,
-                    unpriced: n(5)?,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
-    /// The model calls of the trials since `since_ms` in slots of
-    /// `slot_ms`, the oldest first, as `(start_ms, calls, cost_usd_micros,
-    /// unpriced)`. The diary adds them to the days of the owner (ADR
-    /// `the-owner-reads-the-diary`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the store fails.
-    pub fn skill_trial_slots(
-        &self,
-        since_ms: i64,
-        slot_ms: i64,
-    ) -> Result<Vec<(i64, u64, u64, u64)>, AgentError> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT at_ms / ?2 * ?2, SUM(calls), SUM(cost_usd_micros), SUM(unpriced) \
-                 FROM skill_trial_usage WHERE at_ms >= ?1 GROUP BY 1 ORDER BY 1",
-            )?;
-            let rows = statement.query_map(params![since_ms, slot_ms.max(1)], |row| {
-                let n = |i: usize| row.get::<_, i64>(i).map(|n| u64::try_from(n).unwrap_or(0));
-                Ok((row.get(0)?, n(1)?, n(2)?, n(3)?))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 }
@@ -1460,7 +1398,14 @@ mod tests {
         );
         // Its calls were paid for, so the cap and the spend still count it.
         assert_eq!(stores.skill_trials_since(0).unwrap(), 1);
-        assert_eq!(stores.skill_trial_spend(0).unwrap()[0].calls, 2);
+        assert_eq!(
+            stores
+                .off_ledger_spend(&[crate::off_ledger::SKILL_EVALS], 0)
+                .unwrap()[0]
+                .1
+                .calls,
+            2
+        );
         assert!(!stores.finish_eval_run(first.id, gain(), 22).unwrap());
         let second = stores.next_eval_run().unwrap().unwrap();
         assert_ne!(second.id, first.id);
@@ -1847,18 +1792,31 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(stores.skill_trials_since(150).unwrap(), 1);
-        let spend = stores.skill_trial_spend(0).unwrap();
+        let spend = stores
+            .off_ledger_spend(&[crate::off_ledger::SKILL_EVALS], 0)
+            .unwrap();
         assert_eq!(spend.len(), 1);
-        assert_eq!(spend[0].calls, 4);
-        assert_eq!(spend[0].cost_usd_micros, 600);
-        assert_eq!(stores.skill_trial_spend(150).unwrap()[0].calls, 2);
+        assert_eq!(spend[0].1.calls, 4);
+        assert_eq!(spend[0].1.cost_usd_micros, 600);
+        assert_eq!(
+            stores
+                .off_ledger_spend(&[crate::off_ledger::SKILL_EVALS], 150)
+                .unwrap()[0]
+                .1
+                .calls,
+            2
+        );
         // The diary reads the same rows in slots.
         assert_eq!(
-            stores.skill_trial_slots(0, 100).unwrap(),
+            stores
+                .off_ledger_slots(&[crate::off_ledger::SKILL_EVALS], 0, 100)
+                .unwrap(),
             [(100, 2, 300, 0), (200, 2, 300, 0)]
         );
         assert_eq!(
-            stores.skill_trial_slots(150, 100).unwrap(),
+            stores
+                .off_ledger_slots(&[crate::off_ledger::SKILL_EVALS], 150, 100)
+                .unwrap(),
             [(200, 2, 300, 0)]
         );
     }

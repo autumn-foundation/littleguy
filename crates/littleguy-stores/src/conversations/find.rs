@@ -17,12 +17,11 @@
 //! turn that misses the probe never reaches the caller, so a phrase that
 //! few turns hold costs about 23 VM steps for each op, not 38.
 
-use std::path::Path;
-
 use autumn_harvest_agent::AgentError;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
-use super::{Agent, OP_SIGNAL, like, open, read_error};
+use super::{Agent, OP_SIGNAL, like, read_error};
+use crate::runtime_reads::RuntimeFile;
 
 /// The ops of an agent that the caller needs, newest first: each clear,
 /// and each turn that holds the probe. So SQLite hands back no turn that
@@ -121,7 +120,25 @@ pub struct Found<T> {
 ///
 /// Returns a `Tool` error when the file cannot be read.
 pub fn find<T>(
-    db: &Path,
+    db: &(impl RuntimeFile + ?Sized),
+    agent: Agent<'_>,
+    probe: &str,
+    cap: usize,
+    keep: impl FnMut(&str) -> Option<T>,
+) -> Result<Found<T>, AgentError> {
+    if !db.path().exists() || cap == 0 {
+        return Ok(Found {
+            hits: Vec::new(),
+            more: false,
+        });
+    }
+    db.read(read_error, |conn| walk(conn, agent, probe, cap, keep))
+}
+
+/// The turns that a find keeps over `conn`. The connection keeps each
+/// statement for the next read.
+fn walk<T>(
+    conn: &Connection,
     agent: Agent<'_>,
     probe: &str,
     cap: usize,
@@ -131,11 +148,7 @@ pub fn find<T>(
         hits: Vec::new(),
         more: false,
     };
-    if !db.exists() || cap == 0 {
-        return Ok(found);
-    }
-    let conn = open(db)?;
-    let mut statement = conn.prepare(WALK).map_err(|e| read_error(&e))?;
+    let mut statement = conn.prepare_cached(WALK).map_err(|e| read_error(&e))?;
     let mut rows = statement
         .query(params![
             agent.workflow,
@@ -183,8 +196,9 @@ pub fn find<T>(
     drop(rows);
     if waiting < found.hits.len() {
         let first = conn
+            .prepare_cached(FIRST)
+            .map_err(|e| read_error(&e))?
             .query_row(
-                FIRST,
                 params![agent.workflow, agent.id, OP_SIGNAL, like(agent.key_prefix)],
                 |row| row.get(0),
             )
@@ -207,6 +221,8 @@ fn name<T>(hits: &mut [(Place, T)], first: Option<i64>) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::super::tests::{AGENT, clear, database, op, say};
     use super::super::{Agent, MARKED};
     use super::*;

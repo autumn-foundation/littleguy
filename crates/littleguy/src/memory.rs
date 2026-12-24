@@ -514,7 +514,14 @@ async fn import_once(
         return Ok(Moved::Marked);
     };
     let digest = source.memory_digest()?;
-    if stores.import(source.memory_rows()?).await? {
+    let rows = source.memory_rows()?;
+    let imported = stores.import(rows).await.with_context(|| {
+        format!(
+            "moving the memory rows of {} into AletheiaDB",
+            from.display()
+        )
+    })?;
+    if imported {
         tracing::info!(from = %from.display(), to = %to.display(), "the memory moved into AletheiaDB");
     }
     stores.set_moved_digest(&digest).await?;

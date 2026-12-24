@@ -29,7 +29,7 @@ use autumn_plugin_aletheiadb::{
 use littleguy_core::entity::{Needle, Text, episode_ids, hop_score, key, triple, weigh};
 use serde_json::{Map, Value};
 
-use super::edges::{episodes_of, link, paged, touch_meta};
+use super::edges::{episodes_of, link, paged};
 use super::graph::{
     ENTITIES, ENTITY, EPISODE, FACT, MENTIONS, META, OBJECT, Reads, SAME_AS, SUBJECT, find_all,
     find_one, flag, int, join, props, text,
@@ -894,7 +894,6 @@ impl AletheiaStores {
                 for edge in &edges {
                     tx.retract_edge(*edge, at)?;
                 }
-                touch_meta(tx)?;
                 Ok(edges.len())
             })
             .await

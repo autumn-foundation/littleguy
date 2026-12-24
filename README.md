@@ -523,6 +523,10 @@ got. Set the old model back to roll back a move that has not switched yet
 what it removes, so `recall` no longer finds it now. The history stays, as
 AletheiaDB keeps it immutable.
 
+AletheiaDB 0.5 opens a directory of 0.4 in place, but 0.4 cannot open it
+again. To keep a way back to an older `lg`, stop `lg serve` and copy
+`memory.aletheia` before the upgrade.
+
 `history` under `[memory]` turns on the temporal vector index of AletheiaDB.
 A recall with `as_of` then also finds what a clear removed after that time,
 as far back as the snapshots reach. Each write that changes a vector takes a

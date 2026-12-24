@@ -37,11 +37,7 @@ use super::graph::{
     EDGES, EPISODE, FACT, FROM, GOAL, IDEA, META, NEXT, NOTE, REPLACES, Reads, SCRIPT, SKILL, TOOL,
     find_one, int, text,
 };
-use super::{AletheiaStores, agent, now, now_ms, put_version};
-
-/// The property of the `Meta` node that records the time of the last edge
-/// retract.
-const EDGES_ENDED: &str = "edges_ended_ms";
+use super::{AletheiaStores, agent, now, put_version};
 
 /// The edge layout that this build writes. A directory that records an
 /// older layout gets [`AletheiaStores::link_existing`] at its open.
@@ -76,28 +72,11 @@ pub fn retract(tx: &mut WriteTx<'_>, ids: &[u64], at: AletheiaTime) -> Result<()
         edges.extend(tx.outgoing(*id, None)?.into_iter().map(|edge| edge.id));
         edges.extend(tx.incoming(*id, None)?.into_iter().map(|edge| edge.id));
     }
-    let ended = !edges.is_empty();
     for edge in edges {
         tx.retract_edge(edge, at)?;
     }
     for id in ids {
         tx.retract_node(*id, at)?;
-    }
-    if ended {
-        touch_meta(tx)?;
-    }
-    Ok(())
-}
-
-/// Writes a new version of the `Meta` node after an edge retract.
-///
-/// AletheiaDB 0.4 replays a log with an edge retract and gives the next
-/// edge version an id that a retract holds already. Then its counters of
-/// the edge versions disagree. A node version after the retract moves the
-/// next id past it.
-pub(super) fn touch_meta(tx: &mut WriteTx<'_>) -> Result<(), AletheiaDbError> {
-    if let Some(meta) = find_one(tx, META, "kind", META)? {
-        put_meta(tx, &meta, vec![(EDGES_ENDED, Value::from(now_ms()))])?;
     }
     Ok(())
 }
@@ -353,7 +332,7 @@ impl AletheiaStores {
                     for edge in chunk {
                         tx.retract_edge(edge, at)?;
                     }
-                    touch_meta(tx)
+                    Ok(())
                 })
                 .await
                 .map_err(|e| agent(&e))?;

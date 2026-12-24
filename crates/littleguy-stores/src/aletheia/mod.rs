@@ -59,7 +59,6 @@ mod paths;
 pub mod projection;
 mod rebuild;
 mod recall;
-mod recount;
 pub mod reembed;
 mod research;
 mod step;
@@ -99,7 +98,6 @@ use self::log::{Entry, Parts, align};
 pub use self::mirror::{EMBED_CHARS, Mirrored, NoteChange, embed_input, plan as plan_notes};
 use self::rebuild::Read;
 pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled, Via};
-pub use self::recount::{counters_agree, open_counted};
 pub use self::research::{Grade, Learned, Unchecked};
 use self::step::{At, MoveStep, named, stopped};
 pub use littleguy_core::recall_window::Window;
@@ -321,30 +319,24 @@ pub(super) fn log_settings() -> toml::Table {
     database
 }
 
-/// Opens the database of `config` with its counters checked and its vector
-/// index ready (ADR `the-open-keeps-a-full-vector-index`). The recount can
-/// open it again, so the index comes last.
-async fn open_ready(
-    mut config: AletheiaDbConfig,
-    on_disk: bool,
-) -> Result<AletheiaDb, AletheiaDbError> {
+/// Opens the database of `config` with its vector index ready (ADR
+/// `the-open-keeps-a-full-vector-index`).
+async fn open_ready(mut config: AletheiaDbConfig) -> Result<AletheiaDb, AletheiaDbError> {
     config.auto_vector_index = false;
-    // A store in memory has no index files and never replays a log.
-    if !on_disk {
-        let db = AletheiaDb::open(config).await?;
-        index::ready(&db).await?;
-        return Ok(db);
-    }
-    let db = AletheiaDb::open(config.clone()).await?;
-    // A full replay of the log sometimes counts a version two times (issue
-    // #228).
-    let db = open_counted(db, |db| {
-        drop(db);
-        AletheiaDb::open(config.clone())
-    })
-    .await?;
+    let db = AletheiaDb::open(config).await?;
     index::ready(&db).await?;
     Ok(db)
+}
+
+/// True when `error` says that another handle has the directory open.
+///
+/// The plugin gives this error the same kind as a change of the settings
+/// of the temporal vector index. So only the text tells them apart.
+fn is_locked(error: &AletheiaDbError) -> bool {
+    error.kind() == DbErrorKind::FailedPrecondition
+        && error
+            .to_string()
+            .contains("another handle has the database")
 }
 
 /// The settings of the memory directory on a durable fleet.
@@ -467,13 +459,18 @@ impl AletheiaStores {
         if on_disk {
             index::drop_unordered(Path::new(&path))?;
         }
-        let db = match open_ready(config.clone(), on_disk).await {
+        let db = match open_ready(config.clone()).await {
+            // Another tool, such as the `aletheia` command, has the
+            // directory open. Its files are not ours to change.
+            Err(error) if on_disk && is_locked(&error) => {
+                return Err(OpenError::Locked(PathBuf::from(path)));
+            }
             // The directory records other settings. The index is derived
             // data: the engine fills it again from the history.
             Err(error) if on_disk && error.kind() == DbErrorKind::FailedPrecondition => {
                 tracing::info!(%error, "the temporal vector index starts again with new settings");
                 forget_history(&path)?;
-                open_ready(config, on_disk).await?
+                open_ready(config).await?
             }
             opened => opened?,
         };

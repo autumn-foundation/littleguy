@@ -1255,6 +1255,32 @@ fn tick_outcome(
     }
 }
 
+/// Writes the row of the tick of `wake`, its due time and its kind, that
+/// the daemon saw end at `now`. [`tick_outcome`] names the other values.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot write.
+#[cfg(feature = "self-debug")]
+fn log_tick(
+    stores: &SqliteStores,
+    wake: (Timestamp, crate::wake::Kind),
+    now: Timestamp,
+    skipped: Option<bool>,
+    finished: usize,
+    trace: Option<&crate::trace::TickTrace>,
+) -> Result<()> {
+    let (due, kind) = wake;
+    let concluded = tick_concluded(stores, trace);
+    stores.record_tick(&littleguy_stores::tick_log::Tick {
+        kind: kind.label().to_owned(),
+        due_ms: due.as_millisecond(),
+        seen_ms: now.as_millisecond(),
+        outcome: tick_outcome(skipped, finished, trace, concluded.as_deref()),
+    })?;
+    Ok(())
+}
+
 /// The time of the first pending wake in `stores`.
 #[cfg(feature = "followups")]
 fn next_wake(stores: &SqliteStores) -> Result<Option<Timestamp>> {
@@ -3095,15 +3121,12 @@ impl Daemon {
     /// of outside text holds across a restart (ADR 0033), and so does the
     /// colleague mark (ADR `a-colleague-is-not-the-owner`). A restart
     /// builds both clear, and the next op may come after a drive. The same
-    /// read tells the delivery which kind of wake the engine timer holds.
+    /// read tells the delivery which kind of wake the engine timer holds,
+    /// and gives the plan a wake that came due while the daemon was down.
     ///
     /// # Errors
     ///
     /// Returns an error when the runtime cannot read the state.
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the job loop future must be Send, and the daemon is not Sync"
-    )]
     pub(super) async fn know_marks(&mut self) -> Result<()> {
         let colleague = Arc::clone(self.kit.untrusted.colleague());
         // Each reset of the colleague mark resets the mark of outside text
@@ -3117,13 +3140,25 @@ impl Daemon {
             Ok(state) => {
                 // A wake that came due while the daemon was down fires in
                 // the first drive, before this process arms one. So the
-                // delivery takes its kind from the timer of the engine.
+                // delivery takes its kind from the timer of the engine, and
+                // the plan waits for its tick. Else the daemon never sees
+                // that the tick ran, and a booked wake runs again (issue
+                // #585).
                 if let Some(state) = &state
                     && self.wake.as_ref().and_then(Wake::armed_at).is_none()
                 {
                     self.kit
                         .armed_kind
                         .set(crate::wake::held_kind(&state.heartbeat));
+                    let now = (self.clock)();
+                    if let Some((kind, at)) =
+                        Wake::overdue(&state.heartbeat, state.next_heartbeat_ms, now)
+                    {
+                        let armed_kind = Arc::clone(&self.kit.armed_kind);
+                        self.wake
+                            .get_or_insert_with(|| Wake::idle(armed_kind))
+                            .take_over(kind, at, now, state.ticks, self.kit.config.tools.plans);
+                    }
                 }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
@@ -3318,8 +3353,9 @@ impl Daemon {
             tracing::info!("no brief and no heartbeat: the engine timer stops");
             return self.apply_arm(&id, arm).await;
         };
-        // The state query replays the run, so it runs only after a wake.
-        let state = if wake.waits_for_tick(now) {
+        // The state query replays the run, so it runs only after a wake and
+        // before a first arm.
+        let state = if wake.needs_ticks(now) {
             sqlite::state(&self.rt, &id).await?
         } else {
             None
@@ -3376,13 +3412,16 @@ impl Daemon {
                 #[cfg(not(feature = "heartbeat"))]
                 let skipped = None;
                 let trace = tick_trace(self.live.traces(), state.as_ref());
-                let concluded = tick_concluded(stores, trace.as_ref());
-                stores.record_tick(&littleguy_stores::tick_log::Tick {
-                    kind: kind.label().to_owned(),
-                    due_ms: due.as_millisecond(),
-                    seen_ms: now.as_millisecond(),
-                    outcome: tick_outcome(skipped, finished, trace.as_ref(), concluded.as_deref()),
-                })?;
+                // A restart forgets the pass of a reflection, so the precheck
+                // skips its tick. Only a trace says that the tick ran.
+                #[cfg(feature = "reflection")]
+                let lost =
+                    kind == crate::wake::Kind::Reflection && wake.taken_over() && trace.is_none();
+                #[cfg(not(feature = "reflection"))]
+                let lost = false;
+                if !lost {
+                    log_tick(stores, (due, kind), now, skipped, finished, trace.as_ref())?;
+                }
             }
             // Only the tick log reads the kind and the count.
             #[cfg(not(feature = "self-debug"))]
@@ -9011,9 +9050,21 @@ mod tests {
         /// The system prompt of the last call that offered tools: the
         /// memory snapshot that the assistant saw.
         seen: std::sync::Mutex<String>,
+        /// How many of the next chat calls fail as an overloaded provider.
+        fails: std::sync::atomic::AtomicU64,
     }
 
     impl MemoryModel {
+        /// Whether this call fails. Each call takes one failure.
+        fn overloaded(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            self.fails
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        }
+
         fn text(message: &autumn_harvest_agent::ChatMessage) -> String {
             message
                 .content
@@ -9205,6 +9256,12 @@ mod tests {
             use std::sync::atomic::Ordering;
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                if !request.tools.is_empty() && self.overloaded() {
+                    return Err(autumn_harvest_agent::AgentError::new(
+                        autumn_harvest_agent::ErrorKind::Unavailable,
+                        "overloaded",
+                    ));
+                }
                 let content = Self::reply(request);
                 if request.tools.is_empty() {
                     self.passes.fetch_add(1, Ordering::SeqCst);
@@ -10777,6 +10834,145 @@ mod tests {
                 .handle_request(UID, request("r-2", r#"use run_log {"view": "wakes"}"#))
                 .await;
             assert!(reply_text(&seen).contains(r#""kind":"follow-up""#));
+        }
+    }
+
+    /// Issue #585: a wake that comes due while the daemon is down runs once
+    /// at the next start, and the tick log has its row.
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_booked_wake_that_came_due_while_the_daemon_was_down_runs_once() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        // The tool reads the wall clock, so the daemon clock starts there.
+        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
+        // No nightly pass: on the wall clock, one can fall in this test.
+        let mut quiet = config();
+        quiet.memory.enabled = false;
+        let open = |clock: &HandClock| {
+            let hand = clock.clone();
+            Daemon::open(
+                &db,
+                &quiet,
+                Arc::clone(&model) as Arc<dyn AgentModel>,
+                UID,
+                false,
+            )
+            .unwrap()
+            .with_clock(move || hand.now())
+        };
+        {
+            let mut daemon = open(&clock);
+            let book = r#"use wake {"action": "book", "in_minutes": 1, "about": "look once"}"#;
+            daemon.handle_request(UID, request("o-1", book)).await;
+            daemon.tick().await.unwrap();
+        }
+
+        // The wake passes while no daemon runs, by more than the grace time.
+        let start = clock.now() + jiff::SignedDuration::from_hours(8);
+        clock.set(&crate::stamp::rfc3339(start));
+        let before = model.calls.load(Ordering::SeqCst);
+        let mut daemon = open(&clock);
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let booked = stores.pending_wakes().unwrap();
+        assert_eq!(booked.len(), 1);
+        for seconds in [0, 1, 30, 61, 62, 130, 200] {
+            clock.set(&crate::stamp::rfc3339(
+                start + jiff::SignedDuration::from_secs(seconds),
+            ));
+            daemon.tick().await.unwrap();
+        }
+        assert_eq!(model.calls.load(Ordering::SeqCst), before + 1);
+        assert_eq!(stores.pending_wakes().unwrap(), []);
+
+        #[cfg(feature = "self-debug")]
+        {
+            let ticks = stores.recent_ticks(5).unwrap();
+            assert_eq!(ticks.len(), 1);
+            assert_eq!(ticks[0].kind, "follow-up");
+            assert!(trails(booked[0].at_ms, ticks[0].due_ms));
+            assert!(ticks[0].outcome.ends_with("; ended 1 booked wake"));
+        }
+    }
+
+    /// The owner turns `[tools] plans` off while the daemon is down. The
+    /// overdue tick then cannot read the booked wake, so the wake stays
+    /// until plans are on again.
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overdue_wake_stays_when_plans_went_off_while_the_daemon_was_down() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
+        let open = |config: &Config| {
+            let hand = clock.clone();
+            let model = Arc::clone(&model) as Arc<dyn AgentModel>;
+            Daemon::open(&db, config, model, UID, false)
+                .unwrap()
+                .with_clock(move || hand.now())
+        };
+        // The memory keeps the stores open with plans off.
+        let mut config = config();
+        {
+            let mut daemon = open(&config);
+            let book = r#"use wake {"action": "book", "in_minutes": 1, "about": "look once"}"#;
+            daemon.handle_request(UID, request("p-1", book)).await;
+            daemon.tick().await.unwrap();
+        }
+        config.tools.plans = false;
+        let start = clock.now() + jiff::SignedDuration::from_mins(5);
+        clock.set(&crate::stamp::rfc3339(start));
+        let before = model.calls.load(Ordering::SeqCst);
+        let mut daemon = open(&config);
+        for _ in 0..3 {
+            daemon.tick().await.unwrap();
+        }
+        assert!(model.calls.load(Ordering::SeqCst) > before, "the tick ran");
+        let stores = daemon.kit.stores().unwrap();
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+    }
+
+    /// Issue #585: the tick log has a brief and a heartbeat that came due
+    /// while the daemon was down.
+    #[cfg(all(
+        feature = "heartbeat",
+        feature = "self-debug",
+        any(feature = "discord", feature = "sandbox")
+    ))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tick_log_has_a_wake_that_came_due_while_the_daemon_was_down() {
+        for (config, label) in [
+            (brief_config("Morning.", None), "brief"),
+            (heartbeat_config(), "heartbeat"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("lg.db");
+            let clock = HandClock::at("2026-11-09T07:00:00Z");
+            let open = || {
+                let hand = clock.clone();
+                let model = Arc::new(MemoryModel::default()) as Arc<dyn AgentModel>;
+                Daemon::open(&db, &config, model, UID, false)
+                    .unwrap()
+                    .with_clock(move || hand.now())
+            };
+            open().tick().await.unwrap();
+            clock.set("2026-11-09T08:05:00Z");
+            let mut daemon = open();
+            for _ in 0..3 {
+                daemon.tick().await.unwrap();
+            }
+            let stores = daemon.kit.stores().unwrap();
+            let ticks = stores.recent_ticks(5).unwrap();
+            assert_eq!(ticks.len(), 1, "{label}: {ticks:?}");
+            assert_eq!(ticks[0].kind, label);
+            let due = utc("2026-11-09T08:00:00Z").as_millisecond();
+            assert!(trails(due, ticks[0].due_ms), "{label}: {ticks:?}");
         }
     }
 

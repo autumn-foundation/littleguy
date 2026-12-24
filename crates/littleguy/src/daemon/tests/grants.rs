@@ -388,3 +388,31 @@ async fn a_goal_never_moves_between_a_tick_and_a_chat() {
         stop(daemon).await;
     }
 }
+
+/// A host that sleeps wakes for a timer that is due already. The first
+/// drive then runs it, before this process arms one.
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_followup_that_came_due_while_lg_was_down_names_its_wake() {
+    for mut home in Home::each().await {
+        home.config.heartbeat = None;
+        let mut daemon = home.open_on(&noon(), Arc::new(ReadsWakes::default())).await;
+        home.connect(daemon.connections.as_ref().unwrap()).await;
+        daemon.tick().await.unwrap();
+        daemon.book_fleet_wake("w-1", NOTE).unwrap();
+        daemon.tick().await.unwrap();
+        assert_eq!(home.sent("GET"), 0, "the wake is armed and not due");
+        stop(daemon).await;
+        let clock = HandClock::at("2026-11-14T13:00:00Z");
+        let mut daemon = home.open_on(&clock, Arc::new(ReadsWakes::default())).await;
+        daemon.tick().await.unwrap();
+        assert_eq!(home.sent("GET"), 1);
+        let (goal, _) = home
+            .purposes(daemon.connections.as_ref())
+            .await
+            .pop()
+            .unwrap();
+        assert_eq!(goal, "follow-up on wake 1");
+        stop(daemon).await;
+    }
+}

@@ -181,17 +181,17 @@ const MARKS: &[(&str, Kind)] = &[
     (FOLLOWUP_MARK, Kind::Followup),
 ];
 
-/// The label of the wake that `held` runs, as [`Kind::label`] gives it.
+/// The kind of the wake that `held` runs, from the mark of its prompt.
 /// `None` when lg did not set the timer.
 #[must_use]
-pub fn held_label(held: &HeartbeatSetting) -> Option<&'static str> {
+pub fn held_wake(held: &HeartbeatSetting) -> Option<Kind> {
     let HeartbeatSetting::Custom { heartbeat } = held else {
         return None;
     };
     MARKS
         .iter()
         .find(|(mark, _)| heartbeat.prompt.starts_with(mark))
-        .map(|(_, kind)| kind.label())
+        .map(|(_, kind)| *kind)
 }
 
 /// The prompt of a tick: the mark, then the instruction.
@@ -1347,15 +1347,15 @@ pub mod tests {
         // A new process reads the same kind from the setting that the
         // engine holds.
         assert_eq!(held_kind(arm.setting().unwrap()), TickKind::Brief);
-        assert_eq!(held_label(arm.setting().unwrap()), Some("brief"));
+        assert_eq!(held_wake(arm.setting().unwrap()), Some(Kind::Brief));
         // After the brief, the heartbeat is next.
         let arm = wake.arm(at("2026-11-02T07:30:05Z"), 1).unwrap();
         assert_eq!(base(&arm.key), "heartbeat:2026-11-02T08:30:05+00:00");
         assert_eq!(flag.get(), TickKind::Heartbeat);
         assert_eq!(held_kind(arm.setting().unwrap()), TickKind::Heartbeat);
-        assert_eq!(held_label(arm.setting().unwrap()), Some("heartbeat"));
+        assert_eq!(held_wake(arm.setting().unwrap()), Some(Kind::Heartbeat));
         assert_eq!(held_kind(&HeartbeatSetting::Off), TickKind::Other);
-        assert_eq!(held_label(&HeartbeatSetting::Off), None);
+        assert_eq!(held_wake(&HeartbeatSetting::Off), None);
     }
 
     #[cfg(feature = "heartbeat")]

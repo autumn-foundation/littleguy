@@ -3106,8 +3106,11 @@ impl Daemon {
                     self.kit
                         .armed_kind
                         .set(crate::wake::held_kind(&state.heartbeat));
-                    if let Some(timer) = crate::wake::held_label(&state.heartbeat) {
-                        self.kit.presence.goals.set_tick(String::from(timer));
+                    if let Some(kind) = crate::wake::held_wake(&state.heartbeat) {
+                        let at = state
+                            .next_heartbeat_ms
+                            .unwrap_or_else(|| (self.clock)().as_millisecond());
+                        self.name_tick(at, kind)?;
                     }
                 }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
@@ -3375,7 +3378,8 @@ impl Daemon {
     }
 
     /// Gives the next tick its goal (ADR `a-provider-call-says-why`): the
-    /// name of its timer, and the numbers of the booked wakes that it runs.
+    /// name of its timer of `kind`, and the numbers of the booked wakes that
+    /// are due by its time `at_ms`.
     ///
     /// # Errors
     ///
@@ -3387,22 +3391,19 @@ impl Daemon {
             reason = "only a booked wake reads the store"
         )
     )]
-    fn name_tick(&self) -> Result<()> {
-        let Some((at, kind)) = self.wake.as_ref().and_then(Wake::armed_at) else {
-            return Ok(());
-        };
+    fn name_tick(&self, at_ms: i64, kind: crate::wake::Kind) -> Result<()> {
         #[cfg(feature = "followups")]
         let goal = match self.kit.stores.as_ref() {
             Some(stores) if kind == crate::wake::Kind::Followup => {
                 let wakes = stores.pending_wakes()?;
-                let due = wakes.iter().filter(|w| w.at_ms <= at.as_millisecond());
+                let due = wakes.iter().filter(|wake| wake.at_ms <= at_ms);
                 crate::purpose::followup(&due.map(|wake| wake.id).collect::<Vec<_>>())
             }
             _ => String::from(kind.label()),
         };
         #[cfg(not(feature = "followups"))]
         let goal = {
-            let _ = at;
+            let _ = at_ms;
             String::from(kind.label())
         };
         self.kit.presence.goals.set_tick(goal);
@@ -3426,7 +3427,9 @@ impl Daemon {
     /// Returns an error when the state does not read or the runtime does
     /// not take the op.
     async fn apply_arm(&mut self, id: &AgentId, arm: crate::wake::Arm) -> Result<Option<String>> {
-        self.name_tick()?;
+        if let Some((at, kind)) = self.wake.as_ref().and_then(Wake::armed_at) {
+            self.name_tick(at.as_millisecond(), kind)?;
+        }
         if sqlite::send(&mut self.rt, id, &arm.op, Some(&arm.key))?.signal_delivered {
             return Ok(Some(arm.key));
         }

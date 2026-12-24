@@ -29,7 +29,7 @@ history = []
 # (`conversations::find`, ADR `the-owner-finds-a-past-conversation`).
 history-find = ["history"]
 # The notes of the assistant (`notes`, ADR 0029).
-notes = ["dep:littleguy-core"]
+notes = []
 # The entries that left a memory block (`memory_left`, ADR
 # `memory-makes-room`).
 memory-cleanup = []
@@ -50,10 +50,10 @@ scripts = []
 camel = []
 # The batches that unattended model calls sent (`batches`, ADR
 # `unhurried-turns-go-by-batch`).
-batch = ["dep:littleguy-core"]
+batch = []
 # The memory blocks and the episode log in AletheiaDB, with the facts and
 # episodes that `recall` finds by meaning (`aletheia`, ADR 0047).
-aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", "dep:tokio", "dep:toml"]
+aletheia = ["dep:autumn-plugin-aletheiadb", "dep:rustix", "dep:tokio", "dep:toml"]
 # `connect`: the Muse engine of AletheiaDB finds the facts and episodes
 # between topics (`semantic-reasoning`, ADR 0049).
 semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]
@@ -86,7 +86,7 @@ async-trait = { version = "0.1", optional = true }
 autumn-harvest-agent = { version = "0.12.0", default-features = false }
 autumn-plugin-aletheiadb = { workspace = true, optional = true }
 chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "serde", "std"] }
-littleguy-core = { workspace = true, optional = true }
+littleguy-core = { workspace = true }
 rustix = { workspace = true, optional = true, features = ["fs"] }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true }
@@ -103,7 +103,6 @@ uuid = { version = "1", optional = true, features = ["v4", "serde"] }
 [dev-dependencies]
 san-mateo = { version = "0.3", features = ["test-support"] }
 autumn-harvest-sqlite = { workspace = true }
-littleguy-core = { workspace = true }
 tokio = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }

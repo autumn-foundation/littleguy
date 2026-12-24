@@ -303,7 +303,8 @@ struct Write {
     /// The kind that the write takes for the kernel. A fact whose key
     /// matches an entry reads as a change of that entry, since the store
     /// below turns it into a replace. From the pass it is a supersede, and
-    /// from the `memory` tool a replace.
+    /// from the `memory` tool a replace. A replace from the pass that keeps
+    /// the key of its entry is the same change, so it is a supersede too.
     as_edit: Edit,
     /// The block that the write changes, or `None` when the scope has none.
     block: Option<MemoryBlock>,
@@ -423,17 +424,14 @@ impl Held {
         // the same entry. Otherwise a padded `old` reads as no entry, so as
         // a tagged one, and the engine still ends the clean entry.
         let unique = |old: &str| list_marker::find_unique(entries, old).cloned();
+        // An exact copy counts too: the tag makes it differ, and the store
+        // below then replaces the entry.
+        let restates =
+            |entry: &String, text: &str| entry == text || fact_key::same_fact(entry, text);
         let (as_edit, old_entry) = match op {
             MemoryOp::Add { text, .. } => {
                 let replaces = fact_key::is_fact(text)
-                    .then(|| {
-                        entries
-                            .iter()
-                            // An exact copy counts too: the tag makes it differ,
-                            // and the store below then replaces the entry.
-                            .find(|entry| *entry == text || fact_key::same_fact(entry, text))
-                            .cloned()
-                    })
+                    .then(|| entries.iter().find(|entry| restates(entry, text)).cloned())
                     .flatten();
                 let as_edit = match (&replaces, pass) {
                     (None, _) => Edit::Add,
@@ -442,7 +440,22 @@ impl Held {
                 };
                 (as_edit, replaces)
             }
-            MemoryOp::Replace { old, .. } => (Edit::Replace, unique(old)),
+            MemoryOp::Replace { old, text, .. } => {
+                let changes = unique(old);
+                // The model of the pass picks the verb. A fact that takes the
+                // place of a fact of its key must not depend on that choice
+                // (issue 572). A replace that changes the key stays a
+                // replace: the same fact as an add ends no entry.
+                let supersedes = pass
+                    && fact_key::is_fact(text)
+                    && changes.as_ref().is_some_and(|entry| restates(entry, text));
+                let as_edit = if supersedes {
+                    Edit::Supersede
+                } else {
+                    Edit::Replace
+                };
+                (as_edit, changes)
+            }
             MemoryOp::Remove { old, .. } => (Edit::Remove, unique(old)),
         };
         Ok(Write {

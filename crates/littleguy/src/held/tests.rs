@@ -739,6 +739,81 @@ async fn tag_writes_a_pass_fact_over_a_clean_one_with_the_tag() {
     );
 }
 
+/// A pass can name the entry that its fact changes (`"verb":"replace"`).
+/// The same change as an add goes in with the tag, so this one does too.
+#[tokio::test]
+async fn tag_writes_a_pass_replace_of_the_same_key_with_the_tag() {
+    for old in [
+        FACT,
+        "Mark | Lives in | Ohio (2026-12-22) [episodes: 1:s1]",
+        "mark | lives in | Ohio [outside] [episodes: 1:s1]",
+    ] {
+        let kit = Kit::new();
+        let held = kit.held(OutsidePolicy::Tag);
+        kit.inner
+            .apply(&scope(), add("memory", old), &EditKey::new("owner:1"))
+            .await
+            .unwrap();
+        marked_pass(&kit);
+        held.apply(
+            &scope(),
+            replace(old, "mark | lives in | Rome [episodes: 1:s2]"),
+            &EditKey::new("consolidate:e1:replace:h1:h2"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            kit.entries("memory").await,
+            vec!["mark | lives in | Rome [outside] [episodes: 1:s2]"],
+            "{old}"
+        );
+        assert_eq!(kit.record.held_waiting().unwrap(), Vec::new(), "{old}");
+    }
+}
+
+/// A replace that changes the key, or an entry that is no fact, ends an
+/// entry that the same fact as an add would leave. So it waits under tag,
+/// and so does a remove. Under hold, a replace of the same key waits too.
+#[tokio::test]
+async fn a_pass_edit_that_is_no_supersede_of_a_clean_entry_still_waits() {
+    let remove = MemoryOp::Remove {
+        block: String::from("memory"),
+        old: String::from(FACT),
+    };
+    let rome = "mark | lives in | Rome [episodes: 1:s2]";
+    let note = "mark lives in Ohio";
+    for (policy, old, op) in [
+        (
+            OutsidePolicy::Tag,
+            FACT,
+            replace(FACT, "mark | works in | Rome [episodes: 1:s2]"),
+        ),
+        (OutsidePolicy::Tag, note, replace(note, rome)),
+        (OutsidePolicy::Tag, FACT, remove),
+        (OutsidePolicy::Hold, FACT, replace(FACT, rome)),
+    ] {
+        let kit = Kit::new();
+        let held = kit.held(policy);
+        kit.inner
+            .apply(&scope(), add("memory", old), &EditKey::new("owner:1"))
+            .await
+            .unwrap();
+        marked_pass(&kit);
+        held.apply(
+            &scope(),
+            op.clone(),
+            &EditKey::new("consolidate:e1:x:h1:h2"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(kit.entries("memory").await, vec![old], "{op:?}");
+        let waiting = kit.record.held_waiting().unwrap();
+        assert_eq!(waiting.len(), 1, "{op:?}");
+        assert_eq!(waiting[0].edit.old(), Some(old), "{op:?}");
+        assert_eq!(waiting[0].source, HeldSource::Pass, "{op:?}");
+    }
+}
+
 #[tokio::test]
 async fn tag_still_holds_a_tool_replace_of_a_clean_entry() {
     let kit = Kit::new();

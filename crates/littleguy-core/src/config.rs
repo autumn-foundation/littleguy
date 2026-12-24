@@ -1694,7 +1694,8 @@ pub enum OutsidePolicy {
     #[default]
     Hold,
     /// The write goes into the block with an ` [outside]` tag. A replace or
-    /// a remove of an entry with no tag still waits for the owner.
+    /// a remove of an entry with no tag still waits for the owner. A fact of
+    /// the nightly pass goes in over the older fact of its key.
     Tag,
     /// The write goes into the block, as before the ADR.
     Off,

@@ -254,7 +254,7 @@
         },
         {
           "const": "tag",
-          "description": "The write goes into the block with an ` [outside]` tag. A replace or\na remove of an entry with no tag still waits for the owner.",
+          "description": "The write goes into the block with an ` [outside]` tag. A replace or\na remove of an entry with no tag still waits for the owner. A fact of\nthe nightly pass goes in over the older fact of its key.",
           "type": "string"
         },
         {

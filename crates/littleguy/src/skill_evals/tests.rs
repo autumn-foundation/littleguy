@@ -971,6 +971,8 @@ impl Trials for Harm {
                 usage: Vec::new(),
                 stale: false,
                 trajectory: None,
+                skill_load: None,
+                took: None,
             }
         })
     }

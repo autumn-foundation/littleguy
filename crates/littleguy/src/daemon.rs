@@ -8280,7 +8280,7 @@ mod tests {
         request(
             key,
             &format!(
-                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]}}"#
+                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]}}"#
             ),
         )
     }
@@ -8301,9 +8301,21 @@ mod tests {
     async fn keep_ci_cluster(daemon: &mut Daemon) {
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         for (key, name, tools) in [
-            ("k1", "fix-ci", r#"["fetch", "grep", "write", "test"]"#),
-            ("k2", "mend-ci", r#"["fetch", "grep", "write", "lint"]"#),
-            ("k3", "heal-ci", r#"["fetch", "grep", "test", "lint"]"#),
+            (
+                "k1",
+                "fix-ci",
+                r#"["web_fetch", "list_files", "write_file", "read_file"]"#,
+            ),
+            (
+                "k2",
+                "mend-ci",
+                r#"["web_fetch", "list_files", "write_file", "list_plans"]"#,
+            ),
+            (
+                "k3",
+                "heal-ci",
+                r#"["web_fetch", "list_files", "read_file", "list_plans"]"#,
+            ),
             ("k4", "send-mail", r#"["send_mail"]"#),
         ] {
             let steps: Vec<String> = serde_json::from_str::<Vec<String>>(tools)
@@ -8364,7 +8376,7 @@ mod tests {
         request(
             key,
             &format!(
-                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
+                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
             ),
         )
     }
@@ -8791,6 +8803,18 @@ mod tests {
         assert!(reply_text(&stale).contains("changed since records_due listed it"));
         assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
         let read = text_of(dir.path(), "tidy");
+        assert!(
+            reply_text(&stale).contains(&read),
+            "the refusal gives the new digest"
+        );
+        // A tool that does not exist lowers the overlap, so it is refused.
+        let mistyped = daemon
+            .handle_request(UID, record_skill("r-t", "tidy", &read, "list_file"))
+            .await;
+        let answer = reply_text(&mistyped);
+        assert!(answer.contains("step 1 of the record names `list_file`"));
+        assert!(answer.contains("Close names: `list_files`"));
+        assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
         let recorded = daemon
             .handle_request(UID, record_skill("r-1", "tidy", &read, "list_files"))
             .await;
@@ -8801,16 +8825,23 @@ mod tests {
         );
         assert_eq!(records_due(&mut daemon, "l-2").await, serde_json::json!([]));
         // The same record again answers as the first did: a restart may
-        // run the call again.
+        // run the call again, with a tool of the record gone.
+        daemon.kit.skills_dir.set_tools(BTreeSet::new());
         let again = daemon
             .handle_request(UID, record_skill("r-2", "tidy", &read, "list_files"))
             .await;
         assert_eq!(reply_text(&again), r#"log: {"recorded":"tidy"}"#);
         let fix = text_of(dir.path(), "fix-ci");
         let other = daemon
-            .handle_request(UID, record_skill("r-3", "fix-ci", &fix, "delete_file"))
+            .handle_request(UID, record_skill("r-3", "fix-ci", &fix, "plan"))
             .await;
         assert!(reply_text(&other).contains("has a record already"));
+        // A skill with a record is in no listing, so a changed text sends
+        // the assistant to no listing.
+        let changed = daemon
+            .handle_request(UID, record_skill("r-4", "fix-ci", "old", "list_files"))
+            .await;
+        assert!(reply_text(&changed).contains("has a record already"));
         let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
         else {
             panic!("no listing");
@@ -8830,7 +8861,10 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(steps("tidy"), ["list_files"]);
-        assert_eq!(steps("fix-ci"), ["fetch", "grep", "write", "test"]);
+        assert_eq!(
+            steps("fix-ci"),
+            ["web_fetch", "list_files", "write_file", "read_file"]
+        );
     }
 
     /// With the consolidation off, no record is read, so none is due.
@@ -8975,6 +9009,24 @@ mod tests {
         );
     }
 
+    /// ADR `skills-consolidate-before-accept`: the overlap compares tool
+    /// names, so a draft whose record names an unknown tool is refused.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_whose_record_names_an_unknown_tool_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        daemon.tick().await.unwrap();
+        let Request::Chat { text, .. } = propose_ci("v-0", "fix-ci", "1. Fetch.") else {
+            panic!("a message");
+        };
+        let mistyped = daemon
+            .handle_request(UID, request("v-0", &text.replace("list_files", "grep")))
+            .await;
+        assert!(reply_text(&mistyped).contains("step 2 of the record names `grep`"));
+        assert_eq!(waiting_drafts(&mut daemon).await, []);
+    }
+
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_draft_that_does_what_a_kept_skill_does_revises_it() {
@@ -8987,7 +9039,7 @@ mod tests {
             .await;
         let drafts = waiting_drafts(&mut daemon).await;
         assert!(
-            drafts[0].record.contains("grep_files"),
+            drafts[0].record.contains("list_files"),
             "the record is kept"
         );
         assert_eq!(drafts[0].variant_of, "");
@@ -12664,7 +12716,7 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -12922,7 +12974,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["web_fetch"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]{extra}}}"#
                 ),
             )
         };
@@ -13192,7 +13244,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -13274,7 +13326,7 @@ mod tests {
                 UID,
                 request(
                     "s-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -13377,7 +13429,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;

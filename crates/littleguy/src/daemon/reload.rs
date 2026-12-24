@@ -1180,6 +1180,8 @@ impl Kit {
         {
             self.tools = tools.all().to_vec();
         }
+        #[cfg(feature = "skills")]
+        let names = tools.names().into_iter().map(str::to_owned).collect();
         let assistant = harness(
             config,
             &models,
@@ -1212,6 +1214,10 @@ impl Kit {
         {
             (self.gate, self.gate_tools) = armed;
         }
+        // The steps of a skill record name these tools (ADR
+        // `skills-consolidate-before-accept`).
+        #[cfg(feature = "skills")]
+        self.skills_dir.set_tools(names);
         Ok(Assembled {
             harness: assistant,
             wake,

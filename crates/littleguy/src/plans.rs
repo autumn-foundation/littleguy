@@ -131,7 +131,21 @@ pub struct SkillsDir {
     consolidate: Arc<std::sync::RwLock<littleguy_core::config::SkillConsolidateConfig>>,
     run_tools: Arc<std::sync::RwLock<Option<RunTools>>>,
     mode: Arc<std::sync::RwLock<littleguy_core::config::SkillMode>>,
+    tools: Arc<std::sync::RwLock<Option<std::collections::BTreeSet<String>>>>,
 }
+
+/// The tools that the engine adds to a run by itself. The tool list of
+/// littleguy never holds them, and a skill may call each one.
+#[cfg(feature = "skills")]
+const ENGINE_TOOLS: [&str; 7] = [
+    autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
+    autumn_harvest_agent::memory::MEMORY_TOOL,
+    autumn_harvest_agent::context_reset::SAVE_PROGRESS_TOOL,
+    autumn_harvest_agent::mesh::DELEGATE_TOOL,
+    autumn_harvest_agent::followup::FOLLOWUP_TOOL,
+    autumn_harvest_agent::SWEEP_TOOL,
+    crate::sandbox::TOOL,
+];
 
 #[cfg(feature = "skills")]
 impl std::fmt::Debug for SkillsDir {
@@ -192,6 +206,55 @@ impl SkillsDir {
             .consolidate
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets the tools of the assistant, which the steps of a record may
+    /// name. They are known only after the skill tools are made.
+    pub fn set_tools(&self, names: std::collections::BTreeSet<String>) {
+        *self
+            .tools
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(names);
+    }
+
+    /// Why `record` is refused for the tools that it names, or `None`. The
+    /// overlap compares tool names, so a mistyped one hides a duplicate.
+    /// `also` names tools that count beside those of this agent. With no
+    /// tools set, nothing is refused.
+    fn unknown_tool(
+        &self,
+        record: &littleguy_core::skill_overlap::Record,
+        also: &[String],
+    ) -> Option<String> {
+        let tools = self
+            .tools
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let known = |tool: &str| {
+            tools.contains(tool)
+                || ENGINE_TOOLS.contains(&tool)
+                || also.iter().any(|other| other.trim() == tool)
+        };
+        let (step, tool) = littleguy_core::skill_overlap::unknown_tool(record, known)?;
+        let dashed = tool.replace('_', "-");
+        let near: Vec<String> = tools
+            .iter()
+            .map(String::as_str)
+            .chain(ENGINE_TOOLS)
+            .filter(|other| crate::skills::near(&dashed, &other.replace('_', "-")))
+            .take(MAX_NEAR_TOOLS)
+            .map(|other| format!("`{other}`"))
+            .collect();
+        let near = if near.is_empty() {
+            String::new()
+        } else {
+            format!(" Close names: {}.", near.join(", "))
+        };
+        Some(format!(
+            "step {step} of the record names `{tool}`, and you have no such tool.{near} Name \
+             each tool exactly as you call it, and leave `tools` empty for a step that calls none"
+        ))
     }
 
     /// Sets where the tool calls of a run come from. The traces of a run
@@ -472,6 +535,10 @@ fn merges_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentEr
     Ok(Value::Array(due))
 }
 
+/// The most tools with a close name that a refused record lists.
+#[cfg(feature = "skills")]
+const MAX_NEAR_TOOLS: usize = 3;
+
 /// The most kept skills that `records_due` lists at once, so one turn
 /// can answer them all.
 #[cfg(feature = "skills")]
@@ -486,19 +553,25 @@ fn records_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentE
     if !shelf.consolidate().on {
         return Ok(json!([]));
     }
-    let recorded: Vec<String> = stores
+    let recorded = recorded(stores)?;
+    Ok(kept_texts(shelf.get().as_deref())
+        .into_iter()
+        .filter(|(name, _)| !recorded.contains(name))
+        .take(MAX_RECORDS_DUE)
+        .map(|(name, text)| json!({"name": name, "text": text}))
+        .collect())
+}
+
+/// The kept skills that have a record that reads.
+#[cfg(feature = "skills")]
+fn recorded(stores: &SqliteStores) -> Result<Vec<String>, AgentError> {
+    Ok(stores
         .skill_records()?
         .into_iter()
         .filter(|kept| {
             serde_json::from_str::<littleguy_core::skill_overlap::Record>(&kept.record).is_ok()
         })
         .map(|kept| kept.name)
-        .collect();
-    Ok(kept_texts(shelf.get().as_deref())
-        .into_iter()
-        .filter(|(name, _)| !recorded.contains(name))
-        .take(MAX_RECORDS_DUE)
-        .map(|(name, text)| json!({"name": name, "text": text}))
         .collect())
 }
 
@@ -518,6 +591,18 @@ fn kept_texts(dir: Option<&std::path::Path>) -> Vec<(String, String)> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Whether the kept skill `name` has a record that reads.
+#[cfg(feature = "skills")]
+fn has_record(stores: &SqliteStores, name: &str) -> Result<bool, AgentError> {
+    Ok(recorded(stores)?.iter().any(|kept| kept == name))
+}
+
+/// The refusal of a record for `name`, which has one.
+#[cfg(feature = "skills")]
+fn kept_record(name: &str) -> String {
+    format!("`{name}` has a record already. A record changes with an accepted draft of the skill")
 }
 
 /// `record_skill`: the record of a kept skill that has none (ADR
@@ -559,14 +644,23 @@ fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool>
                     )));
                 };
                 // The record describes the text that the call read. A text
-                // that changed since then would keep a record of another one.
+                // that changed since then would keep a record of another
+                // one. The refusal gives the new digest: records_due lists a
+                // few skills at a time, so it may leave this one out.
                 if now != read {
+                    if has_record(&stores, name)? {
+                        return Err(refuse(kept_record(name)));
+                    }
                     return Err(refuse(format!(
                         "the text of `{name}` changed since records_due listed it. Read it \
-                         again with load_skill, and pass its new `text` from list_plans"
+                         again with load_skill, describe the new text, and pass \
+                         `text`: \"{now}\""
                     )));
                 }
                 let record = parsed_record(&input["record"])?;
+                if let Some(reason) = shelf.unknown_tool(&record, &[]) {
+                    return Err(refuse(reason));
+                }
                 let encoded = serde_json::to_string(&record)
                     .map_err(|error| refuse(format!("the record does not encode: {error}")))?;
                 if stores.fill_skill_record(name, &encoded, now_ms())? {
@@ -580,10 +674,7 @@ fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool>
                 if same {
                     return Ok(json!({"recorded": name}));
                 }
-                Err(refuse(format!(
-                    "`{name}` has a record already. A record changes with an accepted draft \
-                     of the skill"
-                )))
+                Err(refuse(kept_record(name)))
             }
         },
     )
@@ -686,7 +777,7 @@ fn record_schema() -> Value {
                             "type": "array",
                             "maxItems": littleguy_core::skill_overlap::MAX_STEP_TOOLS,
                             "items": {"type": "string"},
-                            "description": "The tools that the step calls, by name. None for a step that only thinks.",
+                            "description": "The tools that the step calls, each by its exact name. None for a step that only thinks.",
                         },
                     },
                     "required": ["verb"],
@@ -845,6 +936,25 @@ fn merge_ask(merge: &Value) -> Result<Option<crate::skill_merge::MergeAsk>, Agen
                 "`merge` must be {{\"sources\": [names], \"sections\": [{{\"heading\", \"from\"}}]}}: {error}"
             ))
         })
+}
+
+/// The tools that the sources of a merge across agents name. Another agent
+/// may have tools that this one lacks, and the merge keeps its steps.
+#[cfg(feature = "skills")]
+fn outside_tools(
+    stores: &SqliteStores,
+    merge: Option<&crate::skill_merge::MergeAsk>,
+) -> Result<Vec<String>, AgentError> {
+    let Some(ask) = merge.and_then(|merge| merge.outside) else {
+        return Ok(Vec::new());
+    };
+    Ok(crate::skill_merge::outside::asks(stores)?
+        .into_iter()
+        .filter(|open| open.id == ask)
+        .flat_map(|open| open.sources)
+        .flat_map(|source| source.record.steps)
+        .flat_map(|step| step.tools)
+        .collect())
 }
 
 /// The names of `not_a_duplicate_of`, and the sources of a merge: a
@@ -1159,6 +1269,10 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                 let hypothesis = text(&input, "null_hypothesis")?;
                 let evals = parsed_evals(hypothesis, &input["evals"])?;
                 let record = parsed_record(&input["record"])?;
+                let theirs = outside_tools(&stores, merge.as_ref())?;
+                if let Some(reason) = shelf.unknown_tool(&record, &theirs) {
+                    return Err(refuse(reason));
+                }
                 let trace = crate::skill_consolidate::plain_trace(
                     shelf.run_tools(ctx.run_id.as_str()),
                 );

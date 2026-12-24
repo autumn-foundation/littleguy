@@ -116,6 +116,20 @@ pub fn refusal(record: &Record) -> Option<String> {
     None
 }
 
+/// The first tool of `record` that `known` does not hold, with the number
+/// of its step. The score compares tools by name, so a name that no tool
+/// has lowers the score of two skills that do the same thing.
+#[must_use]
+pub fn unknown_tool(record: &Record, known: impl Fn(&str) -> bool) -> Option<(usize, &str)> {
+    record.steps.iter().enumerate().find_map(|(at, step)| {
+        step.tools
+            .iter()
+            .map(|tool| tool.trim())
+            .find(|tool| !known(tool))
+            .map(|tool| (at + 1, tool))
+    })
+}
+
 /// The tools of the steps of `record`, in order, one entry per call.
 fn step_tools(record: &Record) -> Vec<&str> {
     record
@@ -319,6 +333,15 @@ mod tests {
             overlap(sided(&one, &trace), sided(&two, &other)),
             (FULL + FULL) / 3
         );
+    }
+
+    #[test]
+    fn the_first_unknown_tool_is_found_with_its_step() {
+        let known = |tool: &str| ["fetch", "grep"].contains(&tool);
+        let good = record(&[&["fetch"], &[], &[" grep ", "fetch"]]);
+        assert_eq!(unknown_tool(&good, known), None);
+        let bad = record(&[&["fetch"], &["grep", "gerp"], &["nope"]]);
+        assert_eq!(unknown_tool(&bad, known), Some((2, "gerp")));
     }
 
     #[test]

@@ -140,10 +140,9 @@ jobs = ["sandbox", "dep:tokio-util", "dep:base64"]
 # `[sandbox] approve = "auto"`: a reviewer model decides each call that
 # waits, and asks the owner only when it is unsure (ADR 0037).
 auto-approve = ["sandbox"]
-# `[sandbox] backend = "host"`: `run_code` runs as a plain process of `lg`,
-# as its user, in a work folder that keeps its files, with the network and
-# no namespace. For a throwaway task container only (ADR
-# `code-runs-unasked-on-a-throwaway-box`). Needs `sandbox`.
+# `[sandbox] backend = "host"`: `run_code` runs on Linux and macOS as a plain
+# process of `lg`, as its user, in a work folder that keeps its files, with
+# the network and no namespace. Needs `sandbox`.
 host-code = ["sandbox", "tokio/process"]
 # Goals and ideas: the tools that file, research and propose them, the
 # Goals and Ideas tabs, and the heartbeat precheck that looks at them.

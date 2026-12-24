@@ -139,7 +139,7 @@ impl Inherited {
 /// task began. A process that left its group with `setsid` and is no child
 /// of `lg` any more lives on.
 pub fn kill_children(inherited: &Inherited) {
-    #[cfg(all(feature = "host-code", target_os = "linux"))]
+    #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
     crate::sandbox::host::close();
     let me = rustix::process::getpid();
     for (pid, group) in to_kill(Path::new("/proc"), me.as_raw_nonzero().get(), inherited) {

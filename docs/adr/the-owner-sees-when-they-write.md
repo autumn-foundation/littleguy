@@ -69,6 +69,13 @@ the owner, with the time it arrived, until the purge of its run (ADR
   empty transcript cannot tell one. A new install with a window longer
   than the kept days reads as partial too, and the text says turns "may
   be gone".
+- Only a window longer than the kept days asks whether an older op is
+  left. The default window of 28 days is shorter than the default 30, so
+  it walks the history once. An earlier read looked for the time of the
+  oldest op on every page, which took 45% of the VM steps of a rhythm.
+  The search now stops at the first op that is old enough.
+  `cargo xtask profile sql` measures it, and
+  `docs/sql-profiles/rhythm-reads/` keeps the counters.
 - Quiet hours are whole local hours. A run that ends at 06:59 reads as
   `07:00`.
 - The advice is a mirror, not a rule: a heartbeat that also runs goal

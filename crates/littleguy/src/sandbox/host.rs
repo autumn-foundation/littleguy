@@ -22,8 +22,8 @@
 //! all with [`close`] when its `--timeout` or a signal cuts the task: it
 //! ends the process at once, so no drop would kill them.
 //!
-//! Nothing here is a boundary. The code can read the environment of `lg`
-//! through `/proc` and reach its socket. Use it only on a throwaway box.
+//! The backend does not isolate code from the files or socket of `lg`.
+//! On Linux the code can read the environment of `lg` through `/proc`.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
@@ -491,10 +491,14 @@ impl Backend for HostBackend {
         true
     }
 
-    /// A spawn keeps the stack limit of `lg`, and the inherited variables
-    /// take their share.
+    /// The inherited variables take their share of the OS exec allowance.
     fn exec_capacity(&self) -> Option<u64> {
-        Some(autumn_harvest::sandbox::exec::spawn_exec_capacity().saturating_sub(self.env_bytes()))
+        #[cfg(target_os = "linux")]
+        let capacity = autumn_harvest::sandbox::exec::spawn_exec_capacity();
+        // Older macOS releases cap argv and env together at 256 KiB.
+        #[cfg(target_os = "macos")]
+        let capacity = 256_u64 * 1024;
+        Some(capacity.saturating_sub(self.env_bytes()))
     }
 
     /// The backend enforces only the wall clock, so each other limit holds

@@ -107,6 +107,7 @@ fn each_documented_table_parses_as_before() {
             "catalog": null,
             "integrations": [],
         }),
+        local(Value::Null, &[]),
         local(
             Value::Null,
             &[&json!(["littleguy-pr", "github-pat", null, null, [], null])],
@@ -324,6 +325,26 @@ fn lg_refuses_what_only_lg_checks_and_names_the_key() {
     assert!(kept.to_string().contains("san_mateo.integration.app_link"));
 }
 
+/// The switch of the grant that lg mints (issue 538).
+#[test]
+fn require_purpose_is_off_by_default_and_local_only() {
+    for (text, on) in [
+        ("[san_mateo]\n", false),
+        ("[san_mateo]\nrequire_purpose = false\n", false),
+        ("[san_mateo]\nrequire_purpose = true\n", true),
+    ] {
+        let config = Config::parse(&format!("owner = \"m\"\n{text}")).unwrap();
+        assert_eq!(config.san_mateo.unwrap().require_purpose, on, "{text}");
+    }
+    let text = refused("[san_mateo]\nrequire_purpose = \"yes\"\n");
+    assert!(text.contains("san_mateo.require_purpose"), "{text}");
+    let remote = error(&format!("{REMOTE}require_purpose = true\n"));
+    assert_eq!(remote, SanMateoError::RemotePurpose);
+    assert!(remote.to_string().contains("san_mateo.require_purpose"));
+    let off = format!("owner = \"m\"\n{REMOTE}require_purpose = false\n");
+    assert!(Config::parse(&off).is_ok());
+}
+
 /// lg refuses a key of the shared table that it does not use.
 #[test]
 fn a_key_that_lg_does_not_use_is_refused_by_name() {
@@ -439,6 +460,10 @@ fn the_schema_mirrors_the_shared_table() {
     for refused in ["environment", "trusted_issuer"] {
         assert!(table.remove(refused), "{refused}");
     }
+    assert!(
+        table.insert(String::from("require_purpose")),
+        "San Mateo has require_purpose now: take it from there"
+    );
     assert_eq!(schema_keys("RawSanMateo"), table);
 
     // The text of San Mateo names no alias, and `bearer_env` is one.
@@ -462,7 +487,13 @@ fn the_schema_mirrors_the_shared_table() {
 fn the_schema_keeps_each_field_that_zerg_reads() {
     assert_eq!(
         schema_keys("RawSanMateo"),
-        set(&["bind", "catalog", "integration", "remote"])
+        set(&[
+            "bind",
+            "catalog",
+            "integration",
+            "remote",
+            "require_purpose"
+        ])
     );
     assert_eq!(
         schema_keys("RawRemote"),

@@ -1235,7 +1235,8 @@ async fn a_lost_answer_through_the_relay_wakes_the_sprite_for_its_try() {
 #[test]
 fn the_process_backend_does_not_open_off_linux() {
     let settings = sandbox_config(None, 60).sandbox.unwrap();
-    let error = crate::sandbox::runtime(&settings, &[]).unwrap_err();
+    let error = crate::sandbox::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+        .unwrap_err();
     assert!(format!("{error:#}").contains("only on Linux"), "{error:#}");
 }
 
@@ -2280,9 +2281,74 @@ async fn with_approve_dangerous_code_with_the_network_never_waits() {
     assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_backend_runs_native_commands_until_outside_text_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let config = Config::parse(&format!(
+        "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n\
+         approve = \"untrusted\"\nwork_dir = {:?}",
+        work.path()
+    ))
+    .unwrap();
+    let runtime = crate::sandbox::runtime(
+        config.sandbox.as_ref().unwrap(),
+        &[],
+        &crate::sandbox::ToolchainWatch::default(),
+    )
+    .unwrap();
+    let extras = Extras {
+        sandbox: Some(runtime),
+        mcp: vec![Arc::new(Page::outside("page"))],
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
+    let ran = daemon
+        .handle_request(UID, request("host-1", "run uname -s"))
+        .await;
+    let system = if cfg!(target_os = "macos") {
+        "Darwin"
+    } else {
+        "Linux"
+    };
+    assert_eq!(reply_text(&ran), format!("ran: {system}"));
+    let page = daemon
+        .handle_request(UID, request("host-2", "use page"))
+        .await;
+    assert!(
+        matches!(page, Response::Reply { .. }),
+        "the page call gives a reply"
+    );
+    let waiting = daemon
+        .handle_request(UID, request("host-3", "run touch approved.txt"))
+        .await;
+    let Response::Waiting { approval, .. } = waiting else {
+        panic!("the command did not wait for approval");
+    };
+    let output = work.path().join("approved.txt");
+    assert!(!output.exists());
+    let approved = daemon
+        .handle_request(UID, Request::Approve { id: approval })
+        .await;
+    assert!(
+        matches!(approved, Response::Reply { .. }),
+        "the approved command gives a reply"
+    );
+    assert!(output.is_file());
+}
+
 /// `backend = "host"`: `run_code` runs in the work folder, its files stay,
 /// and with `approve = "dangerous"` nothing waits after outside text.
-#[cfg(all(feature = "host-code", target_os = "linux"))]
+#[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_host_backend_runs_code_in_its_work_dir_after_outside_text() {
     let dir = tempfile::tempdir().unwrap();

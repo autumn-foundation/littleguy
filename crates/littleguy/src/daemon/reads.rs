@@ -993,7 +993,9 @@ async fn spend(
     Ok(Response::Spend {
         since_ms,
         models,
-        partial: super::runs::lost(since_ms, asked_ms, keep_days, first_ms),
+        partial: super::runs::lost(since_ms, asked_ms, keep_days, || {
+            anyhow::Ok(first_ms.is_some_and(|first| first <= since_ms))
+        })?,
     })
 }
 

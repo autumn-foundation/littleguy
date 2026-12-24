@@ -662,8 +662,8 @@ pub fn harness(
                 .with_preapproved(holds.preapproved),
         );
     }
-    let mut outer =
-        crate::guard::ReadOnlyRuns::new(policy, holds.runs.held).noting(holds.runs.watched);
+    let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held)
+        .noting(holds.runs.watched, holds.runs.goals);
     if let Some(colleague) = refusing {
         outer = outer.refusing_after(colleague);
     }
@@ -2117,6 +2117,7 @@ impl Daemon {
     #[cfg(feature = "camel")]
     async fn camel(&mut self, apply: crate::camel::Apply) {
         let applied = apply.batch.apply(&mut self.rt);
+        let senders = crate::camel::taken(&applied, apply.senders);
         // The writes are durable now, so the camel task may ack them.
         let _ = apply.reply.send(applied);
         // Camel text comes from outside (ADR 0054). The drive below runs
@@ -2127,7 +2128,25 @@ impl Daemon {
             tracing::warn!(error = %format!("{error:#}"), "reading the marks failed");
         }
         self.kit.untrusted.see();
-        if let Err(error) = self.tick().await {
+        let id = self.routing.assistant().clone();
+        let before = match self.op_state(&id).await {
+            Ok(before) => before,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "reading the assistant failed");
+                None
+            }
+        };
+        // As in `attend`, no run takes a message that a paused assistant
+        // holds.
+        if before
+            .as_ref()
+            .is_none_or(|state| state.status == autumn_harvest_agent::AgentStatus::Open)
+        {
+            self.kit.presence.goals.expect_batch(senders);
+        }
+        let ticked = self.tick().await;
+        self.settle_goals(&id, before.as_ref()).await;
+        if let Err(error) = ticked {
             tracing::warn!(error = %format!("{error:#}"), "driving after a camel batch failed");
             return;
         }
@@ -2567,9 +2586,6 @@ impl Daemon {
         before: Option<&autumn_harvest_agent::AgentState>,
     ) -> crate::ticks::Attendance {
         use crate::ticks::Attendance;
-        if !self.kit.config.unattended_acts() {
-            return Attendance::None;
-        }
         let Some(state) = before else {
             return Attendance::First;
         };
@@ -2580,13 +2596,52 @@ impl Daemon {
         Attendance::Run(run_id(state, state.segments))
     }
 
-    /// Names the run of an op that the engine took.
-    fn attend(&self, attendance: crate::ticks::Attendance) {
+    /// Names the run of an op that the engine took, and gives it `ask` as
+    /// its goal (ADR `a-provider-call-says-why`). A paused assistant holds
+    /// the op and runs it later, in a run that nobody can know now. So
+    /// with `paused`, no run takes the goal.
+    fn attend(&self, attendance: crate::ticks::Attendance, ask: String, paused: bool) {
+        if paused {
+            self.kit.presence.goals.end();
+        } else {
+            let run = match &attendance {
+                crate::ticks::Attendance::First => None,
+                crate::ticks::Attendance::Run(run) => Some(run.clone()),
+            };
+            self.kit.presence.goals.expect(run, ask);
+        }
+        if !self.kit.config.unattended_acts() {
+            return;
+        }
         let attended = &self.kit.presence.attended;
         match attendance {
-            crate::ticks::Attendance::None => {}
             crate::ticks::Attendance::First => attended.first(true),
             crate::ticks::Attendance::Run(run) => attended.name(&run),
+        }
+    }
+
+    /// Settles the goals of the ops that this drive ran, on the assistant
+    /// `id` with the state `before` the drive (ADR
+    /// `a-provider-call-says-why`).
+    async fn settle_goals(
+        &mut self,
+        id: &AgentId,
+        before: Option<&autumn_harvest_agent::AgentState>,
+    ) {
+        let goals = Arc::clone(&self.kit.presence.goals);
+        match self.op_state(id).await {
+            Ok(Some(state)) => {
+                let ran = before
+                    .filter(|before| before.incarnation == state.incarnation)
+                    .map_or(0, |before| before.segments);
+                let ended = state.segments.saturating_sub(ran);
+                goals.settle(&state.incarnation, state.segments, ended);
+            }
+            Ok(None) => goals.end(),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "the run of an op is not known");
+                goals.end();
+            }
         }
     }
 
@@ -2787,12 +2842,15 @@ impl Daemon {
             None => self.live.expect_first(),
         }
         let attend = self.attendance(before.as_ref());
+        let paused = before
+            .as_ref()
+            .is_some_and(|state| state.status != autumn_harvest_agent::AgentStatus::Open);
         let sent = self.send_op(&id, inbound, held, before.as_ref());
         let run = match sent {
             Ok((mark, true)) => {
                 // Only an op that the engine took runs. A duplicate names no
                 // run, or the next tick would take its name.
-                self.attend(attend);
+                self.attend(attend, crate::purpose::ask_of(inbound), paused);
                 self.drive_op(&id).await.map(|run| (mark, Some(run)))
             }
             Ok((mark, false)) => Ok((mark, None)),
@@ -2800,6 +2858,7 @@ impl Daemon {
         };
         // The first mode ends with the op, also when the op failed.
         self.kit.presence.attended.first(false);
+        self.settle_goals(&id, before.as_ref()).await;
         let (mark, run) = run?;
         self.op_words = Some(inbound.text.clone());
         let Some(run) = run else {
@@ -3201,6 +3260,11 @@ impl Daemon {
                             .get_or_insert_with(|| Wake::idle(armed_kind))
                             .take_over(kind, at, now, state.ticks, self.kit.config.tools.plans);
                     }
+                    // The first drive runs it, so its goal is named here.
+                    if let Some(kind) = crate::wake::planned_kind(&state.heartbeat) {
+                        let at = state.next_heartbeat_ms;
+                        self.name_tick(at.unwrap_or_else(|| now.as_millisecond()), kind)?;
+                    }
                 }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
@@ -3494,6 +3558,39 @@ impl Daemon {
         self.apply_arm(&id, arm).await
     }
 
+    /// Gives the next tick its goal (ADR `a-provider-call-says-why`): the
+    /// name of its timer of `kind`, and the numbers of the booked wakes that
+    /// are due by its time `at_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    #[cfg_attr(
+        not(feature = "followups"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "only a booked wake reads the store"
+        )
+    )]
+    fn name_tick(&self, at_ms: i64, kind: crate::wake::Kind) -> Result<()> {
+        #[cfg(feature = "followups")]
+        let goal = match self.kit.stores.as_ref() {
+            Some(stores) if kind == crate::wake::Kind::Followup => {
+                let wakes = stores.pending_wakes()?;
+                let due = wakes.iter().filter(|wake| wake.at_ms <= at_ms);
+                crate::purpose::followup(&due.map(|wake| wake.id).collect::<Vec<_>>())
+            }
+            _ => String::from(kind.label()),
+        };
+        #[cfg(not(feature = "followups"))]
+        let goal = {
+            let _ = at_ms;
+            String::from(kind.label())
+        };
+        self.kit.presence.goals.set_tick(goal);
+        Ok(())
+    }
+
     /// Sends `arm` and makes sure that the engine holds what it sets. It
     /// returns the key that the engine holds, or `None` when the engine
     /// dropped the arm.
@@ -3511,6 +3608,9 @@ impl Daemon {
     /// Returns an error when the state does not read or the runtime does
     /// not take the op.
     async fn apply_arm(&mut self, id: &AgentId, arm: crate::wake::Arm) -> Result<Option<String>> {
+        if let Some((at, kind)) = self.wake.as_ref().and_then(Wake::armed_at) {
+            self.name_tick(at.as_millisecond(), kind)?;
+        }
         if sqlite::send(&mut self.rt, id, &arm.op, Some(&arm.key))?.signal_delivered {
             return Ok(Some(arm.key));
         }

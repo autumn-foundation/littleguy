@@ -6,7 +6,8 @@
 //! kernel decides from the scores alone, with no model:
 //!
 //! - `Unmeasured` when a case has fewer scores than the trials asked, or
-//!   the trials asked are under [`MIN_TRIALS`].
+//!   the trials asked are under [`MIN_TRIALS`]. Also when no case tells the
+//!   arms apart: each one scores the same in every trial of both arms.
 //! - `Gain` when the mean of the `with` trials is at least the mean of the
 //!   `without` trials, and in each case no `with` trial falls more than the
 //!   margin below the `without` mean of that case.
@@ -17,7 +18,7 @@
 //!
 //! `formal/verus/src/skill_gate.rs` proves that a score never passes
 //! [`FULL`], that the sums and the comparisons are the plain reading, and
-//! that a `Gain` always means that both rules hold. Each body between the
+//! that a `Gain` always means that a case tells and both rules hold. Each body between the
 //! mirror markers matches the proof. `verus_mirror` fails when they drift.
 
 use serde::{Deserialize, Serialize};
@@ -42,7 +43,7 @@ pub const MAX_CHECKS: usize = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    /// Too few trials to say anything.
+    /// Too few trials, or no case that tells the arms apart.
     Unmeasured,
     /// The skill did not beat the agent without it.
     NoGain,
@@ -130,11 +131,36 @@ pub fn case_holds(with: &[u32], i: usize, margin: u32, without_sum: u64, without
     // mirror-end case_holds
 }
 
-/// The verdict from its three facts.
+/// Whether each of `scores` from `i` to the end is `value`.
 #[must_use]
-pub const fn verdict(measured: bool, mean_ok: bool, cases_ok: bool) -> Verdict {
+pub fn all_same(scores: &[u32], i: usize, value: u32) -> bool {
+    // mirror-begin all_same
+    i >= scores.len() || (scores[i] == value && all_same(scores, i + 1, value))
+    // mirror-end all_same
+}
+
+/// Whether a case can tell the arms apart: two of its trials score
+/// differently. A case that scores the same in every trial of both arms
+/// adds the same to both means, so its tie says nothing of the skill.
+#[must_use]
+#[expect(clippy::len_zero, reason = "Verus reads only `len`")]
+pub fn tells_apart(with: &[u32], without: &[u32]) -> bool {
+    // mirror-begin tells_apart
+    with.len() > 0
+        && without.len() > 0
+        && !(all_same(with, 0, with[0]) && all_same(without, 0, with[0]))
+    // mirror-end tells_apart
+}
+
+/// The verdict from its four facts.
+#[must_use]
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "each fact is one input of the proof"
+)]
+pub const fn verdict(measured: bool, telling: bool, mean_ok: bool, cases_ok: bool) -> Verdict {
     // mirror-begin verdict
-    if !measured {
+    if !measured || !telling {
         Verdict::Unmeasured
     } else if mean_ok && cases_ok {
         Verdict::Gain
@@ -178,12 +204,32 @@ fn mean(sum: u64, n: u64) -> Option<u32> {
 /// hard case never hides a fall in an easy one.
 #[must_use]
 pub fn judge(cases: &[CaseScores], trials: u32, margin: u32) -> Judgement {
+    judge_with_floors(cases, &[], trials, margin)
+}
+
+/// The judgement of `cases` as [`judge`] gives it, where `floors` says
+/// which cases have a floor from an earlier run, by index.
+///
+/// The cases of a merge come with the kept mean of their source. A trial
+/// under that mean fails the merge, so a constant case with a floor is
+/// still a measurement. A case past the end of `floors` has none.
+#[must_use]
+pub fn judge_with_floors(
+    cases: &[CaseScores],
+    floors: &[bool],
+    trials: u32,
+    margin: u32,
+) -> Judgement {
     let want = usize::try_from(trials).unwrap_or(usize::MAX);
     let measured = trials >= MIN_TRIALS
         && !cases.is_empty()
         && cases
             .iter()
             .all(|case| case.with.len() >= want && case.without.len() >= want);
+    let telling = cases
+        .iter()
+        .zip(floors.iter().chain(std::iter::repeat(&false)))
+        .any(|(case, &floor)| floor || tells_apart(&case.with, &case.without));
     let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let (mut with_sum, mut with_n, mut without_sum, mut without_n) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut cases_ok = true;
@@ -198,7 +244,7 @@ pub fn judge(cases: &[CaseScores], trials: u32, margin: u32) -> Judgement {
     }
     let mean_ok = mean_at_least(with_sum, with_n, without_sum, without_n);
     Judgement {
-        verdict: verdict(measured, mean_ok, cases_ok),
+        verdict: verdict(measured, telling, mean_ok, cases_ok),
         with_mean: mean(with_sum, with_n),
         without_mean: mean(without_sum, without_n),
     }
@@ -362,10 +408,57 @@ mod tests {
         assert_eq!(judged.without_mean, Some(200));
     }
 
+    /// A tie of a case whose trials vary is a measurement: the skill does
+    /// no harm where harm could show.
     #[test]
     fn a_tie_gains() {
-        let judged = judge(&[case(&[1000; 5], &[1000; 5])], 5, 0);
+        let mixed = [1000, 500, 1000, 500, 1000];
+        let judged = judge(&[case(&mixed, &mixed)], 5, 500);
         assert_eq!(judged.verdict, Verdict::Gain);
+    }
+
+    /// Issue #510: a case that scores the same in every trial of both arms
+    /// says nothing about the skill, at full credit or at any other score.
+    #[test]
+    fn a_run_of_constant_cases_is_unmeasured() {
+        for score in [FULL, 500, 0] {
+            let judged = judge(&[case(&[score; 5], &[score; 5])], 5, 0);
+            assert_eq!(judged.verdict, Verdict::Unmeasured, "{score}");
+            assert_eq!(judged.with_mean, Some(score), "the means still show");
+        }
+        // Each case is constant, at its own score.
+        let judged = judge(
+            &[case(&[1000; 5], &[1000; 5]), case(&[500; 5], &[500; 5])],
+            5,
+            200,
+        );
+        assert_eq!(judged.verdict, Verdict::Unmeasured);
+    }
+
+    /// A constant case beside a case that tells the arms apart leaves the
+    /// verdict to that case.
+    #[test]
+    fn a_constant_case_leaves_the_verdict_to_the_others() {
+        let easy = case(&[1000; 5], &[1000; 5]);
+        let better = case(&[1000; 5], &[0; 5]);
+        let worse = case(&[0; 5], &[1000; 5]);
+        assert_eq!(
+            judge(&[easy.clone(), better], 5, 200).verdict,
+            Verdict::Gain
+        );
+        assert_eq!(judge(&[easy, worse], 5, 200).verdict, Verdict::NoGain);
+    }
+
+    /// A constant case with a floor from an earlier run could have failed
+    /// it, so a merge that holds its sources still gains.
+    #[test]
+    fn a_constant_case_with_a_floor_is_measured() {
+        let cases = [case(&[1000; 5], &[1000; 5]), case(&[1000; 5], &[1000; 5])];
+        let verdict = |floors: &[bool]| judge_with_floors(&cases, floors, 5, 200).verdict;
+        assert_eq!(verdict(&[true, false]), Verdict::Gain);
+        assert_eq!(verdict(&[true]), Verdict::Gain);
+        assert_eq!(verdict(&[false, false]), Verdict::Unmeasured);
+        assert_eq!(verdict(&[]), Verdict::Unmeasured);
     }
 
     #[test]
@@ -693,8 +786,32 @@ mod tests {
                 let floor = mean(&c.without) - f64::from(margin);
                 c.with.iter().all(|&s| f64::from(s) >= floor - 1e-9)
             });
-            prop_assert_eq!(judged.verdict == Verdict::Gain, mean_ok && floor_ok);
-            prop_assert_ne!(judged.verdict, Verdict::Unmeasured);
+            let telling = cases.iter().any(|c| {
+                c.with.iter().chain(&c.without).any(|s| *s != c.with[0])
+            });
+            prop_assert_eq!(judged.verdict == Verdict::Gain, telling && mean_ok && floor_ok);
+            prop_assert_eq!(judged.verdict == Verdict::Unmeasured, !telling);
+        }
+
+        /// Leaving out the constant cases never changes the verdict, since
+        /// each arm runs a case the same number of times.
+        #[test]
+        fn a_constant_case_adds_nothing(
+            cases in prop::collection::vec(
+                (prop::collection::vec(0_u32..=2, 5), prop::collection::vec(0_u32..=2, 5)),
+                1..4,
+            ),
+            constants in prop::collection::vec(0_u32..=2, 0..3),
+            margin in 0_u32..=FULL,
+        ) {
+            let half = |scores: Vec<u32>| scores.into_iter().map(|s| s * 500).collect();
+            let mut cases: Vec<CaseScores> = cases
+                .into_iter()
+                .map(|(with, without)| CaseScores { with: half(with), without: half(without) })
+                .collect();
+            let alone = judge(&cases, 5, margin).verdict;
+            cases.extend(constants.into_iter().map(|s| case(&[s * 500; 5], &[s * 500; 5])));
+            prop_assert_eq!(judge(&cases, 5, margin).verdict, alone);
         }
     }
 }

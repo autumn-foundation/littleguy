@@ -1050,3 +1050,40 @@ mod with_a_silent_collector {
         Ok(())
     }
 }
+
+/// Issue 507: `lg run` on a database whose memory moves from `memory.db`
+/// fills the vectors and links the entities, so a search finds it.
+#[cfg(feature = "entity-graph")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_that_moves_under_lg_run_is_searchable() -> TestResult {
+    use autumn_harvest_agent::memory::{EditKey, MemoryOp, MemoryScope, MemoryStore};
+    use littleguy_stores::aletheia::AletheiaStores;
+    let place = Place::new()?;
+    let db = place.path("work/lg.db");
+    {
+        let old = littleguy_stores::SqliteStores::open(place.path("work/memory.db"))?;
+        let op = MemoryOp::Add {
+            block: String::from("memory"),
+            text: String::from("bob | knows | carol"),
+        };
+        let scope = MemoryScope::new("agent:assistant/tester");
+        old.apply(&scope, op, &EditKey::new("k1")).await?;
+    }
+    let output = place.lg().arg("--db").arg(&db).arg("hello").output()?;
+    assert!(output.status.success(), "{output:?}");
+    let embedder = std::sync::Arc::new(littleguy_core::embed::HashingEmbedder::default());
+    let stores = AletheiaStores::open(place.path("work/memory.aletheia"), embedder, 0).await?;
+    // Nothing waits: the task did both passes.
+    assert_eq!(stores.link_entities().await?, 0);
+    let settings = littleguy_stores::aletheia::reembed::Settings::default();
+    assert_eq!(stores.fill(&settings).await?, 0);
+    assert!(
+        stores
+            .health()
+            .await?
+            .labels
+            .iter()
+            .any(|label| label.label == "Entity")
+    );
+    Ok(())
+}

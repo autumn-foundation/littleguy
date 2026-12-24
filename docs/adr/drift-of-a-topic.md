@@ -50,6 +50,11 @@ default), a jump `threshold` from 0.01 to 1 (0.1 by default) and a
   same way as the topic, the nearest `pool` first. Only those copy their
   vector. It then sorts them by id, so the mean sums in one order on
   each call.
+- A fact with the outside tag counts as `outside` and stays out, as in
+  `related` (amended 2026-12-24, issue #507). A page that the assistant
+  read could otherwise plant a jump, and the view would report it as a
+  change of its own mind. The count shows that such facts exist, and
+  `thread` and `typical` still list them, each with `"outside": true`.
 - A fact with no add time came from `memory.db`. It counts as `undated`
   and stays out. A fact with no vector of the right size waits for the
   fill. It counts as `waiting` and stays out.

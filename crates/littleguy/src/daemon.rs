@@ -2469,6 +2469,11 @@ impl Daemon {
         let started = (self.clock)();
         // A new profile reaches the run before this message.
         self.reload_profile().await?;
+        // `discover_skills` reads the skills folder, and `load_skill` reads
+        // the overlay. So the overlay takes a change of the folder before
+        // the op, or the op can find a skill that it cannot load.
+        #[cfg(feature = "skills")]
+        self.sync_skills().await;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
@@ -12107,6 +12112,17 @@ mod tests {
             )
             .await;
         assert_eq!(reply_text(&loaded), "got: Do it well.");
+
+        // Issue #274: a message reads the folder first, so a skill that
+        // `discover_skills` shows loads with no tick between.
+        write("plan-a-trip", "Plan a trip by train.");
+        let at_once = daemon
+            .handle_request(
+                UID,
+                request("s-5", "use load_skill {\"name\": \"plan-a-trip\"}"),
+            )
+            .await;
+        assert_eq!(reply_text(&at_once), "got: Do it well.");
     }
 
     /// The gate names the skill that fits the message under the clock line,

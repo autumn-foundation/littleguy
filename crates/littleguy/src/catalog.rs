@@ -174,6 +174,27 @@ impl Catalog {
         }
     }
 
+    /// The answer for `name` when it is no catalog tool but can be in the
+    /// tool list of the model: a kept tool, a meta tool or an engine tool.
+    /// The engine adds its own tools to a run after the daemon builds the
+    /// catalog. So the catalog cannot know whether this run has one. `None`
+    /// means that no such tool exists.
+    fn by_own_name(&self, name: &str) -> Option<String> {
+        if self.kept.contains(name) {
+            Some(format!(
+                "{} is in your tool list. Call it by its own name.",
+                self.quoted(name)
+            ))
+        } else if kernel::is_meta(name) || crate::guard::ENGINE_TOOLS.contains(&name) {
+            Some(format!(
+                "`{name}` is not a catalog tool. If it is in your tool list, call it by its \
+                 own name."
+            ))
+        } else {
+            None
+        }
+    }
+
     /// The entries that match `query` by the words or by the meaning, best
     /// first, as [`kernel::fuse`] ranks them. With no meaning search, or
     /// when it fails, the words rank alone.
@@ -229,12 +250,12 @@ pub fn unmatched<'a>(tools: &[Arc<dyn Tool>], keep: &'a [String]) -> Vec<&'a str
 }
 
 /// The first sentence of `description`, at most [`MAX_SUMMARY_CHARS`]
-/// characters.
+/// characters. A longer sentence ends after a whole word, with `…`.
 #[must_use]
 pub fn summary(description: &str) -> String {
     let line = description.lines().next().unwrap_or_default().trim();
     let sentence = line.find(". ").map_or(line, |end| &line[..=end]);
-    sentence.chars().take(MAX_SUMMARY_CHARS).collect()
+    littleguy_core::word_cut::cut(sentence, MAX_SUMMARY_CHARS)
 }
 
 /// A tool error with `message`.
@@ -356,11 +377,8 @@ impl Describe {
     fn run(&self, input: &Value) -> Result<Value, AgentError> {
         let name = littleguy_core::tool_args::text(input, "name").map_err(refuse)?;
         let Some(entry) = self.catalog.get(name) else {
-            if self.catalog.kept.contains(name) {
-                return Err(refuse(format!(
-                    "{} is in your tool list. Call it by its own name.",
-                    self.catalog.quoted(name)
-                )));
+            if let Some(why) = self.catalog.by_own_name(name) {
+                return Err(refuse(why));
             }
             return Err(refuse(format!(
                 "{} is not in the catalog. Call {DISCOVER_TOOLS} to find a tool.",
@@ -437,20 +455,14 @@ impl Execute {
         let Some(name) = input.get("name").and_then(Value::as_str) else {
             return refuse("`name` must be text: the name of a catalog tool");
         };
-        if kernel::is_meta(name) {
-            return refuse(format!("call `{name}` by its own name"));
-        }
-        if self.catalog.kept.contains(name) {
-            return refuse(format!(
-                "{} is in your tool list. Call it by its own name.",
-                self.catalog.quoted(name)
-            ));
-        }
         if !self.catalog.contains(name) {
-            return refuse(format!(
-                "the catalog has no tool {}. Call {DISCOVER_TOOLS} to find a tool.",
-                self.catalog.quoted(name)
-            ));
+            // The model gives the name, so the message does not repeat an
+            // unknown one.
+            return refuse(self.catalog.by_own_name(name).unwrap_or_else(|| {
+                format!(
+                    "the catalog has no tool of that name. Call {DISCOVER_TOOLS} to find a tool."
+                )
+            }));
         }
         if !matches!(input.get("arguments"), Some(Value::Object(_))) {
             return refuse("`arguments` must be a JSON object. Give {} for no arguments.");

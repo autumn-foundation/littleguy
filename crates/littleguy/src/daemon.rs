@@ -1000,6 +1000,59 @@ fn keep_research(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMess
     }
 }
 
+/// The part of an answer that an op wrote before a bound ended it, for
+/// `lg run` (issue #577). `before` and `after` are the states of the
+/// assistant around one message.
+///
+/// The engine gives such an op no answer when its last turn asks for a
+/// tool. So the part is the last text that the model wrote beside a tool
+/// round that ran. The turn that met the bound is not in the transcript:
+/// its text can claim work that never ran.
+///
+/// It is `None` unless that one op ran and did not fail. A failed op keeps
+/// the stop and the transcript of the op before it. After an interrupt or a
+/// full transcript, the last round is only in part done, so its text is no
+/// part of an answer either.
+pub fn part_of_answer(
+    before: Option<&autumn_harvest_agent::AgentState>,
+    after: &autumn_harvest_agent::AgentState,
+) -> Option<Response> {
+    use autumn_harvest_agent::{AgentStop, ChatRole};
+    let stop = after.last_stop.filter(|stop| {
+        matches!(
+            stop,
+            AgentStop::StepsExhausted
+                | AgentStop::TokensExhausted
+                | AgentStop::BudgetExceeded
+                | AgentStop::OutputCapped
+                | AgentStop::ReplyTooLarge
+                | AgentStop::LoopDetected
+        )
+    })?;
+    let ran_alone = before.map_or_else(
+        || after.segments == 1 && after.failures == 0,
+        |before| {
+            before.incarnation == after.incarnation
+                && after.segments == before.segments + 1
+                && after.failures == before.failures
+        },
+    );
+    if !ran_alone {
+        return None;
+    }
+    let start = after
+        .transcript
+        .iter()
+        .rposition(|message| message.role == ChatRole::User)?;
+    let text = after.transcript[start + 1..]
+        .iter()
+        .rev()
+        .filter(|message| message.role == ChatRole::Assistant)
+        .map(message_text)
+        .find(|text| !text.is_empty())?;
+    Some(answer_of(Some(stop), &text))
+}
+
 /// The answer to the person who asked `asked`, from the transcript: the
 /// last text of the assistant after the newest message with that text, and
 /// before the next message of anyone. A tick prompt is such a message, so a
@@ -8968,6 +9021,76 @@ mod tests {
         };
         assert!(text.starts_with("Half done."));
         assert!(text.contains("I stopped early"));
+    }
+
+    /// The state after `segments` ops, the last one ended by `stop`. Its
+    /// transcript has an older op, then one that wrote `texts`.
+    fn stopped(
+        stop: autumn_harvest_agent::AgentStop,
+        segments: u64,
+        texts: &[&str],
+    ) -> autumn_harvest_agent::AgentState {
+        use autumn_harvest_agent::{ChatMessage, ChatRole};
+        let mut state = autumn_harvest_agent::AgentState::default();
+        state.last_stop = Some(stop);
+        state.segments = segments;
+        state.transcript = vec![
+            ChatMessage::text(ChatRole::User, "old"),
+            ChatMessage::text(ChatRole::Assistant, "Old text."),
+            ChatMessage::text(ChatRole::User, "go"),
+        ];
+        state.transcript.extend(
+            texts
+                .iter()
+                .map(|text| ChatMessage::text(ChatRole::Assistant, *text)),
+        );
+        state
+    }
+
+    #[test]
+    fn the_part_of_an_answer_is_the_last_text_of_a_bounded_op() {
+        use autumn_harvest_agent::AgentStop;
+        let after = stopped(AgentStop::StepsExhausted, 1, &["One.", "Two.", ""]);
+        let Some(Response::Reply { text, .. }) = part_of_answer(None, &after) else {
+            panic!("the op wrote text");
+        };
+        assert!(text.starts_with("Two."), "{text}");
+        assert!(text.contains("I stopped early"), "{text}");
+        // An op with no text of its own never takes the text of the op
+        // before it.
+        let silent = stopped(AgentStop::StepsExhausted, 1, &[""]);
+        assert_eq!(part_of_answer(None, &silent), None);
+    }
+
+    #[test]
+    fn a_half_done_round_and_an_answer_leave_no_part() {
+        use autumn_harvest_agent::AgentStop;
+        for stop in [
+            AgentStop::Completed,
+            AgentStop::Interrupted,
+            AgentStop::TranscriptFull,
+        ] {
+            assert_eq!(part_of_answer(None, &stopped(stop, 1, &["One."])), None);
+        }
+    }
+
+    #[test]
+    fn the_part_of_an_answer_needs_one_op_that_did_not_fail() {
+        use autumn_harvest_agent::AgentStop;
+        let before = stopped(AgentStop::Completed, 1, &[]);
+        let mut after = stopped(AgentStop::StepsExhausted, 2, &["One."]);
+        assert!(part_of_answer(Some(&before), &after).is_some());
+        // The first op of a new database is op 1, so another op ran too.
+        assert_eq!(part_of_answer(None, &after), None);
+        // A failed op leaves the stop and the text of the op before it.
+        after.failures = 1;
+        assert_eq!(part_of_answer(Some(&before), &after), None);
+        after.failures = 0;
+        // No op ran, or a tick ran beside the op.
+        for segments in [1, 3] {
+            after.segments = segments;
+            assert_eq!(part_of_answer(Some(&before), &after), None);
+        }
     }
 
     /// A model that asks for another tool call each time, so an op runs out

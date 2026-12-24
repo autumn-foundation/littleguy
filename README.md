@@ -1355,7 +1355,8 @@ the op, as the first tick of
   and the time.
 - **Exit status.** `0` when the op completed with an answer. `1` when it
   did not: no answer, an error of the model, an early stop such as
-  `--max-steps` (the part of the answer still goes to stdout), a call that
+  `--max-steps` (the part of the answer still goes to stdout: the last
+  text that the model wrote beside a tool round that ran, if any), a call that
   waits for an approval (`lg run` cannot approve one), `--timeout`, or an
   answer that cannot be written to stdout. `2` when the task could not
   start, such as a bad config, a missing key or a database that another

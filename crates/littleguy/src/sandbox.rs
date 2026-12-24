@@ -220,6 +220,7 @@ pub fn runtime(
     secrets: &[String],
     toolchains: &ToolchainWatch,
 ) -> Result<Arc<SandboxRuntime>> {
+    toolchains.warn_of_other_pins(config);
     let config = &toolchains.apply(config);
     if config.approve == SandboxApprove::Dangerous {
         tracing::warn!(

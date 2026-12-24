@@ -161,6 +161,15 @@ pub enum Request {
         /// The line, with its slash.
         line: String,
     },
+    /// Whether the conversation that goes on holds a message of a thread
+    /// of an editor. The bridge asks it to reopen a thread whose id names
+    /// no conversation, or an older one (ADR
+    /// `an-editor-thread-outlives-a-restart`). It changes nothing. Only the
+    /// owner may.
+    EditorThread {
+        /// The session id of the thread.
+        session: String,
+    },
     /// A message for the assistant from a colleague: an agent that is not
     /// the owner, such as the agent that raised this one on zerg. The
     /// daemon frames the text with the name of the colleague. While it is
@@ -394,7 +403,9 @@ pub enum Request {
     /// The entries that a newer fact ended in the last 30 days, newest
     /// first (ADR `a-fact-ends-what-it-makes-false`). Only the owner may.
     MemoryEnded,
-    /// Write the ended entry `id` into its block again. Only the owner may.
+    /// Write the ended entry `id` into its block again, with its old date.
+    /// A newer fact with the same subject and relation ends, and the answer
+    /// lists it. Only the owner may.
     MemoryRestore {
         /// The end, from `memory_ended`.
         id: i64,
@@ -1962,6 +1973,21 @@ pub struct RecallHit {
     /// `memory.db` wrote it, so it was added at or before `at`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub undated: bool,
+    /// The verbatim quote of a finding (ADR `a-finding-quotes-its-source`).
+    /// It can differ from the quote in `text`: the support pass keeps a
+    /// better one here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// How well the quote backs a finding: `full`, `partial`, `none`,
+    /// `contradicted` or `unchecked`. `None` before the support pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<String>,
+    /// What the quote leaves out, for a `partial` grade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<String>,
+    /// Whether another finding of the same sweep contradicts it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disputed: bool,
     /// How the entity graph reached the hit. `None` for a hit of the
     /// vectors (ADR `memory-is-an-entity-graph`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2112,7 +2138,27 @@ pub struct ConnectionEntry {
     pub refresh_exhausted: bool,
 }
 
-/// One call that waits for an approval.
+/// The connected account that a call waits for (ADR
+/// `a-call-waits-for-a-connect`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectNeed {
+    /// The integration key. A wait can name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<String>,
+}
+
+impl ConnectNeed {
+    /// The command that connects the account.
+    #[must_use]
+    pub fn command(&self) -> String {
+        format!(
+            "lg connect {}",
+            self.integration.as_deref().unwrap_or("<integration>")
+        )
+    }
+}
+
+/// One call that waits for an approval or for a connect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalEntry {
     /// The request number.
@@ -2121,6 +2167,10 @@ pub struct ApprovalEntry {
     pub tool: String,
     /// What the call does, as the approver sees it.
     pub text: String,
+    /// The account that the call needs, when it waits for a connect
+    /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<ConnectNeed>,
 }
 
 /// One allowed sender.
@@ -2159,6 +2209,10 @@ pub enum Piece {
 /// The folder that an editor lends to an op (ADR
 /// `the-assistant-in-an-editor`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each one is its own capability of the editor, as the wire names it"
+)]
 pub struct EditorFolder {
     /// The folder of the session, as the editor names it.
     pub cwd: String,
@@ -2171,6 +2225,10 @@ pub struct EditorFolder {
     /// Whether the editor runs commands in its terminals.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub terminal: bool,
+    /// Whether the bridge takes an [`EditorOp::Cancel`]. An older bridge
+    /// does not read one, so it gets none (issue 322).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cancels: bool,
 }
 
 /// The `read` of an [`EditorFolder`] that does not say.
@@ -2219,6 +2277,9 @@ pub enum EditorOp {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
     },
+    /// Stop the editor call with the id of this one, because the assistant
+    /// no longer waits for it (issue 322). It gets no answer.
+    Cancel,
 }
 
 /// One file that an editor call writes.
@@ -2418,15 +2479,23 @@ pub enum Response {
         /// Whether the connection existed.
         removed: bool,
     },
-    /// The op waits until a person approves a call.
+    /// The op waits until a person approves a call or connects an account.
     Waiting {
         /// The request number.
         approval: i64,
+        /// The account that the call needs, when it waits for a connect
+        /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connect: Option<ConnectNeed>,
     },
-    /// A call waits for an approval, so the daemon took no new message.
+    /// A call waits for a person, so the daemon took no new message.
     Busy {
         /// The request number of the call that waits.
         approval: i64,
+        /// The account that the call needs, when it waits for a connect
+        /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        connect: Option<ConnectNeed>,
     },
     /// The calls that wait for an approval.
     Approvals {
@@ -2548,6 +2617,9 @@ pub enum Response {
         applied: Vec<String>,
         /// The sections that changed and apply at the next start.
         restart: Vec<String>,
+        /// What to write for each retired key that the file still sets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
     },
     /// The past conversations, newest first.
     Conversations {
@@ -2558,6 +2630,11 @@ pub enum Response {
         /// Whether the oldest one began before the runs that stay, so its
         /// first turns are gone.
         partial: bool,
+        /// The owner whose conversations these are. The default owner is
+        /// `$USER`, so a start under another user reads another history
+        /// (issue #424). `None` from a daemon that is older than the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
     },
     /// One past conversation, oldest first.
     Conversation {
@@ -2636,7 +2713,8 @@ pub enum Response {
         now_ms: i64,
         /// The days of the window.
         days: u32,
-        /// Whether a purge took turns of the window.
+        /// Whether a purge took turns of the window, or the tick log
+        /// trimmed briefs of it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         partial: bool,
         /// The brief, when `lg.toml` has one.
@@ -2668,6 +2746,12 @@ pub enum Response {
     },
     /// The editor call took the answer.
     Answered,
+    /// The answer to an [`Request::EditorThread`].
+    EditorThread {
+        /// Whether the conversation that goes on holds a message of the
+        /// thread.
+        joined: bool,
+    },
     /// The answer to an [`Request::EditorStop`].
     Stopped {
         /// Whether the op of the message ran and now stops.
@@ -2720,6 +2804,10 @@ pub enum Response {
         since_ms: i64,
         /// One row for each model that the window called.
         models: Vec<ModelSpend>,
+        /// Whether the window starts before the calls that the ledger
+        /// keeps, so older calls may be gone.
+        #[serde(default)]
+        partial: bool,
     },
     /// What wakes the assistant in a window, the soonest first.
     Ahead {
@@ -2737,6 +2825,14 @@ pub enum Response {
         heartbeat: Option<AheadBeat>,
         /// Each wake in the window.
         entries: Vec<littleguy_core::ahead::Entry>,
+        /// The booked wakes of the window that the assistant cancelled, and
+        /// with goals and ideas off, the pending ones. They wake nothing. A calendar that holds one drops it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cancelled: Vec<littleguy_core::ahead::Entry>,
+        /// The id of the calendar of this daemon. It keeps the events of
+        /// two daemons apart. `None` for a daemon with no store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calendar: Option<String>,
     },
     /// What the assistant did on its own in a window, from the tick log.
     Lately {
@@ -2848,7 +2944,9 @@ pub enum Response {
         /// Why the last sync of the skills folder did not reach the
         /// assistant, or `None` when it did. The assistant then runs on an
         /// older skill set, so the owner must see it, not only the log
-        /// (autumn-harvest issue #3163). An older daemon sends none.
+        /// (autumn-harvest issue #3163). It also says when no `[refine]`
+        /// section is there, so no kept skill loads and only the metaskill
+        /// works (issue #383). An older daemon sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sync_failure: Option<String>,
     },
@@ -2953,11 +3051,17 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: false,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: None,
         };
         let dated = serde_json::to_value(&hit).unwrap();
         assert!(dated.get("undated").is_none(), "{dated}");
-        assert!(dated.get("via").is_none(), "{dated}");
+        for absent in ["via", "quote", "support", "missing", "disputed"] {
+            assert!(dated.get(absent).is_none(), "{absent}: {dated}");
+        }
         let older: RecallHit = serde_json::from_value(dated).unwrap();
         assert_eq!(older, hit);
         let moved = RecallHit {
@@ -3748,9 +3852,20 @@ mod tests {
                 cost_usd_micros: 40,
                 unpriced_calls: 0,
             }],
+            partial: true,
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
+        // An answer of an older daemon names no `partial`.
+        assert_eq!(
+            serde_json::from_str::<Response>(r#"{"kind":"spend","since_ms":1,"models":[]}"#)
+                .unwrap(),
+            Response::Spend {
+                since_ms: 1,
+                models: Vec::new(),
+                partial: false,
+            }
+        );
     }
 
     #[test]
@@ -3776,9 +3891,19 @@ mod tests {
                 at_ms: 2_000,
                 reason: littleguy_core::ahead::Reason::Heartbeat,
                 id: None,
+                slot: None,
                 about: String::new(),
                 spends: Some(false),
             }],
+            cancelled: vec![littleguy_core::ahead::Entry {
+                at_ms: 3_000,
+                reason: littleguy_core::ahead::Reason::Booked,
+                id: Some(4),
+                slot: None,
+                about: String::from("the deploy"),
+                spends: None,
+            }],
+            calendar: Some(String::from("c0ffee")),
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
@@ -3944,12 +4069,14 @@ mod tests {
             wait: littleguy_core::brief_wait::tally(&[littleguy_core::brief_wait::Day {
                 date: String::from("2026-12-14"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             }]),
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("partial"), "a whole window leaves it out");
         assert!(!line.contains("\"brief\":{"), "no brief leaves it out");
+        assert!(!line.contains("moved"), "a brief on its slot leaves it out");
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

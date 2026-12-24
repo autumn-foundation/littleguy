@@ -57,6 +57,10 @@ SQLite runtime and its own tools, so it uses the engine wait directly.
   second, so the call goes on a second after the connect. "Connected"
   and `lg approve` answer `Connected` at once. A false answer costs one more
   ask, never a call without a credential, because the tool checks again.
+- **Each answer names the connect.** `Waiting`, `Busy` and each listed
+  request carry the integration that the call needs. So `lg chat`, the web
+  chat and an editor name `lg connect`, and none of them offers `lg
+  approve` as the way on (issue #501).
 - **"Skip" and `lg deny` decline.** The model reads the reason.
 - **The wait has the approval timeout.** `[approvals] timeout_secs`
   bounds a connect wait too. At the end, the model reads that the owner

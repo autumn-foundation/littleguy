@@ -75,5 +75,11 @@ agent, and a Sprite with no Rust still serves.
   start (issue #268). The reload compares only the sysroot. It runs
   `rustc --print sysroot` once for each named toolchain, with a 5 s
   limit. A `rustc` that does not answer in time counts as gone.
+- The probe runs from `/`, so a `rust-toolchain.toml` of a project does not
+  pick the toolchain. At start, `lg serve` reads the toolchain file of each
+  `read_only` project, and logs a warning when it names another toolchain
+  than the sandbox has (issue #269). It never runs `rustc` in the project:
+  a toolchain file can name a `path`, so that probe could run a program of
+  the project outside the sandbox.
 - A new toolchain name is a new arm of `Toolchain` and of the finder in
   `crates/littleguy/src/sandbox/toolchain.rs`.

@@ -763,6 +763,12 @@ of a waiting draft revises it, and a name close to another one, such as
 `read-a-web-page` next to `read-a-page`, is refused unless littleguy says
 that the two differ. Skills reach the
 assistant through the refine overlay, so they need a `[refine]` section.
+Without one, no skill loads and littleguy drafts none, and the log of
+`lg serve` says so when the folder holds a skill.
+With `[skills] mode = "metaskill"`, task skills need no `[refine]` section:
+each one goes into its own turn. `lg skills metaskill` and the Skills tab
+then show the metaskill, its edits and its task skills, and the listing
+says that no kept skill loads.
 [ADR 0024](docs/adr/0024-skills.md) explains the design. Skills come with
 the `skills` feature, which is on by default and needs `refine`.
 
@@ -821,9 +827,9 @@ tick cannot act outside or write anything that people see, save a tool
 that you name in `[permissions] tools`. A coordinator can then ask its
 children how the work goes on each heartbeat, and a heartbeat can post to
 the board. A mail or another send still waits for you. There is no cap
-unless you set one in `[permissions.caps]`. The old keys
-`[tools] tick_writes`, `[tools.tick_calls]` and a project's `ticks` still
-load, with a note at start. When it has news, the answer waits in the web chat, labelled
+unless you set one in `[permissions.caps]`.
+The old keys `[tools] tick_writes`, `[tools.tick_calls]` and a project's
+`ticks` still load, with a note at start. When it has news, the answer waits in the web chat, labelled
 "littleguy, on its own". Each page then shows a badge on **Chat**, and
 the tab title gets a `(n)` prefix
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)). The heartbeat and the morning brief share the
@@ -1150,6 +1156,12 @@ sandbox at the next start. A reload keeps the toolchain of the start,
 and names `sandbox.toolchains` as a part that waits.
 [ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
 
+The sandbox gets the `rustup default` of the host, not the toolchain that
+a project names in its `rust-toolchain.toml`. `lg serve` logs a warning at
+start for a `read_only` project that names another one. To build with it,
+make it the default (`rustup default 1.99.1`) and restart `lg serve`, or
+name it with the long form below.
+
 The long form names each path itself. With `files = "private"`,
 `read_only` mounts host folders in the new root of each call. `path` puts
 folders before the `PATH` of each call, and `[sandbox.env]` gives each
@@ -1177,7 +1189,10 @@ RUSTFLAGS = "-Clinker-features=-lld"
 ```
 
 The code then runs `cargo build --offline --locked --manifest-path
-/home/sprite/src/myproject/Cargo.toml --target-dir target`. The new root
+/home/sprite/src/myproject/Cargo.toml --target-dir target`. A read-only
+project needs its `Cargo.lock`: with none, cargo tries to write one and
+fails, with `Read-only file system (os error 30)` when `--locked` is off.
+Run `cargo generate-lockfile` in the project on the host first. The new root
 has no `/proc`, so three parts of the toolchain need help:
 
 - The rustup proxies in `~/.cargo/bin` do not start. `path` names the
@@ -1449,6 +1464,12 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   request open, so another channel can still decide it.
 - **Commands.** `/new`, `/approvals`, `/ahead`, `/lately`, `/spend` and
   `/recall` run as `lg` runs them, and answer with the same text.
+- **Restarts.** After Zed or `lg serve` restarts, the last thread reopens
+  with its turns, and your next message goes on in it. That needs the
+  thread to be in the conversation that goes on now. A thread that a
+  `/new` left behind, or one where you typed nothing since the `/new`,
+  does not reopen. Start a new thread then: it goes on with the current
+  conversation. The older turns stay in `lg history`.
 - **Cancel.** A cancel ends the prompt in the editor at once, and the
   bridge sends `editor_stop`. An editor call that waits ends, the op
   runs no more tools, and a call of the op that waits for an approval
@@ -1467,8 +1488,9 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each
   mode. No answer in 4 minutes counts as a refusal. The bridge stops a
-  command 8 minutes after the assistant asks for it. It is off by
-  default, and an editor that offers no terminal never gets one.
+  command 8 minutes after the assistant asks for it, or earlier when the
+  assistant gives up on the call. It is off by default, and an editor
+  that offers no terminal never gets one.
 - **Modes.** In `Ask` mode, the default, each edit shows its diff and
   waits for your permission in the editor. No answer in 4 minutes counts
   as a refusal. In `Edit` mode, edits go at once, and the editor still
@@ -1625,6 +1647,10 @@ same name replaces the built-in one:
 catalog = "/etc/littleguy/providers.yaml"
 ```
 
+A catalog can also be TOML. Give the file a `.toml` name, such as
+`providers.toml`. It has one table for each provider, with the same keys, so
+the `proxy:` of `widgets` becomes `[widgets.proxy]`.
+
 The catalog decides where a token can go, so only you write it.
 
 A provider that takes an API key, such as `openai` or `airtable-pat`,
@@ -1663,16 +1689,27 @@ scopes = [
 [google]
 integration = "google"   # the key of the integration above
 mail = true              # mail_search, mail_read, mail_draft, mail_send
-calendar = true          # calendar_events, calendar_create
+calendar = true          # calendar_events, calendar_create, calendar_invite
 ```
 
-Run `lg connect google` once to connect the account.
+Run `lg connect google` once to connect the account. You can also wait
+until a tool needs it: the call then [waits for the
+connect](#a-call-waits-for-a-connect).
 
-Each send waits for a person, and so does each event that invites someone.
+Each send waits for a person, and so does each `calendar_invite`.
+`calendar_create` adds an event with no guests, and `mail_draft` and
+`calendar_create` can take back their own write
+([ADR](docs/adr/a-draft-and-an-event-take-back-their-own-write.md)).
 The approver sees the addresses, the subject and the whole body before
 anything goes out. Mail and events count as untrusted input and private
 data, so after a read the Rule of Two also holds each draft. Tokens stay in
 San Mateo, and no tool sees one.
+
+Each call goes through a San Mateo grant of lg. A run that you do not watch,
+such as a heartbeat, gets a grant that only reads, so San Mateo refuses its
+write. A tool that you name in `[permissions] tools` keeps its write. One
+that always asks, such as `api_send`, still waits for you
+([ADR](docs/adr/calls-through-a-grant.md)).
 [ADR 0010](docs/adr/0010-mail-and-calendar.md) explains the design.
 
 ## Any API
@@ -1706,6 +1743,40 @@ URL of the provider in its catalog and adds the token, so no tool sees a
 token and no call can carry one elsewhere.
 [ADR 0031](docs/adr/0031-api-calls-through-san-mateo.md) explains the
 design.
+
+San Mateo can also run elsewhere, such as in zerg. Then lg keeps no
+connection, and each call takes the grant token of the remote:
+
+```toml
+[san_mateo]
+remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
+```
+
+A call goes to `<url>/grant/proxy/<integration>/<path>`. With no connection,
+the call waits, and the notice and `lg connect` give the link of the remote.
+The older `bearer_env`, the MCP token of zerg with a URL that ends in `/sm`,
+works for one release more.
+
+### A call waits for a connect
+
+When a chat needs an account that you have not connected, the call waits
+and the assistant tells you which one. This holds for the API tools and
+for mail and calendar.
+
+```sh
+lg approvals              # what waits, and the account that it needs
+lg connect github         # connect it, and the call goes on by itself
+lg deny 3                 # or go on without it: the model reads why
+```
+
+You do not run `lg approve`. With no connection, it only makes the call
+ask again, and after three retries the call ends. With an `approver`, the
+chat notice carries a fresh connect link and the buttons **Connected** and
+**Skip**. While the call waits, the assistant takes no new message. After
+`[approvals] timeout_secs`, the wait ends and the model reads that no
+answer came. A heartbeat or a follow-up never waits: its call fails, and
+the model reads which account to connect.
+[ADR](docs/adr/a-call-waits-for-a-connect.md) explains the design.
 
 ## Patches that littleguy proposes
 
@@ -1793,15 +1864,16 @@ repository integration, and list the repositories on its role.
 
 ```toml
 [san_mateo]
-remote = { url = "https://zerg.example/sm", bearer_env = "ZERG_MCP_TOKEN" }
+remote = { url = "https://zerg.example", token_env = "ZERG_GRANT_TOKEN" }
 
 [[san_mateo.integration]]
 key = "github"
 provider = "github"
 
 [projects]
+git_url = "https://zerg.example/git"
+git_token_env = "ZERG_MCP_TOKEN"           # the git proxy takes no grant token
 # dir = "projects"                         # next to lg.toml; ~ works as in [skills]
-# git_url = "https://zerg.example/git"     # from the remote, by default
 # tools = "typed"                          # "shell" waits for run_code in a project
 
 [[projects.project]]
@@ -1867,7 +1939,9 @@ over the keys. Each config reaches `lg run` as `LG_CONFIG_TOML`, so the
 Harbor agent must pass that variable through. You pay for the runs: it
 needs a model key, prints the estimate from `--price-in` and
 `--price-out`, and runs only with `--yes`. `--from <jobs>` makes the
-tables again from an earlier run. CI never runs it.
+tables again from an earlier run. It finds the job of each `--set` by its
+saved config, in any order, and refuses a `--set` or a base config that
+the run does not hold. CI never runs it.
 
 ## Web pages
 
@@ -1889,7 +1963,7 @@ opens each one read only, with its tool calls folded away. A message that
 ([ADR](docs/adr/a-named-message-is-a-turn.md)). A Slack or
 Discord message is not in it. Past conversations stay as long as the runs
 that hold them, `[runs] keep_days`, and the page says so. `lg history`
-lists them too, and `lg history <id>` prints one
+lists them too, under the name of the owner, and `lg history <id>` prints one
 ([ADR 0039](docs/adr/0039-past-conversations.md)). The find box of the
 page and `lg history --find WORDS` find a phrase in the turns that you
 wrote. Letters match in either case, and the phrase also matches inside a
@@ -1907,8 +1981,8 @@ own, earlier"
 the browser to notify you while the tab is hidden
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the
-calls that wait for approval, who can talk to the assistant, the refine
-overlays and the OAuth connections. An Approve or Deny button answers at
+calls that wait for an approval or a connect, who can talk to the
+assistant, the refine overlays and the OAuth connections. An Approve or Deny button answers at
 once: the run goes on behind it, and its answer shows in the section when
 the next model turn ends. It links to the SQL page, `/sql`: the time of
 each statement and store call, the slow ones and the query plans. A
@@ -2172,7 +2246,8 @@ too long". A model also refuses a request over its own window. lg then
 ends the op with `window_full` in its reason. So the request cap follows
 the window of the model: three bytes for each token. At start, lg reads
 the window from the model list of OpenRouter, for provider `openrouter`,
-or from its own table. It keeps the list in the data folder for a day.
+or from its own table. With `--base-url`, lg asks that server for the list
+first, and OpenRouter when that server has none. It keeps the list in the data folder for a day.
 `max_request_bytes` wins over it. `config_summary` shows the cap, the
 window and where the window came from. A model that neither knows gets one
 million tokens, so the engine cap of 2 MiB applies. Set
@@ -2329,6 +2404,9 @@ lg reload
 # applied: system, discord, camel
 # at the next start of `lg serve`: ui
 ```
+
+When the file still sets a retired key, it also prints what to write
+instead.
 
 A new camel route starts, and a removed one stops. The chat allow lists,
 the memory and brief schedules, the approvals, the flow rules, the

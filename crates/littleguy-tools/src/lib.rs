@@ -71,6 +71,17 @@ pub trait FetchLog: Send + Sync + std::fmt::Debug {
     fn fetched(&self, host: &str, thin: Option<&'static str>);
 }
 
+/// Says how far the provider calls of a tool call may reach (ADR
+/// `calls-through-a-grant`).
+///
+/// The daemon knows which runs a person watches, and which tools the owner
+/// named for the other runs.
+#[cfg(any(feature = "api", feature = "google"))]
+pub trait Reaches: Send + Sync + std::fmt::Debug {
+    /// The reach of a call of `tool` in the run `run_id`.
+    fn reach(&self, run_id: &str, tool: &str) -> littleguy_core::grant_reach::Reach;
+}
+
 /// A tool failure that the model reads and can act on. It never retries.
 fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
@@ -82,6 +93,19 @@ fn text_field<'a>(input: &'a serde_json::Value, name: &str) -> Result<&'a str, A
         .get(name)
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| refuse(format!("the input needs a string `{name}`")))
+}
+
+/// The `limit` of `input`, or `default` when it gives none.
+///
+/// # Errors
+///
+/// Returns a `Tool` error when `limit` is not a whole number of at least 1.
+#[cfg(any(feature = "search-notes", feature = "grep-files"))]
+fn limit_or(input: &serde_json::Value, default: usize) -> Result<usize, AgentError> {
+    let default = u32::try_from(default).unwrap_or(u32::MAX);
+    littleguy_core::tool_args::count(input, "limit", default, u32::MAX)
+        .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+        .map_err(refuse)
 }
 
 /// The first `max` characters of `text`, and whether it was longer.

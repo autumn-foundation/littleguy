@@ -24,6 +24,7 @@ pub mod compaction;
 pub mod config;
 pub mod conflict;
 pub mod diary;
+pub mod discard_undo;
 pub mod edit_attempt;
 pub mod embed;
 pub mod entity;
@@ -32,6 +33,7 @@ pub mod fact_key;
 pub mod find;
 pub mod folder_path;
 pub mod gate;
+pub mod grant_reach;
 pub mod held;
 pub mod house_keys;
 pub mod ics;
@@ -92,22 +94,27 @@ pub mod tool_args;
 pub mod trace_context;
 pub mod unread;
 pub mod vet_verdict;
+pub mod word_cut;
 
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,
     ChatRelayConfig, CompactionConfig, Config, ConfigError, CouncilAccepts, CouncilConfig,
     CouncilSplit, DiscordConfig, DiskConfig, DurabilityConfig, DurabilityOwnership, EditorConfig,
     EmbeddingsConfig, FirecrackerConfig, FlowConfig, FlowRecheck, GoogleConfig, HeartbeatConfig,
-    HeartbeatDelivery, HooksConfig, Integration, JobsConfig, McpServer, McpTransport,
-    MemoryBackend, MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider,
-    ModelReasoning, MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig,
-    PlanOps, Project, ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension,
-    RemoteSanMateo, Replica, ResearchConfig, ReversibilityConfig, ReversibilityMode, RunEnv,
+    HeartbeatDelivery, HooksConfig, JobsConfig, McpServer, McpTransport, MemoryBackend,
+    MemoryConfig, ModelBatch, ModelCacheTtl, ModelConfig, ModelProvider, ModelReasoning,
+    MutantsConfig, OptimizeConfig, OutsidePolicy, PatchesConfig, PlanConfig, PlanOps, Project,
+    ProjectTools, ProjectsConfig, QuietHours, RefineConfig, RefineDimension, RemoteSanMateo,
+    RemoteToken, Replica, ResearchConfig, ReversibilityConfig, ReversibilityMode, RunEnv,
     RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
     SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig,
     SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig,
-    chat_user, discord_sender, env_name_refusal, san_mateo_integration, slack_sender,
+    chat_user, discord_sender, env_name_refusal, is_rust_channel, rust_channel,
+    san_mateo_integration, slack_sender, toml_as_json,
 };
+/// The shared integration table of the San Mateo crate.
+pub use san_mateo::settings::IntegrationSettings;
+
 pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};
 pub use route::{ChannelRule, Decision, Inbound, Route, Routing, decide, route};

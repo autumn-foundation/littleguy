@@ -78,8 +78,8 @@ default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai",
 acp = ["dep:littleguy-acp", "patches"]
 # `session/load` of `lg acp`: a thread of the editor reopens after a
 # restart of the editor or of `lg serve`, and shows its turns again, while
-# its conversation goes on. A thread of a conversation that `/new` ended
-# says to start a new one (ADR `an-editor-thread-outlives-a-restart`).
+# its conversation goes on. A thread that a `/new` left behind says to
+# start a new one (ADR `an-editor-thread-outlives-a-restart`).
 # Needs `history`, which finds the conversation that goes on.
 acp-load = ["acp", "history", "littleguy-acp/load"]
 # `[disk]`: the build sweep. `lg serve` measures each Rust build folder and
@@ -203,7 +203,8 @@ stale-notes = []
 clock = []
 # Old tool results leave each model call: a result of more than
 # `mask_tool_results_over` characters becomes a placeholder once the model
-# answered its message (ADR `old-tool-results-are-masked`).
+# answered its message, and so does a string of that size in the arguments
+# of the call (ADR `old-tool-results-are-masked`).
 masking = []
 # The head of the window moves in jumps of about half the window, not one
 # message at a time, so the provider cache of the conversation holds across
@@ -269,11 +270,12 @@ history-find = ["history", "littleguy-stores/history-find"]
 # `the-owner-sees-when-they-write`). It changes nothing. Needs `history`.
 rhythm = ["history"]
 # `lg brief-wait` and the Brief wait page: how long the morning brief
-# waited each day before the owner first wrote, from the `[brief]`
-# schedule and the turns of the web and the CLI, and the `schedule` line
+# waited each day before the owner first wrote, from the briefs in the
+# tick log and the turns of the web and the CLI, and the `schedule` line
 # that has the brief ready a quarter hour before them (ADR
-# `the-brief-meets-the-owner`). It changes nothing. Needs `rhythm`.
-brief-wait = ["rhythm"]
+# `the-brief-meets-the-owner`). It changes nothing. Needs `rhythm`, and
+# `self-debug` for the tick log.
+brief-wait = ["rhythm", "self-debug"]
 # `lg shelf` and the Shelf page: each kept skill beside the message ops
 # that loaded it in a window, from the gate log, and the skills that no op
 # read, with the characters that the idle ones add to each system prompt

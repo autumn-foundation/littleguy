@@ -63,7 +63,7 @@ pub(super) async fn ahead_page(
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/ahead", count))
-        @if let Answer::Ahead { now_ms, hours, timer_ms, heartbeat, entries } = &answer {
+        @if let Answer::Ahead { now_ms, hours, timer_ms, heartbeat, entries, .. } = &answer {
             (ahead_body(*now_ms, *hours, *timer_ms, heartbeat.as_ref(), entries))
         } @else {
             main { (note(&answer)) }
@@ -98,7 +98,11 @@ pub(super) async fn ahead_calendar(
     )
     .await;
     let Answer::Ahead {
-        now_ms, entries, ..
+        now_ms,
+        entries,
+        cancelled,
+        calendar: id,
+        ..
     } = &answer
     else {
         return (StatusCode::SERVICE_UNAVAILABLE, note(&answer)).into_response();
@@ -109,7 +113,7 @@ pub(super) async fn ahead_calendar(
             (header::CONTENT_TYPE, String::from(MEDIA_TYPE)),
             (header::CONTENT_DISPOSITION, disposition),
         ],
-        calendar(*now_ms, entries),
+        calendar(*now_ms, id.as_deref(), entries, cancelled),
     )
         .into_response()
 }
@@ -215,6 +219,7 @@ mod tests {
             at_ms: NOW + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("check \u{202e}ih"),
             spends: None,
         }];

@@ -29,7 +29,7 @@ use serde_json::Value;
 use super::Daemon;
 use crate::approvals::{self, Choice, Requester};
 use crate::chats::Chats;
-use crate::protocol::{ApprovalEntry, Response};
+use crate::protocol::{ApprovalEntry, ConnectNeed, Response};
 
 /// The reason of a placeholder record, for a wait with no engine notice.
 /// The engine sends none for an old history, for a notice over its cap, or
@@ -619,6 +619,29 @@ impl Daemon {
     )]
     pub(super) async fn answer_connect(&mut self) {}
 
+    /// The answer to a requester whose op waits on request `id`.
+    pub(super) fn waiting_response(&self, id: i64) -> Response {
+        Response::Waiting {
+            approval: id,
+            connect: self.connect_need(id),
+        }
+    }
+
+    /// The answer to a requester while the assistant waits on request `id`.
+    pub(super) fn busy_response(&self, id: i64) -> Response {
+        Response::Busy {
+            approval: id,
+            connect: self.connect_need(id),
+        }
+    }
+
+    /// The account that request `id` waits for, if it is a connect request.
+    /// A record that does not read counts as an approval.
+    fn connect_need(&self, id: i64) -> Option<ConnectNeed> {
+        let record = self.approvals.as_ref()?.approval(id).ok()??;
+        approvals::connect_need(&record)
+    }
+
     /// The text that tells the requester of request `id` to wait.
     pub(super) fn waiting_text(&self, id: i64) -> String {
         self.approvals
@@ -699,6 +722,9 @@ impl Daemon {
         // and the colleague rule.
         self.know_marks().await?;
         let id = self.routing.assistant().clone();
+        if let Some(state) = sqlite::state(&self.rt, &id).await? {
+            self.watch_the_waiting_run(&state);
+        }
         let run = self.drive_op(&id).await?;
         // A tick that ran in this drive can bring news. Keep it before an
         // early return.
@@ -707,7 +733,7 @@ impl Daemon {
         }
         let requester = Requester::decode(record.requester.as_deref());
         if let Some(next) = self.settle(run.as_ref(), requester.as_ref()).await? {
-            return Ok(Response::Waiting { approval: next });
+            return Ok(self.waiting_response(next));
         }
         // The message op that waited has ended, so its loads count now
         // (ADR `a-gate-picks-the-context`).
@@ -734,6 +760,17 @@ impl Daemon {
                 .and_then(|s| s.last_answer.as_deref())
                 .unwrap_or_default(),
         ))
+    }
+
+    /// Notes that a person watches the run that waits, because the owner has
+    /// just answered it. It can be a heartbeat, and after a restart no
+    /// policy asked about it yet. Without the note, its approved write would
+    /// go through the read grant (ADR `calls-through-a-grant`). The policy
+    /// notes the run again at its next call.
+    fn watch_the_waiting_run(&self, state: &autumn_harvest_agent::AgentState) {
+        let run = super::run_id(state, state.segments);
+        let held = self.kit.presence.held.holds(&run);
+        self.kit.presence.watched.note(&run, !held);
     }
 
     /// `lg approve` and `lg deny`: decide, then drive the run on.
@@ -767,6 +804,12 @@ impl Daemon {
         match self.decide(id, &choice) {
             Ok(Ok(record)) => {
                 let done = match choice {
+                    Choice::Approve if approvals::is_connect(&record) => {
+                        format!("Request #{id} goes on. The call checks the connection again.")
+                    }
+                    Choice::Deny(_) if approvals::is_connect(&record) => {
+                        format!("Skipped request #{id}. I go on without the account.")
+                    }
                     Choice::Approve => format!("Approved request #{id}. It runs now."),
                     Choice::Deny(_) => format!("Denied request #{id}."),
                 };
@@ -944,10 +987,12 @@ pub(super) fn approval_list(stores: Option<&SqliteStores>) -> Result<Response> {
                 Some((_, why)) => format!("The reviewer is unsure: {why}\n{text}"),
                 None => text,
             };
+            let connect = approvals::connect_need(&record);
             ApprovalEntry {
                 id: record.id,
                 tool: record.tool,
                 text,
+                connect,
             }
         })
         .collect();

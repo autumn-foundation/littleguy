@@ -1,4 +1,5 @@
-//! The work of opening one past conversation does not grow with the
+//! The work of opening one past conversation, and of finding a thread in
+//! the conversation that goes on, does not grow with the
 //! history (ADR `sql-profiling`).
 //!
 //! This file holds one test. It reads the counters of the global SQL
@@ -6,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use littleguy_stores::conversations::{Agent, conversation, conversations};
+use littleguy_stores::conversations::{Agent, conversation, conversations, joined};
 use littleguy_stores::sql_profile::{DbName, global};
 use rusqlite::{Connection, params};
 
@@ -104,6 +105,31 @@ fn open_oldest(later: i64) -> Result<u64, Box<dyn std::error::Error>> {
     Ok(steps)
 }
 
+/// The VM steps of the search for a thread that has no message in the
+/// conversation that goes on, after `earlier` conversations of ten turns.
+fn find_thread(earlier: i64) -> Result<u64, Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let (db, conn) = database(dir.path())?;
+    let end = history(&conn, 0, earlier, 10)?;
+    for n in end + 1..=end + 3 {
+        let key = format!("cli-{n}");
+        op(
+            &conn,
+            n,
+            &key,
+            &serde_json::json!({"type": "user_message", "text": "hi", "message_id": key}),
+        )?;
+    }
+    let thread = Agent {
+        key_prefix: "cli-acp-x-",
+        ..AGENT
+    };
+    let mut found = None;
+    let steps = vm_steps(|| found = joined(&db, thread).ok());
+    assert_eq!(found, Some(false));
+    Ok(steps)
+}
+
 #[test]
 fn opening_a_conversation_reads_no_more_with_a_longer_history() {
     let short = open_oldest(5).unwrap();
@@ -115,5 +141,12 @@ fn opening_a_conversation_reads_no_more_with_a_longer_history() {
         long <= short + short / 10,
         "opening one conversation took {short} VM steps after 5 more conversations, \
          and {long} after 200"
+    );
+    let short = find_thread(5).unwrap();
+    let long = find_thread(200).unwrap();
+    assert!(
+        long <= short + short / 10,
+        "finding a thread in the live conversation took {short} VM steps after 5 \
+         conversations, and {long} after 200"
     );
 }

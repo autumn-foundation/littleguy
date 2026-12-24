@@ -238,6 +238,9 @@ Step 3 ships in two parts. Part 3a adds `usage` to scripts:
   each code. Required arguments come first. A pattern must match the
   whole argument. `littleguy_core::script_usage` checks the declaration
   and each call.
+- A new draft names each argument with no `<`, `>`, `[`, `]`, line break
+  or hidden character, so the usage line shows one argument for each name.
+  A script accepted before this rule still runs (issue 344).
 - The digest of a draft covers its usage, so an accept reads what the
   owner saw. Accept copies the usage to the script.
 - `run_script` checks the arguments before the sandbox starts. A call
@@ -247,7 +250,9 @@ Step 3 ships in two parts. Part 3a adds `usage` to scripts:
   says so.
 - The run log keeps each exit code. The listing, `lg scripts` and the
   Scripts tab name each code since the accept that the usage does not
-  declare.
+  declare. The run log keeps its newest 500 rows only, so a small table,
+  `script_exits`, keeps each code of a script with its newest run (issue
+  341). A retire of the script drops its codes.
 
 Part 3b writes the generated script sections into skills:
 

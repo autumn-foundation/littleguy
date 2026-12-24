@@ -259,6 +259,19 @@ fn a_shared_store_does_not_create_its_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_store_keeps_one_sealed_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("san-mateo.db");
+    let store = held(&path).await;
+    assert_eq!(store.kept_grant().await.unwrap(), None);
+    for sealed in ["one", "two"] {
+        store.keep_grant(String::from(sealed)).await.unwrap();
+        let kept = held(&path).await.kept_grant().await.unwrap();
+        assert_eq!(kept.as_deref(), Some(sealed));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_move_names_each_table_of_the_schema() {
     // A new table of San Mateo fails this test, so an upgrade names it.
     let dir = tempfile::tempdir().unwrap();

@@ -17,6 +17,8 @@ use autumn_harvest_agent::{Approval, AuthorizationAnswer};
 use littleguy_channels::{Button, ButtonStyle, Service};
 use littleguy_stores::ApprovalRecord;
 
+use crate::protocol::ConnectNeed;
+
 /// The custom id prefix of the buttons.
 pub const BUTTON_PREFIX: &str = "lg";
 
@@ -131,6 +133,14 @@ pub fn connect_integration(record: &ApprovalRecord) -> Option<&str> {
     record.arguments[CONNECT_KEY]
         .as_str()
         .filter(|key| !key.is_empty())
+}
+
+/// The account that `record` waits for, if it is a connect request.
+#[must_use]
+pub fn connect_need(record: &ApprovalRecord) -> Option<ConnectNeed> {
+    is_connect(record).then(|| ConnectNeed {
+        integration: connect_integration(record).map(str::to_owned),
+    })
 }
 
 /// The arguments of a connect request for `integration`.
@@ -248,7 +258,7 @@ fn known_parts(record: &ApprovalRecord) -> Option<(String, String)> {
             }
             Some((text("body"), header))
         }
-        "calendar_create" => {
+        "calendar_create" | "calendar_invite" => {
             let header = [
                 line("Event", &arguments["summary"]),
                 line("Start", &arguments["start"]),
@@ -549,7 +559,7 @@ mod tests {
             "{mail}"
         );
         let invite = describe(&record(
-            "calendar_create",
+            "calendar_invite",
             serde_json::json!({"summary": "Sync", "start": "9", "end": "10", "attendees": ["a@x.org", "b@x.org"]}),
         ));
         assert_eq!(

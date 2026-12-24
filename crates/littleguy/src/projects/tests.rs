@@ -36,7 +36,11 @@ impl Remote {
 }
 
 impl ProviderApi for Remote {
-    fn send(&self, call: ApiCall) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
+    fn send_with(
+        &self,
+        call: ApiCall,
+        _reach: littleguy_core::grant_reach::Reach,
+    ) -> BoxFuture<'_, Result<ApiAnswer, AgentError>> {
         // A page past the first has its own script entry, `<path>?page=N`.
         let paged = call
             .params
@@ -157,6 +161,7 @@ pub fn rig_with(
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: format!("file://{}", temp.path().join("proxy").display()),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
@@ -671,20 +676,22 @@ async fn a_branch_never_changes_ci_or_holds_a_secret() {
         .await;
     assert!(refusal.contains("house key"), "{refusal}");
     assert!(rig.remote_branch("lg/mark/key").is_none());
-    // The scan reads whole files: a key past the cut of display output,
-    // and the token that display output redacts, are both found.
+    // The scan reads every byte: a key past the cut of display output, a
+    // key that two parts of the stream share, and the token that display
+    // output redacts, are all found.
     let named = format!("{SECRET}.txt");
     for (file, tail) in [
         ("big.txt", SECRET),
+        ("shared.txt", SECRET),
         ("token.txt", TOKEN),
         (named.as_str(), ""),
     ] {
         rig.ok("project_sync", json!({"project": "app", "discard": true}))
             .await;
-        let filler = if file == "big.txt" {
-            5 * 1024 * 1024
-        } else {
-            0
+        let filler = match file {
+            "big.txt" => 5 * 1024 * 1024,
+            "shared.txt" => 64 * 1024 - 5,
+            _ => 0,
         };
         let text = format!("{}{tail}\n", "a".repeat(filler));
         std::fs::write(rig.checkout().join(file), text).unwrap();
@@ -866,6 +873,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: Vec::new(),
     };
@@ -887,6 +895,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
             mutants: littleguy_core::MutantsConfig::default(),
             dir: None,
             git_url: String::from("https://zerg.example.com/git"),
+            git_token_env: String::from("ZERG_MCP_TOKEN"),
             tools: littleguy_core::ProjectTools::Typed,
             projects: Vec::new(),
         },
@@ -981,6 +990,7 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools: littleguy_core::ProjectTools::Typed,
         projects: vec![Project {
             name: String::from("app"),
@@ -1095,6 +1105,7 @@ fn the_shell_mode_hides_the_typed_file_tools() {
         mutants: littleguy_core::MutantsConfig::default(),
         dir: None,
         git_url: String::from("https://zerg.example.com/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
         tools,
         projects: Vec::new(),
     };

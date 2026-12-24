@@ -5,6 +5,8 @@
 //! it, so a thread of the editor can go on exactly while that conversation
 //! goes on. The id of a session names the conversation that it attached
 //! to. A load compares that conversation with the one that goes on now.
+//! A `/new` moves a thread to the next conversation, and its id stays. So
+//! a thread with a message in the conversation that goes on reopens too.
 //!
 //! [`verdict`] and [`replay_from`] are proved in `formal/verus/src/acp_load.rs`.
 
@@ -36,10 +38,12 @@ pub fn unframed(text: &str) -> &str {
 pub enum Load {
     /// The conversation of the session goes on now: the thread reopens.
     Attach,
-    /// The session named a conversation that ended.
+    /// The session named a conversation that ended, and has no message in
+    /// the one that goes on.
     Ended,
     /// The id names no conversation: an older bridge made it, or the
-    /// assistant had no conversation yet.
+    /// assistant had no conversation yet. The thread has no message in the
+    /// one that goes on.
     Unknown,
 }
 
@@ -92,27 +96,40 @@ impl Live {
 /// of the conversation that goes on. Its id then moves past the id that a
 /// thread named, with no `/new`. So an older id still reattaches, and so
 /// does any id when the database keeps no turn of it.
+///
+/// `joined` says that a message of the thread is in the conversation that
+/// goes on. The thread then reopens, whatever its id names: it ran `/new`
+/// itself, or it began before the first turn (issues #516 and #517).
 #[must_use]
-pub const fn verdict(asked: Option<i64>, live: Option<i64>, open_start: bool) -> Load {
+pub const fn verdict(
+    asked: Option<i64>,
+    live: Option<i64>,
+    open_start: bool,
+    joined: bool,
+) -> Load {
     // mirror-begin verdict
-    match asked {
-        None => Load::Unknown,
-        Some(asked) => match live {
-            Some(live) => {
-                if live == asked || (open_start && asked < live) {
-                    Load::Attach
-                } else {
-                    Load::Ended
+    if joined {
+        Load::Attach
+    } else {
+        match asked {
+            None => Load::Unknown,
+            Some(asked) => match live {
+                Some(live) => {
+                    if live == asked || (open_start && asked < live) {
+                        Load::Attach
+                    } else {
+                        Load::Ended
+                    }
                 }
-            }
-            None => {
-                if open_start {
-                    Load::Attach
-                } else {
-                    Load::Ended
+                None => {
+                    if open_start {
+                        Load::Attach
+                    } else {
+                        Load::Ended
+                    }
                 }
-            }
-        },
+            },
+        }
     }
     // mirror-end verdict
 }
@@ -138,29 +155,37 @@ mod tests {
 
     #[test]
     fn a_session_of_the_live_conversation_reattaches() {
-        assert_eq!(verdict(Some(7), Some(7), false), Load::Attach);
-        assert_eq!(verdict(Some(7), Some(7), true), Load::Attach);
+        assert_eq!(verdict(Some(7), Some(7), false, false), Load::Attach);
+        assert_eq!(verdict(Some(7), Some(7), true, false), Load::Attach);
     }
 
     #[test]
     fn a_session_of_an_ended_conversation_ends() {
-        assert_eq!(verdict(Some(7), Some(9), false), Load::Ended);
-        assert_eq!(verdict(Some(7), None, false), Load::Ended);
+        assert_eq!(verdict(Some(7), Some(9), false, false), Load::Ended);
+        assert_eq!(verdict(Some(7), None, false, false), Load::Ended);
         // A newer id never names the start of the live conversation.
-        assert_eq!(verdict(Some(9), Some(7), true), Load::Ended);
+        assert_eq!(verdict(Some(9), Some(7), true, false), Load::Ended);
     }
 
     /// The purge moves the id of the live conversation, with no `/new`.
     #[test]
     fn a_session_whose_first_turns_a_purge_took_reattaches() {
-        assert_eq!(verdict(Some(7), Some(9), true), Load::Attach);
-        assert_eq!(verdict(Some(7), None, true), Load::Attach);
+        assert_eq!(verdict(Some(7), Some(9), true, false), Load::Attach);
+        assert_eq!(verdict(Some(7), None, true, false), Load::Attach);
     }
 
     #[test]
     fn a_session_that_names_no_conversation_is_unknown() {
-        assert_eq!(verdict(None, Some(7), true), Load::Unknown);
-        assert_eq!(verdict(None, None, false), Load::Unknown);
+        assert_eq!(verdict(None, Some(7), true, false), Load::Unknown);
+        assert_eq!(verdict(None, None, false, false), Load::Unknown);
+    }
+
+    /// Issue #516: `/new` in the thread moved it to the next conversation.
+    /// Issue #517: the thread began before the first turn.
+    #[test]
+    fn a_session_with_a_message_in_the_live_conversation_reattaches() {
+        assert_eq!(verdict(Some(7), Some(9), false, true), Load::Attach);
+        assert_eq!(verdict(None, Some(9), false, true), Load::Attach);
     }
 
     #[test]

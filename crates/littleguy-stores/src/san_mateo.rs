@@ -57,6 +57,12 @@ pub const TABLES: [&str; 14] = [
 /// each connection writes its routes. A copy of the routes would repeat them.
 pub const NOT_MOVED: [&str; 3] = ["sm_leases", "sm_schema_migrations", "sm_connection_routes"];
 
+/// The table of the one grant that lg mints. San Mateo keeps only a hash
+/// of a grant token, so lg keeps the token here, sealed. A move leaves the
+/// row behind: the next start then mints a new grant.
+const GRANT_TABLE: &str = "CREATE TABLE IF NOT EXISTS lg_grant (\
+     id INTEGER PRIMARY KEY CHECK (id = 1), sealed TEXT NOT NULL) STRICT";
+
 /// Opens one connection to the store file.
 type Connect = dyn Fn() -> rusqlite::Result<Connection> + Send + Sync;
 
@@ -158,6 +164,41 @@ impl SanMateoStore {
         })
         .await
         .map_err(db)?
+    }
+
+    /// The sealed token of the grant of lg, when one is kept (ADR
+    /// `calls-through-a-grant`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Store`] when the read fails.
+    pub async fn kept_grant(&self) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension as _;
+        self.run(|c| {
+            c.execute_batch(GRANT_TABLE)?;
+            c.query_row("SELECT sealed FROM lg_grant WHERE id = 1", [], |r| r.get(0))
+                .optional()
+        })
+        .await
+    }
+
+    /// Keeps `sealed`, the sealed token of the grant of lg, in place of the
+    /// one before it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Store`] when the write fails.
+    pub async fn keep_grant(&self, sealed: String) -> Result<()> {
+        self.run(move |c| {
+            c.execute_batch(GRANT_TABLE)?;
+            c.execute(
+                "INSERT INTO lg_grant (id, sealed) VALUES (1, ?1) \
+                 ON CONFLICT (id) DO UPDATE SET sealed = excluded.sealed",
+                [sealed],
+            )
+            .map(drop)
+        })
+        .await
     }
 
     /// Copies each row of [`TABLES`] in the file at `old` into this store,

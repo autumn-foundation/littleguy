@@ -556,6 +556,13 @@ pub fn hit(found: &Recalled) -> RecallHit {
         name,
         at: text("at"),
         undated: found.undated,
+        quote: text("quote"),
+        support: text("support"),
+        missing: text("missing"),
+        disputed: found
+            .grounding
+            .as_ref()
+            .is_some_and(|grounding| grounding.disputed),
         via: found.via.as_ref().map(|via| crate::protocol::RecallVia {
             entity: via.entity.clone(),
             seed: via.seed.clone(),
@@ -1257,6 +1264,29 @@ mod tests {
             grounding: None,
             via: None,
         }
+    }
+
+    /// Issue 328: the owner hit carries the grade that the tool row shows.
+    #[test]
+    fn an_owner_hit_carries_the_grade_of_a_finding() {
+        let graded = Recalled {
+            kind: RecallKind::Finding,
+            grounding: Some(littleguy_stores::aletheia::Grounding {
+                quote: Some(String::from("High tide is at noon.")),
+                support: Some(String::from("partial")),
+                missing: Some(String::from("the floods")),
+                disputed: true,
+            }),
+            ..found("The cove floods at noon.", 0.5)
+        };
+        let owner = hit(&graded);
+        assert_eq!(owner.quote.as_deref(), Some("High tide is at noon."));
+        assert_eq!(owner.support.as_deref(), Some("partial"));
+        assert_eq!(owner.missing.as_deref(), Some("the floods"));
+        assert!(owner.disputed);
+        let fact = hit(&found("tea", 0.5));
+        assert_eq!((fact.quote, fact.support, fact.missing), (None, None, None));
+        assert!(!fact.disputed);
     }
 
     /// A hit that the entity graph reached from a fact of the vectors.

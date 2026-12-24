@@ -111,10 +111,10 @@ pub struct Vet {
     pub owner: Option<String>,
 }
 
-const COLUMNS: &str =
+pub(crate) const COLUMNS: &str =
     "id, subject, name, draft, digest, verdict, ops, note, prompt, model, at_ms, owner";
 
-fn vet_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vet> {
+pub(crate) fn vet_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Vet> {
     Ok(Vet {
         id: row.get(0)?,
         subject: row.get(1)?,

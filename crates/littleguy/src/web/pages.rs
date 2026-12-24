@@ -435,7 +435,10 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
     let body = html! {
         (bar(csrf.token(), "/", count))
         main.chat {
-            div #scroller {
+            // The thread holds no control, so only Chromium lets the
+            // keyboard scroll it without a tab stop. The name says what
+            // the tab stop is.
+            div #scroller tabindex="0" role="region" aria-label="Conversation" {
                 div #thread aria-live="polite" {
                     @match &thread {
                         Answer::Thread { turns, earlier, .. } if turns.is_empty() && earlier.is_empty() => p.empty { "Say hi to littleguy." },
@@ -987,7 +990,7 @@ async fn history(
         main.history {
             (find_box(None))
             @match &listing {
-                Answer::Conversations { entries, keep_days, partial } => {
+                Answer::Conversations { entries, keep_days, partial, .. } => {
                     p.note.keep { (crate::client::keep_line(*keep_days)) }
                     @if entries.is_empty() {
                         p.empty { "No conversation yet." }
@@ -1084,7 +1087,8 @@ async fn past(
                 " · Read only. A new message goes to the "
                 a href="/" { "chat" } "."
             }
-            div #scroller {
+            // A tab stop, so the keyboard scrolls the thread, as on the chat.
+            div #scroller tabindex="0" role="region" aria-label="Conversation" {
                 div #thread {
                     @match &answer {
                         Answer::Conversation { turns, .. } => @for each in turns { (past_turn(each)) },
@@ -2850,19 +2854,35 @@ async fn pending(web: &Owner) -> Markup {
     }
 }
 
+/// The labels of the two buttons of `entry`. A connect request takes the
+/// labels of its chat notice.
+const fn choices(entry: &ApprovalEntry) -> (&'static str, &'static str) {
+    if entry.connect.is_some() {
+        ("Connected", "Skip")
+    } else {
+        ("Approve", "Deny")
+    }
+}
+
 /// One call that waits, with its buttons, in the chat.
 fn card(entry: &ApprovalEntry) -> Markup {
     let base = format!("/chat/approvals/{}", entry.id);
+    let (yes, no) = choices(entry);
+    let verb = if entry.connect.is_some() {
+        "needs an account for"
+    } else {
+        "asks to use"
+    };
     html! {
         div.msg.lg.approval {
             div.body {
-                p { "littleguy asks to use " strong { (entry.tool) } " (request #" (entry.id) ")" }
+                p { "littleguy " (verb) " " strong { (entry.tool) } " (request #" (entry.id) ")" }
                 pre { (entry.text) }
                 div.actions {
                     button.approve hx-post={ (base) "/approve" } hx-target="closest .approval"
-                        hx-swap="outerHTML" { "Approve" }
+                        hx-swap="outerHTML" { (yes) }
                     button hx-post={ (base) "/deny" } hx-target="closest .approval"
-                        hx-swap="outerHTML" { "Deny" }
+                        hx-swap="outerHTML" { (no) }
                 }
             }
         }
@@ -2955,7 +2975,7 @@ async fn approvals_section(web: &Owner, notice: Option<Markup>) -> Markup {
             h2 { "Approvals" }
             @if let Some(notice) = notice { (notice) }
             @match &answer {
-                Answer::Approvals { entries } if entries.is_empty() => p.note { "No call waits for approval." },
+                Answer::Approvals { entries } if entries.is_empty() => p.note { "No call waits for an approval or a connect." },
                 Answer::Approvals { entries } => ul { @for entry in entries { (approval(entry)) } },
                 other => (note(other)),
             }
@@ -2965,12 +2985,13 @@ async fn approvals_section(web: &Owner, notice: Option<Markup>) -> Markup {
 
 /// One call that waits, with its buttons.
 fn approval(entry: &ApprovalEntry) -> Markup {
+    let (yes, no) = choices(entry);
     html! {
         li {
             strong { "#" (entry.id) " " (entry.tool) }
             pre { (entry.text) }
-            button hx-post={ "/approvals/" (entry.id) "/approve" } hx-target="#approvals" hx-swap="outerHTML" { "Approve" }
-            button hx-post={ "/approvals/" (entry.id) "/deny" } hx-target="#approvals" hx-swap="outerHTML" { "Deny" }
+            button hx-post={ "/approvals/" (entry.id) "/approve" } hx-target="#approvals" hx-swap="outerHTML" { (yes) }
+            button hx-post={ "/approvals/" (entry.id) "/deny" } hx-target="#approvals" hx-swap="outerHTML" { (no) }
         }
     }
 }
@@ -3279,6 +3300,31 @@ async fn act(state: &AppState, session: &Session, request: Request, section: Sec
 mod tests {
     use super::*;
     use crate::protocol::PastCall;
+
+    /// Issue #501: a connect request does not show as an approval.
+    #[test]
+    fn a_connect_request_shows_connected_and_skip() {
+        let entry = |connect| ApprovalEntry {
+            id: 7,
+            tool: String::from("api_get"),
+            text: String::from("Connect `acme`, then the call goes on."),
+            connect,
+        };
+        let connect = entry(Some(crate::protocol::ConnectNeed {
+            integration: Some(String::from("acme")),
+        }));
+        for shown in [card(&connect), approval(&connect)] {
+            let shown = shown.into_string();
+            assert!(shown.contains(">Connected<"), "{shown}");
+            assert!(shown.contains(">Skip<"), "{shown}");
+            assert!(!shown.contains(">Approve<"), "{shown}");
+        }
+        for shown in [card(&entry(None)), approval(&entry(None))] {
+            let shown = shown.into_string();
+            assert!(shown.contains(">Approve<"), "{shown}");
+            assert!(shown.contains(">Deny<"), "{shown}");
+        }
+    }
 
     /// Issue 141: a note name shows its hidden characters as marks, in
     /// its own `bdi`, also for a name that an older store holds.

@@ -185,6 +185,30 @@ fn chat_answers_and_a_killed_daemon_resumes_without_paying_twice() -> TestResult
     kill(second)
 }
 
+/// Issue 344: `lg chat | head` closes the pipe before `lg` prints. The
+/// command ends as one that SIGPIPE stops does, with no panic text.
+#[test]
+fn a_reader_that_goes_ends_the_command_quietly() -> TestResult {
+    let paths = paths()?;
+    let daemon = serve(&paths)?;
+    for words in [&["chat", "hello"][..], &["scripts"]] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let output = Command::new(LG)
+            .arg("--socket")
+            .arg(&paths.socket)
+            .args(words)
+            .env("LG_LOG", "warn")
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()?
+            .wait_with_output()?;
+        assert_eq!(String::from_utf8(output.stderr)?, "", "{words:?}");
+        assert_eq!(output.status.code(), Some(141), "{words:?}");
+    }
+    kill(daemon)
+}
+
 /// The trimmed stdout of `lg history` with `args`.
 #[cfg(feature = "history")]
 fn history(socket: &Path, args: &[&str]) -> TestResult<String> {
@@ -1037,6 +1061,128 @@ fn an_empty_key_route_stops_the_start() -> TestResult {
         assert!(stderr.contains("an empty URL"), "{route}: {stderr}");
         let home = paths.db.with_file_name("data").join("littleguy");
         assert!(!home.join("lg.db").exists(), "{route}: no database opens");
+    }
+    Ok(())
+}
+
+/// An editor on a new `lg acp`, as an editor that starts again has.
+#[cfg(feature = "acp-load")]
+struct Editor {
+    _bridge: Running,
+    write: std::process::ChildStdin,
+    lines: std::io::Lines<std::io::BufReader<std::process::ChildStdout>>,
+    asked: u64,
+}
+
+#[cfg(feature = "acp-load")]
+impl Editor {
+    fn open(paths: &Paths) -> TestResult<Self> {
+        use std::io::BufRead;
+        let mut bridge = Running(
+            Command::new(LG)
+                .arg("--socket")
+                .arg(&paths.socket)
+                .arg("acp")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?,
+        );
+        let write = bridge.stdin.take().ok_or("no stdin")?;
+        let read = bridge.stdout.take().ok_or("no stdout")?;
+        Ok(Self {
+            _bridge: bridge,
+            write,
+            lines: std::io::BufReader::new(read).lines(),
+            asked: 0,
+        })
+    }
+
+    /// Sends one request. Gives its answer, and the text of each update
+    /// before it.
+    fn ask(
+        &mut self,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> TestResult<(serde_json::Value, Vec<String>)> {
+        self.asked += 1;
+        let id = self.asked;
+        let request =
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(self.write, "{request}")?;
+        let mut texts = Vec::new();
+        loop {
+            let line = self.lines.next().ok_or("lg acp ended")??;
+            let message: serde_json::Value = serde_json::from_str(&line)?;
+            if message.get("method").is_none() && message["id"] == id {
+                return Ok((message, texts));
+            }
+            if let Some(text) = message["params"]["update"]["content"]["text"].as_str() {
+                texts.push(text.to_owned());
+            }
+        }
+    }
+
+    /// Opens a thread and types `words` in it. Gives the id of the thread.
+    fn thread(&mut self, words: &[&str]) -> TestResult<String> {
+        let folder = serde_json::json!({"cwd": "/w", "mcpServers": []});
+        let (made, _) = self.ask("session/new", &folder)?;
+        let session = made["result"]["sessionId"].as_str().ok_or("no session")?;
+        for word in words {
+            self.prompt(session, word)?;
+        }
+        Ok(session.to_owned())
+    }
+
+    fn prompt(&mut self, session: &str, word: &str) -> TestResult<String> {
+        let prompt = serde_json::json!({"sessionId": session,
+            "prompt": [{"type": "text", "text": word}]});
+        let (done, texts) = self.ask("session/prompt", &prompt)?;
+        assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+        Ok(texts.concat())
+    }
+
+    /// Reopens the thread `session`: its turns, or the error.
+    fn load(&mut self, session: &str) -> TestResult<Result<Vec<String>, String>> {
+        let thread = serde_json::json!({"sessionId": session, "cwd": "/w", "mcpServers": []});
+        let (loaded, turns) = self.ask("session/load", &thread)?;
+        Ok(loaded["error"]["message"]
+            .as_str()
+            .map_or(Ok(turns), |error| Err(error.to_owned())))
+    }
+}
+
+/// Issues #516 and #517: a thread of the editor reopens after a restart of
+/// the bridge and the daemon when its last message is in the conversation
+/// that goes on, whatever its id names.
+#[cfg(feature = "acp-load")]
+#[test]
+fn an_editor_thread_reopens_after_its_own_new_conversation() -> TestResult {
+    let paths = paths()?;
+    let daemon = serve(&paths)?;
+    // The first thread of a fresh database names no conversation.
+    let first = Editor::open(&paths)?.thread(&["a"])?;
+    let turns = Editor::open(&paths)?.load(&first)?;
+    assert_eq!(turns.as_ref().map(Vec::len), Ok(2), "{turns:?}");
+    let left = Editor::open(&paths)?.thread(&["c"])?;
+    let moved = Editor::open(&paths)?.thread(&["/new", "b"])?;
+
+    kill(daemon)?;
+    let _daemon = serve(&paths)?;
+    let mut editor = Editor::open(&paths)?;
+    let turns = editor.load(&moved)??;
+    assert_eq!(turns.first().map(String::as_str), Some("b"), "{turns:?}");
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert!(editor.prompt(&moved, "go on")?.contains("go on"));
+    // The reopened thread has a new key for its messages. It reopens again.
+    let again = Editor::open(&paths)?.load(&moved)??;
+    assert_eq!(again.len(), 4, "{again:?}");
+    // The threads that the `/new` left behind stay closed.
+    for session in [&first, &left] {
+        let refused = editor.load(session)?;
+        assert!(
+            matches!(&refused, Err(error) if error.contains("lg history")),
+            "{refused:?}"
+        );
     }
     Ok(())
 }

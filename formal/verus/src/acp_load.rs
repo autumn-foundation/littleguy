@@ -17,44 +17,52 @@ pub enum Load {
 }
 
 // mirror: crates/littleguy-acp/src/load.rs verdict
-pub fn verdict(asked: Option<i64>, live: Option<i64>, open_start: bool) -> (r: Load)
+pub fn verdict(asked: Option<i64>, live: Option<i64>, open_start: bool, joined: bool) -> (r: Load)
     ensures
-        // A thread that names no conversation is unknown, whatever goes on.
-        (r == Load::Unknown) <==> asked.is_none(),
+        // A thread with a message in the live conversation always reopens,
+        // whatever its id names.
+        joined ==> r == Load::Attach,
+        // Without one, a thread that names no conversation is unknown,
+        // whatever goes on.
+        (r == Load::Unknown) <==> (asked.is_none() && !joined),
         // With the start of the live conversation kept, a thread reopens
-        // exactly when it names that conversation. So it never reopens
-        // onto another one.
-        !open_start ==> ((r == Load::Attach) <==> (asked.is_some() && live.is_some()
-            && asked.unwrap() == live.unwrap())),
+        // exactly when it names that conversation or has a message in it. So
+        // it never reopens onto one that it was no part of.
+        !open_start ==> ((r == Load::Attach) <==> (joined || (asked.is_some() && live.is_some()
+            && asked.unwrap() == live.unwrap()))),
         // A thread of the live conversation always reopens.
         (asked.is_some() && live.is_some() && asked.unwrap() == live.unwrap())
             ==> r == Load::Attach,
         // Once a purge took the start, a thread reopens only with an id at
         // or before the oldest kept turn: a purge only moves the id on. A
-        // newer id never reopens.
-        (r == Load::Attach && live.is_some()) ==> asked.unwrap() <= live.unwrap(),
-        // Each other thread ends.
+        // newer id never reopens without a message there.
+        (r == Load::Attach && live.is_some() && !joined) ==> asked.unwrap() <= live.unwrap(),
+        // Each other thread that names a conversation ends.
         (r == Load::Ended) <==> (asked.is_some() && r != Load::Attach),
 {
     // mirror-begin verdict
-    match asked {
-        None => Load::Unknown,
-        Some(asked) => match live {
-            Some(live) => {
-                if live == asked || (open_start && asked < live) {
-                    Load::Attach
-                } else {
-                    Load::Ended
+    if joined {
+        Load::Attach
+    } else {
+        match asked {
+            None => Load::Unknown,
+            Some(asked) => match live {
+                Some(live) => {
+                    if live == asked || (open_start && asked < live) {
+                        Load::Attach
+                    } else {
+                        Load::Ended
+                    }
                 }
-            }
-            None => {
-                if open_start {
-                    Load::Attach
-                } else {
-                    Load::Ended
+                None => {
+                    if open_start {
+                        Load::Attach
+                    } else {
+                        Load::Ended
+                    }
                 }
-            }
-        },
+            },
+        }
     }
     // mirror-end verdict
 }

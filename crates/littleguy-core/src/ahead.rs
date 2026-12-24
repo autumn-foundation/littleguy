@@ -84,6 +84,12 @@ pub struct Entry {
     /// The number of the wake or the goal, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<i64>,
+    /// For a slot of the brief or the memory pass: its local day, such as
+    /// `20261109`. A later slot of that day adds its place, as in
+    /// `20261109-2`. A calendar keeps the event of a slot by this name, so
+    /// a new time of the day moves the event (issue 353).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
     /// What it is about: the text of the wake or the title of the goal.
     pub about: String,
     /// For a heartbeat: whether its precheck lets it spend a model call.
@@ -200,6 +206,7 @@ mod tests {
             at_ms,
             reason,
             id,
+            slot: None,
             about: String::new(),
             spends: None,
         }

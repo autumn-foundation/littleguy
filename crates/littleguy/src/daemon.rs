@@ -519,10 +519,10 @@ fn notes_of(
 /// The cap follows the window of the model in `models` when the config
 /// sets none (ADR `the-window-of-the-model-bounds-the-op`). With `[user] about`,
 /// each model call starts with the profile of the owner (ADR 0066). With
-/// `[tools] tick_writes = "workspace"`, a tick may change its workspace, and
-/// each run that `holds` does not name as attended gets the tick rule (ADR
-/// `a-tick-writes-its-workspace`). A tick may also call each tool of
-/// `holds.tick_calls` up to its cap (ADR `a-tick-calls-named-tools`).
+/// a grant of `[permissions]`, a tick may act, and each run that `holds`
+/// does not name as attended gets the tick rule (ADR
+/// `one-permission-model`). A tool of `holds.tick_calls` runs on a tick up
+/// to its cap (ADR `a-tick-calls-named-tools`).
 #[must_use]
 pub fn harness(
     config: &Config,
@@ -641,7 +641,8 @@ pub fn harness(
                 .with_preapproved(holds.preapproved),
         );
     }
-    let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held);
+    let mut outer =
+        crate::guard::ReadOnlyRuns::new(policy, holds.runs.held).noting(holds.runs.watched);
     if let Some(colleague) = refusing {
         outer = outer.refusing_after(colleague);
     }
@@ -1349,6 +1350,10 @@ pub struct Daemon {
     /// The skills folder at the last sync. `None` syncs at the next tick.
     #[cfg(feature = "skills")]
     skills_stamp: Option<Vec<(std::path::PathBuf, std::time::SystemTime, u64)>>,
+    /// The skills folder at the last note that it loads nothing, because
+    /// the config has no `[refine]` section.
+    #[cfg(feature = "skills")]
+    skills_unused: Vec<(std::path::PathBuf, std::time::SystemTime, u64)>,
     /// Why the last sync did not reach the overlay, or `None`. The skills
     /// listing shows it to the owner.
     #[cfg(feature = "skills")]
@@ -1666,6 +1671,8 @@ impl Daemon {
             config_text: None,
             #[cfg(feature = "skills")]
             skills_stamp: None,
+            #[cfg(feature = "skills")]
+            skills_unused: Vec::new(),
             #[cfg(feature = "skills")]
             skills_sync_failure: None,
             chats,
@@ -2118,7 +2125,8 @@ impl Daemon {
             | Request::DiskSweep { .. }
             | Request::Plans
             | Request::Conversations
-            | Request::Conversation { .. }) => {
+            | Request::Conversation { .. }
+            | Request::EditorThread { .. }) => {
                 self.view().answer(&request).await.unwrap_or_else(|| {
                     Ok(Response::Error {
                         message: String::from("this read cannot be answered"),
@@ -2279,9 +2287,11 @@ impl Daemon {
     ///
     /// The op takes the next run, unless a tick falls due before the op
     /// starts. Then the tick takes it. So with a wake due within
-    /// [`crate::ticks::DUE_MARGIN_MS`], there is no run to name, and this op
-    /// gets the tick rule. That errs the safe way. With no run yet, no tick
-    /// can come first, and the first run that asks is the run of the op.
+    /// [`crate::ticks::DUE_MARGIN_MS`], the run is not known. With no run
+    /// yet, it is not known either. In both cases the first attended run
+    /// that asks is the run of the op. The engine marks a tick as
+    /// unattended, so a tick that comes first does not take that place
+    /// (issue #370).
     fn attendance(
         &self,
         before: Option<&autumn_harvest_agent::AgentState>,
@@ -2295,8 +2305,7 @@ impl Daemon {
         };
         let now = (self.clock)().as_millisecond();
         if crate::ticks::wake_near(state, now) {
-            tracing::info!("a tick is due before this op, so the op gets the tick rule");
-            return Attendance::None;
+            return Attendance::First;
         }
         Attendance::Run(run_id(state, state.segments))
     }
@@ -2445,7 +2454,7 @@ impl Daemon {
             }
         };
         if let Some(approval) = self.waiting {
-            return Ok(Response::Busy { approval });
+            return Ok(self.busy_response(approval));
         }
         // A person wrote, so a new chain of wakes starts. The store keeps
         // the mark, so a restart does not lose it (#131).
@@ -2461,6 +2470,11 @@ impl Daemon {
         let started = (self.clock)();
         // A new profile reaches the run before this message.
         self.reload_profile().await?;
+        // `discover_skills` reads the skills folder, and `load_skill` reads
+        // the overlay. So the overlay takes a change of the folder before
+        // the op, or the op can find a skill that it cannot load.
+        #[cfg(feature = "skills")]
+        self.sync_skills().await;
         // A tick that is due already runs first, so the op of this message
         // is the next segment, and its run id is known before it starts.
         busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
@@ -2490,10 +2504,9 @@ impl Daemon {
         self.write_always_block(inbound).await;
         // With no run yet, nothing can run before this op: the first run
         // that writes is its run. A wake that is near may take the run
-        // that the op expects, as it does for the tick rule below. Then
-        // no run is named, so no piece of a tick reaches the reader, and
-        // no tick reaches the files of an editor. The answer still comes
-        // whole at the end.
+        // that the op expects. Then no run is named, so no piece of a tick
+        // reaches the reader, and no tick reaches the files of an editor.
+        // The answer still comes whole at the end.
         match &before {
             Some(state) if crate::ticks::wake_near(state, (self.clock)().as_millisecond()) => {
                 tracing::info!("a wake is due before this op, so its pieces go to no reader");
@@ -2535,7 +2548,7 @@ impl Daemon {
             {
                 self.kit.gate_waiting = Some((routed, inbound.text.clone()));
             }
-            return Ok(Response::Waiting { approval });
+            return Ok(self.waiting_response(approval));
         }
         let state = self.op_state(&id).await?;
         #[cfg(feature = "gate")]
@@ -2638,7 +2651,7 @@ impl Daemon {
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
             Response::Pairing { code } => (pairing_text(code.as_deref()), false),
-            Response::Waiting { approval } => (self.waiting_text(approval), true),
+            Response::Waiting { approval, .. } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
         Ok(Some(Outgoing {
@@ -2880,7 +2893,7 @@ impl Daemon {
 
     async fn new_conversation(&mut self) -> Result<Response> {
         if let Some(approval) = self.waiting {
-            return Ok(Response::Busy { approval });
+            return Ok(self.busy_response(approval));
         }
         let id = self.assistant().clone();
         // A due tick runs before the clear, so its news is in the state.
@@ -3322,7 +3335,11 @@ impl Daemon {
         #[cfg(not(feature = "memory-cleanup"))]
         let room: Option<Room> = None;
         let reflection = if reflect {
-            crate::reflection::prompt_with(&passes, room.as_ref().map(|room| room.inside.as_str()))
+            crate::reflection::prompt_with(
+                &passes,
+                room.as_ref().map(|room| room.inside.as_str()),
+                self.kit.config.refine.is_some(),
+            )
         } else {
             None
         };
@@ -4045,9 +4062,7 @@ async fn oauth_request(connections: Option<&Connections>, request: Request) -> R
         } => Response::Disconnected {
             removed: connections.disconnect(&integration, &connection).await?,
         },
-        _ => Response::Connections {
-            entries: connections.list().await?,
-        },
+        _ => crate::oauth::listing(Some(&connections.lister())).await?,
     })
 }
 
@@ -6020,8 +6035,8 @@ mod tests {
         let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
         let empty = daemon.handle_request(UID, Request::Conversations).await;
         assert!(
-            matches!(&empty, Response::Conversations { entries, keep_days: 30, partial: false } if entries.is_empty()),
-            "an empty history lists no conversation"
+            matches!(&empty, Response::Conversations { entries, keep_days: 30, partial: false, owner: Some(owner) } if entries.is_empty() && *owner == config().owner.as_str()),
+            "an empty history lists no conversation and names its owner"
         );
         daemon
             .handle_request(UID, request("cli-1-1", "hello"))
@@ -8013,6 +8028,31 @@ mod tests {
             panic!("no listing");
         };
         assert!(sync_failure.is_none(), "a sync that works clears it");
+    }
+
+    /// Issue #261: a skill in the folder loaded nothing, and the log said
+    /// nothing.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_skill_with_no_refine_section_is_noted_once_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()))
+            .with_skills_dir(shelf.clone());
+        assert_eq!(daemon.unused_skills(&shelf), None, "no folder, no note");
+        let write = |name: &str| {
+            std::fs::create_dir_all(shelf.join(name)).unwrap();
+            let text = crate::skills::render(name, "Sort the inbox.", "Step.", None);
+            std::fs::write(shelf.join(name).join("SKILL.md"), text).unwrap();
+        };
+        write("one");
+        let note = daemon.unused_skills(&shelf).expect("the note");
+        assert!(note.contains("[refine]"), "{note}");
+        assert_eq!(daemon.unused_skills(&shelf), None, "one note a change");
+        write("two");
+        daemon.sync_skills().await;
+        assert_eq!(daemon.skills_unused.len(), 2, "the sync takes the note");
+        assert_eq!(daemon.unused_skills(&shelf), None);
     }
 
     #[cfg(feature = "skills")]
@@ -11027,6 +11067,7 @@ mod tests {
             Response::Spend {
                 since_ms: 0,
                 models: Vec::new(),
+                partial: true,
             }
         );
         daemon.handle_request(UID, request("s-1", "hello")).await;
@@ -11050,6 +11091,7 @@ mod tests {
             Response::Spend {
                 since_ms: later,
                 models: Vec::new(),
+                partial: false,
             }
         );
         assert!(matches!(
@@ -11303,6 +11345,25 @@ mod tests {
             calls >= 4,
             "each model turn so far is in the ledger: {usage}"
         );
+
+        // A placeholder of the mask, copied into a call, never runs (issue
+        // #261).
+        #[cfg(feature = "masking")]
+        {
+            let copied = daemon
+                .handle_request(
+                    UID,
+                    request(
+                        "r-3b",
+                        r#"use run_log {"view": "[littleguy hid this text from an earlier call to save room: 3000 characters. The call had the full text.]"}"#,
+                    ),
+                )
+                .await;
+            assert!(
+                reply_text(&copied).contains("Give the full text"),
+                "the tool refuses the copy"
+            );
+        }
 
         let failed = daemon
             .handle_request(UID, request("r-4", r#"use run_log {"view": "failures"}"#))
@@ -12051,6 +12112,17 @@ mod tests {
             )
             .await;
         assert_eq!(reply_text(&loaded), "got: Do it well.");
+
+        // Issue #274: a message reads the folder first, so a skill that
+        // `discover_skills` shows loads with no tick between.
+        write("plan-a-trip", "Plan a trip by train.");
+        let at_once = daemon
+            .handle_request(
+                UID,
+                request("s-5", "use load_skill {\"name\": \"plan-a-trip\"}"),
+            )
+            .await;
+        assert_eq!(reply_text(&at_once), "got: Do it well.");
     }
 
     /// The gate names the skill that fits the message under the clock line,
@@ -12728,6 +12800,8 @@ mod tests {
     mod flow;
     #[cfg(feature = "google")]
     mod google;
+    #[cfg(all(feature = "api", feature = "google", feature = "heartbeat"))]
+    mod grants;
     #[cfg(all(feature = "heartbeat-chat", feature = "discord"))]
     mod heartbeat_chat;
     #[cfg(feature = "held-memory")]

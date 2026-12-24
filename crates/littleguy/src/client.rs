@@ -12,8 +12,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::protocol::{
-    ApprovalEntry, ConnectionEntry, GoalEntry, IdeaEntry, MAX_REQUEST_BYTES, OverlayEntry,
-    PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
+    ApprovalEntry, ConnectNeed, ConnectionEntry, GoalEntry, IdeaEntry, MAX_REQUEST_BYTES,
+    OverlayEntry, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
 };
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
@@ -247,7 +247,25 @@ fn render_ended(ends: &[crate::protocol::EndItem]) -> String {
         .join("\n")
 }
 
-/// What `lg recall` prints: one line per hit, best first.
+/// The lines under a recalled finding: what its quote leaves out, and its
+/// quote when `text` does not show it. The support pass can keep a better
+/// quote than the one in the text. Both are outside text, so each stays on
+/// one line and shows each control character as a mark.
+fn grounding_lines(hit: &crate::protocol::RecallHit) -> String {
+    let shown = littleguy_core::quote::split(&hit.text).quote;
+    let quote = hit.quote.as_ref().filter(|_| hit.quote != shown);
+    [("missing", hit.missing.as_ref()), ("quote", quote)]
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let value = one_line(value?);
+            Some(format!("\n  {name}: {value}"))
+        })
+        .collect()
+}
+
+/// What `lg recall` prints: one line per hit, best first. A finding shows
+/// its support grade before its text, so a weak one does not read as an
+/// ordinary hit (issue #328).
 fn render_recalled(
     hits: &[crate::protocol::RecallHit],
     dropped: Option<&crate::protocol::RecallDropped>,
@@ -286,7 +304,15 @@ fn render_recalled(
                 .via
                 .as_ref()
                 .map_or_else(String::new, |via| format!(" (through {})", via.entity));
-            format!("[{}{at}{old}] {}{through}", hit.kind, hit.text)
+            let support = hit.support.as_deref().map_or_else(String::new, |support| {
+                format!(" (support: {})", code_text::text(support))
+            });
+            let disputed = if hit.disputed { " (disputed)" } else { "" };
+            let grounding = grounding_lines(hit);
+            format!(
+                "[{}{at}{old}{support}{disputed}] {}{through}{grounding}",
+                hit.kind, hit.text
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -328,14 +354,40 @@ pub fn render(response: &Response) -> (String, bool) {
             String::from("no paired sender has that id. A sender from the config file stays"),
             false,
         ),
-        Response::Waiting { approval } => (
+        Response::Waiting {
+            approval,
+            connect: Some(need),
+        } => (
+            format!(
+                "request #{approval} waits for an account. {}",
+                connect_steps(*approval, need)
+            ),
+            true,
+        ),
+        Response::Busy {
+            approval,
+            connect: Some(need),
+        } => (
+            format!(
+                "the assistant waits for an account on request #{approval}. {}",
+                connect_steps(*approval, need)
+            ),
+            false,
+        ),
+        Response::Waiting {
+            approval,
+            connect: None,
+        } => (
             format!(
                 "waiting for approval of request #{approval}. Run `lg approvals` to read it, \
                  then `lg approve {approval}` or `lg deny {approval}`"
             ),
             true,
         ),
-        Response::Busy { approval } => (
+        Response::Busy {
+            approval,
+            connect: None,
+        } => (
             format!(
                 "the assistant waits for a decision on request #{approval}. Decide it first \
                  with `lg approve {approval}` or `lg deny {approval}`"
@@ -423,19 +475,35 @@ pub fn render(response: &Response) -> (String, bool) {
             ),
             false,
         ),
-        Response::Reloaded { applied, restart } => (render_reload(applied, restart), true),
+        Response::Reloaded {
+            applied,
+            restart,
+            notes,
+        } => (render_reload(applied, restart, notes), true),
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
         Response::Answered => (String::from("the editor answer is in"), true),
+        Response::EditorThread { joined: true } => (
+            String::from("the thread is in the conversation that goes on"),
+            true,
+        ),
+        Response::EditorThread { joined: false } => (
+            String::from("the thread has no message in the conversation that goes on"),
+            true,
+        ),
         Response::Stopped { stopped: true } => (String::from("the op stops"), true),
         Response::Stopped { stopped: false } => (String::from("no op of that message runs"), true),
         Response::Conversations {
             entries,
             keep_days,
             partial,
-        } => (render_conversations(entries, *keep_days, *partial), true),
+            owner,
+        } => (
+            render_conversations(entries, *keep_days, *partial, owner.as_deref()),
+            true,
+        ),
         Response::Conversation { turns, .. } => (render_past(turns), true),
         Response::FoundPast { phrase, hits, more } => (render_found(phrase, hits, *more), true),
         Response::Workspace { files } => (render_workspace(files), true),
@@ -445,13 +513,16 @@ pub fn render(response: &Response) -> (String, bool) {
             answered,
         } => (render_plans(goals, ideas, answered), true),
         Response::SqlProfile { profile } => (render_sql(profile), true),
-        Response::Spend { models, .. } => (render_spend(models), true),
+        Response::Spend {
+            models, partial, ..
+        } => (render_spend(models, *partial), true),
         Response::Ahead {
             now_ms,
             hours,
             timer_ms,
             heartbeat,
             entries,
+            ..
         } => (
             render_ahead(*now_ms, *hours, *timer_ms, heartbeat.as_ref(), entries),
             true,
@@ -740,6 +811,29 @@ fn metaskill_line(metaskill: &crate::protocol::MetaskillEntry) -> String {
         "metaskill · {source} · version {version} · mode {}",
         metaskill.mode
     )
+}
+
+/// The answer to a command that changes the metaskill, as the CLI prints
+/// it: `done` and the version line in place of the skills listing. A
+/// failed sync still goes first, as in the listing. Any other answer, such
+/// as a refusal, prints as [`render`] does.
+#[must_use]
+pub fn render_metaskill_done(response: &Response, done: &str) -> (String, bool) {
+    let Response::Skills {
+        metaskill,
+        sync_failure,
+        ..
+    } = response
+    else {
+        return render(response);
+    };
+    let lines: Vec<String> = sync_failure
+        .iter()
+        .map(|failure| format!("error: {failure}"))
+        .chain(std::iter::once(done.to_owned()))
+        .chain(metaskill.iter().map(|metaskill| metaskill_line(metaskill)))
+        .collect();
+    (lines.join("\n"), true)
 }
 
 /// The metaskill, its version line first, and each problem of a refused
@@ -1183,6 +1277,20 @@ fn render_lately(
     lines.join("\n")
 }
 
+/// The regular noun `one` for `count` things: `call` for 1, else `calls`.
+fn noun(count: u64, one: &str) -> String {
+    if count == 1 {
+        one.to_owned()
+    } else {
+        format!("{one}s")
+    }
+}
+
+/// `count` with its noun, such as `1 call` or `2 calls`.
+fn counted(count: u64, one: &str) -> String {
+    format!("{count} {}", noun(count, one))
+}
+
 /// The diary (ADR `the-owner-reads-the-diary`): one line for each day,
 /// today first, with a bar of up to ten blocks for its share of the
 /// busiest day.
@@ -1191,12 +1299,13 @@ fn render_diary(zone: &str, partial: bool, days: &[littleguy_core::diary::Day]) 
     for day in days {
         let blocks = usize::try_from(day.bar.div_ceil(10)).unwrap_or(10);
         lines.push(format!(
-            "{}  {:<10} {:>4} calls  {:>9}  {} ticks, {} with a model call",
+            "{}  {:<10} {:>4} {:<5}  {:>11}  {}, {} with a model call",
             day.label,
             "#".repeat(blocks),
             day.calls,
+            noun(day.calls, "call"),
             day.cost(),
-            day.ticks,
+            counted(day.ticks, "tick"),
             day.spent_ticks()
         ));
     }
@@ -1443,8 +1552,13 @@ fn render_brief_wait(
                     )
                 },
             );
+            let moved = if morning.moved {
+                " (not the slot of today)"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{}  brief {}  {first}",
+                "{}  brief {}{moved}  {first}",
                 morning.date,
                 clock(morning.brief)
             ));
@@ -1452,7 +1566,7 @@ fn render_brief_wait(
     }
     if partial {
         lines.push(String::from(
-            "the runtime purged old runs, so older turns of the window are gone",
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing",
         ));
     }
     let advice = advice(wait, brief);
@@ -1526,43 +1640,42 @@ fn render_ahead(
     lines.join("\n")
 }
 
-/// One line per goal and per idea, with its number.
-/// The SQL profile as lines: the slowest statements by total time, each
-/// with its runs and the flags of its plan (ADR sql-profiling).
 /// One line for each model, then the total. A cost with unpriced calls is
-/// a floor, so it carries a `+`.
-fn render_spend(models: &[crate::protocol::ModelSpend]) -> String {
-    if models.is_empty() {
-        return String::from("no model calls");
-    }
-    let dollars = |micros: u64, floor: bool| {
-        let cents = micros.div_ceil(10_000);
-        format!(
-            "${}.{:02}{}",
-            cents / 100,
-            cents % 100,
-            if floor { "+" } else { "" }
-        )
-    };
+/// a floor, so it carries a `+`. A `partial` window starts before the
+/// oldest call that the ledger keeps, and a last line says so.
+fn render_spend(models: &[crate::protocol::ModelSpend], partial: bool) -> String {
+    use littleguy_core::diary::dollars;
+
     let mut lines: Vec<String> = models
         .iter()
         .map(|row| {
             format!(
-                "{}: {} calls, {} in, {} out, {}",
+                "{}: {}, {} in, {} out, {}",
                 row.model,
-                row.calls,
+                counted(row.calls, "call"),
                 row.input_tokens,
                 row.output_tokens,
                 dollars(row.cost_usd_micros, row.unpriced_calls > 0)
             )
         })
         .collect();
-    let total: u64 = models.iter().map(|row| row.cost_usd_micros).sum();
-    let floor = models.iter().any(|row| row.unpriced_calls > 0);
-    lines.push(format!("total: {}", dollars(total, floor)));
+    if models.is_empty() {
+        lines.push(String::from("no model calls in this window"));
+    } else {
+        let total: u64 = models.iter().map(|row| row.cost_usd_micros).sum();
+        let floor = models.iter().any(|row| row.unpriced_calls > 0);
+        lines.push(format!("total: {}", dollars(total, floor)));
+    }
+    if partial {
+        lines.push(String::from(
+            "the ledger keeps the runs of [runs] keep_days only, so older calls may be gone",
+        ));
+    }
     lines.join("\n")
 }
 
+/// The SQL profile as lines: the slowest statements by total time, each
+/// with its runs and the flags of its plan (ADR sql-profiling).
 fn render_sql(profile: &littleguy_stores::sql_profile::Snapshot) -> String {
     use littleguy_stores::sql_profile::millis;
     let mut lines = vec![format!(
@@ -1657,9 +1770,20 @@ fn render_history(turns: &[Turn]) -> String {
         .join("\n\n")
 }
 
-/// The past conversations, one line each, under the retention window.
-fn render_conversations(entries: &[ConversationEntry], keep_days: u32, partial: bool) -> String {
-    let mut lines = vec![keep_line(keep_days)];
+/// The past conversations, one line each, under the owner and the
+/// retention window. The owner line shows why a history is empty after a
+/// start under another `$USER` (issue #424).
+fn render_conversations(
+    entries: &[ConversationEntry],
+    keep_days: u32,
+    partial: bool,
+    owner: Option<&str>,
+) -> String {
+    let mut lines: Vec<String> = owner
+        .map(|owner| format!("owner: {owner}"))
+        .into_iter()
+        .collect();
+    lines.push(keep_line(keep_days));
     if entries.is_empty() {
         lines.push(String::from("no conversation yet"));
     }
@@ -1773,8 +1897,9 @@ fn render_past(turns: &[PastTurn]) -> String {
         .join("\n\n")
 }
 
-/// The sections a reload applied, and the sections that wait.
-fn render_reload(applied: &[String], restart: &[String]) -> String {
+/// The sections a reload applied, the sections that wait, and what to
+/// write for each retired key.
+fn render_reload(applied: &[String], restart: &[String], notes: &[String]) -> String {
     let mut lines = vec![if applied.is_empty() {
         String::from("the config changed nothing that runs")
     } else {
@@ -1786,6 +1911,7 @@ fn render_reload(applied: &[String], restart: &[String]) -> String {
             restart.join(", ")
         ));
     }
+    lines.extend(notes.iter().map(|note| format!("note: {note}")));
     lines.join("\n")
 }
 
@@ -1818,14 +1944,39 @@ fn render_overlay_line(entry: &OverlayEntry) -> String {
     )
 }
 
-/// Each call that waits, with what it does.
+/// What the owner does about request `approval`, which waits for a
+/// connect. It never names `lg approve`: an approval with no connection
+/// only makes the call ask again, and a call asks a few times at most.
+fn connect_steps(approval: i64, need: &ConnectNeed) -> String {
+    format!(
+        "Run `{}`, and the call goes on by itself. `lg history` then shows the answer. \
+         To go on without the account, run `lg deny {approval}`",
+        need.command()
+    )
+}
+
+/// Each call that waits, with what it does. A call that waits for a
+/// connect says how to connect.
 fn render_approvals(entries: &[ApprovalEntry]) -> String {
     if entries.is_empty() {
-        return String::from("no calls wait for approval");
+        return String::from("no calls wait for an approval or a connect");
     }
     entries
         .iter()
-        .map(|e| format!("#{} {}\n{}", e.id, e.tool, e.text))
+        .map(|e| {
+            e.connect.as_ref().map_or_else(
+                || format!("#{} {}\n{}", e.id, e.tool, e.text),
+                |need| {
+                    format!(
+                        "#{} {} (waits for a connect)\n{}\n{}",
+                        e.id,
+                        e.tool,
+                        e.text,
+                        connect_steps(e.id, need)
+                    )
+                },
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -1939,17 +2090,53 @@ mod tests {
         let (text, ok) = render(&Response::Reloaded {
             applied: names(&["system", "camel"]),
             restart: names(&["ui"]),
+            notes: names(&["[tools] tick_writes is retired"]),
         });
         assert!(ok);
         assert_eq!(
             text,
-            "applied: system, camel\nat the next start of `lg serve`: ui"
+            "applied: system, camel\nat the next start of `lg serve`: ui\n\
+             note: [tools] tick_writes is retired"
         );
         let (text, _) = render(&Response::Reloaded {
             applied: Vec::new(),
             restart: Vec::new(),
+            notes: Vec::new(),
         });
         assert_eq!(text, "the config changed nothing that runs");
+    }
+
+    #[test]
+    fn the_history_names_its_owner() {
+        let (text, ok) = render(&Response::Conversations {
+            entries: Vec::new(),
+            keep_days: 30,
+            partial: false,
+            owner: Some(String::from("bob")),
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            format!("owner: bob\n{}\nno conversation yet", keep_line(30))
+        );
+    }
+
+    #[test]
+    fn a_history_of_an_older_daemon_has_no_owner_line() {
+        let line = r#"{"kind":"conversations","entries":[],"keep_days":30,"partial":false}"#;
+        let answer: Response = serde_json::from_str(line).unwrap();
+        let (text, _) = render(&answer);
+        assert_eq!(text, format!("{}\nno conversation yet", keep_line(30)));
+    }
+
+    #[test]
+    fn a_reload_of_a_profile_section_has_no_empty_applied_line() {
+        let (text, _) = render(&Response::Reloaded {
+            applied: Vec::new(),
+            restart: vec![String::from("ui")],
+            notes: Vec::new(),
+        });
+        assert!(!text.contains("applied:"), "{text}");
     }
 
     #[test]
@@ -1961,6 +2148,7 @@ mod tests {
             Response::Reloaded {
                 applied: Vec::new(),
                 restart: Vec::new(),
+                notes: Vec::new(),
             }
         );
     }
@@ -1993,6 +2181,34 @@ mod tests {
             kept: 1,
         });
         assert_eq!(text, "littleguy (on its own, earlier): The build broke.");
+    }
+
+    /// Issue #384: a write of the metaskill says so, and prints no list
+    /// of the skills. A failed sync and a refusal still show.
+    #[test]
+    fn a_metaskill_command_says_what_it_did() {
+        let mut listing = serde_json::json!({
+            "kind": "skills", "skills": [], "invalid": [], "drafts": [],
+            "metaskill": {"text": "# Metaskill\n", "shipped": false,
+                          "digest": "0123456789abcdef", "sections": [],
+                          "max_section_chars": 1500},
+        });
+        let read = |value: &serde_json::Value| serde_json::from_value::<Response>(value.clone());
+        let done = render_metaskill_done(&read(&listing).unwrap(), "the metaskill is written");
+        let line = "the metaskill is written\n\
+                    metaskill · edited · version 0123456789ab · mode shelf";
+        assert_eq!(done, (line.to_owned(), true));
+
+        listing["sync_failure"] = "no space".into();
+        let (text, ok) =
+            render_metaskill_done(&read(&listing).unwrap(), "the metaskill is written");
+        assert!(ok);
+        assert_eq!(text, format!("error: no space\n{line}"));
+
+        let refused = Response::Error {
+            message: String::from("the metaskill is not written: x"),
+        };
+        assert_eq!(render_metaskill_done(&refused, "done"), render(&refused));
     }
 
     #[test]
@@ -2123,6 +2339,10 @@ mod tests {
             name: None,
             at: Some(String::from("2026-12-08T09:00:00Z")),
             undated: false,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: None,
         };
         assert_eq!(
@@ -2145,12 +2365,14 @@ mod tests {
         let mut yesterday = Day::new(String::from("Wed 2026-12-09"), 0, 1);
         yesterday.calls = 1;
         yesterday.cost_usd_micros = 1;
+        yesterday.ticks = 1;
+        yesterday.quiet_ticks = 1;
         yesterday.bar = 1;
         assert_eq!(
             render_diary("UTC", true, &[today, yesterday]),
             "days in UTC, today first\n\
-             Thu 2026-12-10  ##########   12 calls     $0.05+  24 ticks, 4 with a model call\n\
-             Wed 2026-12-09  #             1 calls      $0.01  0 ticks, 0 with a model call\n\
+             Thu 2026-12-10  ##########   12 calls      $0.042+  24 ticks, 4 with a model call\n\
+             Wed 2026-12-09  #             1 call     $0.000001  1 tick, 0 with a model call\n\
              the tick log keeps its newest rows only, so older ticks are gone"
         );
     }
@@ -2273,17 +2495,20 @@ mod tests {
             .map(|n| Day {
                 date: format!("2026-12-0{n}"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             })
             .collect();
         days.push(Day {
             date: String::from("2026-12-06"),
             brief: 450,
+            moved: false,
             turns: vec![400],
         });
         days.push(Day {
             date: String::from("2026-12-07"),
-            brief: 450,
+            brief: 435,
+            moved: true,
             turns: Vec::new(),
         });
         let brief = Brief {
@@ -2298,7 +2523,10 @@ mod tests {
              you wrote after it on 5, before it on 1, not at all on 1"
         );
         assert_eq!(lines[1], "median wait 1h 40m");
-        assert_eq!(lines[2], "2026-12-07  brief 07:30  no turn");
+        assert_eq!(
+            lines[2],
+            "2026-12-07  brief 07:15 (not the slot of today)  no turn"
+        );
         assert_eq!(
             lines[3],
             "2026-12-06  brief 07:30  first turn 06:40, before the brief"
@@ -2307,11 +2535,16 @@ mod tests {
             lines[4],
             "2026-12-05  brief 07:30  first turn 09:10 (+1h 40m)"
         );
-        assert_eq!(lines[lines.len() - 2], "[brief]");
+        assert!(
+            lines[lines.len() - 2].ends_with(
+                "set this in the [brief] section of lg.toml, keep its other keys, and run lg reload:"
+            ),
+            "{text}"
+        );
         assert_eq!(lines[lines.len() - 1], "schedule = \"55 8 * * *\"");
         assert_eq!(
             render_brief_wait(28, true, None, &tally(&[])),
-            "the runtime purged old runs, so older turns of the window are gone\n\
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing\n\
              lg.toml has no [brief], so no brief waits. Add one to get a morning brief."
         );
     }
@@ -2331,7 +2564,7 @@ mod tests {
         };
         assert_eq!(
             render_rhythm("UTC", 28, true, &rhythm, Some(&beat)),
-            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, put this in lg.toml and run lg reload:\n[heartbeat]\nquiet = \"23:00-07:00\""
+            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, set this in the [heartbeat] section of lg.toml, keep its other keys, and run lg reload:\nquiet = \"23:00-07:00\""
         );
     }
 
@@ -2475,6 +2708,7 @@ mod tests {
                 at_ms: now + hour,
                 reason: Reason::Heartbeat,
                 id: None,
+                slot: None,
                 about: String::new(),
                 spends: Some(false),
             },
@@ -2482,6 +2716,7 @@ mod tests {
                 at_ms: now + 3 * hour,
                 reason: Reason::Booked,
                 id: Some(4),
+                slot: None,
                 about: String::from("the deploy"),
                 spends: None,
             },
@@ -2505,6 +2740,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("check \u{202e}ih\u{200b}"),
             spends: None,
         }];
@@ -2526,6 +2762,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("a\nb\tc\rd"),
             spends: None,
         }];
@@ -2566,7 +2803,7 @@ mod tests {
 
     #[test]
     fn the_spend_lists_each_model_and_a_total() {
-        assert_eq!(render_spend(&[]), "no model calls");
+        assert_eq!(render_spend(&[], false), "no model calls in this window");
         let row = |model: &str, cost, unpriced| crate::protocol::ModelSpend {
             model: model.to_owned(),
             calls: 3,
@@ -2576,15 +2813,28 @@ mod tests {
             unpriced_calls: unpriced,
         };
         assert_eq!(
-            render_spend(&[row("sonnet", 1_234_567, 0), row("haiku", 5_000, 0)]),
-            "sonnet: 3 calls, 900 in, 120 out, $1.24\n\
-             haiku: 3 calls, 900 in, 120 out, $0.01\n\
-             total: $1.24"
+            render_spend(
+                &[row("sonnet", 1_234_567, 0), row("haiku", 5_000, 0)],
+                false
+            ),
+            "sonnet: 3 calls, 900 in, 120 out, $1.234567\n\
+             haiku: 3 calls, 900 in, 120 out, $0.005\n\
+             total: $1.239567"
         );
         // An unpriced call makes the cost a floor.
         assert_eq!(
-            render_spend(&[row("free", 0, 2)]),
+            render_spend(&[row("free", 0, 2)], false),
             "free: 3 calls, 900 in, 120 out, $0.00+\ntotal: $0.00+"
+        );
+        let one = crate::protocol::ModelSpend {
+            calls: 1,
+            ..row("one", 1, 0)
+        };
+        assert_eq!(
+            render_spend(&[one], true),
+            "one: 1 call, 900 in, 120 out, $0.000001\n\
+             total: $0.000001\n\
+             the ledger keeps the runs of [runs] keep_days only, so older calls may be gone"
         );
     }
 
@@ -2946,6 +3196,10 @@ mod tests {
             name: None,
             at: None,
             undated: false,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: Some(crate::protocol::RecallVia {
                 entity: String::from("littleguy"),
                 seed: String::from("zerg | depends on | littleguy"),
@@ -2955,6 +3209,55 @@ mod tests {
         assert_eq!(
             render_recalled(&[hit], None),
             "[fact] littleguy | runs on | AletheiaDB (through littleguy)"
+        );
+    }
+
+    /// Issue 328: `lg recall` shows the grade of a finding before its text.
+    #[test]
+    fn a_recalled_finding_shows_its_grade() {
+        let hit = |support: Option<&str>, disputed| crate::protocol::RecallHit {
+            kind: String::from("finding"),
+            text: String::from("It floods.\n> High tide is at noon."),
+            score_permille: 500,
+            current: true,
+            block: None,
+            name: Some(String::from("cove")),
+            at: Some(String::from("2026-12-08T09:00:00Z")),
+            undated: false,
+            quote: Some(String::from("High tide is at noon.")),
+            support: support.map(str::to_owned),
+            missing: None,
+            disputed,
+            via: None,
+        };
+        let text = "It floods.\n> High tide is at noon.";
+        assert_eq!(
+            render_recalled(&[hit(Some("none"), false)], None),
+            format!("[finding 2026-12-08T09:00:00Z (support: none)] {text}")
+        );
+        assert_eq!(
+            render_recalled(&[hit(Some("full"), true)], None),
+            format!("[finding 2026-12-08T09:00:00Z (support: full) (disputed)] {text}")
+        );
+        assert_eq!(
+            render_recalled(&[hit(None, false)], None),
+            format!("[finding 2026-12-08T09:00:00Z] {text}"),
+            "the support pass has not read it"
+        );
+        // The better quote of the support pass is not in the text. Both
+        // fields are outside text, so each stays on its line with no
+        // control character.
+        let better = crate::protocol::RecallHit {
+            quote: Some(String::from("The cove floods\u{1b}[2J.")),
+            missing: Some(String::from("the\nday")),
+            ..hit(Some("partial"), false)
+        };
+        assert_eq!(
+            render_recalled(&[better], None),
+            format!(
+                "[finding 2026-12-08T09:00:00Z (support: partial)] {text}\n  \
+                 missing: the<U+000A>day\n  quote: The cove floods<U+001B>[2J."
+            )
         );
     }
 
@@ -2970,6 +3273,10 @@ mod tests {
             name: None,
             at: Some(String::from("2026-03-01T00:00:00Z")),
             undated: true,
+            quote: None,
+            support: None,
+            missing: None,
+            disputed: false,
             via: None,
         };
         let (text, ok) = render(&Response::Recalled {
@@ -3299,6 +3606,64 @@ mod tests {
             render(&Response::Pairs { entries }).0,
             "cli\tuid:1\towner\ndiscord\tdiscord:2\tpaired"
         );
+    }
+
+    /// Issue #501: `lg approve` on a connect request is a false
+    /// "connected", so no text of the CLI names it.
+    #[test]
+    fn a_wait_for_a_connect_names_the_connect_and_not_the_approval() {
+        let need = || {
+            Some(ConnectNeed {
+                integration: Some(String::from("acme")),
+            })
+        };
+        let waiting = Response::Waiting {
+            approval: 7,
+            connect: need(),
+        };
+        let busy = Response::Busy {
+            approval: 7,
+            connect: need(),
+        };
+        let listed = Response::Approvals {
+            entries: vec![ApprovalEntry {
+                id: 7,
+                tool: String::from("api_get"),
+                text: String::from("Connect `acme`, then the call goes on."),
+                connect: need(),
+            }],
+        };
+        for (response, succeeds) in [(waiting, true), (busy, false), (listed, true)] {
+            let (text, ok) = render(&response);
+            assert_eq!(ok, succeeds, "{text}");
+            assert!(text.contains("#7"), "{text}");
+            assert!(text.contains("`lg connect acme`"), "{text}");
+            assert!(text.contains("`lg deny 7`"), "{text}");
+            assert!(!text.contains("lg approve"), "{text}");
+        }
+        let (unnamed, _) = render(&Response::Waiting {
+            approval: 7,
+            connect: Some(ConnectNeed { integration: None }),
+        });
+        assert!(unnamed.contains("`lg connect <integration>`"), "{unnamed}");
+    }
+
+    #[test]
+    fn a_wait_for_an_approval_names_the_approval() {
+        for response in [
+            Response::Waiting {
+                approval: 7,
+                connect: None,
+            },
+            Response::Busy {
+                approval: 7,
+                connect: None,
+            },
+        ] {
+            let (text, _) = render(&response);
+            assert!(text.contains("`lg approve 7`"), "{text}");
+            assert!(!text.contains("lg connect"), "{text}");
+        }
     }
 
     #[test]

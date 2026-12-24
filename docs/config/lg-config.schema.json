@@ -1352,7 +1352,7 @@
           ]
         },
         "conflict_floor": {
-          "description": "The similarity floor, from 0 to 1, of an older entry that a new\nfact may make false (ADR `a-fact-ends-what-it-makes-false`). The\ncheck asks a model only about an entry over it. When unset, 0.55.",
+          "description": "The similarity floor, from 0 to 1, of an older entry that a new\nfact may make false (ADR `a-fact-ends-what-it-makes-false`). The\ncheck asks a model only about an entry over it. When unset, 0.55,\nwhich is for a model embedder. The local hashing embedder scores a\nchanged fact lower, often from 0.4 to 0.5: try 0.35 with it.",
           "format": "double",
           "maximum": 1.0,
           "minimum": 0.0,
@@ -1800,6 +1800,13 @@
             "null"
           ]
         },
+        "git_token_env": {
+          "description": "The variable that holds the token of the git proxy and of the\nproject Sprites, such as `ZERG_MCP_TOKEN`. The default is the\n`bearer_env` of `[san_mateo] remote`. With `token_env` there, set\nthis key and `git_url`: a grant token opens no git proxy.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "git_url": {
           "description": "The base URL of the git proxy, such as `https://zerg.example/git`.\nThe default takes the URL of `[san_mateo] remote` and puts `/git`\nin place of its last `/sm`.",
           "type": [
@@ -1881,20 +1888,29 @@
     },
     "RawRemote": {
       "additionalProperties": false,
-      "description": "A San Mateo proxy elsewhere (littleguy ADR 0062, zerg ADR 0018).",
+      "description": "A San Mateo elsewhere (ADR `calls-through-a-grant`).",
       "properties": {
         "bearer_env": {
-          "description": "The variable that holds the bearer token of the proxy.",
-          "type": "string"
+          "description": "The older form, for one release more: the variable that holds the\nbearer token of a proxy. A call then goes to\n`<url>/<integration>/proxy/<path>`. Use `token_env`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "token_env": {
+          "description": "The variable that holds the San Mateo grant token.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "url": {
-          "description": "The base URL of the proxy. A call goes to\n`<url>/<integration>/proxy/<path>`.",
+          "description": "The base URL of the remote. With `token_env`, a call goes to\n`<url>/grant/proxy/<integration>/<path>`.",
           "type": "string"
         }
       },
       "required": [
-        "url",
-        "bearer_env"
+        "url"
       ],
       "type": "object"
     },
@@ -2131,7 +2147,7 @@
               "type": "null"
             }
           ],
-          "description": "A San Mateo proxy elsewhere, such as zerg, that keeps the\nconnections. Each call then goes there, and lg keeps no token."
+          "description": "A San Mateo elsewhere, such as zerg, that keeps the connections.\nEach call then goes there, and lg keeps no credential."
         }
       },
       "type": "object"
@@ -2799,7 +2815,7 @@
         },
         {
           "const": "code",
-          "description": "Run code with `run_code`, `start_job` and `run_script`, even outside\na project.",
+          "description": "Run code with `run_code` and `start_job`, even outside a project. A\nsaved script needs no grant: `run_script` runs one that you accepted.",
           "type": "string"
         }
       ]
@@ -2976,7 +2992,7 @@
       "description": "The jobs that run outside a turn, when the config has the section."
     },
     "mask_tool_results_over": {
-      "description": "Hide a tool result of more than this many characters once the model\nanswered the message that called it (ADR\n`old-tool-results-are-masked`). When unset, it is 1000. 0 sends each\nresult in full.",
+      "description": "Hide a tool result of more than this many characters once the model\nanswered the message that called it, and each string of that size in\nthe arguments of the call (ADR `old-tool-results-are-masked`). When\nunset, it is 1000. 0 sends each result and argument in full.",
       "format": "uint32",
       "minimum": 0,
       "type": [

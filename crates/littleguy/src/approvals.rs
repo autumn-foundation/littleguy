@@ -17,7 +17,7 @@ use autumn_harvest_agent::{Approval, AuthorizationAnswer};
 use littleguy_channels::{Button, ButtonStyle, Service};
 use littleguy_stores::ApprovalRecord;
 
-use crate::protocol::{Happened, UndoStep};
+use crate::protocol::{ConnectNeed, Happened, UndoStep};
 
 /// The custom id prefix of the buttons.
 pub const BUTTON_PREFIX: &str = "lg";
@@ -143,6 +143,14 @@ pub fn connect_integration(record: &ApprovalRecord) -> Option<&str> {
     record.arguments[CONNECT_KEY]
         .as_str()
         .filter(|key| !key.is_empty())
+}
+
+/// The account that `record` waits for, if it is a connect request.
+#[must_use]
+pub fn connect_need(record: &ApprovalRecord) -> Option<ConnectNeed> {
+    is_connect(record).then(|| ConnectNeed {
+        integration: connect_integration(record).map(str::to_owned),
+    })
 }
 
 /// The arguments of a connect request for `integration`.

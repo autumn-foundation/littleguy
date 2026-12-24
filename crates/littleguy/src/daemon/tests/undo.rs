@@ -282,7 +282,13 @@ async fn the_owner_undoes_a_note_while_a_later_call_waits() {
     let first = daemon.handle_request(UID, request("u-0", "milk")).await;
     assert_eq!(reply_text(&first), "Done.");
     let paused = daemon.handle_request(UID, request("u-1", "note it")).await;
-    assert_eq!(paused, Response::Waiting { approval: 1 });
+    assert_eq!(
+        paused,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
     assert_eq!(drinks(&daemon), "coffee");
 
     let entry = waiting(&mut daemon).await;
@@ -507,7 +513,13 @@ async fn the_owner_answers_an_unknown_outcome() {
     let mut daemon = open_with_pause(dir.path(), &config, &model, pause);
     daemon.handle_request(UID, request("u-1", "go")).await;
     let next = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
-    assert_eq!(next, Response::Waiting { approval: 2 });
+    assert_eq!(
+        next,
+        Response::Waiting {
+            approval: 2,
+            connect: None
+        }
+    );
     let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
     let reason = stores.open_approvals().unwrap()[0].reason.clone();
     let entry = waiting(&mut daemon).await;

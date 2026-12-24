@@ -270,6 +270,14 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
                 id: 1,
                 tool: String::from("run_code"),
                 text: String::from("x"),
+                // An editor of an older `lg-acp` drops the undo steps.
+                undo: vec![crate::protocol::UndoStep {
+                    call: String::from("1:0"),
+                    tool: String::from("note"),
+                    text: String::new(),
+                }],
+                approval_ends_undo: true,
+                happened: vec![crate::protocol::Happened::Ran],
             }],
         }),
         WireResponse::Approvals {

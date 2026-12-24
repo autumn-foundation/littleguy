@@ -191,6 +191,8 @@ mod tools;
 mod trace;
 #[cfg(feature = "masking")]
 mod uncopied;
+#[cfg(feature = "reversibility")]
+mod undo_steps;
 mod unread;
 mod wake;
 #[cfg(feature = "research")]
@@ -321,8 +323,13 @@ enum Command {
     /// Show the reversibility counters of the assistant: each tool call
     /// that ran under `[reversibility] mode = "shadow"`, and what the gate
     /// of `enforce` would have asked or denied (ADR
-    /// `write-reversibility-in-shadow`). It changes nothing.
-    Reversibility,
+    /// `write-reversibility-in-shadow`). With `clear`, trust the class of a
+    /// tool again (ADR `the-owner-undoes-a-step`).
+    Reversibility {
+        /// Without a command, it shows the counters and changes nothing.
+        #[command(subcommand)]
+        command: Option<ReversibilityCommand>,
+    },
     /// Show the diary: what each local day cost, beside the ticks that ran
     /// on their own that day (ADR `the-owner-reads-the-diary`).
     Diary {
@@ -388,6 +395,27 @@ enum Command {
         /// Why, for the assistant.
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Undo an earlier step of the op that waits, and each step after it.
+    /// It needs `[reversibility] mode = "enforce"`. The undo runs before
+    /// the next turn of the assistant, so then approve or deny the request
+    /// (ADR `the-owner-undoes-a-step`).
+    Undo {
+        /// The step, from `lg approvals`: its `round:position` or its call
+        /// id.
+        call: String,
+        /// The request number. Without it, the request that waits.
+        #[arg(long)]
+        request: Option<i64>,
+    },
+    /// Say what happened to an earlier call whose outcome nobody knows. It
+    /// lifts the hold on its tool. Then approve or deny the request (ADR
+    /// `the-owner-undoes-a-step`).
+    Reconcile {
+        /// The request number, from `lg approvals`.
+        id: i64,
+        /// What happened.
+        happened: protocol::Happened,
     },
     /// Print a one-time link that signs a browser in to the web pages.
     Ui,
@@ -549,6 +577,17 @@ fn keys(args: KeysArgs, env: &Env) -> Result<bool> {
     )?;
     out::line(&text)?;
     Ok(true)
+}
+
+/// The `lg reversibility` commands.
+#[derive(Debug, Subcommand)]
+enum ReversibilityCommand {
+    /// Trust the class of `tool` again, after it broke that class (ADR
+    /// `the-owner-undoes-a-step`).
+    Clear {
+        /// The tool, from `lg reversibility`.
+        tool: String,
+    },
 }
 
 /// The `lg refine` commands. Each one needs a `[refine]` section.
@@ -3170,7 +3209,10 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
         Command::Lately { hours } => ask(&socket, &Request::Lately { hours: Some(hours) }).await,
-        Command::Reversibility => ask(&socket, &Request::Reversibility).await,
+        Command::Reversibility { command: None } => ask(&socket, &Request::Reversibility).await,
+        Command::Reversibility {
+            command: Some(ReversibilityCommand::Clear { tool }),
+        } => ask(&socket, &Request::ReversibilityClear { tool }).await,
         Command::Diary { days } => ask(&socket, &Request::Diary { days: Some(days) }).await,
         Command::Rhythm { days } => ask(&socket, &Request::Rhythm { days: Some(days) }).await,
         Command::BriefWait { days } => ask(&socket, &Request::BriefWait { days: Some(days) }).await,
@@ -3179,6 +3221,10 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
         Command::History { id, find } => ask(&socket, &history_request(id, find)).await,
         Command::Approve { id } => ask(&socket, &Request::Approve { id }).await,
         Command::Deny { id, reason } => ask(&socket, &Request::Deny { id, reason }).await,
+        Command::Undo { call, request } => ask(&socket, &Request::Undo { id: request, call }).await,
+        Command::Reconcile { id, happened } => {
+            ask(&socket, &Request::Reconcile { id, happened }).await
+        }
         Command::Refine(command) => ask(&socket, &command.request()?).await,
         Command::Recall {
             query,
@@ -3549,14 +3595,45 @@ mod tests {
     }
 
     #[test]
-    fn reversibility_takes_no_argument() {
+    fn reversibility_shows_the_counters_or_clears_one_tool() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
         assert!(matches!(
-            Cli::try_parse_from(["lg", "reversibility"])
-                .unwrap()
-                .command,
-            Command::Reversibility
+            command(&["lg", "reversibility"]).unwrap(),
+            Command::Reversibility { command: None }
         ));
-        assert!(Cli::try_parse_from(["lg", "reversibility", "--days", "3"]).is_err());
+        assert!(matches!(
+            command(&["lg", "reversibility", "clear", "note"]).unwrap(),
+            Command::Reversibility {
+                command: Some(ReversibilityCommand::Clear { tool })
+            } if tool == "note"
+        ));
+        assert!(command(&["lg", "reversibility", "clear"]).is_err());
+        assert!(command(&["lg", "reversibility", "--days", "3"]).is_err());
+    }
+
+    #[test]
+    fn undo_takes_a_step_and_reconcile_takes_an_answer() {
+        let command = |args: &[&str]| Cli::try_parse_from(args).map(|cli| cli.command);
+        assert!(matches!(
+            command(&["lg", "undo", "3:0"]).unwrap(),
+            Command::Undo { call, request: None } if call == "3:0"
+        ));
+        assert!(matches!(
+            command(&["lg", "undo", "n1", "--request", "4"]).unwrap(),
+            Command::Undo { call, request: Some(4) } if call == "n1"
+        ));
+        // The words of the buttons and of the notice are the words here.
+        for happened in [
+            protocol::Happened::Ran,
+            protocol::Happened::NotRun,
+            protocol::Happened::Clear,
+        ] {
+            assert!(matches!(
+                command(&["lg", "reconcile", "4", happened.word()]).unwrap(),
+                Command::Reconcile { id: 4, happened: read } if read == happened
+            ));
+        }
+        assert!(command(&["lg", "reconcile", "4", "maybe"]).is_err());
     }
 
     #[test]

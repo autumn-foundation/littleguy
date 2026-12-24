@@ -117,7 +117,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 38;
+pub const SCHEMA_VERSION: i64 = 39;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -468,7 +468,8 @@ CREATE TABLE IF NOT EXISTS note_priors (
     name     TEXT NOT NULL,
     text     TEXT,
     until_ms INTEGER NOT NULL,
-    undone   INTEGER
+    undone   INTEGER,
+    before   INTEGER
 );
 CREATE TABLE IF NOT EXISTS patches (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -783,7 +784,7 @@ impl From<rusqlite::Error> for StoreError {
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The
 /// version of each moved note starts again at 0.
-const TABLES: [&str; 42] = [
+const TABLES: &[&str] = &[
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -955,12 +956,12 @@ impl SqliteStores {
     /// the copy fails.
     pub fn import(&self, old: &Path) -> Result<bool, StoreError> {
         // A store with rows takes nothing, so it does not open `old`.
-        if !self.connected(|conn| tables_empty(conn, &TABLES))? {
+        if !self.connected(|conn| tables_empty(conn, TABLES))? {
             return Ok(false);
         }
         // The open brings an older file up to the current schema.
         drop(Self::open(old)?);
-        self.connected(|conn| import_tables(conn, old, &TABLES))
+        self.connected(|conn| import_tables(conn, old, TABLES))
     }
 
     /// Whether these stores hold each row of the stores in the file at
@@ -974,7 +975,7 @@ impl SqliteStores {
     pub fn holds(&self, old: &Path) -> Result<bool, StoreError> {
         // The open brings an older file up to the current schema.
         drop(Self::open(old)?);
-        self.connected(|conn| holds_rows(conn, old, &TABLES))
+        self.connected(|conn| holds_rows(conn, old, TABLES))
     }
 
     /// The memory rows of the file: the blocks, the edit keys, the episode
@@ -1641,6 +1642,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 37 (issue 331): the newer fact that a restore replaces, so
     // it gets an end of its own after a crash too.
     ("fact_ends", "displaced", "TEXT"),
+    // Version 39 (ADR `the-owner-undoes-a-step`): the version before each
+    // guarded write, so an undo of two writes of one note reaches both.
+    ("note_priors", "before", "INTEGER"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

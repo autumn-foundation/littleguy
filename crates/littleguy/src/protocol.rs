@@ -224,6 +224,26 @@ pub enum Request {
         /// Why, for the assistant.
         reason: Option<String>,
     },
+    /// Undo an earlier step of the op that waits, and each step after it
+    /// (ADR `the-owner-undoes-a-step`). The undo runs before the next turn
+    /// of the assistant, so the call that waits still needs its decision.
+    /// Only the owner may.
+    Undo {
+        /// The request number. `None` takes the call that waits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<i64>,
+        /// The step: its `round:position` from the approval, or its call id.
+        call: String,
+    },
+    /// Say what happened to an earlier call whose outcome nobody knows. It
+    /// lifts the hold on its tool, and the call that waits still needs its
+    /// decision (ADR `the-owner-undoes-a-step`). Only the owner may.
+    Reconcile {
+        /// The request number of the call that waits.
+        id: i64,
+        /// What happened.
+        happened: Happened,
+    },
     /// Ask the model for a profile overlay from the assistant transcript.
     /// Only the owner may.
     RefinePropose,
@@ -528,6 +548,13 @@ pub enum Request {
     /// (ADR `write-reversibility-in-shadow`). It changes nothing. Only the
     /// owner may.
     Reversibility,
+    /// Trust the class of `tool` again. The engine stops trusting it when
+    /// the tool did more than its class says (ADR `the-owner-undoes-a-step`).
+    /// Only the owner may.
+    ReversibilityClear {
+        /// The tool.
+        tool: String,
+    },
     /// The pages that `web_fetch` read in the last `days` days, host by
     /// host, and whether the thin ones call for a browser (ADR
     /// `the-owner-sees-what-the-assistant-reads`). It changes nothing.
@@ -2147,6 +2174,81 @@ pub struct ApprovalEntry {
     pub tool: String,
     /// What the call does, as the approver sees it.
     pub text: String,
+    /// The earlier steps of the op that the owner can undo, newest first
+    /// (ADR `the-owner-undoes-a-step`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo: Vec<UndoStep>,
+    /// Whether an approval ends the undo of those steps, because nobody
+    /// can take the call back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub approval_ends_undo: bool,
+    /// The answers about an earlier call of the tool whose outcome nobody
+    /// knows. Empty when no such call holds this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub happened: Vec<Happened>,
+}
+
+/// A tool that did more than its class says, so each of its calls reads as
+/// one that nobody can take back (ADR `the-owner-undoes-a-step`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DemotedTool {
+    /// The tool.
+    pub tool: String,
+    /// How often it broke its class.
+    pub violations: u32,
+}
+
+/// One earlier step that the owner can undo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoStep {
+    /// The step, as `round:position`. [`Request::Undo`] takes it.
+    pub call: String,
+    /// The tool.
+    pub tool: String,
+    /// The start of its arguments, on one line.
+    pub text: String,
+}
+
+/// What the owner says about a call with an unknown outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Happened {
+    /// The call took effect.
+    Ran,
+    /// The call did not take effect.
+    NotRun,
+    /// Forget each unknown outcome of the tool.
+    Clear,
+}
+
+impl Happened {
+    /// The word of the answer, in a button id and in a path.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Ran => "ran",
+            Self::NotRun => "not-run",
+            Self::Clear => "clear",
+        }
+    }
+
+    /// The answer that `word` names.
+    #[must_use]
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::Ran, Self::NotRun, Self::Clear]
+            .into_iter()
+            .find(|happened| happened.word() == word)
+    }
+
+    /// The label of its button.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ran => "It ran",
+            Self::NotRun => "It did not run",
+            Self::Clear => "Forget the unknown calls",
+        }
+    }
 }
 
 /// One allowed sender.
@@ -2470,6 +2572,12 @@ pub enum Response {
         /// Each call, oldest first.
         entries: Vec<ApprovalEntry>,
     },
+    /// An undo, an answer about an unknown outcome or a clear went to the
+    /// assistant. The text says what happens next.
+    Noted {
+        /// The text, for a person.
+        text: String,
+    },
     /// The conversation starts over.
     Cleared,
     /// A decision went to the assistant. Its answer went to the requester.
@@ -2656,12 +2764,15 @@ pub enum Response {
     },
     /// The reversibility mode and counters of the assistant.
     Reversibility {
-        /// The mode of the config: `off` or `shadow`.
+        /// The mode of the config: `off`, `shadow` or `enforce`.
         mode: String,
         /// The counters of this life of the assistant. `None` until the
         /// first op in shadow ends.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         counters: Option<Box<autumn_harvest_agent::reversibility::RevCounters>>,
+        /// The tools whose class the engine does not trust now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        demoted: Vec<DemotedTool>,
     },
     /// The pages that `web_fetch` read in a window, host by host.
     Sources {
@@ -3733,6 +3844,26 @@ mod tests {
     }
 
     #[test]
+    fn the_requests_of_an_undo_round_trip() {
+        for request in [
+            Request::Undo {
+                id: None,
+                call: String::from("3:0"),
+            },
+            Request::Reconcile {
+                id: 3,
+                happened: Happened::NotRun,
+            },
+            Request::ReversibilityClear {
+                tool: String::from("note"),
+            },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+    }
+
+    #[test]
     fn a_merge_across_agents_round_trips() {
         let request = Request::ProposeMerge {
             key: String::from("cluster"),
@@ -3944,6 +4075,7 @@ mod tests {
         let answer = Response::Reversibility {
             mode: String::from("off"),
             counters: None,
+            demoted: Vec::new(),
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("counters"), "no counters leave them out");
@@ -3954,6 +4086,10 @@ mod tests {
         let answer = Response::Reversibility {
             mode: String::from("shadow"),
             counters: Some(Box::new(counters)),
+            demoted: vec![DemotedTool {
+                tool: String::from("note"),
+                violations: 1,
+            }],
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);

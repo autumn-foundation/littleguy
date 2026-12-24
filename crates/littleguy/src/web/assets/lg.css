@@ -203,6 +203,15 @@ button:disabled {
   gap: 0.5rem;
 }
 
+.approval .undo ul {
+  list-style: none;
+  padding: 0;
+}
+
+.approval .undo li {
+  overflow-wrap: anywhere;
+}
+
 .approval button.approve {
   background: var(--accent);
   color: var(--accent-text);

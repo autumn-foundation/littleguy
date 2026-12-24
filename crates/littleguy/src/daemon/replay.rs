@@ -107,19 +107,18 @@ fn joined(mut kept: Vec<Kept>, window: Vec<Turn>) -> Vec<Turn> {
     kept.truncate(older);
     if let Some(last) = kept.last_mut() {
         // An op larger than the window loses only its start. The window
-        // still shows its last answer, so do not show that twice.
-        // An unprompted turn is the answer of a tick, never of the op.
-        let mut rest = window
+        // still shows its last answers, so do not show those twice. An
+        // unprompted turn is the answer of a tick, never of the op.
+        let rest = window
             .iter()
-            .take_while(|turn| turn.from == Speaker::Assistant);
-        if last.turns.len() > 1
-            && last
-                .turns
-                .last()
-                .is_some_and(|answer| rest.any(|turn| turn.text == answer.text))
-        {
-            last.turns.truncate(1);
-        }
+            .take_while(|turn| turn.from == Speaker::Assistant)
+            .count();
+        let answers = last.turns.iter().skip(1).rev();
+        let shared = answers
+            .zip(window[..rest].iter().rev())
+            .take_while(|(answer, turn)| answer == turn)
+            .count();
+        last.turns.truncate(last.turns.len() - shared);
     }
     kept.into_iter()
         .flat_map(|op| op.turns)
@@ -217,6 +216,15 @@ mod tests {
         let shown = joined(vec![op("a"), op("b")], window.clone());
         let before = [flat(&[op("a")]), vec![turn(Speaker::Person, "b")]].concat();
         assert_eq!(shown, [before, window].concat());
+    }
+
+    /// The history holds more answers of the op than the window does.
+    #[test]
+    fn an_op_that_lost_its_start_keeps_the_answers_that_the_window_lost() {
+        let mut long = op("a");
+        long.turns.insert(1, turn(Speaker::Assistant, "step"));
+        let window = vec![turn(Speaker::Assistant, "re a")];
+        assert_eq!(joined(vec![long.clone()], window), flat(&[long]));
     }
 
     /// A tick that says the same words is not the answer of the op.

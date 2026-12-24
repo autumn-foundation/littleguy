@@ -121,7 +121,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 39;
+pub const SCHEMA_VERSION: i64 = 40;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -590,7 +590,8 @@ CREATE TABLE IF NOT EXISTS wakes (
     about      TEXT NOT NULL,
     status     TEXT NOT NULL DEFAULT 'pending',
     created_ms INTEGER NOT NULL,
-    key        TEXT UNIQUE
+    key        TEXT UNIQUE,
+    cancelled_by TEXT
 );
 CREATE TABLE IF NOT EXISTS wake_chain (
     id        INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1654,6 +1655,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 39 (ADR `the-owner-undoes-a-step`): the version before each
     // guarded write, so an undo of two writes of one note reaches both.
     ("note_priors", "before", "INTEGER"),
+    // Version 40 (ADR `a-booked-wake-takes-back-its-own-write`): the key of
+    // the call that cancelled a wake, so only its undo books it again.
+    ("wakes", "cancelled_by", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

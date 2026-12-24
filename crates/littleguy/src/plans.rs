@@ -22,7 +22,8 @@
 //! two tools: a run that may only read keeps `list_plans`.
 //!
 //! `wake` books a wake: a look at something again at a later time
-//! (ADR 0023). The daemon aims the engine timer at the next one.
+//! (ADR 0023). The daemon aims the engine timer at the next one. The tool
+//! takes back its own write, so it lives in `wake_tool`.
 //!
 //! `propose_skill` drafts a skill: a `SKILL.md` that the owner accepts or
 //! declines on the Skills tab (ADR 0024). A skill is standing instructions,
@@ -30,18 +31,18 @@
 
 use std::sync::Arc;
 #[cfg(feature = "followups")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use autumn_harvest_agent::Tool;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::flow::labels;
-#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+#[cfg(any(feature = "plans", feature = "skills"))]
 use autumn_harvest_agent::{AgentError, ErrorKind};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::{FnTool, ToolEffect};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use jiff::Timestamp;
-#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+#[cfg(any(feature = "plans", feature = "skills"))]
 use littleguy_core::call_key;
 use littleguy_stores::SqliteStores;
 #[cfg(feature = "plans")]
@@ -64,17 +65,17 @@ fn time(ms: Option<i64>) -> Value {
         .map_or(Value::Null, |at| json!(crate::stamp::rfc3339(at)))
 }
 
-#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+#[cfg(any(feature = "plans", feature = "skills"))]
 fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
 }
 
-#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+#[cfg(any(feature = "plans", feature = "skills"))]
 fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
     littleguy_core::tool_args::text(input, name).map_err(refuse)
 }
 
-#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+#[cfg(any(feature = "plans", feature = "skills"))]
 fn id(input: &Value, name: &str) -> Result<i64, AgentError> {
     littleguy_core::tool_args::whole(&input[name])
         .ok_or_else(|| refuse(format!("`{name}` must be a whole number")))
@@ -241,11 +242,7 @@ impl Default for WakeLinks {
 #[cfg(feature = "plans")]
 const MAX_CHECK_MINUTES: i64 = littleguy_stores::plans::MAX_CHECK_EVERY_SECS / 60;
 
-/// The longest wait that `wake` books, in minutes.
-#[cfg(feature = "followups")]
-const MAX_WAKE_MINUTES: i64 = littleguy_stores::wakes::MAX_AHEAD_MS / 60_000;
-
-#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+#[cfg(any(feature = "plans", feature = "skills"))]
 fn object(properties: &Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": properties, "required": required})
 }
@@ -316,7 +313,7 @@ pub fn tools(
     #[cfg(feature = "skills")]
     let tools = tools.chain(skills.map(|skills| record_skill(stores, skills)));
     #[cfg(feature = "followups")]
-    let tools = tools.chain(std::iter::once(wake_tool(stores, wakes)));
+    let tools = tools.chain(std::iter::once(crate::wake_tool::tool(stores, wakes)));
     // A build with none of the tool groups has no tools here.
     #[cfg(not(any(feature = "plans", feature = "followups", feature = "skills")))]
     let _ = stores;
@@ -1242,71 +1239,8 @@ fn active_skills(dir: Option<&std::path::Path>) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// `wake`: books a wake, or cancels one.
-#[cfg(feature = "followups")]
-fn wake_tool(stores: &Arc<SqliteStores>, wakes: &WakeLinks) -> Arc<dyn Tool> {
-    let shared = (Arc::clone(stores), wakes.clone());
-    FnTool::with_context(
-        "wake",
-        "Book a wake, or cancel one. action=book: you wake on your own `in_minutes` later \
-         and look at something again, for example a deploy, a reply or a page. Say what to \
-         look at in `about`. The wake shows in list_plans, and it runs read-only, as a \
-         heartbeat does. action=cancel: cancel the wake `wake` that you no longer need. \
-         A due wake does not cancel.",
-        object(
-            &json!({
-                "action": {"type": "string", "enum": ["book", "cancel"]},
-                "in_minutes": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": MAX_WAKE_MINUTES,
-                    "description": "For book: how long to wait.",
-                },
-                "about": {"type": "string", "description": "For book: what to look at, and why."},
-                "wake": {"type": "integer", "description": "For cancel: the id of the wake."},
-            }),
-            &["action"],
-        ),
-        move |input, ctx| {
-            let (stores, links) = shared.clone();
-            async move {
-                match text(&input, "action")? {
-                    "book" => {
-                        let key = call_key(&ctx);
-                        // A retried call answers with the wake that it
-                        // booked. A new clock would give a later time.
-                        if let Some((id, at)) = stores.wake_by_key(&key)? {
-                            return Ok(json!({"wake": id, "at": time(Some(at))}));
-                        }
-                        let minutes = input["in_minutes"]
-                            .as_i64()
-                            .ok_or_else(|| refuse("`in_minutes` must be a whole number"))?;
-                        let now = now_ms();
-                        let at = now.saturating_add(minutes.saturating_mul(60_000));
-                        let id = stores.add_wake(&key, at, text(&input, "about")?, now)?;
-                        links.changed.store(true, Ordering::SeqCst);
-                        Ok(json!({"wake": id, "at": time(Some(at))}))
-                    }
-                    "cancel" => {
-                        let wake = id(&input, "wake")?;
-                        let cancelled = stores.cancel_wake(wake, now_ms())?;
-                        links.changed.store(true, Ordering::SeqCst);
-                        Ok(json!({"wake": wake, "cancelled": cancelled}))
-                    }
-                    other => Err(unknown_action(other, &["book", "cancel"])),
-                }
-            }
-        },
-    )
-    .effect(ToolEffect::Internal)
-    // The store keys each write by the call key, so a call that a
-    // restart starts again lands once (issue #474).
-    .idempotent()
-    .shared()
-}
-
 /// The refusal of an `action` that a tool does not have.
-#[cfg(any(feature = "plans", feature = "followups"))]
+#[cfg(feature = "plans")]
 fn unknown_action(action: &str, known: &[&str]) -> AgentError {
     refuse(format!(
         "there is no action `{action}`. Use one of: {}",
@@ -1720,61 +1654,12 @@ mod tests {
     }
 
     /// A context with no plans feature to need it.
-    #[cfg(any(feature = "followups", feature = "skills"))]
+    #[cfg(feature = "skills")]
     fn bare(call: &str) -> autumn_harvest_agent::ToolContext {
         autumn_harvest_agent::ToolContext::new(
             autumn_harvest_agent::RunId::new("run-1"),
             call.to_owned(),
         )
-    }
-
-    /// A restart can start a booking again after it landed (issue #474).
-    /// The retry answers with the time of the stored wake, not a new one.
-    #[cfg(feature = "followups")]
-    #[tokio::test]
-    async fn a_retried_booking_answers_with_the_time_of_its_wake() {
-        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-        let wake = wake_tool(&stores, &WakeLinks::default());
-        let book = |minutes: i64| json!({"action": "book", "in_minutes": minutes, "about": "CI"});
-        let first = wake.execute(book(10), &bare("c0")).await.unwrap();
-        // A later clock gives a later time, as an input with more minutes
-        // does here.
-        let again = wake.execute(book(30), &bare("c0")).await.unwrap();
-        assert_eq!(again, first);
-        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
-    }
-
-    #[cfg(feature = "followups")]
-    #[tokio::test]
-    async fn wake_books_and_cancels_and_tells_the_daemon() {
-        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
-        let links = WakeLinks::default();
-        links.changed.store(false, Ordering::SeqCst);
-        let wake = wake_tool(&stores, &links);
-        let booked = wake
-            .execute(
-                json!({"action": "book", "in_minutes": 10, "about": "check CI"}),
-                &bare("c0"),
-            )
-            .await
-            .unwrap();
-        assert!(links.changed.swap(false, Ordering::SeqCst));
-        let pending = stores.pending_wakes().unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].about, "check CI");
-        let id = booked["wake"].as_i64().unwrap();
-        let cancelled = wake
-            .execute(json!({"action": "cancel", "wake": id}), &bare("c1"))
-            .await
-            .unwrap();
-        assert_eq!(cancelled["cancelled"], true);
-        assert!(links.changed.load(Ordering::SeqCst));
-        assert_eq!(stores.pending_wakes().unwrap().len(), 0);
-        let error = wake
-            .execute(json!({"action": "snooze"}), &bare("c2"))
-            .await
-            .unwrap_err();
-        assert!(error.message().contains("book, cancel"), "{error}");
     }
 
     #[cfg(feature = "skills")]

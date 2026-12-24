@@ -14,6 +14,7 @@
 //! change of the clock does not change the chain.
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
+use littleguy_core::wake_undo::{Held, Step, put_back, room, take_back};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use super::{Failure, SqliteStores};
@@ -76,6 +77,35 @@ fn chain_start(tx: &Transaction<'_>) -> Result<i64, Failure> {
     Ok(person_mark_in(tx)?.unwrap_or_default())
 }
 
+/// How many wakes wait.
+fn pending_count(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
+    tx.query_row(
+        "SELECT COUNT(*) FROM wakes WHERE status = 'pending'",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// How many wakes of the chain since `mark` count.
+fn chained_count(tx: &Transaction<'_>, mark: i64) -> rusqlite::Result<i64> {
+    tx.query_row(
+        "SELECT COUNT(*) FROM wakes WHERE id > ?1 AND status != 'cancelled'",
+        params![mark],
+        |row| row.get(0),
+    )
+}
+
+/// What a row with `status` holds. Each status that no version wrote
+/// reads as done, so no undo touches it.
+fn held_of(status: Option<&str>) -> Held {
+    match status {
+        Some("pending") => Held::Pending,
+        Some("cancelled") => Held::Cancelled,
+        Some(_) => Held::Done,
+        None => Held::Gone,
+    }
+}
+
 impl SqliteStores {
     /// Books a wake at `at_ms` for the call `key`. Returns its id. A
     /// retried call gets the id of its wake back before any check.
@@ -115,23 +145,13 @@ impl SqliteStores {
             if at_ms > now_ms.saturating_add(MAX_AHEAD_MS) {
                 return Ok(Err(refuse(format!("a wake is at most {MAX_AHEAD} ahead"))));
             }
-            let pending: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM wakes WHERE status = 'pending'",
-                [],
-                |row| row.get(0),
-            )?;
-            if pending >= MAX_PENDING {
+            if pending_count(tx)? >= MAX_PENDING {
                 return Ok(Err(refuse(format!(
                     "{MAX_PENDING} wakes wait already. Cancel one first"
                 ))));
             }
             let mark = chain_start(tx)?;
-            let chained: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM wakes WHERE id > ?1 AND status != 'cancelled'",
-                params![mark],
-                |row| row.get(0),
-            )?;
-            if chained >= MAX_CHAIN {
+            if chained_count(tx, mark)? >= MAX_CHAIN {
                 return Ok(Err(refuse(format!(
                     "you booked {MAX_CHAIN} wakes since the owner last wrote. That is the \
                      limit of one chain. The next message of the owner starts a new chain"
@@ -172,12 +192,7 @@ impl SqliteStores {
             {
                 return Ok(Ok(id));
             }
-            let pending: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM wakes WHERE status = 'pending'",
-                [],
-                |row| row.get(0),
-            )?;
-            if pending >= MAX_PENDING {
+            if pending_count(tx)? >= MAX_PENDING {
                 return Ok(Err(refuse(format!("{MAX_PENDING} wakes wait already"))));
             }
             tx.execute(
@@ -227,6 +242,106 @@ impl SqliteStores {
                  WHERE id = ?1 AND status = 'pending' AND at_ms > ?2",
                 params![id, now_ms],
             )? == 1)
+        })
+    }
+
+    /// Cancels the wake `id` for the call `key`, as [`Self::cancel_wake`]
+    /// does, and keeps the key. A retried call finds its own cancel, so it
+    /// gives the same answer. Only [`Self::undo_cancel`] of this call books
+    /// the wake again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn cancel_wake_for(&self, key: &str, id: i64, now_ms: i64) -> Result<bool, AgentError> {
+        self.write(|tx| {
+            let mine: Option<bool> = tx
+                .query_row(
+                    "SELECT cancelled_by IS ?2 FROM wakes WHERE id = ?1",
+                    params![id, key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if mine == Some(true) {
+                return Ok(true);
+            }
+            Ok(tx.execute(
+                "UPDATE wakes SET status = 'cancelled', cancelled_by = ?3 \
+                 WHERE id = ?1 AND status = 'pending' AND at_ms > ?2",
+                params![id, now_ms, key],
+            )? == 1)
+        })
+    }
+
+    /// Takes back the wake `id` that the call `key` booked: it cancels the
+    /// wake while no tick ran after it. The wake never runs, so it leaves
+    /// the chain.
+    ///
+    /// Unlike [`Self::cancel_wake`], it also takes a due wake that still
+    /// waits. Only the owner asks for an undo, so no tick can use it to
+    /// leave its own chain. An op holds the assistant, so a wake that came
+    /// due since did not run yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn undo_booking(&self, key: &str, id: i64) -> Result<Step, AgentError> {
+        self.write(|tx| {
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM wakes WHERE id = ?1 AND key = ?2",
+                    params![id, key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let step = take_back(held_of(status.as_deref()));
+            if step == Step::Apply {
+                tx.execute(
+                    "UPDATE wakes SET status = 'cancelled' WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+            Ok(step)
+        })
+    }
+
+    /// Takes back the cancel of the wake `id` by the call `key`: the wake
+    /// waits again at its time. A wake whose time passed since runs at the
+    /// next tick, as one that came due while the daemon was down.
+    ///
+    /// The bounds of [`Self::add_wake`] hold: with no room among the wakes
+    /// that wait or in the chain, the wake stays cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn undo_cancel(&self, key: &str, id: i64) -> Result<Step, AgentError> {
+        self.write(|tx| {
+            let row: Option<(String, bool)> = tx
+                .query_row(
+                    "SELECT status, cancelled_by IS ?2 FROM wakes WHERE id = ?1",
+                    params![id, key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let mark = chain_start(tx)?;
+            let has_room = room(
+                pending_count(tx)?,
+                MAX_PENDING,
+                id > mark,
+                chained_count(tx, mark)?,
+                MAX_CHAIN,
+            );
+            let held = held_of(row.as_ref().map(|(status, _)| status.as_str()));
+            let mine = row.is_some_and(|(_, mine)| mine);
+            let step = put_back(held, mine, has_room);
+            if step == Step::Apply {
+                tx.execute(
+                    "UPDATE wakes SET status = 'pending', cancelled_by = NULL WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+            Ok(step)
         })
     }
 
@@ -624,6 +739,101 @@ mod tests {
         chain_full(stores.add_wake("more", 99 * MINUTE, "x", 50));
         assert!(stores.cancel_wake(first.unwrap(), 50).unwrap());
         stores.add_wake("more", 99 * MINUTE, "x", 50).unwrap();
+    }
+
+    #[test]
+    fn an_undo_of_a_booking_cancels_a_wake_that_did_not_run() {
+        let stores = stores();
+        let id = stores.add_wake("b1", 5 * MINUTE, "x", 0).unwrap();
+        assert_eq!(
+            stores.undo_booking("other", id).unwrap(),
+            Step::AlreadyRestored,
+            "another call booked no such wake"
+        );
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+        assert_eq!(stores.undo_booking("b1", id).unwrap(), Step::Apply);
+        assert_eq!(stores.pending_wakes().unwrap(), []);
+        assert_eq!(
+            stores.undo_booking("b1", id).unwrap(),
+            Step::AlreadyRestored
+        );
+        // A tick ran after this one, so nothing takes it back.
+        let ran = stores.add_wake("b2", 5 * MINUTE, "x", 0).unwrap();
+        stores.finish_wakes(5 * MINUTE).unwrap();
+        assert_eq!(stores.undo_booking("b2", ran).unwrap(), Step::Conflict);
+    }
+
+    #[test]
+    fn an_undo_of_a_cancel_makes_the_wake_wait_again_once() {
+        let stores = stores();
+        let id = stores.add_wake("b1", 5 * MINUTE, "x", 0).unwrap();
+        let before = stores.pending_wakes().unwrap();
+        assert!(stores.cancel_wake_for("c1", id, 0).unwrap());
+        // A retry finds its own cancel, also once the time came. Another
+        // call cancels nothing.
+        assert!(stores.cancel_wake_for("c1", id, 9 * MINUTE).unwrap());
+        assert!(!stores.cancel_wake_for("c2", id, 0).unwrap());
+        assert_eq!(stores.undo_cancel("c2", id).unwrap(), Step::Conflict);
+        assert_eq!(stores.pending_wakes().unwrap(), []);
+        assert_eq!(stores.undo_cancel("c1", id).unwrap(), Step::Apply);
+        assert_eq!(stores.pending_wakes().unwrap(), before);
+        assert_eq!(stores.undo_cancel("c1", id).unwrap(), Step::AlreadyRestored);
+        // A later cancel stays, whatever an old undo asks.
+        assert!(stores.cancel_wake_for("c3", id, 0).unwrap());
+        assert_eq!(stores.undo_cancel("c1", id).unwrap(), Step::Conflict);
+        assert_eq!(stores.undo_cancel("c1", 99).unwrap(), Step::Conflict);
+    }
+
+    #[test]
+    fn an_undo_of_a_cancel_passes_no_bound() {
+        // The chain: a cancelled wake gave its place to another one.
+        let chain = stores();
+        chain.mark_person().unwrap();
+        let first = chain.add_wake("c0", 99 * MINUTE, "x", 0).unwrap();
+        for n in 1..MAX_CHAIN {
+            chain
+                .add_wake(&format!("c{n}"), 99 * MINUTE, "x", n)
+                .unwrap();
+        }
+        assert!(chain.cancel_wake_for("k", first, 0).unwrap());
+        chain.add_wake("more", 99 * MINUTE, "x", 20).unwrap();
+        assert_eq!(chain.undo_cancel("k", first).unwrap(), Step::Conflict);
+        // A message of the owner starts a new chain, so the place is free.
+        chain.mark_person().unwrap();
+        assert_eq!(chain.undo_cancel("k", first).unwrap(), Step::Apply);
+
+        // The list: fleet wakes took each place.
+        let list = stores();
+        let id = list.add_wake("b", 99 * MINUTE, "x", 0).unwrap();
+        assert!(list.cancel_wake_for("k", id, 0).unwrap());
+        for n in 0..MAX_PENDING {
+            list.add_due_wake(&format!("f{n}"), "x", 0).unwrap();
+        }
+        assert_eq!(list.undo_cancel("k", id).unwrap(), Step::Conflict);
+        list.finish_wakes(0).unwrap();
+        list.mark_person().unwrap();
+        assert_eq!(list.undo_cancel("k", id).unwrap(), Step::Apply);
+    }
+
+    /// A file of schema 39 has no `cancelled_by`. Its cancelled wakes stay
+    /// cancelled, and a new cancel can be undone.
+    #[test]
+    fn an_older_file_gets_the_key_of_a_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let stores = SqliteStores::open(&path).unwrap();
+        let old = stores.add_wake("a", 5 * MINUTE, "x", 0).unwrap();
+        let live = stores.add_wake("b", 5 * MINUTE, "y", 0).unwrap();
+        assert!(stores.cancel_wake(old, 0).unwrap());
+        drop(stores);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("ALTER TABLE wakes DROP COLUMN cancelled_by; PRAGMA user_version = 39")
+            .unwrap();
+        drop(conn);
+        let stores = SqliteStores::open(&path).unwrap();
+        assert_eq!(stores.undo_cancel("k", old).unwrap(), Step::Conflict);
+        assert!(stores.cancel_wake_for("k", live, 0).unwrap());
+        assert_eq!(stores.undo_cancel("k", live).unwrap(), Step::Apply);
     }
 
     #[test]

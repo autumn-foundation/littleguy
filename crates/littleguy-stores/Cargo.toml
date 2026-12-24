@@ -11,7 +11,7 @@ repository.workspace = true
 # The goals and ideas of the assistant (`plans`).
 plans = []
 # The wakes that the assistant books (`wakes`).
-followups = []
+followups = ["dep:littleguy-core"]
 # The skill drafts of the assistant (`skill_drafts`).
 skills = []
 # The prompt cases and optimize runs of the assistant (`prompt_evals`, ADR

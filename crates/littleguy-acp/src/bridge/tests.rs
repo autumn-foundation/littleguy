@@ -6,7 +6,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 
 use super::*;
 use crate::rpc::serve;
-use crate::wire::ApprovalEntry;
+use crate::wire::{ApprovalEntry, ConnectNeed};
 
 type Held = Arc<Mutex<Vec<mpsc::Sender<Result<Line, DaemonError>>>>>;
 
@@ -273,6 +273,7 @@ async fn a_call_that_waits_asks_the_editor_and_an_approval_brings_the_answer() {
         id: 9,
         tool: String::from("run_code"),
         text: String::from("Runtime: bash"),
+        connect: None,
     };
     let script = Script::default()
         .stream(vec![
@@ -314,6 +315,38 @@ async fn a_call_that_waits_asks_the_editor_and_an_approval_brings_the_answer() {
         } => {}
         other => panic!("not an approval: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_wait_for_a_connect_offers_connected_and_skip() {
+    let script = Script::default()
+        .stream(vec![Line::Response(Response::Waiting { approval: 9 })])
+        .call(Response::Approvals {
+            entries: vec![ApprovalEntry {
+                id: 9,
+                tool: String::from("api_get"),
+                text: String::from("Connect `acme`, then the call goes on."),
+                connect: Some(ConnectNeed {
+                    integration: Some(String::from("acme")),
+                }),
+            }],
+        })
+        .stream(vec![Line::Response(reply("It went on."))]);
+    let mut editor = start(script);
+    let session = editor.session().await;
+    let id = editor.prompt(&session, "get it").await;
+    let ask = editor.next().await;
+    assert_eq!(
+        ask["params"]["toolCall"]["title"],
+        "Connect an account for request #9: api_get"
+    );
+    assert_eq!(ask["params"]["options"][0]["name"], "Connected");
+    assert_eq!(ask["params"]["options"][1]["name"], "Skip");
+    editor
+        .send(json!({"jsonrpc": "2.0", "id": ask["id"], "result": {"outcome": {"outcome": "selected", "optionId": "approve"}}}))
+        .await;
+    let (done, _) = editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn");
 }
 
 #[tokio::test]

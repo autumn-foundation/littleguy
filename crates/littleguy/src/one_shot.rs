@@ -20,7 +20,7 @@ use littleguy_core::Config;
 use littleguy_core::mcp_meta::McpMeta;
 
 use crate::paths::Env;
-use crate::protocol::{Request, Response};
+use crate::protocol::{ConnectNeed, Request, Response};
 use crate::{ServeArgs, client, daemon, house_keys};
 
 /// The owner of a task with no config file and no `USER`.
@@ -453,7 +453,7 @@ async fn finish(
         .ok()
         .flatten();
     let call = match &response {
-        Response::Waiting { approval } | Response::Busy { approval } => {
+        Response::Waiting { approval, .. } | Response::Busy { approval, .. } => {
             waiting_call(&mut daemon, uid, *approval).await
         }
         _ => None,
@@ -755,8 +755,15 @@ impl Ending {
                 .filter(|stop| *stop != AgentStop::Completed)
                 .map_or_else(|| word.to_owned(), stop_name),
         };
-        let waits = |approval: i64, what: &str| {
+        let waits = |approval: i64, connect: Option<&ConnectNeed>, what: &str| {
             let call = call.unwrap_or("a call");
+            if let Some(need) = connect {
+                return format!(
+                    "{call} waits for an account as request #{approval}, and lg run cannot \
+                     connect it. Run `{}` while `lg serve` runs, then run the task again",
+                    need.command()
+                );
+            }
             format!(
                 "{call} {what} as request #{approval}, and lg run cannot approve it. \
                  Set the approve mode of [sandbox] so that no call waits"
@@ -795,11 +802,16 @@ impl Ending {
                     stop: stop_name(early),
                 },
             },
-            Response::Waiting { approval } => {
-                failed(waits(*approval, "waits for an approval"), "waiting")
-            }
-            Response::Busy { approval } => failed(
-                waits(*approval, "from an earlier op waits for an approval"),
+            Response::Waiting { approval, connect } => failed(
+                waits(*approval, connect.as_ref(), "waits for an approval"),
+                "waiting",
+            ),
+            Response::Busy { approval, connect } => failed(
+                waits(
+                    *approval,
+                    connect.as_ref(),
+                    "from an earlier op waits for an approval",
+                ),
                 "busy",
             ),
             Response::NoAnswer { reason } => failed(format!("no answer: {reason}"), "failed"),

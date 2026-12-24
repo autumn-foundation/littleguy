@@ -1686,7 +1686,9 @@ mail = true              # mail_search, mail_read, mail_draft, mail_send
 calendar = true          # calendar_events, calendar_create, calendar_invite
 ```
 
-Run `lg connect google` once to connect the account.
+Run `lg connect google` once to connect the account. You can also wait
+until a tool needs it: the call then [waits for the
+connect](#a-call-waits-for-a-connect).
 
 Each send waits for a person, and so does each `calendar_invite`.
 `calendar_create` adds an event with no guests, and `mail_draft` and
@@ -1748,6 +1750,27 @@ A call goes to `<url>/grant/proxy/<integration>/<path>`. With no connection,
 the call waits, and the notice and `lg connect` give the link of the remote.
 The older `bearer_env`, the MCP token of zerg with a URL that ends in `/sm`,
 works for one release more.
+
+### A call waits for a connect
+
+When a chat needs an account that you have not connected, the call waits
+and the assistant tells you which one. This holds for the API tools and
+for mail and calendar.
+
+```sh
+lg approvals              # what waits, and the account that it needs
+lg connect github         # connect it, and the call goes on by itself
+lg deny 3                 # or go on without it: the model reads why
+```
+
+You do not run `lg approve`. With no connection, it only makes the call
+ask again, and after three retries the call ends. With an `approver`, the
+chat notice carries a fresh connect link and the buttons **Connected** and
+**Skip**. While the call waits, the assistant takes no new message. After
+`[approvals] timeout_secs`, the wait ends and the model reads that no
+answer came. A heartbeat or a follow-up never waits: its call fails, and
+the model reads which account to connect.
+[ADR](docs/adr/a-call-waits-for-a-connect.md) explains the design.
 
 ## Patches that littleguy proposes
 
@@ -1952,8 +1975,8 @@ own, earlier"
 the browser to notify you while the tab is hidden
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the
-calls that wait for approval, who can talk to the assistant, the refine
-overlays and the OAuth connections. An Approve or Deny button answers at
+calls that wait for an approval or a connect, who can talk to the
+assistant, the refine overlays and the OAuth connections. An Approve or Deny button answers at
 once: the run goes on behind it, and its answer shows in the section when
 the next model turn ends. It links to the SQL page, `/sql`: the time of
 each statement and store call, the slow ones and the query plans. A

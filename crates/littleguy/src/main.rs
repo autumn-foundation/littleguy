@@ -295,7 +295,7 @@ enum Command {
         /// The connection id, from `lg connections`.
         connection: String,
     },
-    /// List the calls that wait for an approval.
+    /// List the calls that wait for an approval or for a connect.
     Approvals,
     /// Show what wakes the assistant next: its booked wakes, the goal
     /// checks, the brief slots and the armed heartbeat, and whether that
@@ -376,7 +376,8 @@ enum Command {
         #[arg(long, conflicts_with = "id", value_name = "WORDS")]
         find: Option<String>,
     },
-    /// Run the call that waits as request `id`.
+    /// Run the call that waits as request `id`. A call that waits for an
+    /// account needs `lg connect` instead, and goes on by itself after it.
     Approve {
         /// The request number, from `lg approvals`.
         id: i64,

@@ -628,7 +628,13 @@ async fn a_stranger_who_writes_while_a_request_waits_is_never_held() {
         let waiting = daemon
             .handle_request(UID, request("c-1", "run echo hi"))
             .await;
-        assert_eq!(waiting, Response::Waiting { approval: 1 });
+        assert_eq!(
+            waiting,
+            Response::Waiting {
+                approval: 1,
+                connect: None
+            }
+        );
 
         // A stranger writes 200 long messages while the request waits.
         let long = "x".repeat(1_900);

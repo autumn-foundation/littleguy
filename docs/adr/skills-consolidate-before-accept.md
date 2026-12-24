@@ -395,8 +395,15 @@ The record of a kept skill with none is derived:
   each with `load_skill` and answers with `record_skill {name, text,
   record}`. A text that changed since the listing, such as an owner add
   over the skill, is refused, so a record never describes another text.
+  The refusal gives the new digest, since `records_due` lists a few skills
+  at a time and may leave this one out. A skill that has a record says so.
   The record passes the record check of a draft. It has no trace, since
   the turn that derives it did not use the skill.
+- `record_skill` and `propose_skill` refuse a step that names a tool that
+  the assistant does not have, and list the tools with a close name. The
+  overlap compares tool names, so a mistyped name hides a duplicate. The
+  tools of the engine count, such as `load_skill` and `memory`. A merge
+  across agents may also name the tools of its sources.
 - A kept record stays: only an accepted draft replaces it, and an owner
   add forgets it, so the skill is due again. The same record again
   answers as the first call did, since a restart may run the call again.

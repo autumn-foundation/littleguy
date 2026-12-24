@@ -51,7 +51,7 @@ enum Command {
     /// Run every test of the workspace, without `littleguy-brain`.
     Test,
     /// Run clippy and the tests of `littleguy-brain`, the warehouse of the
-    /// Elder Brain. It builds DuckDB, a large C++ library, so no other
+    /// Elder Brain. It builds `DuckDB`, a large C++ library, so no other
     /// command builds that crate. CI runs it in a job of its own.
     Brain,
     /// Measure line coverage and fail under the bound.
@@ -186,7 +186,7 @@ fn fmt() -> Result<()> {
     cargo(&["fmt", "--all", "--check"])
 }
 
-/// The crate of the Elder Brain. It builds DuckDB, a large C++ library, so
+/// The crate of the Elder Brain. It builds `DuckDB`, a large C++ library, so
 /// the commands of the workspace leave it out, and `cargo xtask brain` runs
 /// its gates (ADR `the-elder-brain`).
 pub const BRAIN: &str = "littleguy-brain";

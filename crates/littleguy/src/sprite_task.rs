@@ -769,6 +769,16 @@ mod tests {
             1,
             "the resize makes store calls, and each store call holds",
         ),
+        (
+            "littleguy-brain/src/builder.rs",
+            1,
+            "the build of the Elder Brain, in `lg-brain`; its own `hold` holds it",
+        ),
+        (
+            "littleguy-brain/src/hold.rs",
+            1,
+            "the hold of `lg-brain` itself, which refreshes its Sprite task",
+        ),
     ];
 
     /// The text of `file` before its test module.

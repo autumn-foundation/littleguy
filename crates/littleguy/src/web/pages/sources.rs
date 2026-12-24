@@ -148,7 +148,7 @@ mod tests {
         );
         let html = sources_body(now, 14, true, &sources).into_string();
         assert!(html.contains("data-verdict=\"a browser would help\""));
-        assert!(html.contains("3 of 22 pages came back thin (13%)"));
+        assert!(html.contains("3 of 22 pages came back thin (13.6%)"));
         assert!(html.contains("&lt;b&gt;x&lt;/b&gt;.example"));
         assert!(!html.contains("<b>x</b>"));
         assert_eq!(html.matches("data-mostly-thin=\"true\"").count(), 1);

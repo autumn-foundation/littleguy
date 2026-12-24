@@ -48,7 +48,10 @@ assistant leans on, or which sites fail it every time.
   thin pages times twenty pass the pages, never a browser with no thin
   page, and mostly thin exactly past half. The bodies divide, so no
   product can overflow. Property tests check the verdict against the
-  product and that the tally keeps every page and every host.
+  product and that the tally keeps every page and every host. The advice
+  shows the share with one decimal, as `run_log` does. A share over 5%
+  that rounds to 5.0% reads "just over 5%", so the number never
+  contradicts the verdict (#549).
 - **The feature.** `sources`, on by default, needs `self-debug`, which
   keeps the log, and `web`, which reads the pages. A build without it
   answers that the sources are off and has no Sources page. With

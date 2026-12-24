@@ -2363,7 +2363,12 @@ mod tests {
             lines[4],
             "2026-12-05  brief 07:30  first turn 09:10 (+1h 40m)"
         );
-        assert_eq!(lines[lines.len() - 2], "[brief]");
+        assert!(
+            lines[lines.len() - 2].ends_with(
+                "set this in the [brief] section of lg.toml, keep its other keys, and run lg reload:"
+            ),
+            "{text}"
+        );
         assert_eq!(lines[lines.len() - 1], "schedule = \"55 8 * * *\"");
         assert_eq!(
             render_brief_wait(28, true, None, &tally(&[])),
@@ -2387,7 +2392,7 @@ mod tests {
         };
         assert_eq!(
             render_rhythm("UTC", 28, true, &rhythm, Some(&beat)),
-            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, put this in lg.toml and run lg reload:\n[heartbeat]\nquiet = \"23:00-07:00\""
+            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, set this in the [heartbeat] section of lg.toml, keep its other keys, and run lg reload:\nquiet = \"23:00-07:00\""
         );
     }
 

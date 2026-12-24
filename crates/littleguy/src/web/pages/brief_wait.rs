@@ -177,7 +177,8 @@ mod tests {
         assert!(html.contains("you wrote first"));
         assert!(html.contains("id=\"partial\""));
         assert!(html.contains("The median wait is 1h 40m."));
-        assert!(html.contains("schedule = &quot;55 8 * * 1-5&quot;"));
+        assert!(html.contains("<code>schedule = &quot;55 8 * * 1-5&quot;</code>"));
+        assert!(html.contains("in the [brief] section of lg.toml"));
         assert!(
             html.contains("aria-current=\"page\" href=\"/brief-wait?days=28\"")
                 || html.contains("href=\"/brief-wait?days=28\" aria-current=\"page\"")

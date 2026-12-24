@@ -109,6 +109,19 @@ pub struct SweepRules {
     pub goal_free_percent: u8,
 }
 
+/// Capacity of the temporary directory when it lives on another device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TempDisk {
+    /// The daemon's temporary directory.
+    pub path: String,
+    /// Total filesystem bytes.
+    pub total_bytes: u64,
+    /// Bytes available to the daemon.
+    pub free_bytes: u64,
+    /// Available inodes, absent when the filesystem reports no inode limit.
+    pub free_inodes: Option<u64>,
+}
+
 /// The disk of the assistant: its space, its build folders and its sweeps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskHealth {
@@ -118,6 +131,15 @@ pub struct DiskHealth {
     pub total_bytes: u64,
     /// The bytes free to `lg`.
     pub free_bytes: u64,
+    /// When live capacity was read, in Unix milliseconds (not the folder scan).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_ms: Option<i64>,
+    /// Available inodes if the filesystem reports an inode limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_inodes: Option<u64>,
+    /// A distinct readable temporary filesystem, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp: Option<TempDisk>,
     /// When the folders were last measured, or `None` before the first
     /// measure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,6 +169,21 @@ pub fn render(health: &DiskHealth) -> String {
         size(health.free_bytes),
         size(health.total_bytes)
     );
+    if let Some(n) = health.free_inodes {
+        let _ = writeln!(out, "  {n} inodes available");
+    }
+    if let Some(temp) = &health.temp {
+        let _ = writeln!(
+            out,
+            "temp at {}: {} free of {}",
+            temp.path,
+            size(temp.free_bytes),
+            size(temp.total_bytes)
+        );
+        if let Some(n) = temp.free_inodes {
+            let _ = writeln!(out, "  {n} inodes available");
+        }
+    }
     let rules = &health.rules;
     let _ = writeln!(
         out,
@@ -204,6 +241,9 @@ mod tests {
             path: String::from("/home/sprite"),
             total_bytes: 100 << 30,
             free_bytes: 10 << 30,
+            observed_ms: None,
+            free_inodes: None,
+            temp: None,
             sampled_ms: Some(1),
             folders: vec![Folder {
                 path: String::from("/home/sprite/projects/app/target"),
@@ -234,6 +274,26 @@ mod tests {
         assert!(text.contains("30.0 GiB /home/sprite/projects/app/target (build), building"));
         assert!(text.contains("last sweep: freed 2.0 GiB in 0 folders, kept 0 busy, 1 errors"));
         assert!(text.contains("error: denied"));
+    }
+
+    #[test]
+    fn live_capacity_is_separate_from_the_folder_scan() {
+        let mut report = health();
+        report.observed_ms = Some(42);
+        report.free_inodes = Some(123);
+        report.temp = Some(TempDisk {
+            path: "/tmp".into(),
+            total_bytes: 2 << 30,
+            free_bytes: 1 << 30,
+            free_inodes: Some(0),
+        });
+        let text = render(&report);
+        assert!(text.contains("123 inodes available"));
+        assert!(text.contains("temp at /tmp: 1.0 GiB free of 2.0 GiB\n  0 inodes available"));
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(wire["observed_ms"], 42);
+        assert_eq!(wire["sampled_ms"], 1);
+        assert_eq!(serde_json::from_value::<DiskHealth>(wire).unwrap(), report);
     }
 
     #[test]

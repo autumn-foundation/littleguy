@@ -95,10 +95,29 @@ pub struct Space {
 ///
 /// Returns the error of `statvfs`.
 pub fn space(path: &Path) -> std::io::Result<Space> {
+    capacity(path).map(|(space, _)| space)
+}
+
+fn capacity(path: &Path) -> std::io::Result<(Space, Option<u64>)> {
     let stat = rustix::fs::statvfs(path)?;
-    Ok(Space {
+    let space = Space {
         total: stat.f_blocks.saturating_mul(stat.f_frsize),
         free: stat.f_bavail.saturating_mul(stat.f_frsize),
+    };
+    Ok((space, (stat.f_files > 0).then_some(stat.f_favail)))
+}
+
+// A missing temp directory must not hide a healthy primary reading.
+fn temp_disk(primary: &Path, temp: &Path) -> Option<super::TempDisk> {
+    if primary.metadata().ok()?.dev() == temp.metadata().ok()?.dev() {
+        return None;
+    }
+    let (space, free_inodes) = capacity(temp).ok()?;
+    Some(super::TempDisk {
+        path: temp.display().to_string(),
+        total_bytes: space.total,
+        free_bytes: space.free,
+        free_inodes,
     })
 }
 
@@ -161,12 +180,17 @@ impl Disk {
     /// Returns why the space cannot be read.
     pub fn health(&self) -> std::io::Result<DiskHealth> {
         let settings = self.settings();
-        let space = space(&settings.disk_path)?;
+        let (space, free_inodes) = capacity(&settings.disk_path)?;
+        let temp = temp_disk(&settings.disk_path, &std::env::temp_dir());
+        let observed_ms = Some(jiff::Timestamp::now().as_millisecond());
         let state = self.state();
         Ok(DiskHealth {
             path: settings.disk_path.display().to_string(),
             total_bytes: space.total,
             free_bytes: space.free,
+            observed_ms,
+            free_inodes,
+            temp,
             sampled_ms: state.sampled_ms,
             folders: state.folders.clone(),
             rules: settings.rules(),

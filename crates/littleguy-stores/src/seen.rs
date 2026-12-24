@@ -11,7 +11,7 @@
 //! `news-outlives-the-window`).
 
 use std::any::Any;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 use autumn_harvest_agent::AgentError;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -100,7 +100,10 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn kept_news(&self) -> Result<Vec<KeptNews>, AgentError> {
-        self.read(kept_rows)
+        self.read(|conn| {
+            let (rows, newest) = rows_version(conn)?;
+            Ok(self.kept_of(conn, rows, newest)?.to_vec())
+        })
     }
 
     /// Applies the plan of the kept news in one write. With `seen`, it
@@ -119,7 +122,8 @@ impl SqliteStores {
                 write_mark(tx, mark)?;
             }
             let mark = read_mark(tx)?;
-            let kept = kept_rows(tx)?;
+            let (rows, newest) = rows_version(tx)?;
+            let kept = self.kept_of(tx, rows, newest)?;
             let plan = plan(mark.as_ref(), &kept);
             apply(tx, &kept, plan)
         })
@@ -161,7 +165,7 @@ impl SqliteStores {
             if same {
                 return Ok(Some(version));
             }
-            let kept = kept_rows(tx)?;
+            let kept = self.kept_of(tx, version.rows, version.newest)?;
             let plan = plan(&key, version.mark.as_ref(), &kept);
             if plan.keep.is_empty() && plan.drop.is_empty() {
                 return Ok(Some(version));
@@ -175,6 +179,55 @@ impl SqliteStores {
         });
         Ok(())
     }
+
+    /// The kept rows of the state with `rows` rows and the largest id
+    /// `newest`. They come from the last read when it found the same count
+    /// and the same largest id, since then the rows are the same
+    /// ([`NewsVersion`]). Otherwise they come from the file, and the read
+    /// replaces the last one.
+    ///
+    /// Each op moves the thread, so a keyed settle of each op runs its
+    /// plan, though most ops keep no news. The read of up to 500 rows at
+    /// each op was 91.3% of the VM steps of the sent messages at 3,200
+    /// turns (`docs/sql-profiles/kept-news-read-once`).
+    fn kept_of(
+        &self,
+        conn: &Connection,
+        rows: u64,
+        newest: u64,
+    ) -> Result<Arc<[KeptNews]>, Failure> {
+        let last = self
+            .kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|read| same_rows(rows, newest, read.rows, read.newest))
+            .map(|read| Arc::clone(&read.kept));
+        if let Some(kept) = last {
+            return Ok(kept);
+        }
+        let kept: Arc<[KeptNews]> = kept_rows(conn)?.into();
+        // The key names the rows that the read found. So a write that
+        // commits between the version and the read still leaves a sound
+        // key.
+        let read = Read {
+            rows: u64::try_from(kept.len()).unwrap_or(u64::MAX),
+            newest: kept.last().map_or(0, |row| row.id),
+            kept: Arc::clone(&kept),
+        };
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = Some(read);
+        Ok(kept)
+    }
+}
+
+/// The kept rows of the last read, with their count and their largest id.
+pub(crate) struct Read {
+    /// The count of the rows.
+    rows: u64,
+    /// The largest id of a row, or 0 with no row.
+    newest: u64,
+    /// The rows, oldest first.
+    kept: Arc<[KeptNews]>,
 }
 
 /// The key and the version of the news of the last keyed settle that
@@ -251,16 +304,18 @@ fn apply(tx: &Connection, kept: &[KeptNews], plan: NewsPlan) -> Result<(), Failu
 /// over the rows, and `max(id)` reads the last key.
 fn news_version(conn: &Connection) -> Result<NewsVersion, Failure> {
     let mark = read_mark(conn)?;
+    let (rows, newest) = rows_version(conn)?;
+    Ok(NewsVersion { mark, rows, newest })
+}
+
+/// The count of the kept rows and their largest id, or 0 with no row.
+fn rows_version(conn: &Connection) -> Result<(u64, u64), Failure> {
     let (rows, newest) = conn.query_row(
         "SELECT (SELECT count(*) FROM kept_news), (SELECT coalesce(max(id), 0) FROM kept_news)",
         [],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
     )?;
-    Ok(NewsVersion {
-        mark,
-        rows: rows.cast_unsigned(),
-        newest: newest.cast_unsigned(),
-    })
+    Ok((rows.cast_unsigned(), newest.cast_unsigned()))
 }
 
 /// Keeps `mark` as the one seen mark.
@@ -615,6 +670,60 @@ mod tests {
                 }
                 proptest::prop_assert_eq!(keyed.kept_news().unwrap(), read.kept_news().unwrap());
                 proptest::prop_assert_eq!(keyed.seen_mark().unwrap(), read.seen_mark().unwrap());
+            }
+        }
+
+        /// A plan sees the rows of the file at each settle, and a page sees
+        /// them at each step, while the store serves the rows of its last
+        /// read. The steps write through these stores and through other
+        /// stores on the same file, as a fleet does. A swap drops a row and
+        /// keeps a new one, so the count stays and the largest id moves.
+        #[test]
+        fn the_rows_of_the_last_read_are_the_rows_of_the_file(
+            steps in proptest::collection::vec(
+                (proptest::bool::ANY, step(), proptest::bool::ANY),
+                0..40,
+            ),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("memory.db");
+            let stores = SqliteStores::open(&path).unwrap();
+            let other = SqliteStores::open(&path).unwrap();
+            // A plain connection reads the file, with no last read.
+            let plain = Connection::open(&path).unwrap();
+            let fresh = || kept_rows(&plain).unwrap();
+            for (elsewhere, step, swap) in steps {
+                let writer = if elsewhere { &other } else { &stores };
+                let file = fresh();
+                match step {
+                    Step::Keyed(key) => {
+                        writer
+                            .settle_news_keyed(key, |key, mark, kept| {
+                                assert_eq!(kept, file.as_slice(), "the plan sees the file");
+                                keyed_plan(*key, mark, kept)
+                            })
+                            .unwrap();
+                    }
+                    Step::Mark(turns) => writer.mark_seen(&anchor(turns)).unwrap(),
+                    Step::Drop(at) => {
+                        writer
+                            .settle_news(None, |_, kept| {
+                                assert_eq!(kept, file.as_slice(), "the plan sees the file");
+                                let mut plan = NewsPlan {
+                                    keep: Vec::new(),
+                                    drop: kept.get(at).map(|row| row.id).into_iter().collect(),
+                                };
+                                if swap {
+                                    plan.keep.push((anchor(at as u64), String::from("swap")));
+                                }
+                                plan
+                            })
+                            .unwrap();
+                    }
+                }
+                let file = fresh();
+                proptest::prop_assert_eq!(&stores.kept_news().unwrap(), &file);
+                proptest::prop_assert_eq!(&other.kept_news().unwrap(), &file);
             }
         }
 

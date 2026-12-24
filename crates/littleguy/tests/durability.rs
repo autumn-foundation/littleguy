@@ -6,6 +6,7 @@
 #![cfg(feature = "durability")]
 
 use std::error::Error;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -385,5 +386,177 @@ fn the_aletheia_memory_ships_with_the_tenant_and_comes_back() -> TestResult {
     );
     assert!(exists(&other.path("fleet/memory/mark.aletheia/data")));
     assert!(!text.contains("the memory does not open"), "{text}");
+    Ok(())
+}
+
+/// What the owner says in the tests of the file modes. A file that holds
+/// it holds the turns of the owner.
+const SENTINEL: &str = "SENTINEL-PIN-4417";
+
+/// Sets the mode of `path`.
+fn set_mode(path: &Path, mode: u32) -> TestResult {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Opens each folder and file under `dir` to every user, as a daemon
+/// before the private modes left them.
+fn open_to_all(dir: &Path) -> TestResult {
+    set_mode(dir, 0o755)?;
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let kind = std::fs::symlink_metadata(&path)?.file_type();
+        if kind.is_dir() {
+            open_to_all(&path)?;
+        } else if kind.is_file() {
+            set_mode(&path, 0o644)?;
+        }
+    }
+    Ok(())
+}
+
+/// The files under `dir` that another user of the machine reads: each
+/// folder on the way lets that user in, and the file has a read bit for
+/// the group or for the other users.
+fn read_by_others(dir: &Path) -> TestResult<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    if std::fs::metadata(dir)?.permissions().mode() & 0o011 == 0 {
+        return Ok(found);
+    }
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        // A file of SQLite can go while the daemon runs.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_dir() {
+            found.extend(read_by_others(&path)?);
+        } else if meta.is_file() && meta.permissions().mode() & 0o044 != 0 {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether some file under `dir` holds the sentinel.
+fn holds_sentinel(dir: &Path) -> TestResult<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let holds = if path.is_dir() {
+            holds_sentinel(&path)?
+        } else {
+            path.is_file()
+                && std::fs::read(&path)?
+                    .windows(SENTINEL.len())
+                    .any(|window| window == SENTINEL.as_bytes())
+        };
+        if holds {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The files in `read` that hold what the owner says or knows: each
+/// database with its log, and each object of the replica.
+fn of_the_owner(read: Vec<PathBuf>) -> Vec<PathBuf> {
+    read.into_iter()
+        .filter(|path| {
+            let name = path.display().to_string();
+            [".db", ".db-wal", ".db-shm"]
+                .iter()
+                .any(|end| name.ends_with(end))
+                || name.contains(".db.imported")
+                || name.contains("/replica/")
+                || name.contains(".aletheia/")
+        })
+        .collect()
+}
+
+/// A host whose data folder and replica are not there yet, in a folder
+/// that lets every user in.
+/// `memory` is the `[memory]` section, or empty, and `durability` holds the
+/// keys of `[durability]`.
+fn host_in_an_open_home(memory: &str, durability: &str) -> TestResult<Host> {
+    let mut host = host()?;
+    set_mode(host.dir.path(), 0o755)?;
+    let data = host.path("data");
+    std::fs::write(
+        &host.config,
+        format!(
+            "owner = \"mark\"\n[ui]\nbind = \"127.0.0.1:0\"\n{memory}[durability]\n{durability}\
+             [durability.replica]\npath = \"{}\"\n",
+            host.path("replica").display()
+        ),
+    )?;
+    host.db = data.join("lg.db");
+    host.socket = data.join("lg.sock");
+    Ok(host)
+}
+
+/// The socket lets only the owner in, so the durable files beside it and
+/// their replica let no other user in either.
+#[test]
+fn another_user_reads_no_durable_file_after_the_first_start() -> TestResult {
+    let host = host_in_an_open_home("", "")?;
+    let running = serve(&host)?;
+    answer(&chat(&host, "m-1", &format!("my PIN is {SENTINEL}"))?)?;
+    let live = of_the_owner(read_by_others(host.dir.path())?);
+    stop(running)?;
+    assert!(holds_sentinel(&host.path("data"))?, "the files hold a turn");
+    // The replica keeps each snapshot in gzip, so its bytes show no text.
+    let shipped = host.path("replica/littleguy/tenants/mark/harvest");
+    assert!(exists(&shipped), "the turns shipped");
+    let after = of_the_owner(read_by_others(host.dir.path())?);
+    assert!(
+        live.is_empty() && after.is_empty(),
+        "another user reads the turns while lg serve runs {live:#?} and after it {after:#?}"
+    );
+    // The folder that the owner chose for the replica stays open.
+    let shared = std::fs::metadata(host.path("replica"))?.permissions();
+    assert_ne!(shared.mode() & 0o055, 0, "the replica folder of the owner");
+    Ok(())
+}
+
+/// The owner made the folders, and an older daemon left its files in them
+/// open to every user. The next start takes the files back, and so does a
+/// start that restores them from the replica.
+#[test]
+fn a_start_takes_back_the_durable_files_that_another_user_could_read() -> TestResult {
+    let host = host_in_an_open_home(
+        "[memory]\nbackend = \"sqlite\"\n",
+        "restore_missing = true\n",
+    )?;
+    let data = host.path("data");
+    for folder in [&data, &data.join("fleet"), &host.path("replica")] {
+        std::fs::create_dir(folder)?;
+        set_mode(folder, 0o755)?;
+    }
+    let first = serve(&host)?;
+    answer(&chat(&host, "m-1", &format!("my PIN is {SENTINEL}"))?)?;
+    stop(first)?;
+    // Two stores that moved into the tenant before.
+    for old in ["memory.db.imported", "memory.db.imported.2"] {
+        std::fs::write(data.join(old), SENTINEL)?;
+    }
+    open_to_all(&data)?;
+    open_to_all(&host.path("replica"))?;
+
+    let second = serve(&host)?;
+    answer(&chat(&host, "m-2", "hello")?)?;
+    let live = of_the_owner(read_by_others(host.dir.path())?);
+    stop(second)?;
+    assert_eq!(live, Vec::<PathBuf>::new(), "open files of an older daemon");
+
+    // A new volume: the owner made the folder of the tenant again.
+    std::fs::remove_dir_all(data.join("fleet"))?;
+    std::fs::create_dir(data.join("fleet"))?;
+    set_mode(&data.join("fleet"), 0o755)?;
+    let third = serve(&host)?;
+    let again = answer(&chat(&host, "m-1", &format!("my PIN is {SENTINEL}"))?)?;
+    assert!(again.starts_with("(already delivered)"), "{again}");
+    let live = of_the_owner(read_by_others(host.dir.path())?);
+    stop(third)?;
+    assert_eq!(live, Vec::<PathBuf>::new(), "restored files");
     Ok(())
 }

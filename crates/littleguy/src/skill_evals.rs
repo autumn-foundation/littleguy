@@ -1613,7 +1613,8 @@ fn task_skill_usage(db: &Path) -> Vec<TrialUsage> {
         .map_err(|error| anyhow::anyhow!("{error}"))
         .and_then(|stores| {
             stores
-                .task_skill_spend(0)
+                .off_ledger_spend(&[littleguy_stores::off_ledger::TASK_SKILLS], 0)
+                .map(|rows| rows.into_iter().map(|(_, row)| row).collect())
                 .map_err(|error| anyhow::anyhow!("{error}"))
         })
         .unwrap_or_else(|error| {

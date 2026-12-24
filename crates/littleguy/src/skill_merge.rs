@@ -24,7 +24,7 @@ use littleguy_core::config::SkillConsolidateConfig;
 use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::skill_drafts::SkillDraft;
-use littleguy_stores::skill_evals::Arm;
+use littleguy_stores::skill_evals::{Arm, EvalRun, Trial};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{MergeRow, MergeState, PendingMerge, SkillConsolidation};
@@ -657,22 +657,30 @@ pub fn standing(
         &stores.declined_skill_merges()?,
         &sources,
     );
-    for (draft, merge) in &waiting {
-        consolidation
-            .merges
-            .push(pending(stores, &rivals, draft, merge)?);
-    }
     // A merge that the gate closed keeps its evidence in view while its
     // sources stand as they were, since the owner may accept it anyway.
-    for draft in stores.failed_skill_merges(FAILED_SHOWN)? {
-        let Some(merge) = of(&draft) else {
-            continue;
-        };
-        if stands(&rivals, &merge) {
-            consolidation
-                .merges
-                .push(pending(stores, &rivals, &draft, &merge)?);
-        }
+    let failed = stores.failed_skill_merges(FAILED_SHOWN)?;
+    let shown: Vec<(SkillDraft, MergeOf)> = waiting
+        .into_iter()
+        .chain(
+            failed
+                .into_iter()
+                .filter_map(|draft| of(&draft).map(|merge| (draft, merge)))
+                .filter(|(_, merge)| stands(&rivals, merge)),
+        )
+        .collect();
+    let drafts: Vec<i64> = shown.iter().map(|(draft, _)| draft.id).collect();
+    let runs = stores.draft_eval_runs(&drafts)?;
+    let ids: Vec<i64> = runs.values().map(|run| run.id).collect();
+    let trials = stores.trials_of_runs(&ids)?;
+    for (draft, merge) in &shown {
+        let run = runs.get(&draft.id);
+        let trials = run
+            .and_then(|run| trials.get(&run.id))
+            .map_or(&[][..], Vec::as_slice);
+        consolidation
+            .merges
+            .push(pending(&rivals, draft, merge, run, trials));
     }
     // The owner closes an ask by its digest, so each open one is in view,
     // also while the consolidation is off.
@@ -684,19 +692,15 @@ pub fn standing(
 }
 
 /// The review of the waiting merge `draft`: one row per source, with the
-/// trials of the merged skill on its cases.
+/// `trials` of the merged skill in its newest `run` on its cases.
 fn pending(
-    stores: &SqliteStores,
     rivals: &[Rival],
     draft: &SkillDraft,
     merge: &MergeOf,
-) -> Result<PendingMerge, AgentError> {
-    let run = stores.draft_eval_run(draft.id)?;
-    let trials = match &run {
-        Some(run) => stores.eval_run_trials(run.id)?,
-        None => Vec::new(),
-    };
-    let margin = run.as_ref().map_or(0, |run| run.margin);
+    run: Option<&EvalRun>,
+    trials: &[Trial],
+) -> PendingMerge {
+    let margin = run.map_or(0, |run| run.margin);
     let record: Option<littleguy_core::skill_overlap::Record> =
         serde_json::from_str(&draft.record).ok();
     let rows = merge
@@ -749,10 +753,10 @@ fn pending(
             }
         })
         .collect();
-    Ok(PendingMerge {
+    PendingMerge {
         draft: draft.id,
         name: draft.name.clone(),
-        evals: run.map_or_else(|| String::from("unmeasured"), |run| run.state),
+        evals: run.map_or_else(|| String::from("unmeasured"), |run| run.state.clone()),
         trigger: record
             .as_ref()
             .map(|record| record.trigger.clone())
@@ -760,7 +764,7 @@ fn pending(
         boundary: record.map(|record| record.boundary).unwrap_or_default(),
         rows,
         outside: merge.outside,
-    })
+    }
 }
 
 pub mod outside;

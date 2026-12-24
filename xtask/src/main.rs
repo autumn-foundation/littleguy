@@ -92,7 +92,8 @@ enum Command {
     /// `edge` prerelease, and a `v*` tag makes its release. CI only.
     Release,
     /// Follow the README `Try it` block and the `lg.toml.example` header
-    /// in a fresh home, and log each step. CI does not run it.
+    /// in a fresh home, and log each step. Then start `lg serve` on each
+    /// `toml` block of the README. CI does not run it.
     Onramp(onramp::OnrampArgs),
     /// Profile the benches or a running daemon under valgrind, or the SQL
     /// of a running daemon. Only `sql` runs with no valgrind. CI does not

@@ -207,6 +207,167 @@ async fn a_heartbeat_that_came_due_while_the_daemon_was_down_still_writes() {
     assert_eq!(sent(&fake), [dm("ok: check in")]);
 }
 
+/// A brief at 08:00 to `discord:555`, and a heartbeat each hour in the web
+/// chat with `prompt`.
+fn brief_and_web_beat(prompt: &str) -> Config {
+    parsed(&format!(
+        "[brief]\nschedule = \"0 8 * * *\"\ntimezone = \"UTC\"\nprompt = \"Morning.\"\n\
+         to = \"discord:555\"\n[heartbeat]\nprompt = \"{prompt}\"\ntimezone = \"UTC\"\n"
+    ))
+}
+
+/// The provider fails the first model call of the tick at `due`, so the
+/// tick waits for its retry.
+async fn fail_first(daemon: &mut Daemon, model: &MemoryModel, clock: &HandClock, due: &str) {
+    model.fails.store(1, Ordering::SeqCst);
+    clock.set(due);
+    tick_until(daemon, || model.fails.load(Ordering::SeqCst) == 0).await;
+    settle(daemon).await;
+    assert_eq!(model.fails.load(Ordering::SeqCst), 0, "a call failed");
+}
+
+/// The tick runs again at `retry` and ends.
+async fn retry(daemon: &mut Daemon, model: &MemoryModel, clock: &HandClock, at: &str) {
+    let before = model.calls.load(Ordering::SeqCst);
+    clock.set(at);
+    tick_until(daemon, || model.calls.load(Ordering::SeqCst) > before).await;
+    settle(daemon).await;
+    assert!(model.calls.load(Ordering::SeqCst) > before, "no retry");
+}
+
+/// Issue #584, case A: the brief came due while the daemon was down, and
+/// its first model call fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_that_retries_after_a_restart_still_writes() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(MemoryModel::default());
+    let clock = HandClock::at("2026-11-14T07:00:00Z");
+    let config = brief_and_web_beat("check in");
+    let db = dir.path().join("lg.db");
+    let daemon = Box::pin(with_idea(&db, &config, &model, &clock, &fake)).await;
+    drop(daemon);
+    let mut daemon = brief_daemon(&db, &config, &model, &clock, &fake);
+    fail_first(&mut daemon, &model, &clock, "2026-11-14T08:05:00Z").await;
+    assert_eq!(sent(&fake), []);
+    retry(&mut daemon, &model, &clock, "2026-11-14T08:05:30Z").await;
+    assert_eq!(sent(&fake), [dm("ok: Morning.")]);
+}
+
+/// Issue #584, case B: a heartbeat for the web chat came due while the
+/// daemon was down, and the brief is the next wake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_heartbeat_that_retries_after_a_restart_never_goes_out_as_the_brief() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(MemoryModel::default());
+    let clock = HandClock::at("2026-11-14T06:20:00Z");
+    let config = brief_and_web_beat("check in");
+    let db = dir.path().join("lg.db");
+    let daemon = Box::pin(with_idea(&db, &config, &model, &clock, &fake)).await;
+    drop(daemon);
+    let mut daemon = brief_daemon(&db, &config, &model, &clock, &fake);
+    fail_first(&mut daemon, &model, &clock, "2026-11-14T07:25:00Z").await;
+    retry(&mut daemon, &model, &clock, "2026-11-14T07:25:30Z").await;
+    assert_eq!(sent(&fake), [], "the news stays in the web chat");
+
+    // The brief of that day still goes out.
+    clock.set("2026-11-14T08:00:01Z");
+    tick_until(&mut daemon, || !fake.sent().is_empty()).await;
+    settle(&mut daemon).await;
+    assert_eq!(sent(&fake), [dm("ok: Morning.")]);
+}
+
+/// Issue #584: a reload with a new plan comes while the brief waits for
+/// its retry. The new plan knows the tick that is open.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_that_retries_across_a_reload_still_writes() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(MemoryModel::default());
+    let clock = HandClock::at("2026-11-14T07:00:00Z");
+    let db = dir.path().join("lg.db");
+    let config = brief_and_web_beat("check in");
+    let mut daemon = Box::pin(with_idea(&db, &config, &model, &clock, &fake)).await;
+    fail_first(&mut daemon, &model, &clock, "2026-11-14T08:00:01Z").await;
+    let merge = daemon.reload(brief_and_web_beat("look around")).unwrap();
+    assert_eq!(merge.applied, ["heartbeat"]);
+    settle(&mut daemon).await;
+    retry(&mut daemon, &model, &clock, "2026-11-14T08:00:30Z").await;
+    assert_eq!(sent(&fake), [dm("ok: Morning.")]);
+
+    // The new plan arms the next wake once the tick ended.
+    assert_eq!(
+        daemon.wake.as_ref().and_then(Wake::armed_at),
+        Some((
+            "2026-11-14T09:00:30Z".parse().unwrap(),
+            crate::wake::Kind::Heartbeat
+        ))
+    );
+}
+
+/// Ticks ran before the start of this process, and the wake was armed by
+/// it. The first arm counts them, so an open tick never reads as one that
+/// ran.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_that_retries_on_an_old_assistant_still_writes() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(MemoryModel::default());
+    let clock = HandClock::at("2026-11-13T07:00:00Z");
+    let db = dir.path().join("lg.db");
+    let config = brief_and_web_beat("check in");
+    let mut daemon = Box::pin(with_idea(&db, &config, &model, &clock, &fake)).await;
+    clock.set("2026-11-13T08:00:01Z");
+    tick_until(&mut daemon, || !fake.sent().is_empty()).await;
+    settle(&mut daemon).await;
+    // A reload makes a new plan, which arms the timer from nothing.
+    daemon.reload(brief_and_web_beat("look around")).unwrap();
+    clock.set("2026-11-13T08:00:10Z");
+    settle(&mut daemon).await;
+    clock.set("2026-11-14T07:30:00Z");
+    settle(&mut daemon).await;
+    daemon.reload(brief_and_web_beat("check in")).unwrap();
+    settle(&mut daemon).await;
+    fail_first(&mut daemon, &model, &clock, "2026-11-14T08:00:01Z").await;
+    retry(&mut daemon, &model, &clock, "2026-11-14T08:00:30Z").await;
+    assert_eq!(sent(&fake), [dm("ok: Morning."), dm("ok: Morning.")]);
+}
+
+/// A memory pass ends while the brief waits for its retry. Its reflection
+/// comes after the brief.
+#[cfg(feature = "reflection")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_brief_that_retries_across_a_memory_pass_still_writes() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(MemoryModel::default());
+    let clock = HandClock::at("2026-11-14T07:00:00Z");
+    let db = dir.path().join("lg.db");
+    let config = brief_and_web_beat("check in");
+    let mut daemon = Box::pin(with_idea(&db, &config, &model, &clock, &fake)).await;
+    daemon
+        .handle_request(UID, request("p-2", "I like tea"))
+        .await;
+    fail_first(&mut daemon, &model, &clock, "2026-11-14T08:00:01Z").await;
+    daemon.plan(Planned {
+        pass: String::from("pass-1"),
+        prompt: String::from("One fact."),
+        room: None,
+    });
+    settle(&mut daemon).await;
+    retry(&mut daemon, &model, &clock, "2026-11-14T08:00:30Z").await;
+    assert_eq!(sent(&fake), [dm("ok: Morning.")]);
+    assert_eq!(
+        daemon
+            .wake
+            .as_ref()
+            .and_then(Wake::armed_at)
+            .map(|(_, kind)| kind),
+        Some(crate::wake::Kind::Reflection)
+    );
+}
+
 /// News over the limit of one message goes out in parts. The engine tries
 /// a failed delivery again, and that try sends only what is left (issue
 /// #586).

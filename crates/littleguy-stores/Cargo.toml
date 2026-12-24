@@ -29,7 +29,7 @@ history = []
 # (`conversations::find`, ADR `the-owner-finds-a-past-conversation`).
 history-find = ["history"]
 # The notes of the assistant (`notes`, ADR 0029).
-notes = ["dep:littleguy-core"]
+notes = []
 # The entries that left a memory block (`memory_left`, ADR
 # `memory-makes-room`).
 memory-cleanup = []
@@ -50,10 +50,10 @@ scripts = []
 camel = []
 # The batches that unattended model calls sent (`batches`, ADR
 # `unhurried-turns-go-by-batch`).
-batch = ["dep:littleguy-core"]
+batch = []
 # The memory blocks and the episode log in AletheiaDB, with the facts and
 # episodes that `recall` finds by meaning (`aletheia`, ADR 0047).
-aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", "dep:tokio", "dep:toml"]
+aletheia = ["dep:autumn-plugin-aletheiadb", "dep:rustix", "dep:tokio", "dep:toml"]
 # `connect`: the Muse engine of AletheiaDB finds the facts and episodes
 # between topics (`semantic-reasoning`, ADR 0049).
 semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]
@@ -72,9 +72,10 @@ explore = ["aletheia", "autumn-plugin-aletheiadb/semantic-search", "autumn-plugi
 # `explore-through-a-copy`, ADR `related-through-shared-entities`, ADR
 # `unlinked-memories`).
 explore-copy = ["explore", "autumn-plugin-aletheiadb/semantic-reasoning"]
-# An `explore` view that builds a history on a copy: how what the memory
-# held about a topic moved over time, through Kairos, Aura and Thermos
-# (`explore-history`, ADR `drift-of-a-topic`).
+# The `explore` views of the history of the memory: how what it held about
+# a topic moved over time, through Kairos, Aura and Thermos on a copy, and
+# what came, went and changed between two times (`explore-history`, ADR
+# `drift-of-a-topic`, ADR `changes-between-two-times`).
 explore-history = ["explore-copy"]
 # The San Mateo store of the OAuth connections, with a connection per call
 # in a tenant database (`san_mateo`, ADR 0052).
@@ -85,7 +86,7 @@ async-trait = { version = "0.1", optional = true }
 autumn-harvest-agent = { version = "0.12.0", default-features = false }
 autumn-plugin-aletheiadb = { workspace = true, optional = true }
 chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "serde", "std"] }
-littleguy-core = { workspace = true, optional = true }
+littleguy-core = { workspace = true }
 rustix = { workspace = true, optional = true, features = ["fs"] }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true }
@@ -102,7 +103,6 @@ uuid = { version = "1", optional = true, features = ["v4", "serde"] }
 [dev-dependencies]
 san-mateo = { version = "0.3", features = ["test-support"] }
 autumn-harvest-sqlite = { workspace = true }
-littleguy-core = { workspace = true }
 tokio = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
@@ -122,6 +122,10 @@ required-features = ["plans"]
 
 [[example]]
 name = "news_fixture"
+
+[[example]]
+name = "skills_fixture"
+required-features = ["skills"]
 
 [[test]]
 name = "conversation_open"
@@ -167,6 +171,9 @@ name = "kept_news_settle_skips_the_trim"
 
 [[test]]
 name = "kept_news_settle_once"
+
+[[test]]
+name = "kept_news_read_once"
 
 [lints]
 workspace = true

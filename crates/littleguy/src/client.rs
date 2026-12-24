@@ -13,8 +13,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::protocol::{
-    ApprovalEntry, ConnectNeed, ConnectionEntry, GoalEntry, IdeaEntry, MAX_REQUEST_BYTES,
-    OverlayEntry, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
+    ApprovalEntry, ConnectNeed, ConnectionEntry, GoalEntry, HeldSections, IdeaEntry,
+    MAX_REQUEST_BYTES, OverlayEntry, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry,
+    too_long,
 };
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
@@ -482,7 +483,8 @@ pub fn render(response: &Response) -> (String, bool) {
             applied,
             restart,
             notes,
-        } => (render_reload(applied, restart, notes), true),
+            held,
+        } => (render_reload(applied, restart, notes, held.as_ref()), true),
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
@@ -1929,14 +1931,28 @@ fn render_past(turns: &[PastTurn]) -> String {
         .join("\n\n")
 }
 
-/// The sections a reload applied, the sections that wait, and what to
-/// write for each retired key.
-fn render_reload(applied: &[String], restart: &[String], notes: &[String]) -> String {
+/// The sections a reload applied, the sections that an op in a wait does
+/// not see yet, the sections that wait for a start, and what to write for
+/// each retired key.
+fn render_reload(
+    applied: &[String],
+    restart: &[String],
+    notes: &[String],
+    held: Option<&HeldSections>,
+) -> String {
     let mut lines = vec![if applied.is_empty() {
         String::from("the config changed nothing that runs")
     } else {
         format!("applied: {}", applied.join(", "))
     }];
+    if let Some(held) = held {
+        lines.push(format!(
+            "from the next message: {}. Request #{} waits for you, and its \
+             message finishes with the old values",
+            held.sections.join(", "),
+            held.approval
+        ));
+    }
     if !restart.is_empty() {
         lines.push(format!(
             "at the next start of `lg serve`: {}",
@@ -2151,6 +2167,7 @@ mod tests {
             applied: names(&["system", "camel"]),
             restart: names(&["ui"]),
             notes: names(&["[tools] tick_writes is retired"]),
+            held: None,
         });
         assert!(ok);
         assert_eq!(
@@ -2162,6 +2179,7 @@ mod tests {
             applied: Vec::new(),
             restart: Vec::new(),
             notes: Vec::new(),
+            held: None,
         });
         assert_eq!(text, "the config changed nothing that runs");
     }
@@ -2195,8 +2213,30 @@ mod tests {
             applied: Vec::new(),
             restart: vec![String::from("ui")],
             notes: Vec::new(),
+            held: None,
         });
         assert!(!text.contains("applied:"), "{text}");
+    }
+
+    /// Issue 487: an op that waits for a decision finishes on the old
+    /// profile, and the answer of the reload says so.
+    #[test]
+    fn a_reload_names_what_a_waiting_message_does_not_see() {
+        let (text, ok) = render(&Response::Reloaded {
+            applied: vec![String::from("system"), String::from("camel")],
+            restart: Vec::new(),
+            notes: Vec::new(),
+            held: Some(HeldSections {
+                approval: 3,
+                sections: vec![String::from("system")],
+            }),
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            "applied: system, camel\nfrom the next message: system. Request #3 \
+             waits for you, and its message finishes with the old values"
+        );
     }
 
     #[test]
@@ -2209,6 +2249,7 @@ mod tests {
                 applied: Vec::new(),
                 restart: Vec::new(),
                 notes: Vec::new(),
+                held: None,
             }
         );
     }

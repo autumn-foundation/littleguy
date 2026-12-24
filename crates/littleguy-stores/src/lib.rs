@@ -76,6 +76,7 @@ pub mod metaskill_edits;
 pub mod mutant_runs;
 #[cfg(feature = "notes")]
 pub mod notes;
+pub mod off_ledger;
 #[cfg(feature = "skills")]
 pub mod outside_merges;
 #[cfg(feature = "patches")]
@@ -86,6 +87,7 @@ pub mod plans;
 pub mod prompt_evals;
 #[cfg(feature = "self-debug")]
 pub mod runlog;
+pub mod runtime_reads;
 pub mod runtime_state;
 #[cfg(feature = "oauth")]
 pub mod san_mateo;
@@ -98,6 +100,8 @@ pub mod seen;
 pub mod skill_drafts;
 #[cfg(feature = "skills")]
 pub mod skill_evals;
+#[cfg(feature = "skills")]
+mod skill_listing;
 #[cfg(feature = "skills")]
 pub mod skill_vets;
 pub mod sql_profile;
@@ -117,7 +121,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 40;
+pub const SCHEMA_VERSION: i64 = 41;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -256,7 +260,8 @@ CREATE TABLE IF NOT EXISTS skill_trials (
     rounds     INTEGER,
     tokens     INTEGER,
     ms         INTEGER NOT NULL,
-    started_ms INTEGER NOT NULL
+    started_ms INTEGER NOT NULL,
+    skill_load TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trial_usage (
     trial           INTEGER NOT NULL,
@@ -856,6 +861,9 @@ pub struct SqliteStores {
     /// The last keyed settle of the kept news that changed nothing
     /// ([`SqliteStores::settle_news_keyed`]).
     news: Mutex<Option<seen::Settled>>,
+    /// The kept news rows of the last read, served again while the rows
+    /// stay the same ([`SqliteStores::kept_news`]).
+    kept: Mutex<Option<seen::Read>>,
 }
 
 impl std::fmt::Debug for SqliteStores {
@@ -905,6 +913,7 @@ impl SqliteStores {
             source: Source::Shared(path),
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 
@@ -942,6 +951,7 @@ impl SqliteStores {
             source: Source::Held(Mutex::new(conn)),
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
+            kept: Mutex::new(None),
         })
     }
 
@@ -1547,8 +1557,8 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
-    if found < 40 {
-        // Version 40 (issue 566): the record of an accepted draft describes
+    if found < 41 {
+        // Version 41 (issue 566): the record of an accepted draft describes
         // the text of that draft. A derived record names no text, so it
         // stays without one, and its skill is due again.
         conn.execute(
@@ -1655,13 +1665,16 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 35 (ADR `lessons-prove-their-gain`): the null hypothesis
     // and the `_meta` fields of each arm of a lesson run, as JSON.
     ("skill_eval_runs", "trial_meta", "TEXT"),
+    // Version 40 (ADR `a-trial-says-whether-it-loaded-the-skill`): whether
+    // a trial loaded the measured skill. An old trial makes no claim.
+    ("skill_trials", "skill_load", "TEXT"),
     // Version 37 (issue 331): the newer fact that a restore replaces, so
     // it gets an end of its own after a crash too.
     ("fact_ends", "displaced", "TEXT"),
     // Version 39 (ADR `the-owner-undoes-a-step`): the version before each
     // guarded write, so an undo of two writes of one note reaches both.
     ("note_priors", "before", "INTEGER"),
-    // Version 40 (issue 566): the text that a record describes. None says
+    // Version 41 (issue 566): the text that a record describes. None says
     // that a file from before this version does not know it.
     ("skill_records", "description", "TEXT"),
     ("skill_records", "body", "TEXT"),

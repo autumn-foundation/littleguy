@@ -61,29 +61,6 @@ pub fn size(bytes: u64) -> String {
     format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[unit])
 }
 
-/// The history line of `lg memory`. Counts that the engine miscounted
-/// (issue #228) are named as such, never shown as if they were right.
-fn history_line(versions: &littleguy_stores::memory_health::Versions) -> String {
-    if !versions.miscounted {
-        return format!(
-            "history: {} node versions, {} edge versions ({} whole, {} deltas)\n",
-            versions.node_versions, versions.edge_versions, versions.anchors, versions.deltas
-        );
-    }
-    let counted = if versions.node_versions == 0 && versions.edge_versions == 0 {
-        String::from("not counted")
-    } else {
-        format!(
-            "{} node versions, {} edge versions",
-            versions.node_versions, versions.edge_versions
-        )
-    };
-    format!(
-        "history: {counted}. The engine counted a replayed version two times (issue #228), \
-         so the whole and delta counts are off. The memory still works\n"
-    )
-}
-
 /// The health as text, for `lg memory`.
 #[must_use]
 pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
@@ -103,7 +80,12 @@ pub fn render(health: &littleguy_stores::memory_health::Health) -> String {
         "entity graph: {} entities, {} relations",
         health.entities, health.relations
     );
-    out.push_str(&history_line(&health.versions));
+    let versions = &health.versions;
+    let _ = writeln!(
+        out,
+        "history: {} node versions, {} edge versions ({} whole, {} deltas)",
+        versions.node_versions, versions.edge_versions, versions.anchors, versions.deltas
+    );
     match &health.history {
         Some(history) => {
             let _ = writeln!(
@@ -469,38 +451,6 @@ mod tests {
         assert!(matches!(bad, Response::Error { .. }), "{bad:?}");
         let off = answer(None, None, None, &Request::MemoryHealth).await;
         assert!(matches!(off, Response::Off { .. }), "{off:?}");
-    }
-
-    #[test]
-    fn the_history_line_names_a_miscount() {
-        use littleguy_stores::memory_health::Versions;
-        let mut versions = Versions {
-            node_versions: 73,
-            edge_versions: 4,
-            anchors: 58,
-            deltas: 20,
-            miscounted: false,
-        };
-        assert_eq!(
-            history_line(&versions),
-            "history: 73 node versions, 4 edge versions (58 whole, 20 deltas)\n"
-        );
-        // A release build of the engine counts the versions right, and the
-        // anchors and the deltas one too many (issue #228).
-        versions.miscounted = true;
-        let line = history_line(&versions);
-        assert!(
-            line.starts_with("history: 73 node versions, 4 edge versions."),
-            "{line}"
-        );
-        assert!(line.contains("issue #228"), "{line}");
-        assert!(!line.contains("58 whole"), "{line}");
-        // A debug build of the engine reads no counts at all.
-        let line = history_line(&Versions {
-            miscounted: true,
-            ..Versions::default()
-        });
-        assert!(line.starts_with("history: not counted."), "{line}");
     }
 
     #[test]

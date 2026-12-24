@@ -74,6 +74,12 @@ pub struct DaemonArgs {
     /// measures the tick. The summary prints the cost of one tick.
     #[arg(long, default_value_t = 0)]
     pub idle: u64,
+    /// How many times the owner reads the history, the rhythm, the diary
+    /// and the spend after the messages. Each read goes through `lg` and
+    /// the view of the daemon, as a page does. The summary prints the cost
+    /// of one read.
+    #[arg(long, default_value_t = 0)]
+    pub reads: u32,
     /// Profile a restart. A daemon with no valgrind takes the messages and
     /// stops. Then the tool runs the next start of that daemon, until its
     /// socket opens. The summary prints the cost of the start and of the
@@ -318,6 +324,29 @@ pub fn wait_for(socket: &Path, daemon: &mut Daemon, limit: Duration) -> Result<(
     )
 }
 
+/// Runs the client `lg` with `args` against the daemon at `socket`, or
+/// fails with what it said.
+fn ask(lg: &Path, home: &Path, socket: &Path, args: &[&str]) -> Result<()> {
+    // A clean environment here too: `LG_SOCKET` would send the request to
+    // another socket.
+    let sent = Process::new(lg)
+        .arg("--socket")
+        .arg(socket)
+        .args(args)
+        .env_clear()
+        .envs(path_env())
+        .env("HOME", home)
+        .output()
+        .with_context(|| format!("lg {args:?}"))?;
+    if !sent.status.success() {
+        bail!(
+            "lg {args:?} failed: {}",
+            String::from_utf8_lossy(&sent.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// Runs `lg serve` under `args.tool`, sends `args.messages` messages, stops
 /// it, and writes a summary beside the profile.
 pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
@@ -367,6 +396,11 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
         args.messages,
         start.elapsed().as_secs_f64()
     );
+    for _ in 0..args.reads {
+        for (command, _) in OWNER_READS {
+            ask(&lg, &home, &socket, &[command])?;
+        }
+    }
     if args.idle > 0 {
         std::thread::sleep(Duration::from_secs(args.idle));
         println!("idle for {}s", args.idle);
@@ -459,23 +493,19 @@ fn send(
     text: fn(u32) -> String,
 ) -> Result<()> {
     for n in 0..messages {
-        // A clean environment here too: `LG_SOCKET` would send the
-        // message to another socket.
-        let sent = Process::new(lg)
-            .arg("--socket")
-            .arg(socket)
-            .args(["chat", &text(n), "--message-id", &format!("profile-{n}")])
-            .env_clear()
-            .envs(path_env())
-            .env("HOME", home)
-            .output()
-            .with_context(|| format!("message {n}"))?;
-        if !sent.status.success() {
-            bail!(
-                "message {n} failed: {}",
-                String::from_utf8_lossy(&sent.stderr).trim()
-            );
-        }
+        // The history counts only the messages of the CLI and the web, so
+        // the id starts as theirs do.
+        ask(
+            lg,
+            home,
+            socket,
+            &[
+                "chat",
+                &text(n),
+                "--message-id",
+                &format!("cli-profile-{n}"),
+            ],
+        )?;
     }
     Ok(())
 }
@@ -525,6 +555,16 @@ const PER_TICK: [(&str, &str); 1] = [(
 /// reads it more than once, and a page reads it for the next wake. The
 /// summary prints the cost of one count and the counts of one tick.
 const COMMIT_COUNT: &str = "<littleguy_stores::runtime_state::Commits>::count ";
+
+/// The reads of the runtime database that an owner starts from a page or
+/// from `lg`, each with its command and the function that reads. The
+/// summary prints the cost of one read, which leaves out the page.
+const OWNER_READS: [(&str, &str); 4] = [
+    ("history", "lg::daemon::history::listing "),
+    ("rhythm", "lg::daemon::rhythm::answer "),
+    ("diary", "<littleguy_stores::runlog::RunLog>::slots "),
+    ("spend", "<littleguy_stores::runlog::RunLog>::usage "),
+];
 
 /// The background flusher of the write-ahead log of the memory store, and
 /// the drain that each of its wakes runs. The flusher runs on its own
@@ -628,6 +668,21 @@ pub fn commit_line(tree: &str, ticks: u64) -> Option<String> {
     ))
 }
 
+/// The lines of the summary on the reads of the owner, one for each read
+/// that the run made.
+pub fn read_lines(tree: &str) -> Vec<String> {
+    OWNER_READS
+        .iter()
+        .filter_map(|(command, name)| {
+            let (cost, calls) = per_call(tree, name)?;
+            Some(format!(
+                "{command} read: {calls} calls, {} instructions each",
+                cost / calls
+            ))
+        })
+        .collect()
+}
+
 /// The call count `(7x)` at the end of a line of a callgrind tree.
 fn count_of(line: &str) -> Option<u64> {
     let (_, tail) = line.rsplit_once(" (")?;
@@ -683,6 +738,9 @@ fn summarize(out: &Path, tool: Tool, restart: bool) -> Result<()> {
                         let _ = writeln!(head, "{label}: {} instructions per op", cost / ops);
                     }
                 }
+            }
+            for line in read_lines(&tree) {
+                let _ = writeln!(head, "{line}");
             }
             println!(
                 "{head}\nprofile: {}\nsummary: {}",
@@ -970,6 +1028,26 @@ mod tests {
         );
         assert_eq!(commit_line(tree, 0), None);
         assert_eq!(commit_line("", 64), None);
+    }
+
+    #[test]
+    fn the_read_lines_give_the_cost_of_each_read_that_ran() {
+        // The shape of `--tree=caller` in valgrind 3.22.
+        let tree = "\
+ 90,000,000 ( 8.00%)  < /src/reads.rs:<lg::daemon::reads::View>::past (10x) [/lg]
+ 90,000,000 ( 8.00%)  *  /src/daemon/history.rs:lg::daemon::history::listing [/lg]
+
+ 50,000,000 ( 4.00%)  < /src/task.rs:lg::daemon::diary::answer::{closure#0}::{closure#1} (10x) [/lg]
+ 50,000,000 ( 4.00%)  *  /src/runlog.rs:<littleguy_stores::runlog::RunLog>::slots [/lg]
+";
+        assert_eq!(
+            read_lines(tree),
+            [
+                "history read: 10 calls, 9000000 instructions each",
+                "diary read: 10 calls, 5000000 instructions each",
+            ]
+        );
+        assert_eq!(read_lines(""), [] as [String; 0]);
     }
 
     #[test]

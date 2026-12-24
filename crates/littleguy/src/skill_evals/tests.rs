@@ -41,6 +41,7 @@ impl Trials for Fake {
                 }],
                 stale: false,
                 trajectory: None,
+                ..TrialResult::default()
             }
         })
     }
@@ -158,7 +159,14 @@ async fn a_skill_that_hurts_closes_into_the_log() {
     assert_eq!(stores.skill_drafts().unwrap(), []);
     assert_eq!(stores.eval_gate_counts().unwrap(), (1, 1));
     // The spend of the trials lands on the agent.
-    assert_eq!(stores.skill_trial_spend(0).unwrap()[0].calls, 20);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_EVALS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        20
+    );
 }
 
 #[tokio::test]
@@ -422,6 +430,7 @@ impl Trials for Broken {
                 usage: Vec::new(),
                 stale: false,
                 trajectory: None,
+                ..TrialResult::default()
             }
         })
     }
@@ -720,6 +729,7 @@ async fn the_process_runner_starts_lg_run_as_a_trial() {
         task_skill: false,
         shelf: false,
         mcp_meta: None,
+        target: None,
     };
     let result = runner.run(spec(&pinned)).await;
     assert_eq!(result.status, 0);
@@ -804,6 +814,7 @@ impl Trials for MergeRunner {
                 usage: Vec::new(),
                 stale: false,
                 trajectory: None,
+                ..TrialResult::default()
             }
         })
     }
@@ -908,6 +919,7 @@ impl Trials for Same {
                 usage: Vec::new(),
                 stale: false,
                 trajectory: None,
+                ..TrialResult::default()
             }
         })
     }
@@ -1017,14 +1029,28 @@ async fn a_flagged_draft_runs_no_trial_and_waits() {
         .unwrap();
     assert_eq!(vet.verdict, "flag");
     assert_eq!(vet.prompt, crate::skill_vet::PROMPT);
-    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 1);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_VETS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        1
+    );
 
     // The owner asks for the evals again: the kept vet flags with no call.
     assert!(stores.rerun_draft_evals(draft, "owner", 2).unwrap());
     pass(&stores, &flagged, &fixed(&flagged), &fake, clock)
         .await
         .unwrap();
-    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 1);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_VETS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        1
+    );
     assert_eq!(
         stores.draft_eval_run(draft).unwrap().unwrap().state,
         FLAGGED
@@ -1138,13 +1164,27 @@ async fn a_pass_vets_script_drafts_and_added_texts_once() {
         None,
         "the queue is empty"
     );
-    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 2);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_VETS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        2
+    );
 
     // A second pass keeps the vet of the same text, with no call.
     pass(&stores, &vetted, &fixed(&vetted), &fake, clock)
         .await
         .unwrap();
-    assert_eq!(stores.vet_spend(0).unwrap()[0].calls, 2);
+    assert_eq!(
+        stores
+            .off_ledger_spend(&[littleguy_stores::off_ledger::SKILL_VETS], 0)
+            .unwrap()[0]
+            .1
+            .calls,
+        2
+    );
 
     // With the vet off, an added text waits in the queue.
     stores
@@ -1395,6 +1435,7 @@ impl Trials for LessonRunner {
                 usage: Vec::new(),
                 stale: false,
                 trajectory: None,
+                ..TrialResult::default()
             }
         })
     }
@@ -1554,4 +1595,156 @@ async fn a_lesson_run_with_a_bad_meta_is_unmeasured() {
         Some("a meta field of its arms is refused")
     );
     assert!(runner.seen.lock().unwrap().is_empty());
+}
+
+/// A runner that answers the same, and says what each arm loaded.
+struct Loads(Option<LoadObservation>, Option<LoadObservation>);
+
+impl Trials for Loads {
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            assert_eq!(spec.target, Some("deploy"));
+            let with = spec.skills.join("deploy").join("SKILL.md").exists();
+            TrialResult {
+                answer: String::from(if with { "done" } else { "nope" }),
+                skill_load: if with { self.0 } else { self.1 },
+                took: Some(Duration::from_millis(1_234)),
+                ..TrialResult::default()
+            }
+        })
+    }
+}
+
+/// The observation reaches the store and the page, and it never moves the
+/// verdict: a read that fails leaves the run as it is.
+#[tokio::test]
+async fn what_a_trial_loaded_is_kept_and_never_moves_the_verdict() {
+    let mut endings = Vec::new();
+    for loads in [
+        Loads(None, None),
+        Loads(
+            Some(LoadObservation::Succeeded),
+            Some(LoadObservation::NotSeen),
+        ),
+        Loads(
+            Some(LoadObservation::NotSeen),
+            Some(LoadObservation::Requested),
+        ),
+    ] {
+        let (dir, stores, draft) = setup();
+        let settings = settings(dir.path());
+        pass(&stores, &settings, &fixed(&settings), &loads, clock)
+            .await
+            .unwrap();
+        let run = stores.draft_eval_run(draft).unwrap().unwrap();
+        for trial in stores.eval_run_trials(run.id).unwrap() {
+            let wanted = match trial.arm {
+                Arm::With => loads.0,
+                Arm::Without => loads.1,
+            };
+            assert_eq!(trial.skill_load, wanted);
+            assert_eq!(trial.ms, 1_234, "the reads after a trial are not in it");
+        }
+        endings.push((run.state, run.with_mean, run.without_mean, run.note));
+    }
+    assert_eq!(endings[0].0, "gain");
+    assert_eq!(endings[0], endings[1]);
+    assert_eq!(endings[0], endings[2]);
+}
+
+/// The runs that measure no single skill have no target.
+#[test]
+fn only_a_draft_and_a_kept_skill_have_a_target() {
+    let (_dir, stores, _) = setup();
+    let mut run = stores.next_eval_run().unwrap().unwrap();
+    for (subject, wanted) in [
+        (DRAFT, Some("deploy")),
+        (KEPT_SKILL, Some("deploy")),
+        (METASKILL, None),
+        (MODES, None),
+        (LESSON, None),
+    ] {
+        run.subject = subject.to_owned();
+        assert_eq!(target_of(&run), wanted, "{subject}");
+    }
+}
+
+/// The process runner reads the history that `lg run` left, under the key
+/// that `lg run` gives the message id. A trial that failed and a trial
+/// with no history make no claim, and both keep their result.
+#[cfg(all(unix, feature = "trajectory"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_process_runner_reads_what_the_trial_loaded() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let id = "eval-1-0-with-0";
+    let left = dir.path().join("left.db");
+    let key = crate::client::message_key(Some(id.to_owned())).unwrap();
+    Box::pin(crate::atif::tests::skill_load::op(
+        &left,
+        &key,
+        vec!["deploy"],
+    ))
+    .await;
+    // The script leaves a copy of that history at `--db`.
+    let runner = |name: &str, copies: bool, status: i32| {
+        let script = dir.path().join(name);
+        let copy = if copies {
+            format!(
+                "for f in \"{0}\"*; do cp \"$f\" \"$db${{f#{0}}}\"; done\n",
+                left.display()
+            )
+        } else {
+            String::new()
+        };
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprev=\nfor a in \"$@\"; do\n[ \"$prev\" = --db ] && db=\"$a\"\n\
+                 prev=\"$a\"\ndone\nread task\n{copy}echo done\nexit {status}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Process::new(Launch {
+            exe: script,
+            args: Vec::new(),
+            db: dir.path().join("lg.db"),
+            config: None,
+        })
+    };
+    let spec = |target| TrialSpec {
+        task: "ship it",
+        skills: dir.path(),
+        message_id: id.to_owned(),
+        timeout_secs: 30,
+        max_steps: 4,
+        config: "",
+        overlay: None,
+        trajectory: false,
+        task_skill: false,
+        shelf: false,
+        mcp_meta: None,
+        target,
+    };
+    let good = runner("good.sh", true, 0);
+    let load = |result: &TrialResult| {
+        assert_eq!(result.answer.trim(), "done");
+        assert!(result.took.is_some());
+        result.skill_load
+    };
+    assert_eq!(
+        load(&good.run(spec(Some("deploy"))).await),
+        Some(LoadObservation::Succeeded)
+    );
+    assert_eq!(
+        load(&good.run(spec(Some("tag"))).await),
+        Some(LoadObservation::NotSeen)
+    );
+    assert_eq!(load(&good.run(spec(None)).await), None);
+    let failed = runner("failed.sh", true, 1);
+    assert_eq!(load(&failed.run(spec(Some("deploy"))).await), None);
+    let bare = runner("bare.sh", false, 0);
+    assert_eq!(load(&bare.run(spec(Some("deploy"))).await), None);
 }

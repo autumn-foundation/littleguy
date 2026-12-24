@@ -52,6 +52,12 @@ apart by a flag, which the wake plan set when it armed a brief.
   too, on each Sprite that slept past its slot. The daemon now reads the
   kind once at start from the setting that the engine timer holds, whose
   prompt starts with the mark of its kind.
+- **The kind holds until the tick ends** (issue #584). A tick stays open
+  while it waits to ask the model again. Nothing arms the next wake before
+  that tick ends: no restart, no reload with a new plan, and no reflection
+  after a memory pass. A new daemon and a new plan take over the due wake.
+  The first arm of a plan also reads the tick count, so an earlier tick of
+  the assistant never reads as the end of the open one.
 
 ## Consequences
 

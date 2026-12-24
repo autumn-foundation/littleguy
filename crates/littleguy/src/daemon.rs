@@ -890,12 +890,16 @@ fn shown_text(data: &[u8]) -> Option<String> {
     std::str::from_utf8(data).ok().map(str::to_owned)
 }
 
+/// What a person in a chat can do about an op that used its tool rounds.
+/// `lg run` has no chat, so it puts its own words there (issue #578).
+pub const GO_ON: &str = ". Ask me to go on";
+
 /// Why an op stopped before its answer, in words for the owner.
 fn stopped_early(stop: autumn_harvest_agent::AgentStop) -> String {
     use autumn_harvest_agent::AgentStop;
     match stop {
         AgentStop::StepsExhausted => {
-            String::from("I used every tool round that one message gets. Ask me to go on")
+            format!("I used every tool round that one message gets{GO_ON}")
         }
         AgentStop::TokensExhausted | AgentStop::BudgetExceeded => {
             String::from("I ran out of my token budget")
@@ -1255,6 +1259,32 @@ fn tick_outcome(
     }
 }
 
+/// Writes the row of the tick of `wake`, its due time and its kind, that
+/// the daemon saw end at `now`. [`tick_outcome`] names the other values.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot write.
+#[cfg(feature = "self-debug")]
+fn log_tick(
+    stores: &SqliteStores,
+    wake: (Timestamp, crate::wake::Kind),
+    now: Timestamp,
+    skipped: Option<bool>,
+    finished: usize,
+    trace: Option<&crate::trace::TickTrace>,
+) -> Result<()> {
+    let (due, kind) = wake;
+    let concluded = tick_concluded(stores, trace);
+    stores.record_tick(&littleguy_stores::tick_log::Tick {
+        kind: kind.label().to_owned(),
+        due_ms: due.as_millisecond(),
+        seen_ms: now.as_millisecond(),
+        outcome: tick_outcome(skipped, finished, trace, concluded.as_deref()),
+    })?;
+    Ok(())
+}
+
 /// The time of the first pending wake in `stores`.
 #[cfg(feature = "followups")]
 fn next_wake(stores: &SqliteStores) -> Result<Option<Timestamp>> {
@@ -1569,6 +1599,10 @@ pub struct Daemon {
     approver: Option<SenderId>,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
+    /// Where the assistant stood before the op of the last request that
+    /// waited. It tells the answer of that op from the answer of a tick or
+    /// of another person.
+    waited: Option<whose::Waited>,
     /// The words of the message whose op is in flight, for the reviewer of
     /// `approve = "auto"`. The state holds an op only once it ends.
     op_words: Option<String>,
@@ -1590,6 +1624,9 @@ pub struct Daemon {
     /// Whether the engine must read the profile of the assistant again
     /// before the next op (ADR 0035).
     reload_due: bool,
+    /// The config of the profile that the engine read last, when a reload
+    /// changed the config after that read.
+    profile_read: Option<Box<Config>>,
     /// The profile reloads that this daemon sent, for their idempotency
     /// keys.
     reloads: u64,
@@ -1615,6 +1652,10 @@ pub struct Daemon {
     /// The reader of the committed state of the assistant. It keeps what
     /// it read, so a read walks only the newer events.
     state_reader: Arc<littleguy_stores::runtime_state::StateReader>,
+    /// The reads of the past conversations and the ledger that the owner
+    /// starts. They keep one connection (ADR
+    /// `the-owner-reads-keep-a-connection`).
+    owner_reads: Arc<littleguy_stores::runtime_reads::RuntimeReads>,
     /// Who drives the rest of an op that has not ended when its first
     /// drive returns.
     finish: one_shot::Finish,
@@ -1666,6 +1707,7 @@ impl std::fmt::Debug for Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         self.state_reader.close();
+        self.owner_reads.close();
         self.commits.close();
     }
 }
@@ -1846,6 +1888,9 @@ impl Daemon {
         // The runs live in the runtime file, which is the home file unless
         // a durable runtime lives apart.
         let commits = littleguy_stores::runtime_state::Commits::new(&kit.runtime);
+        let owner_reads = Arc::new(littleguy_stores::runtime_reads::RuntimeReads::new(
+            &kit.runtime,
+        ));
         Ok(Self {
             routing: routing(config, owner_uid, &store, &kit.services)?,
             rt,
@@ -1879,6 +1924,7 @@ impl Daemon {
             approver: built.approver,
             waiting,
             op_words: None,
+            waited: None,
             held: VecDeque::new(),
             #[cfg(feature = "chat-relay")]
             relay_held: false,
@@ -1889,6 +1935,7 @@ impl Daemon {
             live,
             // A run from before this start holds an old profile.
             reload_due: true,
+            profile_read: None,
             reloads: 0,
             purged_at: None,
             held_expired_at: None,
@@ -1900,6 +1947,7 @@ impl Daemon {
             #[cfg(feature = "disk")]
             disk: None,
             state_reader: Arc::default(),
+            owner_reads,
             finish: one_shot::Finish::Ticker,
             #[cfg(feature = "aletheia")]
             catch_up: None,
@@ -1963,7 +2011,7 @@ impl Daemon {
             stores: self.kit.stores.clone(),
             approvals: self.approvals.clone(),
             db: self.kit.db.clone(),
-            runtime: self.kit.runtime.clone(),
+            runtime: Arc::clone(&self.owner_reads),
             state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
             pairs: self.pairs(),
@@ -2301,7 +2349,9 @@ impl Daemon {
             Request::ReversibilityClear { .. } => Ok(Response::Off {
                 message: crate::features::missing("reversibility", "reversibility"),
             }),
-            Request::Reload => self.reload_file().map(|merge| reload::reloaded(&merge)),
+            Request::Reload => self
+                .reload_file()
+                .map(|merge| reload::reloaded(&merge, self.held_sections())),
             Request::UiLink => Ok(self.logins.as_ref().map_or_else(
                 || Response::Error {
                     message: String::from("the web pages do not serve in this daemon"),
@@ -2585,7 +2635,8 @@ impl Daemon {
             #[cfg(not(feature = "clock"))]
             let text = headed.as_str();
             let op = AgentOp::message_with_id(text, key);
-            let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))?;
+            let outcome = sqlite::send(&mut self.rt, id, &op, Some(key))
+                .map_err(crate::message_cap::explain)?;
             Ok((mark, outcome.signal_delivered))
         });
         #[cfg(feature = "camel")]
@@ -2745,8 +2796,11 @@ impl Daemon {
         let (mark, run) = run?;
         self.op_words = Some(inbound.text.clone());
         let Some(run) = run else {
+            // The newest answer can be the answer to another person, so the
+            // words of this message find its own.
             return Ok(Response::Duplicate {
-                last_answer: before.and_then(|state| state.last_answer),
+                last_answer: before
+                    .and_then(|state| whose::again(&state.transcript, &inbound.text)),
             });
         };
         let requester = Service::from_name(inbound.channel.as_str())
@@ -2782,9 +2836,7 @@ impl Daemon {
         // The state names the last op of the drive. When a tick ran after
         // this message, its answer, stop and failures are the tick's. Then
         // the answer of this message is in the transcript.
-        let alone = before.as_ref().map_or(state.segments == 1, |before| {
-            before.incarnation == state.incarnation && state.segments == before.segments + 1
-        });
+        let alone = whose::alone(before.as_ref().map(whose::Mark::of).as_ref(), &state);
         // The answer stands even when the ledger cannot be read. A tick
         // that ran after the op in the same drive counts in it too.
         let usage = usage::since(&self.rt, mark)
@@ -2839,23 +2891,33 @@ impl Daemon {
         if self.store.is_delivered(&channel, &sender, &message.id) {
             return Ok(None);
         }
-        // A request waits, so the message runs after the decision.
-        if self.waiting.is_some() {
-            let known = self.held.iter().any(|(held, m)| {
-                *held == service && m.id == message.id && m.channel_id == message.channel_id
-            });
-            if !known {
-                self.held.push_back((service, message.clone()));
-            }
-            return Ok(None);
-        }
         let inbound = Inbound {
             channel,
             sender: sender.clone(),
             message_id: chat_message_id(service, message)?,
             text: message.content.clone(),
         };
-        let response = self.handle(&inbound, &message.channel_id).await?;
+        let response = if self.waiting.is_some() {
+            // A request waits. Only a message for the assistant waits with
+            // it, and runs after the decision. A stranger gets the answer
+            // of the route at once, so a stranger never grows the held
+            // queue.
+            match route(&self.routing, &inbound) {
+                Route::Agent(_) => {
+                    let known = self.held.iter().any(|(held, m)| {
+                        *held == service && m.id == message.id && m.channel_id == message.channel_id
+                    });
+                    if !known {
+                        self.held.push_back((service, message.clone()));
+                    }
+                    return Ok(None);
+                }
+                Route::Pairing => self.issue_code(&inbound, &message.channel_id),
+                Route::Drop => return Ok(None),
+            }
+        } else {
+            self.handle(&inbound, &message.channel_id).await?
+        };
         let (text, track) = match response {
             Response::Reply { text, .. } => (text, true),
             // The op ran before, but its reply did not go out.
@@ -3064,15 +3126,12 @@ impl Daemon {
     /// of outside text holds across a restart (ADR 0033), and so does the
     /// colleague mark (ADR `a-colleague-is-not-the-owner`). A restart
     /// builds both clear, and the next op may come after a drive. The same
-    /// read tells the delivery which kind of wake the engine timer holds.
+    /// read tells the delivery which kind of wake the engine timer holds,
+    /// and gives the plan a wake that came due while the daemon was down.
     ///
     /// # Errors
     ///
     /// Returns an error when the runtime cannot read the state.
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the job loop future must be Send, and the daemon is not Sync"
-    )]
     pub(super) async fn know_marks(&mut self) -> Result<()> {
         let colleague = Arc::clone(self.kit.untrusted.colleague());
         // Each reset of the colleague mark resets the mark of outside text
@@ -3086,13 +3145,25 @@ impl Daemon {
             Ok(state) => {
                 // A wake that came due while the daemon was down fires in
                 // the first drive, before this process arms one. So the
-                // delivery takes its kind from the timer of the engine.
+                // delivery takes its kind from the timer of the engine, and
+                // the plan waits for its tick. Else the daemon never sees
+                // that the tick ran, and a booked wake runs again (issue
+                // #585).
                 if let Some(state) = &state
                     && self.wake.as_ref().and_then(Wake::armed_at).is_none()
                 {
                     self.kit
                         .armed_kind
                         .set(crate::wake::held_kind(&state.heartbeat));
+                    let now = (self.clock)();
+                    if let Some((kind, at)) =
+                        Wake::overdue(&state.heartbeat, state.next_heartbeat_ms, now)
+                    {
+                        let armed_kind = Arc::clone(&self.kit.armed_kind);
+                        self.wake
+                            .get_or_insert_with(|| Wake::idle(armed_kind))
+                            .take_over(kind, at, now, state.ticks, self.kit.config.tools.plans);
+                    }
                 }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
@@ -3213,8 +3284,29 @@ impl Daemon {
         Response::Pairs { entries }
     }
 
+    /// Whether an answer may go to the chat `channel` of `service`. It may
+    /// not when each sender that the store knows there lost its access, as
+    /// after an unpair or a change of `allowed` (ADR
+    /// `an-answer-goes-to-its-asker`). The approver keeps its answers.
+    fn may_answer(&self, service: Service, channel: &str) -> bool {
+        let mut known = self
+            .store
+            .entries()
+            .filter(|entry| entry.channel.as_str() == service.name() && entry.reply_to == channel)
+            .peekable();
+        known.peek().is_none()
+            || known.any(|entry| {
+                self.approver.as_ref() == Some(&entry.sender)
+                    || self
+                        .routing
+                        .allowed(&entry.channel)
+                        .any(|sender| *sender == entry.sender)
+            })
+    }
+
     /// Takes a paired chat sender off its channel. A sender that the config
-    /// file allows stays allowed.
+    /// file allows stays allowed. The answer of a request that waits then
+    /// does not go to that sender.
     fn unpair(&mut self, sender: &str) -> Result<Response> {
         let Ok(sender) = SenderId::new(sender) else {
             return Ok(Response::Unpaired { removed: false });
@@ -3266,8 +3358,9 @@ impl Daemon {
             tracing::info!("no brief and no heartbeat: the engine timer stops");
             return self.apply_arm(&id, arm).await;
         };
-        // The state query replays the run, so it runs only after a wake.
-        let state = if wake.waits_for_tick(now) {
+        // The state query replays the run, so it runs only after a wake and
+        // before a first arm.
+        let state = if wake.needs_ticks(now) {
             sqlite::state(&self.rt, &id).await?
         } else {
             None
@@ -3324,13 +3417,16 @@ impl Daemon {
                 #[cfg(not(feature = "heartbeat"))]
                 let skipped = None;
                 let trace = tick_trace(self.live.traces(), state.as_ref());
-                let concluded = tick_concluded(stores, trace.as_ref());
-                stores.record_tick(&littleguy_stores::tick_log::Tick {
-                    kind: kind.label().to_owned(),
-                    due_ms: due.as_millisecond(),
-                    seen_ms: now.as_millisecond(),
-                    outcome: tick_outcome(skipped, finished, trace.as_ref(), concluded.as_deref()),
-                })?;
+                // A restart forgets the pass of a reflection, so the precheck
+                // skips its tick. Only a trace says that the tick ran.
+                #[cfg(feature = "reflection")]
+                let lost =
+                    kind == crate::wake::Kind::Reflection && wake.taken_over() && trace.is_none();
+                #[cfg(not(feature = "reflection"))]
+                let lost = false;
+                if !lost {
+                    log_tick(stores, (due, kind), now, skipped, finished, trace.as_ref())?;
+                }
             }
             // Only the tick log reads the kind and the count.
             #[cfg(not(feature = "self-debug"))]
@@ -5802,6 +5898,7 @@ mod skills;
 #[cfg(feature = "sources")]
 mod sources;
 mod usage;
+mod whose;
 #[cfg(feature = "discord")]
 pub use discord::DiscordLink;
 #[cfg(feature = "chat-relay")]
@@ -6158,6 +6255,33 @@ mod tests {
         assert!(Path::new(&wal).exists(), "the runtime writes a WAL");
         drop(daemon);
         assert!(!Path::new(&wal).exists(), "the runtime closes last");
+    }
+
+    /// The owner reads keep a connection too, and it closes before the
+    /// runtime.
+    #[cfg(all(feature = "history", feature = "self-debug"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_daemon_leaves_no_wal_after_the_reads_of_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        daemon.handle_request(UID, request("cli-1", "hello")).await;
+        let view = daemon.view();
+        for _ in 0..2 {
+            let past = view.answer(&Request::Conversations).await;
+            assert!(
+                matches!(&past, Some(Ok(Response::Conversations { entries, .. })) if entries.len() == 1),
+                "{past:?}"
+            );
+            let spend = view.answer(&Request::Spend { since_ms: 0 }).await;
+            assert!(matches!(spend, Some(Ok(Response::Spend { .. }))));
+        }
+        let wal = dir.path().join("lg.db-wal");
+        assert!(wal.exists(), "the runtime writes a WAL");
+        // The view outlives the daemon, as a page in flight does.
+        drop(daemon);
+        assert!(!wal.exists(), "the runtime closes last");
+        drop(view);
     }
 
     /// Checks that the state an op reads is the state of the runtime query.
@@ -9016,9 +9140,21 @@ mod tests {
         /// The system prompt of the last call that offered tools: the
         /// memory snapshot that the assistant saw.
         seen: std::sync::Mutex<String>,
+        /// How many of the next chat calls fail as an overloaded provider.
+        fails: std::sync::atomic::AtomicU64,
     }
 
     impl MemoryModel {
+        /// Whether this call fails. Each call takes one failure.
+        fn overloaded(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            self.fails
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+        }
+
         fn text(message: &autumn_harvest_agent::ChatMessage) -> String {
             message
                 .content
@@ -9210,6 +9346,12 @@ mod tests {
             use std::sync::atomic::Ordering;
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                if !request.tools.is_empty() && self.overloaded() {
+                    return Err(autumn_harvest_agent::AgentError::new(
+                        autumn_harvest_agent::ErrorKind::Unavailable,
+                        "overloaded",
+                    ));
+                }
                 let content = Self::reply(request);
                 if request.tools.is_empty() {
                     self.passes.fetch_add(1, Ordering::SeqCst);
@@ -10782,6 +10924,145 @@ mod tests {
                 .handle_request(UID, request("r-2", r#"use run_log {"view": "wakes"}"#))
                 .await;
             assert!(reply_text(&seen).contains(r#""kind":"follow-up""#));
+        }
+    }
+
+    /// Issue #585: a wake that comes due while the daemon is down runs once
+    /// at the next start, and the tick log has its row.
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_booked_wake_that_came_due_while_the_daemon_was_down_runs_once() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        // The tool reads the wall clock, so the daemon clock starts there.
+        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
+        // No nightly pass: on the wall clock, one can fall in this test.
+        let mut quiet = config();
+        quiet.memory.enabled = false;
+        let open = |clock: &HandClock| {
+            let hand = clock.clone();
+            Daemon::open(
+                &db,
+                &quiet,
+                Arc::clone(&model) as Arc<dyn AgentModel>,
+                UID,
+                false,
+            )
+            .unwrap()
+            .with_clock(move || hand.now())
+        };
+        {
+            let mut daemon = open(&clock);
+            let book = r#"use wake {"action": "book", "in_minutes": 1, "about": "look once"}"#;
+            daemon.handle_request(UID, request("o-1", book)).await;
+            daemon.tick().await.unwrap();
+        }
+
+        // The wake passes while no daemon runs, by more than the grace time.
+        let start = clock.now() + jiff::SignedDuration::from_hours(8);
+        clock.set(&crate::stamp::rfc3339(start));
+        let before = model.calls.load(Ordering::SeqCst);
+        let mut daemon = open(&clock);
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let booked = stores.pending_wakes().unwrap();
+        assert_eq!(booked.len(), 1);
+        for seconds in [0, 1, 30, 61, 62, 130, 200] {
+            clock.set(&crate::stamp::rfc3339(
+                start + jiff::SignedDuration::from_secs(seconds),
+            ));
+            daemon.tick().await.unwrap();
+        }
+        assert_eq!(model.calls.load(Ordering::SeqCst), before + 1);
+        assert_eq!(stores.pending_wakes().unwrap(), []);
+
+        #[cfg(feature = "self-debug")]
+        {
+            let ticks = stores.recent_ticks(5).unwrap();
+            assert_eq!(ticks.len(), 1);
+            assert_eq!(ticks[0].kind, "follow-up");
+            assert!(trails(booked[0].at_ms, ticks[0].due_ms));
+            assert!(ticks[0].outcome.ends_with("; ended 1 booked wake"));
+        }
+    }
+
+    /// The owner turns `[tools] plans` off while the daemon is down. The
+    /// overdue tick then cannot read the booked wake, so the wake stays
+    /// until plans are on again.
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overdue_wake_stays_when_plans_went_off_while_the_daemon_was_down() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
+        let open = |config: &Config| {
+            let hand = clock.clone();
+            let model = Arc::clone(&model) as Arc<dyn AgentModel>;
+            Daemon::open(&db, config, model, UID, false)
+                .unwrap()
+                .with_clock(move || hand.now())
+        };
+        // The memory keeps the stores open with plans off.
+        let mut config = config();
+        {
+            let mut daemon = open(&config);
+            let book = r#"use wake {"action": "book", "in_minutes": 1, "about": "look once"}"#;
+            daemon.handle_request(UID, request("p-1", book)).await;
+            daemon.tick().await.unwrap();
+        }
+        config.tools.plans = false;
+        let start = clock.now() + jiff::SignedDuration::from_mins(5);
+        clock.set(&crate::stamp::rfc3339(start));
+        let before = model.calls.load(Ordering::SeqCst);
+        let mut daemon = open(&config);
+        for _ in 0..3 {
+            daemon.tick().await.unwrap();
+        }
+        assert!(model.calls.load(Ordering::SeqCst) > before, "the tick ran");
+        let stores = daemon.kit.stores().unwrap();
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
+    }
+
+    /// Issue #585: the tick log has a brief and a heartbeat that came due
+    /// while the daemon was down.
+    #[cfg(all(
+        feature = "heartbeat",
+        feature = "self-debug",
+        any(feature = "discord", feature = "sandbox")
+    ))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tick_log_has_a_wake_that_came_due_while_the_daemon_was_down() {
+        for (config, label) in [
+            (brief_config("Morning.", None), "brief"),
+            (heartbeat_config(), "heartbeat"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("lg.db");
+            let clock = HandClock::at("2026-11-09T07:00:00Z");
+            let open = || {
+                let hand = clock.clone();
+                let model = Arc::new(MemoryModel::default()) as Arc<dyn AgentModel>;
+                Daemon::open(&db, &config, model, UID, false)
+                    .unwrap()
+                    .with_clock(move || hand.now())
+            };
+            open().tick().await.unwrap();
+            clock.set("2026-11-09T08:05:00Z");
+            let mut daemon = open();
+            for _ in 0..3 {
+                daemon.tick().await.unwrap();
+            }
+            let stores = daemon.kit.stores().unwrap();
+            let ticks = stores.recent_ticks(5).unwrap();
+            assert_eq!(ticks.len(), 1, "{label}: {ticks:?}");
+            assert_eq!(ticks[0].kind, label);
+            let due = utc("2026-11-09T08:00:00Z").as_millisecond();
+            assert!(trails(due, ticks[0].due_ms), "{label}: {ticks:?}");
         }
     }
 
@@ -13315,6 +13596,8 @@ mod tests {
     mod research;
     #[cfg(feature = "reversibility")]
     mod reversibility;
+    #[cfg(feature = "discord")]
+    mod right_person;
     #[cfg(feature = "camel-san-mateo")]
     mod routes;
     #[cfg(feature = "sandbox")]

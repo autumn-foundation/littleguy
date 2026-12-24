@@ -218,11 +218,13 @@ pub fn consolidation(
             trace: &rival.trace,
         })
         .collect();
-    let mut clusters: Vec<SkillCluster> = skill_overlap::clusters(&items, config.cluster_at)
-        .into_iter()
-        .filter(|members| members.len() > 1)
-        .map(|members| cluster_of(rivals, &items, &members, config))
-        .collect();
+    let is_kept: Vec<bool> = rivals.iter().map(|rival| rival.kept).collect();
+    let mut clusters: Vec<SkillCluster> =
+        skill_overlap::clusters_kept_first(&items, &is_kept, config.cluster_at)
+            .into_iter()
+            .filter(|members| members.len() > 1)
+            .map(|members| cluster_of(rivals, &items, &members, config))
+            .collect();
     clusters.sort_by(|a, b| {
         b.members
             .len()
@@ -424,7 +426,7 @@ mod tests {
     const ON: SkillConsolidateConfig = SkillConsolidateConfig {
         on: true,
         distinct_below: 600,
-        cluster_at: 450,
+        cluster_at: 550,
         cluster_min: 3,
         per_category: 5,
     };
@@ -515,7 +517,7 @@ mod tests {
         assert_eq!(names, ["a-fix", "b-fix", "c-fix"]);
         assert!(cluster.mergeable);
         assert!(!cluster.members[2].kept);
-        assert!(cluster.links.iter().all(|link| link.score >= 450));
+        assert!(cluster.links.iter().all(|link| link.score >= 550));
         assert_eq!(
             found.over_cap,
             [CategoryCount {
@@ -533,6 +535,32 @@ mod tests {
             },
         );
         assert!(!strict.clusters[0].mergeable);
+    }
+
+    // The draft is nearer to `b-fix` than `a-fix` is, as the draft of a
+    // merge can be. The kept pair stays together.
+    #[test]
+    fn a_draft_never_takes_a_kept_skill_from_its_cluster() {
+        let rivals = [
+            rival("a-fix", true, &["fetch", "grep", "write"]),
+            rival("b-fix", true, &["fetch", "grep", "write", "test"]),
+            rival(
+                "z-draft",
+                false,
+                &["fetch", "grep", "write", "test", "push"],
+            ),
+        ];
+        let config = SkillConsolidateConfig {
+            cluster_at: 700,
+            ..ON
+        };
+        let found = consolidation(&rivals, &[], config);
+        let names: Vec<&str> = found.clusters[0]
+            .members
+            .iter()
+            .map(|member| member.name.as_str())
+            .collect();
+        assert_eq!(names, ["a-fix", "b-fix"]);
     }
 
     #[test]

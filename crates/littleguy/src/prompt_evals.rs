@@ -824,23 +824,13 @@ impl Step<'_> {
             task_skill: false,
             shelf: false,
             mcp_meta: None,
+            target: None,
         };
         let result = self.trials.run(spec).await;
         if result.stale {
             return None;
         }
-        let usage = result
-            .usage
-            .into_iter()
-            .map(|row| TrialUsage {
-                model: row.model,
-                calls: row.calls,
-                input_tokens: row.input_tokens,
-                output_tokens: row.output_tokens,
-                cost_usd_micros: row.cost_usd_micros,
-                unpriced: row.unpriced,
-            })
-            .collect();
+        let usage = result.usage;
         let trial = PromptTrial {
             case_id: id.to_owned(),
             arm: arm.to_owned(),

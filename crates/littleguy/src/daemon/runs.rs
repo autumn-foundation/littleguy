@@ -73,6 +73,7 @@ impl Daemon {
             super::busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
         }
         self.reload_due = false;
+        self.profile_read = None;
         Ok(())
     }
 

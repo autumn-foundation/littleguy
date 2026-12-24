@@ -97,16 +97,16 @@ pub struct KeptRecord {
     pub trace: String,
     /// The description and the body that the record describes. The skills
     /// folder can hold another text by now, since the owner edits it there.
-    /// `None` when a file from before version 40 does not say.
+    /// `None` when a file from before version 41 does not say.
     pub text: Option<(String, String)>,
 }
 
 /// The columns of a draft, in the order that [`draft_of`] reads them.
-const DRAFT_COLUMNS: &str = "id, name, description, body, created_ms, null_hypothesis, evals, \
+pub(crate) const DRAFT_COLUMNS: &str = "id, name, description, body, created_ms, null_hypothesis, evals, \
                              record, trace, variant_of, proposed_name, merge_of, scope";
 
 /// Reads a draft from a row of [`DRAFT_COLUMNS`].
-fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
+pub(crate) fn draft_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<SkillDraft> {
     Ok(SkillDraft {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -884,11 +884,11 @@ mod tests {
         assert_eq!(kept[0].text, text("new"));
     }
 
-    /// Issue 566: a file of version 38 takes the text of each record from
+    /// Issue 566: a file of version 40 takes the text of each record from
     /// its accepted draft. A derived record has no draft, so it names no
     /// text, and a fill replaces it.
     #[test]
-    fn a_version_38_file_takes_the_text_of_a_record_from_its_draft() {
+    fn a_version_40_file_takes_the_text_of_a_record_from_its_draft() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("memory.db");
         {
@@ -915,7 +915,7 @@ mod tests {
                      VALUES ('tidy', '{}', '[]', 3);",
             )
             .unwrap();
-            conn.pragma_update(None, "user_version", 38).unwrap();
+            conn.pragma_update(None, "user_version", 40).unwrap();
         }
         let stores = SqliteStores::open(&path).unwrap();
         let kept = stores.skill_records().unwrap();

@@ -2,6 +2,10 @@
 
 ## Status
 
+Superseded, 2026-12-24. AletheiaDB 0.5.0 counts a replayed version one time
+(AletheiaDB#4072), so lg no longer recounts. The recount, its kernel and
+its proof are gone. The tests that replay a full WAL stay.
+
 Accepted, 2026-12-15. Roadmap entry
 [the-memory-recounts-after-a-replay](../roadmap/the-memory-recounts-after-a-replay.md).
 Issue #228: `lg memory` panicked after a replace and a restart.

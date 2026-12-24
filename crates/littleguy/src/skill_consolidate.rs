@@ -173,11 +173,13 @@ pub fn consolidation(
             trace: &rival.trace,
         })
         .collect();
-    let mut clusters: Vec<SkillCluster> = skill_overlap::clusters(&items, config.cluster_at)
-        .into_iter()
-        .filter(|members| members.len() > 1)
-        .map(|members| cluster_of(rivals, &items, &members, config))
-        .collect();
+    let is_kept: Vec<bool> = rivals.iter().map(|rival| rival.kept).collect();
+    let mut clusters: Vec<SkillCluster> =
+        skill_overlap::clusters_kept_first(&items, &is_kept, config.cluster_at)
+            .into_iter()
+            .filter(|members| members.len() > 1)
+            .map(|members| cluster_of(rivals, &items, &members, config))
+            .collect();
     clusters.sort_by(|a, b| {
         b.members
             .len()
@@ -349,7 +351,7 @@ mod tests {
     const ON: SkillConsolidateConfig = SkillConsolidateConfig {
         on: true,
         distinct_below: 600,
-        cluster_at: 450,
+        cluster_at: 550,
         cluster_min: 3,
         per_category: 5,
     };
@@ -440,7 +442,7 @@ mod tests {
         assert_eq!(names, ["a-fix", "b-fix", "c-fix"]);
         assert!(cluster.mergeable);
         assert!(!cluster.members[2].kept);
-        assert!(cluster.links.iter().all(|link| link.score >= 450));
+        assert!(cluster.links.iter().all(|link| link.score >= 550));
         assert_eq!(
             found.over_cap,
             [CategoryCount {

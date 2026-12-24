@@ -2715,7 +2715,7 @@ pub struct SkillConsolidateConfig {
     /// The overlap, from 0 to 1000, at or above which a draft is a
     /// variant of a skill that the agent has.
     pub distinct_below: u32,
-    /// The overlap at or above which two skills link into one cluster.
+    /// The overlap that every two skills of one cluster have at least.
     pub cluster_at: u32,
     /// The members a cluster needs before a merge is proposed.
     pub cluster_min: u32,
@@ -2729,7 +2729,7 @@ impl Default for SkillConsolidateConfig {
         Self {
             on: true,
             distinct_below: 600,
-            cluster_at: 450,
+            cluster_at: 550,
             cluster_min: 3,
             per_category: 5,
         }
@@ -2852,8 +2852,8 @@ struct RawSkillConsolidate {
     /// which a draft is a variant of a kept skill. It is 600 by default.
     #[schemars(range(max = crate::skill_overlap::FULL))]
     distinct_below: Option<u32>,
-    /// The overlap, from 0 to 1000, at or above which two skills link
-    /// into one cluster. It is 450 by default.
+    /// The overlap, from 0 to 1000, that every two skills of one cluster
+    /// have at least. It is 550 by default.
     #[schemars(range(max = crate::skill_overlap::FULL))]
     cluster_at: Option<u32>,
     /// The members, from 2 to 10, that a cluster needs before a merge is
@@ -5266,7 +5266,7 @@ mod tests {
                 ..SkillConsolidateConfig::default()
             }
         );
-        assert_eq!(none.skills.consolidate.cluster_at, 450);
+        assert_eq!(none.skills.consolidate.cluster_at, 550);
         assert_eq!(none.skills.consolidate.cluster_min, 3);
         assert_eq!(none.skills.consolidate.per_category, 5);
         for (key, bad) in [

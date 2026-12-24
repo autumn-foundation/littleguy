@@ -7,11 +7,15 @@
 //! cluster that mixes two procedures asks for a merge of two skills that do
 //! different things.
 //!
-//! `assay.json` is the corpus of the assay in issue #560. The link rule was
-//! chosen on it. `holdout.json` holds other procedures, written before the
-//! rule was chosen, and it is the honest check. The two pass lines are the
-//! lines that the assay registered: at most 5 mixed libraries of 50, and a
-//! mean adjusted Rand index of 0.80 or more.
+//! `assay.json` is the corpus of the assay in issue #560. It chose the
+//! complete link. `tuning.json` was the first holdout. The complete link at
+//! the old line of 450 failed on it, with 7 mixed libraries of 50, so it
+//! helped to choose the line of 550. `holdout.json` holds other procedures,
+//! written before that choice and scored after it. It is the honest check:
+//! do not tune the rule on it.
+//!
+//! The two pass lines are the lines that the assay registered: at most 5
+//! mixed libraries of 50, and a mean adjusted Rand index of 0.80 or more.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -21,6 +25,7 @@ use littleguy_core::skill_overlap::{Record, Sided, Step, clusters};
 use serde::Deserialize;
 
 const ASSAY: &str = include_str!("fixtures/skill_clusters/assay.json");
+const TUNING: &str = include_str!("fixtures/skill_clusters/tuning.json");
 const HOLDOUT: &str = include_str!("fixtures/skill_clusters/holdout.json");
 
 /// The variants that the generator draws for each procedure. A library
@@ -230,6 +235,11 @@ fn the_default_line_keeps_the_procedures_of_the_assay_apart() {
 }
 
 #[test]
+fn the_default_line_keeps_the_procedures_of_the_tuning_set_apart() {
+    check(TUNING, 101..=150);
+}
+
+#[test]
 fn the_default_line_keeps_the_procedures_of_the_holdout_apart() {
-    check(HOLDOUT, 101..=150);
+    check(HOLDOUT, 201..=250);
 }

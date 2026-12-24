@@ -3361,7 +3361,7 @@ fn a_variant_shows_its_record_its_diff_and_a_way_to_keep_it_apart() {
 fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
     let found = serde_json::from_value::<crate::protocol::SkillConsolidation>(serde_json::json!({
         "on": true,
-        "cluster_at": 450,
+        "cluster_at": 550,
         "cluster_min": 3,
         "per_category": 5,
         "clusters": [{

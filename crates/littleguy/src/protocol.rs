@@ -2595,6 +2595,11 @@ pub enum Response {
         /// Whether the oldest one began before the runs that stay, so its
         /// first turns are gone.
         partial: bool,
+        /// The owner whose conversations these are. The default owner is
+        /// `$USER`, so a start under another user reads another history
+        /// (issue #424). `None` from a daemon that is older than the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
     },
     /// One past conversation, oldest first.
     Conversation {
@@ -2673,7 +2678,8 @@ pub enum Response {
         now_ms: i64,
         /// The days of the window.
         days: u32,
-        /// Whether a purge took turns of the window.
+        /// Whether a purge took turns of the window, or the tick log
+        /// trimmed briefs of it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         partial: bool,
         /// The brief, when `lg.toml` has one.
@@ -2784,6 +2790,14 @@ pub enum Response {
         heartbeat: Option<AheadBeat>,
         /// Each wake in the window.
         entries: Vec<littleguy_core::ahead::Entry>,
+        /// The booked wakes of the window that the assistant cancelled, and
+        /// with goals and ideas off, the pending ones. They wake nothing. A calendar that holds one drops it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cancelled: Vec<littleguy_core::ahead::Entry>,
+        /// The id of the calendar of this daemon. It keeps the events of
+        /// two daemons apart. `None` for a daemon with no store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calendar: Option<String>,
     },
     /// What the assistant did on its own in a window, from the tick log.
     Lately {
@@ -2895,7 +2909,9 @@ pub enum Response {
         /// Why the last sync of the skills folder did not reach the
         /// assistant, or `None` when it did. The assistant then runs on an
         /// older skill set, so the owner must see it, not only the log
-        /// (autumn-harvest issue #3163). An older daemon sends none.
+        /// (autumn-harvest issue #3163). It also says when no `[refine]`
+        /// section is there, so no kept skill loads and only the metaskill
+        /// works (issue #383). An older daemon sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sync_failure: Option<String>,
     },
@@ -3840,9 +3856,19 @@ mod tests {
                 at_ms: 2_000,
                 reason: littleguy_core::ahead::Reason::Heartbeat,
                 id: None,
+                slot: None,
                 about: String::new(),
                 spends: Some(false),
             }],
+            cancelled: vec![littleguy_core::ahead::Entry {
+                at_ms: 3_000,
+                reason: littleguy_core::ahead::Reason::Booked,
+                id: Some(4),
+                slot: None,
+                about: String::from("the deploy"),
+                spends: None,
+            }],
+            calendar: Some(String::from("c0ffee")),
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
@@ -4008,12 +4034,14 @@ mod tests {
             wait: littleguy_core::brief_wait::tally(&[littleguy_core::brief_wait::Day {
                 date: String::from("2026-12-14"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             }]),
         };
         let line = serde_json::to_string(&answer).unwrap();
         assert!(!line.contains("partial"), "a whole window leaves it out");
         assert!(!line.contains("\"brief\":{"), "no brief leaves it out");
+        assert!(!line.contains("moved"), "a brief on its slot leaves it out");
         assert_eq!(serde_json::from_str::<Response>(&line).unwrap(), answer);
     }
 

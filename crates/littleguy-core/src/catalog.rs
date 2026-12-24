@@ -387,6 +387,31 @@ pub fn unmarked(id: &str) -> Option<&str> {
         .filter(|model| !model.is_empty())
 }
 
+/// The mark at the end of the id of a `discover_tools` or `describe_tool`
+/// call to which the lens added [`IN_TOOL_LIST`]. The lens removes the mark
+/// and the key before the provider reads the call.
+pub const NOTED_MARK: &str = "_with_tool_list";
+
+/// The input key that the lens adds to a noted call.
+///
+/// It holds the names of the catalog tools that the request also shows in
+/// the tool list. So the meta tool tells the model to call each one by its
+/// own name.
+pub const IN_TOOL_LIST: &str = "in_tool_list";
+
+/// `id` with [`NOTED_MARK`].
+#[must_use]
+pub fn noted(id: &str) -> String {
+    format!("{id}{NOTED_MARK}")
+}
+
+/// The id of the model when `id` has [`NOTED_MARK`], else `None`.
+#[must_use]
+pub fn unnoted(id: &str) -> Option<&str> {
+    id.strip_suffix(NOTED_MARK)
+        .filter(|model| !model.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,6 +538,17 @@ mod tests {
         assert_eq!(unmarked("toolu_1"), None);
         assert_eq!(unmarked(UNWRAP_MARK), None);
         assert!(is_tool_name(UNWRAP_MARK));
+    }
+
+    #[test]
+    fn a_note_goes_on_and_comes_off_and_is_not_an_unwrap() {
+        assert_eq!(noted("toolu_1"), "toolu_1_with_tool_list");
+        assert_eq!(unnoted(&noted("toolu_1")), Some("toolu_1"));
+        assert_eq!(unnoted("toolu_1"), None);
+        assert_eq!(unnoted(NOTED_MARK), None);
+        assert_eq!(unnoted(&marked("toolu_1")), None);
+        assert_eq!(unmarked(&noted("toolu_1")), None);
+        assert!(is_tool_name(NOTED_MARK));
     }
 
     #[test]

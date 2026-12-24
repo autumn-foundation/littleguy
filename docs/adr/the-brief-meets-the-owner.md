@@ -22,11 +22,22 @@ Nothing sets them beside the brief.
 - **One read.** A new owner read, `Request::BriefWait { days }`, answers
   with `Response::BriefWait { now_ms, days, partial, brief, wait }`.
   Twenty-eight days by default and ninety at most, as the rhythm.
-- **The mornings.** The read walks the slots of `[brief] schedule` in
-  the window, in the zone of the brief, and keeps the first slot of each
-  local day. A brief of several slots a day counts its morning slot.
-  The walk jumps to the next local day after each slot, so a brief of
-  every minute takes one step a day.
+- **The mornings.** The read takes the briefs that ran from the tick log
+  (ADR 0025), at the time each was due, and keeps the first of each local
+  day in the zone of the brief. A day with no brief has no row: a brief
+  that did not run did not wait. So days before the install and days with
+  the daemon off are not silent mornings. The first version walked the
+  slots of `[brief] schedule` instead, and a moved brief rewrote each past
+  morning (littleguy#413).
+- **A moved brief.** The read also walks the slots of `[brief] schedule`,
+  one step a day. A morning whose brief ran at another minute than the
+  first slot of that date keeps its row, with the mark `moved`. It counts
+  in the tally and in the median wait. It does not count in the median
+  first turn, the median brief or the advice.
+- **The log keeps the briefs.** The tick log keeps its newest 500 ticks,
+  about ten days with a heartbeat each half hour. It keeps the newest 500
+  briefs besides, so a window of 90 days finds its briefs. A log full of
+  briefs that starts in the window sets `partial`.
 - **The first turn.** The first turn of a morning is the earliest turn
   of the web or the CLI on that local date at or after 04:00, or at or
   after the brief when the brief comes earlier. A turn at 01:00 belongs
@@ -40,12 +51,15 @@ Nothing sets them beside the brief.
   the three (issue #415). The answer counts each kind, and gives the median wait, the
   median first turn and the median brief minute. A median is the lower
   middle, so it is always a minute that happened.
-- **The advice.** With five mornings with a turn or more, the suggested
+- **The advice.** With five mornings or more that have a turn and a brief
+  on the schedule of today, the suggested
   time is the median first turn less 15 minutes, down to a round five
   minutes. When it is 30 minutes or more from the median brief, the
   answer names it. When the schedule has one plain minute and one plain
-  hour, the answer gives the `[brief] schedule` line to paste, with the
-  day fields of the old schedule kept. Otherwise it asks the owner to
+  hour, the answer gives the `[brief] schedule` line to set, with the
+  day fields of the old schedule kept. It gives the line alone, not a
+  section: a pasted section would drop the `timezone`, `to` and `prompt`
+  of the owner (issue #414). Otherwise it asks the owner to
   move the morning slot by hand.
 - **It changes nothing.** The owner reads the line, edits `lg.toml` and
   runs `lg reload`. The read never writes the config and never changes
@@ -58,7 +72,7 @@ Nothing sets them beside the brief.
   minutes). Property tests check the slot and that each morning counts
   once.
 - **The feature.** `brief-wait`, on by default, needs `rhythm`, whose
-  purge check it shares. A build without it answers that the brief wait
+  purge check it shares, and `self-debug`, which writes the tick log. A build without it answers that the brief wait
   is off and has no Brief wait page.
 - **The page.** `/brief-wait` on the loopback pages, linked from Manage,
   offers 14, 28 and 90 days: a table of the mornings, the tally, the
@@ -74,5 +88,13 @@ Nothing sets them beside the brief.
   the runtime keeps.
 - A purge of old runs takes their turns. The answer sets `partial` as
   the rhythm does.
+- After a move, the advice waits for five mornings on the new schedule.
+  It never confirms a time that no brief ran at yet.
+- A log from before littleguy#413 already lost its older briefs. After the
+  upgrade, those mornings are missing, and the read does not know it.
+- The tick log misses a brief that came due while the daemon was down and
+  ran after its start. That morning has no row here or in `lg lately`.
+- A brief that ran late, such as after a sleep of the machine, counts from
+  the time it was due, as `lg lately` shows it.
 - The advice is a mirror, not a rule: an owner may want the brief early
   on purpose, and the owner decides.

@@ -26,6 +26,7 @@ fn writer(model: &Arc<Scripted>) -> (tempfile::TempDir, Arc<SqliteStores>, Write
         Arc::clone(model) as Arc<dyn AgentModel>,
         Arc::clone(&stores),
         skills,
+        true,
     );
     writer.set_tools(vec![(
         String::from("web_fetch"),

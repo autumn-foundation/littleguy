@@ -24,11 +24,13 @@ pub mod gate;
 pub mod git;
 pub mod issues;
 pub mod no_change;
+pub mod secret_scan;
 #[cfg(feature = "project-sprite")]
 pub mod sprite;
 #[cfg(feature = "project-sprite")]
 pub mod zerg;
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -42,6 +44,7 @@ use littleguy_tools::api::{ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
 use self::git::Git;
+use self::secret_scan::SecretScan;
 use crate::patches::edit::{self, Edit};
 
 /// The most characters of a diff that a tool returns.
@@ -366,10 +369,7 @@ impl Projects {
 
     /// Whether `bytes` hold the value of a house key.
     fn bytes_hold_secret(&self, bytes: &[u8]) -> bool {
-        self.secrets.iter().any(|secret| {
-            let secret = secret.as_bytes();
-            !secret.is_empty() && bytes.windows(secret.len()).any(|part| part == secret)
-        })
+        secret_scan::holds(&self.secrets, bytes)
     }
 }
 
@@ -421,8 +421,9 @@ async fn tree_changes(git: &Git, fork: &str, tree: &str) -> Result<Vec<Change>, 
 }
 
 /// Whether `changes`, or `message`, hold the value of a house key, in a
-/// file name or in a file. The scan reads each blob whole, by its id, so
-/// no cut, no redaction and no odd file name hides a key.
+/// file name or in a file. The scan reads every byte of each blob, by its
+/// id, so no cut, no redaction and no odd file name hides a key. It reads
+/// a blob in parts, so a large file does not fill the memory.
 async fn tree_holds_secret(
     projects: &Projects,
     git: &Git,
@@ -440,11 +441,19 @@ async fn tree_holds_secret(
         return Ok(true);
     }
     for blob in changes.iter().filter_map(|change| change.blob.as_deref()) {
-        let bytes = git
-            .bytes(&["cat-file", "blob", blob])
-            .await
-            .map_err(refuse)?;
-        if projects.bytes_hold_secret(&bytes) {
+        let mut scan = SecretScan::new(&projects.secrets);
+        let mut found = false;
+        git.parts(&["cat-file", "blob", blob], &mut |part| {
+            found = scan.feed(part);
+            if found {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .await
+        .map_err(refuse)?;
+        if found {
             return Ok(true);
         }
     }
@@ -1296,7 +1305,8 @@ async fn check_tree(
             "run_code"
         };
         return Err(refuse(format!(
-            "the branch would change `{}`. A branch never changes .github/ or .git. Restore it \
+            "the branch would change `{}`. A branch never changes .github/ or .git, or a \
+             name that Windows reads as one of them. Restore it \
              with {tool}, or sync with `discard`",
             shown_name(projects, &bad.path)
         )));

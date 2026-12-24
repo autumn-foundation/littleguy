@@ -33,7 +33,8 @@ use littleguy_core::permissions::{
 use littleguy_core::tick_calls::{DAY_MS, tick_verdict};
 use littleguy_stores::SqliteStores;
 
-/// The reason for a call that a tick may not make. The model reads it.
+/// The reason for a call of a tool that the owner has not named. The model
+/// reads it.
 pub const TICK_REFUSAL: &str = refusal(Why::Unnamed);
 
 /// The reason for a named call when the log of tick calls fails. The model

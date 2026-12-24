@@ -23,7 +23,7 @@ fn scope() -> MemoryScope {
 }
 
 /// Opens the memory of `durable` and runs the store on it.
-async fn open_store(durable: &Durability) -> AletheiaStores {
+pub(in crate::durability) async fn open_store(durable: &Durability) -> AletheiaStores {
     let opened = durable.open_memory(template()).await.unwrap();
     AletheiaStores::on_fleet(opened.db, &opened.data, embedder(), 0, opened.open_millis)
         .await

@@ -326,6 +326,7 @@ impl View {
         super::brief_wait::answer(
             &self.config,
             &self.runtime,
+            self.stores.as_deref(),
             &self.assistant,
             days,
             jiff::Timestamp::now(),
@@ -594,7 +595,7 @@ impl View {
         let scripts: Option<Response> = None;
         Ok(super::skills::with_sync_failure(
             super::skills::with_chains(listed, scripts.as_ref()),
-            self.skills_sync_failure.clone(),
+            super::skills::unloaded(self.refine.is_some(), self.skills_sync_failure.as_deref()),
         ))
     }
 

@@ -322,4 +322,17 @@ Step 4, scope and the comparison of the modes (2026-12-14):
   `lg skills metaskill --compare` asks from the command line, and
   `lg skills metaskill` prints the result.
 
+Task skills with no `[refine]` section (issue #383, 2026-12-24):
+
+- A task skill goes into the turn, not into the profile overlay. So
+  `mode = "metaskill"` writes task skills with no `[refine]` section, and
+  the owner surfaces now agree: the metaskill, its edits, a write of it
+  and the task skills work there too. The skills listing carries them with
+  a line that says that no kept skill loads.
+- The writer names no kept skill there, since the run has no `load_skill`.
+- The actions on kept skills and drafts, the vet, the consolidation and
+  the comparison of the modes still need `[refine]`: they work on kept
+  skills, which load only through the overlay. In `shelf` mode with no
+  `[refine]`, all of it stays off.
+
 Left for zerg: the mode switch and the comparison on its Skills page.

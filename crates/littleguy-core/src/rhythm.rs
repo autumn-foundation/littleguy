@@ -270,14 +270,17 @@ impl Advice {
             ),
             Self::Set { quiet, .. } => format!(
                 "You never wrote from {:02}:00 to {:02}:00. To keep the heartbeat quiet then, \
-                 put this in lg.toml and run lg reload:",
+                 set this in the [heartbeat] section of lg.toml, keep its other keys, \
+                 and run lg reload:",
                 quiet.start,
                 quiet.end()
             ),
         }
     }
 
-    /// The lines for `lg.toml`, when the owner may paste some.
+    /// The lines to set in the `[heartbeat]` section of `lg.toml`, when
+    /// there are any. They have no section header: a pasted section would
+    /// replace the other keys of the owner (issue #414).
     #[must_use]
     pub fn snippet(&self) -> Option<String> {
         let Self::Set { quiet, zone } = self else {
@@ -287,7 +290,7 @@ impl Advice {
             .as_ref()
             .map(|zone| format!("\ntimezone = \"{zone}\""))
             .unwrap_or_default();
-        Some(format!("[heartbeat]\nquiet = \"{}\"{zone}", quiet.line()))
+        Some(format!("quiet = \"{}\"{zone}", quiet.line()))
     }
 }
 
@@ -435,15 +438,16 @@ mod tests {
         };
         let paris = "Europe/Paris";
         let set = advice(&night, paris, Some(&beat(None, paris)));
-        assert_eq!(
-            set.snippet().as_deref(),
-            Some("[heartbeat]\nquiet = \"23:00-07:00\"")
-        );
+        assert_eq!(set.snippet().as_deref(), Some("quiet = \"23:00-07:00\""));
         assert!(set.text().contains("from 23:00 to 07:00"));
+        // Issue #414: a whole section to paste dropped the other keys.
+        assert!(set.text().ends_with(
+            "set this in the [heartbeat] section of lg.toml, keep its other keys, and run lg reload:"
+        ));
         let elsewhere = advice(&night, paris, Some(&beat(Some("23:00-07:00"), "UTC")));
         assert_eq!(
             elsewhere.snippet().as_deref(),
-            Some("[heartbeat]\nquiet = \"23:00-07:00\"\ntimezone = \"Europe/Paris\"")
+            Some("quiet = \"23:00-07:00\"\ntimezone = \"Europe/Paris\"")
         );
         let kept = advice(&night, paris, Some(&beat(Some("23:00-07:00"), paris)));
         assert_eq!(

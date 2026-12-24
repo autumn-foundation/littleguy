@@ -413,6 +413,7 @@ CREATE TABLE IF NOT EXISTS tick_log (
     seen_ms INTEGER NOT NULL,
     outcome TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS tick_log_kind ON tick_log (kind);
 CREATE TABLE IF NOT EXISTS fetch_log (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     at_ms INTEGER NOT NULL,
@@ -580,6 +581,10 @@ CREATE TABLE IF NOT EXISTS wakes (
 CREATE TABLE IF NOT EXISTS wake_chain (
     id        INTEGER PRIMARY KEY CHECK (id = 1),
     last_wake INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS calendar_ids (
+    id       INTEGER PRIMARY KEY CHECK (id = 1),
+    calendar TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS seen_marks (
     id    INTEGER PRIMARY KEY CHECK (id = 1),
@@ -767,7 +772,7 @@ impl From<rusqlite::Error> for StoreError {
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The
 /// version of each moved note starts again at 0.
-const TABLES: [&str; 41] = [
+const TABLES: [&str; 42] = [
     "memory_scopes",
     "memory_edits",
     "episode_logs",
@@ -780,6 +785,7 @@ const TABLES: [&str; 41] = [
     "goal_notes",
     "wakes",
     "wake_chain",
+    "calendar_ids",
     "skill_drafts",
     "skill_eval_runs",
     "skill_trials",

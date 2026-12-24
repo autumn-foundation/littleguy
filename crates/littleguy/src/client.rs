@@ -470,7 +470,11 @@ pub fn render(response: &Response) -> (String, bool) {
             entries,
             keep_days,
             partial,
-        } => (render_conversations(entries, *keep_days, *partial), true),
+            owner,
+        } => (
+            render_conversations(entries, *keep_days, *partial, owner.as_deref()),
+            true,
+        ),
         Response::Conversation { turns, .. } => (render_past(turns), true),
         Response::FoundPast { phrase, hits, more } => (render_found(phrase, hits, *more), true),
         Response::Workspace { files } => (render_workspace(files), true),
@@ -489,6 +493,7 @@ pub fn render(response: &Response) -> (String, bool) {
             timer_ms,
             heartbeat,
             entries,
+            ..
         } => (
             render_ahead(*now_ms, *hours, *timer_ms, heartbeat.as_ref(), entries),
             true,
@@ -1495,8 +1500,13 @@ fn render_brief_wait(
                     )
                 },
             );
+            let moved = if morning.moved {
+                " (not the slot of today)"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{}  brief {}  {first}",
+                "{}  brief {}{moved}  {first}",
                 morning.date,
                 clock(morning.brief)
             ));
@@ -1504,7 +1514,7 @@ fn render_brief_wait(
     }
     if partial {
         lines.push(String::from(
-            "the runtime purged old runs, so older turns of the window are gone",
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing",
         ));
     }
     let advice = advice(wait, brief);
@@ -1708,9 +1718,20 @@ fn render_history(turns: &[Turn]) -> String {
         .join("\n\n")
 }
 
-/// The past conversations, one line each, under the retention window.
-fn render_conversations(entries: &[ConversationEntry], keep_days: u32, partial: bool) -> String {
-    let mut lines = vec![keep_line(keep_days)];
+/// The past conversations, one line each, under the owner and the
+/// retention window. The owner line shows why a history is empty after a
+/// start under another `$USER` (issue #424).
+fn render_conversations(
+    entries: &[ConversationEntry],
+    keep_days: u32,
+    partial: bool,
+    owner: Option<&str>,
+) -> String {
+    let mut lines: Vec<String> = owner
+        .map(|owner| format!("owner: {owner}"))
+        .into_iter()
+        .collect();
+    lines.push(keep_line(keep_days));
     if entries.is_empty() {
         lines.push(String::from("no conversation yet"));
     }
@@ -2001,6 +2022,38 @@ mod tests {
             restart: Vec::new(),
         });
         assert_eq!(text, "the config changed nothing that runs");
+    }
+
+    #[test]
+    fn the_history_names_its_owner() {
+        let (text, ok) = render(&Response::Conversations {
+            entries: Vec::new(),
+            keep_days: 30,
+            partial: false,
+            owner: Some(String::from("bob")),
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            format!("owner: bob\n{}\nno conversation yet", keep_line(30))
+        );
+    }
+
+    #[test]
+    fn a_history_of_an_older_daemon_has_no_owner_line() {
+        let line = r#"{"kind":"conversations","entries":[],"keep_days":30,"partial":false}"#;
+        let answer: Response = serde_json::from_str(line).unwrap();
+        let (text, _) = render(&answer);
+        assert_eq!(text, format!("{}\nno conversation yet", keep_line(30)));
+    }
+
+    #[test]
+    fn a_reload_of_a_profile_section_has_no_empty_applied_line() {
+        let (text, _) = render(&Response::Reloaded {
+            applied: Vec::new(),
+            restart: vec![String::from("ui")],
+        });
+        assert!(!text.contains("applied:"), "{text}");
     }
 
     #[test]
@@ -2330,17 +2383,20 @@ mod tests {
             .map(|n| Day {
                 date: format!("2026-12-0{n}"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             })
             .collect();
         days.push(Day {
             date: String::from("2026-12-06"),
             brief: 450,
+            moved: false,
             turns: vec![400],
         });
         days.push(Day {
             date: String::from("2026-12-07"),
-            brief: 450,
+            brief: 435,
+            moved: true,
             turns: Vec::new(),
         });
         let brief = Brief {
@@ -2355,7 +2411,10 @@ mod tests {
              you wrote after it on 5, before it on 1, not at all on 1"
         );
         assert_eq!(lines[1], "median wait 1h 40m");
-        assert_eq!(lines[2], "2026-12-07  brief 07:30  no turn");
+        assert_eq!(
+            lines[2],
+            "2026-12-07  brief 07:15 (not the slot of today)  no turn"
+        );
         assert_eq!(
             lines[3],
             "2026-12-06  brief 07:30  first turn 06:40, before the brief"
@@ -2364,11 +2423,16 @@ mod tests {
             lines[4],
             "2026-12-05  brief 07:30  first turn 09:10 (+1h 40m)"
         );
-        assert_eq!(lines[lines.len() - 2], "[brief]");
+        assert!(
+            lines[lines.len() - 2].ends_with(
+                "set this in the [brief] section of lg.toml, keep its other keys, and run lg reload:"
+            ),
+            "{text}"
+        );
         assert_eq!(lines[lines.len() - 1], "schedule = \"55 8 * * *\"");
         assert_eq!(
             render_brief_wait(28, true, None, &tally(&[])),
-            "the runtime purged old runs, so older turns of the window are gone\n\
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing\n\
              lg.toml has no [brief], so no brief waits. Add one to get a morning brief."
         );
         // Issue 415: 1 takes no plural, and today is not silent yet.
@@ -2380,7 +2444,10 @@ mod tests {
             "the brief at \"30 7 * * *\" in UTC, the last 1 day: 1 morning, \
              you wrote after it on 0, before it on 0, not at all on 0, not yet today"
         );
-        assert_eq!(lines[1], "2026-12-07  brief 07:30  no turn yet");
+        assert_eq!(
+            lines[1],
+            "2026-12-07  brief 07:15 (not the slot of today)  no turn yet"
+        );
     }
 
     #[test]
@@ -2398,7 +2465,7 @@ mod tests {
         };
         assert_eq!(
             render_rhythm("UTC", 28, true, &rhythm, Some(&beat)),
-            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, put this in lg.toml and run lg reload:\n[heartbeat]\nquiet = \"23:00-07:00\""
+            "36 turns of the web and the CLI in the last 28 days, by hour in UTC\n     0         1         2\n     012345678901234567890123\nMon  .......++++++++++++++++.\nTue  ........................\nWed  ........................\nThu  ........................\nFri  ........................\nSat  ........................\nSun  .........#..............\nthe runtime keeps the runs of [runs] keep_days only, so older turns may be gone\nYou never wrote from 23:00 to 07:00. To keep the heartbeat quiet then, set this in the [heartbeat] section of lg.toml, keep its other keys, and run lg reload:\nquiet = \"23:00-07:00\""
         );
     }
 
@@ -2542,6 +2609,7 @@ mod tests {
                 at_ms: now + hour,
                 reason: Reason::Heartbeat,
                 id: None,
+                slot: None,
                 about: String::new(),
                 spends: Some(false),
             },
@@ -2549,6 +2617,7 @@ mod tests {
                 at_ms: now + 3 * hour,
                 reason: Reason::Booked,
                 id: Some(4),
+                slot: None,
                 about: String::from("the deploy"),
                 spends: None,
             },
@@ -2572,6 +2641,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("check \u{202e}ih\u{200b}"),
             spends: None,
         }];
@@ -2593,6 +2663,7 @@ mod tests {
             at_ms: now + 60_000,
             reason: Reason::Booked,
             id: Some(1),
+            slot: None,
             about: String::from("a\nb\tc\rd"),
             spends: None,
         }];

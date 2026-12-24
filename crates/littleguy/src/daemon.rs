@@ -3126,7 +3126,7 @@ impl Daemon {
                         let armed_kind = Arc::clone(&self.kit.armed_kind);
                         self.wake
                             .get_or_insert_with(|| Wake::idle(armed_kind))
-                            .take_over(kind, at, now, state.ticks);
+                            .take_over(kind, at, now, state.ticks, self.kit.config.tools.plans);
                     }
                 }
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
@@ -10803,6 +10803,46 @@ mod tests {
             assert!(trails(booked[0].at_ms, ticks[0].due_ms));
             assert!(ticks[0].outcome.ends_with("; ended 1 booked wake"));
         }
+    }
+
+    /// The owner turns `[tools] plans` off while the daemon is down. The
+    /// overdue tick then cannot read the booked wake, so the wake stays
+    /// until plans are on again.
+    #[cfg(any(feature = "discord", feature = "sandbox"))]
+    #[cfg(feature = "followups")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_overdue_wake_stays_when_plans_went_off_while_the_daemon_was_down() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let model = Arc::new(MemoryModel::default());
+        let clock = HandClock::at(&crate::stamp::rfc3339(Timestamp::now()));
+        let open = |config: &Config| {
+            let hand = clock.clone();
+            let model = Arc::clone(&model) as Arc<dyn AgentModel>;
+            Daemon::open(&db, config, model, UID, false)
+                .unwrap()
+                .with_clock(move || hand.now())
+        };
+        // The memory keeps the stores open with plans off.
+        let mut config = config();
+        {
+            let mut daemon = open(&config);
+            let book = r#"use wake {"action": "book", "in_minutes": 1, "about": "look once"}"#;
+            daemon.handle_request(UID, request("p-1", book)).await;
+            daemon.tick().await.unwrap();
+        }
+        config.tools.plans = false;
+        let start = clock.now() + jiff::SignedDuration::from_mins(5);
+        clock.set(&crate::stamp::rfc3339(start));
+        let before = model.calls.load(Ordering::SeqCst);
+        let mut daemon = open(&config);
+        for _ in 0..3 {
+            daemon.tick().await.unwrap();
+        }
+        assert!(model.calls.load(Ordering::SeqCst) > before, "the tick ran");
+        let stores = daemon.kit.stores().unwrap();
+        assert_eq!(stores.pending_wakes().unwrap().len(), 1);
     }
 
     /// Issue #585: the tick log has a brief and a heartbeat that came due

@@ -14,6 +14,10 @@
 //!
 //! The owner writes the file with `lg keys` ([`cli`]). The daemon reads it
 //! at start only.
+//!
+//! The file also holds [`WORKSPACE_KEY`], the data key of the workspace
+//! snapshots. The daemon makes it at its first start with a ring (ADR
+//! `the-workspace-is-encrypted-at-rest`).
 
 #[cfg(feature = "sealed-keys")]
 use std::collections::BTreeMap;
@@ -23,6 +27,7 @@ use std::sync::Arc;
 #[cfg(feature = "sealed-keys")]
 use anyhow::Context;
 use anyhow::Result;
+use autumn_harvest::payload_codec::PayloadCodecs;
 use littleguy_core::house_keys::{Source, source};
 
 #[cfg(feature = "sealed-keys")]
@@ -54,6 +59,18 @@ pub const DEFAULT_KEY_ID: &str = "k1";
 
 /// The sealed file, beside `lg.db`.
 pub const FILE: &str = "house-keys.json";
+
+/// The name of the data key of the workspace snapshots in [`FILE`]. It is
+/// not a variable name, so `lg keys set` and `lg keys import` refuse it, and
+/// no variable of the environment has it.
+#[cfg(feature = "sealed-keys")]
+pub const WORKSPACE_KEY: &str = "workspace-key";
+
+/// The codec key id in the envelope of each snapshot. A rotation of the
+/// ring seals [`WORKSPACE_KEY`] again and does not change the data key, so
+/// this id stays.
+#[cfg(feature = "sealed-keys")]
+const WORKSPACE_KEY_ID: &str = "w1";
 
 /// The house keys that each build knows by name. `lg keys import` seals
 /// these, and the variables that the config names.
@@ -93,6 +110,13 @@ pub struct HouseKeys {
     /// line.
     #[cfg(feature = "sealed-keys")]
     sealed: BTreeMap<String, san_mateo::Secret>,
+    /// The codecs of the workspace snapshots: keyed with [`WORKSPACE_KEY`]
+    /// when it is open, else plain.
+    workspace: PayloadCodecs,
+    /// Keeps [`WORKSPACE_KEY`] in the file while this process encrypts
+    /// with it.
+    #[cfg(feature = "sealed-keys")]
+    in_use: Option<Arc<std::fs::File>>,
     env: Env,
 }
 
@@ -119,8 +143,52 @@ impl HouseKeys {
         Self {
             #[cfg(feature = "sealed-keys")]
             sealed: BTreeMap::new(),
+            workspace: PayloadCodecs::default(),
+            #[cfg(feature = "sealed-keys")]
+            in_use: None,
             env,
         }
+    }
+
+    /// [`Self::load`] for a process that runs the assistant. With a ring in
+    /// `env`, it also makes [`WORKSPACE_KEY`] when the file has none, so
+    /// each workspace snapshot is encrypted.
+    ///
+    /// The load comes first. So a ring that does not open the file fails
+    /// before it seals a new key there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`]. Also when the ring of `env` is not valid, or the
+    /// file does not write.
+    #[cfg(feature = "sealed-keys")]
+    pub fn open(db: &Path, env: &Env) -> Result<Self> {
+        let Some(ring) = ring(env.as_ref())? else {
+            return Self::load(db, Arc::clone(env));
+        };
+        let store = Store::beside(db);
+        // The mark comes before the read, so no `lg keys remove` falls
+        // between the two.
+        let in_use = store.use_workspace_key()?;
+        let mut keys = Self::load(db, Arc::clone(env))?;
+        if !keys.sealed.contains_key(WORKSPACE_KEY) {
+            let key = store.workspace_key(&ring)?;
+            keys.workspace = workspace_codecs(&key)?;
+            keys.sealed.insert(String::from(WORKSPACE_KEY), key);
+        }
+        keys.in_use = Some(Arc::new(in_use));
+        Ok(keys)
+    }
+
+    /// [`Self::load`]. This build has no ring, so the workspace snapshots
+    /// stay plain.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::load`].
+    #[cfg(not(feature = "sealed-keys"))]
+    pub fn open(db: &Path, env: &Env) -> Result<Self> {
+        Self::load(db, Arc::clone(env))
     }
 
     /// Opens the sealed file beside `db` with the ring of `env`. With no
@@ -146,7 +214,17 @@ impl HouseKeys {
             )
         })?;
         let sealed = store.open_all(&ring)?;
-        let keys = Self { sealed, env };
+        let workspace = sealed
+            .get(WORKSPACE_KEY)
+            .map(workspace_codecs)
+            .transpose()?
+            .unwrap_or_default();
+        let keys = Self {
+            sealed,
+            workspace,
+            in_use: None,
+            env,
+        };
         for name in keys.shadowed() {
             tracing::warn!(
                 "{name} is sealed and also set in the environment. The sealed value runs: unset {name}"
@@ -183,6 +261,13 @@ impl HouseKeys {
             Source::Env => env,
             Source::Missing => None,
         }
+    }
+
+    /// The codecs of the workspace snapshots. They encrypt when the sealed
+    /// file holds [`WORKSPACE_KEY`]. Each clone shares the key.
+    #[must_use]
+    pub fn workspace_codecs(&self) -> PayloadCodecs {
+        self.workspace.clone()
     }
 
     /// A lookup function for the parts that take one.
@@ -226,6 +311,16 @@ impl HouseKeys {
     fn sealed_value(&self, _name: &str) -> Option<&str> {
         None
     }
+}
+
+/// The codecs that encrypt with the data key `key`. No error shows the key.
+#[cfg(feature = "sealed-keys")]
+fn workspace_codecs(key: &san_mateo::Secret) -> Result<PayloadCodecs> {
+    use autumn_harvest::aead_codec::{AeadCodec, DataKey};
+    let key = DataKey::from_base64(key.expose()).with_context(|| format!("the {WORKSPACE_KEY}"))?;
+    let codecs = PayloadCodecs::default();
+    AeadCodec::new(WORKSPACE_KEY_ID, &key)?.register_with(&codecs)?;
+    Ok(codecs)
 }
 
 /// The variables of `config` that hold a secret: the hook tokens, the

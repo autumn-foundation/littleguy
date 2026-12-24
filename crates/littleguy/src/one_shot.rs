@@ -142,6 +142,8 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let task = task_text(&args.task, std::io::stdin().lock())?;
     // A bad id fails the start, not the op.
     let key = client::message_key(args.message_id.clone())?;
+    // So does a task that no message holds.
+    crate::message_cap::check(&task, &key)?;
     let mcp_meta = mcp_meta_of(&args)?;
     // `apply_flags` runs after `run_config`. So a relative `--skills-dir`
     // starts at the working folder.
@@ -201,7 +203,8 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         done.outcome.as_ref(),
         done.state.as_ref(),
         done.call.as_deref(),
-    );
+    )
+    .advise(place.made.is_none());
     #[cfg(feature = "trajectory")]
     if let Some(path) = args.trajectory {
         if ran_no_op(done.outcome.as_ref()) {
@@ -333,7 +336,7 @@ pub async fn open(
     overlay: Option<&str>,
 ) -> Result<daemon::Daemon> {
     crate::check_free(db)?;
-    let keys = Arc::new(house_keys::HouseKeys::load(db, house_keys::process_env())?);
+    let keys = Arc::new(house_keys::HouseKeys::open(db, &house_keys::process_env())?);
     let model = crate::build_model(serve, db, |var| keys.get(var))?;
     #[cfg_attr(
         not(feature = "skills"),
@@ -858,6 +861,36 @@ impl Ending {
             ),
             other => failed(format!("an unexpected answer: {other:?}"), "failed"),
         }
+    }
+
+    /// This ending with a hint for the caller of `lg run` in place of
+    /// [`daemon::GO_ON`], the hint for a person in a chat. With `kept`, the
+    /// database stays, so a new task can go on from this one. A fresh
+    /// database goes at the end, and nothing can.
+    fn advise(mut self, kept: bool) -> Self {
+        let mut out_of_rounds = false;
+        // The hint ends the note that the daemon puts under a partial
+        // answer. The same words of the model stay.
+        let tail = format!("{}.)", daemon::GO_ON);
+        if let Some(answer) = &mut self.answer
+            && let Some(rest) = answer.strip_suffix(&tail)
+        {
+            *answer = format!("{rest}.)");
+            out_of_rounds = true;
+        }
+        if let Some(failure) = &mut self.failure {
+            if let Some(rest) = failure.strip_suffix(daemon::GO_ON) {
+                *failure = rest.to_owned();
+                out_of_rounds = true;
+            }
+            if out_of_rounds {
+                failure.push_str(". Raise --max-steps to give the task more");
+                if kept {
+                    failure.push_str(", or run a new task on the same --db to go on");
+                }
+            }
+        }
+        self
     }
 }
 

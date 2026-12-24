@@ -79,6 +79,7 @@ async fn the_owner_queues_reads_and_cancels_the_evals_of_a_lesson() {
             checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
                 "placed",
             ))],
+            differs: None,
         }],
         with_meta: arm(with),
         without_meta: arm("o.sig"),

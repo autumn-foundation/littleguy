@@ -124,6 +124,34 @@ fn a_dash_reads_the_task_from_stdin() -> TestResult {
     Ok(())
 }
 
+/// A task over the cap of one message fails the start, in words that name
+/// the size and the way out (issue #578).
+#[test]
+fn a_task_too_long_for_one_message_fails_the_start() -> TestResult {
+    let place = Place::new()?;
+    let mut child = place
+        .lg()
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("no stdin")?
+        .write_all("a".repeat(300_000).as_bytes())?;
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let text = stderr(&output);
+    assert!(text.contains("too long"), "{text}");
+    assert!(text.contains("262144"), "{text}");
+    assert!(text.contains("file"), "{text}");
+    assert!(!text.contains("signal_payload"), "{text}");
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
 #[test]
 fn a_task_runs_with_no_home_and_no_user() -> TestResult {
     let place = Place::new()?;
@@ -524,6 +552,37 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// A task that used its rounds names the flag that gives more. Its
+    /// fresh database goes, so there is nothing to go on from. A `--db`
+    /// that stays can go on (issue #578).
+    #[test]
+    fn a_task_out_of_rounds_names_the_flag_and_only_a_kept_db_goes_on() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Code(
+            json!({"runtime": "sh", "code": "echo hi"}),
+        )])?;
+        let config = place.config(&coding_config(&place.path("work")))?;
+        let task = || {
+            let mut command = on_provider(&place, &provider.base, &config);
+            command.args(["--max-steps", "1", "make the file"]);
+            command
+        };
+        let fresh = task().output()?;
+        assert_eq!(fresh.status.code(), Some(1), "{fresh:?}");
+        let text = stderr(&fresh);
+        assert!(text.contains("--max-steps"), "{text}");
+        assert!(!text.contains("go on"), "{text}");
+        assert!(!stdout(&fresh)?.contains("go on"), "{fresh:?}");
+
+        let kept = task().arg("--db").arg(place.path("kept.db")).output()?;
+        assert_eq!(kept.status.code(), Some(1), "{kept:?}");
+        let text = stderr(&kept);
+        assert!(text.contains("--max-steps"), "{text}");
+        assert!(text.contains("on the same --db to go on"), "{text}");
+        assert!(!text.contains("Ask me"), "{text}");
+        Ok(())
+    }
+
     /// An eval trial of a skill changes nothing (ADR
     /// `a-skill-proves-its-gain`): the model asks to run code, the call is
     /// denied, and the model reads the denial. A section that `lg run`
@@ -837,7 +896,10 @@ mod on_a_provider {
         assert!(answer.starts_with("Half of the answer."), "{output:?}");
         assert!(answer.contains("I stopped early"), "{output:?}");
         assert!(!answer.contains("All tests pass"), "{output:?}");
+        // The database is gone, so there is nothing to go on from (#578).
+        assert!(!answer.contains("go on"), "{output:?}");
         let log = stderr(&output);
+        assert!(log.contains("Raise --max-steps"), "{log}");
         assert!(log.contains("lg run: steps_exhausted, 2 rounds"), "{log}");
         assert_eq!(provider.requests()?.len(), 3);
         Ok(())

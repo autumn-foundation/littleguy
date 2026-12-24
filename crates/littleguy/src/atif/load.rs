@@ -110,6 +110,41 @@ pub fn record(db: &Path, agent: &str, op: Op) -> Result<RunRecord> {
     Ok(record)
 }
 
+/// The id of the only assistant in the database `db`. The database of a
+/// trial is fresh, so it holds one.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read, or when it holds no
+/// assistant or more than one.
+#[cfg(feature = "skills")]
+pub fn sole_agent(db: &Path) -> Result<String> {
+    let reader =
+        SqliteReader::open(db).with_context(|| format!("opening {} to read", db.display()))?;
+    let filter = ExecutionFilter::new().workflow_name(AGENT_WORKFLOW_NAME);
+    let mut sole: Option<String> = None;
+    let mut page = filter.clone();
+    loop {
+        let found = reader
+            .list_executions(&page)
+            .context("listing the runs of the database")?;
+        for run in &found.executions {
+            let Some(id) = run.workflow_id.value() else {
+                bail!("a run of the database has no readable id");
+            };
+            match &sole {
+                Some(known) if known != id => bail!("the database holds more than one agent"),
+                Some(_) => {}
+                None => sole = Some(id.clone()),
+            }
+        }
+        match found.next {
+            Some(next) => page = filter.clone().before(next),
+            None => return sole.context("the database holds no run of an agent"),
+        }
+    }
+}
+
 /// The executions of the assistant, newest first.
 fn executions(reader: &SqliteReader, agent: &str) -> Result<Vec<ExecutionId>> {
     let filter = ExecutionFilter::new()

@@ -170,6 +170,7 @@ impl Fixture {
                 tokens: told.then_some(2_400),
                 ms: 8_000,
                 started_ms,
+                skill_load: None,
             },
             &[TrialUsage {
                 model: String::from("offline"),

@@ -1268,3 +1268,132 @@ async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
         assert!(result.contains("the editor went away"), "{result}");
     }
 }
+
+/// Issue #590: the replay counts the turns from before the window, and
+/// answers the same in the loop and beside it.
+#[cfg(feature = "acp-load")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_counts_the_turns_that_the_window_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.window = 4;
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(OfflineModel::new()),
+        UID,
+        false,
+    )
+    .unwrap();
+    for n in 0..103 {
+        daemon
+            .handle_request(UID, request(&format!("cli-{n}-1"), &format!("m{n}")))
+            .await;
+    }
+    let Response::Conversations { entries, .. } =
+        daemon.handle_request(UID, Request::Conversations).await
+    else {
+        panic!("no listing");
+    };
+    let replay = Request::EditorReplay {
+        conversation: Some(entries[0].id),
+    };
+    let looped = daemon.handle_request(UID, replay.clone()).await;
+    let Response::EditorReplay { turns, older } = &looped else {
+        panic!("no replay");
+    };
+    assert_eq!((turns.len(), *older), (200, 6));
+    assert_eq!(turns[0].text, "m3");
+    assert_eq!(turns[198].text, "m102");
+    daemon.publish();
+    assert_eq!(daemon.reads().answer(UID, &replay).await, Some(looped));
+    let stranger = daemon.handle_request(UID + 1, replay).await;
+    assert!(
+        !matches!(stranger, Response::EditorReplay { .. }),
+        "only the owner reads it"
+    );
+}
+
+/// Fails on the message `bad`, and on each message while its flag is set.
+#[cfg(feature = "acp-load")]
+#[derive(Debug, Default)]
+struct Picky(std::sync::atomic::AtomicBool);
+
+#[cfg(feature = "acp-load")]
+impl AgentModel for Picky {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let down = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        let bad = request
+            .messages
+            .iter()
+            .rfind(|message| message.role == ChatRole::User)
+            .is_some_and(|message| message_text(message).contains("bad"));
+        Box::pin(async move {
+            if down || bad {
+                return Err(AgentError::new(
+                    autumn_harvest_agent::ErrorKind::Config,
+                    "no",
+                ));
+            }
+            Ok(ChatResponse {
+                content: vec![ContentPart::Text(String::from("fine"))],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            })
+        })
+    }
+}
+
+/// A failed message leaves no turn in the transcript. The replay leaves
+/// it out too, also the first of the conversation and one that repeats the
+/// words before it. The history says that each one failed.
+#[cfg(feature = "acp-load")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_leaves_out_each_message_that_failed() {
+    let model = Arc::new(Picky::default());
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::open(
+        &dir.path().join("lg.db"),
+        &config(),
+        Arc::clone(&model) as Arc<dyn AgentModel>,
+        UID,
+        false,
+    )
+    .unwrap();
+    daemon.handle_request(UID, request("cli-1-1", "bad")).await;
+    daemon.handle_request(UID, request("cli-2-1", "good")).await;
+    // The same words fail after they worked once.
+    model.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    daemon.handle_request(UID, request("cli-3-1", "good")).await;
+    model.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    daemon.handle_request(UID, request("cli-4-1", "more")).await;
+    let Response::Conversations { entries, .. } =
+        daemon.handle_request(UID, Request::Conversations).await
+    else {
+        panic!("no listing");
+    };
+    let id = entries[0].id;
+    let past = daemon
+        .handle_request(UID, Request::Conversation { id })
+        .await;
+    let Response::Conversation { turns, .. } = &past else {
+        panic!("no conversation");
+    };
+    let failed: Vec<bool> = turns.iter().map(|turn| turn.failed).collect();
+    assert_eq!(
+        failed,
+        [false, true, false, false, false, true, false, false]
+    );
+    let replay = Request::EditorReplay {
+        conversation: Some(id),
+    };
+    let replay = daemon.handle_request(UID, replay).await;
+    let Response::EditorReplay { turns, older: 0 } = &replay else {
+        panic!("no replay");
+    };
+    let said: Vec<&str> = turns.iter().map(|turn| turn.text.as_str()).collect();
+    assert_eq!(said, ["good", "fine", "more", "fine"]);
+}

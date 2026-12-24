@@ -500,6 +500,7 @@ pub mod fake {
     /// When the file does not write.
     pub fn script(path: &Path, text: &str) {
         std::fs::write(path, text).unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
         for _ in 0..100 {

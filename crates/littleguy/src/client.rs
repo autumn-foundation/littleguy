@@ -1,7 +1,6 @@
 //! The client side of the socket: `lg chat`, `lg pair`, `lg pairs` and
 //! `lg unpair` send one request each and print the answer.
 
-use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -10,8 +9,8 @@ use littleguy_core::code_text;
 use littleguy_core::plural::{counted, noun};
 use std::fmt::Write as _;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
+use crate::local;
 use crate::protocol::{
     ApprovalEntry, ConnectNeed, ConnectionEntry, GoalEntry, HeldSections, IdeaEntry,
     MAX_REQUEST_BYTES, OverlayEntry, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry,
@@ -84,23 +83,14 @@ pub async fn send(socket: &Path, request: &Request) -> Result<Response> {
     send_within(socket, request, DAEMON_START_WAIT).await
 }
 
-/// A daemon may still be starting: its socket is missing, or a stale one
-/// from the last run is still there. Any other error stays.
-fn may_be_starting(error: &std::io::Error) -> bool {
-    matches!(
-        error.kind(),
-        ErrorKind::NotFound | ErrorKind::ConnectionRefused
-    )
-}
-
 /// Connects to the daemon on `socket`. While the daemon may be starting,
 /// it tries again for up to `wait`.
-pub async fn connect(socket: &Path, wait: Duration) -> Result<UnixStream> {
+pub async fn connect(socket: &Path, wait: Duration) -> Result<local::Stream> {
     let started = Instant::now();
     loop {
-        match UnixStream::connect(socket).await {
+        match local::connect(socket).await {
             Ok(stream) => return Ok(stream),
-            Err(error) if may_be_starting(&error) && started.elapsed() < wait => {
+            Err(error) if local::may_be_starting(&error) && started.elapsed() < wait => {
                 tokio::time::sleep(RETRY_PAUSE).await;
             }
             Err(error) => {
@@ -3832,9 +3822,9 @@ mod tests {
     async fn a_failed_write_with_no_answer_is_the_error() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
-        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = local::bind(&socket).unwrap();
         let line = vec![b'x'; 1 << 20];
-        let close = async { drop(listener.accept().await.unwrap()) };
+        let close = async { drop(local::accept(&listener).await.unwrap()) };
         let (answer, ()) = tokio::join!(exchange(&socket, &line, Duration::ZERO), close);
         let error = format!("{:#}", answer.unwrap_err());
         assert!(error.starts_with("sending the message"), "{error}");
@@ -3871,8 +3861,8 @@ mod tests {
         let path = socket.clone();
         let daemon = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let listener = tokio::net::UnixListener::bind(&path).unwrap();
-            let (stream, _) = listener.accept().await.unwrap();
+            let listener = local::bind(&path).unwrap();
+            let stream = local::accept(&listener).await.unwrap();
             let (read, mut write) = stream.into_split();
             let mut line = String::new();
             BufReader::new(read).read_line(&mut line).await.unwrap();

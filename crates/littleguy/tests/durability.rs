@@ -3,9 +3,13 @@
 //! The test runs `lg serve` as a child process with `[durability]`.
 //! `lg chat` talks to its daemon. A SIGTERM then stops the host, which
 //! ships the tenant and the runtime to the replica.
+
+// The tests stop a host with signals and read file modes.
+#![cfg(unix)]
 #![cfg(feature = "durability")]
 
 use std::error::Error;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -315,6 +319,7 @@ fn files_under(dir: &Path) -> Vec<String> {
 
 /// The AletheiaDB memory ships beside the tenant, and a new home brings it
 /// back (ADR `aletheiadb-memory-is-durable`).
+#[cfg(unix)]
 #[cfg(feature = "aletheia")]
 #[test]
 fn the_aletheia_memory_ships_with_the_tenant_and_comes_back() -> TestResult {
@@ -496,6 +501,7 @@ fn host_in_an_open_home(memory: &str, durability: &str) -> TestResult<Host> {
 
 /// The socket lets only the owner in, so the durable files beside it and
 /// their replica let no other user in either.
+#[cfg(unix)]
 #[test]
 fn another_user_reads_no_durable_file_after_the_first_start() -> TestResult {
     let host = host_in_an_open_home("", "")?;

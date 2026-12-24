@@ -415,7 +415,7 @@ impl AletheiaStores {
             .truncate(false)
             .write(true)
             .open(&lock_path)?;
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        lock.try_lock()
             .map_err(|_| OpenError::Locked(lock_path.clone()))?;
         let lock = Arc::new(lock);
         // A killed daemon can leave the folders of its copies.

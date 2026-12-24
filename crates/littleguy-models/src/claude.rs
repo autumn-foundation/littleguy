@@ -2489,6 +2489,7 @@ mod tests {
     }
 
     /// A raw turn holds what the assistant says to the owner.
+    #[cfg(unix)]
     #[test]
     fn another_user_reads_no_turn_file() {
         use std::os::unix::fs::PermissionsExt as _;

@@ -459,7 +459,7 @@ async fn discord_buttons_decide_and_held_messages_run_after() {
     let fake = FakeDiscord::start().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let mut config = sandbox_config(Some("42"), 3600);
     config.discord.allowed = vec![discord_sender("42").unwrap(), discord_sender("43").unwrap()];
     let backend = Arc::new(CountingBackend::default());
@@ -1235,7 +1235,8 @@ async fn a_lost_answer_through_the_relay_wakes_the_sprite_for_its_try() {
 #[test]
 fn the_process_backend_does_not_open_off_linux() {
     let settings = sandbox_config(None, 60).sandbox.unwrap();
-    let error = crate::sandbox::runtime(&settings, &[]).unwrap_err();
+    let error = crate::sandbox::runtime(&settings, &[], &crate::sandbox::ToolchainWatch::default())
+        .unwrap_err();
     assert!(format!("{error:#}").contains("only on Linux"), "{error:#}");
 }
 
@@ -1264,7 +1265,7 @@ async fn a_slack_approver_decides_with_a_button() {
     let fake = FakeSlack::start().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let mut config = sandbox_config(None, 3600);
     config.approvals.approver = Some(slack_sender("U42").unwrap());
     config.slack.allowed = vec![slack_sender("U42").unwrap(), slack_sender("U43").unwrap()];

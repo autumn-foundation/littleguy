@@ -268,6 +268,7 @@ fn an_answer_that_cannot_be_written_fails_the_task() -> TestResult {
 }
 
 /// Whether the process `pid` runs: it is in the table and no zombie.
+#[cfg(unix)]
 fn runs(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         stat.rsplit(')')
@@ -277,6 +278,7 @@ fn runs(pid: i32) -> bool {
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn a_process_that_a_wrapper_started_before_lg_lives_on() -> TestResult {
     // A wrapper starts a service, then becomes lg with `exec`. The service
@@ -962,6 +964,7 @@ mod on_a_provider {
     const STAYS: &str = "echo $$ > main.pid; (sleep 300) & echo $! > child.pid; wait";
 
     /// Waits until the code of [`STAYS`] wrote both pids in `work`.
+    #[cfg(unix)]
     fn wait_for_pids(work: &Path) -> TestResult {
         let started = Instant::now();
         while !(work.join("main.pid").exists() && work.join("child.pid").exists()) {
@@ -994,6 +997,7 @@ mod on_a_provider {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_signal_stops_the_task_and_cleans_up() -> TestResult {
         for (signal, status) in [
@@ -1044,7 +1048,7 @@ mod on_a_provider {
 
 /// A task whose telemetry goes to a collector that takes each connection
 /// and never answers.
-#[cfg(feature = "otel")]
+#[cfg(all(feature = "otel", unix))]
 mod with_a_silent_collector {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
@@ -1089,6 +1093,7 @@ mod with_a_silent_collector {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_signal_while_the_telemetry_goes_out_stops_the_task() -> TestResult {
         let place = Place::new()?;

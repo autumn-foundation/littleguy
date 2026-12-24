@@ -731,7 +731,7 @@ fn firecracker(_config: &FirecrackerConfig) -> Result<Arc<dyn Backend>> {
 /// The error for a `backend` that this system does not have.
 fn only_on_linux(backend: &str) -> String {
     format!(
-        "the {backend} sandbox backend runs only on Linux, and this lg runs on {}",
+        "lg cannot run code on {} yet: the {backend} sandbox backend runs only on Linux. Remove [sandbox] from the config to start without run_code",
         std::env::consts::OS
     )
 }

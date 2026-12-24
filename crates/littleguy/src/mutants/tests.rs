@@ -526,6 +526,7 @@ fn the_runner_starts_once() {
 }
 
 /// Whether this host has `cargo mutants`.
+#[cfg(target_os = "linux")]
 fn host_has_cargo_mutants() -> bool {
     std::process::Command::new("cargo")
         .args(["mutants", "--version"])
@@ -533,11 +534,14 @@ fn host_has_cargo_mutants() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
+#[cfg(target_os = "linux")]
 const CALC: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n\
                     pub fn big(a: i32) -> bool {\n    a > 10\n}\n\n#[cfg(test)]\nmod tests;\n";
 
+#[cfg(target_os = "linux")]
 const ADD_TEST: &str = "use super::*;\n\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5);\n}\n";
 
+#[cfg(target_os = "linux")]
 const BIG_TEST: &str = "use super::*;\n\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5);\n}\n\n\
                         #[test]\nfn big_starts_past_ten() {\n    assert!(big(11));\n    \
                         assert!(!big(10));\n    assert!(!big(3));\n}\n";

@@ -1,10 +1,14 @@
 //! The default paths of the config, the database and the socket.
 //!
-//! They follow the XDG base directories, with `$HOME` as the fallback.
+//! They follow the XDG base directories, with `$HOME` as the fallback. On
+//! Windows, `%APPDATA%` holds the config and `%LOCALAPPDATA%` the data,
+//! unless an XDG variable is set.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+
+use crate::system::{close, private_dir, private_file};
 
 /// The variable that holds the whole config as text (ADR 0056).
 pub const CONFIG_TEXT_VAR: &str = "LG_CONFIG_TOML";
@@ -28,23 +32,49 @@ pub struct Env {
     pub user: Option<String>,
 }
 
+/// The first of the environment variables `names` that is set to a path.
+/// An empty variable counts as unset.
+fn first_var(names: &[&str]) -> Option<PathBuf> {
+    names
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// The home folder of the user: `$HOME`, or `%USERPROFILE%` on Windows.
+#[must_use]
+pub fn home() -> Option<PathBuf> {
+    first_var(if cfg!(windows) {
+        &["HOME", "USERPROFILE"]
+    } else {
+        &["HOME"]
+    })
+}
+
 impl Env {
     /// Reads the process environment. An empty variable counts as unset.
     #[must_use]
     pub fn from_process() -> Self {
-        let var = |name: &str| {
-            std::env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
+        // Windows names each of these another way.
+        let (config, data, user): (&[&str], &[&str], &str) = if cfg!(windows) {
+            (
+                &["XDG_CONFIG_HOME", "APPDATA"],
+                &["XDG_DATA_HOME", "LOCALAPPDATA"],
+                "USERNAME",
+            )
+        } else {
+            (&["XDG_CONFIG_HOME"], &["XDG_DATA_HOME"], "USER")
         };
         Self {
-            home: var("HOME"),
-            config_home: var("XDG_CONFIG_HOME"),
-            data_home: var("XDG_DATA_HOME"),
+            home: home(),
+            config_home: first_var(config),
+            data_home: first_var(data),
             config_text: std::env::var(CONFIG_TEXT_VAR)
                 .ok()
                 .filter(|text| !text.trim().is_empty()),
             user: std::env::var("USER")
+                .or_else(|_| std::env::var(user))
                 .ok()
                 .filter(|user| !user.trim().is_empty()),
         }
@@ -156,7 +186,6 @@ pub fn env_config_file(db: &Path) -> PathBuf {
 /// Returns an error when the folder or the file cannot be written.
 pub fn write_env_config(file: &Path, text: &str) -> Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         private_folder(dir)?;
     }
@@ -168,10 +197,7 @@ pub fn write_env_config(file: &Path, text: &str) -> Result<()> {
         }
         _ => {}
     }
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    private_file(std::fs::OpenOptions::new().write(true).create_new(true))
         .open(&next)
         .and_then(|mut out| out.write_all(text.as_bytes()))
         .with_context(|| format!("writing {}", next.display()))?;
@@ -256,12 +282,11 @@ pub fn close_retired(home: &Path, name: &str) -> Result<()> {
 ///
 /// Returns an error when a folder cannot be made.
 pub fn private_folder(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
     if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+    match private_dir().create(dir) {
         Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
             Err(error).with_context(|| format!("creating {}", dir.display()))
         }
@@ -297,14 +322,11 @@ pub fn private_store_folder(dir: &Path) -> Result<()> {
 /// Returns an error when the mode cannot be set.
 #[cfg(any(feature = "aletheia", feature = "durability"))]
 pub fn close_folder(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return Ok(());
     };
-    let mode = meta.permissions().mode();
-    if meta.is_dir() && mode & 0o077 != 0 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & 0o700))
-            .with_context(|| format!("setting the mode of {}", dir.display()))?;
+    if meta.is_dir() {
+        close(dir, &meta).with_context(|| format!("setting the mode of {}", dir.display()))?;
     }
     Ok(())
 }
@@ -320,13 +342,7 @@ pub fn close_folder(dir: &Path) -> Result<()> {
 ///
 /// Returns an error when a file cannot be made or its mode cannot be set.
 pub fn private_database(db: &Path) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(db)
-    {
+    match private_file(std::fs::OpenOptions::new().write(true).create_new(true)).open(db) {
         Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
             return Err(error).with_context(|| format!("creating {}", db.display()));
         }
@@ -343,7 +359,6 @@ pub fn private_database(db: &Path) -> Result<()> {
 ///
 /// Returns an error when a mode cannot be set.
 pub fn close_database(db: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     for file in [
         db.to_path_buf(),
         companion(db, "-wal"),
@@ -354,9 +369,8 @@ pub fn close_database(db: &Path) -> Result<()> {
         let Ok(meta) = std::fs::symlink_metadata(&file) else {
             continue;
         };
-        let mode = meta.permissions().mode();
-        if meta.is_file() && mode & 0o077 != 0 {
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode & 0o700))
+        if meta.is_file() {
+            close(&file, &meta)
                 .with_context(|| format!("setting the mode of {}", file.display()))?;
         }
     }
@@ -375,6 +389,7 @@ mod tests {
     use super::*;
 
     /// The mode of `path`, without the kind of file.
+    #[cfg(unix)]
     fn mode_of(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::symlink_metadata(path)
@@ -385,11 +400,13 @@ mod tests {
     }
 
     /// Sets the mode of `path`.
+    #[cfg(unix)]
     fn set_mode(path: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_new_data_folder_is_private_and_an_old_one_keeps_its_mode() {
         let root = tempfile::tempdir().unwrap();
@@ -405,6 +422,7 @@ mod tests {
         assert_eq!(mode_of(&old), 0o755);
     }
 
+    #[cfg(unix)]
     #[cfg(feature = "aletheia")]
     #[test]
     fn a_store_folder_turns_private() {
@@ -421,6 +439,7 @@ mod tests {
         assert_eq!(mode_of(&store), 0o700);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_database_starts_private_and_an_open_one_turns_private() {
         let root = tempfile::tempdir().unwrap();
@@ -440,6 +459,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&db).unwrap(), "rows");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_at_the_database_keeps_the_mode_of_its_file() {
         let root = tempfile::tempdir().unwrap();
@@ -581,6 +601,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_write_is_private_and_follows_no_link() {
         use std::os::unix::fs::PermissionsExt as _;

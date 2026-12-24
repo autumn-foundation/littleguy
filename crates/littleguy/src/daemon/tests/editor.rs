@@ -94,7 +94,7 @@ fn updates<'a>(messages: &'a [serde_json::Value], kind: &str) -> Vec<&'a serde_j
 async fn an_editor_sees_the_text_and_the_tool_calls_of_its_message() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let model: Arc<dyn AgentModel> = Arc::new(Clocky);
     let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
     let listener = bind(&socket).await.unwrap();
@@ -439,7 +439,7 @@ mod near_a_wake {
 async fn a_handle_streams_an_editor_call_and_takes_its_answer() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let model: Arc<dyn AgentModel> = Arc::new(Reader);
     let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
     let listener = bind(&socket).await.unwrap();
@@ -574,7 +574,7 @@ impl AgentModel for Stubborn {
 async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let model = Arc::new(Stubborn::default());
     let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
     let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), shared, uid, false).unwrap();
@@ -650,7 +650,7 @@ async fn a_stop_ends_the_editor_call_that_waits_and_runs_no_more_tools() {
 /// its reader goes too. So each editor call of the op ends at once.
 #[tokio::test]
 async fn a_bridge_that_goes_takes_its_reader_with_it() {
-    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let (ours, theirs) = local::pair().await;
     let (_read, mut write) = ours.into_split();
     let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
     let (reply, answer) = oneshot::channel();
@@ -677,7 +677,7 @@ async fn a_bridge_that_goes_takes_its_reader_with_it() {
 /// A piece that the relay cannot write closes the pieces of the op too.
 #[tokio::test]
 async fn a_failed_write_takes_the_reader_with_it() {
-    let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+    let (ours, theirs) = local::pair().await;
     let (_read, mut write) = ours.into_split();
     drop(theirs);
     let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
@@ -774,7 +774,7 @@ async fn through_the_editor(
 ) -> Seen {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
     let listener = bind(&socket).await.unwrap();
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -990,7 +990,7 @@ async fn big_lines(owner: u32) -> [Response; 4] {
 /// request over 64 KiB, or an answer over the answer limit, stays too long.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_an_editor_answer_of_the_owner_passes_over_64_kib() {
-    let [big, at, above, chat] = big_lines(rustix::process::getuid().as_raw()).await;
+    let [big, at, above, chat] = big_lines(crate::system::uid()).await;
     // The daemon takes the line, and finds no call that waits for it.
     let waits = |response: &Response| matches!(response, Response::Error { message } if message.contains("no editor call"));
     assert!(waits(&big), "{big:?}");
@@ -1013,7 +1013,7 @@ async fn only_an_editor_answer_of_the_owner_passes_over_64_kib() {
 /// for an `editor_answer`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_that_is_not_the_owner_keeps_the_small_limit() {
-    let stranger = rustix::process::getuid().as_raw().wrapping_add(1);
+    let stranger = crate::system::uid().wrapping_add(1);
     let too_long = Response::Error {
         message: crate::protocol::too_long(),
     };
@@ -1083,7 +1083,7 @@ async fn an_editor_edit_over_the_answer_limit_fails_and_writes_nothing() {
 async fn the_daemon_reads_64_kib_of_a_line_of_another_caller() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let stranger = rustix::process::getuid().as_raw().wrapping_add(1);
+    let stranger = crate::system::uid().wrapping_add(1);
     let model: Arc<dyn AgentModel> = Arc::new(Reader);
     let daemon =
         Daemon::open(&dir.path().join("lg.db"), &config(), model, stranger, false).unwrap();
@@ -1093,7 +1093,7 @@ async fn the_daemon_reads_64_kib_of_a_line_of_another_caller() {
         let _ = stop_rx.await;
     };
     let client = async {
-        let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let stream = local::connect(&socket).await.unwrap();
         let (read, mut write) = stream.into_split();
         write
             .write_all(&vec![b'x'; MAX_REQUEST_BYTES + 1])
@@ -1131,7 +1131,7 @@ async fn the_daemon_reads_64_kib_of_a_line_of_another_caller() {
 async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let model = Arc::new(Stubborn::default());
     let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
     let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), shared, uid, false).unwrap();
@@ -1154,7 +1154,7 @@ async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
         };
         let mut line = serde_json::to_vec(&request).unwrap();
         line.push(b'\n');
-        let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let stream = local::connect(&socket).await.unwrap();
         let (read, mut write) = stream.into_split();
         write.write_all(&line).await.unwrap();
         // `lg acp` closes its write side after the request. That is no
@@ -1209,7 +1209,7 @@ async fn a_bridge_that_hangs_up_ends_each_editor_call_at_once() {
 async fn a_handle_whose_receiver_goes_ends_each_editor_call_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let model = Arc::new(Stubborn::default());
     let shared: Arc<dyn AgentModel> = Arc::clone(&model) as Arc<dyn AgentModel>;
     let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), shared, uid, false).unwrap();

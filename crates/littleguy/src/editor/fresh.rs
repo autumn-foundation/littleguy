@@ -51,7 +51,7 @@ impl Setup {
             config,
             folder,
             serve,
-            uid: rustix::process::getuid().as_raw(),
+            uid: crate::system::uid(),
         })
     }
 }

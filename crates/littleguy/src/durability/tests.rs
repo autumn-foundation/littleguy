@@ -644,6 +644,7 @@ fn a_moved_runtime_without_its_marker_gets_one() {
     assert!(crate::daemon::moved_marker(&old).exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_symlinked_runtime_does_not_move() {
     let dir = tempfile::tempdir().unwrap();

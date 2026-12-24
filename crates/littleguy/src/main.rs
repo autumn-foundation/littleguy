@@ -91,6 +91,7 @@ mod held;
 mod house_keys;
 #[cfg(feature = "jobs")]
 mod jobs;
+mod local;
 #[cfg(feature = "masking")]
 mod masking;
 mod memory;
@@ -160,6 +161,7 @@ mod stamp;
 mod steady_window;
 #[cfg(all(feature = "research", feature = "aletheia"))]
 mod support;
+mod system;
 #[cfg(feature = "skills")]
 mod task_skill;
 mod telemetry;
@@ -230,17 +232,17 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Connect a local `ChatGPT` plan in your browser.
-    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    #[cfg(feature = "chatgpt-plan")]
     ChatgptLogin,
     /// List models available through the connected `ChatGPT` plan. With
     /// `LG_CHATGPT_PLAN_TOKEN` and `LG_BASE_URL` set, ask the relay that
     /// holds the plan, such as zerg.
-    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    #[cfg(feature = "chatgpt-plan")]
     ChatgptModels,
     /// Print the connected `ChatGPT` plan grant as one line of JSON, for
     /// the Model keys page of zerg, and forget it on this host. Only one
     /// holder may refresh a grant, so the grant leaves this host.
-    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    #[cfg(feature = "chatgpt-plan")]
     ChatgptExport,
     /// Run the daemon.
     Serve(ServeArgs),
@@ -262,7 +264,7 @@ enum Command {
     /// as `--timeout` does, with 128 and the number of the signal. Without
     /// `--db`, it runs on a fresh database in a private temp folder that
     /// goes at the end.
-    Run(one_shot::RunArgs),
+    Run(Box<one_shot::RunArgs>),
     /// Let the stranger who got `code` talk to the assistant.
     Pair {
         /// The code from the pairing message, such as `ABCD-1234`.
@@ -1461,7 +1463,7 @@ const fn takes_reasoning(args: &ServeArgs) -> bool {
 /// The plan model. With `--base-url`, a relay such as zerg holds the
 /// grant, and `lg` sends it the token in `LG_CHATGPT_PLAN_TOKEN`. Without
 /// one, `lg` uses the session of `lg chatgpt-login` on this host.
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(feature = "chatgpt-plan")]
 fn chatgpt_plan_model(
     args: &ServeArgs,
     key: &dyn Fn(&str) -> Option<String>,
@@ -1479,7 +1481,7 @@ fn chatgpt_plan_model(
 
 /// The plan grant: a relay at `base` when one is named, else the local
 /// session.
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(feature = "chatgpt-plan")]
 fn plan_grant(
     base: Option<&str>,
     key: &dyn Fn(&str) -> Option<String>,
@@ -1499,12 +1501,12 @@ fn plan_grant(
     Ok(Grant::relay(base, &token)?)
 }
 
-#[cfg(not(all(unix, feature = "chatgpt-plan")))]
+#[cfg(not(feature = "chatgpt-plan"))]
 fn chatgpt_plan_model(
     _args: &ServeArgs,
     _key: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Arc<dyn AgentModel>> {
-    anyhow::bail!("--model chatgpt-plan requires the chatgpt-plan feature on Unix")
+    anyhow::bail!("--model chatgpt-plan requires the chatgpt-plan feature")
 }
 
 /// The cache life of Tier 0 that `args` asks for, or an hour.
@@ -2136,7 +2138,7 @@ async fn reconcile_notes(
 /// One owner, ready to run: its daemon and what its loop takes.
 struct Started {
     daemon: daemon::Daemon,
-    listener: tokio::net::UnixListener,
+    listener: local::Listener,
     links: daemon::Links,
     camel: Option<camel::Camel>,
     jobs: daemon::Jobs,
@@ -2256,16 +2258,6 @@ async fn open_durability(_config: &Config, _db: &Path) -> Result<Option<HostDura
     Ok(None)
 }
 
-/// Stops `lg serve` as `SIGTERM` does: the pages and the daemon stop, and
-/// the durable files ship and close.
-fn stop_self() {
-    if let Err(error) =
-        rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM)
-    {
-        tracing::error!(%error, "lg serve could not stop itself");
-    }
-}
-
 /// The marker of a home whose host handed off its owner (M5.9). Its host
 /// database is `db`.
 #[cfg(feature = "durability")]
@@ -2302,7 +2294,7 @@ fn handoff_of(config: &Config, db: &Path, owner_hook: bool) -> Option<web::hooks
         .is_some_and(|durability| durability.ownership.is_some());
     (claims && owner_hook).then(|| web::hooks::Handoff {
         marker: handoff_marker(db),
-        stop: Arc::new(stop_self),
+        stop: Arc::new(system::stop_self),
     })
 }
 
@@ -2324,7 +2316,7 @@ fn watch_fence(host: Option<&HostDurability>) -> Option<durability::Fence> {
     tokio::spawn(async move {
         let why = watched.wait().await;
         tracing::error!(%why, "the host is fenced: lg serve stops, and its next start claims again");
-        stop_self();
+        system::stop_self();
     });
     Some(fence)
 }
@@ -2466,7 +2458,8 @@ fn config_snapshot(
     std::fs::write(&copy, &text).with_context(|| format!("writing {}", copy.display()))?;
     // The config can hold the system prompt, so its copy is private, as
     // `lg.env.toml` is (ADR 0056).
-    std::fs::set_permissions(&copy, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+    std::fs::metadata(&copy)
+        .and_then(|meta| system::close(&copy, &meta))
         .with_context(|| format!("setting the mode of {}", copy.display()))?;
     Ok(Some(Snapshot {
         file: copy,
@@ -2764,7 +2757,7 @@ async fn start_owner(
         config.hooks.is_some(),
         config.chat_relay.as_ref(),
     )?;
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     // San Mateo starts first, because the Google tools send through it.
     #[cfg(feature = "oauth")]
     let connections = connections(&config, &db, tenant.as_deref(), &keys).await?;
@@ -3026,7 +3019,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
                     // lg stops at once, as before it served first: a
                     // second daemon on one database must fail fast, and
                     // the service starts lg again.
-                    stop_self();
+                    system::stop_self();
                     return Err(error);
                 }
             };
@@ -3147,7 +3140,7 @@ async fn run(cli: Cli) -> Result<bool> {
     let env = Env::from_process();
     // A task needs no socket, so it needs no HOME for one.
     let command = match cli.command {
-        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        #[cfg(feature = "chatgpt-plan")]
         Command::ChatgptLogin => {
             use littleguy_models::chatgpt_plan::{Session, login};
             Box::pin(login(&Session::local()?, |url| {
@@ -3157,7 +3150,7 @@ async fn run(cli: Cli) -> Result<bool> {
             out::line("Connected. Run lg chatgpt-models to see available models.")?;
             return Ok(true);
         }
-        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        #[cfg(feature = "chatgpt-plan")]
         Command::ChatgptModels => {
             use littleguy_models::chatgpt_plan::{RELAY_TOKEN_VAR, models};
             let var = |name: &str| std::env::var(name).ok();
@@ -3172,7 +3165,7 @@ async fn run(cli: Cli) -> Result<bool> {
             }
             return Ok(true);
         }
-        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        #[cfg(feature = "chatgpt-plan")]
         Command::ChatgptExport => {
             use std::io::Write as _;
             littleguy_models::chatgpt_plan::Session::local()?.hand_off(|text| {
@@ -3186,7 +3179,7 @@ async fn run(cli: Cli) -> Result<bool> {
             );
             return Ok(true);
         }
-        Command::Run(args) => return Box::pin(one_shot::run(args, &env)).await,
+        Command::Run(args) => return Box::pin(one_shot::run(*args, &env)).await,
         // A fresh assistant needs no socket either.
         #[cfg(feature = "acp")]
         Command::Acp(args) if args.run => {
@@ -3207,7 +3200,7 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
     match command {
         // The task ran above, before the socket.
         Command::Run(_) => anyhow::bail!("lg run takes no socket"),
-        #[cfg(all(unix, feature = "chatgpt-plan"))]
+        #[cfg(feature = "chatgpt-plan")]
         Command::ChatgptLogin | Command::ChatgptModels | Command::ChatgptExport => {
             anyhow::bail!("ChatGPT plan commands take no socket")
         }
@@ -4202,7 +4195,7 @@ mod tests {
         assert_eq!(args.model_name.as_deref(), Some("x"));
     }
 
-    #[cfg(all(unix, feature = "chatgpt-plan"))]
+    #[cfg(feature = "chatgpt-plan")]
     #[test]
     fn a_chatgpt_plan_with_a_base_url_calls_the_relay_with_its_token() {
         let db = Path::new("/d/lg.db");
@@ -4684,7 +4677,7 @@ mod tests {
 
     fn run_args(words: &[&str]) -> one_shot::RunArgs {
         match Cli::try_parse_from(words).unwrap().command {
-            Command::Run(args) => args,
+            Command::Run(args) => *args,
             other => panic!("not run: {other:?}"),
         }
     }

@@ -165,7 +165,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
     let mut alarm = stop::Alarm::listen();
     // The model comes from the config, then the flags, as for `lg serve`.
     let serve = crate::with_model(&args.serve, &config.model);
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let daemon = tokio::select! {
         opened = open_caught_up(&config, folder.as_deref(), &serve, &place.db, uid, trial_of(&args, mcp_meta), overlay.as_deref()) => opened,
         signal = alarm.next() => {
@@ -911,15 +911,13 @@ impl Drop for Place {
 ///
 /// Returns an error when the folder cannot be made.
 pub fn fresh_dir(base: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt as _;
     static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
     let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = base.join(format!("lg-run-{}-{nanos}-{made}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
+    crate::system::private_dir()
         .create(&dir)
         .with_context(|| format!("making {}", dir.display()))?;
     Ok(dir)

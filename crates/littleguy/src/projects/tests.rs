@@ -9,9 +9,9 @@ use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
-use super::{
-    MAX_LISTED_FILES, MAX_NAME_CHARS, Projects, agent_of_token, cut, is_topic, shown_name, tools,
-};
+#[cfg(unix)]
+use super::{MAX_LISTED_FILES, cut};
+use super::{MAX_NAME_CHARS, Projects, agent_of_token, is_topic, shown_name, tools};
 use crate::patches::scannable;
 
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";
@@ -794,6 +794,7 @@ async fn a_change_to_ci_past_the_output_cut_is_refused() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_scan_reads_the_blob_of_each_name() {
     use std::os::unix::ffi::OsStrExt;
@@ -1034,6 +1035,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
     assert_eq!(many.chars().count(), MAX_NAME_CHARS + 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_read_stays_in_the_checkout() {
     let rig = rig(false);
@@ -1075,6 +1077,7 @@ async fn a_read_stays_in_the_checkout() {
     assert!(other.contains("The projects: app"), "{other}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn no_hook_and_no_checkout_git_file_reaches_the_daemon() {
     let rig = rig(false);

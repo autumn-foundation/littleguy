@@ -467,6 +467,7 @@ async fn an_asked_no_op_sweep_publishes_its_report_and_stops_running() {
     assert_eq!(last.kept_busy, 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_process_scan_reads_this_machine() {
     // The test starts its own builder: `sleep` through a link named

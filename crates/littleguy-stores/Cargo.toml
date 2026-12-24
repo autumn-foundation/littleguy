@@ -53,7 +53,7 @@ camel = []
 batch = ["dep:littleguy-core"]
 # The memory blocks and the episode log in AletheiaDB, with the facts and
 # episodes that `recall` finds by meaning (`aletheia`, ADR 0047).
-aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:rustix", "dep:tokio", "dep:toml"]
+aletheia = ["dep:autumn-plugin-aletheiadb", "dep:littleguy-core", "dep:tokio", "dep:toml"]
 # `connect`: the Muse engine of AletheiaDB finds the facts and episodes
 # between topics (`semantic-reasoning`, ADR 0049).
 semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]
@@ -87,7 +87,6 @@ autumn-harvest-agent = { version = "0.12.0", default-features = false }
 autumn-plugin-aletheiadb = { workspace = true, optional = true }
 chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "serde", "std"] }
 littleguy-core = { workspace = true, optional = true }
-rustix = { workspace = true, optional = true, features = ["fs"] }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true }
 rusqlite = { version = "0.43", features = ["bundled", "trace"] }

@@ -784,6 +784,7 @@ async fn an_edit_shows_its_diff_and_waits_for_a_permission_in_ask_mode() {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
 #[tokio::test]
 async fn a_link_out_of_the_folder_is_refused_on_this_machine() {
     use crate::wire::{EditorAnswer, EditorOp, FileWrite};
@@ -1122,6 +1123,7 @@ async fn a_cancel_refuses_the_editor_call_that_waits() {
 }
 
 /// Two paths of one edit that name one file write nothing.
+#[cfg(unix)]
 #[cfg(unix)]
 #[tokio::test]
 async fn an_edit_of_one_file_under_two_names_writes_nothing() {

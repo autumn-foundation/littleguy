@@ -53,7 +53,7 @@ pub fn plan(git_ref: &str, sha: &str, files: &[String]) -> Vec<GhCall> {
         create.extend(files.iter().cloned());
         create.extend(strings(&["--verify-tag", "--title", tag, "--notes"]));
         create.push(format!(
-            "lg {tag} for Linux x86_64, and lg-acp, the editor bridge, for Linux, macOS and Windows."
+            "lg {tag} for Linux and Windows x86_64, and lg-acp, the editor bridge, for Linux, macOS and Windows."
         ));
         return vec![call(create, false)];
     }
@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(
             create.last().map(String::as_str),
             Some(
-                "lg v0.4.0 for Linux x86_64, and lg-acp, the editor bridge, for Linux, macOS and Windows."
+                "lg v0.4.0 for Linux and Windows x86_64, and lg-acp, the editor bridge, for Linux, macOS and Windows."
             )
         );
     }

@@ -40,13 +40,13 @@ use littleguy_core::{
 };
 use littleguy_stores::SqliteStores;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument as _;
 
 use crate::approvals::Requester;
 use crate::camel::Camel;
 use crate::chats::Chats;
+use crate::local;
 #[cfg(feature = "oauth")]
 use crate::oauth::Connections;
 use crate::pairs::{Entry, PairStore};
@@ -4334,31 +4334,19 @@ fn cli_inbound(uid: u32, message_id: String, text: String) -> Result<Inbound> {
 /// Binds the private socket at `path`.
 ///
 /// A socket file that no daemon answers on is stale, and is removed. A live
-/// one is an error. The socket gets mode 0600, so only its owner connects.
+/// one is an error. Only the owner connects (see [`local`]).
 ///
 /// # Errors
 ///
 /// Returns an error when another daemon answers on `path`, or the bind fails.
-pub async fn bind(path: &Path) -> Result<UnixListener> {
+pub async fn bind(path: &Path) -> Result<local::Listener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::paths::private_folder(parent)?;
     }
-    if path.exists() {
-        if UnixStream::connect(path).await.is_ok() {
-            bail!("a daemon already answers on {}", path.display());
-        }
-        std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+    if local::connect(path).await.is_ok() {
+        bail!("a daemon already answers on {}", path.display());
     }
-    let listener =
-        UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
-    set_private(path)?;
-    Ok(listener)
-}
-
-fn set_private(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("setting the mode of {}", path.display()))
+    local::bind(path)
 }
 
 /// One piece of work for the runtime task.
@@ -5023,7 +5011,7 @@ async fn hook_tick(daemon: &mut Daemon) -> Ticked {
 /// Returns an error only when the loop cannot start.
 pub fn run(
     daemon: Daemon,
-    listener: UnixListener,
+    listener: local::Listener,
     links: Links,
     camel: Option<Camel>,
     jobs: Jobs,
@@ -5188,7 +5176,7 @@ async fn stop_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
-    listener: UnixListener,
+    listener: local::Listener,
     links: Links,
     mut camel: Option<Camel>,
     jobs: Jobs,
@@ -5421,14 +5409,14 @@ async fn decide_press(jobs: &mpsc::Sender<Sent>, press: Press) -> Option<gate::P
 }
 
 async fn accept_loop(
-    listener: UnixListener,
+    listener: local::Listener,
     tx: mpsc::Sender<Sent>,
     live: Arc<live::Live>,
     reads: Arc<Reads>,
 ) {
     loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
+        match local::accept(&listener).await {
+            Ok(stream) => {
                 let tx = tx.clone();
                 let live = Arc::clone(&live);
                 let reads = Arc::clone(&reads);
@@ -5448,7 +5436,7 @@ async fn accept_loop(
 
 /// Writes one JSON line.
 async fn write_line(
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    write: &mut local::WriteHalf,
     line: &(impl serde::Serialize + Sync),
 ) -> Result<()> {
     let mut out = serde_json::to_vec(line)?;
@@ -5501,7 +5489,7 @@ async fn stream_chat(
     watch: Watch<'_>,
     tx: &mpsc::Sender<Sent>,
     taps: &live::Live,
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    write: &mut local::WriteHalf,
 ) -> Result<Response> {
     let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
     let message_id = match watch {
@@ -5543,7 +5531,7 @@ const HANG_UP_CHECK: Duration = Duration::from_secs(1);
 async fn relay(
     answer: oneshot::Receiver<Response>,
     mut taken: mpsc::Receiver<live::Piece>,
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    write: &mut local::WriteHalf,
 ) -> Result<Response> {
     let mut answer = std::pin::pin!(answer);
     let mut written = Ok(());
@@ -5579,12 +5567,9 @@ async fn relay(
 ///
 /// The bridge closes its write side after it sends its request. So an end
 /// of file on the read side is not a hang-up.
-async fn hung_up(write: &tokio::net::unix::OwnedWriteHalf) {
-    loop {
-        match write.ready(tokio::io::Interest::WRITABLE).await {
-            Ok(ready) if !ready.is_write_closed() => tokio::time::sleep(HANG_UP_CHECK).await,
-            _ => return,
-        }
+async fn hung_up(write: &local::WriteHalf) {
+    while local::open(write).await {
+        tokio::time::sleep(HANG_UP_CHECK).await;
     }
 }
 
@@ -5644,18 +5629,18 @@ fn owner_only(uid: u32, reads: &Reads, answer: impl FnOnce() -> Response) -> Res
 }
 
 async fn serve_connection(
-    stream: UnixStream,
+    stream: local::Stream,
     tx: mpsc::Sender<Sent>,
     taps: &live::Live,
     reads: &Reads,
 ) -> Result<()> {
-    let peer = stream.peer_cred().context("reading the peer credentials")?;
-    let uid = peer.uid();
+    let peer = local::caller(&stream).context("reading the peer credentials")?;
+    let uid = peer.uid;
     let (read, mut write) = stream.into_split();
     // A caller with another uid is no owner, and the uid rules hold for it.
     // A caller with our uid must also be in our user namespace.
-    if uid == rustix::process::getuid().as_raw() && !in_our_user_namespace(peer.pid()) {
-        tracing::warn!(pid = ?peer.pid(), "refused a socket caller from a sandbox");
+    if uid == crate::system::uid() && !in_our_user_namespace(peer.pid) {
+        tracing::warn!(pid = ?peer.pid, "refused a socket caller from a sandbox");
         let refused = Response::Error {
             message: String::from(SANDBOXED_PEER),
         };
@@ -5989,6 +5974,7 @@ fn spine(transcript: &[autumn_harvest_agent::ChatMessage]) -> crate::unread::kep
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[cfg(feature = "discord")]
@@ -7092,7 +7078,7 @@ mod tests {
     }
 
     async fn raw(socket: &Path, line: &[u8]) -> Response {
-        let stream = UnixStream::connect(socket).await.unwrap();
+        let stream = local::connect(socket).await.unwrap();
         let (read, mut write) = stream.into_split();
         write.write_all(line).await.unwrap();
         write.shutdown().await.unwrap();
@@ -7103,7 +7089,7 @@ mod tests {
 
     /// Sends `line`, and reads every line of the answer.
     async fn lines(socket: &Path, line: &serde_json::Value) -> Vec<serde_json::Value> {
-        let stream = UnixStream::connect(socket).await.unwrap();
+        let stream = local::connect(socket).await.unwrap();
         let (read, mut write) = stream.into_split();
         write
             .write_all(format!("{line}\n").as_bytes())
@@ -7125,7 +7111,7 @@ mod tests {
     async fn a_chat_stream_writes_its_pieces_then_the_answer() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let model = Arc::new(OfflineModel::new());
         let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
         let listener = bind(&socket).await.unwrap();
@@ -7182,7 +7168,7 @@ mod tests {
     async fn the_loop_answers_over_the_socket_and_stops() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let model = Arc::new(OfflineModel::new());
         let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
         let listener = bind(&socket).await.unwrap();
@@ -7282,6 +7268,7 @@ mod tests {
         assert!(error.contains("lock"), "{error}");
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_live_socket_is_refused_and_a_stale_one_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -7612,7 +7599,7 @@ mod tests {
         let fake = FakeDiscord::start().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let model = Arc::new(OfflineModel::new());
         let daemon = Daemon::open(
             &dir.path().join("lg.db"),
@@ -7699,7 +7686,7 @@ mod tests {
         let fake = FakeSlack::start().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let model = Arc::new(OfflineModel::new());
         let extras = Extras {
             slack: true,
@@ -7800,7 +7787,7 @@ mod tests {
             ..Extras::default()
         };
         let model = Arc::clone(model) as Arc<dyn AgentModel>;
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         Daemon::open_with(&dir.join("lg.db"), &config(), model, uid, false, extras).unwrap()
     }
 
@@ -7817,7 +7804,7 @@ mod tests {
             api: SlackApi::web_only(fake.api_base.clone(), BOT_TOKEN),
             secret: SigningSecret::new("s").unwrap(),
         };
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let message = |ts: &str, text: &str| DmMessage {
             id: ts.to_owned(),
             channel_id: String::from("D555"),
@@ -13308,6 +13295,7 @@ mod tests {
     mod openrouter;
     #[cfg(feature = "patches")]
     mod patches;
+    #[cfg(unix)]
     mod private_files;
     #[cfg(feature = "camel")]
     mod replies;

@@ -495,9 +495,12 @@ fn changes(tree: &Path, op: &Value) -> (u16, Value) {
         } else {
             let file = tree.join(&path);
             let bytes = std::fs::read(&file).unwrap();
+            #[cfg(unix)]
             let mode = std::os::unix::fs::PermissionsExt::mode(
                 &std::fs::metadata(&file).unwrap().permissions(),
             );
+            #[cfg(windows)]
+            let mode = 0;
             files.push(json!({
                 "path": path,
                 "base64": STANDARD.encode(bytes),
@@ -795,6 +798,7 @@ async fn the_shell_mode_never_points_at_the_typed_tools() {
     assert!(!refused.contains("project_edit"), "{refused}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_branch_from_a_project_sprite_keeps_the_executable_bit_of_the_sprite() {
     let (rig, fake) = sprite_rig(false).await;

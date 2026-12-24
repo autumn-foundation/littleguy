@@ -8,10 +8,13 @@
 //! The test counts through the socket of a real `lg serve`, so the counts
 //! are those of the page.
 
+// The tests write each request on the Unix socket themselves.
+#![cfg(unix)]
 #![cfg(all(feature = "scripts", feature = "skills"))]
 
 use std::error::Error;
 use std::io::{BufRead as _, BufReader, Write as _};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};

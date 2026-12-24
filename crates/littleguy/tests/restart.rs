@@ -108,10 +108,30 @@ impl std::ops::DerefMut for Running {
     }
 }
 
+/// Whether a daemon answers on `socket`.
+#[cfg(unix)]
+fn answers(socket: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(socket).is_ok()
+}
+
+/// Whether a daemon answers on `socket`. Windows has a named pipe there,
+/// whose name `lg` knows. So `lg` itself asks.
+#[cfg(windows)]
+fn answers(socket: &Path) -> bool {
+    Command::new(LG)
+        .arg("--socket")
+        .arg(socket)
+        .arg("pairs")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Waits until the daemon answers on `socket`.
 fn wait_for(socket: &Path) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+    while !answers(socket) {
         if Instant::now() > deadline {
             return Err("lg serve did not start".into());
         }
@@ -440,16 +460,42 @@ fn a_link_from_lg_ui_signs_a_browser_in() -> TestResult {
     kill(daemon)
 }
 
-#[test]
-fn sigterm_stops_the_daemon_cleanly() -> TestResult {
-    let paths = paths()?;
-    let mut daemon = serve(&paths)?;
-    let hello = chat(&paths.socket, "m-1", "hello")?;
-    assert_eq!(answer(&hello)?, "littleguy (offline): you said 'hello'");
+/// Asks `daemon` to stop, as a service manager does.
+#[cfg(unix)]
+fn ask_to_stop(daemon: &Running, _paths: &Paths) -> TestResult {
     let status = Command::new("kill")
         .args(["-TERM", &daemon.id().to_string()])
         .status()?;
     assert!(status.success());
+    Ok(())
+}
+
+/// Asks `daemon` to stop. Windows has no `SIGTERM`, so autumn-web waits for
+/// a file there. The same clean stop follows Ctrl-C.
+#[cfg(windows)]
+fn ask_to_stop(_daemon: &Running, paths: &Paths) -> TestResult {
+    std::fs::write(paths.db.with_file_name("stop"), "")?;
+    Ok(())
+}
+
+#[test]
+fn a_stop_request_stops_the_daemon_cleanly() -> TestResult {
+    let paths = paths()?;
+    let mut daemon = Running(
+        serve_command(&paths, &paths.socket)
+            .env(
+                "AUTUMN_SHUTDOWN_SIGNAL_FILE",
+                paths.db.with_file_name("stop"),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()?,
+    );
+    wait_for(&paths.socket)?;
+    let hello = chat(&paths.socket, "m-1", "hello")?;
+    assert_eq!(answer(&hello)?, "littleguy (offline): you said 'hello'");
+    ask_to_stop(&daemon, &paths)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let code = loop {
         if let Some(code) = daemon.try_wait()? {
@@ -457,7 +503,7 @@ fn sigterm_stops_the_daemon_cleanly() -> TestResult {
         }
         if Instant::now() > deadline {
             daemon.kill()?;
-            return Err("lg serve did not stop on SIGTERM".into());
+            return Err("lg serve did not stop when asked".into());
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -970,7 +1016,7 @@ fn empty_lg(paths: &Paths) -> Command {
 /// wait at once, with its exit status.
 fn wait_for_child(child: &mut Running, socket: &Path) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+    while !answers(socket) {
         if let Some(status) = child.try_wait()? {
             return Err(format!("lg serve stopped: {status}").into());
         }

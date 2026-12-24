@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
 use littleguy_core::OwnerName;
@@ -366,6 +367,7 @@ fn an_answer_that_cannot_be_written_is_a_failure() {
     assert!(report(&late, None, Duration::ZERO, &mut Full));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_fresh_place_is_private_and_goes_at_the_end() {
     let base = tempfile::tempdir().unwrap();

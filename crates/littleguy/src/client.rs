@@ -469,7 +469,11 @@ pub fn render(response: &Response) -> (String, bool) {
             entries,
             keep_days,
             partial,
-        } => (render_conversations(entries, *keep_days, *partial), true),
+            owner,
+        } => (
+            render_conversations(entries, *keep_days, *partial, owner.as_deref()),
+            true,
+        ),
         Response::Conversation { turns, .. } => (render_past(turns), true),
         Response::FoundPast { phrase, hits, more } => (render_found(phrase, hits, *more), true),
         Response::Workspace { files } => (render_workspace(files), true),
@@ -1707,9 +1711,20 @@ fn render_history(turns: &[Turn]) -> String {
         .join("\n\n")
 }
 
-/// The past conversations, one line each, under the retention window.
-fn render_conversations(entries: &[ConversationEntry], keep_days: u32, partial: bool) -> String {
-    let mut lines = vec![keep_line(keep_days)];
+/// The past conversations, one line each, under the owner and the
+/// retention window. The owner line shows why a history is empty after a
+/// start under another `$USER` (issue #424).
+fn render_conversations(
+    entries: &[ConversationEntry],
+    keep_days: u32,
+    partial: bool,
+    owner: Option<&str>,
+) -> String {
+    let mut lines: Vec<String> = owner
+        .map(|owner| format!("owner: {owner}"))
+        .into_iter()
+        .collect();
+    lines.push(keep_line(keep_days));
     if entries.is_empty() {
         lines.push(String::from("no conversation yet"));
     }
@@ -2000,6 +2015,38 @@ mod tests {
             restart: Vec::new(),
         });
         assert_eq!(text, "the config changed nothing that runs");
+    }
+
+    #[test]
+    fn the_history_names_its_owner() {
+        let (text, ok) = render(&Response::Conversations {
+            entries: Vec::new(),
+            keep_days: 30,
+            partial: false,
+            owner: Some(String::from("bob")),
+        });
+        assert!(ok);
+        assert_eq!(
+            text,
+            format!("owner: bob\n{}\nno conversation yet", keep_line(30))
+        );
+    }
+
+    #[test]
+    fn a_history_of_an_older_daemon_has_no_owner_line() {
+        let line = r#"{"kind":"conversations","entries":[],"keep_days":30,"partial":false}"#;
+        let answer: Response = serde_json::from_str(line).unwrap();
+        let (text, _) = render(&answer);
+        assert_eq!(text, format!("{}\nno conversation yet", keep_line(30)));
+    }
+
+    #[test]
+    fn a_reload_of_a_profile_section_has_no_empty_applied_line() {
+        let (text, _) = render(&Response::Reloaded {
+            applied: Vec::new(),
+            restart: vec![String::from("ui")],
+        });
+        assert!(!text.contains("applied:"), "{text}");
     }
 
     #[test]

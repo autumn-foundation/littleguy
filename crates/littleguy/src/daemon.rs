@@ -6035,8 +6035,8 @@ mod tests {
         let mut daemon = open(&dir.path().join("lg.db"), Arc::new(OfflineModel::new()));
         let empty = daemon.handle_request(UID, Request::Conversations).await;
         assert!(
-            matches!(&empty, Response::Conversations { entries, keep_days: 30, partial: false } if entries.is_empty()),
-            "an empty history lists no conversation"
+            matches!(&empty, Response::Conversations { entries, keep_days: 30, partial: false, owner: Some(owner) } if entries.is_empty() && *owner == config().owner.as_str()),
+            "an empty history lists no conversation and names its owner"
         );
         daemon
             .handle_request(UID, request("cli-1-1", "hello"))

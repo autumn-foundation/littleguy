@@ -1930,7 +1930,7 @@ opens each one read only, with its tool calls folded away. A message that
 ([ADR](docs/adr/a-named-message-is-a-turn.md)). A Slack or
 Discord message is not in it. Past conversations stay as long as the runs
 that hold them, `[runs] keep_days`, and the page says so. `lg history`
-lists them too, and `lg history <id>` prints one
+lists them too, under the name of the owner, and `lg history <id>` prints one
 ([ADR 0039](docs/adr/0039-past-conversations.md)). The find box of the
 page and `lg history --find WORDS` find a phrase in the turns that you
 wrote. Letters match in either case, and the phrase also matches inside a

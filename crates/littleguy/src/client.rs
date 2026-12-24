@@ -449,7 +449,11 @@ pub fn render(response: &Response) -> (String, bool) {
             ),
             false,
         ),
-        Response::Reloaded { applied, restart } => (render_reload(applied, restart), true),
+        Response::Reloaded {
+            applied,
+            restart,
+            notes,
+        } => (render_reload(applied, restart, notes), true),
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
@@ -1844,8 +1848,9 @@ fn render_past(turns: &[PastTurn]) -> String {
         .join("\n\n")
 }
 
-/// The sections a reload applied, and the sections that wait.
-fn render_reload(applied: &[String], restart: &[String]) -> String {
+/// The sections a reload applied, the sections that wait, and what to
+/// write for each retired key.
+fn render_reload(applied: &[String], restart: &[String], notes: &[String]) -> String {
     let mut lines = vec![if applied.is_empty() {
         String::from("the config changed nothing that runs")
     } else {
@@ -1857,6 +1862,7 @@ fn render_reload(applied: &[String], restart: &[String]) -> String {
             restart.join(", ")
         ));
     }
+    lines.extend(notes.iter().map(|note| format!("note: {note}")));
     lines.join("\n")
 }
 
@@ -2010,15 +2016,18 @@ mod tests {
         let (text, ok) = render(&Response::Reloaded {
             applied: names(&["system", "camel"]),
             restart: names(&["ui"]),
+            notes: names(&["[tools] tick_writes is retired"]),
         });
         assert!(ok);
         assert_eq!(
             text,
-            "applied: system, camel\nat the next start of `lg serve`: ui"
+            "applied: system, camel\nat the next start of `lg serve`: ui\n\
+             note: [tools] tick_writes is retired"
         );
         let (text, _) = render(&Response::Reloaded {
             applied: Vec::new(),
             restart: Vec::new(),
+            notes: Vec::new(),
         });
         assert_eq!(text, "the config changed nothing that runs");
     }
@@ -2064,6 +2073,7 @@ mod tests {
             Response::Reloaded {
                 applied: Vec::new(),
                 restart: Vec::new(),
+                notes: Vec::new(),
             }
         );
     }

@@ -56,9 +56,12 @@ the run id of an op: `<incarnation>:s<segment>`.
   `<run>:<name>` belongs to its parent. Each run that the daemon did not
   name gets the tick rule.
 - **An error goes the safe way.** A tick can still take the run that the
-  daemon named, when it falls due between that drive and the op. So with
-  a heartbeat or a follow-up due within five seconds, the daemon names no
-  run, and that op gets the tick rule. The names live in memory. After a
+  daemon named, when it falls due between that drive and the op. The
+  engine marks each tick as unattended (`RunInfo.unattended`, engine 0.12),
+  so that tick still gets the tick rule. With a heartbeat or a follow-up
+  due within five seconds, the daemon does not guess a run. The first
+  attended run that asks the rule is the run of the op, so the op keeps
+  every tool (issue #370). The names live in memory. After a
   restart, an op that was in flight gets the tick rule too. A person then
   sends the message again. No error gives a tick more than its workspace.
 - **zerg turns it on.** The base config of each Sprite sets
@@ -81,7 +84,8 @@ the run id of an op: `<incarnation>:s<segment>`.
   (M5.19), `files = "private"` and `approve = "local"`, a tick can run
   code with no network and keep the result with `write_file`. Code with
   the network is `External`, and a tick never runs it.
-- The engine can make the run-id guess unneeded. autumn-harvest can put
-  `unattended` in `RunInfo`, so a policy reads it. Then `TickRuns` reads
-  that flag, and the daemon names no runs. Until littleguy adopts that
-  engine release, the guess stays.
+- The run names stay beside `RunInfo.unattended` of engine 0.12. The
+  flag tells a tick from an op. It does not tell the op of a person from
+  the op of a one-way camel route, which the engine runs attended (ADR
+  0054). The daemon names only the first, so the camel op keeps the tick
+  rule.

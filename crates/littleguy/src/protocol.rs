@@ -2585,6 +2585,9 @@ pub enum Response {
         applied: Vec<String>,
         /// The sections that changed and apply at the next start.
         restart: Vec<String>,
+        /// What to write for each retired key that the file still sets.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes: Vec<String>,
     },
     /// The past conversations, newest first.
     Conversations {

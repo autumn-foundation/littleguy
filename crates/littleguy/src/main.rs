@@ -2586,15 +2586,8 @@ async fn model_window(
     };
     // An old key still loads, so the agent starts (ADR
     // `one-permission-model`). Each note says what to write instead.
-    for note in &config.retired {
+    for note in config.retired_notes() {
         tracing::warn!("{note}");
-    }
-    if let Some(key) = config.model.window {
-        tracing::warn!(
-            window = key,
-            "[model] window is retired and lg ignores it. The window comes from the model. \
-             Remove the key"
-        );
     }
     #[cfg(feature = "openai")]
     let listed = if args.model == ModelChoice::OpenRouter {

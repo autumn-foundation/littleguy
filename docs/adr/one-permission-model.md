@@ -156,8 +156,9 @@ permissions.rs` proves:
   call that runs, contained code too.
 
 The tick rule asks the kernel for each call of an unattended run. Each
-refusal names its reason and where the owner changes it, such as "the
-owner has not turned on unattended coding for project app".
+refusal names its reason and the key that the owner changes, such as
+"the owner has not named this tool. The owner adds it to [permissions]
+tools". No refusal names a grant that the run may not have (issue #368).
 
 ## Consequences
 

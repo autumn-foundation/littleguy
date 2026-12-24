@@ -200,14 +200,35 @@ assistant, because the ok flag of `lg chat` is too lax:
   that met the cap stays out, because it can claim work that never ran. It
   is in the trajectory.
 - `2`: the task could not start: a bad config, a refused section, a
-  missing key, a database that another daemon holds.
+  missing key, a task over the cap of one message, a database that
+  another daemon holds.
 - `129`, `130` or `143`: a signal stopped the task.
 
 An answer that cannot be written to stdout, such as on a full disk, is
 `1`, never a panic.
 
+**A task fits in one message** (amended 2026-12-24, issue #578). The
+engine caps the payload of a signal at 256 KiB of JSON, and the SQLite
+runtime has no setting for it. `lg run` checks the task before it opens
+the database, so a longer one exits with status 2 and the advice to put
+the long part in a file. The daemon puts lines over the task, such as the
+time. So a task just under the cap can still fail at the send, with the
+same words and status 1.
+
+**The words fit the caller** (amended 2026-12-24, issue #578). An op out
+of tool rounds tells a person in a chat "Ask me to go on". `lg run` names
+`--max-steps` instead, because its fresh database is gone at the end. On
+a `--db` that stays, it adds that a new task there can go on.
+
+**A cut op on a kept `--db` ends with the next task.** The op is durable,
+so the next task there finishes it first, and pays its time and tokens.
+That is the promise of the engine, so it stays, and the README says it.
+
 The answer goes to stdout and the log to stderr. The last line of stderr
-names the stop, the tool rounds, the tokens and the time. The rounds and
+names the stop, the tool rounds, the tokens and the time. The stop is the
+one of the op of this task. A task whose op failed, waits or never ran has
+none, so the line says `failed`, `waiting`, `busy` or `duplicate`, never
+the stop of an earlier task on the same `--db`. The rounds and
 the tokens are the totals of the assistant, which are the totals of the
 task on a fresh database.
 

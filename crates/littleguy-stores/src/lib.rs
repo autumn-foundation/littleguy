@@ -51,6 +51,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 #[cfg(feature = "aletheia")]
 pub mod aletheia;
 pub mod approvals;
+#[cfg(feature = "backup-facts")]
+pub mod backup_facts;
 #[cfg(feature = "batch")]
 pub mod batches;
 #[cfg(feature = "camel")]
@@ -115,13 +117,14 @@ pub mod verdicts;
 pub mod waiting;
 #[cfg(feature = "followups")]
 pub mod wakes;
+mod whole_entry;
 
 pub use approvals::{ApprovalRecord, Notice, Verdict};
 #[cfg(feature = "self-debug")]
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 39;
+pub const SCHEMA_VERSION: i64 = 43;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -170,7 +173,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     signal    TEXT UNIQUE,
     requester TEXT,
     verdict   TEXT,
-    closed    INTEGER NOT NULL DEFAULT 0
+    closed    INTEGER NOT NULL DEFAULT 0,
+    goal      TEXT
 );
 CREATE TABLE IF NOT EXISTS kept_answers (
     approval INTEGER PRIMARY KEY,
@@ -260,7 +264,8 @@ CREATE TABLE IF NOT EXISTS skill_trials (
     rounds     INTEGER,
     tokens     INTEGER,
     ms         INTEGER NOT NULL,
-    started_ms INTEGER NOT NULL
+    started_ms INTEGER NOT NULL,
+    skill_load TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trial_usage (
     trial           INTEGER NOT NULL,
@@ -283,10 +288,12 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     validated_text  TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_records (
-    name    TEXT PRIMARY KEY,
-    record  TEXT NOT NULL,
-    trace   TEXT NOT NULL,
-    kept_ms INTEGER NOT NULL
+    name        TEXT PRIMARY KEY,
+    record      TEXT NOT NULL,
+    trace       TEXT NOT NULL,
+    kept_ms     INTEGER NOT NULL,
+    description TEXT,
+    body        TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_vets (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -590,7 +597,8 @@ CREATE TABLE IF NOT EXISTS wakes (
     about      TEXT NOT NULL,
     status     TEXT NOT NULL DEFAULT 'pending',
     created_ms INTEGER NOT NULL,
-    key        TEXT UNIQUE
+    key        TEXT UNIQUE,
+    cancelled_by TEXT
 );
 CREATE TABLE IF NOT EXISTS wake_chain (
     id        INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1248,13 +1256,35 @@ impl SqliteStores {
         })
     }
 
-    /// Applies one memory edit once for its key.
+    /// Removes the entry of `block` that is equal to `text`, once for
+    /// `key`. A longer entry that contains `text` stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when no entry is equal to `text`, or an error when
+    /// the store cannot write.
+    pub fn remove_whole(
+        &self,
+        scope: &MemoryScope,
+        block: &str,
+        text: &str,
+        key: &EditKey,
+    ) -> Result<MemoryBlock, AgentError> {
+        let op = MemoryOp::Remove {
+            block: block.to_owned(),
+            old: text.to_owned(),
+        };
+        self.apply_now(scope, &op, key, &BTreeSet::new(), whole_entry::remove)
+    }
+
+    /// Applies one memory edit by `rule`, once for its key.
     fn apply_now(
         &self,
         scope: &MemoryScope,
         op: &MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
+        rule: whole_entry::Rule,
     ) -> Result<MemoryBlock, AgentError> {
         self.write(|tx| {
             let mut blocks = self.blocks(tx, scope)?;
@@ -1273,7 +1303,7 @@ impl SqliteStores {
                 Some(Some(message)) => Ok(Err(AgentError::refused(message))),
                 Some(None) => Ok(current(&blocks, op)),
                 None => {
-                    let result = autumn_harvest_agent::memory::apply_to(&mut blocks, op, labels);
+                    let result = rule(&mut blocks, op, labels);
                     tx.execute(
                         "INSERT INTO memory_edits (scope, key, error) VALUES (?1, ?2, ?3)",
                         params![
@@ -1357,6 +1387,7 @@ impl MemoryStore for SqliteStores {
             &op,
             key,
             &BTreeSet::new(),
+            autumn_harvest_agent::memory::apply_to,
         )))
     }
 
@@ -1367,7 +1398,13 @@ impl MemoryStore for SqliteStores {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(std::future::ready(self.apply_now(scope, &op, key, labels)))
+        Box::pin(std::future::ready(self.apply_now(
+            scope,
+            &op,
+            key,
+            labels,
+            autumn_harvest_agent::memory::apply_to,
+        )))
     }
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {
@@ -1554,6 +1591,20 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
+    if found < 41 {
+        // Version 41 (issue 566): the record of an accepted draft describes
+        // the text of that draft. A derived record names no text, so it
+        // stays without one, and its skill is due again.
+        conn.execute(
+            "UPDATE skill_records SET (description, body) = \
+             (SELECT d.description, d.body FROM skill_drafts d \
+              WHERE d.name = skill_records.name AND d.status = 'accepted' \
+              AND d.record = skill_records.record AND d.trace = skill_records.trace \
+              ORDER BY d.id DESC LIMIT 1) \
+             WHERE body IS NULL /* scan: the upgrade reads the kept records once */",
+            [],
+        )?;
+    }
     #[cfg(feature = "plans")]
     plans::repair_goals(conn, sql_profile::now_ms())?;
     // A current file takes no write, so a start does not wait for a lock.
@@ -1648,12 +1699,25 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 35 (ADR `lessons-prove-their-gain`): the null hypothesis
     // and the `_meta` fields of each arm of a lesson run, as JSON.
     ("skill_eval_runs", "trial_meta", "TEXT"),
+    // Version 40 (ADR `a-trial-says-whether-it-loaded-the-skill`): whether
+    // a trial loaded the measured skill. An old trial makes no claim.
+    ("skill_trials", "skill_load", "TEXT"),
     // Version 37 (issue 331): the newer fact that a restore replaces, so
     // it gets an end of its own after a crash too.
     ("fact_ends", "displaced", "TEXT"),
     // Version 39 (ADR `the-owner-undoes-a-step`): the version before each
     // guarded write, so an undo of two writes of one note reaches both.
     ("note_priors", "before", "INTEGER"),
+    // Version 41 (issue 566): the text that a record describes. None says
+    // that a file from before this version does not know it.
+    ("skill_records", "description", "TEXT"),
+    ("skill_records", "body", "TEXT"),
+    // Version 42 (ADR `a-provider-call-says-why`): the goal of the run
+    // that waits, so its approved call still says it after a restart.
+    ("approvals", "goal", "TEXT"),
+    // Version 43 (ADR `a-booked-wake-takes-back-its-own-write`): the key of
+    // the call that cancelled a wake, so only its undo books it again.
+    ("wakes", "cancelled_by", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

@@ -2159,6 +2159,11 @@
             }
           ],
           "description": "A San Mateo elsewhere, such as zerg, that keeps the connections.\nEach call then goes there, and lg keeps no credential."
+        },
+        "require_purpose": {
+          "default": false,
+          "description": "Makes the grant that lg mints refuse a call that says no goal\nand no intent. lg says both on each tool call. Not allowed with\n`remote`, which mints its own grant. Off by default.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -2173,11 +2178,12 @@
           "description": "When a call waits for a person."
         },
         "backend": {
-          "description": "Where the code runs: `process`, `firecracker` or `host`.",
+          "description": "Where the code runs: `process`, `firecracker`, `host` or `seatbelt`.",
           "enum": [
             "process",
             "firecracker",
-            "host"
+            "host",
+            "seatbelt"
           ],
           "type": "string"
         },
@@ -2230,7 +2236,7 @@
           ]
         },
         "read_only": {
-          "description": "More absolute paths that the code reads with `files = \"private\"`.",
+          "description": "More absolute paths that the code reads with `files = \"private\"`\nor `backend = \"seatbelt\"`.",
           "items": {
             "type": "string"
           },
@@ -2248,7 +2254,7 @@
           "type": "array"
         },
         "work_dir": {
-          "description": "The absolute folder that the code of the `host` backend runs in.\nWhen unset, it is the current folder of `lg` at start.",
+          "description": "The absolute work folder for `host` or `seatbelt`. The host defaults\nto the current folder of `lg`. Seatbelt requires a folder.",
           "type": [
             "string",
             "null"

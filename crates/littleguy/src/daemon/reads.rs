@@ -48,6 +48,8 @@ pub struct View {
     pub(super) approvals: Option<Arc<SqliteStores>>,
     /// The database path of the owner, for the workspace beside it.
     pub(super) db: PathBuf,
+    /// The codecs of the workspace snapshots.
+    pub(super) workspace_codecs: autumn_harvest::payload_codec::PayloadCodecs,
     /// The runtime database, for the state of the assistant and its past
     /// conversations.
     /// The daemon keeps its connection and closes it.
@@ -273,6 +275,25 @@ impl View {
     fn diary(&self, _days: Option<u32>) -> std::future::Ready<Result<Response>> {
         std::future::ready(Ok(Response::Off {
             message: crate::features::missing("the diary", "diary"),
+        }))
+    }
+
+    /// A request of the prompt coach (ADR `the-coach-checks-its-quotes`).
+    /// It waits on the model. Beside the loop, it holds no chat back.
+    #[cfg(feature = "coach")]
+    async fn coach(&self, request: &Request) -> Result<Response> {
+        super::coach::answer(self.refine.as_deref(), request).await
+    }
+
+    /// The coach is off in a build without it.
+    #[cfg(not(feature = "coach"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with the coach reads the model of the view"
+    )]
+    fn coach(&self, _request: &Request) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Off {
+            message: crate::features::missing("the prompt coach", "coach"),
         }))
     }
 
@@ -526,14 +547,12 @@ impl View {
     /// request, and for a state that the snapshot cannot give.
     pub(super) async fn answer(&self, request: &Request) -> Option<Result<Response>> {
         Some(match request {
-            Request::History => {
-                let state = self.state()?;
-                state.map(|state| Response::History {
-                    turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
-                })
-            }
-            Request::Unread | Request::MarkSeen { .. } | Request::Thread => {
-                return self.news(request);
+            Request::History
+            | Request::EditorReplay { .. }
+            | Request::Unread
+            | Request::MarkSeen { .. }
+            | Request::Thread => {
+                return self.talk(request);
             }
             Request::Workspace => {
                 let state = self.state()?;
@@ -592,6 +611,7 @@ impl View {
             // A dry run waits on one model call per item. Beside the loop,
             // it holds no chat, approval or timer back.
             Request::VetKept { name } => self.vet_kept(name.as_deref()).await,
+            Request::CoachQuotes { .. } | Request::CoachTidy { .. } => self.coach(request).await,
             #[cfg(feature = "refine")]
             Request::Overlays | Request::OverlayShow { .. } => {
                 super::refine::read(self.refine.as_deref(), request.clone()).await
@@ -648,10 +668,24 @@ impl View {
         ))
     }
 
-    /// The unread count, a seen mark and the chat thread (ADR 0052, ADR
-    /// `news-outlives-the-window`).
-    fn news(&self, request: &Request) -> Option<Result<Response>> {
+    /// The conversation that goes on: its turns, the unread count, a seen
+    /// mark and the chat thread (ADR 0052, ADR `news-outlives-the-window`).
+    fn talk(&self, request: &Request) -> Option<Result<Response>> {
         Some(match request {
+            Request::History => {
+                let state = self.state()?;
+                state.map(|state| Response::History {
+                    turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
+                })
+            }
+            #[cfg(feature = "acp-load")]
+            Request::EditorReplay { conversation } => {
+                // Read the kept ops before the state. Then the window is at
+                // least as new as each op.
+                let kept = super::replay::kept(&self.runtime, &self.assistant, *conversation);
+                let state = self.state()?;
+                state.and_then(|state| Ok(super::replay::answer(kept?, state.as_ref())))
+            }
             // The seen mark is page bookkeeping in one row that no run
             // owns, so the write needs no loop. Before the stores open, the
             // loop opens them.
@@ -785,7 +819,10 @@ impl View {
         &self,
         state: Option<AgentState>,
     ) -> Result<autumn_harvest_agent::Workspace> {
-        let store = crate::tools::workspace_store(crate::tools::workspace_for(&self.db));
+        let store = crate::workspace_blobs::reader(
+            crate::tools::workspace_for(&self.db),
+            self.workspace_codecs.clone(),
+        );
         let mount = WorkspaceMount {
             scope: WorkspaceMount::agent_scope(self.assistant.as_str()),
             head: state.and_then(|state| state.workspace),
@@ -956,7 +993,9 @@ async fn spend(
     Ok(Response::Spend {
         since_ms,
         models,
-        partial: super::runs::lost(since_ms, asked_ms, keep_days, first_ms),
+        partial: super::runs::lost(since_ms, asked_ms, keep_days, || {
+            anyhow::Ok(first_ms.is_some_and(|first| first <= since_ms))
+        })?,
     })
 }
 
@@ -1191,6 +1230,7 @@ mod tests {
             tokens: Some(100),
             ms: 50,
             started_ms: 40,
+            skill_load: None,
         };
         stores
             .record_skill_trial(run.id, &trial, &[used("a", 100), used("b", 300)])

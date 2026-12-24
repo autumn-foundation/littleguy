@@ -542,6 +542,18 @@ fn the_reads_of_a_load_read_the_same_in_the_bridge_and_the_daemon() {
         (Wire::History, Request::History),
         (Wire::Conversations, Request::Conversations),
         (
+            Wire::EditorReplay {
+                conversation: Some(9),
+            },
+            Request::EditorReplay {
+                conversation: Some(9),
+            },
+        ),
+        (
+            Wire::EditorReplay { conversation: None },
+            Request::EditorReplay { conversation: None },
+        ),
+        (
             Wire::EditorThread {
                 session: String::from("s"),
             },
@@ -570,6 +582,22 @@ fn the_reads_of_a_load_read_the_same_in_the_bridge_and_the_daemon() {
             text: String::from("t"),
         })
         .collect();
+    assert_eq!(
+        read(&Response::EditorReplay {
+            turns: vec![DaemonTurn {
+                from: Who::Person,
+                text: String::from("t"),
+            }],
+            older: 40,
+        }),
+        WireResponse::EditorReplay {
+            turns: vec![Turn {
+                from: Speaker::Person,
+                text: String::from("t"),
+            }],
+            older: 40,
+        }
+    );
     assert_eq!(
         read(&Response::History { turns }),
         WireResponse::History {

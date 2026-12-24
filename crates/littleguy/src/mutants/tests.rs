@@ -526,7 +526,7 @@ fn the_runner_starts_once() {
 }
 
 /// Whether this host has `cargo mutants`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn host_has_cargo_mutants() -> bool {
     std::process::Command::new("cargo")
         .args(["mutants", "--version"])
@@ -534,20 +534,20 @@ fn host_has_cargo_mutants() -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const CALC: &str = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n\
                     pub fn big(a: i32) -> bool {\n    a > 10\n}\n\n#[cfg(test)]\nmod tests;\n";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ADD_TEST: &str = "use super::*;\n\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5);\n}\n";
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const BIG_TEST: &str = "use super::*;\n\n#[test]\nfn adds() {\n    assert_eq!(add(2, 3), 5);\n}\n\n\
                         #[test]\nfn big_starts_past_ten() {\n    assert!(big(11));\n    \
                         assert!(!big(10));\n    assert!(!big(3));\n}\n";
 
 /// The verdict of the real tool on a branch whose tests are `tests`.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn real_run(tests: &str) -> littleguy_stores::mutant_runs::MutantRun {
     let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
     let gate = crate::projects::gate::Gate {
@@ -593,7 +593,7 @@ async fn real_run(tests: &str) -> littleguy_stores::mutant_runs::MutantRun {
 
 /// The real tool on a real branch: a test for `big` catches the mutants of
 /// `big` that the old tests miss, so the branch gains.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn cargo_mutants_finds_the_gain_of_a_real_test() {
     if !host_has_cargo_mutants() {
@@ -610,7 +610,7 @@ async fn cargo_mutants_finds_the_gain_of_a_real_test() {
 
 /// The real tool on a test that catches nothing new: no gain, and the
 /// mutants of `big` survive.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn cargo_mutants_finds_no_gain_in_a_test_that_adds_nothing() {
     if !host_has_cargo_mutants() {

@@ -61,6 +61,13 @@ run answer that.
   cell where `Enforce` would ask or deny, the pivot asks, the units and
   the unknown outcomes by cause. The Reversibility page on Manage shows
   the same. Neither changes anything.
+- **The waivers.** `shadow` waives the cells that `enforce` lowers: each
+  read-only tool, and each `Internal` tool that takes back its own write
+  (issues #555 and #556). The engine reads a waiver in both modes, so the
+  counts leave out a stop that `enforce` would not make. The counts of
+  an earlier release stay in the state and still hold those stops.
+- **Old counts.** Under `off`, the counts of earlier ops stay readable. A
+  line says that they are old and that no new call counts.
 
 ## Consequences
 

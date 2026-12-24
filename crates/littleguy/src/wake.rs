@@ -172,7 +172,7 @@ pub fn held_kind(held: &HeartbeatSetting) -> TickKind {
 
 /// The kind of the plan that `held` runs, or `None` when no plan of this
 /// build arms it.
-fn planned_kind(held: &HeartbeatSetting) -> Option<Kind> {
+pub fn planned_kind(held: &HeartbeatSetting) -> Option<Kind> {
     let HeartbeatSetting::Custom { heartbeat } = held else {
         return None;
     };
@@ -1439,12 +1439,15 @@ pub mod tests {
         // A new process reads the same kind from the setting that the
         // engine holds.
         assert_eq!(held_kind(arm.setting().unwrap()), TickKind::Brief);
+        assert_eq!(planned_kind(arm.setting().unwrap()), Some(Kind::Brief));
         // After the brief, the heartbeat is next.
         let arm = wake.arm(at("2026-11-02T07:30:05Z"), 1).unwrap();
         assert_eq!(base(&arm.key), "heartbeat:2026-11-02T08:30:05+00:00");
         assert_eq!(flag.get(), TickKind::Heartbeat);
         assert_eq!(held_kind(arm.setting().unwrap()), TickKind::Heartbeat);
+        assert_eq!(planned_kind(arm.setting().unwrap()), Some(Kind::Heartbeat));
         assert_eq!(held_kind(&HeartbeatSetting::Off), TickKind::Other);
+        assert_eq!(planned_kind(&HeartbeatSetting::Off), None);
     }
 
     #[cfg(feature = "heartbeat")]

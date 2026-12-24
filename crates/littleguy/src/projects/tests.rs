@@ -9,7 +9,7 @@ use littleguy_core::{Project, ProjectsConfig};
 use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use super::{MAX_LISTED_FILES, cut};
 use super::{MAX_NAME_CHARS, Projects, agent_of_token, is_topic, shown_name, tools};
 use crate::patches::scannable;

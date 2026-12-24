@@ -215,7 +215,7 @@ fn host_defaults() -> Vec<KeyValue> {
 fn choices() -> Vec<KeyValue> {
     vec![(
         &["sandbox", "backend"],
-        json!(["process", "firecracker", "host"]),
+        json!(["process", "firecracker", "host", "seatbelt"]),
     )]
 }
 

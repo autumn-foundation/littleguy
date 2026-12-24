@@ -96,6 +96,7 @@ mod local;
 mod masking;
 mod memory;
 mod memory_health;
+mod message_cap;
 #[cfg(feature = "skills")]
 mod metaskill;
 #[cfg(feature = "aletheia")]
@@ -122,6 +123,7 @@ mod projects;
 #[cfg(feature = "prompt-optimizer")]
 mod prompt_evals;
 mod protocol;
+mod purpose;
 #[cfg(feature = "aletheia")]
 mod recall;
 #[cfg(feature = "compaction")]
@@ -189,6 +191,8 @@ mod uncopied;
 mod undo_steps;
 mod unread;
 mod wake;
+#[cfg(feature = "followups")]
+mod wake_tool;
 #[cfg(feature = "research")]
 mod warm;
 #[cfg(feature = "acp")]
@@ -196,6 +200,7 @@ mod watched;
 mod web;
 mod window;
 mod window_cap;
+mod workspace_blobs;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -806,6 +811,15 @@ enum HeldCommand {
         /// The end id, from `lg memory ended`.
         id: i64,
     },
+    /// End an entry that is wrong. `lg memory ended` lists it, and `lg
+    /// memory restore` brings it back.
+    End {
+        /// The whole entry, as the block holds it.
+        text: String,
+        /// The label of its block.
+        #[arg(long, default_value = "memory")]
+        block: String,
+    },
     /// Record that two names are one thing, such as "Mark" and "the
     /// owner". A recall then follows both.
     Merge {
@@ -829,6 +843,9 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
         HeldCommand::Drop { id } => return ask(socket, &Request::MemoryDrop { id }).await,
         HeldCommand::Ended => return ask(socket, &Request::MemoryEnded).await,
         HeldCommand::Restore { id } => return ask(socket, &Request::MemoryRestore { id }).await,
+        HeldCommand::End { text, block } => {
+            return ask(socket, &Request::MemoryEnd { block, text }).await;
+        }
         HeldCommand::Merge { a, b } => return ask(socket, &Request::MemoryMerge { a, b }).await,
         HeldCommand::Unmerge { name } => {
             return ask(socket, &Request::MemoryUnmerge { name }).await;
@@ -2748,7 +2765,10 @@ async fn start_owner(
         socket,
     } = owner;
     // The house keys open first: each secret below reads through them.
-    let keys = Arc::new(house_keys::HouseKeys::load(&db, house_keys::process_env())?);
+    let keys = Arc::new(house_keys::HouseKeys::open(
+        &db,
+        &house_keys::process_env(),
+    )?);
     let secret = |var: &str| keys.get(var);
     let model = build_model(args, &db, secret)?;
     let links = links(
@@ -3045,7 +3065,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     // A job of the host backend runs as a process group of `lg`. The
     // daemon has stopped, so no job outlives it (ADR
     // `jobs-run-on-the-host`).
-    #[cfg(all(feature = "host-code", target_os = "linux"))]
+    #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
     sandbox::host::close();
     // The daemon has stopped, so the durable files ship the last writes.
     if let Ok(durable) = Arc::try_unwrap(durable) {

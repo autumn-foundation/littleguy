@@ -1651,6 +1651,10 @@ mod load {
         }
     }
 
+    fn replayed(turns: Vec<Turn>) -> Response {
+        Response::EditorReplay { turns, older: 0 }
+    }
+
     fn joined(joined: bool) -> Response {
         Response::EditorThread { joined }
     }
@@ -1741,13 +1745,11 @@ mod load {
                       editor_edit reach its files. The project tools act on other copies.]";
         let script = Script::default()
             .call(listing(Some(9)))
-            .call(Response::History {
-                turns: vec![
-                    turn(Speaker::Person, framed),
-                    turn(Speaker::Assistant, "Fixed."),
-                    turn(Speaker::Unprompted, "The build is green."),
-                ],
-            })
+            .call(replayed(vec![
+                turn(Speaker::Person, framed),
+                turn(Speaker::Assistant, "Fixed."),
+                turn(Speaker::Unprompted, "The build is green."),
+            ]))
             .call(listing(Some(9)))
             .stream(vec![Line::Response(reply("one"))])
             .stream(vec![Line::Response(reply("two"))]);
@@ -1838,9 +1840,7 @@ mod load {
             let script = Script::default()
                 .call(listing(Some(9)))
                 .call(joined(true))
-                .call(Response::History {
-                    turns: vec![turn(Speaker::Person, "b")],
-                })
+                .call(replayed(vec![turn(Speaker::Person, "b")]))
                 .call(listing(Some(9)))
                 .call(joined(true));
             let mut editor = start_on(Bridge::new(script.clone()).loading());
@@ -1862,7 +1862,7 @@ mod load {
         let script = Script::default()
             .call(listing(Some(9)))
             .call(joined(true))
-            .call(Response::History { turns: Vec::new() })
+            .call(replayed(Vec::new()))
             .call(listing(Some(10)))
             .call(joined(true));
         let mut editor = start_on(Bridge::new(script).loading());
@@ -1889,12 +1889,36 @@ mod load {
     }
 
     #[tokio::test]
-    async fn a_long_thread_shows_its_last_turns_and_says_where_the_rest_are() {
+    async fn a_long_thread_says_how_many_turns_stay_in_the_history() {
+        let script = Script::default()
+            .call(listing(Some(4)))
+            .call(Response::EditorReplay {
+                turns: vec![turn(Speaker::Assistant, "t40")],
+                older: 40,
+            })
+            .call(listing(Some(4)));
+        let mut editor = start_on(Bridge::new(script).loading());
+        initialized(&mut editor).await;
+        let (_, before) = load(&mut editor, "lg-conversation-4-x").await;
+        let shown = updates(&before);
+        assert_eq!(shown.len(), 2);
+        assert!(shown[0].1.contains("(40 older turns"), "{:?}", shown[0]);
+        assert_eq!(shown[1].1, "t40");
+    }
+
+    /// An `lg serve` from before the replay gives the turns of its window.
+    #[tokio::test]
+    async fn an_older_assistant_shows_the_last_turns_of_its_window() {
         let turns = (0..load_turns())
             .map(|n| turn(Speaker::Assistant, &format!("t{n}")))
             .collect();
         let script = Script::default()
             .call(listing(Some(4)))
+            .call(Response::Error {
+                message: String::from(
+                    "the request is not valid: unknown variant `editor_replay`, expected one of",
+                ),
+            })
             .call(Response::History { turns })
             .call(listing(Some(4)));
         let mut editor = start_on(Bridge::new(script).loading());
@@ -1917,9 +1941,7 @@ mod load {
     async fn a_new_conversation_during_the_load_ends_it() {
         let script = Script::default()
             .call(listing(Some(9)))
-            .call(Response::History {
-                turns: vec![turn(Speaker::Person, "the new one")],
-            })
+            .call(replayed(vec![turn(Speaker::Person, "the new one")]))
             .call(listing(Some(10)))
             .call(joined(false));
         let mut editor = start_on(Bridge::new(script.clone()).loading());
@@ -1931,7 +1953,9 @@ mod load {
             script.seen(),
             vec![
                 Request::Conversations,
-                Request::History,
+                Request::EditorReplay {
+                    conversation: Some(9),
+                },
                 Request::Conversations,
                 asks("lg-conversation-9-x"),
             ]
@@ -1944,9 +1968,7 @@ mod load {
     async fn a_thread_whose_first_turns_a_purge_took_reopens() {
         let script = Script::default()
             .call(purged(40))
-            .call(Response::History {
-                turns: vec![turn(Speaker::Assistant, "still here")],
-            })
+            .call(replayed(vec![turn(Speaker::Assistant, "still here")]))
             .call(purged(40));
         let mut editor = start_on(Bridge::new(script).loading());
         initialized(&mut editor).await;

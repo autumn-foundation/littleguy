@@ -85,6 +85,31 @@ pub const fn close(_path: &Path, _meta: &std::fs::Metadata) -> std::io::Result<(
     Ok(())
 }
 
+/// Syncs the names in `folder`, so a rename in it lasts.
+///
+/// # Errors
+///
+/// Returns an error when the folder does not open or sync.
+#[cfg(unix)]
+pub fn sync_folder(folder: &Path) -> std::io::Result<()> {
+    std::fs::File::open(folder)?.sync_all()
+}
+
+/// Windows opens no folder as a file. NTFS keeps its names in its own
+/// journal.
+///
+/// # Errors
+///
+/// None. The Unix side can fail.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Unix side can fail, and both share one signature"
+)]
+pub const fn sync_folder(_folder: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Asks this process to stop, as `SIGTERM` does: the pages and the daemon
 /// stop, and the durable files ship and close.
 #[cfg(unix)]

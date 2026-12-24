@@ -8,6 +8,10 @@ follows ADR `tools-behind-a-catalog`, ADR `a-frozen-prefix-for-the-cache`
 and ADR `the-memory-snapshot-follows-the-message`. It also changes when
 the meta tools of the tools catalog join the tools. Amended by ADR
 `catalogs-search-by-meaning`: `discover_skills` also ranks by meaning.
+Amended by ADR `a-skill-proves-its-gain`, 2026-12-24: the lens adds one more
+fixed text after the sentence, that the request wins over a skill. It adds
+it to a whole listing too, so the lens now wraps the model with `[skills]
+catalog` off, where it hides no skill.
 
 ## Context
 

@@ -95,7 +95,28 @@ mod files;
 #[path = "sweep/windows.rs"]
 mod files;
 
-pub use files::space;
+/// The space of the file system that holds `path`.
+///
+/// # Errors
+///
+/// Returns an error when the file system does not answer.
+pub fn space(path: &Path) -> std::io::Result<Space> {
+    files::capacity(path).map(|(space, _)| space)
+}
+
+// A missing temp directory must not hide a healthy primary reading.
+fn temp_disk(primary: &Path, temp: &Path) -> Option<super::TempDisk> {
+    if files::disk_of(primary)? == files::disk_of(temp)? {
+        return None;
+    }
+    let (space, free_inodes) = files::capacity(temp).ok()?;
+    Some(super::TempDisk {
+        path: temp.display().to_string(),
+        total_bytes: space.total,
+        free_bytes: space.free,
+        free_inodes,
+    })
+}
 
 /// What the loop knows between passes.
 #[derive(Debug, Default)]
@@ -156,12 +177,17 @@ impl Disk {
     /// Returns why the space cannot be read.
     pub fn health(&self) -> std::io::Result<DiskHealth> {
         let settings = self.settings();
-        let space = space(&settings.disk_path)?;
+        let (space, free_inodes) = files::capacity(&settings.disk_path)?;
+        let temp = temp_disk(&settings.disk_path, &std::env::temp_dir());
+        let observed_ms = Some(jiff::Timestamp::now().as_millisecond());
         let state = self.state();
         Ok(DiskHealth {
             path: settings.disk_path.display().to_string(),
             total_bytes: space.total,
             free_bytes: space.free,
+            observed_ms,
+            free_inodes,
+            temp,
             sampled_ms: state.sampled_ms,
             folders: state.folders.clone(),
             rules: settings.rules(),

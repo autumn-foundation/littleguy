@@ -260,6 +260,7 @@ impl Connections {
                 keys: ring,
                 owner: owner.to_owned(),
                 integrations: keys_of(config),
+                require_purpose: config.require_purpose,
             };
             let callers = callers::Callers::local(grant)
                 .await
@@ -1264,6 +1265,7 @@ proxy = { base_url = "https://eu.widgets.example.com" }
             }],
             app_links: BTreeMap::new(),
             catalog: None,
+            require_purpose: false,
         }
     }
 

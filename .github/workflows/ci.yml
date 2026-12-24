@@ -40,8 +40,9 @@ jobs:
     runs-on: ubuntu-latest
     env:
       LG_REQUIRE_PRIVATE_FILES: "1"
-    # With an empty cache, the build alone takes most of 20 minutes.
-    timeout-minutes: 40
+    # With no cache, the build alone takes about 17 minutes. A job that times
+    # out saves no cache, so a lower limit keeps each later run cold and red.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -116,6 +117,21 @@ jobs:
         run: cargo xtask runner allow-userns
       - name: Measure line coverage
         run: cargo xtask coverage --fail-under 85
+
+  brain:
+    name: Elder Brain
+    runs-on: ubuntu-latest
+    # The crate builds DuckDB, a large C++ library. With no cache that takes
+    # most of the time, so it runs apart from the tests of the workspace.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Clippy and tests of the warehouse
+        run: cargo xtask brain
 
   verus:
     name: Verus proofs

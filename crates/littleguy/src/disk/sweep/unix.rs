@@ -7,17 +7,19 @@ use std::path::Path;
 
 use super::Space;
 
-/// The space of the file system that holds `path`.
+/// The space of the file system that holds `path`, and its free inodes when
+/// it limits them.
 ///
 /// # Errors
 ///
 /// Returns the error of `statvfs`.
-pub fn space(path: &Path) -> std::io::Result<Space> {
+pub fn capacity(path: &Path) -> std::io::Result<(Space, Option<u64>)> {
     let stat = rustix::fs::statvfs(path)?;
-    Ok(Space {
+    let space = Space {
         total: stat.f_blocks.saturating_mul(stat.f_frsize),
         free: stat.f_bavail.saturating_mul(stat.f_frsize),
-    })
+    };
+    Ok((space, (stat.f_files > 0).then_some(stat.f_favail)))
 }
 
 /// The file system that holds `path`, or `None` when it cannot be read.

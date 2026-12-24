@@ -540,3 +540,17 @@ fn a_folder_on_another_disk_goes_only_as_stale() {
     assert_eq!(report.removed, Vec::<Removed>::new());
     assert!(target.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn temp_on_the_same_device_or_missing_is_omitted() {
+    let root = tempfile::tempdir().unwrap();
+    let alias = root.path().join("alias");
+    assert!(temp_disk(root.path(), &alias).is_none());
+    std::os::unix::fs::symlink(root.path(), &alias).unwrap();
+    assert!(temp_disk(root.path(), &alias).is_none());
+    let (bytes, inodes) = files::capacity(root.path()).unwrap();
+    let stat = rustix::fs::statvfs(root.path()).unwrap();
+    assert_eq!(bytes.total, stat.f_blocks.saturating_mul(stat.f_frsize));
+    assert_eq!(inodes.is_some(), stat.f_files > 0);
+}

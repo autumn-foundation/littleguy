@@ -1,0 +1,178 @@
+use std::path::Path;
+
+use autumn_harvest::aead_codec::{AeadCodec, DataKey};
+use autumn_harvest_agent::{Workspace, WorkspaceMount, WorkspaceRef};
+
+use super::*;
+
+const SCOPE: &str = "agent:mark";
+
+fn keyed(byte: u8) -> PayloadCodecs {
+    let codecs = PayloadCodecs::default();
+    let key = DataKey::from_bytes(&[byte; 32]).unwrap();
+    AeadCodec::new("w1", &key)
+        .unwrap()
+        .register_with(&codecs)
+        .unwrap();
+    codecs
+}
+
+fn tea() -> Workspace {
+    let mut workspace = Workspace::default();
+    workspace.write("notes/tea.md", "green tea").unwrap();
+    workspace
+}
+
+fn mount(head: &WorkspaceRef) -> WorkspaceMount {
+    WorkspaceMount {
+        scope: String::from(SCOPE),
+        head: Some(head.clone()),
+        generation: 0,
+    }
+}
+
+/// The one snapshot file under `root`.
+fn snapshot(root: &Path) -> PathBuf {
+    let files: Vec<PathBuf> = std::fs::read_dir(root)
+        .unwrap()
+        .flat_map(|scope| std::fs::read_dir(scope.unwrap().path()).unwrap())
+        .map(|file| file.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    files[0].clone()
+}
+
+/// Whether `file` is a codec envelope.
+fn enveloped(file: &Path) -> bool {
+    let value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    autumn_harvest::payload_codec::is_codec_envelope(&value)
+}
+
+async fn text(store: &WorkspaceStore, head: &WorkspaceRef) -> Result<String, AgentError> {
+    let workspace = store.load(&mount(head)).await?;
+    Ok(workspace.read_text("notes/tea.md").unwrap().to_owned())
+}
+
+#[tokio::test]
+async fn a_new_snapshot_is_encrypted_with_a_key_and_plain_without_one() {
+    for (codecs, sealed) in [(keyed(7), true), (PayloadCodecs::default(), false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path().to_path_buf(), codecs);
+        let head = store.save(SCOPE, 1, &tea()).await.unwrap();
+        assert_eq!(enveloped(&snapshot(dir.path())), sealed);
+        assert_eq!(text(&store, &head).await.unwrap(), "green tea");
+        assert_eq!(enveloped(&snapshot(dir.path())), sealed, "a read keeps it");
+    }
+}
+
+#[tokio::test]
+async fn a_plain_snapshot_loads_and_is_encrypted_after_one_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let head = store(root.clone(), PayloadCodecs::default())
+        .save(SCOPE, 1, &tea())
+        .await
+        .unwrap();
+    let file = snapshot(dir.path());
+
+    // A page of the owner reads it and changes no file.
+    let page = reader(root.clone(), keyed(7));
+    assert_eq!(text(&page, &head).await.unwrap(), "green tea");
+    assert!(!enveloped(&file));
+
+    let harness = store(root, keyed(7));
+    assert_eq!(text(&harness, &head).await.unwrap(), "green tea");
+    assert_eq!(snapshot(dir.path()), file, "the snapshot keeps its key");
+    assert!(enveloped(&file));
+    let sealed = std::fs::read(&file).unwrap();
+    assert_eq!(text(&harness, &head).await.unwrap(), "green tea");
+    assert_eq!(text(&page, &head).await.unwrap(), "green tea");
+    assert_eq!(std::fs::read(&file).unwrap(), sealed, "one upgrade only");
+}
+
+#[tokio::test]
+async fn a_changed_plain_snapshot_does_not_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let plain = store(root.clone(), PayloadCodecs::default());
+    let head = plain.save(SCOPE, 1, &tea()).await.unwrap();
+    let file = snapshot(dir.path());
+    std::fs::write(&file, "\"e30=\"").unwrap();
+    let error = text(&store(root.clone(), keyed(7)), &head)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("digest"), "{error}");
+    std::fs::write(&file, "\"half a stri").unwrap();
+    assert!(text(&store(root, keyed(7)), &head).await.is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"\"half a stri");
+}
+
+#[tokio::test]
+async fn another_key_does_not_open_a_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let head = store(root.clone(), keyed(7))
+        .save(SCOPE, 1, &tea())
+        .await
+        .unwrap();
+    assert!(text(&store(root, keyed(8)), &head).await.is_err());
+}
+
+/// A folder that refuses each write, such as one on a full disk.
+#[derive(Debug)]
+struct Full(DirWorkspaceBlobs);
+
+impl WorkspaceBlobs for Full {
+    fn put<'a>(
+        &'a self,
+        _scope: &'a str,
+        _digest: &'a str,
+        _bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async {
+            Err(AgentError::new(
+                autumn_harvest_agent::ErrorKind::Unavailable,
+                "the disk is full",
+            ))
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, AgentError>> {
+        self.0.get(scope, digest)
+    }
+
+    fn list<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<Vec<String>, AgentError>> {
+        self.0.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        self.0.delete(scope, digest)
+    }
+}
+
+#[tokio::test]
+async fn a_failed_upgrade_does_not_fail_the_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let head = store(root.clone(), PayloadCodecs::default())
+        .save(SCOPE, 1, &tea())
+        .await
+        .unwrap();
+    let codecs = keyed(7);
+    let blobs = Upgrade {
+        inner: Arc::new(Full(DirWorkspaceBlobs::new(root))),
+        codecs: codecs.clone(),
+        write_back: true,
+    };
+    let full = WorkspaceStore::new(Arc::new(blobs), codecs);
+    assert_eq!(text(&full, &head).await.unwrap(), "green tea");
+    assert!(!enveloped(&snapshot(dir.path())));
+}

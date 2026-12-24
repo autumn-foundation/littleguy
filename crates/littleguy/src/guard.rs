@@ -306,6 +306,8 @@ pub struct Guard {
     /// The work folder of the `host` backend. `run_code` then says that
     /// it runs there, and returns each stream whole.
     pub host: Option<std::path::PathBuf>,
+    /// Whether the native work folder uses the Seatbelt policy.
+    pub seatbelt: bool,
     /// The integration tools that are on, whose calls always wait.
     pub always: Always,
     /// The mark of a message from a colleague. While it holds, each call
@@ -371,6 +373,7 @@ impl Guard {
         let local = crate::sandbox::tool(
             crate::sandbox::share(self.sandbox.as_ref()),
             self.host.as_deref(),
+            self.seatbelt,
         );
         #[cfg(feature = "project-sprite")]
         if let Some(projects) = &self.projects {
@@ -562,6 +565,9 @@ pub struct ReadOnlyRuns {
     /// Where the policy notes who watches each run, for the provider calls
     /// (ADR `calls-through-a-grant`).
     watched: Arc<crate::ticks::Watched>,
+    /// Where the policy gives each run its goal, for the provider calls
+    /// (ADR `a-provider-call-says-why`).
+    goals: Arc<crate::purpose::Goals>,
 }
 
 impl ReadOnlyRuns {
@@ -575,13 +581,20 @@ impl ReadOnlyRuns {
             colleague: None,
             marking: None,
             watched: Arc::default(),
+            goals: Arc::default(),
         }
     }
 
-    /// Notes in `watched` whether a person watches the run of each call.
+    /// Notes in `watched` whether a person watches the run of each call, and
+    /// gives that run its goal in `goals`.
     #[must_use]
-    pub fn noting(mut self, watched: Arc<crate::ticks::Watched>) -> Self {
+    pub fn noting(
+        mut self,
+        watched: Arc<crate::ticks::Watched>,
+        goals: Arc<crate::purpose::Goals>,
+    ) -> Self {
         self.watched = watched;
+        self.goals = goals;
         self
     }
 
@@ -629,6 +642,7 @@ impl ToolPolicy for ReadOnlyRuns {
             let run = info.run_id.as_str();
             let held = self.runs.holds(run);
             self.watched.note(run, !info.unattended && !held);
+            self.goals.note(run, info.unattended);
             if let Some(colleague) = &self.colleague
                 && colleague.verdict(tool, false) == Verdict::Refuse
             {
@@ -914,7 +928,7 @@ mod tests {
         runs.hold("life:s2");
         let watched = Arc::new(crate::ticks::Watched::default());
         let policy = ReadOnlyRuns::new(Arc::new(autumn_harvest_agent::AllowAll), runs)
-            .noting(Arc::clone(&watched));
+            .noting(Arc::clone(&watched), Arc::default());
         let read = tool("read", ToolEffect::ReadOnly, &[]);
         for (run, unattended, is_watched) in [
             ("life:s0", false, true),

@@ -24,15 +24,18 @@
 //! so the compiler drops each path that runs code, and a `[sandbox]`
 //! section fails at start.
 //!
-//! The engine builds the process and Firecracker backends only on Linux,
-//! and the host backend runs only there too. On another system, a
-//! `[sandbox]` section fails at start and names the backend.
+//! The engine builds the process and Firecracker backends only on Linux.
+//! The host backend runs on Linux and macOS. On an unsupported system,
+//! a `[sandbox]` section fails at start and names the backend.
 
 use std::path::{Path, PathBuf};
 #[cfg(feature = "sandbox")]
 use std::sync::Arc;
 
-#[cfg(all(feature = "sandbox", target_os = "linux"))]
+#[cfg(any(
+    all(feature = "sandbox", target_os = "linux"),
+    all(feature = "host-code", target_os = "macos")
+))]
 use anyhow::Context;
 use anyhow::Result;
 #[cfg(feature = "sandbox")]
@@ -46,9 +49,9 @@ use autumn_harvest_agent::sandbox::SandboxTool;
 use littleguy_core::{FirecrackerConfig, SandboxFiles};
 use littleguy_core::{SandboxApprove, SandboxBackend, SandboxConfig};
 
-#[cfg(all(feature = "host-code", target_os = "linux"))]
+#[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
 pub mod host;
-#[cfg(all(feature = "host-code", target_os = "linux"))]
+#[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
 pub mod host_code;
 #[cfg(feature = "sandbox")]
 mod owner_env;
@@ -214,6 +217,7 @@ pub fn host_dir(config: Option<&SandboxConfig>) -> Option<PathBuf> {
         SandboxBackend::Host { work_dir } => {
             work_dir.clone().or_else(|| std::env::current_dir().ok())
         }
+        SandboxBackend::Seatbelt { work_dir } => Some(work_dir.clone()),
         SandboxBackend::Process | SandboxBackend::Firecracker(_) => None,
     }
 }
@@ -225,14 +229,20 @@ pub fn host_dir(config: Option<&SandboxConfig>) -> Option<PathBuf> {
 pub fn tool(
     runtime: Option<Runtime>,
     host: Option<&Path>,
+    seatbelt: bool,
 ) -> Option<Arc<dyn autumn_harvest_agent::Tool>> {
     let runtime = runtime?;
-    #[cfg(all(feature = "host-code", target_os = "linux"))]
+    #[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
     if let Some(dir) = host {
-        return Some(host_code::HostCode::new(runtime, dir).shared());
+        let code = if seatbelt {
+            host_code::HostCode::seatbelt(runtime, dir)
+        } else {
+            host_code::HostCode::new(runtime, dir)
+        };
+        return Some(code.shared());
     }
-    #[cfg(not(all(feature = "host-code", target_os = "linux")))]
-    let _ = host;
+    #[cfg(not(all(feature = "host-code", any(target_os = "linux", target_os = "macos"))))]
+    let _ = (host, seatbelt);
     Some(SandboxTool::new(runtime).shared())
 }
 
@@ -243,6 +253,7 @@ pub fn tool(
 pub const fn tool(
     runtime: Option<Runtime>,
     _host: Option<&Path>,
+    _seatbelt: bool,
 ) -> Option<std::sync::Arc<dyn autumn_harvest_agent::Tool>> {
     match runtime {
         Some(runtime) => match runtime {},
@@ -279,20 +290,60 @@ pub fn runtime(
 ) -> Result<Arc<SandboxRuntime>> {
     toolchains.warn_of_other_pins(config);
     let config = &toolchains.apply(config);
-    if config.approve == SandboxApprove::Dangerous {
+    if config.approve == SandboxApprove::Dangerous
+        && !matches!(config.backend, SandboxBackend::Seatbelt { .. })
+    {
         tracing::warn!(
             "approve = \"dangerous\": each run_code call runs at once, with no wait and no review, even after outside text such as a web page; use it only on a machine or container that is thrown away after the task"
         );
     }
-    let backend: Arc<dyn Backend> = match &config.backend {
-        SandboxBackend::Process => process(&config.files)?,
-        SandboxBackend::Firecracker(fc) => firecracker(fc)?,
-        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)), secrets)?,
-    };
-    runtime_on(backend, config)
+    runtime_on(backend(config, secrets)?, config)
 }
 
-#[cfg(all(feature = "host-code", target_os = "linux"))]
+#[cfg(feature = "sandbox")]
+fn backend(config: &SandboxConfig, secrets: &[String]) -> Result<Arc<dyn Backend>> {
+    match &config.backend {
+        SandboxBackend::Process => process(&config.files),
+        SandboxBackend::Firecracker(fc) => firecracker(fc),
+        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)), secrets),
+        SandboxBackend::Seatbelt { work_dir } => {
+            seatbelt_backend(work_dir, &config.files, config.network)
+        }
+    }
+}
+
+#[cfg(all(feature = "host-code", target_os = "macos"))]
+fn seatbelt_backend(dir: &Path, files: &SandboxFiles, network: bool) -> Result<Arc<dyn Backend>> {
+    let SandboxFiles::Private { read_only } = files else {
+        anyhow::bail!("the seatbelt backend needs a private file policy");
+    };
+    Ok(Arc::new(host::HostBackend::seatbelt(
+        dir, read_only, network,
+    )?))
+}
+
+#[cfg(all(feature = "host-code", not(target_os = "macos")))]
+fn seatbelt_backend(
+    _dir: &Path,
+    _files: &SandboxFiles,
+    _network: bool,
+) -> Result<Arc<dyn Backend>> {
+    anyhow::bail!("the seatbelt sandbox backend runs only on macOS")
+}
+
+#[cfg(all(feature = "sandbox", not(feature = "host-code")))]
+fn seatbelt_backend(
+    _dir: &Path,
+    _files: &SandboxFiles,
+    _network: bool,
+) -> Result<Arc<dyn Backend>> {
+    anyhow::bail!(crate::features::missing(
+        "backend = \"seatbelt\"",
+        "host-code"
+    ))
+}
+
+#[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
 /// The `host` backend in `dir`, the work folder. The code never gets the
 /// variables of `secrets`, which the config names for its secrets.
 fn host_backend(dir: Option<PathBuf>, secrets: &[String]) -> Result<Arc<dyn Backend>> {
@@ -317,10 +368,25 @@ fn host_backend(_dir: Option<PathBuf>, _secrets: &[String]) -> Result<Arc<dyn Ba
     anyhow::bail!(crate::features::missing("backend = \"host\"", "host-code"))
 }
 
-#[cfg(all(feature = "host-code", not(target_os = "linux")))]
-/// Refuses the `host` backend: it runs only on Linux.
+#[cfg(all(
+    feature = "host-code",
+    not(any(target_os = "linux", target_os = "macos"))
+))]
+/// Refuses the `host` backend on an unsupported system.
 fn host_backend(_dir: Option<PathBuf>, _secrets: &[String]) -> Result<Arc<dyn Backend>> {
-    anyhow::bail!(only_on_linux("host"))
+    anyhow::bail!(host_not_supported())
+}
+
+#[cfg(all(
+    feature = "host-code",
+    not(any(target_os = "linux", target_os = "macos"))
+))]
+/// The error for the host backend on this system.
+fn host_not_supported() -> String {
+    format!(
+        "the host sandbox backend runs only on Linux and macOS, and this lg runs on {}",
+        std::env::consts::OS
+    )
 }
 
 #[cfg(feature = "sandbox")]
@@ -362,7 +428,9 @@ fn limits_of(
 /// the network of `config`.
 fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     let policy = match config.backend {
-        SandboxBackend::Process | SandboxBackend::Host { .. } => SandboxPolicy::for_development(),
+        SandboxBackend::Process | SandboxBackend::Host { .. } | SandboxBackend::Seatbelt { .. } => {
+            SandboxPolicy::for_development()
+        }
         SandboxBackend::Firecracker(_) => SandboxPolicy::default(),
     };
     let network = if config.network {
@@ -373,7 +441,7 @@ fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     // The code of the host backend runs as `lg`, so it gets the `PATH` of
     // `lg`. A `PATH` too long for exec falls back to the engine one.
     let base = match config.backend {
-        SandboxBackend::Host { .. } => std::env::var("PATH")
+        SandboxBackend::Host { .. } | SandboxBackend::Seatbelt { .. } => std::env::var("PATH")
             .ok()
             .filter(|path| {
                 !path.is_empty()
@@ -393,7 +461,7 @@ fn policy_of(config: &SandboxConfig) -> SandboxPolicy {
     }
 }
 
-#[cfg(all(feature = "mutants", target_os = "linux"))]
+#[cfg(all(feature = "mutants", any(target_os = "linux", target_os = "macos")))]
 /// The runtime of one arm of a mutant run (ADR `a-test-proves-its-kills`):
 /// the `host` backend in `dir`, with the toolchains and the environment of
 /// `config`, and `timeout` as its wall clock. The code never gets the
@@ -419,8 +487,11 @@ pub fn arm_runtime(
     job_runtime_on(backend, config, &limits, 1)
 }
 
-#[cfg(all(feature = "mutants", not(target_os = "linux")))]
-/// Refuses an arm of a mutant run: the `host` backend runs only on Linux.
+#[cfg(all(
+    feature = "mutants",
+    not(any(target_os = "linux", target_os = "macos"))
+))]
+/// Refuses an arm of a mutant run on a system without the `host` backend.
 ///
 /// # Errors
 ///
@@ -431,7 +502,7 @@ pub fn arm_runtime(
     _dir: PathBuf,
     _timeout: std::time::Duration,
 ) -> Result<Arc<SandboxRuntime>> {
-    anyhow::bail!(only_on_linux("host"))
+    anyhow::bail!(host_not_supported())
 }
 
 #[cfg(feature = "jobs")]
@@ -468,12 +539,7 @@ pub fn job_runtime(
     toolchains: &ToolchainWatch,
 ) -> Result<Arc<SandboxRuntime>> {
     let config = &toolchains.apply(config);
-    let backend: Arc<dyn Backend> = match &config.backend {
-        SandboxBackend::Process => process(&config.files)?,
-        SandboxBackend::Firecracker(fc) => firecracker(fc)?,
-        SandboxBackend::Host { .. } => host_backend(host_dir(Some(config)), secrets)?,
-    };
-    job_runtime_on(backend, config, limits, running)
+    job_runtime_on(backend(config, secrets)?, config, limits, running)
 }
 
 #[cfg(feature = "jobs")]

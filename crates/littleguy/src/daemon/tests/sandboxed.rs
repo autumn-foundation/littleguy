@@ -2281,9 +2281,74 @@ async fn with_approve_dangerous_code_with_the_network_never_waits() {
     assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
 }
 
+#[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_host_backend_runs_native_commands_until_outside_text_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let config = Config::parse(&format!(
+        "owner = \"mark\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\n\
+         approve = \"untrusted\"\nwork_dir = {:?}",
+        work.path()
+    ))
+    .unwrap();
+    let runtime = crate::sandbox::runtime(
+        config.sandbox.as_ref().unwrap(),
+        &[],
+        &crate::sandbox::ToolchainWatch::default(),
+    )
+    .unwrap();
+    let extras = Extras {
+        sandbox: Some(runtime),
+        mcp: vec![Arc::new(Page::outside("page"))],
+        ..Extras::default()
+    };
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        extras,
+    )
+    .unwrap();
+    let ran = daemon
+        .handle_request(UID, request("host-1", "run uname -s"))
+        .await;
+    let system = if cfg!(target_os = "macos") {
+        "Darwin"
+    } else {
+        "Linux"
+    };
+    assert_eq!(reply_text(&ran), format!("ran: {system}"));
+    let page = daemon
+        .handle_request(UID, request("host-2", "use page"))
+        .await;
+    assert!(
+        matches!(page, Response::Reply { .. }),
+        "the page call gives a reply"
+    );
+    let waiting = daemon
+        .handle_request(UID, request("host-3", "run touch approved.txt"))
+        .await;
+    let Response::Waiting { approval, .. } = waiting else {
+        panic!("the command did not wait for approval");
+    };
+    let output = work.path().join("approved.txt");
+    assert!(!output.exists());
+    let approved = daemon
+        .handle_request(UID, Request::Approve { id: approval })
+        .await;
+    assert!(
+        matches!(approved, Response::Reply { .. }),
+        "the approved command gives a reply"
+    );
+    assert!(output.is_file());
+}
+
 /// `backend = "host"`: `run_code` runs in the work folder, its files stay,
 /// and with `approve = "dangerous"` nothing waits after outside text.
-#[cfg(all(feature = "host-code", target_os = "linux"))]
+#[cfg(all(feature = "host-code", any(target_os = "linux", target_os = "macos")))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_host_backend_runs_code_in_its_work_dir_after_outside_text() {
     let dir = tempfile::tempdir().unwrap();
@@ -2793,5 +2858,132 @@ async fn a_reload_in_a_wait_names_what_the_waiting_message_does_not_see() {
     assert_eq!(
         daemon.handle_request(UID, Request::Reload).await,
         answer(&["system"], None)
+    );
+}
+
+/// A [`MemoryModel`] whose provider refuses each call after a tool result,
+/// so an op fails once its approved call ran.
+#[derive(Debug, Default)]
+struct RefusesResults(MemoryModel);
+
+impl AgentModel for RefusesResults {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+    > {
+        let refused = littleguy_core::op_plan::before_tail(&request.messages)
+            .last()
+            .is_some_and(|message| message.role == autumn_harvest_agent::ChatRole::Tool);
+        if refused {
+            return Box::pin(async {
+                Err(autumn_harvest_agent::AgentError::new(
+                    autumn_harvest_agent::ErrorKind::Provider,
+                    "HTTP 400: refused",
+                ))
+            });
+        }
+        self.0.chat(request)
+    }
+}
+
+/// A daemon on [`RefusesResults`] with a sandbox.
+fn open_refusing(db: &Path, config: &Config, backend: &Arc<CountingBackend>) -> Daemon {
+    let runtime = crate::sandbox::runtime_on(
+        Arc::clone(backend) as Arc<dyn SandboxBackend>,
+        config.sandbox.as_ref().unwrap(),
+    )
+    .unwrap();
+    let extras = Extras {
+        sandbox: Some(runtime),
+        ..Extras::default()
+    };
+    Daemon::open_with(
+        db,
+        config,
+        Arc::new(RefusesResults::default()),
+        UID,
+        !config.discord.allowed.is_empty(),
+        extras,
+    )
+    .unwrap()
+}
+
+/// Issue #576: a failed op keeps the answer of the op before it in the
+/// state. `lg approve` says why the op failed, also after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_that_fails_after_its_approval_gives_no_earlier_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let backend = Arc::new(CountingBackend::default());
+    let config = sandbox_config(None, 3600);
+    let mut daemon = open_refusing(&db, &config, &backend);
+    let first = daemon.handle_request(UID, request("a-1", "hello")).await;
+    assert_eq!(reply_text(&first), "ok: hello");
+    for (id, restart) in [(1, false), (2, true)] {
+        let waiting = daemon
+            .handle_request(UID, request(&format!("b-{id}"), "run echo hi"))
+            .await;
+        assert!(matches!(waiting, Response::Waiting { approval, .. } if approval == id));
+        if restart {
+            drop(daemon);
+            daemon = open_refusing(&db, &config, &backend);
+        }
+        let answer = daemon.handle_request(UID, Request::Approve { id }).await;
+        let Response::NoAnswer { reason } = answer else {
+            panic!("the failed op of request {id} gave an answer");
+        };
+        // The message names no response: a response can carry secrets.
+        assert!(
+            reason.contains("HTTP 400: refused"),
+            "request {id} names another reason"
+        );
+    }
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
+}
+
+/// Issue #576: a chat requester does not get the answer of an earlier op
+/// either.
+#[cfg(feature = "discord")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_requester_of_a_failed_op_gets_no_earlier_answer() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(Some("42"), 3600);
+    config.discord.allowed = vec![discord_sender("42").unwrap(), discord_sender("43").unwrap()];
+    let mut daemon = open_refusing(&dir.path().join("lg.db"), &config, &backend);
+    daemon
+        .chats
+        .set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+    let message = |id: &str, text: &str| littleguy_channels::DmMessage {
+        id: String::from(id),
+        channel_id: String::from("dm43"),
+        author_id: String::from("43"),
+        content: String::from(text),
+    };
+    let first = daemon
+        .chat(Service::Discord, &message("7001", "hello"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.text, "ok: hello");
+    daemon
+        .chat(Service::Discord, &message("7002", "run echo hi"))
+        .await
+        .unwrap();
+    let approver = discord_sender("42").unwrap();
+    let (_, record) = daemon.press(&approver, "lg:approve:1");
+    daemon
+        .resume_after_press(&record.unwrap(), Service::Discord, "dm42")
+        .await;
+    let last = fake.sent().pop().unwrap();
+    assert_eq!(last.channel_id, "dm43");
+    assert!(
+        last.content.contains("Request #1 ended without an answer")
+            && last.content.contains("HTTP 400: refused"),
+        "the requester got another answer"
     );
 }

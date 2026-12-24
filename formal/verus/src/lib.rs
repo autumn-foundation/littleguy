@@ -19,6 +19,7 @@ pub mod branch_topic;
 pub mod brief_wait;
 pub mod byte_cut;
 pub mod call_answer;
+pub mod call_purpose;
 pub mod catalog;
 pub mod changes;
 pub mod code_text;
@@ -67,6 +68,7 @@ pub mod shelf;
 pub mod script_name;
 pub mod project_sprite;
 pub mod prompt_gate;
+pub mod provider_path;
 pub mod skill_chain;
 pub mod metaskill_gate;
 pub mod mutant_gate;
@@ -82,6 +84,7 @@ pub mod tick_target;
 pub mod undo_reach;
 pub mod unread;
 pub mod vet_verdict;
+pub mod wake_undo;
 pub mod window_start;
 
 verus! {

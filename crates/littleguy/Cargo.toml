@@ -79,7 +79,7 @@ fs4 = { version = "1.1", optional = true, default-features = false }
 win32job = "2.1"
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -149,10 +149,10 @@ jobs = ["sandbox", "dep:tokio-util", "dep:base64"]
 # `[sandbox] approve = "auto"`: a reviewer model decides each call that
 # waits, and asks the owner only when it is unsure (ADR 0037).
 auto-approve = ["sandbox"]
-# `[sandbox] backend = "host"`: `run_code` runs as a plain process of `lg`,
-# as its user, in a work folder that keeps its files, with the network and
-# no namespace. For a throwaway task container only (ADR
-# `code-runs-unasked-on-a-throwaway-box`). Needs `sandbox`.
+# `[sandbox] backend = "host"`: `run_code` runs on Linux and macOS as a plain
+# process of `lg`, as its user, in a work folder that keeps its files, with
+# the network and no namespace. On macOS, `backend = "seatbelt"` isolates
+# each command. Needs `sandbox`.
 host-code = ["sandbox", "tokio/process"]
 # Goals and ideas: the tools that file, research and propose them, the
 # Goals and Ideas tabs, and the heartbeat precheck that looks at them.
@@ -378,6 +378,11 @@ refine = []
 # overlay per cause and judge it on held-out cases (ADR
 # `a-prompt-edit-proves-itself`).
 prompt-optimizer = ["skills", "trajectory", "littleguy-stores/prompts"]
+# The two model requests of the prompt coach in zerg: which words of a text
+# cover an item, and an edit that fits an answer into the text. Code checks
+# both (ADR `the-coach-checks-its-quotes`). They use the model of `refine`
+# through the prompt optimizer. It adds no crate.
+coach = ["refine", "prompt-optimizer"]
 # `[[camel.route]]`: Apache Camel routes that feed the assistant. A route
 # with `reply` waits for the answer and returns it (ADR 0054). A route with
 # `tool` is a route that the assistant calls (ADR 0055).
@@ -395,7 +400,8 @@ camel = [
     "dep:tower",
 ]
 # `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in
-# house-keys.json, so the environment holds one secret (ADR 0040).
+# house-keys.json, so the environment holds one secret (ADR 0040). The ring
+# also encrypts the workspace (ADR `the-workspace-is-encrypted-at-rest`).
 sealed-keys = ["dep:san-mateo"]
 # `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On
 # `[durability]`, the connections live in the tenant database (ADR 0052).
@@ -450,6 +456,8 @@ proptest = { workspace = true }
 reqwest = { version = "0.12", default-features = false }
 rusqlite = { version = "0.43", features = ["bundled"] }
 littleguy-channels = { workspace = true, features = ["testing"] }
+# The real request of a daemon passes the prompt linter (ADR `lg-lint`).
+littleguy-lint = { workspace = true }
 littleguy-tools = { workspace = true, features = ["testing"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

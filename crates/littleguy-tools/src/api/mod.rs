@@ -24,6 +24,7 @@ use std::sync::Arc;
 use autumn_harvest_agent::flow::labels;
 use autumn_harvest_agent::{AgentError, BoxFuture, Tool, ToolContext, ToolEffect};
 use littleguy_core::grant_reach::Reach;
+use littleguy_core::provider_path;
 use serde_json::{Map, Value, json};
 
 use crate::{Reaches, clip, refuse, text_field};
@@ -235,6 +236,7 @@ fn path_of(input: &Value) -> Result<String, AgentError> {
         && !path.starts_with("//")
         && path.chars().count() <= MAX_PATH_CHARS
         && !path.contains("://")
+        && provider_path::stays(path)
         && !path
             .chars()
             .any(|c| c == '\\' || c == '#' || c.is_whitespace() || c.is_control());
@@ -242,8 +244,8 @@ fn path_of(input: &Value) -> Result<String, AgentError> {
         Ok(path.to_owned())
     } else {
         Err(refuse(format!(
-            "`{path}` is not a path: start it with one /, and use no scheme, host, \\, # \
-             or space. Put parameters in `query`"
+            "`{path}` is not a path: start it with one /, and use no scheme, host, \\, #, \
+             space or .. segment. Put parameters in `query`"
         )))
     }
 }
@@ -430,6 +432,15 @@ fn shared_schema() -> Map<String, Value> {
     properties.insert(
         String::from("headers"),
         json!({"type": "object", "description": "Extra headers, such as Accept."}),
+    );
+    // The caller reads it for the call log of the grant (ADR
+    // `a-provider-call-says-why`). It is no part of the request.
+    properties.insert(
+        String::from("intent"),
+        json!({
+            "type": "string",
+            "description": "What this call is for, in a few words. The owner reads it in the call log."
+        }),
     );
     properties
 }

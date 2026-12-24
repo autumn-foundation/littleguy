@@ -204,3 +204,112 @@ async fn only_the_owner_reads_the_counters() {
         Response::Error { message } if message == "only the owner of the daemon may do that"
     ));
 }
+
+/// The tally of a daemon in `mode` after the owner sent `messages`, where
+/// each op calls `name` once.
+#[cfg(feature = "notes")]
+async fn tally_after(
+    mode: ReversibilityMode,
+    name: &'static str,
+    arguments: serde_json::Value,
+    messages: u32,
+) -> littleguy_core::reversibility::Tally {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.tools.catalog = Some(false);
+    config.reversibility = Some(ReversibilityConfig { mode });
+    let model = OneCall::new(name, arguments);
+    let mut daemon = Daemon::open(&dir.path().join("lg.db"), &config, model, UID, false).unwrap();
+    for number in 0..messages {
+        let answer = daemon
+            .handle_request(UID, request(&format!("r-{number}"), "go"))
+            .await;
+        assert_eq!(reply_text(&answer), "Done.", "{name} under {mode:?}");
+    }
+    let state = sqlite::state(&daemon.rt, daemon.assistant())
+        .await
+        .unwrap()
+        .unwrap();
+    littleguy_core::reversibility::Tally::of(&state.reversibility.unwrap())
+}
+
+/// `shadow` counts the stops that `enforce` makes: none for a tool that
+/// takes back its own write, and none for a read (issues #555 and #556).
+#[cfg(feature = "notes")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_note_write_and_a_read_count_no_stop_in_shadow_as_under_enforce() {
+    let write = serde_json::json!({"action": "write", "name": "todo", "text": "buy milk"});
+    let calls = [("note", write), ("read_note", serde_json::json!({}))];
+    for (name, arguments) in calls {
+        for mode in [ReversibilityMode::Shadow, ReversibilityMode::Enforce] {
+            let tally = Box::pin(tally_after(mode, name, arguments.clone(), 2)).await;
+            assert_eq!((tally.calls, tally.stopped), (2, 0), "{name} {mode:?}");
+            assert_eq!(tally.violations, 0, "{name} {mode:?}");
+        }
+    }
+}
+
+/// The engine keeps a note write as a point of no return in a shadow run,
+/// so a later call of the same op counts as an ask of the pivot rule.
+/// Under `enforce` it asks nothing. When this fails after an engine
+/// upgrade, drop the limit from ADR `a-note-takes-back-its-own-write`.
+#[cfg(feature = "notes")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_note_write_of_one_op_still_counts_a_pivot_ask_in_shadow() {
+    let mut pivots = Vec::new();
+    for mode in [ReversibilityMode::Shadow, ReversibilityMode::Enforce] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.tools.catalog = Some(false);
+        config.reversibility = Some(ReversibilityConfig { mode });
+        let model = undo::Scripted::new([
+            undo::write("n1", "tea"),
+            undo::write("n2", "coffee"),
+            undo::done(),
+        ]);
+        let mut daemon =
+            Daemon::open(&dir.path().join("lg.db"), &config, model, UID, false).unwrap();
+        daemon.handle_request(UID, request("r-1", "go")).await;
+        let state = sqlite::state(&daemon.rt, daemon.assistant())
+            .await
+            .unwrap()
+            .unwrap();
+        let tally = littleguy_core::reversibility::Tally::of(&state.reversibility.unwrap());
+        assert_eq!((tally.calls, tally.would_ask.len()), (2, 0), "{mode:?}");
+        pivots.push(tally.pivot_asks);
+    }
+    assert_eq!(pivots, [1, 0]);
+}
+
+/// A write that leaves a residue still asks when no person watches, and a
+/// file write has no undo. So neither gets a waiver.
+#[cfg(feature = "notes")]
+#[test]
+fn each_mode_waives_only_what_enforce_would_run() {
+    use crate::daemon::reversibility::waived_tools;
+
+    let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+    let mut tools = crate::notes::tools(&stores, None);
+    tools.push(Arc::new(
+        autumn_harvest_agent::FnTool::new(
+            "draft",
+            "Saves a draft.",
+            serde_json::json!({"type": "object"}),
+            |_input| async { Ok(serde_json::json!({})) },
+        )
+        .effect(autumn_harvest_agent::ToolEffect::Internal)
+        .reversibility(autumn_harvest_agent::reversibility::Reversibility::Clean),
+    ));
+    let mut config = config();
+    let mut waived = |mode| {
+        config.reversibility = Some(ReversibilityConfig { mode });
+        waived_tools(&config, &tools)
+    };
+    assert!(waived(ReversibilityMode::Off).is_empty());
+    let enforce = waived(ReversibilityMode::Enforce);
+    assert!(enforce.contains("read_note"));
+    assert!(!enforce.contains("note"), "enforce reads the lifted class");
+    let mut shadow = waived(ReversibilityMode::Shadow);
+    assert!(shadow.remove("note"));
+    assert_eq!(shadow, enforce, "a claim with no undo gets no waiver");
+}

@@ -14,6 +14,7 @@ use std::sync::Arc;
 
 use autumn_harvest_agent::{AgentError, AuthorizationRequest, ErrorKind};
 use littleguy_core::grant_reach::Reach;
+use littleguy_core::provider_path;
 use littleguy_stores::san_mateo::SanMateoStore;
 use san_mateo::caller::{GrantCaller, ProviderCaller, needs_connection};
 use san_mateo::service::{GrantCreated, GrantSpec, NarrowSpec};
@@ -80,6 +81,8 @@ pub struct LocalGrant {
     pub owner: String,
     /// The integrations of the config.
     pub integrations: Vec<String>,
+    /// Whether the grant refuses a call with no purpose.
+    pub require_purpose: bool,
 }
 
 impl LocalGrant {
@@ -120,7 +123,8 @@ impl LocalGrant {
     }
 
     /// Whether `row` is live, has the owner, and lists each integration of
-    /// the config and no other.
+    /// the config and no other. It must require a purpose when the config
+    /// says so.
     fn fits(&self, row: &GrantRow) -> bool {
         let mut has: Vec<&str> = row.integrations.iter().map(|i| i.key.as_str()).collect();
         let mut wants: Vec<&str> = self.integrations.iter().map(String::as_str).collect();
@@ -130,6 +134,7 @@ impl LocalGrant {
         row.revoked_at.is_none()
             && row.end_user_id == self.owner
             && has == wants
+            && row.require_purpose == self.require_purpose
             && row.integrations.iter().all(|i| i.write)
             && left > RENEW_BEFORE_MS
     }
@@ -144,7 +149,13 @@ impl LocalGrant {
                 self.san.revoke_grant(ENVIRONMENT, old.id).await?;
             }
         }
-        let made = create(&self.san, &self.owner, &self.integrations).await?;
+        let made = create(
+            &self.san,
+            &self.owner,
+            &self.integrations,
+            self.require_purpose,
+        )
+        .await?;
         let sealed = self
             .keys
             .seal(made.token.expose().as_bytes(), &token_aad())?;
@@ -155,14 +166,19 @@ impl LocalGrant {
 }
 
 /// A fresh grant of `san` for `owner` over `keys`, all with write.
-async fn create(san: &SanMateo, owner: &str, keys: &[String]) -> Result<GrantCreated, Error> {
+async fn create(
+    san: &SanMateo,
+    owner: &str,
+    keys: &[String],
+    require_purpose: bool,
+) -> Result<GrantCreated, Error> {
     let spec = GrantSpec {
         display_name: String::from(GRANT_NAME),
         end_user_id: owner.to_owned(),
         integrations: listed(keys, true),
         expires_in_ms: GRANT_LIFE_MS,
         max_uses: None,
-        require_purpose: false,
+        require_purpose,
     };
     san.create_grant(ENVIRONMENT, spec).await
 }
@@ -227,7 +243,7 @@ impl Callers {
     ///
     /// Returns an error when San Mateo refuses the grant.
     pub async fn in_memory(san: SanMateo, owner: &str, keys: Vec<String>) -> Result<Self, Error> {
-        let made = create(&san, owner, &keys).await?;
+        let made = create(&san, owner, &keys, false).await?;
         Ok(Self::remote(
             Arc::new(GrantCaller::new(san, made.token)),
             keys,
@@ -251,6 +267,7 @@ impl Callers {
             integrations: Some(listed(&self.keys, false)),
             expires_in_ms: Some(READ_LIFE_MS),
             max_uses: None,
+            // A child of a grant that requires a purpose requires one too.
             require_purpose: false,
         };
         let child = match held.full.narrow(spec()).await {
@@ -305,22 +322,29 @@ impl Callers {
 
     /// Sends `request` to `integration` through the grant for `reach`.
     /// `what` names the account in the text when none is connected, and
-    /// `place` names the provider when the call does not reach it.
+    /// `place` names the provider when the call does not reach it. The call
+    /// carries the purpose of the tool call that runs (ADR
+    /// `a-provider-call-says-why`).
     ///
     /// With no connection, the call asks for one (ADR
     /// `a-call-waits-for-a-connect`). An attended run then waits for the
     /// owner, and a run that cannot wait reads the reason. The request
     /// holds no link, because the request goes into the history.
     ///
+    /// The path goes after a base URL that names `integration`. So a path
+    /// that a URL parser reads as a path above that base is refused here, for
+    /// each caller, before a grant sees it.
+    ///
     /// # Errors
     ///
-    /// Returns `authorization_required` with no connection, and a tool
+    /// Returns a tool error for a path that leaves its integration,
+    /// `authorization_required` with no connection, and a tool
     /// error for each other refusal.
     pub async fn send(
         &self,
         reach: Reach,
         integration: &str,
-        request: ProxyRequest,
+        mut request: ProxyRequest,
         what: &str,
         place: &str,
     ) -> Result<ProxyResponse, AgentError> {
@@ -330,6 +354,16 @@ impl Callers {
                 format!("the call did not reach {place}: {error}"),
             )
         };
+        if !provider_path::stays(&request.endpoint) {
+            return Err(AgentError::new(
+                ErrorKind::Tool,
+                format!(
+                    "the call did not go to {place}: its path has a . or .. segment, a space or \
+                     a control character, so it could leave {place}"
+                ),
+            ));
+        }
+        request.purpose = crate::purpose::current();
         let mut caller = self.caller(reach).await.map_err(|e| failed(&e))?;
         let mut answer = caller.call(integration, request.clone()).await;
         if let Err(error) = &answer

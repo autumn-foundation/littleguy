@@ -170,6 +170,14 @@ pub enum Request {
         /// The session id of the thread.
         session: String,
     },
+    /// The last turns of the conversation that goes on, for a thread of an
+    /// editor that reopens. It also holds the turns that the window
+    /// dropped (issue #590). It changes nothing. Only the owner may.
+    EditorReplay {
+        /// The id of that conversation in the listing, if it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<i64>,
+    },
     /// A message for the assistant from a colleague: an agent that is not
     /// the owner, such as the agent that raised this one on zerg. The
     /// daemon frames the text with the name of the colleague. While it is
@@ -312,6 +320,25 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
     },
+    /// Which words of `text` cover each item of the prompt coach. One model
+    /// call quotes, and code checks each quote. Only the owner may (ADR
+    /// `the-coach-checks-its-quotes`).
+    CoachQuotes {
+        /// The charter or the skill, as it stands in the form.
+        text: String,
+        /// The items, at most eight.
+        items: Vec<CoachItem>,
+    },
+    /// Fit `answer` into `text`. The model writes one edit, and code checks
+    /// its limits. Nothing is saved. Only the owner may.
+    CoachTidy {
+        /// The text, without the answer.
+        text: String,
+        /// The question.
+        ask: String,
+        /// The answer of the owner.
+        answer: String,
+    },
     /// Start a run of the prompt optimizer. Only the owner may.
     PromptOptimize {
         /// The key of the request. A second request with the same key gets
@@ -429,6 +456,16 @@ pub enum Request {
     MemoryRestore {
         /// The end, from `memory_ended`.
         id: i64,
+    },
+    /// End the entry `text` of the block `block`, because the owner says that
+    /// it is wrong (ADR `the-elder-brain`). It is an exact match. The entry
+    /// joins the ended entries, so a restore brings it back. Only the owner
+    /// may.
+    MemoryEnd {
+        /// The label of the block.
+        block: String,
+        /// The whole entry, with its date and its episode list.
+        text: String,
     },
     /// Record that the names `a` and `b` of the memory are one thing: a
     /// merge of two entities (ADR `memory-is-an-entity-graph`). Only the
@@ -631,8 +668,9 @@ pub enum Request {
     /// skill of this agent (ADR `skills-consolidate-before-accept`). zerg
     /// sends the source texts, records and kept cases. `list_plans` lists
     /// the ask in `merges_due`, and the merged draft waits for the owner
-    /// like any merge. A retry with the same `key` keeps one ask. It
-    /// answers with the skills listing. Only the owner may.
+    /// like any merge. A retry with the same `key` keeps one ask, also
+    /// after the owner accepted its merge. It answers with the skills
+    /// listing. Only the owner may.
     ProposeMerge {
         /// The key of the call, such as the digest of the cluster in zerg.
         /// It has no control character.
@@ -1000,6 +1038,11 @@ pub struct TrialEntry {
     pub tokens: Option<u64>,
     /// How long it took, in milliseconds.
     pub ms: u64,
+    /// Whether it loaded the measured skill: `not_seen`, `requested` or
+    /// `succeeded`. Absent when nobody knows. No verdict reads it (ADR
+    /// `a-trial-says-whether-it-loaded-the-skill`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_load: Option<String>,
 }
 
 /// The trials of one eval case.
@@ -1009,6 +1052,34 @@ pub struct CaseTrials {
     pub with: Vec<TrialEntry>,
     /// The trials without it.
     pub without: Vec<TrialEntry>,
+}
+
+/// One item that the prompt coach looks for in a text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoachItem {
+    /// The name of the item, such as `sources`.
+    pub id: String,
+    /// The question that the item answers.
+    pub ask: String,
+}
+
+/// The words of a text that cover one item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoachQuote {
+    /// The item.
+    pub id: String,
+    /// The words. The text holds them, up to white space and the form of
+    /// quotation marks and dashes.
+    pub quote: String,
+}
+
+/// One edit that the coach offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoachEdit {
+    /// The passage, which the text holds exactly once.
+    pub replace: String,
+    /// The new words.
+    pub with: String,
 }
 
 /// One prompt case (ADR `a-prompt-edit-proves-itself`).
@@ -2705,6 +2776,21 @@ pub enum Response {
         /// The checks.
         checks: Vec<littleguy_core::skill_gate::Check>,
     },
+    /// The words that cover the items of the coach. An item that no words
+    /// cover is not in the list.
+    CoachQuotes {
+        /// The quotes, in the order of the items.
+        quotes: Vec<CoachQuote>,
+    },
+    /// The edit that fits an answer into the text, when one passed.
+    CoachTidy {
+        /// The edit, or `None` when no edit stayed inside the limits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edit: Option<CoachEdit>,
+        /// Why there is no edit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
     /// A prompt run waits. For a retry with a key, it names the first run.
     /// That run can be finished.
     PromptRunQueued {
@@ -2907,6 +2993,13 @@ pub enum Response {
         /// Whether the conversation that goes on holds a message of the
         /// thread.
         joined: bool,
+    },
+    /// The answer to an [`Request::EditorReplay`].
+    EditorReplay {
+        /// The last turns, oldest first.
+        turns: Vec<Turn>,
+        /// How many turns come before them.
+        older: usize,
     },
     /// The answer to an [`Request::EditorStop`].
     Stopped {
@@ -3593,6 +3686,7 @@ mod tests {
                 checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
                     "placed",
                 ))],
+                differs: None,
             }],
             with_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("w"))]),
             without_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("o"))]),
@@ -3675,6 +3769,10 @@ mod tests {
             Request::MemoryDrop { id: 6 },
             Request::MemoryEnded,
             Request::MemoryRestore { id: 7 },
+            Request::MemoryEnd {
+                block: String::from("memory"),
+                text: String::from("Mark lives in Rome"),
+            },
             Request::MemoryMerge {
                 a: String::from("Mark"),
                 b: String::from("the owner"),
@@ -3689,6 +3787,17 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Request::MemoryDrop { id: 6 }).unwrap(),
             serde_json::json!({"kind": "memory_drop", "id": 6})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::MemoryEnd {
+                block: String::from("memory"),
+                text: String::from("Mark lives in Rome"),
+            })
+            .unwrap(),
+            serde_json::json!({
+                "kind": "memory_end", "block": "memory", "text": "Mark lives in Rome"
+            }),
+            "zerg sends this from the Elder Brain page"
         );
         assert_eq!(
             serde_json::to_value(Request::MemoryUnmerge {
@@ -3816,6 +3925,62 @@ mod tests {
             serde_json::to_string(&Request::OpenMutantBranch { id: 6 }).unwrap(),
             r#"{"kind":"open_mutant_branch","id":6}"#
         );
+    }
+
+    /// zerg writes these names on its side.
+    #[test]
+    fn the_coach_requests_and_answers_keep_their_wire() {
+        let quotes = Request::CoachQuotes {
+            text: String::from("Be kind."),
+            items: vec![CoachItem {
+                id: String::from("reader"),
+                ask: String::from("Who reads it?"),
+            }],
+        };
+        let tidy = Request::CoachTidy {
+            text: String::from("Be kind."),
+            ask: String::from("Who reads it?"),
+            answer: String::from("me"),
+        };
+        for (request, wire) in [
+            (
+                quotes,
+                r#"{"kind":"coach_quotes","text":"Be kind.","items":[{"id":"reader","ask":"Who reads it?"}]}"#,
+            ),
+            (
+                tidy,
+                r#"{"kind":"coach_tidy","text":"Be kind.","ask":"Who reads it?","answer":"me"}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Request>(wire).unwrap(), request);
+        }
+        let found = Response::CoachQuotes {
+            quotes: vec![CoachQuote {
+                id: String::from("reader"),
+                quote: String::from("for me alone"),
+            }],
+        };
+        let edit = Response::CoachTidy {
+            edit: Some(CoachEdit {
+                replace: String::from("kind"),
+                with: String::from("kind to me"),
+            }),
+            why: None,
+        };
+        for (answer, wire) in [
+            (
+                found,
+                r#"{"kind":"coach_quotes","quotes":[{"id":"reader","quote":"for me alone"}]}"#,
+            ),
+            (
+                edit,
+                r#"{"kind":"coach_tidy","edit":{"replace":"kind","with":"kind to me"}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Response>(wire).unwrap(), answer);
+        }
     }
 
     #[test]

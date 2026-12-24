@@ -3,10 +3,11 @@
 //! remote mode calls a San Mateo of its own, through its real routes.
 
 use autumn_harvest_agent::{AgentError, RunId, Tool, ToolContext};
+use littleguy_core::grant_reach::Reach;
 use littleguy_core::permissions::PermissionsConfig;
 use littleguy_core::{IntegrationSettings, RemoteSanMateo, RemoteToken};
 use littleguy_tools::Reaches;
-use littleguy_tools::api::{ProviderApi, api_tools};
+use littleguy_tools::api::{ApiCall, ProviderApi, api_tools};
 use littleguy_tools::google::{GoogleApi, google_tools};
 use san_mateo::store::{GrantCallRow, GrantIntegration};
 use san_mateo::transport::{HttpRequest, HttpResponse, TransportError};
@@ -16,6 +17,7 @@ use tower::ServiceExt as _;
 
 use super::tests::{GOOGLE, KEY, file_holds, hooks, import_with, section, start, start_with};
 use super::*;
+use crate::purpose::{Goals, Purposed};
 use crate::ticks::{CallReach, Watched};
 
 /// The base URL of the remote.
@@ -37,6 +39,11 @@ pub struct Hosted {
 impl Hosted {
     /// A remote whose providers answer on `fake`, with a grant for `mark`.
     pub async fn new(fake: &MemoryTransport) -> Arc<Self> {
+        Self::with(fake, false).await
+    }
+
+    /// [`Self::new`] with a grant that requires a purpose or not.
+    async fn with(fake: &MemoryTransport, require_purpose: bool) -> Arc<Self> {
         let mut environment = EnvironmentConfig::new(ENVIRONMENT, "sk_zerg");
         environment.grant_connect_url = Some(format!("{REMOTE}/integrations/connect"));
         let san = SanMateo::builder()
@@ -64,7 +71,7 @@ impl Hosted {
                     integrations: list.to_vec(),
                     expires_in_ms: 3_600_000,
                     max_uses: None,
-                    require_purpose: false,
+                    require_purpose,
                 },
             )
             .await
@@ -94,7 +101,10 @@ impl Hosted {
     }
 
     async fn answer(&self, request: HttpRequest) -> HttpResponse {
-        let path = request.url.strip_prefix(REMOTE).unwrap();
+        // The real client parses the URL before it sends the request, so the
+        // remote sees the parsed path.
+        let url = reqwest::Url::parse(&request.url).unwrap();
+        let path = url.as_str().strip_prefix(REMOTE).unwrap();
         let mut builder = axum::http::Request::builder()
             .method(request.method.as_str())
             .uri(path);
@@ -167,15 +177,23 @@ struct Bench {
     san: SanMateo,
     fake: MemoryTransport,
     watched: Arc<Watched>,
+    goals: Arc<Goals>,
     _dir: tempfile::TempDir,
 }
 
 impl Bench {
     /// lg in the local mode and in the remote mode.
     async fn each() -> [Self; 2] {
+        Self::each_with(false).await
+    }
+
+    /// lg in each mode, on a grant that requires a purpose or not.
+    async fn each_with(require_purpose: bool) -> [Self; 2] {
+        let mut config = both(None);
+        config.require_purpose = require_purpose;
         let dir = tempfile::tempdir().unwrap();
         let fake = MemoryTransport::new();
-        let connections = start(&dir.path().join("lg.db"), &both(None), &fake)
+        let connections = start(&dir.path().join("lg.db"), &config, &fake)
             .await
             .unwrap();
         let local = Self {
@@ -184,16 +202,18 @@ impl Bench {
             connections,
             fake,
             watched: Arc::default(),
+            goals: Arc::default(),
             _dir: dir,
         };
         let fake = MemoryTransport::new();
-        let hosted = Hosted::new(&fake).await;
+        let hosted = Hosted::with(&fake, require_purpose).await;
         let remote = Self {
             mode: "remote",
             connections: hosted.connections().await,
             san: hosted.san.clone(),
             fake,
             watched: Arc::default(),
+            goals: Arc::default(),
             _dir: tempfile::tempdir().unwrap(),
         };
         for bench in [&local, &remote] {
@@ -225,6 +245,9 @@ impl Bench {
         let mut tools = api_tools(&api, &reaches, &integrations, None);
         tools.extend(google_tools(&google, &reaches, true, true));
         tools
+            .into_iter()
+            .map(|tool| Purposed::wrap(tool, &self.goals))
+            .collect()
     }
 
     async fn run(
@@ -546,6 +569,7 @@ async fn a_remote_call_goes_to_the_grant_proxy_with_the_grant_token() {
         connections,
         fake,
         watched,
+        goals: Arc::default(),
         _dir: tempfile::tempdir().unwrap(),
     };
     for (tool, input) in calls() {
@@ -587,6 +611,41 @@ async fn a_remote_call_goes_to_the_grant_proxy_with_the_grant_token() {
         remote_section()
     );
     assert!(!text.contains("smg_"), "a debug text holds the token");
+}
+
+/// The project tools and the patches call the proxy without the check of
+/// the API tools. So the callers check each path too, for each reach.
+#[tokio::test]
+async fn no_caller_sends_a_path_that_leaves_its_integration() {
+    for bench in Bench::each().await {
+        bench.connect().await;
+        let (api, _) = bench.connections.api(&[String::from("acme")]);
+        for reach in [Reach::Full, Reach::Read] {
+            for path in ["/../google/gmail/v1/users/me/messages", "/v1/%2e%2E/x"] {
+                let call = ApiCall {
+                    integration: String::from("acme"),
+                    method: String::from("GET"),
+                    path: String::from(path),
+                    params: Vec::new(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                };
+                let refused = api.send_with(call, reach).await.unwrap_err();
+                assert!(
+                    refused.to_string().contains(".. segment"),
+                    "{}: {refused}",
+                    bench.mode
+                );
+            }
+        }
+        assert_eq!(
+            bench.fake.requests().len(),
+            0,
+            "{}: a call went out",
+            bench.mode
+        );
+        bench.connections.stop().await;
+    }
 }
 
 /// The camel steps know no grant (san-mateo#129). Their calls still reach
@@ -704,4 +763,148 @@ async fn no_integration_needs_no_grant() {
         .unwrap_err();
     assert!(error.to_string().contains("no integration"), "{error}");
     connections.stop().await;
+}
+
+/// The goal and the intent of each call in the log of `grants`, the
+/// oldest first.
+async fn purposes_of(san: &SanMateo) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for grant in san.list_grants(ENVIRONMENT).await.unwrap() {
+        rows.extend(san.grant_calls(ENVIRONMENT, grant.id, 100).await.unwrap());
+    }
+    rows.sort_by_key(|row| (row.at, row.id));
+    rows.into_iter()
+        .map(|row| (row.goal.unwrap(), row.intent.unwrap()))
+        .collect()
+}
+
+/// The purposes in the call log where the connections live.
+pub async fn purposes(
+    connections: &Connections,
+    hosted: Option<&Arc<Hosted>>,
+) -> Vec<(String, String)> {
+    purposes_of(hosted.map_or(&connections.san, |hosted| &hosted.san)).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grant_logs_the_goal_and_the_intent_of_each_call() {
+    for bench in Bench::each().await {
+        bench.connect().await;
+        answers(&bench.fake);
+        bench
+            .goals
+            .expect(Some(String::from(WATCHED)), String::from("plan the tea"));
+        bench.goals.note(WATCHED, false);
+        let intents = [
+            "call api_get",
+            "call api_send",
+            "search mail",
+            "read mail",
+            "save a mail draft",
+            "send mail",
+            "read the calendar",
+            "add a calendar event",
+            "invite people to an event",
+        ];
+        for ((tool, input), intent) in calls().into_iter().zip(intents) {
+            let before = purposes_of(&bench.san).await.len();
+            bench.run(&[], WATCHED, tool, input).await.unwrap();
+            let logged = purposes_of(&bench.san).await;
+            assert!(logged.len() > before, "{tool}");
+            for purpose in &logged[before..] {
+                assert_eq!(
+                    *purpose,
+                    (String::from("plan the tea"), String::from(intent)),
+                    "{} {tool}",
+                    bench.mode
+                );
+            }
+        }
+        bench.connections.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_intent_of_the_model_is_logged_and_never_fails_a_call() {
+    for bench in Bench::each().await {
+        bench.connect().await;
+        answers(&bench.fake);
+        for (said, logged) in [
+            (json!("find the green tea"), "find the green tea"),
+            (json!(" find\nthe tea\u{7}"), "find the tea"),
+            (json!("  "), "call api_get"),
+            (json!(7), "call api_get"),
+        ] {
+            let input = json!({"integration": "acme", "path": "/v1/items", "intent": said});
+            bench.run(&[], WATCHED, "api_get", input).await.unwrap();
+            let all = purposes_of(&bench.san).await;
+            assert_eq!(all.last().unwrap().1, logged, "{}", bench.mode);
+        }
+        let long = "why ".repeat(100);
+        let input = json!({"integration": "acme", "path": "/v1/items", "intent": long});
+        bench.run(&[], WATCHED, "api_get", input).await.unwrap();
+        let (_, intent) = purposes_of(&bench.san).await.pop().unwrap();
+        assert!(intent.starts_with("why why") && intent.ends_with('…'));
+        // The intent is no part of the request.
+        for request in bench.fake.requests() {
+            assert!(!format!("{request:?}").contains("green tea"));
+        }
+        bench.connections.stop().await;
+    }
+}
+
+/// Each run of lg says a goal: a watched run, a tick, and a run that lg
+/// never saw. So a grant that requires a purpose refuses none of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grant_that_requires_a_purpose_takes_each_call() {
+    for bench in Bench::each_with(true).await {
+        bench.connect().await;
+        answers(&bench.fake);
+        for (tool, input) in calls() {
+            for run in [WATCHED, TICK] {
+                if run == TICK && WRITES.contains(&tool) {
+                    continue;
+                }
+                let answer = bench.run(&[], run, tool, input.clone()).await;
+                answer.unwrap_or_else(|e| panic!("{} {tool}: {e}", bench.mode));
+            }
+        }
+        // A call of the daemon itself, outside each tool call.
+        let (api, _) = bench.connections.api(&[String::from("acme")]);
+        let call = ApiCall {
+            integration: String::from("acme"),
+            method: String::from("GET"),
+            path: String::from("/v1/items"),
+            params: Vec::new(),
+            headers: Vec::new(),
+            body: Vec::new(),
+        };
+        assert_eq!(api.send(call).await.unwrap().status, 200);
+        let grants = bench.san.list_grants(ENVIRONMENT).await.unwrap();
+        assert_eq!(grants.len(), 2, "the grant and its child");
+        assert!(grants.iter().all(|grant| grant.require_purpose));
+        bench.connections.stop().await;
+    }
+}
+
+/// A change of the switch mints the local grant again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_switch_of_the_config_reaches_the_kept_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = MemoryTransport::new();
+    let mut config = both(None);
+    let mut minted = 0;
+    for (on, new) in [(false, 1), (true, 1), (true, 0), (false, 1)] {
+        config.require_purpose = on;
+        let connections = start(&dir.path().join("lg.db"), &config, &fake)
+            .await
+            .unwrap();
+        let grants = connections.san.list_grants(ENVIRONMENT).await.unwrap();
+        assert_eq!(grants.len(), minted + new);
+        minted = grants.len();
+        let live: Vec<_> = grants.iter().filter(|g| g.revoked_at.is_none()).collect();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].require_purpose, on);
+        connections.stop().await;
+    }
 }

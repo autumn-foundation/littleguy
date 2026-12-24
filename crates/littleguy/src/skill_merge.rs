@@ -292,6 +292,7 @@ pub fn plan(
     let mut sources: Vec<String> = ask.sources.clone();
     sources.sort();
     let (cases, case_sources) = cases_of(&kept_cases_of(&sources, context), own);
+    keeps_harm_case(own, &cases)?;
     let merge = MergeOf {
         cluster: cluster.digest.clone(),
         sources: sources
@@ -388,7 +389,7 @@ fn check_sections(ask: &MergeAsk, body: &str) -> Result<(), String> {
 }
 
 /// The eval cases of a merge: the kept cases of `sources`, one of each in
-/// turn, then `own`, up to [`MAX_MERGE_CASES`]. The first case of each
+/// turn, then `own` with its do-no-harm cases first, up to [`MAX_MERGE_CASES`]. The first case of each
 /// source comes before any case of the assistant, so no measured source
 /// goes unchecked. Later cases leave room for the assistant's own, and
 /// each source gets a fair share when they do not all fit.
@@ -409,11 +410,32 @@ fn cases_of(kept: &[&[EvalCase]], own: &[EvalCase]) -> (Vec<EvalCase>, Vec<Optio
             }
         }
     }
-    for case in own.iter().take(MAX_MERGE_CASES.saturating_sub(cases.len())) {
+    // The do-no-harm cases come first, so they are the last to be cut.
+    let (harm, rest): (Vec<_>, Vec<_>) = own.iter().partition(|case| case.differs.is_some());
+    for case in harm
+        .into_iter()
+        .chain(rest)
+        .take(MAX_MERGE_CASES.saturating_sub(cases.len()))
+    {
         cases.push(case.clone());
         case_sources.push(None);
     }
     (cases, case_sources)
+}
+
+/// Refuses a merge whose sources fill the case cap, when that cuts each
+/// do-no-harm case of `own` and no source brings one. The merge would then
+/// gain with no test for harm (ADR `a-skill-proves-its-gain`).
+fn keeps_harm_case(own: &[EvalCase], cases: &[EvalCase]) -> Result<(), String> {
+    let has = |cases: &[EvalCase]| cases.iter().any(|case| case.differs.is_some());
+    if has(own) && !has(cases) {
+        return Err(format!(
+            "a merge measures at most {MAX_MERGE_CASES} cases, and the kept cases of its \
+             sources leave no room for your do-no-harm case. Ask the owner to retire a \
+             source first"
+        ));
+    }
+    Ok(())
 }
 
 /// The first source whose case fell, if any: a `with` trial on one of its
@@ -476,12 +498,8 @@ pub fn changed_since(stores: &SqliteStores, dir: &Path, merge: &MergeOf) -> Resu
     if merge.outside.is_some() {
         return outside::changed_here(dir, merge);
     }
-    let present: Vec<String> = crate::skills::load(dir)?
-        .skills
-        .into_iter()
-        .map(|skill| skill.name)
-        .collect();
-    let rivals = crate::skill_consolidate::rivals(stores, &present)?;
+    let kept = crate::skills::load(dir)?.skills;
+    let rivals = crate::skill_consolidate::rivals(stores, &kept)?;
     if !stands(&rivals, merge) {
         return Ok(Some(String::from(
             "a skill that this merge absorbs changed or is gone since the merge was \
@@ -620,7 +638,7 @@ pub fn waiting(stores: &SqliteStores) -> Result<Vec<(SkillDraft, MergeOf)>, Agen
         .collect())
 }
 
-/// The consolidation of the kept skills `kept` (name and category), marked
+/// The consolidation of the kept skills `kept`, marked
 /// with each merge state, and each waiting merge with its evidence.
 ///
 /// # Errors
@@ -628,12 +646,15 @@ pub fn waiting(stores: &SqliteStores) -> Result<Vec<(SkillDraft, MergeOf)>, Agen
 /// Returns an error when the store fails.
 pub fn standing(
     stores: &SqliteStores,
-    kept: &[(String, Option<String>)],
+    kept: &[crate::skills::Skill],
     config: SkillConsolidateConfig,
 ) -> Result<SkillConsolidation, AgentError> {
-    let present: Vec<String> = kept.iter().map(|(name, _)| name.clone()).collect();
-    let rivals = crate::skill_consolidate::rivals(stores, &present)?;
-    let mut consolidation = crate::skill_consolidate::consolidation(&rivals, kept, config);
+    let rivals = crate::skill_consolidate::rivals(stores, kept)?;
+    let categories: Vec<(String, Option<String>)> = kept
+        .iter()
+        .map(|skill| (skill.name.clone(), skill.category.clone()))
+        .collect();
+    let mut consolidation = crate::skill_consolidate::consolidation(&rivals, &categories, config);
     let waiting = waiting(stores)?;
     let sources: Vec<Vec<String>> = waiting
         .iter()

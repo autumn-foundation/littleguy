@@ -1,0 +1,36 @@
+[package]
+name = "littleguy-lint"
+description = "lg-lint: a static linter for agent prompts, skills and tool schemas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The library knows nothing of littleguy, so another host, such as zerg,
+# can call it in process (ADR `lg-lint`).
+[dependencies]
+regex = "1"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+anyhow = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+
+[features]
+default = ["cli"]
+# The `lg-lint` binary: `check` reads prompt files and captured requests,
+# and `compare` finds what changes between two renders of one prompt (ADR
+# `lg-lint`). A host that calls the library needs none of it.
+cli = ["dep:anyhow", "dep:clap"]
+
+[[bin]]
+name = "lg-lint"
+path = "src/bin/lg-lint.rs"
+required-features = ["cli"]
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

@@ -7,17 +7,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::Space;
 
-/// The space of the volume that holds `path`.
+/// The space of the volume that holds `path`. Windows counts no inodes.
 ///
 /// # Errors
 ///
 /// Returns an error when the volume does not answer.
-pub fn space(path: &Path) -> std::io::Result<Space> {
+pub fn capacity(path: &Path) -> std::io::Result<(Space, Option<u64>)> {
     let stats = fs4::statvfs(path)?;
-    Ok(Space {
+    let space = Space {
         total: stats.total_space(),
         free: stats.available_space(),
-    })
+    };
+    Ok((space, None))
 }
 
 /// The volume that holds `path`, such as `C:`, or `None` when it cannot be

@@ -232,6 +232,7 @@ mod tests {
             tokens: Some(100),
             ms: 50,
             started_ms: now.as_millisecond() - HOUR,
+            skill_load: None,
         };
         let used = TrialUsage {
             model: String::from("m"),

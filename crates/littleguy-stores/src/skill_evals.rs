@@ -183,6 +183,44 @@ impl Arm {
     }
 }
 
+/// What the history of a trial says about the measured skill.
+///
+/// It is a diagnostic (ADR `a-trial-says-whether-it-loaded-the-skill`): no
+/// score and no verdict reads it. The skill is the version in the arm of
+/// the trial, which is the old one for the `without` arm of a revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadObservation {
+    /// The history that was read holds no call of `load_skill` for it. That
+    /// is no proof that the skill had no effect.
+    NotSeen,
+    /// A call asked for it, and no call shows a result that is certainly a
+    /// success.
+    Requested,
+    /// A call asked for it, and its own activity gave the text.
+    Succeeded,
+}
+
+impl LoadObservation {
+    /// The word of the store and of the protocol.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NotSeen => "not_seen",
+            Self::Requested => "requested",
+            Self::Succeeded => "succeeded",
+        }
+    }
+
+    /// The observation of `text`. A word that this build does not know
+    /// makes no claim.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::NotSeen, Self::Requested, Self::Succeeded]
+            .into_iter()
+            .find(|seen| seen.label() == text)
+    }
+}
+
 /// One trial of a run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trial {
@@ -202,6 +240,8 @@ pub struct Trial {
     pub ms: u64,
     /// When it started, in epoch milliseconds.
     pub started_ms: i64,
+    /// Whether it loaded the measured skill. `None` is unknown.
+    pub skill_load: Option<LoadObservation>,
 }
 
 pub use crate::off_ledger::TrialUsage;
@@ -326,11 +366,12 @@ pub(crate) fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
 
 /// The columns of a trial, in the order that [`trial_of`] reads them.
 pub(crate) const TRIAL_COLUMNS: &str =
-    "case_no, arm, score, status, rounds, tokens, ms, started_ms";
+    "case_no, arm, score, status, rounds, tokens, ms, started_ms, skill_load";
 
 /// Reads a trial from a row of [`TRIAL_COLUMNS`].
 pub(crate) fn trial_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trial> {
     let arm: String = row.get(1)?;
+    let load: Option<String> = row.get(8)?;
     let unsigned = |n: Option<i64>| n.map(|n| u64::try_from(n).unwrap_or(0));
     Ok(Trial {
         case_no: row.get(0)?,
@@ -341,6 +382,7 @@ pub(crate) fn trial_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<Trial> {
         tokens: unsigned(row.get(5)?),
         ms: unsigned(row.get(6)?).unwrap_or(0),
         started_ms: row.get(7)?,
+        skill_load: load.as_deref().and_then(LoadObservation::parse),
     })
 }
 
@@ -754,8 +796,9 @@ impl SqliteStores {
             };
             tx.execute(
                 "INSERT INTO skill_trials \
-                 (run, case_no, arm, score, status, rounds, tokens, ms, started_ms) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (run, case_no, arm, score, status, rounds, tokens, ms, started_ms, \
+                 skill_load) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     run,
                     trial.case_no,
@@ -766,6 +809,7 @@ impl SqliteStores {
                     trial.tokens.map(count),
                     count(trial.ms),
                     trial.started_ms,
+                    trial.skill_load.map(LoadObservation::label),
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1153,6 +1197,7 @@ mod tests {
             tokens: Some(100),
             ms: 50,
             started_ms,
+            skill_load: None,
         }
     }
 
@@ -1326,6 +1371,71 @@ mod tests {
             stores.eval_run(id).unwrap().unwrap().trial_meta.as_ref(),
             Some(&meta)
         );
+    }
+
+    /// ADR `a-trial-says-whether-it-loaded-the-skill`: each observation
+    /// comes back, and an unknown one makes no claim.
+    #[test]
+    fn a_trial_keeps_whether_it_loaded_the_skill() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        stores
+            .add_skill_draft("k", "deploy", "Ship.", "1. Build.", evals(), 10)
+            .unwrap();
+        let run = stores.next_eval_run().unwrap().unwrap();
+        assert!(stores.start_eval_run(run.id, 5, 200).unwrap());
+        let all = [
+            Some(LoadObservation::NotSeen),
+            Some(LoadObservation::Requested),
+            Some(LoadObservation::Succeeded),
+            None,
+        ];
+        for skill_load in all {
+            let trial = Trial {
+                skill_load,
+                ..trial(0, Arm::With, 500, 20)
+            };
+            assert!(stores.record_skill_trial(run.id, &trial, &[]).unwrap());
+        }
+        let read = |stores: &SqliteStores| -> Vec<Option<LoadObservation>> {
+            stores
+                .eval_run_trials(run.id)
+                .unwrap()
+                .iter()
+                .map(|trial| trial.skill_load)
+                .collect()
+        };
+        assert_eq!(read(&stores), all);
+        stores
+            .write(|tx| Ok(tx.execute("UPDATE skill_trials SET skill_load = 'later'", [])?))
+            .unwrap();
+        assert_eq!(read(&stores), [None; 4], "a word of a later build");
+    }
+
+    /// A file from before version 40 gains the column, and its trials
+    /// make no claim.
+    #[test]
+    fn a_trial_of_an_older_file_has_no_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE skill_trials (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, run INTEGER NOT NULL,
+                    case_no INTEGER NOT NULL, arm TEXT NOT NULL, score INTEGER NOT NULL,
+                    status INTEGER NOT NULL, rounds INTEGER, tokens INTEGER,
+                    ms INTEGER NOT NULL, started_ms INTEGER NOT NULL
+                );
+                INSERT INTO skill_trials (run, case_no, arm, score, status, ms, started_ms)
+                    VALUES (1, 0, 'with', 500, 0, 7, 9);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 39).unwrap();
+        }
+        let stores = SqliteStores::open(&path).unwrap();
+        let trials = stores.eval_run_trials(1).unwrap();
+        assert_eq!(trials.len(), 1);
+        assert_eq!((trials[0].score, trials[0].skill_load), (500, None));
     }
 
     /// ADR `a-metaskill-writes-the-skill`, step 4: one comparison is open

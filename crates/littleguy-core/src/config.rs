@@ -3284,13 +3284,17 @@ pub enum SandboxBackend {
     Process,
     /// A plain process of `lg`: its user, its network, and a work folder
     /// that keeps its files between calls. No namespace and no limit but
-    /// the wall clock. Nothing stands between the code and the machine, so
-    /// use it only on a throwaway box, such as a task container (ADR
-    /// `code-runs-unasked-on-a-throwaway-box`).
+    /// the wall clock. The backend does not isolate code from the machine
+    /// (ADR `code-runs-unasked-on-a-throwaway-box`).
     Host {
         /// The folder that the code runs in. `None` is the current folder
         /// of `lg` at start.
         work_dir: Option<PathBuf>,
+    },
+    /// A native macOS process confined to its project and scratch folder.
+    Seatbelt {
+        /// The persistent work folder.
+        work_dir: PathBuf,
     },
 }
 
@@ -3404,7 +3408,7 @@ impl SandboxConfig {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RawSandbox {
-    /// Where the code runs: `process`, `firecracker` or `host`.
+    /// Where the code runs: `process`, `firecracker`, `host` or `seatbelt`.
     backend: String,
     /// Whether the code may use the network of the backend.
     network: Option<bool>,
@@ -3416,10 +3420,11 @@ struct RawSandbox {
     /// What files the code of the `process` backend sees: `shared` (the
     /// default) or `private`.
     files: Option<String>,
-    /// More absolute paths that the code reads with `files = "private"`.
+    /// More absolute paths that the code reads with `files = "private"`
+    /// or `backend = "seatbelt"`.
     read_only: Option<Vec<PathBuf>>,
-    /// The absolute folder that the code of the `host` backend runs in.
-    /// When unset, it is the current folder of `lg` at start.
+    /// The absolute work folder for `host` or `seatbelt`. The host defaults
+    /// to the current folder of `lg`. Seatbelt requires a folder.
     work_dir: Option<PathBuf>,
     /// The limits of each `run_code` and `run_script` call.
     #[serde(default)]
@@ -3484,6 +3489,17 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
         ("host", None) => SandboxBackend::Host {
             work_dir: raw.work_dir.clone(),
         },
+        ("seatbelt", None) => {
+            let work_dir = raw.work_dir.clone().ok_or_else(|| {
+                ConfigError::Sandbox(String::from("the seatbelt backend needs work_dir"))
+            })?;
+            SandboxBackend::Seatbelt { work_dir }
+        }
+        ("seatbelt", Some(_)) => {
+            return Err(ConfigError::Sandbox(String::from(
+                "the seatbelt backend takes no [sandbox.firecracker] section",
+            )));
+        }
         ("host", Some(_)) => {
             return Err(ConfigError::Sandbox(String::from(
                 "the host backend takes no [sandbox.firecracker] section",
@@ -3491,7 +3507,7 @@ fn sandbox(raw: RawSandbox) -> Result<SandboxConfig, ConfigError> {
         }
         (other, _) => {
             return Err(ConfigError::Sandbox(format!(
-                "backend `{other}` is not one of firecracker, process, host"
+                "backend `{other}` is not one of firecracker, process, host, seatbelt"
             )));
         }
     };
@@ -3530,13 +3546,17 @@ fn host_keys(
     approve: SandboxApprove,
 ) -> Result<(), ConfigError> {
     let refuse = |text: &str| Err(ConfigError::Sandbox(text.to_owned()));
-    let SandboxBackend::Host { work_dir } = backend else {
-        if has_work_dir {
-            return refuse("work_dir is a key of the host backend");
+    let path = match backend {
+        SandboxBackend::Host { work_dir } => work_dir.as_deref(),
+        SandboxBackend::Seatbelt { work_dir } => Some(work_dir.as_path()),
+        SandboxBackend::Process | SandboxBackend::Firecracker(_) => {
+            if has_work_dir {
+                return refuse("work_dir is a key of the host or seatbelt backend");
+            }
+            return Ok(());
         }
-        return Ok(());
     };
-    if let Some(dir) = work_dir
+    if let Some(dir) = path
         && (!rooted(dir)
             || dir
                 .components()
@@ -3546,6 +3566,12 @@ fn host_keys(
             "work_dir `{}` is not absolute, or holds `..`",
             dir.display()
         )));
+    }
+    if let SandboxBackend::Seatbelt { work_dir } = backend {
+        if work_dir.parent().is_none() {
+            return refuse("the seatbelt work_dir must be a project folder, not the root");
+        }
+        return Ok(());
     }
     // Nothing on the host can take the network away, so the owner says
     // that the code has it.
@@ -3576,6 +3602,12 @@ fn sandbox_files(
     read_only: Option<Vec<PathBuf>>,
 ) -> Result<SandboxFiles, ConfigError> {
     let refuse = |text: &str| Err(ConfigError::Sandbox(text.to_owned()));
+    if matches!(backend, SandboxBackend::Seatbelt { .. }) {
+        if files.is_some() {
+            return refuse("the seatbelt backend takes read_only without files");
+        }
+        return sandbox_files(&SandboxBackend::Process, Some("private"), read_only);
+    }
     if !matches!(backend, SandboxBackend::Process) && (files.is_some() || read_only.is_some()) {
         return refuse("files and read_only are keys of the process backend");
     }
@@ -3660,12 +3692,15 @@ fn sandbox_and_scripts(
     // it, under the same approval as `run_code` (ADR
     // `jobs-run-on-the-host`).
     if scripts_raw.is_some()
-        && sandbox_section
-            .as_ref()
-            .is_some_and(|sandbox| matches!(sandbox.backend, SandboxBackend::Host { .. }))
+        && sandbox_section.as_ref().is_some_and(|sandbox| {
+            matches!(
+                sandbox.backend,
+                SandboxBackend::Host { .. } | SandboxBackend::Seatbelt { .. }
+            )
+        })
     {
         return Err(ConfigError::Scripts(String::from(
-            "the host backend runs no scripts: a tick would run code as the owner",
+            "the host and seatbelt backends run no scripts: a tick would run code as the owner",
         )));
     }
     let scripts_section = scripts_raw
@@ -5894,6 +5929,30 @@ mod tests {
     }
 
     #[test]
+    fn seatbelt_config_accepts_local_roots_and_an_explicit_network_policy() {
+        let parse = |settings: &str| {
+            Config::parse(&format!(
+                "owner = \"mark\"\n[sandbox]\nbackend = \"seatbelt\"\n{settings}"
+            ))
+        };
+        let paths = "work_dir = \"/work\"\nread_only = [\"/source\"]\n";
+        let config = parse(paths).unwrap().sandbox.unwrap();
+        assert!(!config.network);
+        assert!(matches!(config.files, SandboxFiles::Private { .. }));
+        assert!(
+            parse(&format!("{paths}network = true"))
+                .unwrap()
+                .sandbox
+                .unwrap()
+                .network
+        );
+        assert!(parse(&format!("{paths}files = \"shared\"")).is_err());
+        assert!(parse("work_dir = \"/\"").is_err());
+        assert!(parse("read_only = [\"/source\"]").is_err());
+        assert!(parse("work_dir = \"/work\"\nread_only = [\"/source/../private\"]").is_err());
+    }
+
+    #[test]
     fn the_host_backend_runs_in_its_work_dir_with_the_network() {
         let parse = |rest: &str| {
             Config::parse(&format!(
@@ -5946,7 +6005,7 @@ mod tests {
         );
         assert!(
             matches!(process, Err(ConfigError::Sandbox(why)) if why.contains("host")),
-            "work_dir is a key of the host backend"
+            "work_dir is a key of the host or seatbelt backend"
         );
     }
 

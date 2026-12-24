@@ -183,6 +183,7 @@ mod tests {
         EvalCase {
             task: String::from("Place a part."),
             checks,
+            differs: None,
         }
     }
 

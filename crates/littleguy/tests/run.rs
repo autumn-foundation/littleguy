@@ -124,6 +124,34 @@ fn a_dash_reads_the_task_from_stdin() -> TestResult {
     Ok(())
 }
 
+/// A task over the cap of one message fails the start, in words that name
+/// the size and the way out (issue #578).
+#[test]
+fn a_task_too_long_for_one_message_fails_the_start() -> TestResult {
+    let place = Place::new()?;
+    let mut child = place
+        .lg()
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("no stdin")?
+        .write_all("a".repeat(300_000).as_bytes())?;
+    let output = child.wait_with_output()?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let text = stderr(&output);
+    assert!(text.contains("too long"), "{text}");
+    assert!(text.contains("262144"), "{text}");
+    assert!(text.contains("file"), "{text}");
+    assert!(!text.contains("signal_payload"), "{text}");
+    assert_eq!(place.leftovers()?, Vec::<String>::new());
+    Ok(())
+}
+
 #[test]
 fn a_task_runs_with_no_home_and_no_user() -> TestResult {
     let place = Place::new()?;
@@ -326,7 +354,7 @@ mod on_a_provider {
         Code(Value),
         /// The text, and beside it a call of `run_code` with the arguments.
         #[cfg_attr(
-            not(target_os = "linux"),
+            windows,
             expect(dead_code, reason = "only the tests that run code use it")
         )]
         Said(&'static str, Value),
@@ -494,8 +522,8 @@ mod on_a_provider {
         command
     }
 
-    // The host backend runs only on Linux.
-    #[cfg(target_os = "linux")]
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_coding_task_runs_code_on_the_host_and_answers() -> TestResult {
         let place = Place::new()?;
@@ -535,13 +563,46 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// A task that used its rounds names the flag that gives more. Its
+    /// fresh database goes, so there is nothing to go on from. A `--db`
+    /// that stays can go on (issue #578).
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_task_out_of_rounds_names_the_flag_and_only_a_kept_db_goes_on() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Code(
+            json!({"runtime": "sh", "code": "echo hi"}),
+        )])?;
+        let config = place.config(&coding_config(&place.path("work")))?;
+        let task = || {
+            let mut command = on_provider(&place, &provider.base, &config);
+            command.args(["--max-steps", "1", "make the file"]);
+            command
+        };
+        let fresh = task().output()?;
+        assert_eq!(fresh.status.code(), Some(1), "{fresh:?}");
+        let text = stderr(&fresh);
+        assert!(text.contains("--max-steps"), "{text}");
+        assert!(!text.contains("go on"), "{text}");
+        assert!(!stdout(&fresh)?.contains("go on"), "{fresh:?}");
+
+        let kept = task().arg("--db").arg(place.path("kept.db")).output()?;
+        assert_eq!(kept.status.code(), Some(1), "{kept:?}");
+        let text = stderr(&kept);
+        assert!(text.contains("--max-steps"), "{text}");
+        assert!(text.contains("on the same --db to go on"), "{text}");
+        assert!(!text.contains("Ask me"), "{text}");
+        Ok(())
+    }
+
     /// An eval trial of a skill changes nothing (ADR
     /// `a-skill-proves-its-gain`): the model asks to run code, the call is
     /// denied, and the model reads the denial. A section that `lg run`
     /// does not start is dropped, not refused.
     #[test]
-    // The host backend runs only on Linux.
-    #[cfg(target_os = "linux")]
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     fn a_trial_only_reads_and_drops_the_sections_that_lg_run_does_not_start() -> TestResult {
         let place = Place::new()?;
         let provider = Provider::start(vec![
@@ -580,7 +641,7 @@ mod on_a_provider {
     /// The trajectory of the coding task holds the `run_code` call and its
     /// result, and its steps follow the ATIF rules that Harbor checks.
     #[cfg(feature = "trajectory")]
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn check_trajectory(path: &Path) -> TestResult {
         let trajectory: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
         assert_eq!(trajectory["session_id"], "task-1");
@@ -621,8 +682,8 @@ mod on_a_provider {
     /// task under its own session, so it writes none.
     #[cfg(feature = "trajectory")]
     #[test]
-    // The host backend runs only on Linux.
-    #[cfg(target_os = "linux")]
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     fn a_task_that_runs_no_op_writes_no_trajectory_of_an_earlier_task() -> TestResult {
         let place = Place::new()?;
         let provider = Provider::start(vec![
@@ -662,6 +723,101 @@ mod on_a_provider {
         );
         assert!(text.contains("no trajectory"), "{text}");
         assert_eq!(provider.requests()?.len(), 1, "the second task ran no op");
+        Ok(())
+    }
+
+    /// The last line of the log of `output`, which sums the op up.
+    fn summary(output: &Output) -> String {
+        let text = stderr(output);
+        text.lines()
+            .rfind(|line| line.starts_with("lg run: "))
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    /// `lg run` of `task` as the message `id`, on the shared `db`.
+    fn on_shared(
+        place: &Place,
+        provider: &Provider,
+        config: &Path,
+        id: &str,
+        task: &str,
+    ) -> Command {
+        let mut command = on_provider(place, &provider.base, config);
+        command
+            .arg("--db")
+            .arg(place.path("shared.db"))
+            .args(["--message-id", id, task]);
+        command
+    }
+
+    /// A failed op keeps the answer and the stop of the op before it in the
+    /// state of the assistant. The trajectory of the failed task holds
+    /// neither (issue #576).
+    #[cfg(feature = "trajectory")]
+    #[test]
+    fn a_failed_task_does_not_take_the_answer_of_an_earlier_task() -> TestResult {
+        let place = Place::new()?;
+        let config = place.config("owner = \"tester\"\n[memory]\nenabled = false\n")?;
+        let provider = Provider::start(vec![Canned::Text("First answer."), Canned::Status(400)])?;
+        let output = on_shared(&place, &provider, &config, "task-a", "first").output()?;
+        assert!(output.status.success(), "{output:?}");
+
+        let file = place.path("b.json");
+        let output = on_shared(&place, &provider, &config, "task-b", "second")
+            .arg("--trajectory")
+            .arg(&file)
+            .output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            summary(&output).starts_with("lg run: failed, "),
+            "{output:?}"
+        );
+        let written: Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+        assert_eq!(written["session_id"], "task-b");
+        assert!(written["extra"]["run_id"].is_string(), "{written:#}");
+        assert!(
+            written["extra"].get("final_answer").is_none(),
+            "{written:#}"
+        );
+        assert!(written["extra"].get("stop").is_none(), "{written:#}");
+        Ok(())
+    }
+
+    /// The last line of the log names how this task ended, never how an
+    /// earlier task on the same database stopped (issue #576).
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn the_summary_does_not_take_the_stop_of_an_earlier_task() -> TestResult {
+        let place = Place::new()?;
+        let config = place.config(&coding_config(&place.path("work")))?;
+        let code = Provider::start(vec![Canned::Code(
+            json!({"runtime": "sh", "code": "echo hi"}),
+        )])?;
+        let output = on_shared(&place, &code, &config, "task-a", "first")
+            .args(["--max-steps", "1"])
+            .output()?;
+        // The task that the cap ended keeps its own stop.
+        assert!(
+            summary(&output).starts_with("lg run: steps_exhausted, "),
+            "{output:?}"
+        );
+
+        let refuses = Provider::start(vec![Canned::Status(400)])?;
+        let output = on_shared(&place, &refuses, &config, "task-b", "second").output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            summary(&output).starts_with("lg run: failed, "),
+            "{output:?}"
+        );
+
+        let output = on_shared(&place, &refuses, &config, "task-a", "first").output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(
+            summary(&output).starts_with("lg run: duplicate, "),
+            "{output:?}"
+        );
         Ok(())
     }
 
@@ -829,13 +985,13 @@ mod on_a_provider {
     }
 
     /// A call of `run_code` that prints `n`, so no two calls repeat.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     fn echo(n: usize) -> Value {
         json!({"runtime": "sh", "code": format!("echo {n}")})
     }
 
-    // The host backend runs only on Linux.
-    #[cfg(target_os = "linux")]
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_task_past_its_tool_rounds_prints_the_part_of_its_answer() -> TestResult {
         let place = Place::new()?;
@@ -856,14 +1012,17 @@ mod on_a_provider {
         assert!(answer.starts_with("Half of the answer."), "{output:?}");
         assert!(answer.contains("I stopped early"), "{output:?}");
         assert!(!answer.contains("All tests pass"), "{output:?}");
+        // The database is gone, so there is nothing to go on from (#578).
+        assert!(!answer.contains("go on"), "{output:?}");
         let log = stderr(&output);
+        assert!(log.contains("Raise --max-steps"), "{log}");
         assert!(log.contains("lg run: steps_exhausted, 2 rounds"), "{log}");
         assert_eq!(provider.requests()?.len(), 3);
         Ok(())
     }
 
-    // The host backend runs only on Linux.
-    #[cfg(target_os = "linux")]
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_task_that_fails_never_prints_the_part_of_an_earlier_task() -> TestResult {
         let place = Place::new()?;
@@ -997,8 +1156,8 @@ mod on_a_provider {
         Ok(())
     }
 
-    // The host backend runs only on Linux.
-    #[cfg(target_os = "linux")]
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_task_past_its_timeout_kills_its_code_and_leaves_nothing() -> TestResult {
         let place = Place::new()?;

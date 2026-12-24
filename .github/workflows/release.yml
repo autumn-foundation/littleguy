@@ -1,9 +1,10 @@
 # Publishes the Linux x86_64 `lg` that zerg installs on each Sprite (zerg
 # ADR 0008), the `lg.exe` of Windows (ADR `lg-runs-on-windows`), and the
 # `lg-acp` editor bridge for Linux, macOS and Windows (ADR
-# `the-assistant-in-an-editor`). Each push to main replaces the
-# `edge` prerelease. Each `v*` tag makes a release that does not change,
-# for a fleet to pin.
+# `the-assistant-in-an-editor`). It also publishes `lg-brain`, the server of
+# the Elder Brain (ADR `the-elder-brain`). Each push to main replaces the
+# `edge` prerelease. Each `v*` tag makes a release that does not change, for
+# a fleet to pin.
 name: Release
 
 on:
@@ -64,6 +65,26 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  # The server of the Elder Brain builds DuckDB, a large C++ library, so it
+  # builds beside `lg` and not before it.
+  brain:
+    name: lg-brain
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build lg-brain and its SHA-256
+        run: cargo xtask dist-brain
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lg-brain
+          path: dist/
+          if-no-files-found: error
+
   linux:
     name: Linux x86_64 lg
     # The oldest supported runner, so the binary needs an old glibc only.
@@ -87,8 +108,8 @@ jobs:
   # only.
   publish:
     name: Publish the release
-    needs: [acp, windows, linux]
-    # A failed build for another system never holds back the lg of the fleet.
+    needs: [acp, brain, windows, linux]
+    # A failed build of another program never holds back the lg of the fleet.
     if: ${{ !cancelled() && needs.linux.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -206,3 +206,55 @@ fn stats_from_an_older_daemon_read_with_no_new_counts() {
         }
     );
 }
+
+fn replace(old: &str, text: &str) -> HeldEdit {
+    HeldEdit::Replace {
+        old: old.to_owned(),
+        text: text.to_owned(),
+    }
+}
+
+/// Holds each edit in turn, and gives the ones that still wait.
+fn waiting_after(edits: &[HeldEdit]) -> Vec<HeldEdit> {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    for (n, edit) in edits.iter().enumerate() {
+        stores
+            .hold(&held(&format!("k{n}"), edit.clone(), 1))
+            .unwrap();
+    }
+    let waiting = stores.held_waiting().unwrap();
+    waiting.into_iter().map(|entry| entry.edit).collect()
+}
+
+/// Issue 573: a later edit ended a different change that the owner did not
+/// decide yet.
+#[test]
+fn different_edits_of_one_entry_all_wait() {
+    let edits = [
+        replace("tea", "coffee"),
+        HeldEdit::Remove {
+            old: String::from("tea"),
+        },
+        replace("tea", "water"),
+        add("tea"),
+    ];
+    assert_eq!(waiting_after(&edits), edits);
+}
+
+#[test]
+fn a_copy_of_the_same_change_takes_the_place_of_the_older() {
+    let remove = HeldEdit::Remove {
+        old: String::from("tea"),
+    };
+    assert_eq!(waiting_after(&[remove.clone(), remove.clone()]), [remove]);
+    let newer = replace("tea", "coffee (2026-12-24) [episodes: e1, e2]");
+    let other = replace("milk", "coffee");
+    assert_eq!(
+        waiting_after(&[
+            replace("tea", "coffee (2026-12-23) [episodes: e1]"),
+            other.clone(),
+            newer.clone(),
+        ]),
+        [other, newer]
+    );
+}

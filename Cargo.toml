@@ -3,8 +3,10 @@ resolver = "3"
 members = [
     "crates/littleguy",
     "crates/littleguy-acp",
+    "crates/littleguy-brain",
     "crates/littleguy-channels",
     "crates/littleguy-core",
+    "crates/littleguy-lint",
     "crates/littleguy-models",
     "crates/littleguy-stores",
     "crates/littleguy-tools",
@@ -22,6 +24,7 @@ repository = "https://github.com/autumn-foundation/littleguy"
 littleguy-acp = { version = "0.1.0", path = "crates/littleguy-acp" }
 littleguy-channels = { version = "0.1.0", path = "crates/littleguy-channels", default-features = false }
 littleguy-core = { version = "0.1.0", path = "crates/littleguy-core" }
+littleguy-lint = { version = "0.1.0", path = "crates/littleguy-lint", default-features = false }
 littleguy-models = { version = "0.1.0", path = "crates/littleguy-models", default-features = false }
 littleguy-stores = { version = "0.1.0", path = "crates/littleguy-stores" }
 littleguy-tools = { version = "0.1.0", path = "crates/littleguy-tools", default-features = false }

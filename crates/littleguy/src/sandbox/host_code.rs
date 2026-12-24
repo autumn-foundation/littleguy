@@ -17,7 +17,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use autumn_harvest::sandbox::{
-    IDEMPOTENCY_KEY_ENV, RunOptions, RunStatus, SandboxOutcome, SandboxRequest, SandboxRuntime,
+    IDEMPOTENCY_KEY_ENV, NetworkPolicy, RunOptions, RunStatus, SandboxOutcome, SandboxRequest,
+    SandboxRuntime,
 };
 use autumn_harvest_agent::sandbox::{SandboxTool, tool_error};
 use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
@@ -35,7 +36,17 @@ impl HostCode {
     /// The tool on `runtime`, whose code runs in `work_dir`.
     #[must_use]
     pub fn new(runtime: Arc<SandboxRuntime>, work_dir: &Path) -> Self {
-        let description = description(&runtime, work_dir);
+        let description = description(&runtime, work_dir, false);
+        Self {
+            runtime,
+            description,
+        }
+    }
+
+    /// The tool on a Seatbelt runtime, with the same persistent work folder.
+    #[must_use]
+    pub fn seatbelt(runtime: Arc<SandboxRuntime>, work_dir: &Path) -> Self {
+        let description = description(&runtime, work_dir, true);
         Self {
             runtime,
             description,
@@ -50,15 +61,27 @@ impl HostCode {
 }
 
 /// What the tool tells the model.
-fn description(runtime: &SandboxRuntime, work_dir: &Path) -> String {
+fn description(runtime: &SandboxRuntime, work_dir: &Path, seatbelt: bool) -> String {
     let policy = runtime.policy();
     let runtimes: Vec<&str> = policy.runtimes.keys().map(String::as_str).collect();
     let dir = work_dir.display();
+    let access = match (seatbelt, policy.network) {
+        (true, NetworkPolicy::Deny) => {
+            "Seatbelt allows writes in the work folder and scratch space. It denies network access."
+        }
+        (true, NetworkPolicy::Allow) => {
+            "Seatbelt allows IP networking and writes in the work folder and scratch space."
+        }
+        (false, _) => {
+            "There is no isolation: the code runs as the user of the assistant, with the network."
+        }
+    };
     format!(
         "Run code on this machine, in {dir}, and get its exit status, exit code, stdout, \
-         stderr and output files. Runtimes: {}. There is no isolation: the code runs as the \
-         user of the assistant, with the network. Files in {dir} persist between calls, so a \
-         later call sees what an earlier one wrote. The code file and the `files` of the \
+         stderr and output files. Runtimes: {}. {access} Files in {dir} persist between calls, so a \
+         later call sees what an earlier one wrote. They are not in your workspace, so \
+         read_file and grep_files never see them: read them here, such as with cat, sed or \
+         grep. The code file and the `files` of the \
          call go to a scratch folder beside each other, which the call removes. `outputs` \
          are paths relative to {dir}. A non-zero exit is a normal result: read stderr and \
          fix the code. The call ends when its main process exits, and each process that it \
@@ -124,7 +147,7 @@ impl Tool for HostCode {
         false
     }
 
-    /// The code has the network and the files of the machine.
+    /// Code can change files outside the assistant's workspace.
     fn effect(&self) -> ToolEffect {
         ToolEffect::External
     }

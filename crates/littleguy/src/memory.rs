@@ -143,6 +143,33 @@ impl Stores {
             Self::Aletheia(_, log) => Arc::clone(log),
         }
     }
+
+    /// Removes the entry of `block` that is equal to `text`. A longer entry
+    /// that contains `text` stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when no entry is equal to `text`, or the error of
+    /// the store.
+    #[cfg(feature = "fact-conflicts")]
+    pub fn remove_whole<'a>(
+        &'a self,
+        scope: &'a autumn_harvest_agent::memory::MemoryScope,
+        block: &'a str,
+        text: &'a str,
+        key: &'a autumn_harvest_agent::memory::EditKey,
+    ) -> autumn_harvest_agent::model::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::memory::MemoryBlock, autumn_harvest_agent::AgentError>,
+    > {
+        match self {
+            Self::Sqlite(stores) => Box::pin(std::future::ready(
+                stores.remove_whole(scope, block, text, key),
+            )),
+            #[cfg(feature = "aletheia")]
+            Self::Aletheia(stores, _) => Box::pin(stores.remove_whole(scope, block, text, key)),
+        }
+    }
 }
 
 /// A hook that reads each consolidation pass before the model answers it.

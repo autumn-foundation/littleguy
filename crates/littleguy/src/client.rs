@@ -423,6 +423,25 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::PromptCaseDraft { task, checks } => {
             (crate::client_prompts::render_draft(task, checks), true)
         }
+        Response::CoachQuotes { quotes } => (
+            if quotes.is_empty() {
+                String::from("no words of the text cover an item")
+            } else {
+                quotes
+                    .iter()
+                    .map(|found| format!("{}: \"{}\"", found.id, found.quote))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
+            true,
+        ),
+        Response::CoachTidy { edit, why } => (
+            edit.as_ref().map_or_else(
+                || format!("no edit: {}", why.as_deref().unwrap_or("no reason")),
+                |edit| format!("- {}\n+ {}", edit.replace, edit.with),
+            ),
+            true,
+        ),
         Response::PromptRunQueued { id } => (
             format!(
                 "prompt run {id} waits. It runs beside the assistant. \
@@ -479,7 +498,9 @@ pub fn render(response: &Response) -> (String, bool) {
             notes,
             held,
         } => (render_reload(applied, restart, notes, held.as_ref()), true),
-        Response::History { turns } => (render_history(turns), true),
+        Response::History { turns } | Response::EditorReplay { turns, .. } => {
+            (render_history(turns), true)
+        }
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
@@ -1120,23 +1141,36 @@ pub fn render_script_draft(draft: &ScriptDraftEntry) -> String {
     };
     let description = draft.description.trim();
     let usage = render_usage(draft.usage.as_ref());
-    let warning = code_text::warning(&[
-        &draft.name,
+    let fields = [
+        draft.name.as_str(),
         &draft.runtime,
         description,
         &usage,
         &draft.code,
-    ])
-    .map(|warning| format!("\nread with care: {warning}"))
-    .unwrap_or_default();
+    ];
+    let mut warning = code_text::warning(&fields)
+        .map(|warning| format!("\nread with care: {warning}"))
+        .unwrap_or_default();
+    // Reserve <U+ for generated marks only when the preview needs them.
+    let mixed = !warning.is_empty() && fields.iter().any(|field| field.contains("<U+"));
+    if mixed {
+        warning.push_str("\nIn this preview, <U+003C> means a literal < before U+.");
+    }
+    let preview = |value: &str| {
+        if mixed && value.contains("<U+") {
+            code_text::text(&value.replace("<U+", "<U+003C>U+"))
+        } else {
+            code_text::text(value)
+        }
+    };
     format!(
         "draft {}: {} [{}]{revises}{warning}\n{}\n{}\n\n{}",
         draft.id,
-        code_text::text(&draft.name),
-        code_text::text(&draft.runtime),
-        code_text::text(description),
-        code_text::text(&usage),
-        code_text::text(&draft.code)
+        preview(&draft.name),
+        preview(&draft.runtime),
+        preview(description),
+        preview(&usage),
+        preview(&draft.code)
     )
 }
 
@@ -1381,7 +1415,7 @@ fn render_reversibility(
     counters: Option<&autumn_harvest_agent::reversibility::RevCounters>,
     demoted: &[crate::protocol::DemotedTool],
 ) -> String {
-    use littleguy_core::reversibility::{Tally, cell_name};
+    use littleguy_core::reversibility::{OLD_COUNTS, Tally, cell_name};
 
     let mut lines = vec![format!("reversibility: {mode}")];
     lines.extend(demoted.iter().map(|entry| {
@@ -1400,6 +1434,9 @@ fn render_reversibility(
         }));
         return lines.join("\n");
     };
+    if mode == "off" {
+        lines.push(String::from(OLD_COUNTS));
+    }
     let tally = Tally::of(counters);
     lines.push(tally.headline());
     if tally.calls > 0 {
@@ -2500,7 +2537,13 @@ mod tests {
         counters.units = 2;
         counters.unknown.rerun = 1;
         counters.shadow_starts = 2;
+        let off = render_reversibility("off", Some(&counters), &[]);
+        assert_eq!(
+            off.lines().nth(1),
+            Some("the mode is off: these counts are from earlier ops, and no new call counts")
+        );
         let text = render_reversibility("shadow", Some(&counters), &[]);
+        assert!(!text.contains("earlier ops"), "{text}");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "reversibility: shadow");
         assert_eq!(
@@ -3467,6 +3510,25 @@ mod tests {
              usage: not declared, so run_script checks no argument\n\n\
              rm -rf ~ #<U+000D>echo hi\n<U+001B>[2J"
         );
+        let mut mixed = ScriptDraftEntry {
+            description: String::new(),
+            code: String::from("<U+000D>\r"),
+            ..draft.clone()
+        };
+        let first = render_script_draft(&mixed);
+        assert!(first.contains("<U+003C> means a literal <"));
+        assert!(first.ends_with("<U+003C>U+000D><U+000D>"));
+        mixed.code = String::from("\r<U+000D>");
+        assert!(render_script_draft(&mixed).ends_with("<U+000D><U+003C>U+000D>"));
+        mixed.code = String::from("<U+000D>");
+        let literal = render_script_draft(&mixed);
+        assert!(literal.ends_with("<U+000D>"));
+        assert!(!literal.contains("<U+003C>"));
+        // A mark in the description also disambiguates literal text in the code.
+        mixed.description = String::from("note\rhere");
+        let cross_field = render_script_draft(&mixed);
+        assert!(cross_field.contains("note<U+000D>here"));
+        assert!(cross_field.ends_with("<U+003C>U+000D>"));
         let script = ScriptEntry {
             vet: None,
             name: String::from("wipe"),

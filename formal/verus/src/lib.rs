@@ -83,6 +83,7 @@ pub mod tick_target;
 pub mod undo_reach;
 pub mod unread;
 pub mod vet_verdict;
+pub mod wake_undo;
 pub mod window_start;
 
 verus! {

@@ -326,6 +326,59 @@ async fn the_owner_undoes_a_note_while_a_later_call_waits() {
     assert!(!note.contains("mark"), "the model never reads who asked");
 }
 
+/// The owner takes back a wake that the assistant booked, and one that it
+/// cancelled (ADR `a-booked-wake-takes-back-its-own-write`). The plan of
+/// the daemon follows both.
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_undoes_a_booked_and_a_cancelled_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = json!({"action": "cancel", "wake": 1});
+    let book = json!({"action": "book", "in_minutes": 30, "about": "the new look"});
+    let model = Scripted::new([
+        call("w0", "wake", cancel),
+        call("w1", "wake", book),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let mut config = undo_config(ReversibilityMode::Enforce);
+    config.tools.plans = true;
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let now = jiff::Timestamp::now().as_millisecond();
+    let at = now + 60 * 60_000;
+    stores.add_wake("old", at, "the deploy", now).unwrap();
+    let texts = || -> Vec<String> {
+        let wakes = stores.pending_wakes().unwrap();
+        wakes.into_iter().map(|wake| wake.about).collect()
+    };
+    let paused = daemon
+        .handle_request(UID, request("u-1", "look later"))
+        .await;
+    assert!(
+        matches!(paused, Response::Waiting { approval: 1, .. }),
+        "neither wake call asks"
+    );
+    assert_eq!(texts(), ["the new look"]);
+    let steps = waiting(&mut daemon).await.undo;
+    let calls: Vec<&str> = steps.iter().map(|step| step.call.as_str()).collect();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    // The undo of the older step takes the newer one back too.
+    let asked = daemon.handle_request(UID, undo(calls[1])).await;
+    assert!(matches!(asked, Response::Noted { .. }));
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(texts(), ["the deploy"]);
+    let note = model.undo_note();
+    // The pause goes back too, as the newest call of the unit.
+    assert_eq!(note.matches(": restored;").count(), 3, "{note}");
+    daemon.tick().await.unwrap();
+    let state = sqlite::state(&daemon.rt, daemon.assistant()).await;
+    let state = state.unwrap().unwrap();
+    // The engine counts from its own clock, so the timer is near the wake.
+    let off = state.next_heartbeat_ms.map(|next| (next - at).abs());
+    assert!(off.is_some_and(|off| off < 60_000), "the timer: {off:?}");
+}
+
 /// An approval of a call that nobody can take back commits the unit. So an
 /// undo that was asked before it comes too late, and the note says so.
 #[tokio::test(flavor = "multi_thread")]

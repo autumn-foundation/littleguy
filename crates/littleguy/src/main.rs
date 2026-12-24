@@ -189,6 +189,8 @@ mod uncopied;
 mod undo_steps;
 mod unread;
 mod wake;
+#[cfg(feature = "followups")]
+mod wake_tool;
 #[cfg(feature = "research")]
 mod warm;
 #[cfg(feature = "acp")]

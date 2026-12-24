@@ -232,6 +232,7 @@ mod tests {
             tokens: Some(100),
             ms: 50,
             started_ms: now.as_millisecond() - HOUR,
+            skill_load: None,
         };
         let used = TrialUsage {
             model: String::from("m"),
@@ -304,7 +305,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("lg.db");
         let (_, _, days) = parts(
-            answer(&missing, Some(&stores), "UTC", Some(2), now)
+            answer(RunLog::new(&missing), Some(&stores), "UTC", Some(2), now)
                 .await
                 .unwrap(),
         );
@@ -366,7 +367,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("lg.db");
         let (_, _, days) = parts(
-            answer(&missing, Some(&stores), "UTC", Some(2), now)
+            answer(RunLog::new(&missing), Some(&stores), "UTC", Some(2), now)
                 .await
                 .unwrap(),
         );

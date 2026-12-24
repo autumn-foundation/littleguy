@@ -1570,6 +1570,17 @@ fn share(score: Option<u32>) -> String {
     )
 }
 
+/// What a trial says about the measured skill, in words. A word that this
+/// build does not know makes no claim.
+fn load_words(seen: &str) -> Option<&'static str> {
+    match seen {
+        "not_seen" => Some("no request for the skill seen"),
+        "requested" => Some("asked for the skill, no load confirmed"),
+        "succeeded" => Some("loaded the skill"),
+        _ => None,
+    }
+}
+
 /// One row of trials as dots, with the mean, the lowest and the highest.
 fn trial_row(label: &str, trials: &[crate::protocol::TrialEntry]) -> Markup {
     let scores: Vec<u32> = trials.iter().map(|trial| trial.score).collect();
@@ -1585,7 +1596,8 @@ fn trial_row(label: &str, trials: &[crate::protocol::TrialEntry]) -> Markup {
                     span class={"trial " (kind)}
                         title={ "score " (share(Some(trial.score))) ", exit " (trial.status)
                             @if let Some(rounds) = trial.rounds { ", " (rounds) " rounds" }
-                            ", " (trial.ms / 1000) " s" } {}
+                            ", " (trial.ms / 1000) " s"
+                            @if let Some(words) = trial.skill_load.as_deref().and_then(load_words) { ", " (words) } } {}
                 }
             }
             span.spread {
@@ -3478,6 +3490,26 @@ async fn act(state: &AppState, session: &Session, request: Request, section: Sec
 mod tests {
     use super::*;
     use crate::protocol::PastCall;
+
+    /// ADR `a-trial-says-whether-it-loaded-the-skill`: the title of a dot
+    /// says what the trial did with the skill. An old trial and an unknown
+    /// word say nothing about it.
+    #[test]
+    fn a_trial_dot_says_whether_it_loaded_the_skill() {
+        let row = |seen: Option<&str>| {
+            let wire = seen.map_or_else(
+                || String::from(r#"{"score":500,"status":0,"ms":3000}"#),
+                |seen| format!(r#"{{"score":500,"status":0,"ms":3000,"skill_load":"{seen}"}}"#),
+            );
+            let trial: crate::protocol::TrialEntry = serde_json::from_str(&wire).unwrap();
+            trial_row("with", &[trial]).into_string()
+        };
+        assert!(row(Some("succeeded")).contains("3 s, loaded the skill\""));
+        assert!(row(Some("requested")).contains("3 s, asked for the skill, no load confirmed\""));
+        assert!(row(Some("not_seen")).contains("3 s, no request for the skill seen\""));
+        assert!(row(None).contains("3 s\""));
+        assert!(row(Some("later")).contains("3 s\""));
+    }
 
     /// ADR `the-owner-undoes-a-step`: a card shows a button for each step
     /// and each answer, and escapes the words of a tool call.

@@ -1191,6 +1191,7 @@ mod tests {
             tokens: Some(100),
             ms: 50,
             started_ms: 40,
+            skill_load: None,
         };
         stores
             .record_skill_trial(run.id, &trial, &[used("a", 100), used("b", 300)])

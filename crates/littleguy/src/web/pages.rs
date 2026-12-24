@@ -1632,6 +1632,9 @@ fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
             @for (index, case) in run.evals.iter().enumerate() {
                 div.eval-case {
                     p { strong { "Case " (index + 1) ": " } (case.task) }
+                    @if let Some(differs) = &case.differs {
+                        p.meta { "Checks that the skill does no harm: " (differs) }
+                    }
                     p.meta {
                         @for check in &case.checks {
                             @match check {

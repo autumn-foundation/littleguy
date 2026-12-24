@@ -340,6 +340,11 @@ Step 4 stores `validated_on` on the kept evals:
 - lg keeps the ask in `outside_merges` (schema 35). A retry with the same
   key, or an open ask of the same digest, keeps one ask. Closed asks keep
   the newest 20.
+- An accepted ask stands for a later ask of its key or digest while its
+  merge is in place, since no draft could answer a second ask. The merge
+  is in place while the merged skill is kept. It is undone once the owner
+  retires that skill, or writes back the source text that had its name.
+  A declined or undone ask frees its key, so the owner may ask again.
 - `skill_consolidation` lists each open ask in `asks`, with its number,
   digest, sources and draft, also while the consolidation is off. The
   Skills tab shows Keep apart on an ask that no draft answers (issue 545).
@@ -390,8 +395,15 @@ The record of a kept skill with none is derived:
   each with `load_skill` and answers with `record_skill {name, text,
   record}`. A text that changed since the listing, such as an owner add
   over the skill, is refused, so a record never describes another text.
+  The refusal gives the new digest, since `records_due` lists a few skills
+  at a time and may leave this one out. A skill that has a record says so.
   The record passes the record check of a draft. It has no trace, since
   the turn that derives it did not use the skill.
+- `record_skill` and `propose_skill` refuse a step that names a tool that
+  the assistant does not have, and list the tools with a close name. The
+  overlap compares tool names, so a mistyped name hides a duplicate. The
+  tools of the engine count, such as `load_skill` and `memory`. A merge
+  across agents may also name the tools of its sources.
 - Each record keeps the text that it describes: the text of its accepted
   draft, or the text that `record_skill` read. An owner can also edit the
   file in the skills folder (ADR 0024). A record whose text the skill no
@@ -400,5 +412,6 @@ The record of a kept skill with none is derived:
   littleguy writes the script sections by itself, so a new section is no
   edit. A derived record from before the text was kept is due once more.
 - A kept record of the current text stays: only an accepted draft replaces
-  it, and an owner add forgets it, so the skill is due again. The same record again
+  it, and an owner add forgets it, so the skill is due again. The same
+  record of the same text again
   answers as the first call did, since a restart may run the call again.

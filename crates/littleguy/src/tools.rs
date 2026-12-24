@@ -8,13 +8,13 @@
 //!
 //! The workspace lives in [`WORKSPACE_DIR`] beside the database. The engine
 //! saves each change of a successful tool call there as a snapshot, so the
-//! files survive a restart.
+//! files survive a restart. [`crate::workspace_blobs`] opens the store.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use autumn_harvest::payload_codec::PayloadCodecs;
-use autumn_harvest_agent::{AgentHarness, AgentProfile, DirWorkspaceBlobs, Tool, WorkspaceStore};
+use autumn_harvest_agent::{AgentHarness, AgentProfile, Tool};
 #[cfg(feature = "api")]
 use littleguy_core::ApiConfig;
 #[cfg(feature = "google")]
@@ -286,6 +286,8 @@ fn web_tools(
 pub struct Tools {
     list: Vec<Arc<dyn Tool>>,
     workspace: Option<PathBuf>,
+    /// The codecs of the workspace snapshots.
+    codecs: PayloadCodecs,
     /// The tools behind the meta tools (ADR `tools-behind-a-catalog`).
     #[cfg(feature = "catalog")]
     catalog: Option<Arc<crate::catalog::Catalog>>,
@@ -320,9 +322,18 @@ impl Tools {
         Self {
             list: tools,
             workspace: config.files.then(|| workspace_for(db)),
+            codecs: PayloadCodecs::default(),
             #[cfg(feature = "catalog")]
             catalog: None,
         }
+    }
+
+    /// Encodes each workspace snapshot with `codecs`. Without this call, the
+    /// snapshots are plain text.
+    #[must_use]
+    pub fn workspace_codecs(mut self, codecs: PayloadCodecs) -> Self {
+        self.codecs = codecs;
+        self
     }
 
     /// Adds `extra`, such as the tools of the MCP servers.
@@ -439,22 +450,12 @@ impl Tools {
         let harness = harness.tools(self.list);
         match self.workspace {
             Some(root) => (
-                harness.workspace(workspace_store(root)),
+                harness.workspace(crate::workspace_blobs::store(root, self.codecs)),
                 profile.workspace(),
             ),
             None => (harness, profile),
         }
     }
-}
-
-/// The store of the workspace snapshots under `root`. The harness writes
-/// through it, and the owner's pages read through it.
-#[must_use]
-pub fn workspace_store(root: PathBuf) -> WorkspaceStore {
-    WorkspaceStore::new(
-        Arc::new(DirWorkspaceBlobs::new(root)),
-        PayloadCodecs::default(),
-    )
 }
 
 #[cfg(test)]

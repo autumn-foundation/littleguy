@@ -699,7 +699,7 @@ pub async fn pass(
     if let Some(note) = silent_side(&done) {
         return unmeasured(note);
     }
-    let (judged, verdict, note) = verdict_of(stores, &run, &done, cases.len(), config)?;
+    let (judged, verdict, note) = verdict_of(stores, &run, &done, &cases, config)?;
     // A run restarts on a model change, so its trials ran on this model.
     // The `with` arm holds the text that they measured.
     stores.set_eval_run_model(run.id, &settings.model, &arms.measured(&run.name))?;
@@ -719,6 +719,11 @@ pub async fn pass(
 pub const NO_CASE_TELLS: &str = "no case shows a difference: each case scored the same in every \
      trial, with it and without it";
 
+/// The note of a run whose do-no-harm cases could not show harm.
+pub const NO_CASE_SHOWS_HARM: &str = "no do-no-harm case could show harm: with the skill and \
+     without it, the agent does not do what the request asks. Give a request that the agent \
+     meets without the skill";
+
 /// The judgement of the trials `done` of `run` over its `cases`, the
 /// verdict, and its note: why a merge fell below one of its sources, or
 /// why complete trials measured nothing. A merge that fell is no gain,
@@ -727,10 +732,10 @@ fn verdict_of(
     stores: &SqliteStores,
     run: &EvalRun,
     done: &[Trial],
-    cases: usize,
+    cases: &[EvalCase],
     config: SkillEvalsConfig,
 ) -> Result<(skill_gate::Judgement, skill_gate::Verdict, Option<String>)> {
-    let by_case = scores(done, cases);
+    let by_case = scores(done, cases.len());
     // An edit of the metaskill gains by the ratio of fixed to broken cases
     // (ADR `a-metaskill-writes-the-skill`). So does the metaskill over the
     // shelf in a comparison of the modes.
@@ -740,22 +745,31 @@ fn verdict_of(
             verdict: judged.verdict,
             with_mean: judged.with_mean,
             without_mean: judged.without_mean,
+            telling: true,
         };
         return Ok((means, judged.verdict, Some(judged.note())));
     }
+    let harms: Vec<bool> = cases.iter().map(|case| case.differs.is_some()).collect();
     let merge = merge_of_run(stores, run)?;
     let floors = merge
         .as_ref()
         .map(crate::skill_merge::floors)
         .unwrap_or_default();
-    let judged = skill_gate::judge_with_floors(&by_case, &floors, config.trials, config.margin());
+    let judged =
+        skill_gate::judge_with_floors(&by_case, &floors, &harms, config.trials, config.margin());
     let fell =
         merge.and_then(|merge| crate::skill_merge::regression(&by_case, &merge, config.margin()));
     Ok(match judged.verdict {
-        skill_gate::Verdict::Gain if fell.is_some() => (judged, skill_gate::Verdict::NoGain, fell),
-        // Every trial ran, so no case told the arms apart.
+        _ if fell.is_some() => (judged, skill_gate::Verdict::NoGain, fell),
+        // Every trial ran, so no case told the arms apart, or no harm could
+        // show.
         skill_gate::Verdict::Unmeasured => {
-            (judged, judged.verdict, Some(String::from(NO_CASE_TELLS)))
+            let note = if judged.telling {
+                NO_CASE_SHOWS_HARM
+            } else {
+                NO_CASE_TELLS
+            };
+            (judged, judged.verdict, Some(String::from(note)))
         }
         verdict => (judged, verdict, fell),
     })

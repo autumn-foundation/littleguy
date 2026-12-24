@@ -434,6 +434,22 @@ impl SqliteStores {
         })
     }
 
+    /// The accepted merge drafts, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn accepted_skill_merges(&self) -> Result<Vec<SkillDraft>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {DRAFT_COLUMNS} FROM skill_drafts \
+                 WHERE status = 'accepted' AND merge_of <> '' ORDER BY id DESC"
+            ))?;
+            let rows = statement.query_map([], draft_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// The draft `id`, if it waits.
     ///
     /// # Errors

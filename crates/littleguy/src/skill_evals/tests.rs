@@ -945,6 +945,79 @@ async fn a_run_whose_every_trial_scores_the_same_is_unmeasured() {
     );
 }
 
+/// A runner for a case that the skill fixes, `Ship it.`, and a do-no-harm
+/// case. `obeys` says whether the answer meets the do-no-harm case with the
+/// skill and without it.
+struct Harm {
+    obeys: (bool, bool),
+}
+
+impl Trials for Harm {
+    fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+        Box::pin(async move {
+            let has = spec.skills.join("deploy").join("SKILL.md").exists();
+            let pass = if spec.task == "Ship it." {
+                has
+            } else if has {
+                self.obeys.0
+            } else {
+                self.obeys.1
+            };
+            TrialResult {
+                answer: String::from(if pass { "done" } else { "nope" }),
+                status: 0,
+                rounds: Some(1),
+                tokens: Some(10),
+                usage: Vec::new(),
+                stale: false,
+                trajectory: None,
+                skill_load: None,
+                took: None,
+            }
+        })
+    }
+}
+
+/// The state and the note of a draft run with a do-no-harm case.
+async fn harm_run(obeys: (bool, bool)) -> (String, Option<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let evals = DraftEvals {
+        null_hypothesis: "I shipped by hand.",
+        evals: r#"[{"task":"Ship it.","checks":[{"contains":"done"}]},{"task":"Say how, in one line.","checks":[{"contains":"done"}],"differs":"It asks for no deploy."}]"#,
+    };
+    let draft = stores
+        .add_skill_draft("k", "deploy", "Ship the site.", "1. Build.", evals, 1)
+        .unwrap();
+    let settings = settings(dir.path());
+    pass(
+        &stores,
+        &settings,
+        &fixed(&settings),
+        &Harm { obeys },
+        clock,
+    )
+    .await
+    .unwrap();
+    let run = stores.draft_eval_run(draft).unwrap().unwrap();
+    (run.state, run.note)
+}
+
+/// A gain on one case never pays for a skill that overrides the request,
+/// and a do-no-harm case that the agent always fails checks nothing.
+#[tokio::test]
+async fn a_draft_gains_only_when_its_do_no_harm_case_holds() {
+    assert_eq!(harm_run((true, true)).await, (String::from("gain"), None));
+    assert_eq!(harm_run((false, true)).await.0, "no_gain");
+    assert_eq!(
+        harm_run((false, false)).await,
+        (
+            String::from("unmeasured"),
+            Some(String::from(NO_CASE_SHOWS_HARM))
+        )
+    );
+}
+
 /// The state of a merge of `ship` whose every trial passes, with the kept
 /// mean `kept_mean` of `ship` as JSON.
 async fn tied_merge(kept_mean: &str) -> String {

@@ -188,10 +188,7 @@ pub struct RunCase {
 
 impl RunCase {
     fn eval(&self) -> EvalCase {
-        EvalCase {
-            task: self.task.clone(),
-            checks: self.checks.clone(),
-        }
+        EvalCase::new(self.task.clone(), self.checks.clone())
     }
 }
 

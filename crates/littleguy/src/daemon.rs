@@ -142,14 +142,12 @@ fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn A
 }
 
 /// `model` behind the skill lens, when the build has the `skill-catalog`
-/// feature and `[skills] catalog` is on (ADR `skills-behind-a-catalog`).
+/// feature (ADR `skills-behind-a-catalog`). With `[skills] catalog` off, no
+/// run offers `discover_skills`, so the lens hides no skill. It still says
+/// that the request wins over a skill.
 #[cfg(feature = "skill-catalog")]
 fn skilled(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    if config.skills.catalog_on() {
-        crate::skill_catalog::wrap(model, &config.skills.catalog_keep)
-    } else {
-        model
-    }
+    crate::skill_catalog::wrap(model, &config.skills.catalog_keep)
 }
 
 /// A build without the `skill-catalog` feature lists each skill.
@@ -622,11 +620,11 @@ pub fn harness(
         );
     }
     let unattended = models.unattended();
-    // The tools that only read, for the waivers of `enforce`.
+    // The tools whose table cell the waivers lower.
     #[cfg(feature = "reversibility")]
-    let reads = reversibility::read_tools(tools.all());
+    let waived = reversibility::waived_tools(config, tools.all());
     #[cfg(not(feature = "reversibility"))]
-    let reads = std::collections::BTreeSet::new();
+    let waived = std::collections::BTreeSet::new();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -683,7 +681,7 @@ pub fn harness(
     if !delivery.is_empty() {
         harness = harness.delivery(Arc::new(delivery));
     }
-    opted_in(harness, profile, config, runtime, reads)
+    opted_in(harness, profile, config, runtime, waived)
 }
 
 /// `harness` with the assistant of `profile`, in the reversibility mode of
@@ -693,17 +691,17 @@ pub fn harness(
 /// it, so the engine records the class of each call and counts what
 /// `enforce` would do (ADR `write-reversibility-in-shadow`). Under
 /// `enforce`, the gate acts too (ADR `the-owner-undoes-a-step`). The
-/// harness then reads the history in `runtime` for an undo, and the
-/// profile waives the cell of each tool of `reads`. With no section or
-/// `off`, the profile stays as it was, so an op records no new patch
-/// marker.
+/// harness then reads the history in `runtime` for an undo. In both modes
+/// the profile waives the cell of each tool of `waived`, so `shadow`
+/// counts the asks that `enforce` makes. With no section or `off`, the
+/// profile stays as it was, so an op records no new patch marker.
 #[cfg(feature = "reversibility")]
 fn opted_in(
     harness: AgentHarness,
     mut profile: AgentProfile,
     config: &Config,
     runtime: &Path,
-    reads: std::collections::BTreeSet<String>,
+    waived: std::collections::BTreeSet<String>,
 ) -> AgentHarness {
     use autumn_harvest_agent::reversibility::RevMode;
     use littleguy_core::ReversibilityMode;
@@ -712,11 +710,11 @@ fn opted_in(
         ReversibilityMode::Off => return harness.agent(profile),
         ReversibilityMode::Shadow => (RevMode::Shadow, harness),
         ReversibilityMode::Enforce => {
-            profile.waivers.extend(reversibility::read_waivers(reads));
             let source = Arc::new(sqlite::Sources::open(runtime));
             (RevMode::Enforce, harness.undo_source(source))
         }
     };
+    profile.waivers.extend(reversibility::waivers(waived));
     match harness.clone().reversibility_ceiling(mode) {
         Ok(raised) => {
             profile.reversibility = Some(mode);
@@ -739,7 +737,7 @@ fn opted_in(
     profile: AgentProfile,
     _config: &Config,
     _runtime: &Path,
-    _reads: std::collections::BTreeSet<String>,
+    _waived: std::collections::BTreeSet<String>,
 ) -> AgentHarness {
     harness.agent(profile)
 }
@@ -2011,6 +2009,7 @@ impl Daemon {
             stores: self.kit.stores.clone(),
             approvals: self.approvals.clone(),
             db: self.kit.db.clone(),
+            workspace_codecs: self.kit.keys.workspace_codecs(),
             runtime: Arc::clone(&self.owner_reads),
             state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
@@ -2361,6 +2360,7 @@ impl Daemon {
                 },
             )),
             Request::History => self.history().await,
+            Request::EditorReplay { conversation } => self.editor_replay(conversation).await,
             Request::Reversibility => self.reversibility().await,
             Request::Unread => self.unread().await,
             Request::MarkSeen { mark, shown } => self.mark_seen(&mark, shown).await,
@@ -3015,6 +3015,34 @@ impl Daemon {
         }
     }
 
+    /// The turns that a reopened thread of an editor shows, read by the
+    /// loop when the snapshot cannot give the state.
+    #[cfg(feature = "acp-load")]
+    fn editor_replay(
+        &self,
+        conversation: Option<i64>,
+    ) -> impl Future<Output = Result<Response>> + Send + 'static {
+        // Read the kept ops before the state. Then the window is at least as
+        // new as each op.
+        let view = self.view();
+        let kept = replay::kept(&view.runtime, &view.assistant, conversation);
+        // The query starts now, so the future holds no borrow of the daemon.
+        let query = self.state();
+        async move { Ok(replay::answer(kept?, query.await?.as_ref())) }
+    }
+
+    /// The replay is off in a build without it.
+    #[cfg(not(feature = "acp-load"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with the replay reads the state of the daemon"
+    )]
+    fn editor_replay(&self, _conversation: Option<i64>) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Error {
+            message: crate::features::missing("reopening an editor thread", "acp-load"),
+        }))
+    }
+
     /// The reversibility counters of the assistant, read by the loop when
     /// the snapshot cannot give the state (ADR
     /// `write-reversibility-in-shadow`).
@@ -3208,7 +3236,10 @@ impl Daemon {
     ) -> impl Future<Output = Result<autumn_harvest_agent::Workspace>> + Send + 'static {
         // The query starts now, so the future holds no borrow of the daemon.
         let query = self.state();
-        let store = crate::tools::workspace_store(crate::tools::workspace_for(&self.kit.db));
+        let store = crate::workspace_blobs::reader(
+            crate::tools::workspace_for(&self.kit.db),
+            self.kit.keys.workspace_codecs(),
+        );
         let scope = autumn_harvest_agent::WorkspaceMount::agent_scope(self.assistant().as_str());
         async move {
             let head = query.await?.and_then(|state| state.workspace);
@@ -5903,6 +5934,8 @@ mod whose;
 pub use discord::DiscordLink;
 #[cfg(feature = "chat-relay")]
 mod relay;
+#[cfg(feature = "acp-load")]
+mod replay;
 #[cfg(feature = "chat-relay")]
 pub use relay::{RelayAnswer, RelayInbox};
 #[cfg(feature = "slack")]
@@ -8147,7 +8180,7 @@ mod tests {
         request(
             key,
             &format!(
-                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]}}"#
+                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]}}"#
             ),
         )
     }
@@ -8168,9 +8201,21 @@ mod tests {
     async fn keep_ci_cluster(daemon: &mut Daemon) {
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         for (key, name, tools) in [
-            ("k1", "fix-ci", r#"["fetch", "grep", "write", "test"]"#),
-            ("k2", "mend-ci", r#"["fetch", "grep", "write", "lint"]"#),
-            ("k3", "heal-ci", r#"["fetch", "grep", "test", "lint"]"#),
+            (
+                "k1",
+                "fix-ci",
+                r#"["web_fetch", "list_files", "write_file", "read_file"]"#,
+            ),
+            (
+                "k2",
+                "mend-ci",
+                r#"["web_fetch", "list_files", "write_file", "list_plans"]"#,
+            ),
+            (
+                "k3",
+                "heal-ci",
+                r#"["web_fetch", "list_files", "read_file", "list_plans"]"#,
+            ),
             ("k4", "send-mail", r#"["send_mail"]"#),
         ] {
             let steps: Vec<String> = serde_json::from_str::<Vec<String>>(tools)
@@ -8231,7 +8276,7 @@ mod tests {
         request(
             key,
             &format!(
-                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
+                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["web_fetch"]}}, {{"verb": "grep", "tools": ["list_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
             ),
         )
     }
@@ -8273,6 +8318,7 @@ mod tests {
                 checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
                     "sent",
                 ))],
+                differs: None,
             }],
             here,
         }
@@ -8304,7 +8350,7 @@ mod tests {
                 outside_source("bo", "mail-out", false),
             ],
         };
-        let answer = daemon.handle_request(UID, ask).await;
+        let answer = daemon.handle_request(UID, ask.clone()).await;
         let Response::Skills {
             consolidation: Some(standing),
             ..
@@ -8329,7 +8375,7 @@ mod tests {
                 UID,
                 request(
                     "om-1",
-                    r##"use propose_skill {"name": "mail", "description": "Send a mail.", "body": "# Mail\n\n## Send\n\nSend it.", "record": {"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}, "scope": "procedure", "null_hypothesis": "Two agents mail apart.", "evals": [{"task": "Mail it.", "checks": [{"contains": "sent"}]}], "merge": {"outside": 1, "sources": ["ana/send-mail", "bo/mail-out"], "sections": [{"heading": "Mail", "from": ["ana/send-mail"]}, {"heading": "Mail / Send", "from": ["ana/send-mail", "bo/mail-out"]}]}}"##,
+                    r##"use propose_skill {"name": "mail", "description": "Send a mail.", "body": "# Mail\n\n## Send\n\nSend it.", "record": {"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}, "scope": "procedure", "null_hypothesis": "Two agents mail apart.", "evals": [{"task": "Mail it.", "checks": [{"contains": "sent"}], "differs": "It asks for one word."}], "merge": {"outside": 1, "sources": ["ana/send-mail", "bo/mail-out"], "sections": [{"heading": "Mail", "from": ["ana/send-mail"]}, {"heading": "Mail / Send", "from": ["ana/send-mail", "bo/mail-out"]}]}}"##,
                 ),
             )
             .await;
@@ -8375,10 +8421,12 @@ mod tests {
             "each source by its name on its agent"
         );
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
-        assert_eq!(
-            stores.outside_merge(1).unwrap().unwrap().state,
-            littleguy_stores::outside_merges::ACCEPTED
-        );
+        let state = stores.outside_merge(1).unwrap().unwrap().state;
+        assert_eq!(state, littleguy_stores::outside_merges::ACCEPTED);
+        // Issue 544: zerg sends the ask again after a lost answer.
+        let again = daemon.handle_request(UID, ask).await;
+        assert!(matches!(again, Response::Skills { .. }));
+        assert_eq!(stores.open_outside_merges().unwrap(), [], "no second ask");
     }
 
     #[cfg(feature = "skills")]
@@ -8655,6 +8703,18 @@ mod tests {
         assert!(reply_text(&stale).contains("changed since records_due listed it"));
         assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
         let read = text_of(dir.path(), "tidy");
+        assert!(
+            reply_text(&stale).contains(&read),
+            "the refusal gives the new digest"
+        );
+        // A tool that does not exist lowers the overlap, so it is refused.
+        let mistyped = daemon
+            .handle_request(UID, record_skill("r-t", "tidy", &read, "list_file"))
+            .await;
+        let answer = reply_text(&mistyped);
+        assert!(answer.contains("step 1 of the record names `list_file`"));
+        assert!(answer.contains("Close names: `list_files`"));
+        assert_eq!(consolidation_of(&mut daemon).await.unrecorded, ["tidy"]);
         let recorded = daemon
             .handle_request(UID, record_skill("r-1", "tidy", &read, "list_files"))
             .await;
@@ -8665,16 +8725,23 @@ mod tests {
         );
         assert_eq!(records_due(&mut daemon, "l-2").await, serde_json::json!([]));
         // The same record again answers as the first did: a restart may
-        // run the call again.
+        // run the call again, with a tool of the record gone.
+        daemon.kit.skills_dir.set_tools(BTreeSet::new());
         let again = daemon
             .handle_request(UID, record_skill("r-2", "tidy", &read, "list_files"))
             .await;
         assert_eq!(reply_text(&again), r#"log: {"recorded":"tidy"}"#);
         let fix = text_of(dir.path(), "fix-ci");
         let other = daemon
-            .handle_request(UID, record_skill("r-3", "fix-ci", &fix, "delete_file"))
+            .handle_request(UID, record_skill("r-3", "fix-ci", &fix, "plan"))
             .await;
         assert!(reply_text(&other).contains("has a record already"));
+        // A skill with a record is in no listing, so a changed text sends
+        // the assistant to no listing.
+        let changed = daemon
+            .handle_request(UID, record_skill("r-4", "fix-ci", "old", "list_files"))
+            .await;
+        assert!(reply_text(&changed).contains("has a record already"));
         let Response::Skills { skills, .. } = daemon.handle_request(UID, Request::Skills).await
         else {
             panic!("no listing");
@@ -8694,7 +8761,10 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(steps("tidy"), ["list_files"]);
-        assert_eq!(steps("fix-ci"), ["fetch", "grep", "write", "test"]);
+        assert_eq!(
+            steps("fix-ci"),
+            ["web_fetch", "list_files", "write_file", "read_file"]
+        );
     }
 
     /// Issue 566: the skills folder is the one source, so an edit of a
@@ -8763,6 +8833,13 @@ mod tests {
             serde_json::json!([{"name": "fix-ci", "text": read}])
         );
         assert!(!has_record(&mut daemon, "fix-ci").await);
+        // The same record may describe the new text too. It is kept for
+        // that text, so the skill is not due again.
+        let same = daemon
+            .handle_request(UID, record_skill("r-2", "fix-ci", &read, "web_fetch"))
+            .await;
+        assert_eq!(reply_text(&same), r#"log: {"recorded":"fix-ci"}"#);
+        assert_eq!(records_due(&mut daemon, "l-4").await, serde_json::json!([]));
     }
 
     /// Whether the listing shows a record for the kept skill `name`.
@@ -8918,6 +8995,24 @@ mod tests {
         );
     }
 
+    /// ADR `skills-consolidate-before-accept`: the overlap compares tool
+    /// names, so a draft whose record names an unknown tool is refused.
+    #[cfg(feature = "skills")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_draft_whose_record_names_an_unknown_tool_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut daemon = consolidating_daemon(dir.path());
+        daemon.tick().await.unwrap();
+        let Request::Chat { text, .. } = propose_ci("v-0", "fix-ci", "1. Fetch.") else {
+            panic!("a message");
+        };
+        let mistyped = daemon
+            .handle_request(UID, request("v-0", &text.replace("list_files", "grep")))
+            .await;
+        assert!(reply_text(&mistyped).contains("step 2 of the record names `grep`"));
+        assert_eq!(waiting_drafts(&mut daemon).await, []);
+    }
+
     #[cfg(feature = "skills")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_draft_that_does_what_a_kept_skill_does_revises_it() {
@@ -8930,7 +9025,7 @@ mod tests {
             .await;
         let drafts = waiting_drafts(&mut daemon).await;
         assert!(
-            drafts[0].record.contains("grep_files"),
+            drafts[0].record.contains("list_files"),
             "the record is kept"
         );
         assert_eq!(drafts[0].variant_of, "");
@@ -11655,6 +11750,84 @@ mod tests {
         assert_eq!(reply_text(&shown).len(), long.len(), "the read is whole");
     }
 
+    /// Whether each snapshot of the workspace beside `db` is a codec
+    /// envelope. The workspace must have one or more.
+    #[cfg(feature = "sealed-keys")]
+    fn all_snapshots_encrypted(db: &Path) -> bool {
+        let files: Vec<_> = std::fs::read_dir(crate::tools::workspace_for(db))
+            .unwrap()
+            .flat_map(|scope| std::fs::read_dir(scope.unwrap().path()).unwrap())
+            .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+            .collect();
+        assert_ne!(files.len(), 0, "the workspace has a snapshot");
+        files.iter().all(|bytes| {
+            serde_json::from_slice(bytes)
+                .is_ok_and(|value| autumn_harvest::payload_codec::is_codec_envelope(&value))
+        })
+    }
+
+    /// A workspace from before the key loads, and one read encrypts it. A
+    /// rotation of the ring keeps it (ADR
+    /// `the-workspace-is-encrypted-at-rest`).
+    #[cfg(feature = "sealed-keys")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plain_workspace_is_encrypted_after_a_read_and_survives_a_rotation() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let key = |byte: u8| base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+        let open = |vars: Vec<(&'static str, String)>| {
+            let env: crate::house_keys::Env = Arc::new(move |name: &str| {
+                let found = vars.iter().find(|(var, _)| *var == name);
+                found.map(|(_, value)| value.clone())
+            });
+            let extras = Extras {
+                keys: Arc::new(crate::house_keys::HouseKeys::open(&db, &env).unwrap()),
+                ..Extras::default()
+            };
+            let model = Arc::new(MemoryModel::default());
+            Daemon::open_with(&db, &config(), model, UID, false, extras).unwrap()
+        };
+        let listed = |response: &Response| matches!(response, Response::Workspace { files } if files.len() == 1);
+
+        let mut daemon = open(Vec::new());
+        daemon
+            .handle_request(UID, request("w-1", "save notes/tea.md green tea"))
+            .await;
+        assert!(!all_snapshots_encrypted(&db));
+        drop(daemon);
+
+        let mut daemon = open(vec![(crate::house_keys::KEY_VAR, key(1))]);
+        assert!(listed(
+            &daemon.handle_request(UID, Request::Workspace).await
+        ));
+        assert!(!all_snapshots_encrypted(&db), "a page writes nothing");
+        let shown = daemon
+            .handle_request(UID, request("w-2", "show notes/tea.md"))
+            .await;
+        assert_eq!(reply_text(&shown), "green tea");
+        assert!(all_snapshots_encrypted(&db));
+        drop(daemon);
+
+        let mut daemon = open(vec![
+            (crate::house_keys::KEY_VAR, key(2)),
+            (crate::house_keys::KEY_ID_VAR, String::from("k2")),
+            (crate::house_keys::RETIRED_VAR, format!("k1={}", key(1))),
+        ]);
+        assert!(listed(
+            &daemon.handle_request(UID, Request::Workspace).await
+        ));
+        let saved = daemon
+            .handle_request(UID, request("w-3", "save notes/tea.md black tea"))
+            .await;
+        assert_eq!(reply_text(&saved), "noted");
+        assert!(all_snapshots_encrypted(&db));
+        let shown = daemon
+            .handle_request(UID, request("w-4", "show notes/tea.md"))
+            .await;
+        assert_eq!(reply_text(&shown), "black tea");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_owner_reads_the_workspace_and_no_one_else() {
         use crate::protocol::WorkspaceEntry;
@@ -12529,7 +12702,7 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -12787,7 +12960,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["web_fetch"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]{extra}}}"#
                 ),
             )
         };
@@ -13057,7 +13230,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -13139,7 +13312,7 @@ mod tests {
                 UID,
                 request(
                     "s-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -13242,7 +13415,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["web_fetch"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;

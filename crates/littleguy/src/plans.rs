@@ -130,7 +130,21 @@ pub struct SkillsDir {
     consolidate: Arc<std::sync::RwLock<littleguy_core::config::SkillConsolidateConfig>>,
     run_tools: Arc<std::sync::RwLock<Option<RunTools>>>,
     mode: Arc<std::sync::RwLock<littleguy_core::config::SkillMode>>,
+    tools: Arc<std::sync::RwLock<Option<std::collections::BTreeSet<String>>>>,
 }
+
+/// The tools that the engine adds to a run by itself. The tool list of
+/// littleguy never holds them, and a skill may call each one.
+#[cfg(feature = "skills")]
+const ENGINE_TOOLS: [&str; 7] = [
+    autumn_harvest_agent::skill::LOAD_SKILL_TOOL,
+    autumn_harvest_agent::memory::MEMORY_TOOL,
+    autumn_harvest_agent::context_reset::SAVE_PROGRESS_TOOL,
+    autumn_harvest_agent::mesh::DELEGATE_TOOL,
+    autumn_harvest_agent::followup::FOLLOWUP_TOOL,
+    autumn_harvest_agent::SWEEP_TOOL,
+    crate::sandbox::TOOL,
+];
 
 #[cfg(feature = "skills")]
 impl std::fmt::Debug for SkillsDir {
@@ -191,6 +205,55 @@ impl SkillsDir {
             .consolidate
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sets the tools of the assistant, which the steps of a record may
+    /// name. They are known only after the skill tools are made.
+    pub fn set_tools(&self, names: std::collections::BTreeSet<String>) {
+        *self
+            .tools
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(names);
+    }
+
+    /// Why `record` is refused for the tools that it names, or `None`. The
+    /// overlap compares tool names, so a mistyped one hides a duplicate.
+    /// `also` names tools that count beside those of this agent. With no
+    /// tools set, nothing is refused.
+    fn unknown_tool(
+        &self,
+        record: &littleguy_core::skill_overlap::Record,
+        also: &[String],
+    ) -> Option<String> {
+        let tools = self
+            .tools
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        let known = |tool: &str| {
+            tools.contains(tool)
+                || ENGINE_TOOLS.contains(&tool)
+                || also.iter().any(|other| other.trim() == tool)
+        };
+        let (step, tool) = littleguy_core::skill_overlap::unknown_tool(record, known)?;
+        let dashed = tool.replace('_', "-");
+        let near: Vec<String> = tools
+            .iter()
+            .map(String::as_str)
+            .chain(ENGINE_TOOLS)
+            .filter(|other| crate::skills::near(&dashed, &other.replace('_', "-")))
+            .take(MAX_NEAR_TOOLS)
+            .map(|other| format!("`{other}`"))
+            .collect();
+        let near = if near.is_empty() {
+            String::new()
+        } else {
+            format!(" Close names: {}.", near.join(", "))
+        };
+        Some(format!(
+            "step {step} of the record names `{tool}`, and you have no such tool.{near} Name \
+             each tool exactly as you call it, and leave `tools` empty for a step that calls none"
+        ))
     }
 
     /// Sets where the tool calls of a run come from. The traces of a run
@@ -466,6 +529,10 @@ fn merges_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentEr
     Ok(Value::Array(due))
 }
 
+/// The most tools with a close name that a refused record lists.
+#[cfg(feature = "skills")]
+const MAX_NEAR_TOOLS: usize = 3;
+
 /// The most kept skills that `records_due` lists at once, so one turn
 /// can answer them all.
 #[cfg(feature = "skills")]
@@ -482,19 +549,22 @@ fn records_due(stores: &SqliteStores, shelf: &SkillsDir) -> Result<Value, AgentE
         return Ok(json!([]));
     }
     let skills = loaded_skills(shelf.get().as_deref());
-    let recorded: Vec<String> = crate::skill_consolidate::records(stores, &skills)?
-        .into_iter()
-        .filter(|kept| {
-            serde_json::from_str::<littleguy_core::skill_overlap::Record>(&kept.record).is_ok()
-        })
-        .map(|kept| kept.name)
-        .collect();
+    let records = stores.skill_records()?;
     Ok(skills
         .iter()
-        .filter(|skill| !recorded.contains(&skill.name))
+        .filter(|skill| !records.iter().any(|kept| holds(kept, skill)))
         .take(MAX_RECORDS_DUE)
         .map(|skill| json!({"name": skill.name, "text": digest_of(skill)}))
         .collect())
+}
+
+/// Whether `kept` is the record of `skill` now: it reads, and it describes
+/// the text that the skill has. A record of an older text gives way, so it
+/// does not count (issue 566).
+#[cfg(feature = "skills")]
+fn holds(kept: &littleguy_stores::skill_drafts::KeptRecord, skill: &crate::skills::Skill) -> bool {
+    crate::skill_consolidate::describes(kept, skill)
+        && serde_json::from_str::<littleguy_core::skill_overlap::Record>(&kept.record).is_ok()
 }
 
 /// The digest of the text of `skill`. A record describes one text, so
@@ -510,6 +580,12 @@ fn loaded_skills(dir: Option<&std::path::Path>) -> Vec<crate::skills::Skill> {
     dir.and_then(|dir| crate::skills::load(dir).ok())
         .map(|shelf| shelf.skills)
         .unwrap_or_default()
+}
+
+/// The refusal of a record for `name`, which has one.
+#[cfg(feature = "skills")]
+fn kept_record(name: &str) -> String {
+    format!("`{name}` has a record already. A record changes with an accepted draft of the skill")
 }
 
 /// `record_skill`: the record of a kept skill that has none (ADR
@@ -557,36 +633,45 @@ fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool>
                          record in `records_due`"
                     )));
                 };
+                let (current, stale) = match &before {
+                    Some(kept) if holds(kept, skill) => (Some(kept), None),
+                    other => (None, other.as_ref()),
+                };
+                let now = digest_of(skill);
                 // The record describes the text that the call read. A text
-                // that changed since then would keep a record of another one.
-                if digest_of(skill) != read {
+                // that changed since then would keep a record of another
+                // one. The refusal gives the new digest: records_due lists a
+                // few skills at a time, so it may leave this one out.
+                if now != read {
+                    if current.is_some() {
+                        return Err(refuse(kept_record(name)));
+                    }
                     return Err(refuse(format!(
                         "the text of `{name}` changed since records_due listed it. Read it \
-                         again with load_skill, and pass its new `text` from list_plans"
+                         again with load_skill, describe the new text, and pass \
+                         `text`: \"{now}\""
                     )));
                 }
                 let record = parsed_record(&input["record"])?;
                 let encoded = serde_json::to_string(&record)
                     .map_err(|error| refuse(format!("the record does not encode: {error}")))?;
-                let stale = before
-                    .as_ref()
-                    .filter(|kept| !crate::skill_consolidate::describes(kept, skill));
+                // A call that a restart runs again finds its own record. A
+                // tool of the record may be gone by then, such as one of a
+                // server that is down, so this check comes first.
+                if let Some(kept) = current {
+                    if kept.record == encoded {
+                        return Ok(json!({"recorded": name}));
+                    }
+                    return Err(refuse(kept_record(name)));
+                }
+                if let Some(reason) = shelf.unknown_tool(&record, &[]) {
+                    return Err(refuse(reason));
+                }
                 let text = (skill.description.as_str(), skill.body.as_str());
                 if stores.fill_skill_record(name, &encoded, text, stale, now_ms())? {
                     return Ok(json!({"recorded": name}));
                 }
-                // A call that a restart runs again finds its own record.
-                let same = stores
-                    .skill_records()?
-                    .into_iter()
-                    .any(|kept| kept.name == name && kept.record == encoded);
-                if same {
-                    return Ok(json!({"recorded": name}));
-                }
-                Err(refuse(format!(
-                    "`{name}` has a record already. A record changes with an accepted draft \
-                     of the skill"
-                )))
+                Err(refuse(kept_record(name)))
             }
         },
     )
@@ -637,7 +722,7 @@ fn eval_state(stores: &SqliteStores, draft: i64) -> Value {
     })
 }
 
-/// The JSON Schema of the eval cases of a skill draft.
+/// The JSON Schema of eval cases.
 #[cfg(feature = "skills")]
 pub fn evals_schema() -> Value {
     json!({
@@ -668,6 +753,21 @@ pub fn evals_schema() -> Value {
     })
 }
 
+/// The JSON Schema of the eval cases of a skill draft: [`evals_schema`] with
+/// the `differs` of a do-no-harm case.
+#[cfg(feature = "skills")]
+fn draft_evals_schema() -> Value {
+    let mut schema = evals_schema();
+    schema["description"] = json!(
+        "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer. Write tasks that the agent fails today without the skill: a case that scores the same with and without it measures nothing. At least one more case must test that the skill does no harm: the agent meets its task today, and its task asks for something other than what the skill does by default. Mark it with `differs`."
+    );
+    schema["items"]["properties"]["differs"] = json!({
+        "type": "string",
+        "description": "Only on a do-no-harm case: how this task differs from what the skill does by default, for example `the skill writes a table, and this task asks for one plain sentence`. Its checks must pass only when the answer does what the task asks. Such a case can be the same job with another output format, or with a step that the task says to skip.",
+    });
+    schema
+}
+
 /// The JSON Schema of the `record` of a draft (ADR
 /// `skills-consolidate-before-accept`).
 #[cfg(feature = "skills")]
@@ -689,7 +789,7 @@ fn record_schema() -> Value {
                             "type": "array",
                             "maxItems": littleguy_core::skill_overlap::MAX_STEP_TOOLS,
                             "items": {"type": "string"},
-                            "description": "The tools that the step calls, by name. None for a step that only thinks.",
+                            "description": "The tools that the step calls, each by its exact name. None for a step that only thinks.",
                         },
                     },
                     "required": ["verb"],
@@ -730,6 +830,17 @@ fn rivals(
 /// that does not parse or does not hold refuses the draft.
 #[cfg(feature = "skills")]
 pub fn parsed_evals(hypothesis: &str, evals: &Value) -> Result<String, AgentError> {
+    checked_evals(hypothesis, evals, littleguy_core::skill_gate::refusal)
+}
+
+/// The eval cases `evals`, encoded for the store, when they parse and
+/// `refusal` gives no reason against them.
+#[cfg(feature = "skills")]
+fn checked_evals(
+    hypothesis: &str,
+    evals: &Value,
+    refusal: fn(&str, &[littleguy_core::skill_gate::EvalCase]) -> Option<String>,
+) -> Result<String, AgentError> {
     let cases: Vec<littleguy_core::skill_gate::EvalCase> = serde_json::from_value(evals.clone())
         .map_err(|error| {
             refuse(format!(
@@ -737,7 +848,7 @@ pub fn parsed_evals(hypothesis: &str, evals: &Value) -> Result<String, AgentErro
                  {{\"contains\": text}} or {{\"absent\": text}}: {error}"
             ))
         })?;
-    if let Some(reason) = littleguy_core::skill_gate::refusal(hypothesis, &cases) {
+    if let Some(reason) = refusal(hypothesis, &cases) {
         return Err(refuse(reason));
     }
     serde_json::to_string(&cases)
@@ -844,6 +955,40 @@ fn merge_ask(merge: &Value) -> Result<Option<crate::skill_merge::MergeAsk>, Agen
                 "`merge` must be {{\"sources\": [names], \"sections\": [{{\"heading\", \"from\"}}]}}: {error}"
             ))
         })
+}
+
+/// The record of a draft of `propose_skill`, checked. Its steps name only
+/// tools of this agent, or of the sources of a merge across agents.
+#[cfg(feature = "skills")]
+fn drafted_record(
+    stores: &SqliteStores,
+    shelf: &SkillsDir,
+    record: &Value,
+    merge: Option<&crate::skill_merge::MergeAsk>,
+) -> Result<littleguy_core::skill_overlap::Record, AgentError> {
+    let record = parsed_record(record)?;
+    shelf
+        .unknown_tool(&record, &outside_tools(stores, merge)?)
+        .map_or(Ok(record), |reason| Err(refuse(reason)))
+}
+
+/// The tools that the sources of a merge across agents name. Another agent
+/// may have tools that this one lacks, and the merge keeps its steps.
+#[cfg(feature = "skills")]
+fn outside_tools(
+    stores: &SqliteStores,
+    merge: Option<&crate::skill_merge::MergeAsk>,
+) -> Result<Vec<String>, AgentError> {
+    let Some(ask) = merge.and_then(|merge| merge.outside) else {
+        return Ok(Vec::new());
+    };
+    Ok(crate::skill_merge::outside::asks(stores)?
+        .into_iter()
+        .filter(|open| open.id == ask)
+        .flat_map(|open| open.sources)
+        .flat_map(|source| source.record.steps)
+        .flat_map(|step| step.tools)
+        .collect())
 }
 
 /// The names of `not_a_duplicate_of`, and the sources of a merge: a
@@ -1117,7 +1262,10 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          1 to 5 evals, each a task with checks on its answer. The harness runs each task \
          at least 5 times with the skill and 5 times without it, read-only, and the owner \
          sees the draft only when it does at least as well. Write tasks whose answer shows \
-         the difference. Give its `record`: the trigger, the steps with the tools each one \
+         the difference. At least one eval must test that the skill does no harm: its task \
+         asks for something other than what the skill does by default, such as another \
+         output format, and its `differs` says how. The request wins over a skill, so write \
+         the body as your default and say that a request may change it. Give its `record`: the trigger, the steps with the tools each one \
          calls, the check and the boundary. A draft whose steps do what a kept skill does \
          becomes a revision of that skill, and one that does what a waiting draft does is \
          refused: revise that draft. When list_plans lists `merges_due`, merge those kept \
@@ -1149,7 +1297,7 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                     "enum": [littleguy_stores::skill_drafts::INVARIANT, littleguy_stores::skill_drafts::PROCEDURE],
                     "description": "invariant: a rule that holds for every task, such as never pushing to main. procedure: the steps of a kind of task.",
                 },
-                "evals": evals_schema(),
+                "evals": draft_evals_schema(),
                 "record": record_schema(),
                 "merge": merge_schema(),
             }),
@@ -1169,8 +1317,12 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                 }
                 let scope = parsed_scope(&input, shelf.mode())?;
                 let hypothesis = text(&input, "null_hypothesis")?;
-                let evals = parsed_evals(hypothesis, &input["evals"])?;
-                let record = parsed_record(&input["record"])?;
+                let evals = checked_evals(
+                    hypothesis,
+                    &input["evals"],
+                    littleguy_core::skill_gate::draft_refusal,
+                )?;
+                let record = drafted_record(&stores, &shelf, &input["record"], merge.as_ref())?;
                 let trace = crate::skill_consolidate::plain_trace(
                     shelf.run_tools(ctx.run_id.as_str()),
                 );
@@ -1868,7 +2020,7 @@ mod tests {
             "description": "Repair a red run.",
             "body": "1. Fetch.\n2. Grep.\n3. Fix.",
             "scope": "procedure", "null_hypothesis": "I did it by hand.",
-            "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+            "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}],
             "record": {"trigger": "t", "steps": [
                 {"verb": "v", "tools": ["a"]},
                 {"verb": "v", "tools": ["b"]},
@@ -1883,6 +2035,52 @@ mod tests {
         let again = propose.execute(input, &bare("call_7")).await.unwrap();
         assert_eq!(again["skill_draft"], first["skill_draft"]);
         assert_eq!(again["variant_of"], "fix-ci");
+    }
+
+    /// ADR `a-skill-proves-its-gain`: a draft with no case that tests for
+    /// harm is refused with what to add, and the marked case is stored.
+    #[cfg(feature = "skills")]
+    #[tokio::test]
+    async fn a_draft_needs_a_case_that_the_skill_does_no_harm() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let propose = propose_skill(&stores, &SkillsDir::default());
+        let input = |evals: Value| {
+            json!({
+                "name": "weekly-digest",
+                "description": "Write the digest.",
+                "body": "1. Write a table.",
+                "scope": "procedure", "null_hypothesis": "I wrote prose.",
+                "evals": evals,
+                "record": {"trigger": "t", "steps": [{"verb": "v"}], "check": "c", "boundary": "b"},
+            })
+        };
+        let gain = json!({"task": "Write the digest.", "checks": [{"contains": "|"}]});
+        let error = propose
+            .execute(input(json!([gain])), &bare("c1"))
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("does no harm"), "{error}");
+        assert!(error.message().contains("`differs`"), "{error}");
+        assert_eq!(stores.skill_drafts().unwrap(), []);
+        let harm = json!({
+            "task": "Write the digest as one sentence, with no table.",
+            "checks": [{"absent": "|"}],
+            "differs": "It asks for a sentence, not a table.",
+        });
+        let answer = propose
+            .execute(input(json!([gain, harm])), &bare("c2"))
+            .await
+            .unwrap();
+        let id = answer["skill_draft"].as_i64().unwrap();
+        let (draft, _) = stores.skill_draft_any(id).unwrap().unwrap();
+        let kept: Value = serde_json::from_str(&draft.evals).unwrap();
+        assert_eq!(kept, json!([gain, harm]));
+        // The schema names the field that the refusal asks for. An edit of
+        // the metaskill takes no such case.
+        let schema = propose.input_schema();
+        let case = |evals: &Value| evals["items"]["properties"]["differs"].clone();
+        assert!(case(&schema["properties"]["evals"]).is_object());
+        assert!(case(&evals_schema()).is_null());
     }
 
     /// ADR `skills-consolidate-before-accept`, step 3b: a draft gets the
@@ -1912,7 +2110,7 @@ mod tests {
                 "description": "Walk a repo.",
                 "body": body,
                 "scope": "procedure", "null_hypothesis": "I did it by hand.",
-                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}],
                 "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["run_script"]}], "check": "c", "boundary": "b"},
             })
         };
@@ -1967,7 +2165,7 @@ mod tests {
                 "description": "Write plainly.",
                 "body": "1. Use short words.",
                 "null_hypothesis": "I wrote plainly anyway.",
-                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}],
                 "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["a"]}], "check": "c", "boundary": "b"},
             });
             if let Some(scope) = scope {

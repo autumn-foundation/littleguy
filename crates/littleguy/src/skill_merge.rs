@@ -292,6 +292,7 @@ pub fn plan(
     let mut sources: Vec<String> = ask.sources.clone();
     sources.sort();
     let (cases, case_sources) = cases_of(&kept_cases_of(&sources, context), own);
+    keeps_harm_case(own, &cases)?;
     let merge = MergeOf {
         cluster: cluster.digest.clone(),
         sources: sources
@@ -388,7 +389,7 @@ fn check_sections(ask: &MergeAsk, body: &str) -> Result<(), String> {
 }
 
 /// The eval cases of a merge: the kept cases of `sources`, one of each in
-/// turn, then `own`, up to [`MAX_MERGE_CASES`]. The first case of each
+/// turn, then `own` with its do-no-harm cases first, up to [`MAX_MERGE_CASES`]. The first case of each
 /// source comes before any case of the assistant, so no measured source
 /// goes unchecked. Later cases leave room for the assistant's own, and
 /// each source gets a fair share when they do not all fit.
@@ -409,11 +410,32 @@ fn cases_of(kept: &[&[EvalCase]], own: &[EvalCase]) -> (Vec<EvalCase>, Vec<Optio
             }
         }
     }
-    for case in own.iter().take(MAX_MERGE_CASES.saturating_sub(cases.len())) {
+    // The do-no-harm cases come first, so they are the last to be cut.
+    let (harm, rest): (Vec<_>, Vec<_>) = own.iter().partition(|case| case.differs.is_some());
+    for case in harm
+        .into_iter()
+        .chain(rest)
+        .take(MAX_MERGE_CASES.saturating_sub(cases.len()))
+    {
         cases.push(case.clone());
         case_sources.push(None);
     }
     (cases, case_sources)
+}
+
+/// Refuses a merge whose sources fill the case cap, when that cuts each
+/// do-no-harm case of `own` and no source brings one. The merge would then
+/// gain with no test for harm (ADR `a-skill-proves-its-gain`).
+fn keeps_harm_case(own: &[EvalCase], cases: &[EvalCase]) -> Result<(), String> {
+    let has = |cases: &[EvalCase]| cases.iter().any(|case| case.differs.is_some());
+    if has(own) && !has(cases) {
+        return Err(format!(
+            "a merge measures at most {MAX_MERGE_CASES} cases, and the kept cases of its \
+             sources leave no room for your do-no-harm case. Ask the owner to retire a \
+             source first"
+        ));
+    }
+    Ok(())
 }
 
 /// The first source whose case fell, if any: a `with` trial on one of its

@@ -344,6 +344,7 @@ impl Kit {
             crate::tools::search_key(&self.keys).as_deref(),
             fetch_log,
         )
+        .workspace_codecs(self.keys.workspace_codecs())
         .with(self.mcp.clone())
         .with(outside);
         // A fresh reading of the time inside a long run (ADR 0065).
@@ -1174,6 +1175,8 @@ impl Kit {
         {
             self.tools = tools.all().to_vec();
         }
+        #[cfg(feature = "skills")]
+        let names = tools.names().into_iter().map(str::to_owned).collect();
         let assistant = harness(
             config,
             &models,
@@ -1206,6 +1209,10 @@ impl Kit {
         {
             (self.gate, self.gate_tools) = armed;
         }
+        // The steps of a skill record name these tools (ADR
+        // `skills-consolidate-before-accept`).
+        #[cfg(feature = "skills")]
+        self.skills_dir.set_tools(names);
         Ok(Assembled {
             harness: assistant,
             wake,

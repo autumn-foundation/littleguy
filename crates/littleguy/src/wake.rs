@@ -728,7 +728,8 @@ impl Wake {
         now: Timestamp,
     ) -> Option<(Kind, Timestamp)> {
         let at = crate::stamp::from_millis(due_ms?)?;
-        Some((planned_kind(held)?, at)).filter(|_| at <= now)
+        let kind = planned_kind(held)?;
+        (at <= now).then_some((kind, at))
     }
 
     /// Takes the overdue wake of `kind` at `at` from the engine timer, at

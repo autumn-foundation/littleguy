@@ -1076,6 +1076,49 @@ fn tick_outcome(
     }
 }
 
+/// What the tick that ended did: the newest run that no person started.
+/// When it is the last segment, `state` holds its answer, also from a model
+/// that does not stream.
+#[cfg(feature = "self-debug")]
+fn tick_trace(
+    live: &live::Live,
+    state: Option<&autumn_harvest_agent::AgentState>,
+) -> Option<crate::trace::TickTrace> {
+    let mut trace = live.traces().take_unprompted()?;
+    let last = state
+        .filter(|state| state.segments > 0 && run_id(state, state.segments - 1) == trace.run_id);
+    if let Some(answer) = last.and_then(|state| state.last_answer.as_deref()) {
+        trace.answer = crate::trace::one_line(answer);
+    }
+    Some(trace)
+}
+
+/// Writes the row of the tick of `wake`, its due time and its kind, that
+/// the daemon saw end at `now`. [`tick_outcome`] names the other values.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot write.
+#[cfg(feature = "self-debug")]
+fn log_tick(
+    stores: &SqliteStores,
+    wake: (Timestamp, crate::wake::Kind),
+    now: Timestamp,
+    skipped: Option<bool>,
+    finished: usize,
+    trace: Option<&crate::trace::TickTrace>,
+) -> Result<()> {
+    let (due, kind) = wake;
+    let concluded = tick_concluded(stores, trace);
+    stores.record_tick(&littleguy_stores::tick_log::Tick {
+        kind: kind.label().to_owned(),
+        due_ms: due.as_millisecond(),
+        seen_ms: now.as_millisecond(),
+        outcome: tick_outcome(skipped, finished, trace, concluded.as_deref()),
+    })?;
+    Ok(())
+}
+
 /// The time of the first pending wake in `stores`.
 #[cfg(feature = "followups")]
 fn next_wake(stores: &SqliteStores) -> Result<Option<Timestamp>> {
@@ -2869,10 +2912,6 @@ impl Daemon {
     /// # Errors
     ///
     /// Returns an error when the runtime cannot read the state.
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the job loop future must be Send, and the daemon is not Sync"
-    )]
     pub(super) async fn know_marks(&mut self) -> Result<()> {
         let colleague = Arc::clone(self.kit.untrusted.colleague());
         // Each reset of the colleague mark resets the mark of outside text
@@ -3135,18 +3174,7 @@ impl Daemon {
                 // With no heartbeat there is no precheck to skip a tick.
                 #[cfg(not(feature = "heartbeat"))]
                 let skipped = None;
-                // What the tick did: the newest run that no person started.
-                // When it is the last segment, the state holds its answer,
-                // also from a model that does not stream.
-                let trace = self.live.traces().take_unprompted().map(|mut trace| {
-                    let last = state.as_ref().filter(|state| {
-                        state.segments > 0 && run_id(state, state.segments - 1) == trace.run_id
-                    });
-                    if let Some(answer) = last.and_then(|state| state.last_answer.as_deref()) {
-                        trace.answer = crate::trace::one_line(answer);
-                    }
-                    trace
-                });
+                let trace = tick_trace(&self.live, state.as_ref());
                 // A restart forgets the pass of a reflection, so the precheck
                 // skips its tick. Only a trace says that the tick ran.
                 #[cfg(feature = "reflection")]
@@ -3155,18 +3183,7 @@ impl Daemon {
                 #[cfg(not(feature = "reflection"))]
                 let lost = false;
                 if !lost {
-                    let concluded = tick_concluded(stores, trace.as_ref());
-                    stores.record_tick(&littleguy_stores::tick_log::Tick {
-                        kind: kind.label().to_owned(),
-                        due_ms: due.as_millisecond(),
-                        seen_ms: now.as_millisecond(),
-                        outcome: tick_outcome(
-                            skipped,
-                            finished,
-                            trace.as_ref(),
-                            concluded.as_deref(),
-                        ),
-                    })?;
+                    log_tick(stores, (due, kind), now, skipped, finished, trace.as_ref())?;
                 }
             }
             // Only the tick log reads the kind and the count.

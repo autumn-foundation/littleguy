@@ -498,7 +498,7 @@ async fn a_camel_message_behind_a_decision_keeps_its_goal() {
         home.config.camel = vec![inbox_route(&home)];
         let mut daemon = home.open(&noon()).await;
         let waiting = daemon.handle_request(UID, request("c-1", GET)).await;
-        assert!(matches!(waiting, Response::Waiting { .. }), "{waiting:?}");
+        assert!(matches!(waiting, Response::Waiting { .. }));
         send_files(&mut daemon, &home, &[("a.txt", GET)]).await;
         assert_eq!(home.sent("GET"), 0);
         home.connect(daemon.connections.as_ref().unwrap()).await;
@@ -507,10 +507,7 @@ async fn a_camel_message_behind_a_decision_keeps_its_goal() {
         // The try before the connect is in the log too.
         let (camel, chat) = logged.split_last().unwrap();
         assert_eq!(camel.0, "a message from camel:inbox");
-        assert!(
-            !chat.is_empty() && chat.iter().all(|(goal, _)| goal == GET),
-            "{chat:?}"
-        );
+        assert!(!chat.is_empty() && chat.iter().all(|(goal, _)| goal == GET));
         stop(daemon).await;
     }
 }

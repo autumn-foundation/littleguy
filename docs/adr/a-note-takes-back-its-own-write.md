@@ -69,9 +69,17 @@ compensate, and its rows had no version.
 ## Consequences
 
 - Nothing changes for the owner until `Enforce`, which `lg` refused until
-  ADR `the-owner-undoes-a-step`. A shadow run keeps no undo registry. Under `shadow`, a `note`
-  call now reads as `(internal, clean)` and stops counting as a call that
-  `Enforce` would stop.
+  ADR `the-owner-undoes-a-step`. A shadow run keeps no undo registry.
+- Under `shadow`, a `note` call does not count as a call that `Enforce`
+  would stop. The engine alone would count it: a shadow run holds no undo
+  token, so it keeps the class clamp and reads the call as `(internal,
+  irreversible)`. So under `shadow` the profile waives that cell for each
+  `Internal` tool that compensates, and for each read, as `Enforce` does
+  (issues #555 and #556). A waiver changes no decision in shadow.
+- One limit stays. No waiver lowers the pivot rule, and in a shadow run a
+  `note` write still ends its unit. So a later call of the same op can
+  count as a pivot ask that `Enforce` would not make. Only the engine can
+  fix that.
 - A tick may write a note (ADR 0029). Under `Enforce` the table allows
   `(internal, clean)`, so a tick keeps its note writes. Nobody undoes a
   tick, because its op ends before anyone can ask.

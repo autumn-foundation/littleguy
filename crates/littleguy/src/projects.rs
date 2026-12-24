@@ -1296,7 +1296,8 @@ async fn check_tree(
             "run_code"
         };
         return Err(refuse(format!(
-            "the branch would change `{}`. A branch never changes .github/ or .git. Restore it \
+            "the branch would change `{}`. A branch never changes .github/ or .git, or a \
+             name that Windows reads as one of them. Restore it \
              with {tool}, or sync with `discard`",
             shown_name(projects, &bad.path)
         )));

@@ -2182,7 +2182,8 @@
           "enum": [
             "process",
             "firecracker",
-            "host"
+            "host",
+            "seatbelt"
           ],
           "type": "string"
         },

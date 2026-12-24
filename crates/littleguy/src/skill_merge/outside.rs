@@ -20,13 +20,18 @@ use littleguy_core::skill_gate::{self, EvalCase};
 use littleguy_stores::SqliteStores;
 
 use super::{MergeAsk, MergeContext, MergeOf, MergeSource, cases_of, check_sections};
-use crate::protocol::OutsideSource;
+use crate::protocol::{OpenMergeAsk, OutsideSource};
 
 /// The fewest sources of an ask.
 pub const MIN_SOURCES: usize = 2;
 
 /// The most sources of an ask.
 pub const MAX_SOURCES: usize = 8;
+
+/// The most asks that `list_plans` lists at once, the oldest first. Each
+/// one carries the whole text of its sources, so the read stays small. The
+/// next ask is listed once a draft answers one or the owner closes one.
+pub const MAX_DUE: usize = 5;
 
 /// The most characters of the key of an ask, and of an agent name.
 const MAX_KEY_CHARS: usize = 200;
@@ -42,6 +47,8 @@ pub struct Ask {
     pub sources: Vec<OutsideSource>,
     /// The name of its waiting merge draft, if one waits.
     pub drafted: Option<String>,
+    /// The merge draft that answers it, waiting or closed as `no_gain`.
+    pub draft: Option<i64>,
     /// Whether the gate closed its merge draft as `no_gain`. The owner
     /// then decides on that draft, and no new draft is asked for.
     pub failed: bool,
@@ -88,6 +95,11 @@ pub fn digest(sources: &[OutsideSource]) -> String {
 pub fn refusal(key: &str, sources: &[OutsideSource], present: &[String]) -> Option<String> {
     if key.trim().is_empty() || key.chars().count() > MAX_KEY_CHARS {
         return Some(format!("`key` must hold 1 to {MAX_KEY_CHARS} characters"));
+    }
+    // The store joins the key of a closed ask and its number with a control
+    // character.
+    if key.chars().any(char::is_control) {
+        return Some(String::from("`key` must hold no control character"));
     }
     if !(MIN_SOURCES..=MAX_SOURCES).contains(&sources.len()) {
         return Some(format!(
@@ -213,23 +225,29 @@ pub fn take(
 /// Returns an error when the store fails.
 pub fn asks(stores: &SqliteStores) -> Result<Vec<Ask>, AgentError> {
     let waiting = super::waiting(stores)?;
-    let failed: Vec<MergeOf> = stores
+    let failed: Vec<(i64, MergeOf)> = stores
         .failed_skill_merges(i64::MAX)?
         .iter()
-        .filter_map(super::of)
+        .filter_map(|draft| super::of(draft).map(|merge| (draft.id, merge)))
         .collect();
     Ok(stores
         .open_outside_merges()?
         .into_iter()
         .filter_map(|open| {
             let sources: Vec<OutsideSource> = serde_json::from_str(&open.sources).ok()?;
+            let drafted = waiting
+                .iter()
+                .find(|(_, merge)| merge.outside == Some(open.id))
+                .map(|(draft, _)| draft);
+            let failed = failed
+                .iter()
+                .find(|(_, merge)| merge.outside == Some(open.id))
+                .map(|(draft, _)| *draft);
             Some(Ask {
                 id: open.id,
-                drafted: waiting
-                    .iter()
-                    .find(|(_, merge)| merge.outside == Some(open.id))
-                    .map(|(draft, _)| draft.name.clone()),
-                failed: failed.iter().any(|merge| merge.outside == Some(open.id)),
+                drafted: drafted.map(|draft| draft.name.clone()),
+                draft: drafted.map(|draft| draft.id).or(failed),
+                failed: failed.is_some(),
                 digest: open.digest,
                 sources,
             })
@@ -257,7 +275,7 @@ pub fn plan(
         .iter()
         .find(|open| open.id == id)
         .ok_or_else(|| {
-            format!("no merge {id} is open. `merges_due` of list_plans lists each open one")
+            format!("no merge {id} is open. `merges_due` of list_plans lists the open ones")
         })?;
     if found.failed {
         return Err(String::from(
@@ -386,11 +404,25 @@ pub fn decline(stores: &SqliteStores, digest: &str) -> Result<bool, AgentError> 
     Ok(false)
 }
 
-/// The open asks that wait for a merged draft, for `list_plans`.
+/// The ask `ask` as the owner reads it.
+#[must_use]
+pub fn open_row(ask: &Ask) -> OpenMergeAsk {
+    OpenMergeAsk {
+        id: ask.id,
+        digest: ask.digest.clone(),
+        sources: ask.sources.iter().map(label).collect(),
+        draft: ask.draft,
+        failed: ask.failed,
+    }
+}
+
+/// The oldest [`MAX_DUE`] open asks that wait for a merged draft, for
+/// `list_plans`.
 #[must_use]
 pub fn due(asks: &[Ask]) -> Vec<serde_json::Value> {
     asks.iter()
         .filter(|ask| ask.due())
+        .take(MAX_DUE)
         .map(|ask| {
             let sources: Vec<serde_json::Value> = ask
                 .sources

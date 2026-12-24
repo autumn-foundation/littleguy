@@ -303,7 +303,8 @@ struct Write {
     /// The kind that the write takes for the kernel. A fact whose key
     /// matches an entry reads as a change of that entry, since the store
     /// below turns it into a replace. From the pass it is a supersede, and
-    /// from the `memory` tool a replace.
+    /// from the `memory` tool a replace. A replace from the pass that keeps
+    /// the key of its entry is the same change, so it is a supersede too.
     as_edit: Edit,
     /// The block that the write changes, or `None` when the scope has none.
     block: Option<MemoryBlock>,
@@ -423,17 +424,14 @@ impl Held {
         // the same entry. Otherwise a padded `old` reads as no entry, so as
         // a tagged one, and the engine still ends the clean entry.
         let unique = |old: &str| list_marker::find_unique(entries, old).cloned();
+        // An exact copy counts too: the tag makes it differ, and the store
+        // below then replaces the entry.
+        let restates =
+            |entry: &String, text: &str| entry == text || fact_key::same_fact(entry, text);
         let (as_edit, old_entry) = match op {
             MemoryOp::Add { text, .. } => {
                 let replaces = fact_key::is_fact(text)
-                    .then(|| {
-                        entries
-                            .iter()
-                            // An exact copy counts too: the tag makes it differ,
-                            // and the store below then replaces the entry.
-                            .find(|entry| *entry == text || fact_key::same_fact(entry, text))
-                            .cloned()
-                    })
+                    .then(|| entries.iter().find(|entry| restates(entry, text)).cloned())
                     .flatten();
                 let as_edit = match (&replaces, pass) {
                     (None, _) => Edit::Add,
@@ -442,7 +440,22 @@ impl Held {
                 };
                 (as_edit, replaces)
             }
-            MemoryOp::Replace { old, .. } => (Edit::Replace, unique(old)),
+            MemoryOp::Replace { old, text, .. } => {
+                let changes = unique(old);
+                // The model of the pass picks the verb. A fact that takes the
+                // place of a fact of its key must not depend on that choice
+                // (issue 572). A replace that changes the key stays a
+                // replace: the same fact as an add ends no entry.
+                let supersedes = pass
+                    && fact_key::is_fact(text)
+                    && changes.as_ref().is_some_and(|entry| restates(entry, text));
+                let as_edit = if supersedes {
+                    Edit::Supersede
+                } else {
+                    Edit::Replace
+                };
+                (as_edit, changes)
+            }
             MemoryOp::Remove { old, .. } => (Edit::Remove, unique(old)),
         };
         Ok(Write {
@@ -628,9 +641,7 @@ pub async fn keep(
             "held entry {id} changed since you read it: read it again"
         ));
     }
-    // A saved attempt may have applied before a crash, so only a first
-    // attempt checks that its entry is still there.
-    if entry.attempt.is_none() && gone(store, &entry).await? {
+    if gone(store, &entry).await? {
         let now = jiff::Timestamp::now().as_millisecond();
         record
             .decide_held(id, HeldState::Stale, now)
@@ -660,14 +671,8 @@ pub async fn keep(
 }
 
 /// Whether the entry that `entry` replaces or removes is gone from its
-/// block: no entry holds its text, as the engine looks for it
-/// (`find_unique`). Two entries that hold it are not gone, and the engine
-/// refuses that edit with its own reason. An add changes no entry, so it
-/// is never gone.
+/// block. An add changes no entry, so it is never gone.
 async fn gone(store: &dyn MemoryStore, entry: &HeldEntry) -> Result<bool, String> {
-    let Some(old) = entry.edit.old() else {
-        return Ok(false);
-    };
     let blocks = store
         .load(&MemoryScope::new(entry.scope.clone()))
         .await
@@ -676,8 +681,41 @@ async fn gone(store: &dyn MemoryStore, entry: &HeldEntry) -> Result<bool, String
         .iter()
         .find(|block| block.label == entry.block)
         .map_or(&[], |block| block.entries.as_slice());
-    let old = old.trim();
-    Ok(!old.is_empty() && !entries.iter().any(|each| each.contains(old)))
+    Ok(ended(entries, &entry.edit, entry.attempt.is_some()))
+}
+
+/// Whether `edit` must not apply to `entries`, because the entry that it
+/// changes is gone. `tried` says that an earlier keep of it may have
+/// applied.
+///
+/// The hold keeps the whole text of the entry, so only an equal entry is
+/// that entry. The engine edits any entry that contains the text. A newer
+/// entry can contain it, and the owner never read that entry (issue 571).
+/// Two entries can contain the text when one is equal. The engine then
+/// refuses the edit with its own reason.
+///
+/// A keep that applied before a crash also leaves no equal entry. Its retry
+/// must reach the store, which replays the apply. But when another entry
+/// contains the old text, a keep that did not apply would change that
+/// entry. So the retry goes on only when that entry is the one that this
+/// edit wrote.
+fn ended(entries: &[String], edit: &HeldEdit, tried: bool) -> bool {
+    let Some(old) = edit.old().map(str::trim) else {
+        return false;
+    };
+    if entries.iter().any(|entry| entry.trim() == old) {
+        return false;
+    }
+    if !tried {
+        return true;
+    }
+    entries
+        .iter()
+        .filter(|entry| entry.contains(old))
+        .any(|entry| match edit {
+            HeldEdit::Replace { text, .. } => !entry.contains(text.trim()),
+            HeldEdit::Add { .. } | HeldEdit::Remove { .. } => true,
+        })
 }
 
 /// Applies `op`, the edit of an owner decision, once for its row (issue

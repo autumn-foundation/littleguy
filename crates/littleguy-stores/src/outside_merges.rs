@@ -26,6 +26,11 @@ pub const ACCEPTED: &str = "accepted";
 /// The most asks that no longer wait that the store keeps.
 pub const MAX_CLOSED: i64 = 20;
 
+/// What joins the key of a closed ask and its number, once the key is
+/// free. The caller refuses an owner key with a control character, so no
+/// owner key equals a freed one.
+const FREED: &str = "\u{1f}";
+
 /// One merge that the owner asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutsideMerge {
@@ -85,9 +90,9 @@ impl SqliteStores {
                 return Ok(id);
             }
             tx.execute(
-                "UPDATE outside_merges SET key = key || ':' || id \
+                "UPDATE outside_merges SET key = key || ?2 || id \
                  WHERE key = ?1 AND state <> 'open'",
-                params![key],
+                params![key, FREED],
             )?;
             tx.execute(
                 "INSERT INTO outside_merges (key, sources, digest, state, created_ms) \

@@ -73,7 +73,9 @@ fn times(conn: &Connection, agent: Agent<'_>, since_ms: i64) -> Result<Vec<i64>,
 }
 
 /// Whether `db` keeps an op of `agent`, of any kind, that arrived at or
-/// before `at_ms`. A purge deletes the oldest runs, so an op that old
+/// before `at_ms`.
+///
+/// A purge deletes the oldest runs, so an op that old
 /// tells that a window from `at_ms` lost nothing. A clear of the
 /// transcript leaves no mark of a purge, so the transcript of the oldest
 /// run cannot tell one. A file with no run keeps no op.

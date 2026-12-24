@@ -107,7 +107,8 @@ pub use config::{
     RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
     SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig,
     SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig,
-    chat_user, discord_sender, env_name_refusal, san_mateo_integration, slack_sender, toml_as_json,
+    chat_user, discord_sender, env_name_refusal, is_rust_channel, rust_channel,
+    san_mateo_integration, slack_sender, toml_as_json,
 };
 /// The shared integration table of the San Mateo crate.
 pub use san_mateo::settings::IntegrationSettings;

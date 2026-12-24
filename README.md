@@ -1144,6 +1144,12 @@ sandbox at the next start. A reload keeps the toolchain of the start,
 and names `sandbox.toolchains` as a part that waits.
 [ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
 
+The sandbox gets the `rustup default` of the host, not the toolchain that
+a project names in its `rust-toolchain.toml`. `lg serve` logs a warning at
+start for a `read_only` project that names another one. To build with it,
+make it the default (`rustup default 1.99.1`) and restart `lg serve`, or
+name it with the long form below.
+
 The long form names each path itself. With `files = "private"`,
 `read_only` mounts host folders in the new root of each call. `path` puts
 folders before the `PATH` of each call, and `[sandbox.env]` gives each
@@ -1171,7 +1177,10 @@ RUSTFLAGS = "-Clinker-features=-lld"
 ```
 
 The code then runs `cargo build --offline --locked --manifest-path
-/home/sprite/src/myproject/Cargo.toml --target-dir target`. The new root
+/home/sprite/src/myproject/Cargo.toml --target-dir target`. A read-only
+project needs its `Cargo.lock`: with none, cargo tries to write one and
+fails, with `Read-only file system (os error 30)` when `--locked` is off.
+Run `cargo generate-lockfile` in the project on the host first. The new root
 has no `/proc`, so three parts of the toolchain need help:
 
 - The rustup proxies in `~/.cargo/bin` do not start. `path` names the

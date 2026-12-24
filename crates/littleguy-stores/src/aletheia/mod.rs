@@ -48,7 +48,7 @@ mod entities;
 #[cfg(feature = "explore")]
 pub mod explore;
 mod fill;
-mod graph;
+pub(crate) mod graph;
 pub mod health;
 mod index;
 mod log;

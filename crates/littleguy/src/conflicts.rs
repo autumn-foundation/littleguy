@@ -427,6 +427,57 @@ async fn meaning(
         .collect()
 }
 
+/// What ended an entry that the owner called wrong. The list of ends shows
+/// it in the place of the newer fact.
+pub const BY_OWNER: &str = "the owner: this is wrong";
+
+/// Ends the entry `text` of `block`, because the owner says that it is
+/// wrong (ADR `the-elder-brain`). It keeps an end that the owner can
+/// restore.
+///
+/// The engine removes an entry that contains the old text. So this finds the
+/// entry by equality first, and a stale text ends nothing.
+///
+/// # Errors
+///
+/// Returns a message for the owner when the block holds no such entry, or
+/// the edit or the record fails.
+pub async fn end_for_owner(
+    record: &SqliteStores,
+    store: &dyn MemoryStore,
+    scope: &MemoryScope,
+    block: &str,
+    text: &str,
+) -> Result<(), String> {
+    let blocks = store
+        .load(scope)
+        .await
+        .map_err(|error| format!("the memory did not load: {error}"))?;
+    let held = blocks
+        .iter()
+        .find(|each| each.label == block)
+        .is_some_and(|each| each.entries.iter().any(|entry| entry == text));
+    if !held {
+        return Err(format!(
+            "the block `{block}` does not hold this entry now; it may have changed"
+        ));
+    }
+    let now = jiff::Timestamp::now();
+    let remove = MemoryOp::Remove {
+        block: block.to_owned(),
+        old: text.to_owned(),
+    };
+    let key = EditKey::new(format!("owner-end:{}", now.as_nanosecond()));
+    store
+        .apply(scope, remove, &key)
+        .await
+        .map_err(|error| format!("the entry did not end: {error}"))?;
+    record
+        .record_end(scope.as_str(), block, text, BY_OWNER, now.as_millisecond())
+        .map_err(|error| format!("the entry ended, and its record did not write: {error}"))?;
+    Ok(())
+}
+
 /// Writes the ended entry `id` into its block again, in `store`, the
 /// memory store below `facts::Superseding`. Returns the end.
 ///

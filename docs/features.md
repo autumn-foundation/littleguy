@@ -162,6 +162,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | Feature | Default | What it builds | Crates it adds |
 |---|---|---|---|
 | `aletheia` | no | The memory blocks and the episode log in AletheiaDB, with the facts and episodes that `recall` finds by meaning (`aletheia`, ADR 0047). | `autumn-plugin-aletheiadb`, `rustix`, `tokio`, `toml` |
+| `backup-facts` | no | The live facts of a memory backup, for the warehouse of the Elder Brain (`backup_facts`, ADR `the-elder-brain`). | `autumn-plugin-aletheiadb`, `rustix`, `tokio`, `toml` |
 | `batch` | no | The batches that unattended model calls sent (`batches`, ADR `unhurried-turns-go-by-batch`). | none |
 | `camel` | no | The replies of the camel reply routes, by message id, and the run of each op (`camel_replies`, `camel_runs`, ADR 0054). | none |
 | `council` | no | What the council of the owner decided (`council`, ADR 0027). | none |

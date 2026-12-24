@@ -51,6 +51,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 #[cfg(feature = "aletheia")]
 pub mod aletheia;
 pub mod approvals;
+#[cfg(feature = "backup-facts")]
+pub mod backup_facts;
 #[cfg(feature = "batch")]
 pub mod batches;
 #[cfg(feature = "camel")]

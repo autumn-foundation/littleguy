@@ -150,7 +150,8 @@ pub fn bench_env(args: &BenchArgs) -> Result<Vec<(&'static str, String)>> {
 pub fn bench(root: &Path, args: &BenchArgs) -> Result<()> {
     check_tools(root)?;
     let mut command = sh::cargo()
-        .args(["bench", "--workspace", "--bench", "*", "--locked"])
+        .args(["bench", "--workspace", "--exclude", crate::BRAIN])
+        .args(["--bench", "*", "--locked"])
         .dir(root)
         .echo();
     if let Some(filter) = &args.filter {

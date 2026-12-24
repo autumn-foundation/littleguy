@@ -54,6 +54,9 @@ batch = []
 # The memory blocks and the episode log in AletheiaDB, with the facts and
 # episodes that `recall` finds by meaning (`aletheia`, ADR 0047).
 aletheia = ["dep:autumn-plugin-aletheiadb", "dep:rustix", "dep:tokio", "dep:toml"]
+# The live facts of a memory backup, for the warehouse of the Elder Brain
+# (`backup_facts`, ADR `the-elder-brain`).
+backup-facts = ["aletheia"]
 # `connect`: the Muse engine of AletheiaDB finds the facts and episodes
 # between topics (`semantic-reasoning`, ADR 0049).
 semantic-reasoning = ["aletheia", "autumn-plugin-aletheiadb/semantic-reasoning"]

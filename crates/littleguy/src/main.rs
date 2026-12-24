@@ -806,6 +806,15 @@ enum HeldCommand {
         /// The end id, from `lg memory ended`.
         id: i64,
     },
+    /// End an entry that is wrong. `lg memory ended` lists it, and `lg
+    /// memory restore` brings it back.
+    End {
+        /// The whole entry, as the block holds it.
+        text: String,
+        /// The label of its block.
+        #[arg(long, default_value = "memory")]
+        block: String,
+    },
     /// Record that two names are one thing, such as "Mark" and "the
     /// owner". A recall then follows both.
     Merge {
@@ -829,6 +838,9 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
         HeldCommand::Drop { id } => return ask(socket, &Request::MemoryDrop { id }).await,
         HeldCommand::Ended => return ask(socket, &Request::MemoryEnded).await,
         HeldCommand::Restore { id } => return ask(socket, &Request::MemoryRestore { id }).await,
+        HeldCommand::End { text, block } => {
+            return ask(socket, &Request::MemoryEnd { block, text }).await;
+        }
         HeldCommand::Merge { a, b } => return ask(socket, &Request::MemoryMerge { a, b }).await,
         HeldCommand::Unmerge { name } => {
             return ask(socket, &Request::MemoryUnmerge { name }).await;

@@ -123,3 +123,20 @@ fn the_hashing_embedder_needs_a_lower_floor_than_the_default() {
         assert!(super::word_overlap(newer, older) > floor, "{newer}");
     }
 }
+
+#[test]
+fn the_body_of_an_entry_has_no_date_no_tag_and_no_episodes() {
+    for (entry, body) in [
+        ("Mark likes tea", "Mark likes tea"),
+        ("Mark likes tea (2026-12-01)", "Mark likes tea"),
+        (
+            "Mark likes tea (2026-12-01) [episodes: 4, 5]",
+            "Mark likes tea",
+        ),
+        ("Mark likes tea (2026-12-01) [outside]", "Mark likes tea"),
+        ("the port is (8080)", "the port is (8080)"),
+        ("", ""),
+    ] {
+        assert_eq!(super::body(entry), body, "{entry}");
+    }
+}

@@ -87,6 +87,14 @@ pub(crate) fn split(entry: &str) -> (&str, &str, &str) {
         .map_or((head, "", episodes), |text| (text, TAG, episodes))
 }
 
+/// What `entry` states: its text with no date, no outside tag and no
+/// episode list.
+#[must_use]
+pub fn body(entry: &str) -> &str {
+    let (text, _, _) = split(entry);
+    text[..text.len() - date_len(text)].trim()
+}
+
 /// The length of the date at the end of `text`, ` (YYYY-MM-DD)`, or 0.
 pub(crate) fn date_len(text: &str) -> usize {
     const LEN: usize = 13;

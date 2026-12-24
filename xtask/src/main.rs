@@ -48,8 +48,12 @@ enum Command {
     /// Prepare a CI runner host. Each step uses sudo and runs only in CI.
     #[command(subcommand)]
     Runner(Runner),
-    /// Run every test of the workspace.
+    /// Run every test of the workspace, without `littleguy-brain`.
     Test,
+    /// Run clippy and the tests of `littleguy-brain`, the warehouse of the
+    /// Elder Brain. It builds DuckDB, a large C++ library, so no other
+    /// command builds that crate. CI runs it in a job of its own.
+    Brain,
     /// Measure line coverage and fail under the bound.
     Coverage(CoverageArgs),
     /// Verify the Verus proofs in `formal/verus`.
@@ -88,6 +92,9 @@ enum Command {
     /// Build the release `lg-acp` for this machine into `dist/`, with its
     /// SHA-256. The release workflow runs it on Linux, macOS and Windows.
     DistAcp,
+    /// Build the release `lg-brain`, the server of the Elder Brain, for
+    /// `x86_64` Linux into `dist/`, with its SHA-256.
+    DistBrain,
     /// Publish `dist/` as a GitHub release: a push to `main` replaces the
     /// `edge` prerelease, and a `v*` tag makes its release. CI only.
     Release,
@@ -179,10 +186,17 @@ fn fmt() -> Result<()> {
     cargo(&["fmt", "--all", "--check"])
 }
 
+/// The crate of the Elder Brain. It builds DuckDB, a large C++ library, so
+/// the commands of the workspace leave it out, and `cargo xtask brain` runs
+/// its gates (ADR `the-elder-brain`).
+pub const BRAIN: &str = "littleguy-brain";
+
 fn clippy() -> Result<()> {
     cargo(&[
         "clippy",
         "--workspace",
+        "--exclude",
+        BRAIN,
         "--all-targets",
         "--all-features",
         "--locked",
@@ -195,22 +209,41 @@ fn clippy() -> Result<()> {
 /// Runs the tests. A slow query plan fails them (ADR sql-profiling).
 fn test() -> Result<()> {
     sh::cargo()
-        .args(["test", "--workspace", "--all-features", "--locked"])
+        .args(["test", "--workspace", "--exclude", BRAIN])
+        .args(["--all-features", "--locked"])
         .dir(repo_root())
         .env("LG_SQL_STRICT", "1")
         .echo()
         .run()
 }
 
+/// Clippy and the tests of the Elder Brain.
+fn brain() -> Result<()> {
+    cargo(&[
+        "clippy",
+        "-p",
+        BRAIN,
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    cargo(&["test", "-p", BRAIN, "--locked"])
+}
+
 /// The arguments of the coverage run. The xtask crate is excluded: it drives
-/// tools, and its tests would need those tools installed. Every feature is
-/// on, so each integration counts.
+/// tools, and its tests would need those tools installed. [`BRAIN`] is
+/// excluded for its C++ build. Every feature is on, so each integration
+/// counts.
 fn coverage_args(fail_under: u8) -> Vec<String> {
     [
         "llvm-cov",
         "--workspace",
         "--exclude",
         "xtask",
+        "--exclude",
+        BRAIN,
         "--all-features",
         "--locked",
         "--fail-under-lines",
@@ -368,6 +401,45 @@ fn dist_acp() -> Result<()> {
     Ok(())
 }
 
+/// The cargo arguments that build the release `lg-brain`.
+const fn dist_brain_args() -> [&'static str; 9] {
+    [
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        BRAIN,
+        "--bin",
+        "lg-brain",
+        "--target",
+        DIST_TARGET,
+    ]
+}
+
+/// Builds the release `lg-brain` into `dist/`, with its SHA-256 beside it.
+/// zerg installs it on the Sprite of the Elder Brain of an owner (zerg ADR
+/// `the-elder-brain`).
+fn dist_brain() -> Result<()> {
+    let root = repo_root();
+    cargo(&dist_brain_args())?;
+    let built = root
+        .join("target")
+        .join(DIST_TARGET)
+        .join("release")
+        .join("lg-brain");
+    let out = root.join("dist");
+    fs::create_dir_all(&out)?;
+    let name = format!("lg-brain-{DIST_TARGET}");
+    let bytes = std::fs::read(&built).with_context(|| format!("reading {}", built.display()))?;
+    std::fs::copy(&built, out.join(&name))
+        .with_context(|| format!("copying {}", built.display()))?;
+    fs::write_string(
+        out.join(format!("{name}.sha256")),
+        sha256_line(&bytes, &name),
+    )?;
+    Ok(())
+}
+
 /// The committed JSON Schema of `lg.toml`. zerg renders its config form
 /// from it, so the release ships it beside the binary.
 const CONFIG_SCHEMA: &str = "docs/config/lg-config.schema.json";
@@ -402,6 +474,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Clippy => clippy(),
         Command::Runner(Runner::AllowUserns) => runner::allow_userns(),
         Command::Test => test(),
+        Command::Brain => brain(),
         Command::Coverage(args) => coverage(args),
         Command::Verus => verus::check(&repo_root()),
         Command::Mirror => {
@@ -416,6 +489,7 @@ fn run(command: &Command) -> Result<()> {
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
         Command::DistAcp => dist_acp(),
+        Command::DistBrain => dist_brain(),
         Command::Release => release::publish(&repo_root()),
         Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
@@ -469,6 +543,7 @@ mod tests {
         let args = coverage_args(85);
         assert_eq!(args.last().map(String::as_str), Some("85"));
         assert!(args.windows(2).any(|pair| pair == ["--exclude", "xtask"]));
+        assert!(args.windows(2).any(|pair| pair == ["--exclude", BRAIN]));
         assert!(args.iter().any(|arg| arg == "--all-features"));
     }
 
@@ -481,6 +556,15 @@ mod tests {
                 .any(|pair| pair == ["--target", DIST_TARGET])
         );
         assert!(args.contains(&"--locked"));
+    }
+
+    #[test]
+    fn the_elder_brain_ships_as_its_own_binary() {
+        let args = dist_brain_args();
+        assert!(args.windows(2).any(|pair| pair == ["-p", BRAIN]));
+        assert!(args.windows(2).any(|pair| pair == ["--bin", "lg-brain"]));
+        assert!(args.contains(&DIST_TARGET) && args.contains(&"--locked"));
+        assert!(!dist_args().contains(&BRAIN), "`lg` holds no DuckDB");
     }
 
     #[test]
@@ -518,6 +602,8 @@ mod tests {
             "labels",
             "onramp",
             "dist-acp",
+            "dist-brain",
+            "brain",
         ] {
             assert!(Cli::try_parse_from(["xtask", name]).is_ok(), "{name}");
         }

@@ -1,0 +1,43 @@
+[package]
+name = "littleguy-brain"
+description = "The Elder Brain: a warehouse of what the assistants of one owner remember, built from their memory backups"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The warehouse is a binary of its own (ADR `the-elder-brain`). DuckDB is a
+# large C++ build, and no `lg` needs it. So the gates of the workspace leave
+# this crate out, and `cargo xtask brain` runs them on it.
+[dependencies]
+anyhow = { workspace = true }
+autumn-web = { version = "0.12.0", default-features = false }
+clap = { workspace = true }
+duckdb = { version = "~1.20001", default-features = false, features = ["bundled", "parquet"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+littleguy-core = { workspace = true }
+littleguy-stores = { workspace = true, features = ["backup-facts"] }
+reqwest = { version = "0.13", default-features = false, features = ["http2", "rustls-no-provider", "stream"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11"
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[[bin]]
+name = "lg-brain"
+path = "src/bin/lg-brain.rs"
+
+[dev-dependencies]
+autumn-harvest-agent = { workspace = true }
+autumn-plugin-aletheiadb = { workspace = true }
+autumn-web = { version = "0.12.0", default-features = false, features = ["test-support"] }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

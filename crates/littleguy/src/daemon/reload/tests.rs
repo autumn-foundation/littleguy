@@ -99,6 +99,7 @@ async fn a_reload_applies_the_system_prompt_to_the_next_chat() {
         Response::Reloaded {
             applied: vec![String::from("system")],
             restart: vec![String::from("ui")],
+            notes: Vec::new(),
         }
     );
     assert!(daemon.config().system.contains("the new prompt"));
@@ -115,8 +116,35 @@ async fn a_reload_applies_the_system_prompt_to_the_next_chat() {
         Response::Reloaded {
             applied: Vec::new(),
             restart: vec![String::from("ui")],
+            notes: Vec::new(),
         }
     );
+}
+
+/// An owner who adds an old key and reloads reads what to write instead,
+/// and the grant of the old key applies (issue #370).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_names_each_retired_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    write(&file, "");
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Recorder::default()) as Arc<dyn AgentModel>;
+    let mut daemon = Daemon::open(&dir.path().join("lg.db"), &config, model, UID, false)
+        .unwrap()
+        .with_config_file(file.clone(), None);
+    write(&file, "[tools]\ntick_writes = \"workspace\"");
+    let answer = daemon.handle_request(UID, Request::Reload).await;
+    let Response::Reloaded { applied, notes, .. } = answer else {
+        panic!("no reload");
+    };
+    assert!(
+        applied.contains(&String::from("permissions")),
+        "the old key granted nothing"
+    );
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].contains("[permissions] unattended"));
+    assert!(daemon.config().permissions.workspace);
 }
 
 /// The engine reloads the profile of a paused assistant. The assistant
@@ -258,6 +286,7 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
     let unchanged = Response::Reloaded {
         applied: Vec::new(),
         restart: Vec::new(),
+        notes: Vec::new(),
     };
     assert_eq!(daemon.handle_request(UID, Request::Reload).await, unchanged);
 
@@ -268,6 +297,7 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
         Response::Reloaded {
             applied: Vec::new(),
             restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            notes: Vec::new(),
         }
     );
     assert_eq!(daemon.config(), &config);
@@ -284,6 +314,7 @@ async fn a_new_host_toolchain_waits_for_a_restart() {
         Response::Reloaded {
             applied: vec![String::from("approvals")],
             restart: vec![String::from(crate::sandbox::NEW_TOOLCHAIN)],
+            notes: Vec::new(),
         }
     );
     assert_eq!(daemon.config().approvals.timeout_secs, 120);
@@ -357,6 +388,7 @@ async fn a_file_without_owner_reloads_with_the_default_owner() {
         Response::Reloaded {
             applied: vec![String::from("system")],
             restart: Vec::new(),
+            notes: Vec::new(),
         }
     );
     assert_eq!(daemon.config().owner.as_str(), "snag");
@@ -549,6 +581,7 @@ fn the_answer_names_each_section() {
         Response::Reloaded {
             applied: vec![String::from("window")],
             restart: vec![String::from("hooks")],
+            notes: Vec::new(),
         }
     );
 }
@@ -799,6 +832,7 @@ async fn the_owner_profile_reaches_the_model_and_a_reload_changes_it() {
         Response::Reloaded {
             applied: vec![String::from("user")],
             restart: Vec::new(),
+            notes: Vec::new(),
         }
     );
     daemon.handle_request(UID, chat("m2")).await;

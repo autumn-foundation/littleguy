@@ -450,7 +450,11 @@ pub fn render(response: &Response) -> (String, bool) {
             ),
             false,
         ),
-        Response::Reloaded { applied, restart } => (render_reload(applied, restart), true),
+        Response::Reloaded {
+            applied,
+            restart,
+            notes,
+        } => (render_reload(applied, restart, notes), true),
         Response::History { turns } => (render_history(turns), true),
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
@@ -782,6 +786,29 @@ fn metaskill_line(metaskill: &crate::protocol::MetaskillEntry) -> String {
         "metaskill · {source} · version {version} · mode {}",
         metaskill.mode
     )
+}
+
+/// The answer to a command that changes the metaskill, as the CLI prints
+/// it: `done` and the version line in place of the skills listing. A
+/// failed sync still goes first, as in the listing. Any other answer, such
+/// as a refusal, prints as [`render`] does.
+#[must_use]
+pub fn render_metaskill_done(response: &Response, done: &str) -> (String, bool) {
+    let Response::Skills {
+        metaskill,
+        sync_failure,
+        ..
+    } = response
+    else {
+        return render(response);
+    };
+    let lines: Vec<String> = sync_failure
+        .iter()
+        .map(|failure| format!("error: {failure}"))
+        .chain(std::iter::once(done.to_owned()))
+        .chain(metaskill.iter().map(|metaskill| metaskill_line(metaskill)))
+        .collect();
+    (lines.join("\n"), true)
 }
 
 /// The metaskill, its version line first, and each problem of a refused
@@ -1845,8 +1872,9 @@ fn render_past(turns: &[PastTurn]) -> String {
         .join("\n\n")
 }
 
-/// The sections a reload applied, and the sections that wait.
-fn render_reload(applied: &[String], restart: &[String]) -> String {
+/// The sections a reload applied, the sections that wait, and what to
+/// write for each retired key.
+fn render_reload(applied: &[String], restart: &[String], notes: &[String]) -> String {
     let mut lines = vec![if applied.is_empty() {
         String::from("the config changed nothing that runs")
     } else {
@@ -1858,6 +1886,7 @@ fn render_reload(applied: &[String], restart: &[String]) -> String {
             restart.join(", ")
         ));
     }
+    lines.extend(notes.iter().map(|note| format!("note: {note}")));
     lines.join("\n")
 }
 
@@ -2011,15 +2040,18 @@ mod tests {
         let (text, ok) = render(&Response::Reloaded {
             applied: names(&["system", "camel"]),
             restart: names(&["ui"]),
+            notes: names(&["[tools] tick_writes is retired"]),
         });
         assert!(ok);
         assert_eq!(
             text,
-            "applied: system, camel\nat the next start of `lg serve`: ui"
+            "applied: system, camel\nat the next start of `lg serve`: ui\n\
+             note: [tools] tick_writes is retired"
         );
         let (text, _) = render(&Response::Reloaded {
             applied: Vec::new(),
             restart: Vec::new(),
+            notes: Vec::new(),
         });
         assert_eq!(text, "the config changed nothing that runs");
     }
@@ -2052,6 +2084,7 @@ mod tests {
         let (text, _) = render(&Response::Reloaded {
             applied: Vec::new(),
             restart: vec![String::from("ui")],
+            notes: Vec::new(),
         });
         assert!(!text.contains("applied:"), "{text}");
     }
@@ -2065,6 +2098,7 @@ mod tests {
             Response::Reloaded {
                 applied: Vec::new(),
                 restart: Vec::new(),
+                notes: Vec::new(),
             }
         );
     }
@@ -2097,6 +2131,34 @@ mod tests {
             kept: 1,
         });
         assert_eq!(text, "littleguy (on its own, earlier): The build broke.");
+    }
+
+    /// Issue #384: a write of the metaskill says so, and prints no list
+    /// of the skills. A failed sync and a refusal still show.
+    #[test]
+    fn a_metaskill_command_says_what_it_did() {
+        let mut listing = serde_json::json!({
+            "kind": "skills", "skills": [], "invalid": [], "drafts": [],
+            "metaskill": {"text": "# Metaskill\n", "shipped": false,
+                          "digest": "0123456789abcdef", "sections": [],
+                          "max_section_chars": 1500},
+        });
+        let read = |value: &serde_json::Value| serde_json::from_value::<Response>(value.clone());
+        let done = render_metaskill_done(&read(&listing).unwrap(), "the metaskill is written");
+        let line = "the metaskill is written\n\
+                    metaskill · edited · version 0123456789ab · mode shelf";
+        assert_eq!(done, (line.to_owned(), true));
+
+        listing["sync_failure"] = "no space".into();
+        let (text, ok) =
+            render_metaskill_done(&read(&listing).unwrap(), "the metaskill is written");
+        assert!(ok);
+        assert_eq!(text, format!("error: no space\n{line}"));
+
+        let refused = Response::Error {
+            message: String::from("the metaskill is not written: x"),
+        };
+        assert_eq!(render_metaskill_done(&refused, "done"), render(&refused));
     }
 
     #[test]

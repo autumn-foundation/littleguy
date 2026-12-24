@@ -22,7 +22,9 @@
 //! recall and each heartbeat precheck do. After the daemon stops, it runs
 //! the heartbeat precheck once on the same file. A recall runs
 //! twice, and the run reports the second, which finds the mirror of the
-//! plans level.
+//! plans level. The rhythm, the brief wait and the diary each run for the
+//! default window and for one that is longer than the kept runs
+//! (`sql/times.rs`).
 //!
 //! With `--skills`, the run profiles the skills listing alone, on a
 //! library of that many kept skills with their drafts, vets and eval runs
@@ -54,6 +56,7 @@ use smop::prelude::*;
 use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
 mod scripts;
+mod times;
 
 /// Arguments of `cargo xtask profile sql`.
 #[derive(Debug, Args)]
@@ -66,8 +69,8 @@ pub struct SqlArgs {
     pub write: Option<std::path::PathBuf>,
     /// After the measured reads, list the past conversations, open each
     /// one, find each phrase of the find phase, read the plans, the chat
-    /// thread and the unread count, and write each answer to this file, so
-    /// a change can show the same answers.
+    /// thread, the unread count and each read of `sql/times.rs`, and write
+    /// each answer to this file, so a change can show the same answers.
     #[arg(long)]
     pub answers: Option<std::path::PathBuf>,
     /// Profile the skills listing alone, with this many kept skills and no
@@ -757,7 +760,8 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     }
     seed_plans(root, &home, args.turns)?;
     seed_news(root, &home, args.turns)?;
-    let daemon = serve(&lg_bin, &home, &log, crate::profile::DAEMON_CONFIG)?;
+    let config = format!("{}{}", crate::profile::DAEMON_CONFIG, times::BRIEF_CONFIG);
+    let daemon = serve(&lg_bin, &home, &log, &config)?;
 
     let started = Instant::now();
     let before_seed = snapshot(&socket)?;
@@ -786,6 +790,7 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     plans(&socket, args.turns, &mut report)?;
     recall(&socket, &mut report)?;
     pages(&socket, &mut report)?;
+    times::run(&socket, &mut report)?;
     phase(
         &mut report,
         &format!(
@@ -816,6 +821,7 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
         // shows the same rows.
         all.push(ask(&socket, &serde_json::json!({"kind": "thread"}))?);
         all.push(ask(&socket, &serde_json::json!({"kind": "unread"}))?);
+        all.extend(times::answers(&socket)?);
         fs::write_string(root.join(path), &serde_json::to_string_pretty(&all)?)?;
         println!("{} answers: {}", all.len(), path.display());
     }

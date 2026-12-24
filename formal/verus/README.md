@@ -80,6 +80,7 @@ skip the download.
 | `src/tick_target.rs` `target` | `crates/littleguy-core/src/tick_target.rs` | The user of the brief gets exactly the brief ticks, and the user of the heartbeat exactly the heartbeat ticks that ended with an answer, each only while its delivery is on. An answer to a person, a reflection and a booked wake reach nobody |
 | `src/unread.rs` `tail_at`, `resume_from`, `resume_at`, `count_on`, `count_from`, `lemma_one_more` | `crates/littleguy-core/src/unread.rs` | The unread point is the last point at or before the seen count where the turns end with the seen prints. A seen turn never counts as news. When no point matches, every turn that stays is new. The count never overflows |
 | `src/vet_verdict.rs` `rank`, `worst_from`, `verdict_rank` | `crates/littleguy-core/src/vet_verdict.rs` | A committed high or an unjustified answer flags. When one answer flags, the whole text flags. A clear needs each answer low and justified. A failed call always flags |
+| `src/window_start.rs` `first_kept`, `first_from` | `crates/littleguy-core/src/window_start.rs` | A history that fits the window keeps each message. A cut lands only at a place where a history may start. When a place fits the window, the kept history fits it, and no longer history that starts at a place fits. When none fits, the last exchange stays whole |
 
 The test `verus_mirror` in `littleguy-core` fails when a mirrored body drifts
 from its Rust source.

@@ -10,6 +10,10 @@ Amended 2026-12-18 by [ADR: drift of a topic](drift-of-a-topic.md): a
 view may count ended facts inside a centre or a count, though never
 show one as a row. §1, §3 and the reverse brainstorm hold that rule.
 
+Amended 2026-12-23 by
+[ADR: changes between two times](changes-between-two-times.md):
+`changes` runs on the store and through no engine.
+
 Amended 2026-12-17: the first text said that many owners share one
 database, and that a copy keeps an engine from reading other owners.
 That is wrong. Each littleguy has its own database: one `lg serve`
@@ -125,7 +129,7 @@ answer, and a copy would hold the same nodes
 | `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning? |
 | `related` | Prophet | Which entities share neighbours, but no fact? It runs on a copy of the entity graph, not of the nodes ([ADR: related through shared entities](related-through-shared-entities.md)). |
 | `drift` | Aura, Thermos, Kairos, the drift math | How has what the memory held about a topic moved over time? It rebuilds one history on a copy ([ADR: drift of a topic](drift-of-a-topic.md)). |
-| `changes` | the temporal diff and Narrative | What changed in the memory between two times? |
+| `changes` | none: the temporal diff and Narrative do not fit | What changed in the memory between two times? It runs on the store ([ADR: changes between two times](changes-between-two-times.md)). |
 | `trail` | Ariadne | How does one topic lead to another? |
 | `unlinked` | Wormhole | Which memories are close in meaning, but tied by no entity or run? It runs on a copy with a vector index ([ADR: unlinked memories](unlinked-memories.md)). |
 

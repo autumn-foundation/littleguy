@@ -538,7 +538,7 @@ and turns on the `semantic-reasoning` cohort of AletheiaDB.
 ### Explore the memory
 
 `explore` looks at the memory in ways that `recall` and `connect` cannot.
-Each call picks one `view`, and each view runs an engine of AletheiaDB:
+Each call picks one `view`, and most views run an engine of AletheiaDB:
 
 | View | Engine | What it answers |
 |---|---|---|
@@ -552,6 +552,7 @@ Each call picks one `view`, and each view runs an engine of AletheiaDB:
 | `related` | Prophet, on a copy of the entity graph | The entities that share neighbours with one `entity` but no fact with it, with the facts that bridge them |
 | `unlinked` | Wormhole, on an indexed copy | Pairs of facts and episodes close in meaning that no entity or run ties together |
 | `drift` | Kairos, Aura and Thermos, on a copy that rebuilds a history | How what the memory held about a `topic` moved over time, with the facts that came in at each jump |
+| `changes` | None: it compares what the store recorded | What came, went and changed in the memory between `since` and `until`, with the old words beside the new. The last 7 days by default |
 
 ```text
 explore {"view": "thread", "topic": "the trip to Lisbon"}
@@ -562,10 +563,12 @@ explore {"view": "themes", "count": 5}
 explore {"view": "related", "entity": "zerg"}
 explore {"view": "unlinked", "threshold": 0.8}
 explore {"view": "drift", "topic": "the garden", "buckets": 4}
+explore {"view": "changes", "since": "2026-12-01"}
 ```
 
 It only reads, and it shows current entries of your own memory only; an
-`audit` flag also shows the entry that ended. A row of `duplicates` or
+`audit` flag also shows the entry that ended, and `changes` shows what
+left. A row of `duplicates` or
 `audit` can carry a `suggest`: the input of one `memory` call that fixes
 it. The assistant sends it with the `memory` tool, so the held writes
 apply to it as to any edit. A
@@ -584,15 +587,17 @@ the nodes that the view asks for, and that goes away when the call ends. A copy 
 view, and past the cap the call is refused whole. The `explore-copy`
 feature holds these views, on by default. `related` and `unlinked` also
 need `entity-graph`, and `explore-history` holds `drift`, whose centres count
-ended facts too, though no ended fact shows as a row. Facts from outside text
-never count in `drift` or `related`. The other views show them with
-`"outside": true`.
+ended facts too, though no ended fact shows as a row, and `changes`,
+which needs no copy. Facts from outside text never count in `drift` or
+`related`. The other views show them with `"outside": true`.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
 explains the copy and the views that come next,
 [ADR: related through shared entities](docs/adr/related-through-shared-entities.md)
 the `related` view, [ADR: unlinked memories](docs/adr/unlinked-memories.md)
-the `unlinked` view, and [ADR: drift of a topic](docs/adr/drift-of-a-topic.md)
-the `drift` view.
+the `unlinked` view, [ADR: drift of a topic](docs/adr/drift-of-a-topic.md)
+the `drift` view, and
+[ADR: changes between two times](docs/adr/changes-between-two-times.md)
+the `changes` view.
 
 ## Morning brief
 

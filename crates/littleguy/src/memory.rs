@@ -152,17 +152,22 @@ impl Stores {
     /// Returns a refusal when no entry is equal to `text`, or the error of
     /// the store.
     #[cfg(feature = "fact-conflicts")]
-    pub async fn remove_whole(
-        &self,
-        scope: &autumn_harvest_agent::memory::MemoryScope,
-        block: &str,
-        text: &str,
-        key: &autumn_harvest_agent::memory::EditKey,
-    ) -> Result<autumn_harvest_agent::memory::MemoryBlock, autumn_harvest_agent::AgentError> {
+    pub fn remove_whole<'a>(
+        &'a self,
+        scope: &'a autumn_harvest_agent::memory::MemoryScope,
+        block: &'a str,
+        text: &'a str,
+        key: &'a autumn_harvest_agent::memory::EditKey,
+    ) -> autumn_harvest_agent::model::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::memory::MemoryBlock, autumn_harvest_agent::AgentError>,
+    > {
         match self {
-            Self::Sqlite(stores) => stores.remove_whole(scope, block, text, key),
+            Self::Sqlite(stores) => Box::pin(std::future::ready(
+                stores.remove_whole(scope, block, text, key),
+            )),
             #[cfg(feature = "aletheia")]
-            Self::Aletheia(stores, _) => stores.remove_whole(scope, block, text, key).await,
+            Self::Aletheia(stores, _) => Box::pin(stores.remove_whole(scope, block, text, key)),
         }
     }
 }

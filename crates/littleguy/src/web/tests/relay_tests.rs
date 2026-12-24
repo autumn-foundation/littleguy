@@ -338,3 +338,29 @@ async fn a_relay_hook_checks_the_token_before_it_reads_the_body() {
     }
     assert_eq!(fake.sent().len(), 0);
 }
+
+/// A reply over the limit of one message goes out in parts, and a retry
+/// from zerg sends only the parts that did not go out (issue #586).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_reply_that_fails_in_its_middle_repeats_no_part_at_a_retry() {
+    let (rig, fake) = relay_rig().await;
+    let (a, b) = ("a".repeat(2_400), "b".repeat(2_400));
+    let long = message("mark", "slack", "1700.4", "U1", &format!("{a}\n{b}"));
+    fake.go_down_after(1);
+    post(&rig, MESSAGE, OWNER_TOKEN, &long)
+        .await
+        .assert_status(503);
+    assert_eq!(fake.sent().len(), 1);
+    fake.set_down(false);
+    post(&rig, MESSAGE, OWNER_TOKEN, &long)
+        .await
+        .assert_status(200);
+    let sent: Vec<String> = fake.sent().into_iter().map(|sent| sent.text).collect();
+    assert_eq!(
+        sent,
+        [
+            format!("littleguy (offline): you said '{a}"),
+            format!("{b}'")
+        ]
+    );
+}

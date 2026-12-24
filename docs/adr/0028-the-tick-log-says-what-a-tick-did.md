@@ -31,6 +31,11 @@ writes its row.
   nothing to tell (HEARTBEAT_OK)`. The answer is on one line, clipped to 280
   characters. A skipped tick still reads "skipped by the precheck". No
   schema change.
+- **The row names the refused calls** (issue #535). A policy, a reviewer
+  or a missing approval can stop a call before its tool runs, so no trace
+  holds it. The daemon reads those calls from the transcript of the tick.
+  For example `ran; called now; was refused write_file; answered: …`. A tick
+  that only tried a write no longer reads `no tool calls`.
 - **The row holds no message text but the tick's own answer.** The prompt
   of the tick and the conversation stay out. A tick's answer can repeat what
   a page said, so `recent_wakes` now carries the `untrusted_input` label.

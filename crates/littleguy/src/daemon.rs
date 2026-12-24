@@ -1000,6 +1000,59 @@ fn keep_research(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMess
     }
 }
 
+/// The part of an answer that an op wrote before a bound ended it, for
+/// `lg run` (issue #577). `before` and `after` are the states of the
+/// assistant around one message.
+///
+/// The engine gives such an op no answer when its last turn asks for a
+/// tool. So the part is the last text that the model wrote beside a tool
+/// round that ran. The turn that met the bound is not in the transcript:
+/// its text can claim work that never ran.
+///
+/// It is `None` unless that one op ran and did not fail. A failed op keeps
+/// the stop and the transcript of the op before it. After an interrupt or a
+/// full transcript, the last round is only in part done, so its text is no
+/// part of an answer either.
+pub fn part_of_answer(
+    before: Option<&autumn_harvest_agent::AgentState>,
+    after: &autumn_harvest_agent::AgentState,
+) -> Option<Response> {
+    use autumn_harvest_agent::{AgentStop, ChatRole};
+    let stop = after.last_stop.filter(|stop| {
+        matches!(
+            stop,
+            AgentStop::StepsExhausted
+                | AgentStop::TokensExhausted
+                | AgentStop::BudgetExceeded
+                | AgentStop::OutputCapped
+                | AgentStop::ReplyTooLarge
+                | AgentStop::LoopDetected
+        )
+    })?;
+    let ran_alone = before.map_or_else(
+        || after.segments == 1 && after.failures == 0,
+        |before| {
+            before.incarnation == after.incarnation
+                && after.segments == before.segments + 1
+                && after.failures == before.failures
+        },
+    );
+    if !ran_alone {
+        return None;
+    }
+    let start = after
+        .transcript
+        .iter()
+        .rposition(|message| message.role == ChatRole::User)?;
+    let text = after.transcript[start + 1..]
+        .iter()
+        .rev()
+        .filter(|message| message.role == ChatRole::Assistant)
+        .map(message_text)
+        .find(|text| !text.is_empty())?;
+    Some(answer_of(Some(stop), &text))
+}
+
 /// The answer to the person who asked `asked`, from the transcript: the
 /// last text of the assistant after the newest message with that text, and
 /// before the next message of anyone. A tick prompt is such a message, so a
@@ -1050,13 +1103,95 @@ fn message_text(message: &autumn_harvest_agent::ChatMessage) -> String {
         .join("\n\n")
 }
 
-/// What a tick that ran did: its tool calls and its answer.
+/// What the tick that just ended did: the newest run of `traces` that no
+/// person started. When it is the last segment, `state` holds its answer,
+/// also from a model that does not stream.
+#[cfg(feature = "self-debug")]
+fn tick_trace(
+    traces: &crate::trace::Traces,
+    state: Option<&autumn_harvest_agent::AgentState>,
+) -> Option<crate::trace::TickTrace> {
+    let mut trace = traces.take_unprompted()?;
+    let Some(state) = state else {
+        return Some(trace);
+    };
+    if state.segments > 0
+        && run_id(state, state.segments - 1) == trace.run_id
+        && let Some(answer) = state.last_answer.as_deref()
+    {
+        trace.answer = crate::trace::one_line(answer);
+    }
+    trace.refused = refused_in_tick(&state.transcript);
+    Some(trace)
+}
+
+/// The tools whose calls the harness refused in the newest tick of
+/// `transcript`, in order. A refused call never reaches its tool, so no
+/// trace holds it. The transcript holds both the call and the refusal.
+#[cfg(feature = "self-debug")]
+fn refused_in_tick(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<String> {
+    use autumn_harvest_agent::{ChatRole, ContentPart};
+    let asked = transcript.iter().rposition(|message| {
+        message.role == ChatRole::User && crate::wake::is_tick(&message_text(message))
+    });
+    let parts = asked.map_or(&[][..], |asked| &transcript[asked + 1..]);
+    let parts = parts
+        .iter()
+        .take_while(|message| message.role != ChatRole::User)
+        .flat_map(|message| &message.content);
+    // A provider can use a call id again in a later turn, so each result
+    // takes the newest call of its id.
+    let mut names = std::collections::HashMap::new();
+    let mut refused = Vec::new();
+    for part in parts {
+        match part {
+            ContentPart::ToolCall { id, name, .. } => {
+                names.insert(id.as_str(), name.as_str());
+            }
+            ContentPart::ToolResult {
+                tool_call_id,
+                content,
+            } if is_refusal(content) => {
+                if let Some(name) = names.get(tool_call_id.as_str()) {
+                    refused.push((*name).to_owned());
+                }
+            }
+            ContentPart::ToolResult { .. } | ContentPart::Text(_) => {}
+        }
+    }
+    refused
+}
+
+/// Whether `content` is the result of a call that did not run, because a
+/// policy or a reviewer refused it or no approval came. The engine gives
+/// the outcome as text only, so its fixed first words tell.
+#[cfg(feature = "self-debug")]
+fn is_refusal(content: &str) -> bool {
+    const REFUSALS: [&str; 3] = [
+        "denied by policy: ",
+        "denied: ",
+        "a reviewer rejected this call: ",
+    ];
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|result| {
+            let error = result.get("error")?.as_str()?;
+            Some(REFUSALS.iter().any(|refusal| error.starts_with(refusal)))
+        })
+        .unwrap_or(false)
+}
+
+/// What a tick that ran did: its tool calls, the calls that the harness
+/// refused, and its answer.
 #[cfg(feature = "self-debug")]
 fn ran_with(trace: &crate::trace::TickTrace) -> String {
-    let tools = if trace.tools.is_empty() {
-        String::from("no tool calls")
-    } else {
-        format!("called {}", trace.tools.join(", "))
+    let called = (!trace.tools.is_empty()).then(|| format!("called {}", trace.tools.join(", ")));
+    let refused =
+        (!trace.refused.is_empty()).then(|| format!("was refused {}", trace.refused.join(", ")));
+    let tools = match (called, refused) {
+        (Some(called), Some(refused)) => format!("{called}; {refused}"),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => String::from("no tool calls"),
     };
     let answer = if trace.answer.trim() == "HEARTBEAT_OK" {
         String::from("nothing to tell (HEARTBEAT_OK)")
@@ -1231,6 +1366,14 @@ pub struct Outgoing {
     pub track: Option<SenderId>,
     /// The message that this reply answers.
     pub message_id: String,
+}
+
+impl Outgoing {
+    /// The key of this reply on `service`. The same message that comes again
+    /// gives the same key.
+    fn key(&self, service: Service) -> String {
+        format!("reply:{service}:{}:{}", self.channel_id, self.message_id)
+    }
 }
 
 /// One cursor to read the missed history from.
@@ -3180,18 +3323,7 @@ impl Daemon {
                 // With no heartbeat there is no precheck to skip a tick.
                 #[cfg(not(feature = "heartbeat"))]
                 let skipped = None;
-                // What the tick did: the newest run that no person started.
-                // When it is the last segment, the state holds its answer,
-                // also from a model that does not stream.
-                let trace = self.live.traces().take_unprompted().map(|mut trace| {
-                    let last = state.as_ref().filter(|state| {
-                        state.segments > 0 && run_id(state, state.segments - 1) == trace.run_id
-                    });
-                    if let Some(answer) = last.and_then(|state| state.last_answer.as_deref()) {
-                        trace.answer = crate::trace::one_line(answer);
-                    }
-                    trace
-                });
+                let trace = tick_trace(self.live.traces(), state.as_ref());
                 let concluded = tick_concluded(stores, trace.as_ref());
                 stores.record_tick(&littleguy_stores::tick_log::Tick {
                     kind: kind.label().to_owned(),
@@ -5167,7 +5299,7 @@ pub enum ChatFailure {
 /// Runs one message and sends its reply, and says why when either step
 /// failed. The relay hook answers that error, so zerg tries the message
 /// again. The message id keys the op, so the retry runs nothing new and
-/// sends the last answer.
+/// sends the last answer, or the parts of it that did not go out.
 #[cfg_attr(
     not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
     expect(
@@ -5195,7 +5327,12 @@ async fn try_deliver(
         return Ok(());
     };
     if let Err(error) = chats
-        .send(service, &outgoing.channel_id, &outgoing.text)
+        .send_once(
+            &outgoing.key(service),
+            service,
+            &outgoing.channel_id,
+            &outgoing.text,
+        )
         .await
     {
         tracing::warn!(%error, %service, "a chat reply did not go out");
@@ -5821,6 +5958,7 @@ mod tests {
                 String::from("read_issues"),
                 String::from("no_change_needed"),
             ],
+            refused: Vec::new(),
             answer: String::from("HEARTBEAT_OK"),
         };
         let concluded = "concluded: no change needed (already_fixed) for issue 12 in app";
@@ -5834,6 +5972,76 @@ mod tests {
             "ran; called read_issues, no_change_needed; nothing to tell (HEARTBEAT_OK); \
              ended 1 booked wake"
         );
+    }
+    /// The row of a tick names each call that the harness refused, and only
+    /// the calls of the newest tick (issue #535).
+    #[cfg(feature = "self-debug")]
+    #[test]
+    fn a_tick_row_names_its_refused_calls() {
+        use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart};
+        let said = |role, content| ChatMessage { role, content };
+        let text = |text: &str| ContentPart::Text(String::from(text));
+        let call = |id: &str, name: &str| ContentPart::ToolCall {
+            id: String::from(id),
+            name: String::from(name),
+            arguments: serde_json::json!({}),
+        };
+        let result = |id: &str, content: &str| ContentPart::ToolResult {
+            tool_call_id: String::from(id),
+            content: String::from(content),
+        };
+        let beat = format!("{}\nlook around", crate::wake::HEARTBEAT_MARK);
+        let denied = r#"{"error":"denied by policy: this run may only read data"}"#;
+        let transcript = vec![
+            said(ChatRole::User, vec![text(&beat)]),
+            said(ChatRole::Assistant, vec![call("c0", "older")]),
+            said(ChatRole::Tool, vec![result("c0", denied)]),
+            said(ChatRole::User, vec![text(&beat)]),
+            said(
+                ChatRole::Assistant,
+                vec![call("c1", "write_file"), call("c2", "now")],
+            ),
+            said(
+                ChatRole::Tool,
+                vec![result("c1", denied), result("c2", r#""12:00""#)],
+            ),
+            // A provider that gives the same id again names a new call.
+            said(
+                ChatRole::Assistant,
+                vec![call("c1", "mail_send"), call("c3", "fetch")],
+            ),
+            said(
+                ChatRole::Tool,
+                vec![
+                    result("c1", r#"{"error":"denied: no approval arrived within 9s"}"#),
+                    result("c3", r#"{"error":"the page was not found"}"#),
+                ],
+            ),
+            said(ChatRole::Assistant, vec![text("Done.")]),
+            said(ChatRole::User, vec![text("hi")]),
+            said(ChatRole::Assistant, vec![call("c4", "run_code")]),
+            said(ChatRole::Tool, vec![result("c4", denied)]),
+        ];
+        let refused = refused_in_tick(&transcript);
+        assert_eq!(refused, ["write_file", "mail_send"]);
+        assert!(refused_in_tick(&transcript[9..]).is_empty(), "no tick");
+        let mut trace = crate::trace::TickTrace {
+            run_id: String::from("r:s1"),
+            tools: vec![String::from("now"), String::from("fetch")],
+            refused,
+            answer: String::from("Done."),
+        };
+        assert_eq!(
+            ran_with(&trace),
+            "ran; called now, fetch; was refused write_file, mail_send; answered: Done."
+        );
+        trace.tools.clear();
+        assert_eq!(
+            ran_with(&trace),
+            "ran; was refused write_file, mail_send; answered: Done."
+        );
+        trace.refused.clear();
+        assert_eq!(ran_with(&trace), "ran; no tool calls; answered: Done.");
     }
     use crate::protocol::MAX_REQUEST_BYTES;
 
@@ -7973,7 +8181,15 @@ mod tests {
             ],
         };
         let answer = daemon.handle_request(UID, ask).await;
-        assert!(matches!(answer, Response::Skills { .. }), "the ask is kept");
+        let Response::Skills {
+            consolidation: Some(standing),
+            ..
+        } = answer
+        else {
+            panic!("the ask is not kept");
+        };
+        assert_eq!(standing.asks.len(), 1, "the answer names the open ask");
+        assert_eq!(standing.asks[0].sources, ["ana/send-mail", "bo/mail-out"]);
         let refused = daemon
             .handle_request(
                 UID,
@@ -9039,6 +9255,76 @@ mod tests {
         };
         assert!(text.starts_with("Half done."));
         assert!(text.contains("I stopped early"));
+    }
+
+    /// The state after `segments` ops, the last one ended by `stop`. Its
+    /// transcript has an older op, then one that wrote `texts`.
+    fn stopped(
+        stop: autumn_harvest_agent::AgentStop,
+        segments: u64,
+        texts: &[&str],
+    ) -> autumn_harvest_agent::AgentState {
+        use autumn_harvest_agent::{ChatMessage, ChatRole};
+        let mut state = autumn_harvest_agent::AgentState::default();
+        state.last_stop = Some(stop);
+        state.segments = segments;
+        state.transcript = vec![
+            ChatMessage::text(ChatRole::User, "old"),
+            ChatMessage::text(ChatRole::Assistant, "Old text."),
+            ChatMessage::text(ChatRole::User, "go"),
+        ];
+        state.transcript.extend(
+            texts
+                .iter()
+                .map(|text| ChatMessage::text(ChatRole::Assistant, *text)),
+        );
+        state
+    }
+
+    #[test]
+    fn the_part_of_an_answer_is_the_last_text_of_a_bounded_op() {
+        use autumn_harvest_agent::AgentStop;
+        let after = stopped(AgentStop::StepsExhausted, 1, &["One.", "Two.", ""]);
+        let Some(Response::Reply { text, .. }) = part_of_answer(None, &after) else {
+            panic!("the op wrote text");
+        };
+        assert!(text.starts_with("Two."), "{text}");
+        assert!(text.contains("I stopped early"), "{text}");
+        // An op with no text of its own never takes the text of the op
+        // before it.
+        let silent = stopped(AgentStop::StepsExhausted, 1, &[""]);
+        assert_eq!(part_of_answer(None, &silent), None);
+    }
+
+    #[test]
+    fn a_half_done_round_and_an_answer_leave_no_part() {
+        use autumn_harvest_agent::AgentStop;
+        for stop in [
+            AgentStop::Completed,
+            AgentStop::Interrupted,
+            AgentStop::TranscriptFull,
+        ] {
+            assert_eq!(part_of_answer(None, &stopped(stop, 1, &["One."])), None);
+        }
+    }
+
+    #[test]
+    fn the_part_of_an_answer_needs_one_op_that_did_not_fail() {
+        use autumn_harvest_agent::AgentStop;
+        let before = stopped(AgentStop::Completed, 1, &[]);
+        let mut after = stopped(AgentStop::StepsExhausted, 2, &["One."]);
+        assert!(part_of_answer(Some(&before), &after).is_some());
+        // The first op of a new database is op 1, so another op ran too.
+        assert_eq!(part_of_answer(None, &after), None);
+        // A failed op leaves the stop and the text of the op before it.
+        after.failures = 1;
+        assert_eq!(part_of_answer(Some(&before), &after), None);
+        after.failures = 0;
+        // No op ran, or a tick ran beside the op.
+        for segments in [1, 3] {
+            after.segments = segments;
+            assert_eq!(part_of_answer(Some(&before), &after), None);
+        }
     }
 
     /// A model that asks for another tool call each time, so an op runs out
@@ -10681,7 +10967,12 @@ mod tests {
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
         // The model hears that the write did not happen, not a byte count.
-        // The policy refuses before the tool runs, so no call is traced.
+        // The policy refuses before the tool runs, so the row names the
+        // refused call and not a call that ran (issue #535).
+        assert!(
+            outcome.starts_with("ran; was refused write_file; answered: "),
+            "{outcome}"
+        );
         assert!(outcome.contains("may only read data"), "{outcome}");
         assert!(!outcome.contains("noted"), "{outcome}");
         let Response::Workspace { files } = daemon.handle_request(UID, Request::Workspace).await
@@ -11220,6 +11511,36 @@ mod tests {
                 unpriced_calls: 0,
             }
         );
+    }
+
+    /// Issue 591: the client takes the start of the window before the daemon
+    /// takes its own time, so an equal window looked longer.
+    #[cfg(feature = "self-debug")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spend_window_equal_to_the_kept_days_is_not_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let config = config();
+        let mut daemon = Daemon::open(&db, &config, Arc::new(PricedModel), UID, false).unwrap();
+        daemon.handle_request(UID, request("w-1", "hello")).await;
+        let day_ms = 24 * 60 * 60 * 1000;
+        let keep_days = i64::from(config.runs.keep_days);
+        // The request took 5 seconds to arrive.
+        let asked_ms = Timestamp::now().as_millisecond() - 5_000;
+        for (days, expected) in [
+            (keep_days - 1, false),
+            (keep_days, false),
+            (keep_days + 1, true),
+        ] {
+            let since_ms = asked_ms - days * day_ms;
+            let Response::Spend { partial, .. } = daemon
+                .handle_request(UID, Request::Spend { since_ms })
+                .await
+            else {
+                panic!("no spend");
+            };
+            assert_eq!(partial, expected, "{days} days");
+        }
     }
 
     #[cfg(feature = "self-debug")]

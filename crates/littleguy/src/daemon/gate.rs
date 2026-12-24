@@ -89,17 +89,19 @@ fn wait_of(run: Option<&RunState>) -> Wait {
 /// channel. Each try opens the direct message channel of the user.
 const USER_CHANNEL: &str = "user:";
 
-/// Sends `text` on `service` to `channel`, or to the user that a
-/// [`USER_CHANNEL`] channel names.
+/// Sends `answer` on `service` to its channel, or to the user that a
+/// [`USER_CHANNEL`] channel names. A later try sends only the parts that did
+/// not go out.
 async fn send_answer(
     chats: &Chats,
     service: Service,
-    channel: &str,
-    text: &str,
+    answer: &KeptAnswer,
 ) -> Result<(), ChannelError> {
-    match channel.strip_prefix(USER_CHANNEL) {
-        Some(id) => chats.send_to_user(service, id, text).await,
-        None => chats.send(service, channel, text).await,
+    let key = format!("answer:{}", answer.approval);
+    let text = &answer.text;
+    match answer.channel.strip_prefix(USER_CHANNEL) {
+        Some(id) => chats.send_to_user(&key, service, id, text).await,
+        None => chats.send_once(&key, service, &answer.channel, text).await,
     }
 }
 
@@ -159,7 +161,7 @@ async fn send_kept(
     // This is the last try. The row goes before the send, so this send
     // occurs one time only.
     stores.drop_answer(answer.approval)?;
-    let sent = send_answer(chats, service, &answer.channel, &answer.text).await;
+    let sent = send_answer(chats, service, &answer).await;
     if let Err(error) = &sent {
         tracing::warn!(%error, approval = answer.approval, tries, "the answer of a request did not go out, and the tries stop");
     }
@@ -180,7 +182,7 @@ async fn send_once(
 ) -> Result<bool> {
     let id = answer.approval;
     let tries = answer.tries;
-    match send_answer(chats, service, &answer.channel, &answer.text).await {
+    match send_answer(chats, service, answer).await {
         Ok(()) => {
             stores.drop_answer(id)?;
             Ok(false)
@@ -974,7 +976,7 @@ impl Daemon {
                     tracing::error!(error = %format!("{error:#}"), "the store failed on the answer of a request");
                     // A plain send is the last chance of an answer that the
                     // store does not keep.
-                    if let Err(error) = chats.send(service, channel, &answer.text).await {
+                    if let Err(error) = send_answer(&chats, service, &answer).await {
                         tracing::warn!(%error, "the answer of a request did not go out");
                     }
                 }
@@ -1066,7 +1068,12 @@ impl Daemon {
             };
             let chats = Arc::clone(&self.chats);
             if let Err(error) = chats
-                .send(service, &outgoing.channel_id, &outgoing.text)
+                .send_once(
+                    &outgoing.key(service),
+                    service,
+                    &outgoing.channel_id,
+                    &outgoing.text,
+                )
                 .await
             {
                 // The cursor stays, so the next reconnect reads it again.

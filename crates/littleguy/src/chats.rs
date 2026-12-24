@@ -10,9 +10,18 @@
 //! client yet fails with [`ChannelError::Off`]. A build without the
 //! feature of a service has no client for it, so each send to it fails
 //! the same way.
+//!
+//! A text over the limit of one message goes out in parts. Each caller that
+//! tries a failed text again sends it with a key, through
+//! [`Chats::send_once`]. The next try then sends only the parts that did
+//! not go out (ADR `a-retry-sends-only-what-is-left`).
 
 #[cfg(any(feature = "discord", feature = "slack", feature = "chat-relay"))]
 use std::sync::OnceLock;
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, PoisonError},
+};
 
 #[cfg(feature = "discord")]
 use littleguy_channels::DiscordRest;
@@ -20,12 +29,51 @@ use littleguy_channels::DiscordRest;
 use littleguy_channels::RelayApi;
 #[cfg(feature = "slack")]
 use littleguy_channels::SlackApi;
-use littleguy_channels::{Button, ChannelError, Service};
+use littleguy_channels::{Button, ChannelError, Service, first_message};
 use littleguy_core::SenderId;
+
+/// The most texts that keep their unsent rest. A caller can stop its tries,
+/// so the oldest rest goes when one more comes.
+const MAX_UNSENT: usize = 64;
+
+/// The unsent rest of each text that went out in part, by its key, oldest
+/// first. Its `Debug` form leaves the texts out.
+#[derive(Default)]
+struct Unsent(Mutex<VecDeque<(String, String)>>);
+
+impl std::fmt::Debug for Unsent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unsent").finish_non_exhaustive()
+    }
+}
+
+impl Unsent {
+    /// The rest of the text with `key`, if a part of it went out.
+    fn rest(&self, key: &str) -> Option<String> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.iter()
+            .find(|(of, _)| of == key)
+            .map(|(_, rest)| rest.clone())
+    }
+
+    /// Keeps `rest` for `key`. An empty rest forgets the key.
+    fn set(&self, key: &str, rest: &str) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|(of, _)| of != key);
+        if rest.is_empty() {
+            return;
+        }
+        if kept.len() >= MAX_UNSENT {
+            kept.pop_front();
+        }
+        kept.push_back((key.to_owned(), rest.to_owned()));
+    }
+}
 
 /// The clients of the chat services that are on.
 #[derive(Debug, Default)]
 pub struct Chats {
+    unsent: Unsent,
     #[cfg(feature = "discord")]
     discord: OnceLock<DiscordRest>,
     #[cfg(feature = "slack")]
@@ -133,6 +181,53 @@ impl Chats {
         }
     }
 
+    /// Sends `text` to `channel` on `service`, one message at a time. After
+    /// a failure in the middle, the next call with the same `key` sends only
+    /// the messages that did not go out, whatever its `text` says.
+    ///
+    /// The rest lives in memory. A restart between two tries sends the whole
+    /// text again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the service is off or a send fails.
+    pub async fn send_once(
+        &self,
+        key: &str,
+        service: Service,
+        channel: &str,
+        text: &str,
+    ) -> Result<(), ChannelError> {
+        let kept = self.unsent.rest(key);
+        let mut rest = kept.as_deref().unwrap_or(text);
+        loop {
+            let (message, after) = first_message(rest, service.max_message_chars());
+            self.send(service, channel, message).await?;
+            self.unsent.set(key, after);
+            if after.is_empty() {
+                return Ok(());
+            }
+            rest = after;
+        }
+    }
+
+    /// Sends `text` as a direct message to the chat user `user`, such as
+    /// `slack:U1`, under `key` as [`Self::send_once`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `user` names no chat service, the service is
+    /// off, or a call fails.
+    pub async fn dm_once(
+        &self,
+        key: &str,
+        user: &SenderId,
+        text: &str,
+    ) -> Result<(), ChannelError> {
+        let (service, id) = split_user(user)?;
+        self.send_to_user(key, service, id, text).await
+    }
+
     /// Sends `text` with `buttons` as a direct message to the chat user
     /// `user`, such as `slack:U1`.
     ///
@@ -146,16 +241,16 @@ impl Chats {
         text: &str,
         buttons: &[Button],
     ) -> Result<(), ChannelError> {
-        let (service, id) = Service::split_sender(user.as_str())
-            .ok_or_else(|| ChannelError::Decode(format!("`{user}` is not a chat user")))?;
+        let (service, id) = split_user(user)?;
         let channel = self.open_dm(service, id).await?;
         self.send_with_buttons(service, &channel, text, buttons)
             .await
     }
 
     /// Sends `text` to the direct message channel of the user `id` on
-    /// `service`. It opens the channel at each call, so a kept answer to a
-    /// user reaches a service that was off at its first try.
+    /// `service`, under `key` as [`Self::send_once`] does. It opens the
+    /// channel at each call, so a kept answer to a user reaches a service
+    /// that was off at its first try.
     ///
     /// # Errors
     ///
@@ -163,12 +258,13 @@ impl Chats {
     /// fails.
     pub async fn send_to_user(
         &self,
+        key: &str,
         service: Service,
         id: &str,
         text: &str,
     ) -> Result<(), ChannelError> {
         let channel = self.open_dm(service, id).await?;
-        self.send(service, &channel, text).await
+        self.send_once(key, service, &channel, text).await
     }
 
     /// Opens the direct message channel of the user `id` on `service`.
@@ -205,6 +301,12 @@ impl Chats {
     }
 }
 
+/// The service and the user id of the chat user `user`.
+fn split_user(user: &SenderId) -> Result<(Service, &str), ChannelError> {
+    Service::split_sender(user.as_str())
+        .ok_or_else(|| ChannelError::Decode(format!("`{user}` is not a chat user")))
+}
+
 #[cfg(test)]
 mod off_tests {
     use super::*;
@@ -219,6 +321,19 @@ mod off_tests {
         let user = SenderId::new("slack:U1").unwrap();
         let error = chats.dm(&user, "hi", &[]).await.unwrap_err();
         assert!(matches!(error, ChannelError::Off(Service::Slack)));
+    }
+
+    #[test]
+    fn the_unsent_texts_have_a_bound_and_stay_out_of_debug_output() {
+        let unsent = Unsent::default();
+        for n in 0..=MAX_UNSENT {
+            unsent.set(&n.to_string(), "secret");
+        }
+        assert_eq!(unsent.rest("0"), None, "the oldest goes");
+        assert_eq!(unsent.rest("1").as_deref(), Some("secret"));
+        unsent.set("1", "");
+        assert_eq!(unsent.rest("1"), None);
+        assert!(!format!("{unsent:?}").contains("secret"));
     }
 }
 
@@ -255,6 +370,41 @@ mod tests {
         assert_eq!(slack.posted()[0].text, "to slack");
         assert_eq!(discord.sent()[0].channel_id, "dm7");
         assert_eq!(discord.sent()[0].content, "to discord");
+    }
+
+    /// Whichever message fails, the tries together send each message one
+    /// time, in order.
+    #[tokio::test]
+    async fn a_retry_sends_only_what_is_left_wherever_the_send_fails() {
+        let text = format!("{}\n{}\n{}", "a".repeat(1_500), "é".repeat(4_100), "end");
+        let whole = littleguy_channels::split_message(&text, 2_000);
+        assert_eq!(whole.len(), 4);
+        for good in 0..=whole.len() {
+            let fake = FakeDiscord::start().await.unwrap();
+            let chats = Chats::default();
+            chats.set_discord(DiscordRest::new(fake.api_base.clone(), "token"));
+            let contents =
+                || -> Vec<String> { fake.sent().into_iter().map(|sent| sent.content).collect() };
+            // Two failures in a row at one message.
+            fake.fail_sends_after(good, 2);
+            for _ in 0..2 {
+                let sent = chats.send_once("k", Service::Discord, "1", &text).await;
+                assert_eq!(sent.is_ok(), good == whole.len());
+                if sent.is_ok() {
+                    break;
+                }
+                assert_eq!(contents(), whole[..good]);
+            }
+            if good < whole.len() {
+                chats
+                    .send_once("k", Service::Discord, "1", &text)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(contents(), whole);
+            // The text went out whole, so its key holds no rest.
+            assert_eq!(chats.unsent.rest("k"), None);
+        }
     }
 }
 

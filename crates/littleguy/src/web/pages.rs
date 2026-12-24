@@ -1768,6 +1768,10 @@ pub(super) fn consolidation_doc(found: &crate::protocol::SkillConsolidation) -> 
                     }
                 }
             }
+            @if !found.asks.is_empty() {
+                h3 { "Merges you asked for across agents" }
+                @for ask in &found.asks { (merge_ask(ask, found.on)) }
+            }
             @if !found.merges.is_empty() {
                 h3 { "Merges that wait" }
                 @for merge in &found.merges { (merge_matrix(merge)) }
@@ -1805,6 +1809,36 @@ fn merge_state(cluster: &crate::protocol::SkillCluster) -> Markup {
                 span.tag { "kept apart" }
                 " No merge is proposed until one of these skills changes."
             },
+        }
+    }
+}
+
+/// An open ask for a merge across agents. Keep apart closes one that no
+/// draft answers. The owner decides any other on its draft. A draft that
+/// the gate closed has no page of its own, so its buttons are here.
+fn merge_ask(ask: &crate::protocol::OpenMergeAsk, on: bool) -> Markup {
+    html! {
+        section.merge {
+            h4 { (ask.sources.join(", ")) }
+            @if let (Some(draft), true) = (ask.draft, ask.failed) {
+                p {
+                    span.tag { "no gain" } " The merge draft " (draft) " waits for your decision. "
+                    (skill_button("accept-anyway", &draft.to_string(), "Accept anyway"))
+                    (skill_button("decline", &draft.to_string(), "Decline"))
+                }
+            } @else if let Some(draft) = ask.draft {
+                p {
+                    span.tag { "merge drafted" } " "
+                    a href=(format!("{}&id={draft}", Tab::Skills.url(None))) { "Read the draft" }
+                }
+            } @else {
+                p {
+                    span.tag.active { "merge due" }
+                    @if on { " littleguy drafts the merge at a later turn. " }
+                    @else { " It waits while the consolidation is off. " }
+                    (skill_button("keep-merge-apart", &ask.digest, "Keep apart"))
+                }
+            }
         }
     }
 }

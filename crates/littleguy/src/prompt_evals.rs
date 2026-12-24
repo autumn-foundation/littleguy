@@ -30,7 +30,7 @@ use littleguy_core::prompt_gate::{self, CaseScores, Side, Verdict};
 use littleguy_core::skill_gate::{Check, EvalCase, FULL};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::prompt_evals::{
-    CHECK, NewRun, OPTIMIZE, PromptCase, PromptRun, PromptTrial, RunEnd, TrialUsage,
+    CHECK, MEASURE, NewRun, OPTIMIZE, PromptCase, PromptRun, PromptTrial, RunEnd, TrialUsage,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -73,6 +73,14 @@ pub const BASE: &str = "base";
 
 /// The arm of the active overlay in a check run.
 pub const ACTIVE: &str = "active";
+
+/// The arm of the text that the owner wrote, in a measure run.
+pub const EDIT: &str = "edit";
+
+/// Why a system prompt of the owner cannot be measured under an active
+/// version with a prompt of its own.
+pub const PROMPT_ACTIVE: &str = "the active prompt version replaces the system prompt of the \
+     config, so an edit of it changes nothing. Roll the version back first";
 
 /// The system prompt of the diagnosis.
 const DIAGNOSE_SYSTEM: &str = "You diagnose why an assistant failed test cases. Each case \
@@ -204,7 +212,7 @@ pub struct ArmText {
 /// One edit of a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Candidate {
-    /// The arm, `c<n>`, or `active` in a check run.
+    /// The arm, `c<n>`, `active` in a check run or `edit` in a measure run.
     pub arm: String,
     /// The hypothesis that it addresses, by index.
     pub hypothesis: Option<usize>,
@@ -247,7 +255,7 @@ pub struct Report {
     /// The cases, pinned at the first pass.
     #[serde(default)]
     pub cases: Vec<RunCase>,
-    /// The base arm: the overlay that ran, or the control of a check.
+    /// The base arm: the overlay that runs, or the control of a check.
     #[serde(default)]
     pub base: Option<ArmText>,
     /// The base train mean.
@@ -278,6 +286,10 @@ pub struct Report {
     /// the run, so a skill change never counts as a prompt edit.
     #[serde(default)]
     pub skills: String,
+    /// The system prompt of a measure run, until the first pass pins it as
+    /// an arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_system: Option<String>,
 }
 
 impl Report {
@@ -286,6 +298,22 @@ impl Report {
             .iter()
             .enumerate()
             .filter(move |(_, case)| case.side == side)
+    }
+
+    /// Sets the two arms of a run that writes no edit of its own: `base`,
+    /// and `text` as the arm `arm`. Only the held-out cases judge them.
+    fn compare(&mut self, base: ArmText, arm: &str, text: ArmText) {
+        self.base = Some(base);
+        self.candidates.push(Candidate {
+            arm: arm.to_owned(),
+            hypothesis: None,
+            text,
+            train_mean: None,
+            passed: true,
+        });
+        self.diagnosed = true;
+        self.edited = true;
+        self.screened = true;
     }
 
     fn count(&self, side: Side) -> usize {
@@ -412,6 +440,37 @@ pub fn queue(
         margin: config.margin(),
         k: config.k,
         key: key.map(MessageId::as_str),
+        report: "{}",
+    };
+    Ok(stores.queue_prompt_run(&run, now_ms)?)
+}
+
+/// Queues a measure of `system`, a system prompt that the owner wrote. The
+/// run keeps the text, so a restart loses nothing. It returns the same as
+/// [`queue`].
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+pub fn queue_measure(
+    stores: &SqliteStores,
+    config: &OptimizeConfig,
+    system: &str,
+    key: Option<&MessageId>,
+    now_ms: i64,
+) -> Result<Option<i64>> {
+    let report = serde_json::to_string(&Report {
+        owner_system: Some(system.to_owned()),
+        ..Report::default()
+    })?;
+    let run = NewRun {
+        kind: MEASURE,
+        reason: OWNER,
+        trials: config.trials,
+        margin: config.margin(),
+        k: config.k,
+        key: key.map(MessageId::as_str),
+        report: &report,
     };
     Ok(stores.queue_prompt_run(&run, now_ms)?)
 }
@@ -563,8 +622,13 @@ async fn pin(
             checks,
         });
     }
-    if let Some(note) = prompt_gate::too_few(report.count(Side::Train), report.count(Side::HeldOut))
-    {
+    let (train, held_out) = (report.count(Side::Train), report.count(Side::HeldOut));
+    let too_few = if run.kind == MEASURE {
+        prompt_gate::too_few_held_out(held_out)
+    } else {
+        prompt_gate::too_few(train, held_out)
+    };
+    if let Some(note) = too_few {
         return Ok(Err(note));
     }
     let active = brain.active().await?;
@@ -573,17 +637,24 @@ async fn pin(
             return Ok(Err(String::from("no prompt edit is active")));
         }
         let control = crate::refine::control_of(&active);
-        report.base = Some(arm_text(brain, &control)?);
-        report.candidates.push(Candidate {
-            arm: String::from(ACTIVE),
-            hypothesis: None,
-            text: arm_text(brain, &active)?,
-            train_mean: None,
-            passed: true,
-        });
-        report.diagnosed = true;
-        report.edited = true;
-        report.screened = true;
+        report.compare(
+            arm_text(brain, &control)?,
+            ACTIVE,
+            arm_text(brain, &active)?,
+        );
+    } else if run.kind == MEASURE {
+        let asked: Report = serde_json::from_str(&run.report)?;
+        let Some(system) = asked.owner_system else {
+            return Ok(Err(String::from("the run has no text to measure")));
+        };
+        if active.system.is_some() {
+            return Ok(Err(String::from(PROMPT_ACTIVE)));
+        }
+        let edit = ProfileOverlay {
+            system: Some(system),
+            ..active.clone()
+        };
+        report.compare(arm_text(brain, &active)?, EDIT, arm_text(brain, &edit)?);
     } else {
         report.base = Some(arm_text(brain, &active)?);
     }
@@ -1141,7 +1212,8 @@ impl Step<'_> {
                 version: None,
             });
         }
-        if !judgement.verdict.adoptable() {
+        // The owner has the text of a measure, so no version is stored.
+        if self.run.kind == MEASURE || !judgement.verdict.adoptable() {
             return Ok(Flow::End {
                 state,
                 note: None,

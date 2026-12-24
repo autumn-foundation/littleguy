@@ -316,3 +316,104 @@ fn drafted_checks_come_from_the_first_array() {
     );
     assert_eq!(drafted_checks("none").len(), 0);
 }
+
+fn measure(system: &str, key: Option<&str>) -> Request {
+    Request::PromptMeasure {
+        system: system.to_owned(),
+        key: key.map(|key| MessageId::new(key).unwrap()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_measure_starts_with_held_out_cases_and_a_new_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), true);
+    let early = daemon.handle_request(UID, measure("Be good.", None)).await;
+    assert!(error(&early).contains("It has 0."));
+    let stores = daemon.kit.stores().unwrap();
+    put_cases(&stores);
+    let Response::PromptCases { estimate, .. } =
+        daemon.handle_request(UID, Request::PromptCases).await
+    else {
+        panic!("expected the cases");
+    };
+    assert_eq!(estimate.measure_blocked, None);
+    assert_eq!(
+        estimate.measure_trials,
+        u64::from(estimate.held_out) * 2 * 5
+    );
+    let empty = daemon.handle_request(UID, measure(" \n", None)).await;
+    assert!(error(&empty).contains("empty"));
+    let long = "a ".repeat(40_000);
+    let long = daemon.handle_request(UID, measure(&long, None)).await;
+    assert!(error(&long).contains("over the cap"));
+    let same = format!("{}\n", daemon.kit.config.system);
+    let same = daemon.handle_request(UID, measure(&same, None)).await;
+    assert!(error(&same).contains("runs already"));
+
+    let first = daemon
+        .handle_request(UID, measure("Be good.", Some("m-1")))
+        .await;
+    let Response::PromptRunQueued { id } = first else {
+        panic!("expected a queued run");
+    };
+    let again = daemon
+        .handle_request(UID, measure("Be good.", Some("m-1")))
+        .await;
+    assert_eq!(again, Response::PromptRunQueued { id });
+    let other = daemon.handle_request(UID, measure("Be bad.", None)).await;
+    assert!(error(&other).contains("open already"));
+    let run = stores.prompt_run(id).unwrap().unwrap();
+    assert_eq!(
+        (run.kind.as_str(), run.reason.as_str()),
+        ("measure", "owner")
+    );
+    assert!(run.report.contains("Be good."));
+}
+
+/// The measure of a draft says nothing about the active edit, so the alert
+/// of that edit stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_measure_keeps_the_alert_and_needs_no_active_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), true);
+    let stores = daemon.kit.stores().unwrap();
+    put_cases(&stores);
+    let config = OptimizeConfig::default();
+    let check = prompt_evals::queue(&stores, &config, CHECK, "model", None, 3);
+    let end = RunEnd {
+        state: "no_gain",
+        note: None,
+        version: None,
+    };
+    assert!(
+        stores
+            .finish_prompt_run(check.unwrap().unwrap(), end, 4)
+            .unwrap()
+    );
+    let started = daemon.handle_request(UID, measure("Be good.", None)).await;
+    let Response::PromptRunQueued { id } = started else {
+        panic!("expected a queued run");
+    };
+    let alerts = || stores.waiting(CouncilKinds::default()).unwrap().prompts;
+    assert_eq!(alerts(), 1);
+    assert!(stores.finish_prompt_run(id, end, 5).unwrap());
+    assert_eq!(alerts(), 1);
+
+    let refine = daemon.refine.clone().unwrap();
+    let version = refine
+        .put(r#"{"system": "Be kind."}"#, "mark")
+        .await
+        .unwrap();
+    refine.activate(version, None, "mark").await.unwrap();
+    let refused = daemon.handle_request(UID, measure("Be good.", None)).await;
+    assert_eq!(error(&refused), prompt_evals::PROMPT_ACTIVE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_measure_without_refine_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), false);
+    let off = daemon.handle_request(UID, measure("Be good.", None)).await;
+    assert!(error(&off).contains("[refine]"));
+}

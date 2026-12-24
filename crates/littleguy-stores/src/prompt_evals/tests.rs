@@ -51,6 +51,7 @@ fn new_run<'a>(kind: &'a str, reason: &'a str) -> NewRun<'a> {
         margin: 100,
         k: 3,
         key: None,
+        report: "{}",
     }
 }
 

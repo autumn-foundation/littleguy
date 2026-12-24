@@ -626,6 +626,12 @@ enum RefineCommand {
     /// trials, writes one edit per cause and judges the best on held-out
     /// cases. A winner waits until you activate it.
     Optimize,
+    /// Measure a system prompt that you wrote against the one that runs
+    /// now, on the held-out cases. It saves nothing.
+    Measure {
+        /// The file with the whole new text of `system`.
+        file: PathBuf,
+    },
     /// List the prompt runs, newest first, and the size of the next run.
     Runs,
     /// Print one prompt run: its causes, edits, verdicts and trials.
@@ -702,6 +708,11 @@ impl RefineCommand {
                 CaseCommand::Rm { id } => Request::PromptCaseDelete { id },
             },
             Self::Optimize => Request::PromptOptimize { key: None },
+            Self::Measure { file } => Request::PromptMeasure {
+                system: std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading {}", file.display()))?,
+                key: None,
+            },
             Self::Runs => Request::PromptCases,
             Self::Run { id } => Request::PromptRun { id },
         })
@@ -3862,6 +3873,13 @@ mod tests {
             refine_request(&["lg", "refine", "put", path]).unwrap(),
             Request::OverlayPut {
                 overlay: String::from("{}")
+            }
+        );
+        assert_eq!(
+            refine_request(&["lg", "refine", "measure", path]).unwrap(),
+            Request::PromptMeasure {
+                system: String::from("{}"),
+                key: None,
             }
         );
         let missing = dir.path().join("none.json");

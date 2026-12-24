@@ -6,11 +6,12 @@
 //! saves the drafts that lg makes from replies that the owner marked
 //! wrong.
 //!
-//! A run is `optimize` or `check`. An optimize run measures the base on
+//! A run is `optimize`, `check` or `measure`. An optimize run measures the base on
 //! the train cases, diagnoses the worst trials, writes candidate overlays,
 //! screens them on train and judges the survivors on the held-out cases.
 //! A check run measures the active overlay against a control on the
-//! held-out cases, after a change of the model. Each trial is recorded
+//! held-out cases, after a change of the model. A measure run compares a
+//! system prompt that the owner wrote with the one that runs. Each trial is recorded
 //! here, so a run that a restart stopped goes on where it stopped.
 //!
 //! The run states are `queued`, `running`, `gain`, `trim`, `no_gain`,
@@ -26,6 +27,9 @@ pub const OPTIMIZE: &str = "optimize";
 
 /// A check of the active overlay on a new model.
 pub const CHECK: &str = "check";
+
+/// A measure of a system prompt that the owner wrote and has not saved.
+pub const MEASURE: &str = "measure";
 
 /// The most finished runs that the log keeps. An older one goes, with its
 /// trials, when a run ends.
@@ -53,7 +57,7 @@ pub struct PromptCase {
 pub struct PromptRun {
     /// Its number.
     pub id: i64,
-    /// [`OPTIMIZE`] or [`CHECK`].
+    /// [`OPTIMIZE`], [`CHECK`] or [`MEASURE`].
     pub kind: String,
     /// Why it ran, such as `owner` or `model changed`.
     pub reason: String,
@@ -88,7 +92,7 @@ impl PromptRun {
 /// A run to queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewRun<'a> {
-    /// [`OPTIMIZE`] or [`CHECK`].
+    /// [`OPTIMIZE`], [`CHECK`] or [`MEASURE`].
     pub kind: &'a str,
     /// Why it runs.
     pub reason: &'a str,
@@ -101,6 +105,8 @@ pub struct NewRun<'a> {
     /// The key of the request, if any. A second request with the same key
     /// gets this run.
     pub key: Option<&'a str>,
+    /// The report that the run starts with, as JSON. `{}` holds nothing.
+    pub report: &'a str,
 }
 
 /// One trial of a run.
@@ -281,6 +287,7 @@ impl SqliteStores {
             margin,
             k,
             key,
+            report,
         } = *run;
         self.write(|tx| {
             if let Some(id) = key.map(|key| keyed(tx, key)).transpose()?.flatten() {
@@ -297,9 +304,9 @@ impl SqliteStores {
                 return Ok(None);
             }
             tx.execute(
-                "INSERT INTO prompt_runs (kind, reason, trials, margin, k, created_ms, key) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![kind, reason, trials, margin, k, now_ms, key],
+                "INSERT INTO prompt_runs (kind, reason, trials, margin, k, created_ms, key, report) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![kind, reason, trials, margin, k, now_ms, key, report],
             )?;
             Ok(Some(tx.last_insert_rowid()))
         })

@@ -33,6 +33,8 @@ fn the_listing_shows_sides_runs_and_the_size_of_a_run() {
         mean_trial_usd_micros: Some(5_000),
         max_trials: Some(100),
         blocked: Some(String::from("too few")),
+        measure_trials: 30,
+        measure_blocked: None,
     };
     let text = render_cases(&cases, &[run("gain", Some(4))], &estimate);
     assert!(
@@ -45,6 +47,26 @@ fn the_listing_shows_sides_runs_and_the_size_of_a_run() {
     );
     assert!(text.contains("it cannot start yet: too few"), "{text}");
     assert!(text.contains("#7 optimize gain (owner)"), "{text}");
+    assert!(text.contains("prompt makes 30 trials"), "{text}");
+}
+
+#[test]
+fn a_measure_says_where_the_better_text_goes() {
+    let report = r#"{"candidates": [{"arm": "edit", "train_mean": null, "passed": true}],
+        "held_out": [{"arm": "edit", "verdict": "gain", "fixed": 2, "broken": 0}]}"#;
+    let measured = |state: &str| PromptRunEntry {
+        kind: String::from("measure"),
+        ..run(state, None)
+    };
+    let text = render_run(&measured("gain"), report, &[]);
+    assert!(text.contains("Put it in `system`"), "{text}");
+    assert!(
+        text.contains("- edit: gain, fixed 2 and broke 0 cases"),
+        "{text}"
+    );
+    assert!(!text.contains("train mean"), "{text}");
+    let text = render_run(&measured("no_gain"), report, &[]);
+    assert!(!text.contains("Put it in"), "{text}");
 }
 
 #[test]

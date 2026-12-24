@@ -151,17 +151,19 @@ fn metaskill_edits(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
 const ALERT_CLEARED: &str = "alert_cleared";
 
 /// Whether a prompt edit no longer helps: the newest ended run is a check
-/// with no gain, and the owner has not answered it since.
+/// with no gain, and the owner has not answered it since. A measure run
+/// tests a text that does not run, so it answers no check.
 fn prompt_alert(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
     conn.query_row(
         "SELECT COUNT(*) FROM ( \
            SELECT id, kind, state FROM prompt_runs \
            WHERE state NOT IN ('queued', 'running', 'superseded') \
+           AND kind <> 'measure' \
            ORDER BY id DESC LIMIT 1) r \
          WHERE r.kind = 'check' AND r.state = 'no_gain' \
          AND r.id > COALESCE((SELECT CAST(value AS INTEGER) FROM prompt_meta \
                               WHERE key = ?1), 0) \
-         /* scan: the newest ended run, in id order, past the few open ones */",
+         /* scan: the newest ended run, in id order, past the open ones and the measures */",
         params![ALERT_CLEARED],
         |row| row.get(0),
     )
@@ -432,7 +434,7 @@ mod tests {
     #[cfg(feature = "prompts")]
     #[test]
     fn a_failed_check_waits_until_the_owner_answers() {
-        use crate::prompt_evals::{CHECK, NewRun, OPTIMIZE, RunEnd};
+        use crate::prompt_evals::{CHECK, MEASURE, NewRun, OPTIMIZE, RunEnd};
         let stores = SqliteStores::open_in_memory().unwrap();
         let queue = |kind, reason| {
             let run = NewRun {
@@ -442,6 +444,7 @@ mod tests {
                 margin: 100,
                 k: 3,
                 key: None,
+                report: "{}",
             };
             stores.queue_prompt_run(&run, 1).unwrap().unwrap()
         };
@@ -470,6 +473,13 @@ mod tests {
         end(check, "no_gain");
         assert_eq!(stores.waiting(none).unwrap().prompts, 1);
         assert_eq!(stores.waiting(none).unwrap().total(), 1);
+        let measured = queue(MEASURE, "owner");
+        end(measured, "no_gain");
+        assert_eq!(
+            stores.waiting(none).unwrap().prompts,
+            1,
+            "a measure of a draft says nothing about the active edit"
+        );
         stores.clear_prompt_alert().unwrap();
         assert_eq!(stores.waiting(none).unwrap().prompts, 0);
         let again = queue(CHECK, "model changed");

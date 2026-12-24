@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use super::super::tests::{Rig, rig_with, sh_git};
 use super::super::zerg::{RunLines, Zerg};
-use super::{SYNCED, SpriteCode};
+use super::{CHECKPOINT_HEADS, SYNCED, SpriteCode};
 use crate::ticks::Attended;
 
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";
@@ -1020,6 +1020,128 @@ async fn a_checkpoint_and_a_restore_move_the_base_of_the_changes_back() {
         )
         .await;
     assert!(refused.contains("no such checkpoint"), "{refused}");
+}
+
+/// Commits `text` to `path` on the `main` of the remote, as an upstream
+/// change, and returns the commit.
+fn upstream(rig: &Rig, path: &str, text: &str) -> String {
+    let clone = tempfile::tempdir().unwrap();
+    let dir = clone.path();
+    sh_git(dir, &["clone", "-q", rig.remote.to_str().unwrap(), "."]);
+    sh_git(dir, &["checkout", "-q", "main"]);
+    std::fs::write(dir.join(path), text).unwrap();
+    sh_git(dir, &["add", "-A"]);
+    sh_git(dir, &["commit", "-q", "-m", "upstream"]);
+    sh_git(dir, &["push", "-q", "origin", "main"]);
+    sh_git(dir, &["rev-parse", "HEAD"])
+}
+
+/// The files that `branch` of the remote changes from its fork of `main`.
+fn branch_files(rig: &Rig, branch: &str) -> String {
+    let range = format!("main...{branch}");
+    sh_git(&rig.remote, &["diff", "--name-only", &range])
+}
+
+#[tokio::test]
+async fn a_branch_after_a_restore_holds_only_the_edits_of_the_checkpoint() {
+    let (rig, fake) = sprite_rig(false).await;
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let old = sh_git(&rig.remote, &["rev-parse", "main"]);
+    std::fs::write(fake.tree().join("src/new.rs"), "pub fn n() {}\n").unwrap();
+    rig.ok("project_checkpoint", json!({"project": "app"}))
+        .await;
+    // The branch cannot revert `.github/`, so a wrong parent is refused.
+    let new = upstream(&rig, ".github/workflows/ci.yml", "on: pull_request\n");
+    assert_ne!(old, new);
+    rig.ok("project_sync", json!({"project": "app", "discard": true}))
+        .await;
+    let restored = rig
+        .ok(
+            "project_restore",
+            json!({"project": "app", "checkpoint": "v1"}),
+        )
+        .await;
+    assert!(restored["note"].as_str().unwrap().contains(old.trim()));
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["head"], old.trim());
+    assert_eq!(status["changed"], json!(["A\tsrc/new.rs"]));
+    let pushed = rig
+        .ok(
+            "propose_branch",
+            json!({"project": "app", "topic": "x", "message": "Add n"}),
+        )
+        .await;
+    assert_eq!(pushed["files"], json!(["src/new.rs"]));
+    assert_eq!(
+        sh_git(&rig.remote, &["rev-parse", "lg/mark/x^"]).trim(),
+        old.trim()
+    );
+    assert_eq!(branch_files(&rig, "lg/mark/x").trim(), "src/new.rs");
+}
+
+#[tokio::test]
+async fn a_restore_goes_back_to_the_branch_that_the_checkpoint_followed() {
+    let (rig, fake) = sprite_rig(false).await;
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    std::fs::write(fake.tree().join("src/one.rs"), "pub fn one() {}\n").unwrap();
+    // `v1` comes before the push, `v2` after it.
+    rig.ok("project_checkpoint", json!({"project": "app"}))
+        .await;
+    let topic = json!({"project": "app", "topic": "x", "message": "Add one"});
+    let first = rig.ok("propose_branch", topic).await["commit"].clone();
+    rig.ok("project_checkpoint", json!({"project": "app"}))
+        .await;
+    upstream(&rig, "src/lib.rs", "fn upstream() {}\n");
+    rig.ok("project_sync", json!({"project": "app", "discard": true}))
+        .await;
+    rig.ok(
+        "project_restore",
+        json!({"project": "app", "checkpoint": "v2"}),
+    )
+    .await;
+    std::fs::write(fake.tree().join("src/two.rs"), "pub fn two() {}\n").unwrap();
+    let topic = json!({"project": "app", "topic": "x", "message": "Add two"});
+    rig.ok("propose_branch", topic).await;
+    // The new commit goes on the pushed one, and reverts nothing.
+    assert_eq!(
+        json!(sh_git(&rig.remote, &["rev-parse", "lg/mark/x^"]).trim()),
+        first
+    );
+    assert_eq!(
+        branch_files(&rig, "lg/mark/x").trim(),
+        "src/one.rs\nsrc/two.rs"
+    );
+    // `v1` does not know the push, so its head is the synced commit.
+    rig.ok(
+        "project_restore",
+        json!({"project": "app", "checkpoint": "v1"}),
+    )
+    .await;
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["commits_past_base"], 0);
+    assert_eq!(status["changed"], json!(["A\tsrc/one.rs"]));
+}
+
+#[tokio::test]
+async fn a_restore_of_a_checkpoint_with_no_kept_head_moves_head_to_its_base() {
+    let (rig, _fake) = sprite_rig(false).await;
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    let old = sh_git(&rig.remote, &["rev-parse", "main"]);
+    rig.ok("project_checkpoint", json!({"project": "app"}))
+        .await;
+    // An older lg kept the synced commit only.
+    let mirror = rig.dir.join(".git/app");
+    let head_ref = format!("{CHECKPOINT_HEADS}v1");
+    sh_git(&mirror, &["update-ref", "-d", &head_ref]);
+    upstream(&rig, "src/lib.rs", "fn upstream() {}\n");
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    rig.ok(
+        "project_restore",
+        json!({"project": "app", "checkpoint": "v1"}),
+    )
+    .await;
+    assert_eq!(sh_git(&mirror, &["rev-parse", "HEAD"]), old);
+    assert_eq!(sh_git(&mirror, &["rev-parse", SYNCED]), old);
 }
 
 #[tokio::test]

@@ -205,8 +205,11 @@ async fn an_empty_code_call_raises_no_request() {
         ("e-2", r#"use run_code {"runtime": "python3"}"#),
     ] {
         let answer = daemon.handle_request(UID, request(id, call)).await;
-        let text = reply_text(&answer);
-        assert!(text.contains("so nothing ran"), "{call}: {text}");
+        // A failure names the call only: an answer can hold a connect link.
+        assert!(
+            reply_text(&answer).contains("so nothing ran"),
+            "{call} got another answer"
+        );
     }
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
     let listed = approval_entries(&daemon.handle_request(UID, Request::Approvals).await);

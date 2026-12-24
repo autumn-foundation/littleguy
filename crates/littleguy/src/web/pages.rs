@@ -990,7 +990,7 @@ async fn history(
         main.history {
             (find_box(None))
             @match &listing {
-                Answer::Conversations { entries, keep_days, partial } => {
+                Answer::Conversations { entries, keep_days, partial, .. } => {
                     p.note.keep { (crate::client::keep_line(*keep_days)) }
                     @if entries.is_empty() {
                         p.empty { "No conversation yet." }

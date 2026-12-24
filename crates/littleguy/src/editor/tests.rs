@@ -565,6 +565,7 @@ fn the_reads_of_a_load_read_the_same_in_the_bridge_and_the_daemon() {
             entries: vec![entry(9, true), entry(4, false)],
             keep_days: 30,
             partial: true,
+            owner: Some(String::from("mark")),
         }),
         WireResponse::Conversations {
             entries: vec![

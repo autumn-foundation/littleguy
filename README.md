@@ -2477,8 +2477,11 @@ socket, and only that user may pair, list or unpair.
 The files keep the same rule. A data folder that `lg serve` makes has mode
 0700. The databases (`lg.db`, `memory.db`, `san-mateo.db`, each with its
 `-wal` and `-shm`) have mode 0600, and the memory folder `memory.aletheia`
-has mode 0700. A start takes these modes back from a file that an older
-daemon left open to other users. A folder that the owner made keeps its
+has mode 0700. With [durability](#durability), so do the tenant database,
+the runtime and the memory in the root, and
+`<prefix>/tenants/<owner>` in a folder replica has mode 0700. The raw
+turns of Claude, `claude-turns`, have mode 0700 too. A start takes these
+modes back from a file that an older daemon left open to other users. A folder that the owner made keeps its
 mode, so keep `workspace/` and other files of yours there private
 yourself.
 

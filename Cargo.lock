@@ -106,9 +106,9 @@ dependencies = [
 
 [[package]]
 name = "aletheiadb"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6452322ba802cacb89da3de6a25d5d5c34c64450b31a6b21ff5bfbd5e3f5734"
+checksum = "6e27b9d657820ea5098b05ce5125d1e3959341cdef516aa915e758b25b176139"
 dependencies = [
  "aes-gcm 0.10.3",
  "arc-swap",
@@ -605,9 +605,9 @@ dependencies = [
 
 [[package]]
 name = "autumn-plugin-aletheiadb"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d22cce6aeba645701de0dc0c9b43f1d1348821b38d14ff3db6f0b2d95b127f0"
+checksum = "9476bb46d40c6ed34066f1ff470a182996c445621190214712b00145bd3ba54d"
 dependencies = [
  "aletheiadb",
  "autumn-web",
@@ -7235,7 +7235,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

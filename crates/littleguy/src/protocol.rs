@@ -1514,7 +1514,8 @@ pub struct SectionChange {
 pub struct SkillConsolidation {
     /// Whether the gates run.
     pub on: bool,
-    /// The overlap, from 0 to 1000, that links two skills.
+    /// The overlap, from 0 to 1000, that every two skills of a cluster have
+    /// at least.
     pub cluster_at: u32,
     /// The members that a cluster needs before a merge.
     pub cluster_min: u32,
@@ -1622,12 +1623,12 @@ pub struct MergeRow {
     pub sections: Vec<String>,
 }
 
-/// Skills that link through an overlap at or above `cluster_at`.
+/// Skills that all overlap each other at or above `cluster_at`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillCluster {
     /// The members, in name order.
     pub members: Vec<ClusterMember>,
-    /// Each pair of members that links, with its overlap.
+    /// Each pair of members, with its overlap.
     pub links: Vec<ClusterLink>,
     /// Whether the cluster has `cluster_min` members.
     pub mergeable: bool,

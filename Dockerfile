@@ -4,7 +4,9 @@
 # Mac runs code with littleguy. The container is the boundary of that code.
 # See "Run it in a container" in the README.
 
-FROM rust:1.99.1-bookworm AS build
+# Trixie, not bookworm: numkong, under usearch, does not build on arm64 with
+# the GCC 12 or clang 14 of bookworm. The runtime image matches its glibc.
+FROM rust:1.99.1-trixie AS build
 # aws-lc-sys builds C code with cmake.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake clang \
@@ -19,7 +21,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --all-features --locked --bin lg \
     && cp target/release/lg /usr/local/bin/lg
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # python3, node, bash and sh for run_code; socat for the page forwarder.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

@@ -2192,7 +2192,7 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
         .ask(Request::Chat {
             message_id: String::from("k-1"),
             text: String::from(
-                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}]}]}"#,
+                r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read <b>the</b> week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I wrote it by hand.", "evals": [{"task": "Write the digest.", "checks": [{"contains": "digest"}], "differs": "It asks for <i>one</i> line."}]}"#,
             ),
         })
         .await
@@ -2208,6 +2208,10 @@ async fn the_owner_accepts_and_retires_a_skill_on_the_skills_tab() {
     skills.assert_text_contains("#file .doc .tag", "measuring");
     skills.assert_text_contains("#file .doc", "I wrote it by hand.");
     skills.assert_text_contains("#file .doc .eval-case", "Write the digest.");
+    skills.assert_text_contains(
+        "#file .doc .eval-case",
+        "Checks that the skill does no harm: It asks for <i>one</i> line.",
+    );
     skills.assert_selector_count("#file button[hx-post='/skills/accept/1']", 0);
     skills.assert_selector_count("#file button[hx-post='/skills/decline/1']", 1);
     skills.assert_selector_count("#file button[hx-post='/skills/rerun-draft/1']", 0);

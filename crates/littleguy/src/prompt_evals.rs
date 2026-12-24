@@ -191,6 +191,7 @@ impl RunCase {
         EvalCase {
             task: self.task.clone(),
             checks: self.checks.clone(),
+            differs: None,
         }
     }
 }

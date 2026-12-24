@@ -388,7 +388,7 @@ fn check_sections(ask: &MergeAsk, body: &str) -> Result<(), String> {
 }
 
 /// The eval cases of a merge: the kept cases of `sources`, one of each in
-/// turn, then `own`, up to [`MAX_MERGE_CASES`]. The first case of each
+/// turn, then `own` with its do-no-harm cases first, up to [`MAX_MERGE_CASES`]. The first case of each
 /// source comes before any case of the assistant, so no measured source
 /// goes unchecked. Later cases leave room for the assistant's own, and
 /// each source gets a fair share when they do not all fit.
@@ -409,7 +409,13 @@ fn cases_of(kept: &[&[EvalCase]], own: &[EvalCase]) -> (Vec<EvalCase>, Vec<Optio
             }
         }
     }
-    for case in own.iter().take(MAX_MERGE_CASES.saturating_sub(cases.len())) {
+    // The do-no-harm cases come first, so they are the last to be cut.
+    let (harm, rest): (Vec<_>, Vec<_>) = own.iter().partition(|case| case.differs.is_some());
+    for case in harm
+        .into_iter()
+        .chain(rest)
+        .take(MAX_MERGE_CASES.saturating_sub(cases.len()))
+    {
         cases.push(case.clone());
         case_sources.push(None);
     }

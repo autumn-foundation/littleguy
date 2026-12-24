@@ -633,7 +633,7 @@ fn eval_state(stores: &SqliteStores, draft: i64) -> Value {
     })
 }
 
-/// The JSON Schema of the eval cases of a skill draft.
+/// The JSON Schema of eval cases.
 #[cfg(feature = "skills")]
 pub fn evals_schema() -> Value {
     json!({
@@ -662,6 +662,21 @@ pub fn evals_schema() -> Value {
             "required": ["task", "checks"],
         },
     })
+}
+
+/// The JSON Schema of the eval cases of a skill draft: [`evals_schema`] with
+/// the `differs` of a do-no-harm case.
+#[cfg(feature = "skills")]
+fn draft_evals_schema() -> Value {
+    let mut schema = evals_schema();
+    schema["description"] = json!(
+        "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer. Write tasks that the agent fails today without the skill: a case that scores the same with and without it measures nothing. At least one more case must test that the skill does no harm: the agent meets its task today, and its task asks for something other than what the skill does by default. Mark it with `differs`."
+    );
+    schema["items"]["properties"]["differs"] = json!({
+        "type": "string",
+        "description": "Only on a do-no-harm case: how this task differs from what the skill does by default, for example `the skill writes a table, and this task asks for one plain sentence`. Its checks must pass only when the answer does what the task asks. Such a case can be the same job with another output format, or with a step that the task says to skip.",
+    });
+    schema
 }
 
 /// The JSON Schema of the `record` of a draft (ADR
@@ -730,6 +745,17 @@ fn rivals(
 /// that does not parse or does not hold refuses the draft.
 #[cfg(feature = "skills")]
 pub fn parsed_evals(hypothesis: &str, evals: &Value) -> Result<String, AgentError> {
+    checked_evals(hypothesis, evals, littleguy_core::skill_gate::refusal)
+}
+
+/// The eval cases `evals`, encoded for the store, when they parse and
+/// `refusal` gives no reason against them.
+#[cfg(feature = "skills")]
+fn checked_evals(
+    hypothesis: &str,
+    evals: &Value,
+    refusal: fn(&str, &[littleguy_core::skill_gate::EvalCase]) -> Option<String>,
+) -> Result<String, AgentError> {
     let cases: Vec<littleguy_core::skill_gate::EvalCase> = serde_json::from_value(evals.clone())
         .map_err(|error| {
             refuse(format!(
@@ -737,7 +763,7 @@ pub fn parsed_evals(hypothesis: &str, evals: &Value) -> Result<String, AgentErro
                  {{\"contains\": text}} or {{\"absent\": text}}: {error}"
             ))
         })?;
-    if let Some(reason) = littleguy_core::skill_gate::refusal(hypothesis, &cases) {
+    if let Some(reason) = refusal(hypothesis, &cases) {
         return Err(refuse(reason));
     }
     serde_json::to_string(&cases)
@@ -1120,7 +1146,10 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
          1 to 5 evals, each a task with checks on its answer. The harness runs each task \
          at least 5 times with the skill and 5 times without it, read-only, and the owner \
          sees the draft only when it does at least as well. Write tasks whose answer shows \
-         the difference. Give its `record`: the trigger, the steps with the tools each one \
+         the difference. At least one eval must test that the skill does no harm: its task \
+         asks for something other than what the skill does by default, such as another \
+         output format, and its `differs` says how. The request wins over a skill, so write \
+         the body as your default and say that a request may change it. Give its `record`: the trigger, the steps with the tools each one \
          calls, the check and the boundary. A draft whose steps do what a kept skill does \
          becomes a revision of that skill, and one that does what a waiting draft does is \
          refused: revise that draft. When list_plans lists `merges_due`, merge those kept \
@@ -1152,7 +1181,7 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                     "enum": [littleguy_stores::skill_drafts::INVARIANT, littleguy_stores::skill_drafts::PROCEDURE],
                     "description": "invariant: a rule that holds for every task, such as never pushing to main. procedure: the steps of a kind of task.",
                 },
-                "evals": evals_schema(),
+                "evals": draft_evals_schema(),
                 "record": record_schema(),
                 "merge": merge_schema(),
             }),
@@ -1172,7 +1201,11 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
                 }
                 let scope = parsed_scope(&input, shelf.mode())?;
                 let hypothesis = text(&input, "null_hypothesis")?;
-                let evals = parsed_evals(hypothesis, &input["evals"])?;
+                let evals = checked_evals(
+                    hypothesis,
+                    &input["evals"],
+                    littleguy_core::skill_gate::draft_refusal,
+                )?;
                 let record = parsed_record(&input["record"])?;
                 let trace = crate::skill_consolidate::plain_trace(
                     shelf.run_tools(ctx.run_id.as_str()),
@@ -1876,7 +1909,7 @@ mod tests {
             "description": "Repair a red run.",
             "body": "1. Fetch.\n2. Grep.\n3. Fix.",
             "scope": "procedure", "null_hypothesis": "I did it by hand.",
-            "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+            "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}],
             "record": {"trigger": "t", "steps": [
                 {"verb": "v", "tools": ["a"]},
                 {"verb": "v", "tools": ["b"]},
@@ -1891,6 +1924,52 @@ mod tests {
         let again = propose.execute(input, &bare("call_7")).await.unwrap();
         assert_eq!(again["skill_draft"], first["skill_draft"]);
         assert_eq!(again["variant_of"], "fix-ci");
+    }
+
+    /// ADR `a-skill-proves-its-gain`: a draft with no case that tests for
+    /// harm is refused with what to add, and the marked case is stored.
+    #[cfg(feature = "skills")]
+    #[tokio::test]
+    async fn a_draft_needs_a_case_that_the_skill_does_no_harm() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let propose = propose_skill(&stores, &SkillsDir::default());
+        let input = |evals: Value| {
+            json!({
+                "name": "weekly-digest",
+                "description": "Write the digest.",
+                "body": "1. Write a table.",
+                "scope": "procedure", "null_hypothesis": "I wrote prose.",
+                "evals": evals,
+                "record": {"trigger": "t", "steps": [{"verb": "v"}], "check": "c", "boundary": "b"},
+            })
+        };
+        let gain = json!({"task": "Write the digest.", "checks": [{"contains": "|"}]});
+        let error = propose
+            .execute(input(json!([gain])), &bare("c1"))
+            .await
+            .unwrap_err();
+        assert!(error.message().contains("does no harm"), "{error}");
+        assert!(error.message().contains("`differs`"), "{error}");
+        assert!(stores.skill_drafts().unwrap().is_empty());
+        let harm = json!({
+            "task": "Write the digest as one sentence, with no table.",
+            "checks": [{"absent": "|"}],
+            "differs": "It asks for a sentence, not a table.",
+        });
+        let answer = propose
+            .execute(input(json!([gain, harm])), &bare("c2"))
+            .await
+            .unwrap();
+        let id = answer["skill_draft"].as_i64().unwrap();
+        let (draft, _) = stores.skill_draft_any(id).unwrap().unwrap();
+        let kept: Value = serde_json::from_str(&draft.evals).unwrap();
+        assert_eq!(kept, json!([gain, harm]));
+        // The schema names the field that the refusal asks for. An edit of
+        // the metaskill takes no such case.
+        let schema = propose.input_schema();
+        let case = |evals: &Value| evals["items"]["properties"]["differs"].clone();
+        assert!(case(&schema["properties"]["evals"]).is_object());
+        assert!(case(&evals_schema()).is_null());
     }
 
     /// ADR `skills-consolidate-before-accept`, step 3b: a draft gets the
@@ -1920,7 +1999,7 @@ mod tests {
                 "description": "Walk a repo.",
                 "body": body,
                 "scope": "procedure", "null_hypothesis": "I did it by hand.",
-                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}],
                 "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["run_script"]}], "check": "c", "boundary": "b"},
             })
         };
@@ -1975,7 +2054,7 @@ mod tests {
                 "description": "Write plainly.",
                 "body": "1. Use short words.",
                 "null_hypothesis": "I wrote plainly anyway.",
-                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}],
+                "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}],
                 "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["a"]}], "check": "c", "boundary": "b"},
             });
             if let Some(scope) = scope {

@@ -23,6 +23,7 @@ fn case(task: &str) -> EvalCase {
     EvalCase {
         task: task.to_owned(),
         checks: vec![Check::Contains(String::from("green"))],
+        differs: None,
     }
 }
 
@@ -91,6 +92,7 @@ fn each_source_passes_the_checks_of_a_skill_here() {
     bad_case[1].cases = vec![EvalCase {
         task: String::from("t"),
         checks: Vec::new(),
+        differs: None,
     }];
     assert!(
         refusal("k", &bad_case, &present())

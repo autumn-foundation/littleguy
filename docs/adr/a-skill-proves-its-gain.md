@@ -12,6 +12,10 @@ Amended, 2026-12-24 (issue #510): a run whose every case scores the same
 in each trial of both arms is `unmeasured`. Before, it tied and read as a
 gain.
 
+Amended, 2026-12-24 (Mark asked for it): a skill draft must bring a
+do-no-harm case, a gain needs one that could show harm, and the skill list
+says that the request wins over a skill.
+
 ## Context
 
 littleguy bets that an agent drafts skills and so gets better. Three
@@ -50,6 +54,19 @@ answered trial scores the same, so the case measures nothing. The test lowercase
 that the scorer can never pass. The reason names the checks by number.
 The same rule holds for the prompt cases that the owner puts and that a
 model drafts. Stored cases are not checked again.
+
+**One case tests that the skill does no harm.** SkillNet (arXiv
+2603.04448v3) labelled the tasks where a skill made the result worse. In
+about 40% of them, the skill overrode what the task asked for: a wrong
+output format, a skipped step, a half-filled template. So at least one
+case of a draft is a do-no-harm case. Its `differs` says how the request
+differs from what the skill does by default, in at most 500 characters. An
+example is the same job with another output format. Its checks hold what the
+request asks for. The harness cannot tell whether `differs` is true, so the
+Skills tab shows it to the owner. Only `propose_skill` asks for the case.
+An edit of the metaskill, a lesson of zerg and a prompt case do not. Stored
+drafts and kept skills from before the rule stay as they are. A revision of
+one needs the case.
 
 A draft without them is refused with the reason. A revision replaces
 them, as it replaces the text.
@@ -104,6 +121,13 @@ decides from the scores alone, with no model:
   check that any answer passes. It adds the same to both means, so it
   never moves the verdict. The run keeps its means, and its note says
   why.
+- `unmeasured` also when the two rules of a gain hold, but no do-no-harm
+  case could show harm. A case can show harm only when the mean of an arm
+  is above `margin`. At or under it, no trial can fall more than the margin,
+  so the case holds whatever the skill does. The `with` arm counts too,
+  since a revision may be the first text that obeys the request. At a
+  margin of 100% the owner sets no floor, so this rule is off too. A run
+  with no do-no-harm case, such as a re-run of an older skill, skips it.
 - `gain` when the mean of every `with` trial is at least the mean of
   every `without` trial, and in each case no `with` trial falls more than
   `margin` below the mean of the `without` trials of that case. A tie
@@ -124,9 +148,20 @@ of zeros never passes as a gain.
 
 The comparison is exact integer arithmetic: `a/n >= b/m` is
 `a*m >= b*n`. `formal/verus/src/skill_gate.rs` proves that a `gain`
-always means a case tells and both rules hold, that `unmeasured` comes
+always means a case tells, harm could show and both rules hold, that a
+case can break its floor exactly when its mean is above the margin, that `unmeasured` comes
 first, that a constant case adds the same to both arms, and that the sums
 never overflow at the bounds of the config.
+
+**The request wins over a skill.** The skill list in the system prompt says
+so after its first sentence: "A skill says how you do a task by default.
+The request wins over it: when the person asks for another format, step or
+result, do what they ask." The skill lens writes it (ADR
+`skills-behind-a-catalog`), with the skill catalog on or off. The text is
+fixed, so it costs the prompt cache one miss, at the upgrade. It is not in
+the `system` text, because an owner may replace that. A build without the
+`skill-catalog` feature has no lens and no such sentence. The trials run
+with the same sentence.
 
 **A draft is surfaced only with its verdict.** The Skills tab shows the
 null hypothesis, each case, each trial of each arm as a dot, the mean,
@@ -205,7 +240,8 @@ the other way round: the gate knows nothing, so the draft stays and asks.
 ## Consequences
 
 - A draft costs `2 * trials * cases` trials: 10 to 50 at the defaults.
-  On a Claude model a trial of a short task costs a few cents.
+  The do-no-harm case is most often a second case, so a draft takes 20
+  trials or more. On a Claude model a trial of a short task costs a few cents.
 - The checks are text checks of the answer. A skill whose gain is in a
   side effect, such as a file that it writes, cannot show it, because a
   trial is read-only. The case must ask for an answer that shows it. This

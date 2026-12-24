@@ -41,6 +41,7 @@ fn case(task: &str) -> EvalCase {
     EvalCase {
         task: task.to_owned(),
         checks: vec![Check::Contains(String::from("green"))],
+        differs: None,
     }
 }
 
@@ -216,8 +217,14 @@ fn each_source_keeps_its_first_case_before_the_own_cases() {
         ..MergeContext::default()
     };
     let own: Vec<EvalCase> = (0..5).map(|n| case(&format!("o{n}"))).collect();
+    let mut own = own;
+    own[4].differs = Some(String::from("It asks for one line."));
     let (cases, from) = super::cases_of(&super::kept_cases_of(&sources, &context), &own);
     assert_eq!(cases.len(), MAX_MERGE_CASES);
+    assert_eq!(
+        cases[11], own[4],
+        "the do-no-harm case comes before the other own cases"
+    );
     for at in 0..sources.len() {
         assert!(from.contains(&Some(at)), "source {at} has no case");
     }

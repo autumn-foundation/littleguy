@@ -106,11 +106,29 @@ fn pairs_keep_only_known_distinct_labels() {
             "{\"pairs\": [[\"cove\", \"bay\"], [\"bay\", \"cove\"], [\"cove\", \"cove\"], [\"cove\", \"moon\"]]}",
             &labels
         ),
-        vec![(String::from("bay"), String::from("cove"))]
+        Some(vec![(String::from("bay"), String::from("cove"))])
     );
-    let none: Vec<(String, String)> = Vec::new();
-    assert_eq!(pairs_in("{\"pairs\": []}", &labels), none);
-    assert_eq!(pairs_in("nothing", &labels), none);
+    assert_eq!(
+        pairs_in("{\"pairs\": []}", &labels),
+        Some(Vec::new()),
+        "a judge that finds no pair answers"
+    );
+}
+
+/// Issue 328: an answer that does not parse is not "no pairs".
+#[test]
+fn a_malformed_conflict_answer_is_no_answer() {
+    let labels = ["cove", "bay"];
+    for answer in [
+        "nothing",
+        "",
+        "{\"pairs\": [[\"cove\", \"bay\"]",
+        "{}",
+        "{\"pairs\": null}",
+        "{\"pairs\": \"cove and bay\"}",
+    ] {
+        assert_eq!(pairs_in(answer, &labels), None, "{answer}");
+    }
 }
 
 #[test]
@@ -330,6 +348,34 @@ async fn a_failed_contradiction_request_is_tried_again() {
         "{\"support\": \"full\"}",
         "{\"support\": \"full\"}",
     ]);
+    pass(&stores, &scope(), &judge).await;
+    assert_eq!(judge.calls(), 3);
+    assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);
+}
+
+/// Issue 328: a judge that answers prose to the contradiction request leaves
+/// the findings of its call ungraded, as a failed request does.
+#[tokio::test]
+async fn a_malformed_contradiction_answer_is_tried_again() {
+    let stores = AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+        .await
+        .unwrap();
+    stores
+        .keep_research(
+            &scope(),
+            vec![
+                finding("cove", "Noon.\n> High tide at the cove is at noon."),
+                finding("bay", "Two.\n> High tide at the bay is at two."),
+            ],
+        )
+        .await
+        .unwrap();
+    let full = "{\"support\": \"full\"}";
+    let prose = Judge::new(&["The cove and the bay do not agree.", full, full]);
+    pass(&stores, &scope(), &prose).await;
+    assert_eq!(prose.calls(), 1, "no grade after a malformed answer");
+    assert_eq!(stores.unchecked_findings(&scope()).await.unwrap().len(), 2);
+    let judge = Judge::new(&["{\"pairs\": [[\"cove\", \"bay\"]]}", full, full]);
     pass(&stores, &scope(), &judge).await;
     assert_eq!(judge.calls(), 3);
     assert_eq!(stores.unchecked_findings(&scope()).await.unwrap(), []);

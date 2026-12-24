@@ -99,18 +99,16 @@ pub fn verdict_in(text: &str) -> Option<Verdict> {
     })
 }
 
-/// The pairs of labels in the answer `text`. Each label must be one of
-/// `labels`, and a pair names two different labels. A pair that fails
-/// either drops.
+/// The pairs of labels in the answer `text`, or `None` when it does not
+/// parse or has no `pairs` array. So a malformed answer is not the same as
+/// "no pair contradicts" (issue #328). Each label must be one of `labels`,
+/// and a pair names two different labels. A pair that fails either drops.
 #[must_use]
-pub fn pairs_in(text: &str, labels: &[&str]) -> Vec<(String, String)> {
-    let Some(value) = object_in(text) else {
-        return Vec::new();
-    };
+pub fn pairs_in(text: &str, labels: &[&str]) -> Option<Vec<(String, String)>> {
+    let value = object_in(text)?;
     let mut out: Vec<(String, String)> = value["pairs"]
-        .as_array()
-        .into_iter()
-        .flatten()
+        .as_array()?
+        .iter()
         .filter_map(|pair| {
             let a = pair.get(0)?.as_str()?.trim();
             let b = pair.get(1)?.as_str()?.trim();
@@ -125,7 +123,7 @@ pub fn pairs_in(text: &str, labels: &[&str]) -> Vec<(String, String)> {
         .collect();
     out.sort();
     out.dedup();
-    out
+    Some(out)
 }
 
 /// The text of the answer of `model` to `system` and `user`, or `None`
@@ -278,7 +276,8 @@ fn sweeps_of(waiting: &[Unchecked]) -> Vec<Sweep<'_>> {
 /// contradiction request per sweep with two or more quoted findings, then
 /// one grade per finding. A failure logs and the next op tries again. A
 /// grade ends the wait of a finding, so a sweep whose contradiction request
-/// fails keeps its findings ungraded for the next pass.
+/// fails or gets a malformed answer keeps its findings ungraded for the
+/// next pass.
 pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn AgentModel) {
     let _one_at_a_time = RUNNING.lock().await;
     let waiting = match stores.unchecked_findings(scope).await {
@@ -311,11 +310,17 @@ pub async fn pass(stores: &AletheiaStores, scope: &MemoryScope, model: &dyn Agen
             failed.insert(*call);
             continue;
         };
+        let Some(pairs) = pairs_in(&answer, &labels) else {
+            // The answer can hold outside text, so the log leaves it out.
+            tracing::warn!("the contradiction judge sent a malformed answer");
+            failed.insert(*call);
+            continue;
+        };
         let ids: BTreeMap<&str, u64> = items
             .iter()
             .map(|item| (item.label.as_str(), item.id))
             .collect();
-        for (a, b) in pairs_in(&answer, &labels) {
+        for (a, b) in pairs {
             let (Some(&a), Some(&b)) = (ids.get(a.as_str()), ids.get(b.as_str())) else {
                 continue;
             };

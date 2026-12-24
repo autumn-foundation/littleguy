@@ -1070,6 +1070,13 @@ impl<D: Daemon> Bridge<D> {
             }
             _ => None,
         };
+        let connect = entry.as_ref().is_some_and(|entry| entry.connect.is_some());
+        // An approval of a connect request says that the owner connected.
+        let (verb, yes, no) = if connect {
+            ("Connect an account for", "Connected", "Skip")
+        } else {
+            ("Approve", "Approve", "Deny")
+        };
         let (tool, shown) = entry.map_or_else(
             || {
                 (
@@ -1080,7 +1087,7 @@ impl<D: Daemon> Bridge<D> {
             |entry| (entry.tool, entry.text),
         );
         let mut call = ToolCallUpdate::new(format!("approval-{approval}"));
-        call.title = Some(format!("Approve request #{approval}: {tool}"));
+        call.title = Some(format!("{verb} request #{approval}: {tool}"));
         call.kind = Some(text::kind(&tool, ""));
         call.status = Some(ToolCallStatus::Pending);
         call.content = Some(vec![ToolCallContent::text(shown)]);
@@ -1093,8 +1100,8 @@ impl<D: Daemon> Bridge<D> {
             session_id: id.to_owned(),
             tool_call: call,
             options: vec![
-                option(APPROVE, "Approve", PermissionOptionKind::AllowOnce),
-                option(DENY, "Deny", PermissionOptionKind::RejectOnce),
+                option(APPROVE, yes, PermissionOptionKind::AllowOnce),
+                option(DENY, no, PermissionOptionKind::RejectOnce),
             ],
         };
         let answer = peer.request("session/request_permission", request).await?;

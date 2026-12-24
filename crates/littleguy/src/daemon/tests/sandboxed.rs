@@ -123,12 +123,24 @@ async fn a_code_call_waits_then_runs_once_approved() {
     let waiting = daemon
         .handle_request(UID, request("s-1", "run echo hi"))
         .await;
-    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
     assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
 
     // No new op runs while the request waits.
     let busy = daemon.handle_request(UID, request("s-2", "hello")).await;
-    assert_eq!(busy, Response::Busy { approval: 1 });
+    assert_eq!(
+        busy,
+        Response::Busy {
+            approval: 1,
+            connect: None
+        }
+    );
 
     let listed = approval_entries(&daemon.handle_request(UID, Request::Approvals).await);
     assert_eq!(listed.len(), 1);
@@ -213,7 +225,13 @@ async fn a_denied_call_never_runs() {
     let waiting = daemon
         .handle_request(UID, request("d-1", "run rm -rf /"))
         .await;
-    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
     let denied = daemon
         .handle_request(
             UID,
@@ -240,11 +258,23 @@ async fn a_wait_survives_a_restart() {
     {
         let mut daemon = open_sandboxed(&db, &config, &backend);
         let waiting = daemon.handle_request(UID, request("r-1", "run date")).await;
-        assert_eq!(waiting, Response::Waiting { approval: 1 });
+        assert_eq!(
+            waiting,
+            Response::Waiting {
+                approval: 1,
+                connect: None
+            }
+        );
     }
     let mut daemon = open_sandboxed(&db, &config, &backend);
     let busy = daemon.handle_request(UID, request("r-2", "hello")).await;
-    assert_eq!(busy, Response::Busy { approval: 1 });
+    assert_eq!(
+        busy,
+        Response::Busy {
+            approval: 1,
+            connect: None
+        }
+    );
     let answer = daemon.handle_request(UID, Request::Approve { id: 1 }).await;
     assert_eq!(reply_text(&answer), "ran: hi");
     assert_eq!(backend.runs.load(Ordering::SeqCst), 1);
@@ -261,7 +291,13 @@ async fn a_wait_with_no_notice_can_only_be_denied() {
     {
         let mut daemon = open_sandboxed(&db, &config, &backend);
         let waiting = daemon.handle_request(UID, request("u-1", "run date")).await;
-        assert_eq!(waiting, Response::Waiting { approval: 1 });
+        assert_eq!(
+            waiting,
+            Response::Waiting {
+                approval: 1,
+                connect: None
+            }
+        );
     }
     crate::memory::open(&db, None)
         .unwrap()
@@ -270,7 +306,13 @@ async fn a_wait_with_no_notice_can_only_be_denied() {
     let mut daemon = open_sandboxed(&db, &config, &backend);
     // With no open record, the daemon sees the wait at the next drive.
     let waiting = daemon.handle_request(UID, request("u-2", "hello")).await;
-    assert_eq!(waiting, Response::Waiting { approval: 2 });
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 2,
+            connect: None
+        }
+    );
     let stores = daemon.approvals.clone().unwrap();
     let placeholder = stores.approval(2).unwrap().unwrap();
     assert_eq!(placeholder.tool, "unknown");
@@ -313,7 +355,13 @@ async fn a_deadline_denies_the_call() {
     )
     .with_clock(move || hand.now());
     let waiting = daemon.handle_request(UID, request("t-1", "run date")).await;
-    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
     daemon.tick().await.unwrap();
     assert_eq!(daemon.waiting, Some(1));
 
@@ -511,7 +559,13 @@ async fn a_cli_request_decided_in_discord_answers_the_approver() {
     let waiting = daemon
         .handle_request(UID, request("c-1", "run echo hi"))
         .await;
-    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
     assert_eq!(fake.sent()[0].buttons, ["lg:approve:1", "lg:deny:1"]);
 
     let approver = littleguy_core::discord_sender("42").unwrap();
@@ -600,7 +654,13 @@ async fn press_while_down(daemon: &mut Daemon, fake: &FakeDiscord, service: Serv
     let waiting = daemon
         .handle_request(UID, request("c-1", "run echo hi"))
         .await;
-    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
     let approver = discord_sender("42").unwrap();
     let (_, record) = daemon.press(&approver, "lg:approve:1");
     fake.fail_sends(100_000);
@@ -792,7 +852,13 @@ async fn a_lost_answer_through_the_relay_wakes_the_sprite_for_its_try() {
     let waiting = daemon
         .handle_request(UID, request("c-1", "run echo hi"))
         .await;
-    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
     let listener = bind(&dir.path().join("lg.sock")).await.unwrap();
     let (handle, jobs) = jobs(UID);
     let inbox = daemon.relay_inbox(&handle);
@@ -1073,7 +1139,7 @@ async fn with_approve_untrusted_code_runs_at_once_until_outside_text_arrives() {
     let waiting = daemon
         .handle_request(UID, request("u-3", "run echo hi"))
         .await;
-    let Response::Waiting { approval } = waiting else {
+    let Response::Waiting { approval, .. } = waiting else {
         panic!("code after outside text does not wait");
     };
     assert_eq!(
@@ -1166,14 +1232,20 @@ async fn a_new_conversation_waits_for_the_call_that_waits() {
     let backend = Arc::new(CountingBackend::default());
     let mut daemon = open_trusting(&dir.path().join("lg.db"), &backend, true);
     daemon.handle_request(UID, request("w-1", "use page")).await;
-    let Response::Waiting { approval } = daemon
+    let Response::Waiting { approval, .. } = daemon
         .handle_request(UID, request("w-2", "run echo hi"))
         .await
     else {
         panic!("code after outside text does not wait");
     };
     let busy = daemon.handle_request(UID, Request::NewConversation).await;
-    assert_eq!(busy, Response::Busy { approval });
+    assert_eq!(
+        busy,
+        Response::Busy {
+            approval,
+            connect: None
+        }
+    );
     let stranger = daemon
         .handle_request(UID + 1, Request::NewConversation)
         .await;
@@ -1466,7 +1538,7 @@ async fn the_mark_of_outside_text_holds_for_a_resumed_run_after_a_restart() {
         let other = tempfile::tempdir().unwrap();
         let mut daemon = open_steered(&other.path().join("lg.db"), &backend);
         daemon.handle_request(UID, request("a-1", "use page")).await;
-        let Response::Waiting { approval } = daemon
+        let Response::Waiting { approval, .. } = daemon
             .handle_request(UID, request("a-2", "run echo hi"))
             .await
         else {
@@ -1486,7 +1558,7 @@ async fn the_mark_of_outside_text_holds_for_a_resumed_run_after_a_restart() {
     let approval = {
         let mut daemon = open_steered(&db, &backend);
         daemon.handle_request(UID, request("r-1", "use page")).await;
-        let Response::Waiting { approval } = daemon
+        let Response::Waiting { approval, .. } = daemon
             .handle_request(UID, request("r-2", "run echo hi"))
             .await
         else {
@@ -1709,7 +1781,7 @@ async fn an_unsure_or_failing_reviewer_leaves_the_call_to_the_owner() {
         let waiting = daemon
             .handle_request(UID, request("u-2", "run echo hi"))
             .await;
-        let Response::Waiting { approval } = waiting else {
+        let Response::Waiting { approval, .. } = waiting else {
             panic!("the owner decides");
         };
         let Response::Approvals { entries } = daemon.handle_request(UID, Request::Approvals).await
@@ -1787,7 +1859,13 @@ async fn a_colleague_write_waits_for_the_owner() {
             },
         )
         .await;
-    assert_eq!(waiting, Response::Waiting { approval: 1 });
+    assert_eq!(
+        waiting,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
     let listed = approval_entries(&daemon.handle_request(UID, Request::Approvals).await);
     assert_eq!(listed.len(), 1);
     assert!(listed[0].text.contains("tea.md"), "{}", listed[0].text);
@@ -2238,7 +2316,13 @@ async fn a_code_call_waits_the_same_in_shadow_as_off() {
             counters.is_some(),
         ));
     }
-    assert_eq!(seen[0].0, Response::Waiting { approval: 1 });
+    assert_eq!(
+        seen[0].0,
+        Response::Waiting {
+            approval: 1,
+            connect: None
+        }
+    );
     assert_eq!(seen[0].0, seen[1].0);
     assert_eq!(seen[0].1, seen[1].1);
     assert_eq!((seen[0].2, seen[1].2), (1, 1));

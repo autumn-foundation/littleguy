@@ -134,7 +134,7 @@ async fn a_call_with_no_connection_goes_on_after_the_connect_and_keeps_no_token(
     for home in Home::each().await {
         let mut daemon = home.open(&noon()).await;
         let waiting = daemon.handle_request(UID, request("c-1", GET)).await;
-        let Response::Waiting { approval: id } = waiting else {
+        let Response::Waiting { approval: id, .. } = waiting else {
             panic!("a read with no connection does not wait");
         };
         let link = daemon
@@ -179,7 +179,7 @@ async fn an_approved_write_goes_out_also_after_a_restart() {
             }
             let id = format!("s-{round}");
             let waiting = daemon.handle_request(UID, request(&id, SEND)).await;
-            let Response::Waiting { approval: id } = waiting else {
+            let Response::Waiting { approval: id, .. } = waiting else {
                 panic!("the send does not wait");
             };
             assert_eq!(home.sent("POST"), round, "it went out before approval");

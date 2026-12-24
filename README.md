@@ -572,7 +572,9 @@ the nodes that the view asks for, and that goes away when the call ends. A copy 
 view, and past the cap the call is refused whole. The `explore-copy`
 feature holds these views, on by default. `related` and `unlinked` also
 need `entity-graph`, and `explore-history` holds `drift`, whose centres count
-ended facts too, though no ended fact shows as a row.
+ended facts too, though no ended fact shows as a row. Facts from outside text
+never count in `drift` or `related`. The other views show them with
+`"outside": true`.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
 explains the copy and the views that come next,
 [ADR: related through shared entities](docs/adr/related-through-shared-entities.md)
@@ -1375,6 +1377,10 @@ the op, as the first tick of
   or `[council]`, rather than ignore it. The Discord and Slack tokens in
   the environment are not read. A heartbeat, a brief and the nightly
   memory pass act on ticks, so they never run in a task.
+- **The memory.** Before the op, `lg run` links the entities and fills the
+  vectors that wait in the memory, such as after a move from `memory.db`.
+  It waits at most five seconds for that. A longer pass goes on beside the
+  op, and the next run on the same `--db` does the rest.
 - **Retries.** The engine retries a model call that fails with a rate
   limit, an outage or a timeout. `lg run` waits out the backoff and
   drives the op on, so a task does not end on one bad answer.
@@ -1686,7 +1692,9 @@ mail = true              # mail_search, mail_read, mail_draft, mail_send
 calendar = true          # calendar_events, calendar_create, calendar_invite
 ```
 
-Run `lg connect google` once to connect the account.
+Run `lg connect google` once to connect the account. You can also wait
+until a tool needs it: the call then [waits for the
+connect](#a-call-waits-for-a-connect).
 
 Each send waits for a person, and so does each `calendar_invite`.
 `calendar_create` adds an event with no guests, and `mail_draft` and
@@ -1748,6 +1756,27 @@ A call goes to `<url>/grant/proxy/<integration>/<path>`. With no connection,
 the call waits, and the notice and `lg connect` give the link of the remote.
 The older `bearer_env`, the MCP token of zerg with a URL that ends in `/sm`,
 works for one release more.
+
+### A call waits for a connect
+
+When a chat needs an account that you have not connected, the call waits
+and the assistant tells you which one. This holds for the API tools and
+for mail and calendar.
+
+```sh
+lg approvals              # what waits, and the account that it needs
+lg connect github         # connect it, and the call goes on by itself
+lg deny 3                 # or go on without it: the model reads why
+```
+
+You do not run `lg approve`. With no connection, it only makes the call
+ask again, and after three retries the call ends. With an `approver`, the
+chat notice carries a fresh connect link and the buttons **Connected** and
+**Skip**. While the call waits, the assistant takes no new message. After
+`[approvals] timeout_secs`, the wait ends and the model reads that no
+answer came. A heartbeat or a follow-up never waits: its call fails, and
+the model reads which account to connect.
+[ADR](docs/adr/a-call-waits-for-a-connect.md) explains the design.
 
 ## Patches that littleguy proposes
 
@@ -1952,8 +1981,8 @@ own, earlier"
 the browser to notify you while the tab is hidden
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the
-calls that wait for approval, who can talk to the assistant, the refine
-overlays and the OAuth connections. An Approve or Deny button answers at
+calls that wait for an approval or a connect, who can talk to the
+assistant, the refine overlays and the OAuth connections. An Approve or Deny button answers at
 once: the run goes on behind it, and its answer shows in the section when
 the next model turn ends. It links to the SQL page, `/sql`: the time of
 each statement and store call, the slow ones and the query plans. A

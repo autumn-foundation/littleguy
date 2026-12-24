@@ -737,6 +737,15 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
             Err(e) => return Err(e),
         }
     }
+    // The engine runs no call of a capped turn, and it drops the whole turn
+    // when one is there. So the calls go, and the text reaches the person
+    // (issue #463). A turn with no text keeps its calls: an empty turn has
+    // no place in a transcript.
+    if stop_reason == StopReason::MaxTokens
+        && matches!(content.first(), Some(ContentPart::Text(text)) if !text.trim().is_empty())
+    {
+        content.truncate(1);
+    }
     let count = |value: &Value| u32::try_from(value.as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
     let usage = &body["usage"];
     // The prompt count holds the cached tokens already.
@@ -1460,27 +1469,33 @@ mod tests {
 
     // Regression: a turn cut at the cap inside a call failed as a `Decode`
     // error. Now the cut call goes, as in the engine adapter, and the
-    // engine ends the turn as capped.
+    // engine ends the turn as capped. A whole call kept the engine from
+    // using the text of the turn (issue #463), so with text it goes too.
     #[test]
-    fn a_capped_turn_drops_a_cut_call() {
-        let body = json!({"choices": [{"finish_reason": "length", "message": {
-        "content": "Running it.",
-        "tool_calls": [
-            {"id": "a", "function": {"name": "now", "arguments": "{}"}},
-            {"id": "b", "function": {"name": "run_code", "arguments": "{\"code\": \"pri"}},
-        ]}}]});
-        let response = parse_response(&body).unwrap();
-        assert_eq!(response.stop_reason, StopReason::MaxTokens);
+    fn a_capped_turn_keeps_its_text_and_no_call() {
+        let capped = |text: &str| {
+            let body = json!({"choices": [{"finish_reason": "length", "message": {
+            "content": text,
+            "tool_calls": [
+                {"id": "a", "function": {"name": "now", "arguments": "{}"}},
+                {"id": "b", "function": {"name": "run_code", "arguments": "{\"code\": \"pri"}},
+            ]}}]});
+            let response = parse_response(&body).unwrap();
+            assert_eq!(response.stop_reason, StopReason::MaxTokens);
+            response.content
+        };
         assert_eq!(
-            response.content,
-            vec![
-                ContentPart::Text("Running it.".into()),
-                ContentPart::ToolCall {
-                    id: "a".into(),
-                    name: "now".into(),
-                    arguments: json!({}),
-                },
-            ]
+            capped("Running it."),
+            vec![ContentPart::Text("Running it.".into())]
+        );
+        // With no text, the whole call stays, so the turn is not empty.
+        assert_eq!(
+            capped(""),
+            vec![ContentPart::ToolCall {
+                id: "a".into(),
+                name: "now".into(),
+                arguments: json!({}),
+            }]
         );
     }
 

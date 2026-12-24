@@ -13,8 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use crate::protocol::{
-    ApprovalEntry, ConnectionEntry, GoalEntry, IdeaEntry, MAX_REQUEST_BYTES, OverlayEntry,
-    PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
+    ApprovalEntry, ConnectNeed, ConnectionEntry, GoalEntry, IdeaEntry, MAX_REQUEST_BYTES,
+    OverlayEntry, PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long,
 };
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
@@ -355,14 +355,40 @@ pub fn render(response: &Response) -> (String, bool) {
             String::from("no paired sender has that id. A sender from the config file stays"),
             false,
         ),
-        Response::Waiting { approval } => (
+        Response::Waiting {
+            approval,
+            connect: Some(need),
+        } => (
+            format!(
+                "request #{approval} waits for an account. {}",
+                connect_steps(*approval, need)
+            ),
+            true,
+        ),
+        Response::Busy {
+            approval,
+            connect: Some(need),
+        } => (
+            format!(
+                "the assistant waits for an account on request #{approval}. {}",
+                connect_steps(*approval, need)
+            ),
+            false,
+        ),
+        Response::Waiting {
+            approval,
+            connect: None,
+        } => (
             format!(
                 "waiting for approval of request #{approval}. Run `lg approvals` to read it, \
                  then `lg approve {approval}` or `lg deny {approval}`"
             ),
             true,
         ),
-        Response::Busy { approval } => (
+        Response::Busy {
+            approval,
+            connect: None,
+        } => (
             format!(
                 "the assistant waits for a decision on request #{approval}. Decide it first \
                  with `lg approve {approval}` or `lg deny {approval}`"
@@ -1919,14 +1945,39 @@ fn render_overlay_line(entry: &OverlayEntry) -> String {
     )
 }
 
-/// Each call that waits, with what it does.
+/// What the owner does about request `approval`, which waits for a
+/// connect. It never names `lg approve`: an approval with no connection
+/// only makes the call ask again, and a call asks a few times at most.
+fn connect_steps(approval: i64, need: &ConnectNeed) -> String {
+    format!(
+        "Run `{}`, and the call goes on by itself. `lg history` then shows the answer. \
+         To go on without the account, run `lg deny {approval}`",
+        need.command()
+    )
+}
+
+/// Each call that waits, with what it does. A call that waits for a
+/// connect says how to connect.
 fn render_approvals(entries: &[ApprovalEntry]) -> String {
     if entries.is_empty() {
-        return String::from("no calls wait for approval");
+        return String::from("no calls wait for an approval or a connect");
     }
     entries
         .iter()
-        .map(|e| format!("#{} {}\n{}", e.id, e.tool, e.text))
+        .map(|e| {
+            e.connect.as_ref().map_or_else(
+                || format!("#{} {}\n{}", e.id, e.tool, e.text),
+                |need| {
+                    format!(
+                        "#{} {} (waits for a connect)\n{}\n{}",
+                        e.id,
+                        e.tool,
+                        e.text,
+                        connect_steps(e.id, need)
+                    )
+                },
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -3569,6 +3620,64 @@ mod tests {
             render(&Response::Pairs { entries }).0,
             "cli\tuid:1\towner\ndiscord\tdiscord:2\tpaired"
         );
+    }
+
+    /// Issue #501: `lg approve` on a connect request is a false
+    /// "connected", so no text of the CLI names it.
+    #[test]
+    fn a_wait_for_a_connect_names_the_connect_and_not_the_approval() {
+        let need = || {
+            Some(ConnectNeed {
+                integration: Some(String::from("acme")),
+            })
+        };
+        let waiting = Response::Waiting {
+            approval: 7,
+            connect: need(),
+        };
+        let busy = Response::Busy {
+            approval: 7,
+            connect: need(),
+        };
+        let listed = Response::Approvals {
+            entries: vec![ApprovalEntry {
+                id: 7,
+                tool: String::from("api_get"),
+                text: String::from("Connect `acme`, then the call goes on."),
+                connect: need(),
+            }],
+        };
+        for (response, succeeds) in [(waiting, true), (busy, false), (listed, true)] {
+            let (text, ok) = render(&response);
+            assert_eq!(ok, succeeds, "{text}");
+            assert!(text.contains("#7"), "{text}");
+            assert!(text.contains("`lg connect acme`"), "{text}");
+            assert!(text.contains("`lg deny 7`"), "{text}");
+            assert!(!text.contains("lg approve"), "{text}");
+        }
+        let (unnamed, _) = render(&Response::Waiting {
+            approval: 7,
+            connect: Some(ConnectNeed { integration: None }),
+        });
+        assert!(unnamed.contains("`lg connect <integration>`"), "{unnamed}");
+    }
+
+    #[test]
+    fn a_wait_for_an_approval_names_the_approval() {
+        for response in [
+            Response::Waiting {
+                approval: 7,
+                connect: None,
+            },
+            Response::Busy {
+                approval: 7,
+                connect: None,
+            },
+        ] {
+            let (text, _) = render(&response);
+            assert!(text.contains("`lg approve 7`"), "{text}");
+            assert!(!text.contains("lg connect"), "{text}");
+        }
     }
 
     #[test]

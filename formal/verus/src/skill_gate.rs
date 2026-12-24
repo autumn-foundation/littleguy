@@ -166,18 +166,100 @@ pub fn case_holds(with: &[u32], i: usize, margin: u32, without_sum: u64, without
     // mirror-end case_holds
 }
 
-// mirror: crates/littleguy-core/src/skill_gate.rs verdict
-pub fn verdict(measured: bool, mean_ok: bool, cases_ok: bool) -> (r: Verdict)
+/// Each score from `i` to the end is `value`.
+pub open spec fn same_from(s: Seq<u32>, i: int, value: u32) -> bool {
+    forall|k: int| i <= k < s.len() ==> #[trigger] s[k] == value
+}
+
+// mirror: crates/littleguy-core/src/skill_gate.rs all_same
+pub fn all_same(scores: &[u32], i: usize, value: u32) -> (r: bool)
     ensures
-        // Too few trials is never a gain or a loss.
-        !measured ==> r == Verdict::Unmeasured,
+        r <==> same_from(scores@, i as int, value),
+    decreases scores@.len() - i,
+{
+    // mirror-begin all_same
+    i >= scores.len() || (scores[i] == value && all_same(scores, i + 1, value))
+    // mirror-end all_same
+}
+
+/// Every trial of both arms scores `value`.
+pub open spec fn constant(with: Seq<u32>, without: Seq<u32>, value: u32) -> bool {
+    same_from(with, 0, value) && same_from(without, 0, value)
+}
+
+// mirror: crates/littleguy-core/src/skill_gate.rs tells_apart
+pub fn tells_apart(with: &[u32], without: &[u32]) -> (r: bool)
+    ensures
+        // With a trial in each arm, a case tells the arms apart exactly
+        // when no one score is the score of every trial.
+        with@.len() > 0 && without@.len() > 0 ==> (r <==> forall|v: u32|
+            !#[trigger] constant(with@, without@, v)),
+        // A case with an empty arm tells nothing.
+        with@.len() == 0 || without@.len() == 0 ==> !r,
+{
+    proof {
+        if with@.len() > 0 && without@.len() > 0 {
+            // The score of a constant case is the score of its first trial.
+            assert forall|v: u32| #[trigger] constant(with@, without@, v) implies v
+                == with@[0] by {}
+            assert(constant(with@, without@, with@[0]) <==> (same_from(with@, 0, with@[0])
+                && same_from(without@, 0, with@[0])));
+        }
+    }
+    // mirror-begin tells_apart
+    with.len() > 0
+        && without.len() > 0
+        && !(all_same(with, 0, with[0]) && all_same(without, 0, with[0]))
+    // mirror-end tells_apart
+}
+
+/// The sum of equal scores is the score times their number.
+pub proof fn lemma_same_total(s: Seq<u32>, i: int, value: u32)
+    requires
+        0 <= i <= s.len(),
+        same_from(s, i, value),
+    ensures
+        total(s, i) == value as int * (s.len() - i),
+    decreases s.len() - i,
+{
+    if i < s.len() {
+        lemma_same_total(s, i + 1, value);
+        assert(s[i] == value);
+        let rest = s.len() - (i + 1);
+        assert(value as int * (rest + 1) == value as int + value as int * rest)
+            by (nonlinear_arith);
+    } else {
+        assert(value as int * (s.len() - i) == 0) by (nonlinear_arith)
+            requires i == s.len();
+    }
+}
+
+/// A constant case adds the same to both arms, which run it the same number
+/// of times. So it never moves the comparison of the means.
+pub proof fn lemma_constant_case_ties(with: Seq<u32>, without: Seq<u32>, value: u32)
+    requires
+        with.len() == without.len(),
+        constant(with, without, value),
+    ensures
+        total(with, 0) == total(without, 0),
+{
+    lemma_same_total(with, 0, value);
+    lemma_same_total(without, 0, value);
+}
+
+// mirror: crates/littleguy-core/src/skill_gate.rs verdict
+pub fn verdict(measured: bool, telling: bool, mean_ok: bool, cases_ok: bool) -> (r: Verdict)
+    ensures
+        // Too few trials, or no case that tells the arms apart, is never a
+        // gain or a loss.
+        !measured || !telling ==> r == Verdict::Unmeasured,
         // A gain means that every rule holds, and nothing else is a gain.
-        r == Verdict::Gain <==> (measured && mean_ok && cases_ok),
+        r == Verdict::Gain <==> (measured && telling && mean_ok && cases_ok),
         // A measured skill that breaks a rule is no gain.
-        measured && !(mean_ok && cases_ok) ==> r == Verdict::NoGain,
+        measured && telling && !(mean_ok && cases_ok) ==> r == Verdict::NoGain,
 {
     // mirror-begin verdict
-    if !measured {
+    if !measured || !telling {
         Verdict::Unmeasured
     } else if mean_ok && cases_ok {
         Verdict::Gain

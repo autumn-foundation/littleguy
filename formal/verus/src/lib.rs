@@ -81,6 +81,7 @@ pub mod tick_model;
 pub mod tick_target;
 pub mod unread;
 pub mod vet_verdict;
+pub mod window_start;
 
 verus! {
 

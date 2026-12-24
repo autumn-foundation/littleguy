@@ -54,6 +54,26 @@ fn a_closed_ask_leaves_the_open_list_and_closes_once() {
     assert_eq!(stores.open_outside_merges().unwrap().len(), 1);
 }
 
+/// Issue 545: the freed key of a closed ask is no key that an owner call
+/// can send.
+#[test]
+fn a_freed_key_never_takes_the_key_of_another_ask() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let first = stores.add_outside_merge("a", "[]", "d1", None, 10).unwrap();
+    assert!(stores.close_outside_merge(first, DECLINED).unwrap());
+    let second = stores
+        .add_outside_merge(&format!("a:{first}"), "[]", "d2", None, 20)
+        .unwrap();
+    let third = stores.add_outside_merge("a", "[]", "d3", None, 30).unwrap();
+    let open: Vec<i64> = stores
+        .open_outside_merges()
+        .unwrap()
+        .iter()
+        .map(|ask| ask.id)
+        .collect();
+    assert_eq!(open, [second, third]);
+}
+
 #[test]
 fn the_store_keeps_the_newest_closed_asks() {
     let stores = SqliteStores::open_in_memory().unwrap();

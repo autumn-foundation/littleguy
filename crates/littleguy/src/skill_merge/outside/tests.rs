@@ -83,6 +83,7 @@ fn an_ask_is_refused_when_it_is_not_a_merge_across_agents() {
         refusal(key, sources, &present()).unwrap_or_default()
     };
     assert!(refused("", &sources).contains("`key`"));
+    assert!(refused("a\u{1f}1", &sources).contains("control character"));
     assert!(refused("k", &sources[..1]).contains("2 to 8"));
     let twice = vec![source("bo", "fix-ci", false), source("bo", "fix-ci", false)];
     assert!(refused("k", &twice).contains("one agent and name"));
@@ -156,6 +157,7 @@ fn ask(id: i64, drafted: Option<&str>, failed: bool) -> Ask {
         digest: digest(&sources),
         sources,
         drafted: drafted.map(str::to_owned),
+        draft: drafted.map(|_| 1),
         failed,
     }
 }
@@ -302,6 +304,60 @@ fn an_ask_is_due_until_a_draft_answers_it_and_a_decline_closes_it() {
     assert_eq!(state, littleguy_stores::outside_merges::DECLINED);
 }
 
+/// Each open ask as the owner reads it, with the consolidation off, since
+/// an ask must close then too.
+fn owner_view(stores: &SqliteStores) -> Vec<crate::protocol::OpenMergeAsk> {
+    let off = littleguy_core::config::SkillConsolidateConfig {
+        on: false,
+        ..littleguy_core::config::SkillConsolidateConfig::default()
+    };
+    crate::skill_merge::standing(stores, &[], off).unwrap().asks
+}
+
+/// Issue 545: the owner reads the digest of an open ask, and closes the
+/// ask with it.
+#[test]
+fn the_owner_sees_each_open_ask_and_closes_it_by_its_digest() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    let id = take(&stores, &kept(), true, "k", &pair()).unwrap().unwrap();
+    let open = owner_view(&stores);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, id);
+    assert_eq!(open[0].sources, ["ana/fix-ci", "bo/fix-ci"]);
+    assert_eq!(open[0].draft, None);
+    let draft = draft_of(&stores, id, "ci");
+    assert_eq!(owner_view(&stores)[0].draft, Some(draft));
+    assert!(stores.close_skill_draft(draft, false).unwrap());
+    assert!(decline(&stores, &open[0].digest).unwrap());
+    assert_eq!(owner_view(&stores), []);
+}
+
+/// Issue 545: each ask carries the texts of its sources, so `list_plans`
+/// lists the oldest few. A later one takes the place of a closed one.
+#[test]
+fn the_due_asks_are_bounded_and_none_is_lost() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    for n in 0..=super::MAX_DUE {
+        let mut sources = pair();
+        sources[1].description = format!("Fix CI, way {n}.");
+        take(&stores, &kept(), true, &format!("k{n}"), &sources)
+            .unwrap()
+            .unwrap();
+    }
+    let open = asks(&stores).unwrap();
+    assert_eq!(open.len(), super::MAX_DUE + 1);
+    let numbers = |open: &[Ask]| -> Vec<i64> {
+        due(open)
+            .iter()
+            .filter_map(|ask| ask["outside"].as_i64())
+            .collect()
+    };
+    let ids: Vec<i64> = open.iter().map(|ask| ask.id).collect();
+    assert_eq!(numbers(&open), ids[..super::MAX_DUE]);
+    assert!(decline(&stores, &open[0].digest).unwrap());
+    assert_eq!(numbers(&asks(&stores).unwrap()), ids[1..]);
+}
+
 #[test]
 fn a_keep_apart_closes_an_ask_that_no_draft_answers() {
     let stores = SqliteStores::open_in_memory().unwrap();
@@ -377,6 +433,8 @@ fn a_decline_of_a_merge_that_showed_no_gain_closes_its_ask() {
     assert!(stores.finish_eval_run(run.id, ending, 4).unwrap());
     let open = asks(&stores).unwrap();
     assert!(open[0].failed, "the gate closed the merge of the ask");
+    let seen = owner_view(&stores);
+    assert_eq!((seen[0].draft, seen[0].failed), (Some(draft), true));
     assert!(
         !stores.close_skill_draft(draft, false).unwrap(),
         "a plain decline takes only a draft that waits"

@@ -1450,11 +1450,10 @@ async fn the_ahead_page_lists_what_wakes_the_assistant_next() {
         "{}",
         page.text()
     );
-    rig.client
-        .get("/ahead?hours=abc")
-        .send()
-        .await
-        .assert_status(400);
+    // Issue 415: a value that is no count is the default window too.
+    let page = rig.client.get("/ahead?hours=abc").send().await;
+    page.assert_status(200);
+    page.assert_selector_count("a[aria-current=\"page\"][href=\"/ahead?hours=48\"]", 1);
 }
 
 #[cfg(feature = "ahead-ics")]
@@ -1503,6 +1502,55 @@ async fn the_lately_page_shows_what_the_assistant_did_on_its_own() {
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=168\"]", 1);
     let page = rig.client.get("/lately").send().await;
     page.assert_selector_count("a[aria-current=\"page\"][href=\"/lately?hours=24\"]", 1);
+}
+
+/// Issue 415: a stray window on a link still shows the page, with its bar
+/// and the default window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_that_is_no_count_is_the_default_window() {
+    /// Each page with a window: whether the build has it, its path and the
+    /// name of its count.
+    const PAGES: [(bool, &str, &str); 7] = [
+        (cfg!(feature = "ahead"), "/ahead", "hours"),
+        (cfg!(feature = "lately"), "/lately", "hours"),
+        (cfg!(feature = "diary"), "/diary", "days"),
+        (cfg!(feature = "rhythm"), "/rhythm", "days"),
+        (cfg!(feature = "shelf"), "/shelf", "days"),
+        (cfg!(feature = "sources"), "/sources", "days"),
+        (cfg!(feature = "brief-wait"), "/brief-wait", "days"),
+    ];
+    let rig = rig(&config(false)).await;
+    sign_in(&rig).await;
+    // The window bar of a page. The Shelf page has none here: the config
+    // has no skills.
+    let current = |text: &str| {
+        let at = text
+            .find("aria-label=\"Days\"")
+            .or_else(|| text.find("aria-label=\"Window\""))?;
+        let nav = &text[at..];
+        Some(nav[..nav.find("</nav>")?].to_owned())
+    };
+    for (built, path, name) in PAGES {
+        if !built {
+            continue;
+        }
+        let plain = rig.client.get(path).send().await;
+        plain.assert_status(200);
+        let bar = current(&plain.text());
+        assert!(
+            bar.is_some() || path == "/shelf",
+            "{path} has no window bar"
+        );
+        for value in ["", "abc", "-1", "1.5", "4294967296"] {
+            let stray = rig
+                .client
+                .get(&format!("{path}?{name}={value}"))
+                .send()
+                .await;
+            assert_eq!(stray.status, 200, "{path}?{name}={value}");
+            assert_eq!(current(&stray.text()), bar, "{path} {value}");
+        }
+    }
 }
 
 #[cfg(feature = "diary")]
@@ -1556,6 +1604,54 @@ async fn the_reversibility_page_answers_the_owner() {
     let page = rig.client.get("/reversibility").send().await;
     page.assert_status(200);
     page.assert_selector_count("main#reversibility[data-mode=\"off\"]", 1);
+}
+
+/// The undo, the answer about an unknown outcome and the clear of a tool
+/// need the session of the owner and its CSRF token (ADR
+/// `the-owner-undoes-a-step`).
+#[cfg(feature = "reversibility")]
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_presses_an_undo_an_answer_or_a_clear() {
+    let paths = [
+        "/approvals/7/undo/1:0",
+        "/approvals/7/happened/ran",
+        "/chat/approvals/7/undo/1:0",
+        "/chat/approvals/7/happened/not-run",
+        "/reversibility/clear",
+    ];
+    let rig = rig(&config(false)).await;
+    let token = sign_in(&rig).await;
+    for path in paths {
+        let forged = rig.client.post(path).form("tool=note").send().await;
+        forged.assert_status(403);
+        let pressed = rig
+            .client
+            .post(path)
+            .header("X-CSRF-Token", &token)
+            .form("tool=note")
+            .send()
+            .await;
+        pressed.assert_status(200);
+        assert_eq!(pressed.selector_count("p.error"), 1, "{path}");
+    }
+    let unknown = rig
+        .client
+        .post("/approvals/7/happened/maybe")
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await;
+    unknown.assert_status(404);
+    rig.client.log_out();
+    for path in paths {
+        let refused = rig
+            .client
+            .post(path)
+            .header("X-CSRF-Token", &token)
+            .form("tool=note")
+            .send()
+            .await;
+        assert!(matches!(refused.status.as_u16(), 401 | 403), "{path}");
+    }
 }
 
 #[cfg(feature = "shelf")]
@@ -3377,6 +3473,11 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
         }],
         "over_cap": [{"category": "ci", "kept": 6}],
         "unrecorded": ["old-one"],
+        "asks": [
+            {"id": 1, "digest": "a1", "sources": ["ana/mail", "bo/post"]},
+            {"id": 2, "digest": "a2", "sources": ["ana/log", "bo/logs"], "draft": 12},
+            {"id": 3, "digest": "a3", "sources": ["ana/x", "bo/y"], "draft": 13, "failed": true}
+        ],
         "merges": [{
             "draft": 9, "name": "mend-ci-all", "evals": "no_gain",
             "trigger": "CI is red", "boundary": "not for flaky tests",
@@ -3395,6 +3496,17 @@ fn the_consolidation_shows_each_cluster_its_links_and_the_caps() {
     assert!(page.contains("mend-ci (draft)"), "{page}");
     assert!(page.contains("merge due"));
     assert!(page.contains("/skills/keep-merge-apart/d1"), "{page}");
+    assert!(page.contains("ana/mail, bo/post"), "{page}");
+    assert!(page.contains("/skills/keep-merge-apart/a1"), "{page}");
+    assert!(page.contains("ana/log, bo/logs"));
+    assert!(
+        !page.contains("/skills/keep-merge-apart/a2"),
+        "a draft answers it"
+    );
+    assert!(page.contains("id=12"), "{page}");
+    assert!(!page.contains("id=13"), "a closed draft has no page");
+    assert!(page.contains("/skills/accept-anyway/13"), "{page}");
+    assert!(page.contains("/skills/decline/13"), "{page}");
     assert!(page.contains("Merges that wait"));
     assert!(
         page.contains(r#"<tr class="regressed"><td>fix-ci</td>"#),
@@ -3471,7 +3583,7 @@ const QUERY: &str = "before=1&key=x&turns=1&tail=1&kept=1&hidden=1&days=7";
 
 /// A form with each field that a page reads, so the handler of each POST
 /// route runs, and not only its extractor.
-const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x";
+const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
 
 /// `pattern` with each `{name}` part as `1`, as a caller would send it.
 fn filled(pattern: &str) -> String {

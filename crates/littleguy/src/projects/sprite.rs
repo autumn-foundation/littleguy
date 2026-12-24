@@ -124,7 +124,7 @@ async fn synced(git: &Git) -> Option<String> {
 async fn point_refs(git: &Git, refs: &[(&str, &str)]) -> Result<(), String> {
     let lines: String = refs
         .iter()
-        .map(|(name, commit)| format!("option no-deref\nupdate {name} {commit}\n"))
+        .flat_map(|(name, commit)| ["option no-deref\nupdate ", *name, " ", *commit, "\n"])
         .collect();
     git.bytes_in(&["update-ref", "--stdin"], lines.as_bytes())
         .await

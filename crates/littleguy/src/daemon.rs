@@ -1368,6 +1368,14 @@ pub struct Outgoing {
     pub message_id: String,
 }
 
+impl Outgoing {
+    /// The key of this reply on `service`. The same message that comes again
+    /// gives the same key.
+    fn key(&self, service: Service) -> String {
+        format!("reply:{service}:{}:{}", self.channel_id, self.message_id)
+    }
+}
+
 /// One cursor to read the missed history from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -5291,7 +5299,7 @@ pub enum ChatFailure {
 /// Runs one message and sends its reply, and says why when either step
 /// failed. The relay hook answers that error, so zerg tries the message
 /// again. The message id keys the op, so the retry runs nothing new and
-/// sends the last answer.
+/// sends the last answer, or the parts of it that did not go out.
 #[cfg_attr(
     not(any(feature = "discord", feature = "slack", feature = "chat-relay")),
     expect(
@@ -5319,7 +5327,12 @@ async fn try_deliver(
         return Ok(());
     };
     if let Err(error) = chats
-        .send(service, &outgoing.channel_id, &outgoing.text)
+        .send_once(
+            &outgoing.key(service),
+            service,
+            &outgoing.channel_id,
+            &outgoing.text,
+        )
         .await
     {
         tracing::warn!(%error, %service, "a chat reply did not go out");

@@ -641,7 +641,7 @@ pub fn evals_schema() -> Value {
         "type": "array",
         "minItems": 1,
         "maxItems": littleguy_core::skill_gate::MAX_CASES,
-        "description": "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer.",
+        "description": "Eval cases: each a task, sent as one message to a fresh agent, and checks on its answer. Write tasks that the agent fails today without the skill: a case that scores the same with and without it measures nothing.",
         "items": {
             "type": "object",
             "properties": {

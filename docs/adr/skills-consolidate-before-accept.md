@@ -220,6 +220,9 @@ the merges:
   of a kept skill that it does not absorb.
 - The `with` arm of its eval run is the folder without the sources and
   with the merged skill. The `without` arm is the folder as it is.
+- A case with the kept mean of its source counts for the verdict also
+  when every trial of both arms scores the same. A good merge ties with
+  its sources, and the floor is what it could have failed.
 - A `gain` that breaks the per-source rule ends as `no_gain`, with a note
   that names the source. The owner may still accept it anyway.
 - An accept retires each source into `.retired/` with a `MERGED_INTO`

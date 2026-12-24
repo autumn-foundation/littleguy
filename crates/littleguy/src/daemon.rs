@@ -8645,7 +8645,8 @@ mod tests {
         );
         assert_eq!(records_due(&mut daemon, "l-2").await, serde_json::json!([]));
         // The same record again answers as the first did: a restart may
-        // run the call again.
+        // run the call again, with a tool of the record gone.
+        daemon.kit.skills_dir.set_tools(BTreeSet::new());
         let again = daemon
             .handle_request(UID, record_skill("r-2", "tidy", &read, "list_files"))
             .await;

@@ -657,20 +657,25 @@ fn record_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool>
                     )));
                 }
                 let record = parsed_record(&input["record"])?;
-                if let Some(reason) = shelf.unknown_tool(&record, &[]) {
-                    return Err(refuse(reason));
-                }
                 let encoded = serde_json::to_string(&record)
                     .map_err(|error| refuse(format!("the record does not encode: {error}")))?;
-                if stores.fill_skill_record(name, &encoded, now_ms())? {
-                    return Ok(json!({"recorded": name}));
-                }
-                // A call that a restart runs again finds its own record.
+                // A call that a restart runs again finds its own record. A
+                // tool of the record may be gone by then, such as one of a
+                // server that is down, so this check comes first.
                 let same = stores
                     .skill_records()?
                     .into_iter()
                     .any(|kept| kept.name == name && kept.record == encoded);
                 if same {
+                    return Ok(json!({"recorded": name}));
+                }
+                if has_record(&stores, name)? {
+                    return Err(refuse(kept_record(name)));
+                }
+                if let Some(reason) = shelf.unknown_tool(&record, &[]) {
+                    return Err(refuse(reason));
+                }
+                if stores.fill_skill_record(name, &encoded, now_ms())? {
                     return Ok(json!({"recorded": name}));
                 }
                 Err(refuse(kept_record(name)))

@@ -309,3 +309,17 @@ proptest! {
         }
     }
 }
+
+/// A build that replaces a file between two reads of one answer must not
+/// change the answer: the count, the page and the groups are of one state.
+#[test]
+fn a_build_in_the_middle_of_an_answer_does_not_change_it() {
+    let (_dir, house) = house();
+    let query = ask(&ALL, &[], View::Shared);
+    let before = house.query(&query).unwrap();
+    assert_eq!(before.total, 1);
+    let conn = house.load(&query).unwrap().unwrap();
+    house.keep_only(&[]).unwrap();
+    assert_eq!(page(&conn, &query).unwrap(), before);
+    assert_eq!(house.query(&query).unwrap(), Page::default());
+}

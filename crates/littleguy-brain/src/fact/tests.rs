@@ -37,6 +37,7 @@ fn the_order_of_a_list_does_not_count() {
 fn a_sign_that_changes_the_meaning_changes_the_digest() {
     for (a, b) in [
         ("mark | writes | C", "mark | writes | C++"),
+        ("C | supports | pointers", "C++ | supports | pointers"),
         ("room | is at | 5", "room | is at | -5"),
         ("Mark likes tea", "Mark likes tea?"),
         ("mark | lives in | Rome", "mark | works in | Rome"),
@@ -56,6 +57,9 @@ fn a_keyed_fact_has_a_topic_and_free_text_has_none() {
     assert_eq!(rome.subject.as_deref(), Some("Mark"));
     assert_eq!(rome.relation.as_deref(), Some("lives in"));
     assert_eq!(Row::read("Mark likes tea").unwrap().topic, None);
+    // The key of an entity drops the signs, so a topic does not use it.
+    let topic = |entry| Row::read(entry).unwrap().topic;
+    assert_ne!(topic("C | is | old"), topic("C# | is | new"));
 }
 
 #[test]

@@ -118,7 +118,7 @@ impl Row {
         let digest = keyed.as_ref().map_or_else(
             || Digest::of(&["text", &fold(body)]),
             |(subject, relation, object)| {
-                Digest::of(&["fact", &name(subject), &fold(relation), &list(object)])
+                Digest::of(&["fact", &fold(subject), &fold(relation), &list(object)])
             },
         );
         Some(Self {
@@ -127,7 +127,7 @@ impl Row {
             digest,
             topic: keyed
                 .as_ref()
-                .map(|(subject, relation, _)| Digest::of(&[&name(subject), &fold(relation)])),
+                .map(|(subject, relation, _)| Digest::of(&[&fold(subject), &fold(relation)])),
             subject: keyed.as_ref().map(|(subject, ..)| (*subject).to_owned()),
             relation: keyed
                 .as_ref()
@@ -144,11 +144,6 @@ fn keyed(body: &str) -> Option<(&str, &str, &str)> {
     }
     let (subject, relation) = body[..at].split_once('|')?;
     Some((subject.trim(), relation.trim(), body[at + 1..].trim()))
-}
-
-/// The key of the subject `subject`, or its folded text when it is no name.
-fn name(subject: &str) -> String {
-    entity::key(subject).unwrap_or_else(|| fold(subject))
 }
 
 /// `text` in lower case, with one space between words and no full stop at

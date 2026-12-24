@@ -300,6 +300,14 @@ impl Warehouse {
     ///
     /// Returns an error when `DuckDB` fails or a row is bad.
     pub fn query(&self, query: &Query) -> Result<Page, WarehouseError> {
+        self.load(query)?
+            .map_or_else(|| Ok(Page::default()), |conn| page(&conn, query))
+    }
+
+    /// The rows that `query` may read, in memory, or `None` when there is no
+    /// file. A build can replace a file at any time, so one answer reads
+    /// each file once.
+    fn load(&self, query: &Query) -> Result<Option<Connection>, WarehouseError> {
         let files: Vec<PathBuf> = query
             .agents
             .iter()
@@ -307,7 +315,7 @@ impl Warehouse {
             .filter(|path| path.is_file())
             .collect();
         if files.is_empty() {
-            return Ok(Page::default());
+            return Ok(None);
         }
         let conn = connect()?;
         let evicted = literals(query.evicted.iter().map(Digest::as_str));
@@ -317,7 +325,7 @@ impl Warehouse {
             format!("WHERE digest NOT IN ({evicted})")
         };
         conn.execute_batch(&format!(
-            "CREATE VIEW rows AS SELECT * FROM read_parquet([{}]) {filter}",
+            "CREATE TEMP TABLE rows AS SELECT * FROM read_parquet([{}]) {filter}",
             literals(
                 files
                     .iter()
@@ -327,10 +335,15 @@ impl Warehouse {
                     .map(AsRef::as_ref)
             )
         ))?;
-        let (column, ids, total) = page_ids(&conn, query)?;
-        let groups = read_groups(&conn, column, &ids)?;
-        Ok(Page { groups, total })
+        Ok(Some(conn))
     }
+}
+
+/// The page of `query` from the loaded rows of `conn`.
+fn page(conn: &Connection, query: &Query) -> Result<Page, WarehouseError> {
+    let (column, ids, total) = page_ids(conn, query)?;
+    let groups = read_groups(conn, column, &ids)?;
+    Ok(Page { groups, total })
 }
 
 /// The ids of the groups of one page of `query`, in order, with the column

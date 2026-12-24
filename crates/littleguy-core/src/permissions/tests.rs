@@ -317,3 +317,38 @@ fn no_capped_unattended_code_runs_uncounted() {
         assert_ne!(decide(Capability::Code, false, g).0, Answer::Allow, "{g:?}");
     }
 }
+
+/// Each reason that the kernel gives for a refusal, with the grants of the
+/// refused call.
+fn refusals() -> impl Iterator<Item = (Why, Grants)> {
+    every().filter_map(|(capability, attended, g)| {
+        let (answer, why) = decide(capability, attended, g);
+        (answer == Answer::Deny).then_some((why, g))
+    })
+}
+
+/// The model tells the owner what a refusal says, so each one names the
+/// key that the owner changes.
+#[test]
+fn each_refusal_names_the_key_that_the_owner_changes() {
+    for (why, _) in refusals() {
+        let key = match why {
+            Why::WorkspaceOff => "adds \"workspace\" to [permissions] unattended",
+            Why::CodeOff => "adds \"code\" to [permissions] unattended",
+            Why::ProjectOff => "sets unattended = true on the project",
+            Why::Unnamed => "adds it to [permissions] tools",
+            other => panic!("{other:?} refuses a call, so give it a key here"),
+        };
+        assert!(refusal(why).contains(key), "{why:?}: {}", refusal(why));
+    }
+}
+
+/// A refused act reads the same with the workspace grant and without it.
+/// So its text says nothing of the workspace (issue #368).
+#[test]
+fn the_refusal_of_an_unnamed_tool_says_nothing_of_the_workspace() {
+    for workspace in [true, false] {
+        assert!(refusals().any(|(why, g)| why == Why::Unnamed && g.workspace == workspace));
+    }
+    assert!(!refusal(Why::Unnamed).contains("workspace"));
+}

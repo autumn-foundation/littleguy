@@ -183,10 +183,7 @@ async fn a_tick_that_may_write_still_sends_nothing() {
         {
             let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
             let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
-            assert!(
-                outcome.contains("no one is present on this tick"),
-                "{outcome}"
-            );
+            assert!(outcome.contains("has not named this tool"), "{outcome}");
         }
     }
 }
@@ -499,10 +496,7 @@ async fn a_tick_cannot_act_outside_through_execute_tool() {
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
         // The rule of the tick refused `send`. `execute_tool` did not.
-        assert!(
-            outcome.contains("no one is present on this tick"),
-            "{outcome}"
-        );
+        assert!(outcome.contains("has not named this tool"), "{outcome}");
         assert!(!outcome.contains("execute_tool"), "{outcome}");
     }
     // A person still sends through the catalog.

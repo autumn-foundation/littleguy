@@ -7973,7 +7973,15 @@ mod tests {
             ],
         };
         let answer = daemon.handle_request(UID, ask).await;
-        assert!(matches!(answer, Response::Skills { .. }), "the ask is kept");
+        let Response::Skills {
+            consolidation: Some(standing),
+            ..
+        } = answer
+        else {
+            panic!("the ask is not kept");
+        };
+        assert_eq!(standing.asks.len(), 1, "the answer names the open ask");
+        assert_eq!(standing.asks[0].sources, ["ana/send-mail", "bo/mail-out"]);
         let refused = daemon
             .handle_request(
                 UID,

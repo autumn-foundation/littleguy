@@ -381,7 +381,8 @@ camel = [
     "dep:tower",
 ]
 # `lg keys`: the house keys sealed with the key ring of LG_SAN_MATEO_KEY in
-# house-keys.json, so the environment holds one secret (ADR 0040).
+# house-keys.json, so the environment holds one secret (ADR 0040). The ring
+# also encrypts the workspace (ADR `the-workspace-is-encrypted-at-rest`).
 sealed-keys = ["dep:san-mateo"]
 # `[san_mateo]` and `lg connect`: OAuth connections kept by San Mateo. On
 # `[durability]`, the connections live in the tenant database (ADR 0052).

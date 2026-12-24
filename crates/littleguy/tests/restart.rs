@@ -613,6 +613,12 @@ fn a_sealed_hook_token_reaches_lg_serve() -> TestResult {
         "the sealed token opens: {head}"
     );
     assert!(body.contains("ticked"));
+    // The start made the data key of the workspace.
+    let listed = keys(&paths, &["list"], "")?;
+    assert_eq!(
+        String::from_utf8(listed.stdout)?.trim(),
+        "LG_HOOK_TOKEN\tk1\nworkspace-key\tk1"
+    );
     kill(child)
 }
 

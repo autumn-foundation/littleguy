@@ -16,11 +16,12 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use autumn_harvest::aead_codec::DataKey;
 use littleguy_core::house_keys::is_sealable;
 use san_mateo::{KeyRing, Secret};
 use serde::{Deserialize, Serialize};
 
-use super::{DEFAULT_KEY_ID, KEY_ID_VAR, KEY_VAR, RETIRED_VAR, path_for};
+use super::{DEFAULT_KEY_ID, KEY_ID_VAR, KEY_VAR, RETIRED_VAR, WORKSPACE_KEY, path_for};
 
 /// The format of the file. A file of another version fails to read.
 const VERSION: u32 = 1;
@@ -169,7 +170,13 @@ impl Store {
         drop(file);
         std::fs::rename(&tmp, &self.path)
             .with_context(|| format!("replacing {}", self.path.display()))?;
-        Ok(())
+        // The rename lives in the folder. Without this sync, a power loss
+        // can take the workspace key and leave the snapshots it encrypted.
+        let folder = self.path.parent().filter(|p| !p.as_os_str().is_empty());
+        let folder = folder.unwrap_or_else(|| Path::new("."));
+        File::open(folder)
+            .and_then(|folder| folder.sync_all())
+            .with_context(|| format!("syncing {}", folder.display()))
     }
 
     /// Each name with the id of the key that sealed it, in order.
@@ -209,12 +216,46 @@ impl Store {
         })
     }
 
+    /// The data key of the workspace snapshots. The first call makes it and
+    /// seals it with `ring`. The lock of the file covers the check and the
+    /// write, so two processes that start together get one key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file does not write, or it holds a data
+    /// key that `ring` does not open.
+    pub fn workspace_key(&self, ring: &KeyRing) -> Result<Secret> {
+        if let Some(folder) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::paths::private_folder(folder)?;
+        }
+        self.update(|file| {
+            if let Some(sealed) = file.keys.get(WORKSPACE_KEY) {
+                return open_one(ring, WORKSPACE_KEY, sealed);
+            }
+            let key = DataKey::generate().to_base64();
+            let sealed = ring
+                .seal(key.as_bytes(), &aad(WORKSPACE_KEY))
+                .with_context(|| format!("sealing {WORKSPACE_KEY}"))?;
+            file.keys.insert(String::from(WORKSPACE_KEY), sealed);
+            Ok(Secret::new(key.as_str()))
+        })
+    }
+
     /// Removes `name`. Returns whether the file held it.
     ///
     /// # Errors
     ///
-    /// Returns an error when the file does not write.
+    /// Returns an error when the file does not write, or `name` is the data
+    /// key of a workspace folder that still exists.
     pub fn remove(&self, name: &str) -> Result<bool> {
+        let workspace = self.path.with_file_name(crate::tools::WORKSPACE_DIR);
+        if name == WORKSPACE_KEY && workspace.exists() {
+            bail!(
+                "{WORKSPACE_KEY} opens the snapshots in {0}, and without it they are lost. \
+                 Move {0} away first",
+                workspace.display()
+            );
+        }
         self.update(|file| Ok(file.keys.remove(name).is_some()))
     }
 

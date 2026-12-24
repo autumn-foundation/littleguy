@@ -639,7 +639,8 @@ tools = []                      # more tools, such as "fleet__fleet_chat"
   Seal the key as `LG_BRAVE_API_KEY` (see [House keys](#house-keys)), or
   set it in the environment; without it there is no search tool.
 - The workspace keeps its files in `workspace/`, next to `lg.db`, and they
-  survive a restart. A path stays inside the workspace. `search_notes`
+  survive a restart. With `LG_SAN_MATEO_KEY` they are encrypted on disk
+  (see [House keys](#house-keys)). A path stays inside the workspace. `search_notes`
   finds the files that hold some words, so littleguy can find a file
   whose path it forgot. It reads no note: `read_note` with a query
   searches those. It only reads, so a heartbeat may use it. It comes
@@ -2342,7 +2343,7 @@ keep_days = 30                        # 0 deletes each ended run at the next pur
 | none | `DISCORD_BOT_TOKEN` | unset: no Discord |
 | none | `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` | unset: no Slack |
 | none | `SLACK_SIGNING_SECRET` | unset: Slack over Socket Mode, if at all |
-| none | `LG_SAN_MATEO_KEY` | required with `[san_mateo]` or a `house-keys.json` |
+| none | `LG_SAN_MATEO_KEY` | required with a local `[san_mateo]` or a `house-keys.json`. It also encrypts the workspace |
 | none | `LG_SAN_MATEO_KEY_ID`, `LG_SAN_MATEO_KEY_RETIRED` | `k1`, unset: only for a rotation |
 | none | `LG_HOOK_TOKEN` | required with `[hooks]` |
 | none | `LG_REPLICA_ACCESS_KEY_ID`, `LG_REPLICA_SECRET_ACCESS_KEY` | required with `[durability.replica.s3]` |
@@ -2378,6 +2379,17 @@ both. A name that is not sealed still comes from the environment, so a
 setup with no file works as before. A value never comes from an argument.
 `lg serve` reads the file at start, so a change applies at the next start.
 A sealed key that does not open stops the start and names the key.
+
+The ring also encrypts the workspace. The first start with
+`LG_SAN_MATEO_KEY` makes a data key and seals it in `house-keys.json` as
+`workspace-key`. Each new snapshot in `workspace/` is then encrypted, and
+an older plain one is encrypted when a file tool first reads it. So keep
+`house-keys.json` and `workspace/` together in a backup: without the key,
+the files are lost. `lg keys remove workspace-key` refuses while
+`workspace/` exists. An `lg` from before this change cannot read an
+encrypted workspace. With no `LG_SAN_MATEO_KEY`, the snapshots stay plain
+and the log says so
+([ADR](docs/adr/the-workspace-is-encrypted-at-rest.md)).
 
 To rotate the ring, keep the old key as retired under its id, set a new
 key with a new id, and seal each key again:

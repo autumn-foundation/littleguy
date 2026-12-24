@@ -1776,6 +1776,7 @@ impl Daemon {
             stores: self.kit.stores.clone(),
             approvals: self.approvals.clone(),
             db: self.kit.db.clone(),
+            workspace_codecs: self.kit.keys.workspace_codecs(),
             runtime: self.kit.runtime.clone(),
             state_reader: Arc::clone(&self.state_reader),
             assistant: self.assistant().clone(),
@@ -2936,7 +2937,10 @@ impl Daemon {
     ) -> impl Future<Output = Result<autumn_harvest_agent::Workspace>> + Send + 'static {
         // The query starts now, so the future holds no borrow of the daemon.
         let query = self.state();
-        let store = crate::tools::workspace_store(crate::tools::workspace_for(&self.kit.db));
+        let store = crate::workspace_blobs::reader(
+            crate::tools::workspace_for(&self.kit.db),
+            self.kit.keys.workspace_codecs(),
+        );
         let scope = autumn_harvest_agent::WorkspaceMount::agent_scope(self.assistant().as_str());
         async move {
             let head = query.await?.and_then(|state| state.workspace);
@@ -10944,6 +10948,84 @@ mod tests {
             .handle_request(UID, request("l-2", "show notes/long.md"))
             .await;
         assert_eq!(reply_text(&shown).len(), long.len(), "the read is whole");
+    }
+
+    /// Whether each snapshot of the workspace beside `db` is a codec
+    /// envelope. The workspace must have one or more.
+    #[cfg(feature = "sealed-keys")]
+    fn all_snapshots_encrypted(db: &Path) -> bool {
+        let files: Vec<_> = std::fs::read_dir(crate::tools::workspace_for(db))
+            .unwrap()
+            .flat_map(|scope| std::fs::read_dir(scope.unwrap().path()).unwrap())
+            .map(|file| std::fs::read(file.unwrap().path()).unwrap())
+            .collect();
+        assert_ne!(files.len(), 0, "the workspace has a snapshot");
+        files.iter().all(|bytes| {
+            serde_json::from_slice(bytes)
+                .is_ok_and(|value| autumn_harvest::payload_codec::is_codec_envelope(&value))
+        })
+    }
+
+    /// A workspace from before the key loads, and one read encrypts it. A
+    /// rotation of the ring keeps it (ADR
+    /// `the-workspace-is-encrypted-at-rest`).
+    #[cfg(feature = "sealed-keys")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_plain_workspace_is_encrypted_after_a_read_and_survives_a_rotation() {
+        use base64::Engine as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let key = |byte: u8| base64::engine::general_purpose::STANDARD.encode([byte; 32]);
+        let open = |vars: Vec<(&'static str, String)>| {
+            let env: crate::house_keys::Env = Arc::new(move |name: &str| {
+                let found = vars.iter().find(|(var, _)| *var == name);
+                found.map(|(_, value)| value.clone())
+            });
+            let extras = Extras {
+                keys: Arc::new(crate::house_keys::HouseKeys::open(&db, &env).unwrap()),
+                ..Extras::default()
+            };
+            let model = Arc::new(MemoryModel::default());
+            Daemon::open_with(&db, &config(), model, UID, false, extras).unwrap()
+        };
+        let listed = |response: &Response| matches!(response, Response::Workspace { files } if files.len() == 1);
+
+        let mut daemon = open(Vec::new());
+        daemon
+            .handle_request(UID, request("w-1", "save notes/tea.md green tea"))
+            .await;
+        assert!(!all_snapshots_encrypted(&db));
+        drop(daemon);
+
+        let mut daemon = open(vec![(crate::house_keys::KEY_VAR, key(1))]);
+        assert!(listed(
+            &daemon.handle_request(UID, Request::Workspace).await
+        ));
+        assert!(!all_snapshots_encrypted(&db), "a page writes nothing");
+        let shown = daemon
+            .handle_request(UID, request("w-2", "show notes/tea.md"))
+            .await;
+        assert_eq!(reply_text(&shown), "green tea");
+        assert!(all_snapshots_encrypted(&db));
+        drop(daemon);
+
+        let mut daemon = open(vec![
+            (crate::house_keys::KEY_VAR, key(2)),
+            (crate::house_keys::KEY_ID_VAR, String::from("k2")),
+            (crate::house_keys::RETIRED_VAR, format!("k1={}", key(1))),
+        ]);
+        assert!(listed(
+            &daemon.handle_request(UID, Request::Workspace).await
+        ));
+        let saved = daemon
+            .handle_request(UID, request("w-3", "save notes/tea.md black tea"))
+            .await;
+        assert_eq!(reply_text(&saved), "noted");
+        assert!(all_snapshots_encrypted(&db));
+        let shown = daemon
+            .handle_request(UID, request("w-4", "show notes/tea.md"))
+            .await;
+        assert_eq!(reply_text(&shown), "black tea");
     }
 
     #[tokio::test(flavor = "multi_thread")]

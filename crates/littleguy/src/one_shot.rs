@@ -333,7 +333,7 @@ pub async fn open(
     overlay: Option<&str>,
 ) -> Result<daemon::Daemon> {
     crate::check_free(db)?;
-    let keys = Arc::new(house_keys::HouseKeys::load(db, house_keys::process_env())?);
+    let keys = Arc::new(house_keys::HouseKeys::open(db, &house_keys::process_env())?);
     let model = crate::build_model(serve, db, |var| keys.get(var))?;
     #[cfg_attr(
         not(feature = "skills"),

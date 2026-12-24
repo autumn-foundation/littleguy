@@ -262,7 +262,16 @@ pub enum EditorAnswer {
     },
 }
 
-/// One call that waits for an approval.
+/// The connected account that a call waits for (ADR
+/// `a-call-waits-for-a-connect`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectNeed {
+    /// The integration key. A wait can name none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<String>,
+}
+
+/// One call that waits for an approval or for a connect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalEntry {
     /// The request number.
@@ -271,6 +280,10 @@ pub struct ApprovalEntry {
     pub tool: String,
     /// What the call does, as the approver sees it.
     pub text: String,
+    /// The account that the call needs, when it waits for a connect
+    /// and not for an approval (ADR `a-call-waits-for-a-connect`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect: Option<ConnectNeed>,
 }
 
 /// Who wrote one turn of the conversation.

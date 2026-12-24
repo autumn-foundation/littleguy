@@ -285,9 +285,14 @@ it differs from the text above, this section holds.
   its whole history, so a project Sprite that a restore took back never
   lacks a commit. A bundle of only the new commits is later work, for a
   large repository.
-- **A checkpoint keeps its base.** `project_checkpoint` keeps the synced
-  commit under `refs/lg/checkpoints/<id>`. `project_restore` moves
-  `refs/lg/box` back to it. A checkpoint that lg did not make has no
+- **A checkpoint keeps its base and its HEAD.** `project_checkpoint` keeps
+  the synced commit under `refs/lg/checkpoints/<id>`, and HEAD of the git
+  folder under `refs/lg/checkpoint-heads/<id>`. HEAD is the synced commit,
+  or the branch that lg pushed since. `project_restore` moves
+  `refs/lg/box` and HEAD back to them in one step, so the next branch does
+  not revert a later sync (issue 491). For a checkpoint of an older lg,
+  which kept no HEAD, HEAD moves to the synced commit.
+  A checkpoint that lg did not make has no
   such ref: the restore then removes `refs/lg/box`, and the agent must
   sync with `discard` before it pushes. `project_checkpoints` only reads,
   so a tick may list in any project, as it may read.

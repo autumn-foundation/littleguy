@@ -60,7 +60,7 @@ async fn open_with_google(
 
 fn waiting_id(response: &Response) -> i64 {
     match response {
-        Response::Waiting { approval } => *approval,
+        Response::Waiting { approval, .. } => *approval,
         _ => panic!("the call does not wait"),
     }
 }

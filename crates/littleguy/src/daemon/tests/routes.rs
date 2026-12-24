@@ -121,7 +121,7 @@ async fn a_read_route_runs_at_once_and_a_send_route_waits_then_goes_out_once() {
 
     let send = r#"use send_route {"route":"add","body":{"name":"tea"}}"#;
     let waiting = daemon.handle_request(UID, request("r-2", send)).await;
-    let Response::Waiting { approval: id } = waiting else {
+    let Response::Waiting { approval: id, .. } = waiting else {
         panic!("the send does not wait");
     };
     let posts = || {

@@ -270,11 +270,12 @@ history-find = ["history", "littleguy-stores/history-find"]
 # `the-owner-sees-when-they-write`). It changes nothing. Needs `history`.
 rhythm = ["history"]
 # `lg brief-wait` and the Brief wait page: how long the morning brief
-# waited each day before the owner first wrote, from the `[brief]`
-# schedule and the turns of the web and the CLI, and the `schedule` line
+# waited each day before the owner first wrote, from the briefs in the
+# tick log and the turns of the web and the CLI, and the `schedule` line
 # that has the brief ready a quarter hour before them (ADR
-# `the-brief-meets-the-owner`). It changes nothing. Needs `rhythm`.
-brief-wait = ["rhythm"]
+# `the-brief-meets-the-owner`). It changes nothing. Needs `rhythm`, and
+# `self-debug` for the tick log.
+brief-wait = ["rhythm", "self-debug"]
 # `lg shelf` and the Shelf page: each kept skill beside the message ops
 # that loaded it in a window, from the gate log, and the skills that no op
 # read, with the characters that the idle ones add to each system prompt

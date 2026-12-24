@@ -1498,8 +1498,13 @@ fn render_brief_wait(
                     )
                 },
             );
+            let moved = if morning.moved {
+                " (not the slot of today)"
+            } else {
+                ""
+            };
             lines.push(format!(
-                "{}  brief {}  {first}",
+                "{}  brief {}{moved}  {first}",
                 morning.date,
                 clock(morning.brief)
             ));
@@ -1507,7 +1512,7 @@ fn render_brief_wait(
     }
     if partial {
         lines.push(String::from(
-            "the runtime purged old runs, so older turns of the window are gone",
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing",
         ));
     }
     let advice = advice(wait, brief);
@@ -2376,17 +2381,20 @@ mod tests {
             .map(|n| Day {
                 date: format!("2026-12-0{n}"),
                 brief: 450,
+                moved: false,
                 turns: vec![550],
             })
             .collect();
         days.push(Day {
             date: String::from("2026-12-06"),
             brief: 450,
+            moved: false,
             turns: vec![400],
         });
         days.push(Day {
             date: String::from("2026-12-07"),
-            brief: 450,
+            brief: 435,
+            moved: true,
             turns: Vec::new(),
         });
         let brief = Brief {
@@ -2401,7 +2409,10 @@ mod tests {
              you wrote after it on 5, before it on 1, not at all on 1"
         );
         assert_eq!(lines[1], "median wait 1h 40m");
-        assert_eq!(lines[2], "2026-12-07  brief 07:30  no turn");
+        assert_eq!(
+            lines[2],
+            "2026-12-07  brief 07:15 (not the slot of today)  no turn"
+        );
         assert_eq!(
             lines[3],
             "2026-12-06  brief 07:30  first turn 06:40, before the brief"
@@ -2414,7 +2425,7 @@ mod tests {
         assert_eq!(lines[lines.len() - 1], "schedule = \"55 8 * * *\"");
         assert_eq!(
             render_brief_wait(28, true, None, &tally(&[])),
-            "the runtime purged old runs, so older turns of the window are gone\n\
+            "old runs or old briefs are gone, so mornings of the window may miss turns or be missing\n\
              lg.toml has no [brief], so no brief waits. Add one to get a morning brief."
         );
     }

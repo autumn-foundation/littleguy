@@ -413,6 +413,7 @@ CREATE TABLE IF NOT EXISTS tick_log (
     seen_ms INTEGER NOT NULL,
     outcome TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS tick_log_kind ON tick_log (kind);
 CREATE TABLE IF NOT EXISTS fetch_log (
     id    INTEGER PRIMARY KEY AUTOINCREMENT,
     at_ms INTEGER NOT NULL,

@@ -326,6 +326,7 @@ impl View {
         super::brief_wait::answer(
             &self.config,
             &self.runtime,
+            self.stores.as_deref(),
             &self.assistant,
             days,
             jiff::Timestamp::now(),

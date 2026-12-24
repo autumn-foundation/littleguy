@@ -446,13 +446,6 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "approve = \"auto\", or \"local\" with the network",
             "auto-approve",
         ),
-        (
-            config.sandbox.as_ref().is_some_and(|sandbox| {
-                matches!(sandbox.backend, littleguy_core::SandboxBackend::Host { .. })
-            }),
-            "backend = \"host\"",
-            "host-code",
-        ),
         (config.model.batches(), "[model] batch", "batch"),
         // A side model of a missing feature would apply nothing (issue 171).
         (
@@ -514,10 +507,21 @@ fn heartbeat_needs(config: &Config) -> [(bool, &'static str, &'static str); 2] {
     ]
 }
 
-/// The parts of `config` that shape the context or the memory and need a
+/// The parts of `config` that shape context, memory or code execution and need a
 /// feature, as [`needs`] lists them.
 fn context_needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
     vec![
+        (
+            config.sandbox.as_ref().is_some_and(|sandbox| {
+                matches!(
+                    sandbox.backend,
+                    littleguy_core::SandboxBackend::Host { .. }
+                        | littleguy_core::SandboxBackend::Seatbelt { .. }
+                )
+            }),
+            "backend = \"host\" or backend = \"seatbelt\"",
+            "host-code",
+        ),
         (config.clock == Some(true), "clock = true", "clock"),
         (
             config.mask_tool_results_over.is_some_and(|over| over > 0),

@@ -142,7 +142,8 @@ jobs = ["sandbox", "dep:tokio-util", "dep:base64"]
 auto-approve = ["sandbox"]
 # `[sandbox] backend = "host"`: `run_code` runs on Linux and macOS as a plain
 # process of `lg`, as its user, in a work folder that keeps its files, with
-# the network and no namespace. Needs `sandbox`.
+# the network and no namespace. On macOS, `backend = "seatbelt"` isolates
+# each command. Needs `sandbox`.
 host-code = ["sandbox", "tokio/process"]
 # Goals and ideas: the tools that file, research and propose them, the
 # Goals and Ideas tabs, and the heartbeat precheck that looks at them.

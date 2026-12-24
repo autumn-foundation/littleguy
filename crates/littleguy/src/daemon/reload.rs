@@ -1008,6 +1008,12 @@ impl Kit {
                 .then(|| Arc::clone(&self.untrusted)),
             code_unasked: crate::sandbox::never_asks(config.sandbox.as_ref()),
             host: crate::sandbox::host_dir(config.sandbox.as_ref()),
+            seatbelt: config.sandbox.as_ref().is_some_and(|sandbox| {
+                matches!(
+                    sandbox.backend,
+                    littleguy_core::SandboxBackend::Seatbelt { .. }
+                )
+            }),
             always,
             colleague: Arc::clone(self.untrusted.colleague()),
             preapproved: Arc::clone(self.untrusted.preapproved()),

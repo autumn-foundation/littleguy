@@ -306,6 +306,8 @@ pub struct Guard {
     /// The work folder of the `host` backend. `run_code` then says that
     /// it runs there, and returns each stream whole.
     pub host: Option<std::path::PathBuf>,
+    /// Whether the native work folder uses the Seatbelt policy.
+    pub seatbelt: bool,
     /// The integration tools that are on, whose calls always wait.
     pub always: Always,
     /// The mark of a message from a colleague. While it holds, each call
@@ -371,6 +373,7 @@ impl Guard {
         let local = crate::sandbox::tool(
             crate::sandbox::share(self.sandbox.as_ref()),
             self.host.as_deref(),
+            self.seatbelt,
         );
         #[cfg(feature = "project-sprite")]
         if let Some(projects) = &self.projects {

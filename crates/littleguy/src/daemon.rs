@@ -1006,13 +1006,95 @@ fn message_text(message: &autumn_harvest_agent::ChatMessage) -> String {
         .join("\n\n")
 }
 
-/// What a tick that ran did: its tool calls and its answer.
+/// What the tick that just ended did: the newest run of `traces` that no
+/// person started. When it is the last segment, `state` holds its answer,
+/// also from a model that does not stream.
+#[cfg(feature = "self-debug")]
+fn tick_trace(
+    traces: &crate::trace::Traces,
+    state: Option<&autumn_harvest_agent::AgentState>,
+) -> Option<crate::trace::TickTrace> {
+    let mut trace = traces.take_unprompted()?;
+    let Some(state) = state else {
+        return Some(trace);
+    };
+    if state.segments > 0
+        && run_id(state, state.segments - 1) == trace.run_id
+        && let Some(answer) = state.last_answer.as_deref()
+    {
+        trace.answer = crate::trace::one_line(answer);
+    }
+    trace.refused = refused_in_tick(&state.transcript);
+    Some(trace)
+}
+
+/// The tools whose calls the harness refused in the newest tick of
+/// `transcript`, in order. A refused call never reaches its tool, so no
+/// trace holds it. The transcript holds both the call and the refusal.
+#[cfg(feature = "self-debug")]
+fn refused_in_tick(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<String> {
+    use autumn_harvest_agent::{ChatRole, ContentPart};
+    let asked = transcript.iter().rposition(|message| {
+        message.role == ChatRole::User && crate::wake::is_tick(&message_text(message))
+    });
+    let parts = asked.map_or(&[][..], |asked| &transcript[asked + 1..]);
+    let parts = parts
+        .iter()
+        .take_while(|message| message.role != ChatRole::User)
+        .flat_map(|message| &message.content);
+    // A provider can use a call id again in a later turn, so each result
+    // takes the newest call of its id.
+    let mut names = std::collections::HashMap::new();
+    let mut refused = Vec::new();
+    for part in parts {
+        match part {
+            ContentPart::ToolCall { id, name, .. } => {
+                names.insert(id.as_str(), name.as_str());
+            }
+            ContentPart::ToolResult {
+                tool_call_id,
+                content,
+            } if is_refusal(content) => {
+                if let Some(name) = names.get(tool_call_id.as_str()) {
+                    refused.push((*name).to_owned());
+                }
+            }
+            ContentPart::ToolResult { .. } | ContentPart::Text(_) => {}
+        }
+    }
+    refused
+}
+
+/// Whether `content` is the result of a call that did not run, because a
+/// policy or a reviewer refused it or no approval came. The engine gives
+/// the outcome as text only, so its fixed first words tell.
+#[cfg(feature = "self-debug")]
+fn is_refusal(content: &str) -> bool {
+    const REFUSALS: [&str; 3] = [
+        "denied by policy: ",
+        "denied: ",
+        "a reviewer rejected this call: ",
+    ];
+    serde_json::from_str::<serde_json::Value>(content)
+        .ok()
+        .and_then(|result| {
+            let error = result.get("error")?.as_str()?;
+            Some(REFUSALS.iter().any(|refusal| error.starts_with(refusal)))
+        })
+        .unwrap_or(false)
+}
+
+/// What a tick that ran did: its tool calls, the calls that the harness
+/// refused, and its answer.
 #[cfg(feature = "self-debug")]
 fn ran_with(trace: &crate::trace::TickTrace) -> String {
-    let tools = if trace.tools.is_empty() {
-        String::from("no tool calls")
-    } else {
-        format!("called {}", trace.tools.join(", "))
+    let called = (!trace.tools.is_empty()).then(|| format!("called {}", trace.tools.join(", ")));
+    let refused =
+        (!trace.refused.is_empty()).then(|| format!("was refused {}", trace.refused.join(", ")));
+    let tools = match (called, refused) {
+        (Some(called), Some(refused)) => format!("{called}; {refused}"),
+        (Some(one), None) | (None, Some(one)) => one,
+        (None, None) => String::from("no tool calls"),
     };
     let answer = if trace.answer.trim() == "HEARTBEAT_OK" {
         String::from("nothing to tell (HEARTBEAT_OK)")
@@ -3122,18 +3204,7 @@ impl Daemon {
                 // With no heartbeat there is no precheck to skip a tick.
                 #[cfg(not(feature = "heartbeat"))]
                 let skipped = None;
-                // What the tick did: the newest run that no person started.
-                // When it is the last segment, the state holds its answer,
-                // also from a model that does not stream.
-                let trace = self.live.traces().take_unprompted().map(|mut trace| {
-                    let last = state.as_ref().filter(|state| {
-                        state.segments > 0 && run_id(state, state.segments - 1) == trace.run_id
-                    });
-                    if let Some(answer) = last.and_then(|state| state.last_answer.as_deref()) {
-                        trace.answer = crate::trace::one_line(answer);
-                    }
-                    trace
-                });
+                let trace = tick_trace(self.live.traces(), state.as_ref());
                 let concluded = tick_concluded(stores, trace.as_ref());
                 stores.record_tick(&littleguy_stores::tick_log::Tick {
                     kind: kind.label().to_owned(),
@@ -5763,6 +5834,7 @@ mod tests {
                 String::from("read_issues"),
                 String::from("no_change_needed"),
             ],
+            refused: Vec::new(),
             answer: String::from("HEARTBEAT_OK"),
         };
         let concluded = "concluded: no change needed (already_fixed) for issue 12 in app";
@@ -5776,6 +5848,76 @@ mod tests {
             "ran; called read_issues, no_change_needed; nothing to tell (HEARTBEAT_OK); \
              ended 1 booked wake"
         );
+    }
+    /// The row of a tick names each call that the harness refused, and only
+    /// the calls of the newest tick (issue #535).
+    #[cfg(feature = "self-debug")]
+    #[test]
+    fn a_tick_row_names_its_refused_calls() {
+        use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart};
+        let said = |role, content| ChatMessage { role, content };
+        let text = |text: &str| ContentPart::Text(String::from(text));
+        let call = |id: &str, name: &str| ContentPart::ToolCall {
+            id: String::from(id),
+            name: String::from(name),
+            arguments: serde_json::json!({}),
+        };
+        let result = |id: &str, content: &str| ContentPart::ToolResult {
+            tool_call_id: String::from(id),
+            content: String::from(content),
+        };
+        let beat = format!("{}\nlook around", crate::wake::HEARTBEAT_MARK);
+        let denied = r#"{"error":"denied by policy: this run may only read data"}"#;
+        let transcript = vec![
+            said(ChatRole::User, vec![text(&beat)]),
+            said(ChatRole::Assistant, vec![call("c0", "older")]),
+            said(ChatRole::Tool, vec![result("c0", denied)]),
+            said(ChatRole::User, vec![text(&beat)]),
+            said(
+                ChatRole::Assistant,
+                vec![call("c1", "write_file"), call("c2", "now")],
+            ),
+            said(
+                ChatRole::Tool,
+                vec![result("c1", denied), result("c2", r#""12:00""#)],
+            ),
+            // A provider that gives the same id again names a new call.
+            said(
+                ChatRole::Assistant,
+                vec![call("c1", "mail_send"), call("c3", "fetch")],
+            ),
+            said(
+                ChatRole::Tool,
+                vec![
+                    result("c1", r#"{"error":"denied: no approval arrived within 9s"}"#),
+                    result("c3", r#"{"error":"the page was not found"}"#),
+                ],
+            ),
+            said(ChatRole::Assistant, vec![text("Done.")]),
+            said(ChatRole::User, vec![text("hi")]),
+            said(ChatRole::Assistant, vec![call("c4", "run_code")]),
+            said(ChatRole::Tool, vec![result("c4", denied)]),
+        ];
+        let refused = refused_in_tick(&transcript);
+        assert_eq!(refused, ["write_file", "mail_send"]);
+        assert!(refused_in_tick(&transcript[9..]).is_empty(), "no tick");
+        let mut trace = crate::trace::TickTrace {
+            run_id: String::from("r:s1"),
+            tools: vec![String::from("now"), String::from("fetch")],
+            refused,
+            answer: String::from("Done."),
+        };
+        assert_eq!(
+            ran_with(&trace),
+            "ran; called now, fetch; was refused write_file, mail_send; answered: Done."
+        );
+        trace.tools.clear();
+        assert_eq!(
+            ran_with(&trace),
+            "ran; was refused write_file, mail_send; answered: Done."
+        );
+        trace.refused.clear();
+        assert_eq!(ran_with(&trace), "ran; no tool calls; answered: Done.");
     }
     use crate::protocol::MAX_REQUEST_BYTES;
 
@@ -10544,7 +10686,12 @@ mod tests {
         let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
         let outcome = stores.recent_ticks(1).unwrap()[0].outcome.clone();
         // The model hears that the write did not happen, not a byte count.
-        // The policy refuses before the tool runs, so no call is traced.
+        // The policy refuses before the tool runs, so the row names the
+        // refused call and not a call that ran (issue #535).
+        assert!(
+            outcome.starts_with("ran; was refused write_file; answered: "),
+            "{outcome}"
+        );
         assert!(outcome.contains("may only read data"), "{outcome}");
         assert!(!outcome.contains("noted"), "{outcome}");
         let Response::Workspace { files } = daemon.handle_request(UID, Request::Workspace).await

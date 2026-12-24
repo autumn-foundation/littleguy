@@ -342,8 +342,8 @@ async fn no_wake_note_and_no_tool_result_reaches_a_goal() {
         daemon.tick().await.unwrap();
         daemon.book_fleet_wake("w-1", NOTE).unwrap();
         let ask = "what waits?\nlook now";
-        let answer = daemon.handle_request(UID, request("c-1", ask)).await;
-        assert_eq!(home.sent("GET"), 1, "{answer:?}");
+        daemon.handle_request(UID, request("c-1", ask)).await;
+        assert_eq!(home.sent("GET"), 1);
         let long = "tea ".repeat(400);
         daemon.handle_request(UID, request("c-2", &long)).await;
         assert_eq!(home.sent("GET"), 2, "a long ask is cut, and the call runs");

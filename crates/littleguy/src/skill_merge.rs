@@ -292,6 +292,7 @@ pub fn plan(
     let mut sources: Vec<String> = ask.sources.clone();
     sources.sort();
     let (cases, case_sources) = cases_of(&kept_cases_of(&sources, context), own);
+    keeps_harm_case(own, &cases)?;
     let merge = MergeOf {
         cluster: cluster.digest.clone(),
         sources: sources
@@ -420,6 +421,21 @@ fn cases_of(kept: &[&[EvalCase]], own: &[EvalCase]) -> (Vec<EvalCase>, Vec<Optio
         case_sources.push(None);
     }
     (cases, case_sources)
+}
+
+/// Refuses a merge whose sources fill the case cap, when that cuts each
+/// do-no-harm case of `own` and no source brings one. The merge would then
+/// gain with no test for harm (ADR `a-skill-proves-its-gain`).
+fn keeps_harm_case(own: &[EvalCase], cases: &[EvalCase]) -> Result<(), String> {
+    let has = |cases: &[EvalCase]| cases.iter().any(|case| case.differs.is_some());
+    if has(own) && !has(cases) {
+        return Err(format!(
+            "a merge measures at most {MAX_MERGE_CASES} cases, and the kept cases of its \
+             sources leave no room for your do-no-harm case. Ask the owner to retire a \
+             source first"
+        ));
+    }
+    Ok(())
 }
 
 /// The first source whose case fell, if any: a `with` trial on one of its

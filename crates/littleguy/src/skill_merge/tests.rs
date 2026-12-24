@@ -231,6 +231,28 @@ fn each_source_keeps_its_first_case_before_the_own_cases() {
     assert_eq!(from.iter().filter(|s| s.is_none()).count(), 4);
 }
 
+/// The sources fill the cap, so no case of the assistant runs. A merge that
+/// loses its only do-no-harm case is refused rather than left unchecked.
+#[test]
+fn a_merge_that_would_lose_its_do_no_harm_case_is_refused() {
+    let sources: Vec<EvalCase> = (0..MAX_MERGE_CASES)
+        .map(|n| case(&format!("s{n}")))
+        .collect();
+    let mut harm = case("o");
+    harm.differs = Some(String::from("It asks for one line."));
+    let kept: Vec<&[EvalCase]> = sources.iter().map(std::slice::from_ref).collect();
+    let own = [harm.clone()];
+    let (full, _) = super::cases_of(&kept, &own);
+    let refused = super::keeps_harm_case(&own, &full).unwrap_err();
+    assert!(refused.contains("no room"), "{refused}");
+    let (room, _) = super::cases_of(&kept[1..], &own);
+    assert_eq!(super::keeps_harm_case(&own, &room), Ok(()));
+    // The do-no-harm case of a source counts too.
+    let mut with_source = full;
+    with_source[0] = harm;
+    assert_eq!(super::keeps_harm_case(&own, &with_source), Ok(()));
+}
+
 #[test]
 fn a_merge_must_name_every_kept_skill_of_one_cluster() {
     let (rivals, mut found) = three();

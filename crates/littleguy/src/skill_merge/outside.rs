@@ -19,7 +19,9 @@ use autumn_harvest_agent::AgentError;
 use littleguy_core::skill_gate::{self, EvalCase};
 use littleguy_stores::SqliteStores;
 
-use super::{MergeAsk, MergeContext, MergeOf, MergeSource, cases_of, check_sections};
+use super::{
+    MergeAsk, MergeContext, MergeOf, MergeSource, cases_of, check_sections, keeps_harm_case,
+};
 use crate::protocol::{OpenMergeAsk, OutsideSource};
 
 /// The fewest sources of an ask.
@@ -333,6 +335,7 @@ pub fn plan(
         .map(|(_, source)| source.cases.as_slice())
         .collect();
     let (cases, case_sources) = cases_of(&kept, own);
+    keeps_harm_case(own, &cases)?;
     let merge = MergeOf {
         cluster: found.digest.clone(),
         sources: sources

@@ -66,7 +66,8 @@ request asks for. The harness cannot tell whether `differs` is true, so the
 Skills tab shows it to the owner. Only `propose_skill` asks for the case.
 An edit of the metaskill, a lesson of zerg and a prompt case do not. Stored
 drafts and kept skills from before the rule stay as they are. A revision of
-one needs the case.
+one needs the case. A merge whose sources fill its case cap, so
+that no do-no-harm case is left, is refused.
 
 A draft without them is refused with the reason. A revision replaces
 them, as it replaces the text.

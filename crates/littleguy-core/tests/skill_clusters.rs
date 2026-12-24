@@ -203,20 +203,20 @@ fn measure(
             })
             .collect();
         let found = clusters(&items, config.cluster_at);
-        let mixes = found.iter().any(|cluster| {
+        let mixes_two = found.iter().any(|cluster| {
             let families: BTreeSet<usize> = cluster.iter().map(|&at| skills[at].family).collect();
             cluster.len() >= merge_at && families.len() > 1
         });
-        mixed += u32::from(mixes);
+        mixed += u32::from(mixes_two);
         index += rand_index(&skills, &found);
         runs += 1.0;
     }
     Ok((mixed, index / runs))
 }
 
-fn check(corpus: &str, seeds: std::ops::RangeInclusive<u64>) {
+fn check(corpus: &str, seeds: std::ops::RangeInclusive<u64>) -> Result<(), Box<dyn Error>> {
     for traces in [true, false] {
-        let (mixed, index) = measure(corpus, seeds.clone(), traces).unwrap();
+        let (mixed, index) = measure(corpus, seeds.clone(), traces)?;
         println!("traces {traces}: {mixed} of 50 mixed, mean Rand index {index:.3}");
         assert!(
             mixed <= 5,
@@ -227,19 +227,20 @@ fn check(corpus: &str, seeds: std::ops::RangeInclusive<u64>) {
             "traces {traces}: the mean Rand index is {index:.3}"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn the_default_line_keeps_the_procedures_of_the_assay_apart() {
-    check(ASSAY, 1..=50);
+fn the_default_line_keeps_the_procedures_of_the_assay_apart() -> Result<(), Box<dyn Error>> {
+    check(ASSAY, 1..=50)
 }
 
 #[test]
-fn the_default_line_keeps_the_procedures_of_the_tuning_set_apart() {
-    check(TUNING, 101..=150);
+fn the_default_line_keeps_the_procedures_of_the_tuning_set_apart() -> Result<(), Box<dyn Error>> {
+    check(TUNING, 101..=150)
 }
 
 #[test]
-fn the_default_line_keeps_the_procedures_of_the_holdout_apart() {
-    check(HOLDOUT, 201..=250);
+fn the_default_line_keeps_the_procedures_of_the_holdout_apart() -> Result<(), Box<dyn Error>> {
+    check(HOLDOUT, 201..=250)
 }

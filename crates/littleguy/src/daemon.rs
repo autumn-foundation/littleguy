@@ -142,14 +142,12 @@ fn lensed(model: Arc<dyn AgentModel>, _tools: &crate::tools::Tools) -> Arc<dyn A
 }
 
 /// `model` behind the skill lens, when the build has the `skill-catalog`
-/// feature and `[skills] catalog` is on (ADR `skills-behind-a-catalog`).
+/// feature (ADR `skills-behind-a-catalog`). With `[skills] catalog` off, no
+/// run offers `discover_skills`, so the lens hides no skill. It still says
+/// that the request wins over a skill.
 #[cfg(feature = "skill-catalog")]
 fn skilled(model: Arc<dyn AgentModel>, config: &Config) -> Arc<dyn AgentModel> {
-    if config.skills.catalog_on() {
-        crate::skill_catalog::wrap(model, &config.skills.catalog_keep)
-    } else {
-        model
-    }
+    crate::skill_catalog::wrap(model, &config.skills.catalog_keep)
 }
 
 /// A build without the `skill-catalog` feature lists each skill.
@@ -8151,7 +8149,7 @@ mod tests {
         request(
             key,
             &format!(
-                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]}}"#
+                r#"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "{body}", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep_files"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]}}"#
             ),
         )
     }
@@ -8235,7 +8233,7 @@ mod tests {
         request(
             key,
             &format!(
-                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
+                r##"use propose_skill {{"name": "{name}", "description": "Fix a red run.", "body": "# CI\n\n## Fix\n\nRead the log.\n\n## Check\n\nRun the tests.", "record": {{"trigger": "a red run", "steps": [{{"verb": "fetch", "tools": ["fetch"]}}, {{"verb": "grep", "tools": ["grep"]}}], "check": "green", "boundary": "no forks"}}, "scope": "procedure", "null_hypothesis": "Three skills split the choice.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}], "merge": {{"sources": ["fix-ci", "heal-ci", "mend-ci"], "sections": [{{"heading": "CI", "from": ["fix-ci"]}}, {{"heading": "CI / Fix", "from": ["fix-ci", "heal-ci"]}}, {{"heading": "CI / Check", "from": ["mend-ci"]}}]}}}}"##
             ),
         )
     }
@@ -8277,6 +8275,7 @@ mod tests {
                 checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
                     "sent",
                 ))],
+                differs: None,
             }],
             here,
         }
@@ -8333,7 +8332,7 @@ mod tests {
                 UID,
                 request(
                     "om-1",
-                    r##"use propose_skill {"name": "mail", "description": "Send a mail.", "body": "# Mail\n\n## Send\n\nSend it.", "record": {"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}, "scope": "procedure", "null_hypothesis": "Two agents mail apart.", "evals": [{"task": "Mail it.", "checks": [{"contains": "sent"}]}], "merge": {"outside": 1, "sources": ["ana/send-mail", "bo/mail-out"], "sections": [{"heading": "Mail", "from": ["ana/send-mail"]}, {"heading": "Mail / Send", "from": ["ana/send-mail", "bo/mail-out"]}]}}"##,
+                    r##"use propose_skill {"name": "mail", "description": "Send a mail.", "body": "# Mail\n\n## Send\n\nSend it.", "record": {"trigger": "a mail", "steps": [{"verb": "send", "tools": ["send_mail"]}], "check": "sent", "boundary": "no spam"}, "scope": "procedure", "null_hypothesis": "Two agents mail apart.", "evals": [{"task": "Mail it.", "checks": [{"contains": "sent"}], "differs": "It asks for one word."}], "merge": {"outside": 1, "sources": ["ana/send-mail", "bo/mail-out"], "sections": [{"heading": "Mail", "from": ["ana/send-mail"]}, {"heading": "Mail / Send", "from": ["ana/send-mail", "bo/mail-out"]}]}}"##,
                 ),
             )
             .await;
@@ -12532,7 +12531,7 @@ mod tests {
                 UID,
                 request(
                     "c-2",
-                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "pick-a-lock", "description": "Open a lock.", "body": "1. Listen.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["pick-a-lock"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -12790,7 +12789,7 @@ mod tests {
             request(
                 id,
                 &format!(
-                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}]}}]{extra}}}"#
+                    r#"use propose_skill {{"name": "read-a-web-page", "description": "Read a page.", "body": "1. Fetch.", "record": {{"trigger": "t", "steps": [{{"verb": "v", "tools": ["read-a-web-page"]}}], "check": "c", "boundary": "b"}}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{{"task": "Do it.", "checks": [{{"contains": "done"}}], "differs": "It asks for one word."}}]{extra}}}"#
                 ),
             )
         };
@@ -13060,7 +13059,7 @@ mod tests {
                 UID,
                 request(
                     "r-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.\n2. Sum it up.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -13142,7 +13141,7 @@ mod tests {
                 UID,
                 request(
                     "s-1",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;
@@ -13245,7 +13244,7 @@ mod tests {
                 UID,
                 request(
                     "s-2",
-                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}]}]}"#,
+                    r#"use propose_skill {"name": "weekly-digest", "description": "Write the Friday digest.", "body": "1. Read the week.", "record": {"trigger": "t", "steps": [{"verb": "v", "tools": ["weekly-digest"]}], "check": "c", "boundary": "b"}, "scope": "procedure", "null_hypothesis": "I did it by hand.", "evals": [{"task": "Do it.", "checks": [{"contains": "done"}], "differs": "It asks for one word."}]}"#,
                 ),
             )
             .await;

@@ -3598,6 +3598,7 @@ mod tests {
                 checks: vec![littleguy_core::skill_gate::Check::Contains(String::from(
                     "placed",
                 ))],
+                differs: None,
             }],
             with_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("w"))]),
             without_meta: BTreeMap::from([(String::from("zerg.dev/arm"), String::from("o"))]),

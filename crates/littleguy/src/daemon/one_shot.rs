@@ -9,11 +9,13 @@
 //! until the next wake of the runtime, at most one second at a time, and
 //! drives the op again, until the op ends or a call waits for an approval.
 
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
-use autumn_harvest_agent::{AgentId, AgentState, AgentStop, sqlite};
-use autumn_harvest_sqlite::RunState;
+use autumn_harvest::WorkflowEvent;
+use autumn_harvest_agent::{AGENT_WORKFLOW_NAME, AgentId, AgentState, AgentStop, sqlite};
+use autumn_harvest_sqlite::{ExecutionFilter, RunState, SqliteReader};
 
 use super::Daemon;
 use crate::approvals::Requester;
@@ -84,6 +86,57 @@ pub(super) fn ended(before: Option<&AgentState>, state: Option<&AgentState>) -> 
     )
 }
 
+/// The agent state that `event` carries: a state snapshot, or the input
+/// of a checkpoint or of a start.
+pub fn state_in(event: &WorkflowEvent) -> Option<AgentState> {
+    let value = match event {
+        WorkflowEvent::SideEffectRecorded {
+            name: Some(name),
+            value,
+            ..
+        } if name == autumn_harvest::entity::ENTITY_STATE_SIDE_EFFECT => value,
+        WorkflowEvent::WorkflowContinuedAsNew { input, .. }
+        | WorkflowEvent::WorkflowStarted { input, .. } => input,
+        _ => return None,
+    };
+    let state = value.get("state").filter(|state| state.is_object())?;
+    serde_json::from_value(state.clone()).ok()
+}
+
+/// The first state of the life `incarnation` of `id` with `segments` runs,
+/// in the runtime database `db`. It reads the newest page of executions:
+/// each op ends its execution, and a drive runs few ticks.
+fn snapshot_at(
+    db: &Path,
+    id: &AgentId,
+    incarnation: &str,
+    segments: u64,
+) -> Result<Option<AgentState>> {
+    let reader = SqliteReader::open(db)?;
+    let filter = ExecutionFilter::new()
+        .workflow_name(AGENT_WORKFLOW_NAME)
+        .workflow_id(id.as_str());
+    let page = reader.list_executions(&filter)?;
+    let mut found = None;
+    for exec in page
+        .executions
+        .iter()
+        .filter_map(autumn_harvest_sqlite::ExecutionSummary::execution_id)
+    {
+        let events = reader.load_history(exec)?;
+        let mut states = events.iter().filter_map(state_in).peekable();
+        // An execution that starts before the op is the last one to read.
+        let starts_before = states.peek().is_some_and(|state| state.segments < segments);
+        let first =
+            states.find(|state| state.incarnation == incarnation && state.segments == segments);
+        found = first.or(found);
+        if starts_before {
+            break;
+        }
+    }
+    Ok(found)
+}
+
 impl Daemon {
     /// This daemon with each op finished before its answer, as `lg run`
     /// needs. `lg serve` leaves a retry of a model call to its ticker.
@@ -99,6 +152,37 @@ impl Daemon {
     #[must_use]
     pub const fn op_stop(&self) -> Option<AgentStop> {
         self.op_stop
+    }
+
+    /// How the op after `before` stopped, when a tick ran after it in the
+    /// same drive. `state` then names the stop of the tick, so this reads
+    /// the snapshot after the op from the history. `None` when the op
+    /// failed. `lg serve` reads no such stop, so its daemon skips the read.
+    pub(super) fn stop_before_ticks(
+        &self,
+        id: &AgentId,
+        before: Option<&AgentState>,
+        state: &AgentState,
+    ) -> Option<AgentStop> {
+        if self.finish == Finish::Ticker {
+            return None;
+        }
+        let (segments, failures) =
+            before.map_or((0, 0), |before| (before.segments, before.failures));
+        let after = snapshot_at(
+            &self.kit.runtime,
+            id,
+            &state.incarnation,
+            segments.saturating_add(1),
+        )
+        .inspect_err(|error| {
+            tracing::warn!(error = %format!("{error:#}"), "the stop of the op is not known");
+        })
+        .ok()
+        .flatten()?;
+        (after.failures <= failures)
+            .then_some(after.last_stop)
+            .flatten()
     }
 
     /// Holds every run of this daemon read-only: the daemon of an eval

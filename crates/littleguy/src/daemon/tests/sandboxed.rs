@@ -2406,7 +2406,11 @@ async fn an_op_that_fails_after_its_approval_gives_no_earlier_answer() {
         let Response::NoAnswer { reason } = answer else {
             panic!("the failed op of request {id} gave an answer");
         };
-        assert!(reason.contains("HTTP 400: refused"), "{reason}");
+        // The message names no response: a response can carry secrets.
+        assert!(
+            reason.contains("HTTP 400: refused"),
+            "request {id} names another reason"
+        );
     }
     assert_eq!(backend.runs.load(Ordering::SeqCst), 2);
 }
@@ -2451,7 +2455,6 @@ async fn a_chat_requester_of_a_failed_op_gets_no_earlier_answer() {
     assert!(
         last.content.contains("Request #1 ended without an answer")
             && last.content.contains("HTTP 400: refused"),
-        "{}",
-        last.content
+        "the requester got another answer"
     );
 }

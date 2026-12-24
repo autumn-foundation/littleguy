@@ -123,8 +123,7 @@ pub fn tidied(text: &str, answer: &str, reply: &str) -> Result<Edit, Refusal> {
     let known = [tokens(text), tokens(answer)].concat();
     let near = [tokens(replace), tokens(answer)].concat();
     for token in tokens(with) {
-        let strict = STRICT.contains(&token.to_lowercase().as_str());
-        let held = if strict {
+        let held = if is_strict(&token) {
             near.iter().any(|other| other.eq_ignore_ascii_case(&token))
         } else {
             !is_literal(&token) || known.contains(&token)
@@ -170,24 +169,23 @@ fn tokens(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// `word` without the punctuation around it. The mark that starts a hidden
-/// file, a flag or a variable stays: `.env` is not `env`.
+/// `word` without the punctuation of prose around it. Another mark at its
+/// start stays, since `.env`, `../a` and `--force` are not `env`, `/a` and
+/// `force`.
 fn bare(word: &str) -> &str {
-    let edge = |c: char| !(c.is_alphanumeric() || matches!(c, '/' | '@' | '#'));
-    let core = word.trim_start_matches(edge);
-    if core.is_empty() {
-        return core;
-    }
-    let before = word.strip_suffix(core).unwrap_or_default();
-    let mark = if before.ends_with("--") {
-        2
-    } else {
-        usize::from(before.ends_with(['.', '-', '$']) && !before.ends_with(".."))
-    };
-    word.get(before.len() - mark..)
-        .unwrap_or(core)
-        .trim_end_matches(edge)
+    let word = word.trim_start_matches(|c: char| "'\"`*([{<>|,;:!?".contains(c));
+    // Dots right before a word are an ellipsis.
+    let after = word.trim_start_matches('.');
+    let ellipsis = word.starts_with("..") && after.starts_with(char::is_alphanumeric);
+    let word = if ellipsis { after } else { word };
+    word.trim_end_matches(|c: char| !(c.is_alphanumeric() || "/@#%+".contains(c)))
         .trim_end_matches('/')
+}
+
+/// Whether `token` is a strict word, also behind a mark.
+fn is_strict(token: &str) -> bool {
+    let word = token.trim_matches(|c: char| !c.is_alphanumeric());
+    STRICT.contains(&word.to_lowercase().as_str())
 }
 
 /// Whether `token` is a number, a link, a path, a flag, or a name of code or
@@ -195,7 +193,7 @@ fn bare(word: &str) -> &str {
 fn is_literal(token: &str) -> bool {
     let inner_capital = token.chars().skip(1).any(char::is_uppercase);
     inner_capital
-        || token.starts_with(['-', '$'])
+        || token.starts_with(['-', '$', '~'])
         || token.chars().any(char::is_numeric)
         || token.contains(['_', '/', '@', '#', '.', ':', '=', '\\', '(', '{', '['])
 }

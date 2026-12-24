@@ -95,7 +95,9 @@ fn a_tidy_may_use_a_name_of_the_text_and_a_strict_word_of_the_answer() {
 /// name.
 #[test]
 fn a_tidy_holds_the_mark_before_a_name() {
-    for name in [".env", "--force", "-f", "$home"] {
+    for name in [
+        ".env", "--force", "-f", "$home", "../up", "./here", "~/notes",
+    ] {
         let with = format!("Use `{name}`.");
         let edit = edit("Be brief.", &with);
         assert_eq!(
@@ -109,6 +111,31 @@ fn a_tidy_holds_the_mark_before_a_name() {
             Err(Refusal::Drops(name.to_owned()))
         );
     }
+    // Two paths that differ only in their start are two paths.
+    for (answer, with) in [
+        ("read ../a.md", "Read /a.md"),
+        ("read /a.md", "Read ../a.md"),
+        ("read ~/a.md", "Read /a.md"),
+        ("read ./a.md", "Read ../a.md"),
+        ("keep 50% free", "Keep 50 free"),
+    ] {
+        assert!(
+            matches!(
+                tidied(TEXT, answer, &edit("Be brief.", with)),
+                Err(Refusal::Brings(_))
+            ),
+            "{answer}"
+        );
+    }
+    // A mark does not hide a strict word.
+    assert_eq!(
+        tidied(TEXT, "be kind", &edit("Be brief.", "Be kind -never.")),
+        Err(Refusal::Brings(String::from("-never")))
+    );
+    assert_eq!(
+        tidied(TEXT, "be kind", &edit("Be brief.", "Be kind +always.")),
+        Err(Refusal::Brings(String::from("+always")))
+    );
     // Dots of an ellipsis are no name.
     assert!(tidied(TEXT, "be kind", &edit("Be brief.", "Be ...kind.")).is_ok());
 }

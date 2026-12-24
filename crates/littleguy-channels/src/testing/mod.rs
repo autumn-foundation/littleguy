@@ -52,6 +52,8 @@ struct State {
     identifies: Vec<Value>,
     connects: usize,
     failing_sends: usize,
+    /// The sends that still work before the failures start.
+    good_sends: usize,
 }
 
 /// What a test pushes into the gateway.
@@ -169,7 +171,15 @@ impl FakeDiscord {
 
     /// Makes the next `n` sends fail with a 500.
     pub fn fail_sends(&self, n: usize) {
-        lock(&self.state).failing_sends = n;
+        self.fail_sends_after(0, n);
+    }
+
+    /// Takes the next `good` sends, then fails `n` sends with a 500. So a
+    /// message in parts fails in its middle.
+    pub fn fail_sends_after(&self, good: usize, n: usize) {
+        let mut state = lock(&self.state);
+        state.good_sends = good;
+        state.failing_sends = n;
     }
 
     /// Every message that the bot sent, in order.
@@ -329,7 +339,9 @@ fn route(fake: &FakeDiscord, method: &str, target: &str, body: &Value) -> (u16, 
 /// Records one sent message, or fails it while failures are queued.
 fn record_send(state: &Mutex<State>, channel: &str, body: &Value) -> (u16, Value) {
     let mut state = lock(state);
-    if state.failing_sends > 0 {
+    if state.good_sends > 0 {
+        state.good_sends -= 1;
+    } else if state.failing_sends > 0 {
         state.failing_sends -= 1;
         return (500, json!({"message": "boom"}));
     }

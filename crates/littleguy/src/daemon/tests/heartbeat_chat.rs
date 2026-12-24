@@ -226,8 +226,13 @@ async fn long_news_that_fails_in_its_middle_repeats_no_part() {
 
     fake.fail_sends_after(1, 1);
     clock.set("2026-11-14T13:00:01Z");
-    tick_until(&mut daemon, || fake.sent().len() >= 3).await;
     settle(&mut daemon).await;
+    assert_eq!(sent(&fake).len(), 1, "the second part failed");
+    // The engine waits a few seconds before each retry.
+    for minute in 1..=3 {
+        clock.set(&format!("2026-11-14T13:0{minute}:01Z"));
+        settle(&mut daemon).await;
+    }
     assert_eq!(
         sent(&fake),
         [

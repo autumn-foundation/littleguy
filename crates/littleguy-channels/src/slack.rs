@@ -33,7 +33,7 @@ pub const API_BASE: &str = "https://slack.com/api";
 
 /// The longest text of one message, in characters. A section block takes
 /// at most 3,000, and escapes can make a text longer.
-pub const MAX_MESSAGE_CHARS: usize = 2_500;
+pub const MAX_MESSAGE_CHARS: usize = crate::chat::Service::Slack.max_message_chars();
 
 /// The longest text that a section block takes.
 const MAX_SECTION_CHARS: usize = 3_000;

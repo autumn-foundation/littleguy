@@ -36,7 +36,7 @@ pub const GATEWAY: &str = GATEWAY_URL;
 pub const DIRECT_MESSAGES: u32 = 1 << 12;
 
 /// The longest message that Discord takes, in characters.
-pub const MAX_MESSAGE_CHARS: usize = 2000;
+pub const MAX_MESSAGE_CHARS: usize = crate::chat::Service::Discord.max_message_chars();
 
 /// The most messages that one history read returns.
 pub const HISTORY_PAGE: usize = 100;

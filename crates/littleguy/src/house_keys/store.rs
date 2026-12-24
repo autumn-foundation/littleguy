@@ -29,6 +29,9 @@ const VERSION: u32 = 1;
 /// The first part of each AAD. A new format gets a new tag.
 const AAD_TAG: &str = "littleguy/house-key/v1";
 
+/// The lock file of a process that uses the workspace key.
+const USE_LOCK: &str = "workspace-key.lock";
+
 /// The file on disk.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Sealed {
@@ -216,6 +219,36 @@ impl Store {
         })
     }
 
+    /// The file whose lock says that a process encrypts with the workspace
+    /// key. It is not the lock of [`Self::update`]: a daemon holds this one
+    /// for its whole run, and `lg keys set` works beside it.
+    fn use_lock(&self) -> Result<File> {
+        if let Some(folder) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::paths::private_folder(folder)?;
+        }
+        let path = self.path.with_file_name(USE_LOCK);
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))
+    }
+
+    /// Marks the workspace key as in use until the returned file drops.
+    /// Many processes can hold the mark, and [`Self::remove`] refuses the
+    /// key while one does.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the lock file does not open or lock.
+    pub fn use_workspace_key(&self) -> Result<File> {
+        let lock = self.use_lock()?;
+        lock.lock_shared().context("locking the workspace key")?;
+        Ok(lock)
+    }
+
     /// The data key of the workspace snapshots. The first call makes it and
     /// seals it with `ring`. The lock of the file covers the check and the
     /// write, so two processes that start together get one key.
@@ -225,9 +258,6 @@ impl Store {
     /// Returns an error when the file does not write, or it holds a data
     /// key that `ring` does not open.
     pub fn workspace_key(&self, ring: &KeyRing) -> Result<Secret> {
-        if let Some(folder) = self.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            crate::paths::private_folder(folder)?;
-        }
         self.update(|file| {
             if let Some(sealed) = file.keys.get(WORKSPACE_KEY) {
                 return open_one(ring, WORKSPACE_KEY, sealed);
@@ -246,10 +276,19 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error when the file does not write, or `name` is the data
-    /// key of a workspace folder that still exists.
+    /// key of a workspace folder that still exists or of a running process.
     pub fn remove(&self, name: &str) -> Result<bool> {
+        if name != WORKSPACE_KEY {
+            return self.update(|file| Ok(file.keys.remove(name).is_some()));
+        }
+        // A running lg keeps the key in memory. It would encrypt new
+        // snapshots with a key that no file holds any more.
+        let lock = self.use_lock()?;
+        if lock.try_lock().is_err() {
+            bail!("a running lg encrypts with {WORKSPACE_KEY}: stop it first");
+        }
         let workspace = self.path.with_file_name(crate::tools::WORKSPACE_DIR);
-        if name == WORKSPACE_KEY && workspace.exists() {
+        if workspace.exists() {
             bail!(
                 "{WORKSPACE_KEY} opens the snapshots in {0}, and without it they are lost. \
                  Move {0} away first",

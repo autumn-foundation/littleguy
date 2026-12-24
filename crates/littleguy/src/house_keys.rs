@@ -113,6 +113,10 @@ pub struct HouseKeys {
     /// The codecs of the workspace snapshots: keyed with [`WORKSPACE_KEY`]
     /// when it is open, else plain.
     workspace: PayloadCodecs,
+    /// Keeps [`WORKSPACE_KEY`] in the file while this process encrypts
+    /// with it.
+    #[cfg(feature = "sealed-keys")]
+    in_use: Option<Arc<std::fs::File>>,
     env: Env,
 }
 
@@ -140,6 +144,8 @@ impl HouseKeys {
             #[cfg(feature = "sealed-keys")]
             sealed: BTreeMap::new(),
             workspace: PayloadCodecs::default(),
+            #[cfg(feature = "sealed-keys")]
+            in_use: None,
             env,
         }
     }
@@ -157,14 +163,20 @@ impl HouseKeys {
     /// file does not write.
     #[cfg(feature = "sealed-keys")]
     pub fn open(db: &Path, env: &Env) -> Result<Self> {
+        let Some(ring) = ring(env.as_ref())? else {
+            return Self::load(db, Arc::clone(env));
+        };
+        let store = Store::beside(db);
+        // The mark comes before the read, so no `lg keys remove` falls
+        // between the two.
+        let in_use = store.use_workspace_key()?;
         let mut keys = Self::load(db, Arc::clone(env))?;
-        if !keys.sealed.contains_key(WORKSPACE_KEY)
-            && let Some(ring) = ring(env.as_ref())?
-        {
-            let key = Store::beside(db).workspace_key(&ring)?;
+        if !keys.sealed.contains_key(WORKSPACE_KEY) {
+            let key = store.workspace_key(&ring)?;
             keys.workspace = workspace_codecs(&key)?;
             keys.sealed.insert(String::from(WORKSPACE_KEY), key);
         }
+        keys.in_use = Some(Arc::new(in_use));
         Ok(keys)
     }
 
@@ -210,6 +222,7 @@ impl HouseKeys {
         let keys = Self {
             sealed,
             workspace,
+            in_use: None,
             env,
         };
         for name in keys.shadowed() {

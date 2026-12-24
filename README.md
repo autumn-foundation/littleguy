@@ -2386,7 +2386,7 @@ The ring also encrypts the workspace. The first start with
 an older plain one is encrypted when a file tool first reads it. So keep
 `house-keys.json` and `workspace/` together in a backup: without the key,
 the files are lost. `lg keys remove workspace-key` refuses while
-`workspace/` exists. An `lg` from before this change cannot read an
+`workspace/` exists or an `lg` runs. An `lg` from before this change cannot read an
 encrypted workspace. With no `LG_SAN_MATEO_KEY`, the snapshots stay plain
 and the log says so
 ([ADR](docs/adr/the-workspace-is-encrypted-at-rest.md)).

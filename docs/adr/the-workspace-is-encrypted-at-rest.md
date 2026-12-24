@@ -41,8 +41,10 @@ Two facts of the engine shape the change:
   write would bring it back. So a page upgrades in memory only.
 - **The name is not a variable name.** `lg keys set` and `lg keys import`
   take variable names only, so they cannot replace the data key. `lg keys
-  remove` refuses it while `workspace/` exists. An owner who lost the ring
-  key moves the folder away, removes the key and starts again.
+  remove` refuses it while `workspace/` exists, and while a running `lg`
+  holds the shared lock `workspace-key.lock`. That `lg` would encrypt with
+  a key that no file holds. An owner who lost the ring key stops `lg`,
+  moves the folder away, removes the key and starts again.
 - **With no ring, nothing changes.** The snapshots stay plain, and the
   warning stays, because it is true.
 

@@ -532,18 +532,25 @@ fn a_ring_that_does_not_open_the_file_seals_no_workspace_key() {
 fn the_owner_cannot_replace_the_workspace_key_or_remove_it_by_accident() {
     let (dir, db) = db();
     let ring_env = env(&[(KEY_VAR, &key(7))]);
-    HouseKeys::open(&db, &ring_env).unwrap();
+    let running = HouseKeys::open(&db, &ring_env).unwrap();
     let name = || String::from(WORKSPACE_KEY);
-    let set = KeysCommand::Set { name: name() };
-    assert!(run(set, &db, &ring_env, "v").is_err());
+    let replace = KeysCommand::Set { name: name() };
+    assert!(run(replace, &db, &ring_env, "v").is_err());
     let import = KeysCommand::Import {
         names: vec![name()],
     };
     assert!(run(import, &db, &ring_env, "").is_err());
 
+    // A running lg would encrypt with a key that no file holds.
+    let remove = || KeysCommand::Remove { name: name() };
+    let error = run(remove(), &db, &ring_env, "").unwrap_err();
+    assert!(format!("{error:#}").contains("stop it first"), "{error:#}");
+    // Another key still changes beside it.
+    set(&db, &ring_env, "LG_BRAVE_API_KEY", "b");
+    drop(running);
+
     let workspace = dir.path().join(crate::tools::WORKSPACE_DIR);
     std::fs::create_dir(&workspace).unwrap();
-    let remove = || KeysCommand::Remove { name: name() };
     let error = run(remove(), &db, &ring_env, "").unwrap_err();
     assert!(format!("{error:#}").contains("lost"), "{error:#}");
     std::fs::remove_dir(&workspace).unwrap();

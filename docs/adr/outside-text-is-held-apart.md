@@ -136,6 +136,14 @@ follows the window and clears with a new conversation.
   `lg memory restore` brings back the fact it ended. A page can now end
   a clean fact through the pass under `"tag"`. That is the cost of the
   choice; `"hold"` keeps the old guarantee.
+- **Amended 2026-12-24: a pass replace of the same key is a supersede
+  too** (issue 572). The model of the pass can write one change as an
+  `add`, or as a `replace` that names the old fact. Under `"tag"`, both go
+  in with the tag, and nothing waits. A pass replace that changes the
+  subject or the relation still waits, and so does one of an entry that is
+  no fact. The same fact as an add would leave that entry in place. A pass
+  remove of a clean entry waits too, because it leaves no fact that the
+  owner can trace.
 - **Amended 2026-12-19: one held edit waits for each entry.** Each pass
   can hold the same change again. A new held edit takes the place of
   each older waiting edit of the same entry: the same scope and block,

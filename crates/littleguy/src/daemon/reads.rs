@@ -528,14 +528,12 @@ impl View {
     /// request, and for a state that the snapshot cannot give.
     pub(super) async fn answer(&self, request: &Request) -> Option<Result<Response>> {
         Some(match request {
-            Request::History => {
-                let state = self.state()?;
-                state.map(|state| Response::History {
-                    turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
-                })
-            }
-            Request::Unread | Request::MarkSeen { .. } | Request::Thread => {
-                return self.news(request);
+            Request::History
+            | Request::EditorReplay { .. }
+            | Request::Unread
+            | Request::MarkSeen { .. }
+            | Request::Thread => {
+                return self.talk(request);
             }
             Request::Workspace => {
                 let state = self.state()?;
@@ -650,10 +648,24 @@ impl View {
         ))
     }
 
-    /// The unread count, a seen mark and the chat thread (ADR 0052, ADR
-    /// `news-outlives-the-window`).
-    fn news(&self, request: &Request) -> Option<Result<Response>> {
+    /// The conversation that goes on: its turns, the unread count, a seen
+    /// mark and the chat thread (ADR 0052, ADR `news-outlives-the-window`).
+    fn talk(&self, request: &Request) -> Option<Result<Response>> {
         Some(match request {
+            Request::History => {
+                let state = self.state()?;
+                state.map(|state| Response::History {
+                    turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
+                })
+            }
+            #[cfg(feature = "acp-load")]
+            Request::EditorReplay { conversation } => {
+                // Read the kept ops before the state. Then the window is at
+                // least as new as each op.
+                let kept = super::replay::kept(&self.runtime, &self.assistant, *conversation);
+                let state = self.state()?;
+                state.and_then(|state| Ok(super::replay::answer(kept?, state.as_ref())))
+            }
             // The seen mark is page bookkeeping in one row that no run
             // owns, so the write needs no loop. Before the stores open, the
             // loop opens them.

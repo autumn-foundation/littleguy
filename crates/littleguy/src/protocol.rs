@@ -170,6 +170,14 @@ pub enum Request {
         /// The session id of the thread.
         session: String,
     },
+    /// The last turns of the conversation that goes on, for a thread of an
+    /// editor that reopens. It also holds the turns that the window
+    /// dropped (issue #590). It changes nothing. Only the owner may.
+    EditorReplay {
+        /// The id of that conversation in the listing, if it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation: Option<i64>,
+    },
     /// A message for the assistant from a colleague: an agent that is not
     /// the owner, such as the agent that raised this one on zerg. The
     /// daemon frames the text with the name of the colleague. While it is
@@ -2912,6 +2920,13 @@ pub enum Response {
         /// Whether the conversation that goes on holds a message of the
         /// thread.
         joined: bool,
+    },
+    /// The answer to an [`Request::EditorReplay`].
+    EditorReplay {
+        /// The last turns, oldest first.
+        turns: Vec<Turn>,
+        /// How many turns come before them.
+        older: usize,
     },
     /// The answer to an [`Request::EditorStop`].
     Stopped {

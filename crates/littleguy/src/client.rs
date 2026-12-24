@@ -485,7 +485,9 @@ pub fn render(response: &Response) -> (String, bool) {
             notes,
             held,
         } => (render_reload(applied, restart, notes, held.as_ref()), true),
-        Response::History { turns } => (render_history(turns), true),
+        Response::History { turns } | Response::EditorReplay { turns, .. } => {
+            (render_history(turns), true)
+        }
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),

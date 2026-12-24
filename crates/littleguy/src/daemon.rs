@@ -2360,6 +2360,7 @@ impl Daemon {
                 },
             )),
             Request::History => self.history().await,
+            Request::EditorReplay { conversation } => self.editor_replay(conversation).await,
             Request::Reversibility => self.reversibility().await,
             Request::Unread => self.unread().await,
             Request::MarkSeen { mark, shown } => self.mark_seen(&mark, shown).await,
@@ -3012,6 +3013,34 @@ impl Daemon {
             let turns = state.map_or_else(Vec::new, |state| turns(&state.transcript));
             Ok(Response::History { turns })
         }
+    }
+
+    /// The turns that a reopened thread of an editor shows, read by the
+    /// loop when the snapshot cannot give the state.
+    #[cfg(feature = "acp-load")]
+    fn editor_replay(
+        &self,
+        conversation: Option<i64>,
+    ) -> impl Future<Output = Result<Response>> + Send + 'static {
+        // Read the kept ops before the state. Then the window is at least as
+        // new as each op.
+        let view = self.view();
+        let kept = replay::kept(&view.runtime, &view.assistant, conversation);
+        // The query starts now, so the future holds no borrow of the daemon.
+        let query = self.state();
+        async move { Ok(replay::answer(kept?, query.await?.as_ref())) }
+    }
+
+    /// The replay is off in a build without it.
+    #[cfg(not(feature = "acp-load"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with the replay reads the state of the daemon"
+    )]
+    fn editor_replay(&self, _conversation: Option<i64>) -> std::future::Ready<Result<Response>> {
+        std::future::ready(Ok(Response::Error {
+            message: crate::features::missing("reopening an editor thread", "acp-load"),
+        }))
     }
 
     /// The reversibility counters of the assistant, read by the loop when
@@ -5905,6 +5934,8 @@ mod whose;
 pub use discord::DiscordLink;
 #[cfg(feature = "chat-relay")]
 mod relay;
+#[cfg(feature = "acp-load")]
+mod replay;
 #[cfg(feature = "chat-relay")]
 pub use relay::{RelayAnswer, RelayInbox};
 #[cfg(feature = "slack")]

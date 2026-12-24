@@ -8,6 +8,9 @@ waits for Mark.
 Amended 2026-12-23, for issues #516 and #517: a thread with a message in
 the conversation that goes on reopens, whatever its id names.
 
+Amended 2026-12-24, for issue #590: a load also shows the turns that the
+`window` dropped.
+
 ## Context
 
 After Zed restarts, or after `lg serve` restarts, Zed reopens the last
@@ -91,7 +94,14 @@ The daemon already has the two reads that a load needs:
   without the line that the daemon adds to an editor message
   (`load::unframed`). The assistant turns, prompted or not, are agent
   chunks. A longer thread first says how many older turns stay in
-  `lg history`. Then the bridge answers with the modes, and sends the
+  `lg history`. The transcript holds only the last `window` messages, so
+  a replay from `History` began in the middle and did not say so (issue
+  #590). The load asks `EditorReplay {conversation}`: the turns of the
+  window, and before them the turns of each kept op that the window
+  dropped. A failed op leaves no turn in the transcript, so a replay
+  never shows it. The daemon counts and cuts, so the answer holds at most
+  200 turns. An `lg serve` from before the request answers with
+  `History`, as before. Then the bridge answers with the modes, and sends the
   slash commands, as `session/new` does.
 - **A reopened thread takes a new key for its message ids.** The ids are
   `cli-acp-<key>-<n>`. A new session keys them by its id. A reopened one
@@ -132,7 +142,11 @@ The daemon already has the two reads that a load needs:
 - A restart of Zed or of the container keeps the thread. The owner sees
   the turns again and types on.
 - A thread now shows every turn of the conversation, from each channel,
-  as the history does. A message from Slack shows as a user chunk too.
+  as the history does. A message from Slack shows as a user chunk too,
+  while the window holds it. The kept turns before the window are those
+  of the web, the CLI and the editor, as in `lg history`.
+- A load reads each kept op of the conversation, as `lg history <id>`
+  does.
 - Each `session/new` of a bridge that loads costs one `Conversations`
   read, and each load costs two. A load whose id does not reopen the
   thread also costs one or two `EditorThread` reads. The read walks the

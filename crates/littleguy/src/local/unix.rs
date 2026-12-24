@@ -13,6 +13,7 @@ pub type Listener = UnixListener;
 /// A connection, on either side.
 pub type Stream = UnixStream;
 /// The read side of a connection.
+#[cfg(feature = "acp")]
 pub type ReadHalf = tokio::net::unix::OwnedReadHalf;
 /// The write side of a connection. Its drop tells the peer the end.
 pub type WriteHalf = tokio::net::unix::OwnedWriteHalf;

@@ -13,9 +13,9 @@ mod imp;
 #[path = "local/windows.rs"]
 mod imp;
 
-pub use imp::{
-    Listener, ReadHalf, Stream, WriteHalf, accept, bind, caller, connect, may_be_starting, open,
-};
+#[cfg(feature = "acp")]
+pub use imp::ReadHalf;
+pub use imp::{Listener, Stream, WriteHalf, accept, bind, caller, connect, may_be_starting, open};
 
 /// Who is on the other end of a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

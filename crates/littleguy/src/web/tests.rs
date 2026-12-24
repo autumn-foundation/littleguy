@@ -566,6 +566,31 @@ async fn a_fresh_daemon_shows_no_red_on_the_manage_page() {
     manage.assert_selector_count("section#connections p.off", 1);
 }
 
+/// Issue 493: a memory that did not open shows on each main page, with the
+/// cause. A memory that works shows no alert.
+#[cfg(feature = "aletheia")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_that_did_not_open_shows_on_each_main_page() {
+    let mut config = config(false);
+    config.memory.enabled = true;
+    let extras = daemon::Extras {
+        memory_down: Some(String::from("the move stopped at the commit")),
+        ..daemon::Extras::default()
+    };
+    let down = rig_extras(&config, None, Arc::new(OfflineModel::new()), extras).await;
+    let up = rig(&config).await;
+    sign_in(&down).await;
+    sign_in(&up).await;
+    for path in ["/", "/workspace", "/history", "/manage"] {
+        let page = down.client.get(path).send().await;
+        page.assert_status(200);
+        page.assert_selector_count("#memory-down[role=alert]", 1);
+        page.assert_body_contains("the move stopped at the commit");
+        let page = up.client.get(path).send().await;
+        page.assert_selector_count("#memory-down", 0);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_gets_a_link_from_the_daemon() {
     let rig = rig(&config(false)).await;

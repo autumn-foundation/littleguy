@@ -49,6 +49,18 @@ about the cause, and the model sent the same call again.
   the runtimes, says that a cut turn is the usual cause, and tells the
   model not to send the call again: send a shorter program, or write a
   long one to a file in parts.
+- **An empty code call asks nobody.** Amended 2026-12-24 (issue #463). On
+  the process and Firecracker backends, an empty `run_code` or `start_job`
+  call raised an approval card that could never run. A call with a
+  `runtime` and no `code` ran an empty program and reported a success. The
+  tool policy now refuses each such call before the approval gate and
+  before a cap, with the same text, on every backend.
+- **A cut turn keeps its text.** Amended 2026-12-24 (issue #463). The
+  engine drops a whole cut turn when it holds a call, so the person did not
+  see its text. Both adapters now drop every call of a cut turn that has
+  text. A Claude turn also ends at its last text, because the API takes no
+  turn that ends in a thinking block. A cut turn with no text keeps its
+  whole calls, so it never becomes an empty turn.
 
 ## Consequences
 
@@ -56,5 +68,5 @@ about the cause, and the model sent the same call again.
   the transcript. The next tick does not copy one.
 - A turn cut at the window still ends without its call. The reset at the
   request cap of the window ADR remains the way out of a full window.
-- The engine `run_code` tool of the other backends keeps its own error.
-  A later engine upgrade can take the same text.
+- The policy refuses an empty call before the engine `run_code` tool of
+  the other backends reads it. So the error of that tool stays unseen.

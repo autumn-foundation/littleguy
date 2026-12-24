@@ -326,9 +326,11 @@ explore = ["aletheia", "littleguy-stores/explore"]
 # meaning that nothing ties (Wormhole). (ADR `explore-through-a-copy`, ADR
 # `related-through-shared-entities`, ADR `unlinked-memories`).
 explore-copy = ["explore", "littleguy-stores/explore-copy"]
-# An `explore` view on a copy that rebuilds a history: `drift` follows
-# what the memory held about a topic over time, ended facts included,
-# through Kairos, Aura and Thermos (ADR `drift-of-a-topic`).
+# The `explore` views of the history of the memory, ended versions
+# included. `drift` follows what the memory held about a topic over time,
+# through Kairos, Aura and Thermos on a copy (ADR `drift-of-a-topic`).
+# `changes` says what came, went and changed between two times (ADR
+# `changes-between-two-times`).
 explore-history = ["explore-copy", "littleguy-stores/explore-history"]
 # `[council]`: model calls that decide proposals of goals, skills and
 # scripts for the owner (ADR 0027, ADR 0057).

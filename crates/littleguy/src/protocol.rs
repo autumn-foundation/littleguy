@@ -2549,6 +2549,17 @@ pub struct ModelSpend {
     pub unpriced_calls: u64,
 }
 
+/// The profile sections that an op in a wait does not see yet. The op
+/// finishes on the profile of its start, and the next message uses the new
+/// one (issue #487).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSections {
+    /// The request that the op waits on.
+    pub approval: i64,
+    /// The sections that changed since the op read its profile.
+    pub sections: Vec<String>,
+}
+
 /// The answer of the daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2564,7 +2575,7 @@ pub enum Response {
     },
     /// The message id was delivered before. Nothing ran again.
     Duplicate {
-        /// The last answer of the assistant, if it has one.
+        /// The answer to that message, if the conversation still tells it.
         last_answer: Option<String>,
     },
     /// The op ran, but it ended without an answer.
@@ -2756,6 +2767,11 @@ pub enum Response {
         /// What to write for each retired key that the file still sets.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notes: Vec<String>,
+        /// The sections that an op does not see yet, because it waits for
+        /// a decision. `None` when no request waits or no such section
+        /// changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<HeldSections>,
     },
     /// The past conversations, newest first.
     Conversations {

@@ -80,7 +80,7 @@ pub fn parse(input: &Value, scope: &MemoryScope) -> Result<Recall, AgentError> {
     let window = match input["as_of"].as_str().map(str::trim) {
         None => Window::Ever,
         Some(text) if text.eq_ignore_ascii_case("now") => Window::Now,
-        Some(text) => Window::Then(as_of(text)?),
+        Some(text) => Window::Then(time_of("as_of", text, jiff::civil::Time::MAX)?),
     };
     Ok(Recall {
         query: query.to_owned(),
@@ -114,23 +114,33 @@ pub fn scopes(scope: &MemoryScope) -> Recall {
     }
 }
 
-/// The epoch milliseconds of an RFC 3339 time, or of the end of a date.
-fn as_of(text: &str) -> Result<i64, AgentError> {
+/// The epoch milliseconds of `text`: an RFC 3339 time, or a date at the
+/// time `day` in UTC. A date means the whole day, so a caller that asks for
+/// its end gives `Time::MAX`. Such a caller takes `now` too, before it asks
+/// here. An error names the argument `key`.
+///
+/// # Errors
+///
+/// Returns a `Tool` error for text that is not a time and not a date.
+pub fn time_of(key: &str, text: &str, day: jiff::civil::Time) -> Result<i64, AgentError> {
     let text = text.trim();
     if let Ok(at) = text.parse::<jiff::Timestamp>() {
         return Ok(at.as_millisecond());
     }
     if let Ok(date) = text.parse::<jiff::civil::Date>() {
-        // A date means the whole day, so search as of its last moment.
-        let end = jiff::tz::TimeZone::UTC
-            .to_timestamp(date.to_datetime(jiff::civil::Time::MAX))
-            .map_err(|e| refuse(format!("`as_of`: {e}")))?;
-        return Ok(end.as_millisecond());
+        let at = jiff::tz::TimeZone::UTC
+            .to_timestamp(date.to_datetime(day))
+            .map_err(|e| refuse(format!("`{key}`: {e}")))?;
+        return Ok(at.as_millisecond());
     }
-    Err(refuse(
-        "`as_of` must be a time such as 2026-03-01T09:00:00Z, a date such as 2026-03-01, \
-         or now",
-    ))
+    let date = if day == jiff::civil::Time::MAX {
+        "a date such as 2026-03-01, or now"
+    } else {
+        "or a date such as 2026-03-01"
+    };
+    Err(refuse(format!(
+        "`{key}` must be a time such as 2026-03-01T09:00:00Z, {date}"
+    )))
 }
 
 /// The reply for `hits`.

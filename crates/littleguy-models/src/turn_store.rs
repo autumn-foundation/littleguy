@@ -101,6 +101,30 @@ pub fn read_regular(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     std::fs::read(path).map(Some)
 }
 
+/// Make `dir` for the turn files, with mode 0700. A turn holds what the
+/// assistant says to the owner, so no other user reads it. An old folder
+/// that is open to others loses the bits of the group and of other users.
+///
+/// # Errors
+///
+/// Returns an error when the directory cannot be made or its mode cannot
+/// be set.
+pub fn private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    let failed = |e: std::io::Error| format!("cannot create {}: {e}", dir.display());
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(failed)?;
+    let mode = std::fs::metadata(dir).map_err(failed)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & 0o700))
+            .map_err(failed)?;
+    }
+    Ok(())
+}
+
 /// Write `bytes` to `path` through a scratch file and a rename.
 ///
 /// The scratch file is new. An old file or a symlink at its name is removed

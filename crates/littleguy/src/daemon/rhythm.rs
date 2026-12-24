@@ -12,7 +12,6 @@
 //! window may have lost some.
 
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use anyhow::Result;
 use autumn_harvest_agent::AgentId;
@@ -21,6 +20,7 @@ use jiff::tz::TimeZone;
 use littleguy_core::rhythm::{DEFAULT_DAYS, Heartbeat, MAX_DAYS, tally};
 use littleguy_core::{Config, QuietHours};
 use littleguy_stores::conversations::times;
+use littleguy_stores::runtime_reads::RuntimeReads;
 
 use crate::protocol::Response;
 
@@ -35,7 +35,7 @@ const DAY_MS: i64 = 86_400_000;
 /// Returns an error when the file cannot be read.
 pub(super) fn answer(
     config: &Config,
-    db: &Path,
+    db: &RuntimeReads,
     assistant: &AgentId,
     days: Option<u32>,
     now: Timestamp,

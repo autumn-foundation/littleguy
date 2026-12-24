@@ -298,7 +298,7 @@
 //!
 //! `catalog` in `[san_mateo]` names a `providers.yaml` in the Nango
 //! format, or a `.toml` file with the same keys. Its providers join the
-//! built-in ones.
+//! built-in ones. A relative path starts at the folder of the config file.
 //!
 //! The `[google]` section gives the assistant Gmail and Google Calendar
 //! tools on one San Mateo integration with the `google` provider. Each send

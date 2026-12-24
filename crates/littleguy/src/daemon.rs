@@ -11421,6 +11421,36 @@ mod tests {
         );
     }
 
+    /// Issue 591: the client takes the start of the window before the daemon
+    /// takes its own time, so an equal window looked longer.
+    #[cfg(feature = "self-debug")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spend_window_equal_to_the_kept_days_is_not_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let config = config();
+        let mut daemon = Daemon::open(&db, &config, Arc::new(PricedModel), UID, false).unwrap();
+        daemon.handle_request(UID, request("w-1", "hello")).await;
+        let day_ms = 24 * 60 * 60 * 1000;
+        let keep_days = i64::from(config.runs.keep_days);
+        // The request took 5 seconds to arrive.
+        let asked_ms = Timestamp::now().as_millisecond() - 5_000;
+        for (days, expected) in [
+            (keep_days - 1, false),
+            (keep_days, false),
+            (keep_days + 1, true),
+        ] {
+            let since_ms = asked_ms - days * day_ms;
+            let Response::Spend { partial, .. } = daemon
+                .handle_request(UID, Request::Spend { since_ms })
+                .await
+            else {
+                panic!("no spend");
+            };
+            assert_eq!(partial, expected, "{days} days");
+        }
+    }
+
     #[cfg(feature = "self-debug")]
     #[tokio::test(flavor = "multi_thread")]
     async fn the_owner_reads_the_spend_of_each_model_and_no_one_else() {

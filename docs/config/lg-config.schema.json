@@ -2136,7 +2136,7 @@
           ]
         },
         "catalog": {
-          "description": "A `providers.yaml` whose providers join the built-in catalog.",
+          "description": "A `providers.yaml` whose providers join the built-in catalog. `~`\nis the home folder. A relative path starts at the folder of the\nconfig.",
           "type": [
             "string",
             "null"

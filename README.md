@@ -1660,6 +1660,9 @@ same name replaces the built-in one:
 catalog = "/etc/littleguy/providers.yaml"
 ```
 
+A relative path starts at the folder of `lg.toml`, and `~` is your home
+folder.
+
 A catalog can also be TOML. Give the file a `.toml` name, such as
 `providers.toml`. It has one table for each provider, with the same keys, so
 the `proxy:` of `widgets` becomes `[widgets.proxy]`.

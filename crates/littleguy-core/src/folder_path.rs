@@ -3,6 +3,7 @@
 //! `[skills] dir`, `[scripts] dir` and `[projects] dir` name folders. `~`
 //! alone is the home folder, and `~/rest` is in it. An absolute path stays
 //! as it is. A relative path starts at the folder of the config file.
+//! `[san_mateo] catalog` names a file, and takes the same rule.
 //!
 //! [`folder_shape`] reads the shape from the bytes of the path.
 //! `formal/verus/src/folder_path.rs` proves that each path has exactly one

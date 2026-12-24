@@ -285,6 +285,8 @@ struct Scan<'a> {
     signal: Option<(Option<String>, Option<String>, Option<Timestamp>)>,
     /// Whether the walk has reached the run.
     seen: bool,
+    /// The failed ops in the last state before the run.
+    failures: u64,
     /// The first state after the last event of the run.
     state: Option<AgentState>,
 }
@@ -300,6 +302,7 @@ impl<'a> Scan<'a> {
             system: None,
             signal: None,
             seen: false,
+            failures: 0,
             state: None,
         }
     }
@@ -313,6 +316,11 @@ impl<'a> Scan<'a> {
             }
         }
         for (index, event) in events.iter().enumerate() {
+            if !self.seen
+                && let Some(before) = state_in(event)
+            {
+                self.failures = before.failures;
+            }
             match &event.event {
                 WorkflowEvent::SignalReceived {
                     signal_name,
@@ -425,11 +433,15 @@ impl<'a> Scan<'a> {
                 text,
                 at: said_at.or_else(|| self.first.as_ref().and_then(|first| first.at)),
             });
+        // A failed op counts one failure and leaves the answer, the stop
+        // and the transcript of the op before it in the state. So the state
+        // after a failed run holds nothing of the run.
         let state = self.state.filter(|state| {
-            run_number(self.run_id).is_some_and(|segment| {
-                state.segments == segment.saturating_add(1)
-                    && self.run_id.starts_with(&format!("{}:", state.incarnation))
-            })
+            state.failures <= self.failures
+                && run_number(self.run_id).is_some_and(|segment| {
+                    state.segments == segment.saturating_add(1)
+                        && self.run_id.starts_with(&format!("{}:", state.incarnation))
+                })
         });
         let transcript = state
             .as_ref()

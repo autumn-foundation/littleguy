@@ -1385,6 +1385,9 @@ pub struct Daemon {
     /// The words of the message whose op is in flight, for the reviewer of
     /// `approve = "auto"`. The state holds an op only once it ends.
     op_words: Option<String>,
+    /// How the op of the last message stopped. `None` when it failed, waits
+    /// or never ran: then the state still names the stop of an earlier op.
+    op_stop: Option<autumn_harvest_agent::AgentStop>,
     /// The chat messages that arrived while a request waited.
     held: VecDeque<(Service, DmMessage)>,
     /// Whether the relay brought a message while a request waited. zerg
@@ -1692,6 +1695,7 @@ impl Daemon {
             approver: built.approver,
             waiting,
             op_words: None,
+            op_stop: None,
             held: VecDeque::new(),
             #[cfg(feature = "chat-relay")]
             relay_held: false,
@@ -2458,6 +2462,7 @@ impl Daemon {
         reply_to: &str,
         held: bool,
     ) -> Result<Response> {
+        self.op_stop = None;
         let id = match route(&self.routing, inbound) {
             Route::Agent(id) => id,
             Route::Pairing => return Ok(self.issue_code(inbound, reply_to)),
@@ -2602,6 +2607,7 @@ impl Daemon {
                     .unwrap_or_else(|| String::from("the op failed")),
             });
         }
+        self.op_stop = state.last_stop;
         Ok(with_usage(
             answer_of(
                 state.last_stop,

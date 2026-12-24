@@ -1,9 +1,10 @@
 //! An op on the daemon, then its trajectory from the database.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use autumn_harvest_agent::{
-    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart,
+    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
     StopReason, TokenUsage,
 };
 use littleguy_core::{Config, OwnerName};
@@ -16,9 +17,22 @@ use crate::protocol::{Request, Response};
 
 const UID: u32 = 1000;
 
-/// Calls three tools, and answers once their results are back.
-#[derive(Debug, Default)]
-struct Scripted;
+/// Calls three tools, and answers once their results are back. Each answer
+/// after the first `most` fails.
+#[derive(Debug)]
+struct Scripted {
+    most: usize,
+    answers: AtomicUsize,
+}
+
+impl Scripted {
+    const fn answering(most: usize) -> Self {
+        Self {
+            most,
+            answers: AtomicUsize::new(0),
+        }
+    }
+}
 
 impl AgentModel for Scripted {
     fn chat<'a>(
@@ -28,6 +42,11 @@ impl AgentModel for Scripted {
         let answered = littleguy_core::op_plan::before_tail(&request.messages)
             .last()
             .is_some_and(|message| message.role == ChatRole::Tool);
+        if answered && self.answers.fetch_add(1, Ordering::SeqCst) >= self.most {
+            return Box::pin(async {
+                Err(AgentError::new(ErrorKind::Provider, "HTTP 400: refused"))
+            });
+        }
         let call = |id: &str, name: &str, arguments: Value| ContentPart::ToolCall {
             id: String::from(id),
             name: String::from(name),
@@ -167,7 +186,14 @@ async fn each_op_exports_its_own_system_user_tool_and_answer_steps() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("lg.db");
     let config = Config::for_owner(OwnerName::new("mark").unwrap());
-    let mut daemon = Daemon::open(&db, &config, Arc::new(Scripted), UID, false).unwrap();
+    let mut daemon = Daemon::open(
+        &db,
+        &config,
+        Arc::new(Scripted::answering(usize::MAX)),
+        UID,
+        false,
+    )
+    .unwrap();
     let agent = daemon.assistant().as_str().to_owned();
     assert_eq!(ask(&mut daemon, "m-1", "look around").await, "All done.");
 
@@ -255,7 +281,14 @@ async fn an_agent_with_no_op_or_an_unknown_run_has_no_trajectory() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("lg.db");
     let config = Config::for_owner(OwnerName::new("mark").unwrap());
-    let mut daemon = Daemon::open(&db, &config, Arc::new(Scripted), UID, false).unwrap();
+    let mut daemon = Daemon::open(
+        &db,
+        &config,
+        Arc::new(Scripted::answering(usize::MAX)),
+        UID,
+        false,
+    )
+    .unwrap();
     let agent = daemon.assistant().as_str().to_owned();
     let info = Info::littleguy();
     let error = export(&db, &agent, Op::Last, &info).unwrap_err();
@@ -269,4 +302,54 @@ async fn an_agent_with_no_op_or_an_unknown_run_has_no_trajectory() {
     assert!(format!("{error:#}").contains("no run"), "{error:#}");
     let error = export(&dir.path().join("none.db"), &agent, Op::Last, &info).unwrap_err();
     assert!(format!("{error:#}").contains("opening"), "{error:#}");
+}
+
+/// A failed op leaves the state of the op before it: its answer, its stop
+/// and its transcript. None of them is part of the failed op (issue #576).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_op_takes_nothing_from_the_op_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("lg.db");
+    let config = Config::for_owner(OwnerName::new("mark").unwrap());
+    let model = Scripted::answering(1);
+    let mut daemon = Daemon::open(&db, &config, Arc::new(model), UID, false).unwrap();
+    let agent = daemon.assistant().as_str().to_owned();
+    assert_eq!(ask(&mut daemon, "m-1", "look around").await, "All done.");
+    let info = Info::littleguy();
+    let first = export(&db, &agent, Op::Last, &info).unwrap();
+
+    // Two failed ops in a row: the second follows a failed op.
+    for id in ["m-2", "m-3"] {
+        let request = Request::Chat {
+            message_id: String::from(id),
+            text: String::from("and again"),
+        };
+        let response = daemon.handle_request(UID, request).await;
+        assert!(matches!(response, Response::NoAnswer { .. }), "{id}");
+        let failed = export(&db, &agent, Op::Message(String::from(id)), &info).unwrap();
+        let value = valid(&failed);
+        assert!(value["extra"].get("final_answer").is_none(), "{value:#}");
+        assert!(value["extra"].get("stop").is_none(), "{value:#}");
+        let step = value["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|step| step["source"] == "agent")
+            .unwrap();
+        assert_eq!(step["message"], "Looking.");
+        assert!(step["extra"].get("final_answer").is_none(), "{step:#}");
+        // The model uses its call ids again. The transcript holds the
+        // results of the first op, so no result comes from it.
+        let (_, results) = calls(step);
+        assert!(!results.is_empty(), "{step:#}");
+        assert!(
+            results.iter().all(|(_, from)| *from != "transcript"),
+            "{results:?}"
+        );
+    }
+
+    // The first op keeps its answer after the failures.
+    let run = first.extra.as_ref().unwrap()["run_id"].as_str().unwrap();
+    let again = export(&db, &agent, Op::Run(run.to_owned()), &info).unwrap();
+    assert_eq!(again, first);
 }

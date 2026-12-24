@@ -197,11 +197,7 @@ pub async fn run(args: RunArgs, env: &Env) -> Result<bool> {
         // The call that the cut caught dies at the cut, not at its limit.
         stop::kill_children(&inherited);
     }
-    let ending = Ending::of(
-        done.outcome.as_ref(),
-        done.state.as_ref(),
-        done.call.as_deref(),
-    );
+    let ending = Ending::of(done.outcome.as_ref(), done.stop, done.call.as_deref());
     #[cfg(feature = "trajectory")]
     if let Some(path) = args.trajectory {
         if ran_no_op(done.outcome.as_ref()) {
@@ -419,6 +415,8 @@ struct Done {
     outcome: Result<Response, Cut>,
     /// The state of the assistant after the op, when it is known.
     state: Option<AgentState>,
+    /// How this op stopped, when it ended without a failure.
+    stop: Option<AgentStop>,
     /// The call that waits, in words.
     call: Option<String>,
 }
@@ -450,6 +448,7 @@ async fn finish(
     let cut = |cut: Cut| Done {
         outcome: Err(cut),
         state: None,
+        stop: None,
         call: None,
     };
     let joined = tokio::select! {
@@ -465,10 +464,12 @@ async fn finish(
                     message: format!("the op stopped: {error}"),
                 }),
                 state: None,
+                stop: None,
                 call: None,
             };
         }
     };
+    let stop = daemon.op_stop();
     let state = daemon
         .state()
         .await
@@ -488,6 +489,7 @@ async fn finish(
     Done {
         outcome: Ok(response),
         state,
+        stop,
         call,
     }
 }
@@ -765,14 +767,10 @@ struct Ending {
 
 impl Ending {
     /// The ending of a task that answered `response`, or that `response`
-    /// says was cut. `state` is the assistant after the op. `call` names a
-    /// call that waits for an approval.
-    fn of(
-        response: Result<&Response, &Cut>,
-        state: Option<&AgentState>,
-        call: Option<&str>,
-    ) -> Self {
-        let stop = state.and_then(|state| state.last_stop);
+    /// says was cut. `stop` is how this op stopped, never how an earlier op
+    /// of the same database did. `call` names a call that waits for an
+    /// approval.
+    fn of(response: Result<&Response, &Cut>, stop: Option<AgentStop>, call: Option<&str>) -> Self {
         let failed = |failure: String, word: &str| Self {
             answer: None,
             failure: Some(failure),

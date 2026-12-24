@@ -12,7 +12,7 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use autumn_harvest_agent::{AgentId, AgentState, sqlite};
+use autumn_harvest_agent::{AgentId, AgentState, AgentStop, sqlite};
 use autumn_harvest_sqlite::RunState;
 
 use super::Daemon;
@@ -91,6 +91,14 @@ impl Daemon {
     pub const fn finishing_ops(mut self) -> Self {
         self.finish = Finish::Here;
         self
+    }
+
+    /// How the op of the last message stopped, or `None` when it failed,
+    /// waits or never ran. The `last_stop` of the state is no such answer:
+    /// a failed op leaves the stop of the op before it there.
+    #[must_use]
+    pub const fn op_stop(&self) -> Option<AgentStop> {
+        self.op_stop
     }
 
     /// Holds every run of this daemon read-only: the daemon of an eval

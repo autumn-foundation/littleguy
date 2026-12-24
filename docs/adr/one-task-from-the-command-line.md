@@ -204,7 +204,10 @@ An answer that cannot be written to stdout, such as on a full disk, is
 `1`, never a panic.
 
 The answer goes to stdout and the log to stderr. The last line of stderr
-names the stop, the tool rounds, the tokens and the time. The rounds and
+names the stop, the tool rounds, the tokens and the time. The stop is the
+one of the op of this task. A task whose op failed, waits or never ran has
+none, so the line says `failed`, `waiting`, `busy` or `duplicate`, never
+the stop of an earlier task on the same `--db`. The rounds and
 the tokens are the totals of the assistant, which are the totals of the
 task on a fresh database.
 

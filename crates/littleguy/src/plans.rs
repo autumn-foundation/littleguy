@@ -1575,7 +1575,7 @@ mod tests {
             ("check_every_minutes", json!("60")),
             ("check_every_minutes", json!(true)),
             ("from_idea", json!("1")),
-            ("from_idea", json!(1.0)),
+            ("from_idea", json!(1.5)),
             ("from_idea", json!([idea])),
         ]
         .into_iter()

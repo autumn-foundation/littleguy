@@ -26,9 +26,7 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::{
     AletheiaDbError, EdgeView, ErrorKind as DbErrorKind, ReadTx, WriteTx, aletheiadb,
 };
-use littleguy_core::entity::{
-    Needle, Text, episode_ids, hop_score, key, triple, unaccented, weigh,
-};
+use littleguy_core::entity::{Needle, Text, episode_ids, hop_score, key, triple, weigh};
 use serde_json::{Map, Value};
 
 use super::edges::{episodes_of, link, paged, touch_meta};
@@ -447,6 +445,7 @@ pub(super) fn lookup(
 ///
 /// A write, such as a merge, uses [`lookup`]: a guess must not join two
 /// entities.
+#[cfg(any(feature = "explore", feature = "semantic-reasoning"))]
 pub(super) fn lookup_read(
     tx: &impl Reads,
     scope: &str,
@@ -455,12 +454,14 @@ pub(super) fn lookup_read(
     if let Some(found) = lookup(tx, scope, name)? {
         return Ok(Some(found));
     }
-    let Some(asked) = key(name).map(|key| unaccented(&key)) else {
+    let Some(asked) = key(name).map(|key| littleguy_core::entity::unaccented(&key)) else {
         return Ok(None);
     };
     let (outside, clean): (Vec<_>, Vec<_>) = find_all(tx, ENTITY, "scope", scope)?
         .into_iter()
-        .filter(|node| text(node, "key").is_some_and(|key| unaccented(&key) == asked))
+        .filter(|node| {
+            text(node, "key").is_some_and(|key| littleguy_core::entity::unaccented(&key) == asked)
+        })
         .partition(|node| flag(node, "outside"));
     let fits = if clean.is_empty() { outside } else { clean };
     let Some(first) = fits.first() else {

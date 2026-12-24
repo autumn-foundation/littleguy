@@ -119,6 +119,11 @@ fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
 }
 
+/// The code of the outcome `exited <code>`, if `outcome` is one.
+pub(crate) fn exit_code(outcome: &str) -> Option<i32> {
+    outcome.strip_prefix("exited ")?.parse().ok()
+}
+
 /// A start count as stored. Code in the sandbox can write `memory.db`, so
 /// a value out of range reads as 0 and breaks no read.
 fn count(runs: i64) -> u32 {
@@ -475,7 +480,7 @@ impl SqliteStores {
             let mut codes: Vec<i32> = rows
                 .collect::<rusqlite::Result<Vec<String>>>()?
                 .iter()
-                .filter_map(|outcome| outcome.strip_prefix("exited ")?.parse().ok())
+                .filter_map(|outcome| exit_code(outcome))
                 .collect();
             codes.sort_unstable();
             codes.dedup();

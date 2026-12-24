@@ -25,7 +25,7 @@
 //!
 //! The `scripts` feature builds the module. It needs `sandbox`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -59,6 +59,15 @@ pub const LISTED_RUNS: u32 = 50;
 /// scripts whose file does not read.
 #[cfg(feature = "skills")]
 pub type KeptSubjects = (Vec<(String, crate::skill_vet::Subject)>, Vec<String>);
+
+/// A kept script, the code in its file, and why it does not run.
+type ReadScript = (Script, Option<String>, Option<ScriptFault>);
+
+/// The vets of the drafts that wait, by draft.
+type DraftVets = HashMap<i64, crate::protocol::VetEntry>;
+
+/// The vets of the kept scripts, by name.
+type KeptVets = HashMap<String, crate::protocol::VetEntry>;
 
 /// The scripts folder of the config that runs. The daemon sets it at each
 /// assembly, so a clone in the tools reads the current folder.
@@ -576,13 +585,19 @@ impl Scripts {
             .filter(|vet| vet.digest == digest))
     }
 
-    /// The listing entry of the vet of `draft` as it reads now.
+    /// The listing entry of the vet of each draft of `drafts` as it reads
+    /// now, by draft.
     #[cfg(feature = "skills")]
-    fn draft_vet_entry(
-        &self,
-        draft: &ScriptDraft,
-    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
-        Ok(self.current_vet(draft)?.map(crate::skill_vet::vet_entry))
+    fn draft_vet_entries(&self, drafts: &[ScriptDraft]) -> Result<DraftVets, AgentError> {
+        let mut vets = self.stores.waiting_script_vets()?;
+        Ok(drafts
+            .iter()
+            .filter_map(|draft| {
+                let digest = crate::skill_vet::Subject::of_script_draft(draft).digest();
+                let vet = vets.remove(&draft.id).filter(|vet| vet.digest == digest)?;
+                Some((draft.id, crate::skill_vet::vet_entry(vet)))
+            })
+            .collect())
     }
 
     /// A build without skills has no vet.
@@ -592,11 +607,8 @@ impl Scripts {
         clippy::unnecessary_wraps,
         reason = "the skills build reads the store, and both builds share one call"
     )]
-    const fn draft_vet_entry(
-        &self,
-        _draft: &ScriptDraft,
-    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
-        Ok(None)
+    fn draft_vet_entries(&self, _drafts: &[ScriptDraft]) -> Result<DraftVets, AgentError> {
+        Ok(DraftVets::new())
     }
 
     /// The vet subject of each kept script, or of the kept script `name`
@@ -638,32 +650,30 @@ impl Scripts {
         Ok((subjects, unread))
     }
 
-    /// The listing entry of the vet of the kept text of `script`. A script
-    /// from a draft takes the vet of that draft. An add takes the vet of
-    /// its own text, read from `code`, so an unread file shows no vet.
+    /// The listing entry of the vet of the kept text of each script of
+    /// `read`, by name. A script from a draft takes the vet of that draft.
+    /// An add takes the vet of its own text, read from its file, so an
+    /// unread file shows no vet.
     #[cfg(feature = "skills")]
-    fn kept_vet_entry(
-        &self,
-        script: &Script,
-        code: Option<&str>,
-    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
-        let draft = self.stores.kept_script_draft(&script.name)?;
-        let digest = match (draft, code) {
-            (Some(_), _) => String::new(),
-            (None, Some(code)) => {
-                crate::skill_vet::Subject::of_script(&script.name, "", &script.description, code)
-                    .digest()
-            }
-            (None, None) => return Ok(None),
-        };
-        let kept = littleguy_stores::skill_vets::KeptText {
-            digest: &digest,
-            draft,
-        };
-        Ok(self
-            .stores
-            .kept_vet(littleguy_stores::skill_vets::SCRIPT, &script.name, &kept)?
-            .map(crate::skill_vet::vet_entry))
+    fn kept_vet_entries(&self, read: &[ReadScript]) -> Result<KeptVets, AgentError> {
+        let drafted = self.stores.drafted_script_vets()?;
+        let adds: Vec<(&str, String)> = read
+            .iter()
+            .filter(|(script, _, _)| !drafted.contains_key(&script.name))
+            .filter_map(|(script, code, _)| {
+                let (name, description) = (script.name.as_str(), &script.description);
+                let code = code.as_deref()?;
+                let subject = crate::skill_vet::Subject::of_script(name, "", description, code);
+                Some((name, subject.digest()))
+            })
+            .collect();
+        let added = self.stores.added_script_vets(&adds)?;
+        Ok(drafted
+            .into_iter()
+            .filter_map(|(name, vet)| Some((name, vet?)))
+            .chain(added)
+            .map(|(name, vet)| (name, crate::skill_vet::vet_entry(vet)))
+            .collect())
     }
 
     /// A build without skills has no vet.
@@ -673,12 +683,8 @@ impl Scripts {
         clippy::unnecessary_wraps,
         reason = "the skills build reads the store, and both builds share one call"
     )]
-    const fn kept_vet_entry(
-        &self,
-        _script: &Script,
-        _code: Option<&str>,
-    ) -> Result<Option<crate::protocol::VetEntry>, AgentError> {
-        Ok(None)
+    fn kept_vet_entries(&self, _read: &[ReadScript]) -> Result<KeptVets, AgentError> {
+        Ok(KeptVets::new())
     }
 
     /// The owner's listing: the drafts, the accepted scripts with their
@@ -690,17 +696,17 @@ impl Scripts {
     pub fn listing(&self) -> Result<Response, AgentError> {
         let dir = self.dir.get();
         let scripts = self.stores.scripts()?;
-        let drafts = self
-            .stores
-            .script_drafts()?
+        let drafts = self.stores.script_drafts()?;
+        let mut draft_vets = self.draft_vet_entries(&drafts)?;
+        let drafts = drafts
             .into_iter()
             .map(|draft| {
                 let revised = scripts.iter().find(|script| script.name == draft.name);
-                Ok(ScriptDraftEntry {
+                ScriptDraftEntry {
                     digest: digest(&draft, revised.map(|script| script.sha256.as_str())),
                     revises: revised.is_some(),
                     usage: usage_of(&draft.usage).ok().flatten(),
-                    vet: self.draft_vet_entry(&draft)?,
+                    vet: draft_vets.remove(&draft.id),
                     id: draft.id,
                     name: draft.name,
                     runtime: draft.runtime,
@@ -708,13 +714,12 @@ impl Scripts {
                     code: draft.code,
                     created_ms: draft.created_ms,
                     purpose: draft.purpose,
-                })
+                }
             })
-            .collect::<Result<Vec<_>, AgentError>>()?;
-        let scripts = scripts
+            .collect();
+        let read: Vec<ReadScript> = scripts
             .into_iter()
             .map(|script| {
-                let path = dir.as_ref().map(|dir| dir.join(&script.file));
                 // The tab shows a changed file too, so read it apart from the pin.
                 let (code, fault) = match &dir {
                     Some(dir) => {
@@ -728,11 +733,21 @@ impl Scripts {
                     }
                     None => (None, Some(ScriptFault::NoFolder)),
                 };
-                let vet = self.kept_vet_entry(&script, code.as_deref())?;
+                (script, code, fault)
+            })
+            .collect();
+        let mut vets = self.kept_vet_entries(&read)?;
+        // A store that fails shows none: the codes are a help, not a gate.
+        let mut exits = self.stores.kept_script_exit_codes().unwrap_or_default();
+        let scripts = read
+            .into_iter()
+            .map(|(script, code, fault)| {
+                let path = dir.as_ref().map(|dir| dir.join(&script.file));
                 let usage = usage_of(&script.usage).ok().flatten();
-                let unnamed_exits = self.unnamed_exits(&script, usage.as_ref());
-                Ok(ScriptEntry {
-                    vet,
+                let codes = exits.remove(&script.name).unwrap_or_default();
+                let unnamed_exits = unnamed_exits(codes, usage.as_ref());
+                ScriptEntry {
+                    vet: vets.remove(&script.name),
                     usage,
                     unnamed_exits,
                     drifted: fault.is_some(),
@@ -744,9 +759,9 @@ impl Scripts {
                     description: script.description,
                     sha256: script.sha256,
                     accepted_ms: script.accepted_ms,
-                })
+                }
             })
-            .collect::<Result<Vec<_>, AgentError>>()?;
+            .collect();
         let runs = self
             .stores
             .script_runs(LISTED_RUNS)?
@@ -905,21 +920,6 @@ impl Scripts {
         )))
     }
 
-    /// The exit codes that runs of `script` returned since its accept and
-    /// that `usage` does not name. A script with no usage names none. A
-    /// store that fails shows none: the listing is a help, not a gate.
-    fn unnamed_exits(&self, script: &Script, usage: Option<&Usage>) -> Vec<i32> {
-        let Some(usage) = usage else {
-            return Vec::new();
-        };
-        self.stores
-            .script_exit_codes(&script.name, script.accepted_ms)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|code| !script_usage::names_exit(usage, *code))
-            .collect()
-    }
-
     /// The code of `script`, when its file has the recorded hash. The hash
     /// covers the very bytes that go to the sandbox, so no change can land
     /// between the check and the run.
@@ -927,6 +927,17 @@ impl Scripts {
         let dir = self.dir.get().ok_or(ScriptFault::NoFolder)?;
         pin(std::fs::read(dir.join(&script.file)), &dir, &script.sha256)
     }
+}
+
+/// The codes of `codes`, the exit codes of the runs of a script since its
+/// accept, that `usage` does not name. A script with no usage names none.
+fn unnamed_exits(codes: BTreeSet<i32>, usage: Option<&Usage>) -> Vec<i32> {
+    usage.map_or_else(Vec::new, |usage| {
+        codes
+            .into_iter()
+            .filter(|code| !script_usage::names_exit(usage, *code))
+            .collect()
+    })
 }
 
 /// Checks `read`, the bytes of a script file in `dir`, against the hash

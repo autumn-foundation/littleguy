@@ -2287,9 +2287,11 @@ impl Daemon {
     ///
     /// The op takes the next run, unless a tick falls due before the op
     /// starts. Then the tick takes it. So with a wake due within
-    /// [`crate::ticks::DUE_MARGIN_MS`], there is no run to name, and this op
-    /// gets the tick rule. That errs the safe way. With no run yet, no tick
-    /// can come first, and the first run that asks is the run of the op.
+    /// [`crate::ticks::DUE_MARGIN_MS`], the run is not known. With no run
+    /// yet, it is not known either. In both cases the first attended run
+    /// that asks is the run of the op. The engine marks a tick as
+    /// unattended, so a tick that comes first does not take that place
+    /// (issue #370).
     fn attendance(
         &self,
         before: Option<&autumn_harvest_agent::AgentState>,
@@ -2303,8 +2305,7 @@ impl Daemon {
         };
         let now = (self.clock)().as_millisecond();
         if crate::ticks::wake_near(state, now) {
-            tracing::info!("a tick is due before this op, so the op gets the tick rule");
-            return Attendance::None;
+            return Attendance::First;
         }
         Attendance::Run(run_id(state, state.segments))
     }
@@ -2503,10 +2504,9 @@ impl Daemon {
         self.write_always_block(inbound).await;
         // With no run yet, nothing can run before this op: the first run
         // that writes is its run. A wake that is near may take the run
-        // that the op expects, as it does for the tick rule below. Then
-        // no run is named, so no piece of a tick reaches the reader, and
-        // no tick reaches the files of an editor. The answer still comes
-        // whole at the end.
+        // that the op expects. Then no run is named, so no piece of a tick
+        // reaches the reader, and no tick reaches the files of an editor.
+        // The answer still comes whole at the end.
         match &before {
             Some(state) if crate::ticks::wake_near(state, (self.clock)().as_millisecond()) => {
                 tracing::info!("a wake is due before this op, so its pieces go to no reader");

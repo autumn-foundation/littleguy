@@ -2372,6 +2372,9 @@ lg reload
 # at the next start of `lg serve`: ui
 ```
 
+When the file still sets a retired key, it also prints what to write
+instead.
+
 A new camel route starts, and a removed one stops. The chat allow lists,
 the memory and brief schedules, the approvals, the flow rules, the
 `[permissions]` grants and the

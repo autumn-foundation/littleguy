@@ -1415,6 +1415,7 @@ pub(super) fn reloaded(merge: &Merge) -> Response {
     Response::Reloaded {
         applied: names(&merge.applied),
         restart: names(&merge.restart),
+        notes: merge.notes.clone(),
     }
 }
 
@@ -1526,6 +1527,9 @@ impl Daemon {
     pub fn reload(&mut self, next: Config) -> Result<Merge> {
         let merge = merge(&self.kit.config, next);
         let merge = self.kit.with_new_toolchain(merge);
+        for note in &merge.notes {
+            tracing::warn!("{note}");
+        }
         if merge.is_empty() {
             if !merge.restart.is_empty() {
                 tracing::warn!(restart = ?merge.restart, "these parts apply at the next start");

@@ -29,7 +29,8 @@ pub enum Capability {
     Notes,
     /// A tool that writes the workspace of the assistant.
     Workspace,
-    /// `run_code`, `start_job` and `run_script`.
+    /// `run_code` and `start_job`. `run_script` runs a script that the owner
+    /// accepted, so it is a `Read` ([`CODE_TOOLS`]).
     Code,
     /// A tool that works in a project checkout: sync, edit, push a branch.
     Project,
@@ -327,8 +328,8 @@ pub const fn decide(capability: Capability, attended: bool, g: Grants) -> (Answe
 pub enum Unattended {
     /// Change the files of the own workspace.
     Workspace,
-    /// Run code with `run_code`, `start_job` and `run_script`, even outside
-    /// a project.
+    /// Run code with `run_code` and `start_job`, even outside a project. A
+    /// saved script needs no grant: `run_script` runs one that you accepted.
     Code,
 }
 

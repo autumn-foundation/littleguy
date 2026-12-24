@@ -213,21 +213,23 @@ async fn a_person_keeps_every_tool_while_ticks_may_write() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_op_just_before_a_tick_gets_the_tick_rule() {
+async fn an_op_just_before_a_tick_keeps_every_tool() {
     let dir = tempfile::tempdir().unwrap();
     let outside = Outside::default();
-    let config = tick_config(TickWrites::Workspace, "check in");
+    let config = tick_config(TickWrites::Workspace, "use send {}");
     let (mut daemon, clock) = noon(dir.path(), &config, &outside).await;
     // The heartbeat is due in two seconds. The tick may take the run that
-    // the op expects, so the daemon names no run, and the op gets the
-    // rule of a tick.
+    // the op expects, so the op names its run when it asks for its first
+    // tool (issue #370).
     clock.set("2026-11-14T12:59:58Z");
-    daemon
+    let near = daemon
         .handle_request(UID, request("p-2", "use send {}"))
         .await;
-    assert_eq!(outside.calls(), 0, "the op sent");
-    // Past the tick, a person gets every tool again.
+    assert_eq!(reply_text(&near), "got: done");
+    assert_eq!(outside.calls(), 1);
+    // The tick itself still gets the tick rule.
     run_the_tick(&mut daemon, &clock).await;
+    assert_eq!(outside.calls(), 1, "the tick sent");
     let later = daemon
         .handle_request(UID, request("p-3", "use send {}"))
         .await;

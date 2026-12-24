@@ -38,13 +38,16 @@ struct RunTrace {
     text: String,
 }
 
-/// What a tick did: its tool calls, in order, and its answer.
+/// What a tick did: its tool calls, its refused calls and its answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TickTrace {
     /// The run id of the tick.
     pub run_id: String,
     /// The name of each tool call.
     pub tools: Vec<String>,
+    /// The name of each call that the harness refused. No tool saw it, so
+    /// the traces leave this empty, and the daemon reads the transcript.
+    pub refused: Vec<String>,
     /// The answer, on one line, clipped to [`MAX_ANSWER_CHARS`].
     pub answer: String,
 }
@@ -124,6 +127,7 @@ impl Traces {
             answer: one_line(&run.text),
             run_id: run.run_id,
             tools: run.tools,
+            refused: Vec::new(),
         })
     }
 }

@@ -37,7 +37,9 @@ transcript, and the answer is the model's account, not the memory.
 - **It needs the memory.** With `[memory] enabled = false`, or in a build
   without `aletheia`, the answer is `off`, with the way to turn it on.
 - **`lg recall`** prints the hits, one line each. It marks a hit that is
-  not current. An undated hit shows `at or before <time>`.
+  not current. An undated hit shows `at or before <time>`. A finding shows
+  its support grade and `disputed`, then what its quote leaves out and a
+  quote that its text does not hold.
 - **The time (amended 2026-12-08).** With no `as_of`, the request
   searches every time, as the tool does. A hit that an edit replaced or
   removed comes back with `current` false. `as_of` "now" keeps only the

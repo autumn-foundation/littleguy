@@ -4,6 +4,7 @@ use std::hash::Hash;
 use proptest::prelude::*;
 
 use super::*;
+use crate::scripts::NewScriptRun;
 use crate::skill_vets::{KeptText, SKILL};
 
 /// The names, one of them a number and one with a quote, since a name
@@ -100,16 +101,24 @@ fn stores(library: &Library) -> SqliteStores {
                     params![SUBJECTS[*subject], NAMES[*name], draft, DIGESTS[*digest]],
                 )?;
             }
-            for (name, outcome, at_ms) in &library.runs {
-                tx.execute(
-                    "INSERT INTO script_runs (name, args, run_id, outcome, duration_ms, at_ms) \
-                     VALUES (?1, '[]', 'r', ?2, 1, ?3)",
-                    params![NAMES[*name], OUTCOMES[*outcome], at_ms],
-                )?;
-            }
             Ok(())
         })
         .unwrap();
+    // The log writes the exit codes too, so the runs go through it.
+    for (index, (name, outcome, at_ms)) in library.runs.iter().enumerate() {
+        stores
+            .record_script_run(&NewScriptRun {
+                key: &format!("k{index}"),
+                name: NAMES[*name],
+                args: &[],
+                stdin: None,
+                run_id: "r",
+                outcome: OUTCOMES[*outcome],
+                duration_ms: 1,
+                at_ms: *at_ms,
+            })
+            .unwrap();
+    }
     stores
 }
 

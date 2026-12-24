@@ -56,7 +56,7 @@ use littleguy_stores::aletheia::explore::{Drift, Drifted, drift_limits};
 use littleguy_stores::aletheia::explore::{Gaps, Related, Relation, Unlinked, unlinked_limits};
 #[cfg(feature = "explore-copy")]
 use littleguy_stores::aletheia::explore::{Map, Themes, themes_limits};
-use littleguy_stores::aletheia::{AletheiaStores, Recalled};
+use littleguy_stores::aletheia::{AletheiaStores, RecallKind, Recalled};
 use serde_json::{Value, json};
 
 /// The views that this build offers.
@@ -121,8 +121,7 @@ fn count(
 ) -> Result<usize, AgentError> {
     let value = match &input[key] {
         Value::Null => default,
-        value => value
-            .as_u64()
+        value => littleguy_core::tool_args::whole_u64(value)
             .filter(|n| *n > 0)
             .ok_or_else(|| refuse(format!("`{key}` must be a whole number from 1")))?,
     };
@@ -421,6 +420,7 @@ fn tenth(days: f64) -> f64 {
 }
 
 /// The `recall` row of `hit` with its score under `name`, or with no score.
+/// A fact with the outside tag says `"outside": true`, in every view.
 fn row_as(hit: &Recalled, name: Option<&str>) -> Value {
     let mut row = crate::recall::row(hit);
     if let Some(map) = row.as_object_mut() {
@@ -428,6 +428,9 @@ fn row_as(hit: &Recalled, name: Option<&str>) -> Value {
         if let (Some(name), Some(score)) = (name, score) {
             map.insert(name.to_owned(), score);
         }
+    }
+    if hit.kind == RecallKind::Fact && tagged(&hit.text) {
+        row["outside"] = json!(true);
     }
     row
 }
@@ -597,10 +600,6 @@ pub fn audit_reply(found: &Audited) -> Value {
         .flags
         .iter()
         .map(|flag| {
-            let mut to = row_as(&flag.to, None);
-            if tagged(&flag.to.text) {
-                to["outside"] = json!(true);
-            }
             let mut row = json!({
                 "edge": match flag.edge {
                     Checked::Ends => "ends",
@@ -608,7 +607,7 @@ pub fn audit_reply(found: &Audited) -> Value {
                     Checked::Contradicts => "contradicts",
                 },
                 "from": row_as(&flag.from, None),
-                "to": to,
+                "to": row_as(&flag.to, None),
                 "similarity": round(f64::from(flag.similarity)),
                 "at_least": round(f64::from(flag.threshold)),
                 "suggest": op_value(flag.suggest.as_ref()),
@@ -743,6 +742,7 @@ pub fn drift_reply(found: &Drifted) -> Value {
         "insufficient": found.insufficient,
         "pool": found.pool,
         "undated": found.undated,
+        "outside": found.outside,
         "waiting": found.waiting,
         "buckets": buckets,
         "net": distance(found.net),
@@ -822,7 +822,7 @@ fn now_ms() -> i64 {
 fn description() -> String {
     let mut text = String::from(
         "Look at your memory in ways that `recall` cannot. It only reads, and shows current \
-         entries only. Pick one `view`: `thread` follows a `topic` through your episodes and \
+         entries only. A fact with `outside: true` came from outside text. Pick one `view`: `thread` follows a `topic` through your episodes and \
          facts: `inside` stays on the topic, oldest first, and `edge` is where it turns into \
          something else. ",
     );
@@ -830,13 +830,13 @@ fn description() -> String {
         text.push_str(
             "`about` lists what you know about one `entity` (a person, place or thing that your \
              facts name as `subject`, `object`, or that an episode `mentions`), best first for an \
-             optional `topic`, else newest first; `outside: true` marks outside text. ",
+             optional `topic`, else newest first. ",
         );
     }
     text.push_str(
         "`duplicates` finds facts that say the same thing twice, near an optional `topic` or \
-         among your newest. `typical` gives the `core` and the `outliers` of a `topic`, by \
-         `purity`. `stale` gives how many days a fact lasts before you change or drop it \
+         among your newest. `typical` gives the `core` of a `topic`, by `purity`, and the \
+         `outliers` that stand apart from it, if any. `stale` gives how many days a fact lasts before you change or drop it \
          (`half_life_days`), and your oldest current facts with the chance that a fact of that \
          age still stands. `audit` checks the links between your entries: a fact that ended or \
          replaced another, and two findings marked as a dispute. It lists each link whose two \
@@ -863,8 +863,9 @@ fn description() -> String {
              Euclidean: `reach` is the straight line from the first centre to the last, and \
              `path` the whole way it went, equal to `reach` when the topic moved straight. Each \
              of `jumps` moved at least `threshold` from the jump before, with the `facts` that \
-             came in since and still stand. The times are when your memory held a fact, not \
-             when it was true.",
+             came in since and still stand. Facts from outside text \
+             never count, and `outside` says how many it left out. The times are when your \
+             memory held a fact, not when it was true.",
         );
     }
     if cfg!(all(feature = "explore-copy", feature = "entity-graph")) {

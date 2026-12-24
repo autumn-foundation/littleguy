@@ -54,6 +54,7 @@ pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
 pub mod permissions;
+pub mod plural;
 pub mod project_sprite;
 pub mod projection;
 pub mod prompt_gate;
@@ -91,8 +92,11 @@ pub mod tick_target;
 pub mod tls;
 pub mod tool_args;
 pub mod trace_context;
+pub mod undo_reach;
 pub mod unread;
 pub mod vet_verdict;
+pub mod window_start;
+pub mod word_cut;
 
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,
@@ -107,7 +111,8 @@ pub use config::{
     RunLimits, RunsConfig, S3Replica, SanMateoConfig, SanMateoError, SandboxApprove,
     SandboxBackend, SandboxConfig, SandboxFiles, SandboxLimits, ScriptsConfig, SkillsConfig,
     SlackConfig, TelemetryConfig, TickWrites, Toolchain, ToolsConfig, UiConfig, UserConfig,
-    chat_user, discord_sender, env_name_refusal, san_mateo_integration, slack_sender, toml_as_json,
+    chat_user, discord_sender, env_name_refusal, is_rust_channel, rust_channel,
+    san_mateo_integration, slack_sender, toml_as_json,
 };
 /// The shared integration table of the San Mateo crate.
 pub use san_mateo::settings::IntegrationSettings;

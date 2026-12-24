@@ -139,6 +139,21 @@ impl Reads {
         })
     }
 
+    /// Why the memory is off although the config turns it on. `None` when it
+    /// works, when the config turns it off, and before the first view.
+    #[cfg(feature = "aletheia")]
+    pub fn memory_down(&self) -> Option<String> {
+        let now = self.now.read().unwrap_or_else(PoisonError::into_inner);
+        now.as_ref()?.memory_down.clone()
+    }
+
+    /// A build without the store has no memory that fails to open.
+    #[cfg(not(feature = "aletheia"))]
+    pub const fn memory_down(&self) -> Option<String> {
+        let _ = self;
+        None
+    }
+
     /// The answer to `request` from `uid`, when it is a read that needs no
     /// loop. `None` sends it through the loop.
     pub async fn answer(&self, uid: u32, request: &Request) -> Option<Response> {
@@ -326,6 +341,7 @@ impl View {
         super::brief_wait::answer(
             &self.config,
             &self.runtime,
+            self.stores.as_deref(),
             &self.assistant,
             days,
             jiff::Timestamp::now(),
@@ -379,6 +395,34 @@ impl View {
     fn reversibility(&self) -> Option<Result<Response>> {
         let state = self.state()?;
         Some(state.map(|state| super::reversibility::answer(&self.config, state.as_ref())))
+    }
+
+    /// What the owner can do on `record` beside the decision (ADR
+    /// `the-owner-undoes-a-step`).
+    #[cfg(feature = "reversibility")]
+    fn extras(
+        &self,
+        stores: &SqliteStores,
+        record: &littleguy_stores::ApprovalRecord,
+    ) -> crate::approvals::Extras {
+        super::reversibility::extras(&self.config, stores, record, |exec| {
+            let reader = autumn_harvest_sqlite::SqliteReader::open(&self.runtime)?;
+            Ok(reader.load_history(exec)?)
+        })
+    }
+
+    /// A build without reversibility offers only the decision.
+    #[cfg(not(feature = "reversibility"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with reversibility reads the history of the run"
+    )]
+    fn extras(
+        &self,
+        _stores: &SqliteStores,
+        _record: &littleguy_stores::ApprovalRecord,
+    ) -> crate::approvals::Extras {
+        crate::approvals::Extras::default()
     }
 
     /// Reversibility is off in a build without it.
@@ -511,7 +555,11 @@ impl View {
             | Request::BriefWait { .. } => {
                 return self.past(request);
             }
-            Request::Approvals => super::gate::approval_list(self.approvals.as_deref()),
+            Request::Approvals => {
+                super::gate::approval_list(self.approvals.as_deref(), |stores, record| {
+                    self.extras(stores, record)
+                })
+            }
             Request::Notes => super::notes_listing(&self.config, self.stores.as_deref()),
             Request::MemoryLeft => super::memory_left(&self.config, self.stores.as_deref()),
             Request::MemoryHeld => super::held::listing(&self.config, self.stores.as_deref()),
@@ -594,7 +642,7 @@ impl View {
         let scripts: Option<Response> = None;
         Ok(super::skills::with_sync_failure(
             super::skills::with_chains(listed, scripts.as_ref()),
-            self.skills_sync_failure.clone(),
+            super::skills::unloaded(self.refine.is_some(), self.skills_sync_failure.as_deref()),
         ))
     }
 
@@ -699,6 +747,10 @@ impl View {
             limit: *limit,
             as_of: as_of.as_deref(),
         };
+        // A store that did not open is not off: the config asks for it.
+        if let Some(why) = &self.memory_down {
+            return crate::memory_health::down_answer(why);
+        }
         crate::recall::answer(self.recaller.as_ref(), &ask).await
     }
 

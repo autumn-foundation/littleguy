@@ -8,6 +8,10 @@ also ran evals on it?" It amends ADR 0024 (skills) and ADR 0057 (the
 council). zerg shows it on the Skills tab of an agent and on the Shared
 page (zerg ADR `skills-show-their-trials`).
 
+Amended, 2026-12-24 (issue #510): a run whose every case scores the same
+in each trial of both arms is `unmeasured`. Before, it tied and read as a
+gain.
+
 ## Context
 
 littleguy bets that an agent drafts skills and so gets better. Three
@@ -42,8 +46,7 @@ A case whose checks can never all pass is refused. That is a `contains`
 check whose text holds the text of an `absent` check of the same case,
 in any case: `{"contains": "OK"}` with `{"absent": "ok"}` or
 `{"absent": "K"}`. No answer earns full credit. With equal texts every
-answered trial scores the same, so both arms tie and the tie reads as a
-gain. The test lowercases as the scorer does, so it refuses only pairs
+answered trial scores the same, so the case measures nothing. The test lowercases as the scorer does, so it refuses only pairs
 that the scorer can never pass. The reason names the checks by number.
 The same rule holds for the prompt cases that the owner puts and that a
 model drafts. Stored cases are not checked again.
@@ -96,12 +99,23 @@ decides from the scores alone, with no model:
 
 - `unmeasured` when a case has fewer than `trials` scores in an arm, or
   `trials` is under 5. A crash of the harness never reads as a gain.
+- `unmeasured` also when no case tells the arms apart. A case tells
+  nothing when every trial of both arms has the same score, such as a
+  check that any answer passes. It adds the same to both means, so it
+  never moves the verdict. The run keeps its means, and its note says
+  why.
 - `gain` when the mean of every `with` trial is at least the mean of
   every `without` trial, and in each case no `with` trial falls more than
   `margin` below the mean of the `without` trials of that case. A tie
-  counts as a gain: the skill costs room but does no harm, and the owner
-  still decides.
+  counts as a gain when a case tells the arms apart: the skill costs room
+  but does no harm where harm could show, and the owner still decides.
 - `no_gain` otherwise.
+
+A merge (ADR `skills-consolidate-before-accept`) asks another question:
+whether the merged skill holds what its sources hold. Its `without` arm
+has the sources, so a good merge ties at full credit. A case with the
+kept mean of its source as a floor can fail, so it counts as a case that
+tells, also when every trial scores the same.
 
 Before the kernel, the runner ends a run `unmeasured` when no trial of
 one side ended with an answer (exit status 0). Such trials could not
@@ -110,8 +124,9 @@ of zeros never passes as a gain.
 
 The comparison is exact integer arithmetic: `a/n >= b/m` is
 `a*m >= b*n`. `formal/verus/src/skill_gate.rs` proves that a `gain`
-always means both rules hold, that `unmeasured` comes first, and that the
-sums never overflow at the bounds of the config.
+always means a case tells and both rules hold, that `unmeasured` comes
+first, that a constant case adds the same to both arms, and that the sums
+never overflow at the bounds of the config.
 
 **A draft is surfaced only with its verdict.** The Skills tab shows the
 null hypothesis, each case, each trial of each arm as a dot, the mean,
@@ -196,8 +211,10 @@ the other way round: the gate knows nothing, so the draft stays and asks.
   trial is read-only. The case must ask for an answer that shows it. This
   is the honest limit of a first version.
 - The agent writes its own cases, so it can write easy ones. Both arms run
-  the same cases, so an easy case gives a tie, not a gain over the
-  `without` arm. The owner reads the cases on the tab. A held-out set of
+  the same cases, so a case that every trial passes tells nothing, and a
+  run of such cases is `unmeasured`: the council never accepts it. An
+  easy case that some trials fail can still tie, and that tie is a gain.
+  The owner reads the cases on the tab. A held-out set of
   owner cases is a later step.
 - A trial is a process with a fresh database, so it never meets the lock
   of the daemon (`<db>.lock`) and never writes its conversation.

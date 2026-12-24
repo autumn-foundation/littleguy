@@ -5,7 +5,7 @@ use autumn_harvest_agent::episode::{Episode, EpisodeStore};
 use autumn_harvest_agent::memory::{
     EditKey, InMemoryMemoryStore, MemoryOp, MemoryScope, MemoryStore,
 };
-use autumn_harvest_agent::{AgentStop, ChatMessage, ChatRequest, ChatRole};
+use autumn_harvest_agent::{AgentStop, ChatMessage, ChatRequest, ChatRole, ErrorKind};
 use littleguy_core::OutsidePolicy;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::held::{HeldEdit, HeldSource, HeldState};
@@ -466,14 +466,14 @@ async fn a_keep_that_failed_on_a_full_block_runs_again_once_there_is_room() {
     kit.inner
         .ensure_block(
             &scope(),
-            autumn_harvest_agent::memory::MemoryBlock::new("memory", "", 12),
+            autumn_harvest_agent::memory::MemoryBlock::new("memory", "", 20),
         )
         .await
         .unwrap();
     kit.inner
         .apply(
             &scope(),
-            add("memory", "aaaaaaaaaa"),
+            add("memory", "aaaaaaaaaaaaaaaaaa"),
             &EditKey::new("r:1:1"),
         )
         .await
@@ -491,7 +491,7 @@ async fn a_keep_that_failed_on_a_full_block_runs_again_once_there_is_room() {
     assert!(full.contains("did not apply"), "{full}");
     let remove = MemoryOp::Remove {
         block: String::from("memory"),
-        old: String::from("aaaaaaaaaa"),
+        old: String::from("aaaaaaaaaaaaaaaaaa"),
     };
     kit.inner
         .apply(&scope(), remove, &EditKey::new("r:2:1"))
@@ -843,4 +843,147 @@ async fn a_keep_of_an_entry_that_is_gone_drops_it_and_says_why() {
     assert_eq!(after.state, HeldState::Stale);
     assert_eq!(kit.record.held_waiting().unwrap().len(), 0);
     assert_eq!(kit.entries("memory").await.len(), 0, "nothing went in");
+}
+
+/// Fills the `memory` block of `kit` with `entries`, under `limit`.
+async fn fill(kit: &Kit, limit: usize, entries: &[&str]) {
+    let block = autumn_harvest_agent::memory::MemoryBlock::new("memory", "", limit);
+    kit.inner.ensure_block(&scope(), block).await.unwrap();
+    for (n, entry) in entries.iter().enumerate() {
+        kit.inner
+            .apply(
+                &scope(),
+                add("memory", entry),
+                &EditKey::new(format!("fill:{n}")),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+fn replace(old: &str, text: &str) -> MemoryOp {
+    MemoryOp::Replace {
+        block: String::from("memory"),
+        old: old.to_owned(),
+        text: text.to_owned(),
+    }
+}
+
+/// Issue 332: the model reads why the edit fails, as on the clean path, so
+/// it can fix the edit. The owner never decides an edit that cannot apply.
+#[tokio::test]
+async fn an_edit_that_can_never_apply_is_refused_and_not_held() {
+    let kit = Kit::new();
+    let entries = ["mark likes birds", "mark likes tea"];
+    fill(&kit, 60, &entries).await;
+    kit.mark.see();
+    let long = "x".repeat(61);
+    let remove = |old: &str| MemoryOp::Remove {
+        block: String::from("memory"),
+        old: old.to_owned(),
+    };
+    for policy in [OutsidePolicy::Hold, OutsidePolicy::Tag] {
+        let held = kit.held(policy);
+        for (n, (op, reason)) in [
+            (replace("likes", "mark naps"), "give more text"),
+            (remove("likes"), "give more text"),
+            (replace("hates", "mark naps"), "no entry in"),
+            (remove("hates"), "no entry in"),
+            (replace(" ", "mark naps"), "give `old`"),
+            (replace("birds", " "), "must not be empty"),
+            (replace("birds", &long), "of 60 characters"),
+            (add("memory", &long), "of 60 characters"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let error = held
+                .apply(&scope(), op, &EditKey::new(format!("{policy:?}:{n}")))
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Refused, "{policy:?} {n}: {error}");
+            assert!(
+                error.to_string().contains(reason),
+                "{policy:?} {n}: {error}"
+            );
+        }
+    }
+    assert_eq!(kit.record.held_waiting().unwrap(), Vec::new());
+    assert_eq!(kit.entries("memory").await, entries, "the block stays");
+}
+
+/// The store below adds a date to the entry. A text that fits only with no
+/// date can never apply.
+#[cfg(feature = "fact-conflicts")]
+#[tokio::test]
+async fn an_entry_that_its_date_makes_too_long_is_refused() {
+    let kit = Kit::new();
+    fill(&kit, 60, &[]).await;
+    kit.mark.see();
+    let held = kit.held(OutsidePolicy::Hold);
+    let error = held
+        .apply(
+            &scope(),
+            add("memory", &"x".repeat(48)),
+            &EditKey::new("r:1:1"),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("61 of 60 characters"), "{error}");
+    let fits = held
+        .apply(
+            &scope(),
+            add("memory", &"x".repeat(47)),
+            &EditKey::new("r:1:2"),
+        )
+        .await
+        .unwrap_err();
+    assert!(fits.to_string().contains(HELD_REPLY), "{fits}");
+}
+
+/// A pass that the hold refuses reads the same error as on the clean path.
+#[tokio::test]
+async fn a_pass_fact_that_can_never_fit_is_refused() {
+    let kit = Kit::new();
+    fill(&kit, 60, &[]).await;
+    marked_pass(&kit);
+    let fact = format!("mark | says | {} [episodes: 1:s2]", "x".repeat(60));
+    let error = kit
+        .held(OutsidePolicy::Hold)
+        .apply(
+            &scope(),
+            add("memory", &fact),
+            &EditKey::new("consolidate:e1:h1"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Refused, "{error}");
+    assert_eq!(kit.record.held_waiting().unwrap(), Vec::new());
+}
+
+/// Two entries hold the older fact, so the store below adds the newer one
+/// beside it. The held edit is that add, and a keep applies it.
+#[tokio::test]
+async fn a_same_key_fact_that_cannot_replace_waits_as_an_add() {
+    let kit = Kit::new();
+    let quoted = format!("see {FACT} too");
+    fill(&kit, 400, &[FACT, &quoted]).await;
+    kit.mark.see();
+    let newer = "mark | lives in | Peru [episodes: 1:s2]";
+    let _ = kit
+        .held(OutsidePolicy::Hold)
+        .apply(&scope(), add("memory", newer), &EditKey::new("r:1:2"))
+        .await;
+    let waiting = kit.record.held_waiting().unwrap();
+    assert_eq!(
+        waiting[0].edit,
+        HeldEdit::Add {
+            text: String::from(newer)
+        }
+    );
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    keep(&kit.record, store, waiting[0].id, &digest(&waiting[0]))
+        .await
+        .unwrap();
+    assert_eq!(kit.entries("memory").await, [FACT, &quoted, newer]);
 }

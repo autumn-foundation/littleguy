@@ -220,6 +220,9 @@ the merges:
   of a kept skill that it does not absorb.
 - The `with` arm of its eval run is the folder without the sources and
   with the merged skill. The `without` arm is the folder as it is.
+- A case with the kept mean of its source counts for the verdict also
+  when every trial of both arms scores the same. A good merge ties with
+  its sources, and the floor is what it could have failed.
 - A `gain` that breaks the per-source rule ends as `no_gain`, with a note
   that names the source. The owner may still accept it anyway.
 - An accept retires each source into `.retired/` with a `MERGED_INTO`
@@ -250,7 +253,9 @@ Step 3 ships in two parts. Part 3a adds `usage` to scripts:
   says so.
 - The run log keeps each exit code. The listing, `lg scripts` and the
   Scripts tab name each code since the accept that the usage does not
-  declare.
+  declare. The run log keeps its newest 500 rows only, so a small table,
+  `script_exits`, keeps each code of a script with its newest run (issue
+  341). A retire of the script drops its codes.
 
 Part 3b writes the generated script sections into skills:
 

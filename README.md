@@ -533,7 +533,7 @@ Each call picks one `view`, and each view runs an engine of AletheiaDB:
 | `thread` | Horizon | How far a `topic` reaches through the episodes and facts, and where it turns into something else |
 | `about` | The hybrid query | What the memory holds about one `entity`, as subject, object or mention, best first for an optional `topic` |
 | `duplicates` | The filtered vector search | Which current facts say the same thing twice |
-| `typical` | Archetype | The `core` and the `outliers` of a `topic` |
+| `typical` | Archetype | The `core` of a `topic`, and the `outliers` that stand apart |
 | `stale` | The Kaplan-Meier half-life | How many days a fact lasts before it changes, and the oldest current facts |
 | `audit` | Polygraph | Which ends, replaces and disputes join two entries that share little meaning, so a fact may have left the memory by mistake |
 | `themes` | Cartographer, on a copy | The main themes of the memory, or of the part near a `topic`, each with its members closest to its centre first |
@@ -572,7 +572,9 @@ the nodes that the view asks for, and that goes away when the call ends. A copy 
 view, and past the cap the call is refused whole. The `explore-copy`
 feature holds these views, on by default. `related` and `unlinked` also
 need `entity-graph`, and `explore-history` holds `drift`, whose centres count
-ended facts too, though no ended fact shows as a row.
+ended facts too, though no ended fact shows as a row. Facts from outside text
+never count in `drift` or `related`. The other views show them with
+`"outside": true`.
 [ADR: explore through a copy](docs/adr/explore-through-a-copy.md)
 explains the copy and the views that come next,
 [ADR: related through shared entities](docs/adr/related-through-shared-entities.md)
@@ -757,6 +759,12 @@ of a waiting draft revises it, and a name close to another one, such as
 `read-a-web-page` next to `read-a-page`, is refused unless littleguy says
 that the two differ. Skills reach the
 assistant through the refine overlay, so they need a `[refine]` section.
+Without one, no skill loads and littleguy drafts none, and the log of
+`lg serve` says so when the folder holds a skill.
+With `[skills] mode = "metaskill"`, task skills need no `[refine]` section:
+each one goes into its own turn. `lg skills metaskill` and the Skills tab
+then show the metaskill, its edits and its task skills, and the listing
+says that no kept skill loads.
 [ADR 0024](docs/adr/0024-skills.md) explains the design. Skills come with
 the `skills` feature, which is on by default and needs `refine`.
 
@@ -1144,6 +1152,12 @@ sandbox at the next start. A reload keeps the toolchain of the start,
 and names `sandbox.toolchains` as a part that waits.
 [ADR: Sandbox toolchains](docs/adr/sandbox-toolchains.md) explains it.
 
+The sandbox gets the `rustup default` of the host, not the toolchain that
+a project names in its `rust-toolchain.toml`. `lg serve` logs a warning at
+start for a `read_only` project that names another one. To build with it,
+make it the default (`rustup default 1.99.1`) and restart `lg serve`, or
+name it with the long form below.
+
 The long form names each path itself. With `files = "private"`,
 `read_only` mounts host folders in the new root of each call. `path` puts
 folders before the `PATH` of each call, and `[sandbox.env]` gives each
@@ -1171,7 +1185,10 @@ RUSTFLAGS = "-Clinker-features=-lld"
 ```
 
 The code then runs `cargo build --offline --locked --manifest-path
-/home/sprite/src/myproject/Cargo.toml --target-dir target`. The new root
+/home/sprite/src/myproject/Cargo.toml --target-dir target`. A read-only
+project needs its `Cargo.lock`: with none, cargo tries to write one and
+fails, with `Read-only file system (os error 30)` when `--locked` is off.
+Run `cargo generate-lockfile` in the project on the host first. The new root
 has no `/proc`, so three parts of the toolchain need help:
 
 - The rustup proxies in `~/.cargo/bin` do not start. `path` names the
@@ -1360,6 +1377,10 @@ the op, as the first tick of
   or `[council]`, rather than ignore it. The Discord and Slack tokens in
   the environment are not read. A heartbeat, a brief and the nightly
   memory pass act on ticks, so they never run in a task.
+- **The memory.** Before the op, `lg run` links the entities and fills the
+  vectors that wait in the memory, such as after a move from `memory.db`.
+  It waits at most five seconds for that. A longer pass goes on beside the
+  op, and the next run on the same `--db` does the rest.
 - **Retries.** The engine retries a model call that fails with a rate
   limit, an outage or a timeout. `lg run` waits out the backoff and
   drives the op on, so a task does not end on one bad answer.
@@ -1467,8 +1488,9 @@ Pass `--socket` in `args` when `lg serve` listens on another socket.
   editor shows its output live. It runs on your machine, outside every
   sandbox of littleguy, so the editor asks before each command, in each
   mode. No answer in 4 minutes counts as a refusal. The bridge stops a
-  command 8 minutes after the assistant asks for it. It is off by
-  default, and an editor that offers no terminal never gets one.
+  command 8 minutes after the assistant asks for it, or earlier when the
+  assistant gives up on the call. It is off by default, and an editor
+  that offers no terminal never gets one.
 - **Modes.** In `Ask` mode, the default, each edit shows its diff and
   waits for your permission in the editor. No answer in 4 minutes counts
   as a refusal. In `Edit` mode, edits go at once, and the editor still
@@ -1670,7 +1692,9 @@ mail = true              # mail_search, mail_read, mail_draft, mail_send
 calendar = true          # calendar_events, calendar_create, calendar_invite
 ```
 
-Run `lg connect google` once to connect the account.
+Run `lg connect google` once to connect the account. You can also wait
+until a tool needs it: the call then [waits for the
+connect](#a-call-waits-for-a-connect).
 
 Each send waits for a person, and so does each `calendar_invite`.
 `calendar_create` adds an event with no guests, and `mail_draft` and
@@ -1732,6 +1756,27 @@ A call goes to `<url>/grant/proxy/<integration>/<path>`. With no connection,
 the call waits, and the notice and `lg connect` give the link of the remote.
 The older `bearer_env`, the MCP token of zerg with a URL that ends in `/sm`,
 works for one release more.
+
+### A call waits for a connect
+
+When a chat needs an account that you have not connected, the call waits
+and the assistant tells you which one. This holds for the API tools and
+for mail and calendar.
+
+```sh
+lg approvals              # what waits, and the account that it needs
+lg connect github         # connect it, and the call goes on by itself
+lg deny 3                 # or go on without it: the model reads why
+```
+
+You do not run `lg approve`. With no connection, it only makes the call
+ask again, and after three retries the call ends. With an `approver`, the
+chat notice carries a fresh connect link and the buttons **Connected** and
+**Skip**. While the call waits, the assistant takes no new message. After
+`[approvals] timeout_secs`, the wait ends and the model reads that no
+answer came. A heartbeat or a follow-up never waits: its call fails, and
+the model reads which account to connect.
+[ADR](docs/adr/a-call-waits-for-a-connect.md) explains the design.
 
 ## Patches that littleguy proposes
 
@@ -1918,7 +1963,7 @@ opens each one read only, with its tool calls folded away. A message that
 ([ADR](docs/adr/a-named-message-is-a-turn.md)). A Slack or
 Discord message is not in it. Past conversations stay as long as the runs
 that hold them, `[runs] keep_days`, and the page says so. `lg history`
-lists them too, and `lg history <id>` prints one
+lists them too, under the name of the owner, and `lg history <id>` prints one
 ([ADR 0039](docs/adr/0039-past-conversations.md)). The find box of the
 page and `lg history --find WORDS` find a phrase in the turns that you
 wrote. Letters match in either case, and the phrase also matches inside a
@@ -1936,8 +1981,8 @@ own, earlier"
 the browser to notify you while the tab is hidden
 ([ADR 0052](docs/adr/0052-an-unread-marker-for-news.md)).
 The manage page shows the
-calls that wait for approval, who can talk to the assistant, the refine
-overlays and the OAuth connections. An Approve or Deny button answers at
+calls that wait for an approval or a connect, who can talk to the
+assistant, the refine overlays and the OAuth connections. An Approve or Deny button answers at
 once: the run goes on behind it, and its answer shows in the section when
 the next model turn ends. It links to the SQL page, `/sql`: the time of
 each statement and store call, the slow ones and the query plans. A
@@ -2359,6 +2404,9 @@ lg reload
 # applied: system, discord, camel
 # at the next start of `lg serve`: ui
 ```
+
+When the file still sets a retired key, it also prints what to write
+instead.
 
 A new camel route starts, and a removed one stops. The chat allow lists,
 the memory and brief schedules, the approvals, the flow rules, the

@@ -2,14 +2,15 @@
 //!
 //! The engine runs each tick read-only unless the heartbeat sets
 //! `allow_actions`. Then the tick may call every tool: a mail send, an API
-//! call, code. autumn-harvest-agent 0.11 has nothing between the two. Its
-//! tool policy also cannot tell a tick from an op, because `RunInfo` does
-//! not say that a run is unattended.
+//! call, code. autumn-harvest-agent has nothing between the two. Its
+//! `RunInfo` says that a tick is unattended, but it does not tell the op of
+//! a person from the op of a one-way camel route: both are attended there.
 //!
 //! So with a grant of `[permissions]`, the daemon lets the engine
 //! run each tick with actions, and [`TickRuns`] narrows it again. The daemon
 //! names the run of each op of a person in [`Attended`] before the op
-//! runs. Every other run is a tick to the policy. A tick may read, keep its
+//! runs. Every other run is a tick to the policy. So is each run that the
+//! engine marks as unattended, named or not. A tick may read, keep its
 //! own notes (`Internal`), and call a `Write` tool that uses the workspace.
 //! The policy refuses each other call, save the tools that the owner names
 //! in `[permissions] tools` (ADR `one-permission-model`). A tool with a cap
@@ -33,7 +34,8 @@ use littleguy_core::permissions::{
 use littleguy_core::tick_calls::{DAY_MS, tick_verdict};
 use littleguy_stores::SqliteStores;
 
-/// The reason for a call that a tick may not make. The model reads it.
+/// The reason for a call of a tool that the owner has not named. The model
+/// reads it.
 pub const TICK_REFUSAL: &str = refusal(Why::Unnamed);
 
 /// The reason for a named call when the log of tick calls fails. The model
@@ -63,8 +65,10 @@ pub const MAX_ATTENDED_RUNS: usize = 64;
 /// The runs of the ops of a person.
 ///
 /// The daemon names the run of an op before the op runs. With no run yet,
-/// the run id is not known. Then the daemon sets the first mode, and the
-/// first run that asks the policy is the run of the op.
+/// or with a wake that may take the next run, the run id is not known. Then
+/// the daemon sets the first mode, and the first run that asks the policy
+/// is the run of the op. A run that the engine marks as unattended is a
+/// tick, so it never takes that place.
 #[derive(Debug, Default)]
 pub struct Attended {
     runs: Mutex<VecDeque<String>>,
@@ -85,7 +89,8 @@ impl Attended {
         drop(runs);
     }
 
-    /// Takes the next run that asks as the run of the op, while `on` is set.
+    /// Takes the next attended run that asks as the run of the op, while
+    /// `on` is set.
     pub fn first(&self, on: bool) {
         self.first.store(on, Ordering::SeqCst);
     }
@@ -106,10 +111,16 @@ impl Attended {
             .any(|id| starts(id, run_id))
     }
 
-    /// Whether `run_id`, or the run that started it, is the run of an op of
-    /// a person. In the first mode, it names the run first.
+    /// Whether the run of `info`, or the run that started it, is the run of
+    /// an op of a person. In the first mode, it names the run first. A run
+    /// that the engine marks as unattended is a tick, also when it took the
+    /// run that the daemon named.
     #[must_use]
-    pub fn holds(&self, run_id: &str) -> bool {
+    pub fn holds(&self, info: &RunInfo) -> bool {
+        if info.unattended {
+            return false;
+        }
+        let run_id = info.run_id.as_str();
         if self.first.swap(false, Ordering::SeqCst) {
             self.name(run_id);
         }
@@ -125,9 +136,10 @@ impl Attended {
 /// the send.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attendance {
-    /// No run to name: the tick rule is off, or a tick may come first.
+    /// No run to name: the tick rule is off.
     None,
-    /// No run yet. The first run that asks is the run of the op.
+    /// No run yet, or a tick may come first. The first attended run that
+    /// asks is the run of the op.
     First,
     /// The op takes this run.
     Run(String),
@@ -454,7 +466,7 @@ impl ToolPolicy for TickRuns {
             let Some(known) = tool else {
                 return self.inner.decide(call, tool, info).await;
             };
-            if self.attended.holds(info.run_id.as_str()) {
+            if self.attended.holds(info) {
                 return self.inner.decide(call, tool, info).await;
             }
             let refuse = |reason: String| ToolDecision::Deny { reason };
@@ -543,12 +555,25 @@ mod tests {
     }
 
     async fn decide(policy: &TickRuns, tool: &Arc<dyn Tool>, run: &str) -> ToolDecision {
+        decide_as(policy, tool, info(run)).await
+    }
+
+    /// [`decide`] on a run that the engine marks as unattended.
+    async fn decide_tick(policy: &TickRuns, tool: &Arc<dyn Tool>, run: &str) -> ToolDecision {
+        let info = RunInfo {
+            unattended: true,
+            ..info(run)
+        };
+        decide_as(policy, tool, info).await
+    }
+
+    async fn decide_as(policy: &TickRuns, tool: &Arc<dyn Tool>, info: RunInfo) -> ToolDecision {
         let call = ToolCall {
             id: format!("c-{}", tool.name()),
             name: tool.name().to_owned(),
             arguments: json!({}),
         };
-        policy.decide(&call, Some(tool.as_ref()), &info(run)).await
+        policy.decide(&call, Some(tool.as_ref()), &info).await
     }
 
     /// The tick rule with the grants that the tests of a tick that writes
@@ -657,6 +682,28 @@ mod tests {
             "the mode ends"
         );
         assert_eq!(decide(&policy, &send, "r:s0").await, ToolDecision::Allow);
+    }
+
+    /// A tick that falls due just before an op runs first. It must not take
+    /// the place of the op (issue #370).
+    #[tokio::test]
+    async fn the_first_mode_never_names_a_tick() {
+        let attended = Arc::new(Attended::default());
+        let policy = tick_runs(Arc::new(AllowAll), Arc::clone(&attended), None);
+        let send = tool("api_send", ToolEffect::External, false);
+        attended.first(true);
+        assert!(denied(&decide_tick(&policy, &send, "r:s4").await));
+        assert_eq!(decide(&policy, &send, "r:s5").await, ToolDecision::Allow);
+        assert!(denied(&decide_tick(&policy, &send, "r:s6").await));
+    }
+
+    #[tokio::test]
+    async fn a_tick_that_takes_a_named_run_gets_the_tick_rules() {
+        let attended = Arc::new(Attended::default());
+        let policy = tick_runs(Arc::new(AllowAll), Arc::clone(&attended), None);
+        let send = tool("api_send", ToolEffect::External, false);
+        attended.name("r:s4");
+        assert!(denied(&decide_tick(&policy, &send, "r:s4").await));
     }
 
     #[tokio::test]
@@ -1103,7 +1150,7 @@ mod tests {
         for n in 0..=MAX_ATTENDED_RUNS {
             attended.name(&format!("r:s{n}"));
         }
-        assert!(!attended.holds("r:s0"));
-        assert!(attended.holds(&format!("r:s{MAX_ATTENDED_RUNS}")));
+        assert!(!attended.holds(&info("r:s0")));
+        assert!(attended.holds(&info(&format!("r:s{MAX_ATTENDED_RUNS}"))));
     }
 }

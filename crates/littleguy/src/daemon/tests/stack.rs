@@ -64,6 +64,7 @@ fn wrappers() -> Vec<&'static str> {
         ("Lens", cfg!(feature = "catalog")),
         ("Dropping", cfg!(feature = "skills")),
         ("Steady", cfg!(feature = "steady-window")),
+        ("Capped", true),
         ("Masked", cfg!(feature = "masking")),
         ("Recapped", cfg!(feature = "compaction")),
         ("SkillLens", cfg!(feature = "skill-catalog")),

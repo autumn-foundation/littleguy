@@ -49,7 +49,8 @@ ignores `$USER`.
 - A config with no owner gets its identity, `assistant/<owner>`, from the
   environment. A start with a different `$USER` gives a different owner,
   and the memory of the old owner stays under the old name. The start log
-  shows the owner, so this change is easy to see.
+  shows the owner, and `lg history` names the owner that it reads, so this
+  change is easy to see (issue #424).
 - The default owner crosses the API as a string, not as an `OwnerName`.
   lg checks it only when the config names no owner, so a bad `$USER`
   cannot stop a config that names its owner.

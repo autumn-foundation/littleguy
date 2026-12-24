@@ -24,11 +24,14 @@ pub mod gate;
 pub mod git;
 pub mod issues;
 pub mod no_change;
+pub mod secret_scan;
 #[cfg(feature = "project-sprite")]
 pub mod sprite;
 #[cfg(feature = "project-sprite")]
 pub mod zerg;
 
+use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -42,6 +45,7 @@ use littleguy_tools::api::{ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
 use self::git::Git;
+use self::secret_scan::SecretScan;
 use crate::patches::edit::{self, Edit};
 
 /// The most characters of a diff that a tool returns.
@@ -366,10 +370,7 @@ impl Projects {
 
     /// Whether `bytes` hold the value of a house key.
     fn bytes_hold_secret(&self, bytes: &[u8]) -> bool {
-        self.secrets.iter().any(|secret| {
-            let secret = secret.as_bytes();
-            !secret.is_empty() && bytes.windows(secret.len()).any(|part| part == secret)
-        })
+        secret_scan::holds(&self.secrets, bytes)
     }
 }
 
@@ -421,8 +422,9 @@ async fn tree_changes(git: &Git, fork: &str, tree: &str) -> Result<Vec<Change>, 
 }
 
 /// Whether `changes`, or `message`, hold the value of a house key, in a
-/// file name or in a file. The scan reads each blob whole, by its id, so
-/// no cut, no redaction and no odd file name hides a key.
+/// file name or in a file. The scan reads every byte of each blob, by its
+/// id, so no cut, no redaction and no odd file name hides a key. It reads
+/// a blob in parts, so a large file does not fill the memory.
 async fn tree_holds_secret(
     projects: &Projects,
     git: &Git,
@@ -440,15 +442,96 @@ async fn tree_holds_secret(
         return Ok(true);
     }
     for blob in changes.iter().filter_map(|change| change.blob.as_deref()) {
-        let bytes = git
-            .bytes(&["cat-file", "blob", blob])
-            .await
-            .map_err(refuse)?;
-        if projects.bytes_hold_secret(&bytes) {
+        if object_holds_secret(projects, git, "blob", blob).await? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// Whether the git object `id` of the type `kind` holds the value of a
+/// house key. It reads the object in parts, and stops at the first key.
+async fn object_holds_secret(
+    projects: &Projects,
+    git: &Git,
+    kind: &str,
+    id: &str,
+) -> Result<bool, AgentError> {
+    let mut scan = SecretScan::new(&projects.secrets);
+    let mut found = false;
+    git.parts(&["cat-file", kind, id], &mut |part| {
+        found = scan.feed(part);
+        if found {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .await
+    .map_err(refuse)?;
+    Ok(found)
+}
+
+/// The empty tree of git. A commit with no parent changes it.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// The first commit past `fork`, up to `head`, that holds the value of a
+/// house key in its message, in a file name or in a file. `checked` are
+/// the changes that [`tree_holds_secret`] already passed.
+///
+/// A push sends each of these commits, so a key that a later commit
+/// removes still reaches the remote (issue #453). The scan also reads the
+/// commits that a tracking ref holds. Such a ref can outlive its branch,
+/// and then the push would publish the key again.
+async fn commit_with_secret(
+    projects: &Projects,
+    git: &Git,
+    fork: &str,
+    head: &str,
+    checked: &[Change],
+) -> Result<Option<String>, AgentError> {
+    let range = format!("{fork}..{head}");
+    let commits = git
+        .bytes(&["rev-list", "--reverse", "--topo-order", "--parents", &range])
+        .await
+        .map_err(refuse)?;
+    let commits = String::from_utf8_lossy(&commits);
+    let mut read: HashSet<String> = checked.iter().filter_map(|c| c.blob.clone()).collect();
+    for line in commits.lines() {
+        let mut ids = line.split(' ');
+        let Some(commit) = ids.next() else { continue };
+        // The raw commit holds the message and the names of the people.
+        if object_holds_secret(projects, git, "commit", commit).await? {
+            return Ok(Some(commit.to_owned()));
+        }
+        let mut changes = tree_changes(git, ids.next().unwrap_or(EMPTY_TREE), commit).await?;
+        // A file that a merge takes from one parent is not new. That
+        // parent is in this range too, or the remote has it.
+        for parent in ids {
+            let other: HashSet<Vec<u8>> = tree_changes(git, parent, commit)
+                .await?
+                .into_iter()
+                .map(|change| change.path)
+                .collect();
+            changes.retain(|change| other.contains(&change.path));
+        }
+        // A submodule entry names a commit of another repository, so it
+        // has no blob here. Its name still counts.
+        for change in &mut changes {
+            if change.submodule
+                || change
+                    .blob
+                    .as_ref()
+                    .is_some_and(|b| !read.insert(b.clone()))
+            {
+                change.blob = None;
+            }
+        }
+        if tree_holds_secret(projects, git, &changes, "").await? {
+            return Ok(Some(commit.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// The description `text` of a project tool. With a project Sprite, it
@@ -816,7 +899,7 @@ fn project_read(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     )));
                 }
                 let path = input["path"].as_str().unwrap_or_default().trim_matches('/');
-                let offset = input["offset"].as_u64().unwrap_or(0);
+                let offset = littleguy_core::tool_args::whole_u64(&input["offset"]).unwrap_or(0);
                 #[cfg(feature = "project-sprite")]
                 if projects.on_sprite(project, None)? {
                     return sprite::read(&projects, project, path, offset).await;
@@ -1257,8 +1340,9 @@ struct Checked {
 }
 
 /// Writes the index as a tree and checks it against the fork point with
-/// `base_ref`: the earlier commits and the new changes together. It
-/// returns the checked tree, or why the tree may not be pushed.
+/// `base_ref`: the earlier commits and the new changes together. Then it
+/// checks each earlier commit for a house key, since the push sends them
+/// too. It returns the checked tree, or why the tree may not be pushed.
 async fn check_tree(
     projects: &Projects,
     git: &Git,
@@ -1296,7 +1380,8 @@ async fn check_tree(
             "run_code"
         };
         return Err(refuse(format!(
-            "the branch would change `{}`. A branch never changes .github/ or .git. Restore it \
+            "the branch would change `{}`. A branch never changes .github/ or .git, or a \
+             name that Windows reads as one of them. Restore it \
              with {tool}, or sync with `discard`",
             shown_name(projects, &bad.path)
         )));
@@ -1312,6 +1397,13 @@ async fn check_tree(
         return Err(refuse(
             "the branch holds the value of a house key. Take it out before you push",
         ));
+    }
+    if let Some(commit) = commit_with_secret(projects, git, &fork, &head, &changes).await? {
+        return Err(refuse(format!(
+            "the earlier commit {commit} holds the value of a house key, and a push sends each \
+             commit, so a later commit cannot take it out. Call project_sync with `discard` and \
+             no `topic` to start again from {base}, then make the changes again without the key"
+        )));
     }
     Ok(Checked {
         head,

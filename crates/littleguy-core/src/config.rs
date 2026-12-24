@@ -201,8 +201,9 @@
 //! `mask_tool_results_over` hides the tool results of earlier messages from
 //! each model call (ADR `old-tool-results-are-masked`). A result of more
 //! than that many characters becomes a short placeholder once the model
-//! answered the message that called it. The default is 1000. Set it to 0 to
-//! send each result in full.
+//! answered the message that called it. A string of that size in the
+//! arguments of the call does too. The default is 1000. Set it to 0 to send
+//! each result and argument in full.
 //!
 //! `steady_window` keeps the head of the window still for several messages
 //! (ADR `the-window-moves-in-halves`). The engine drops the oldest messages
@@ -241,7 +242,8 @@
 //! The `[skills]` section names the folder of the `SKILL.md` files, as
 //! Claude Code and Codex keep them. By default it is `skills/` next to the
 //! config file. The skills reach the assistant through the refine overlay,
-//! so they need a `[refine]` section.
+//! so they need a `[refine]` section. The task skills of
+//! `mode = "metaskill"` go into the turn, so they need none.
 //!
 //! `[skills] catalog` keeps only the core skills in the skill listing of
 //! the system prompt. The model finds each other skill with
@@ -353,7 +355,9 @@ pub use projects::{
     ProjectsConfig, is_project_name,
 };
 pub use reversibility::{ReversibilityConfig, ReversibilityMode};
-pub use run_env::{EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal};
+pub use run_env::{
+    EXECUTOR_ENV, RunEnv, Toolchain, env_name_refusal, is_rust_channel, rust_channel,
+};
 pub use san_mateo::{
     DEFAULT_SAN_MATEO_BIND, RemoteSanMateo, RemoteToken, SanMateoConfig, SanMateoError,
     toml_as_json,
@@ -634,9 +638,6 @@ pub enum ConfigError {
     /// The disk section is not valid.
     #[error("the disk section is not valid: {0}")]
     Disk(String),
-    /// The reversibility section is not valid.
-    #[error("the reversibility section is not valid: {0}")]
-    Reversibility(String),
     /// The approvals section is not valid.
     #[error("the approvals section is not valid: {0}")]
     Approvals(String),
@@ -1676,7 +1677,8 @@ pub struct MemoryConfig {
     pub outside: Option<OutsidePolicy>,
     /// The similarity floor of a candidate that a new fact may make false,
     /// in thousandths (ADR `a-fact-ends-what-it-makes-false`). `None` takes
-    /// 550. A build without the `fact-conflicts` feature refuses a set
+    /// 550, which is for a model embedder. The hashing embedder scores a
+    /// changed fact lower, so it needs a lower floor. A build without the `fact-conflicts` feature refuses a set
     /// value.
     pub conflict_floor: Option<u16>,
     /// The most facts of the backlog that one pass checks. `None` takes 20.
@@ -1837,7 +1839,9 @@ struct RawMemory {
     outside: Option<OutsidePolicy>,
     /// The similarity floor, from 0 to 1, of an older entry that a new
     /// fact may make false (ADR `a-fact-ends-what-it-makes-false`). The
-    /// check asks a model only about an entry over it. When unset, 0.55.
+    /// check asks a model only about an entry over it. When unset, 0.55,
+    /// which is for a model embedder. The local hashing embedder scores a
+    /// changed fact lower, often from 0.4 to 0.5: try 0.35 with it.
     #[schemars(range(min = 0.0, max = 1.0))]
     conflict_floor: Option<f64>,
     /// The most new facts that the check after one consolidation pass
@@ -4026,9 +4030,9 @@ struct Raw {
     /// agent that lives in another time, such as a character of a story.
     clock: Option<bool>,
     /// Hide a tool result of more than this many characters once the model
-    /// answered the message that called it (ADR
-    /// `old-tool-results-are-masked`). When unset, it is 1000. 0 sends each
-    /// result in full.
+    /// answered the message that called it, and each string of that size in
+    /// the arguments of the call (ADR `old-tool-results-are-masked`). When
+    /// unset, it is 1000. 0 sends each result and argument in full.
     mask_tool_results_over: Option<u32>,
     /// Keep the head of the window still, and move it by about half the
     /// window at a time, so the provider cache of the conversation holds
@@ -4568,8 +4572,8 @@ pub struct Config {
     /// default, which is on. A build without the `clock` feature refuses
     /// `Some(true)`.
     pub clock: Option<bool>,
-    /// The size in characters over which a tool result of an earlier
-    /// message is masked (ADR `old-tool-results-are-masked`). `None` is
+    /// The size in characters over which a tool result or an argument of an
+    /// earlier message is masked (ADR `old-tool-results-are-masked`). `None` is
     /// [`DEFAULT_MASK_OVER`]. `Some(0)` masks nothing. A build without the
     /// `masking` feature refuses any other value.
     pub mask_tool_results_over: Option<u32>,
@@ -4626,8 +4630,9 @@ pub struct Config {
     /// What the owner grants to the runs that no person watches (ADR
     /// `one-permission-model`).
     pub permissions: crate::permissions::PermissionsConfig,
-    /// A note for each retired key that the file still sets. The daemon
-    /// logs each one at start.
+    /// A note for each retired key that the file still sets.
+    /// [`Config::retired_notes`] gives them with the note of `[model]
+    /// window`.
     pub retired: Vec<String>,
     /// The `run_code` tool, when the config has the section.
     pub sandbox: Option<SandboxConfig>,
@@ -4782,6 +4787,21 @@ impl Config {
         self.projects
             .as_ref()
             .is_some_and(|section| section.projects.iter().any(|p| p.unattended))
+    }
+
+    /// A note for each retired key that the file still sets, with what to
+    /// write instead. An old key still loads, so the agent starts (ADR
+    /// `one-permission-model`). The daemon logs each note at start and at
+    /// each reload, and `lg reload` prints it.
+    #[must_use]
+    pub fn retired_notes(&self) -> Vec<String> {
+        let window = self.model.window.map(|window| {
+            format!(
+                "[model] window = {window} is retired and lg ignores it. The window comes \
+                 from the model. Remove the key"
+            )
+        });
+        self.retired.iter().cloned().chain(window).collect()
     }
 
     /// Whether the tick rule decides the runs that no person watches. Then
@@ -4966,10 +4986,7 @@ impl Config {
             scripts: scripts_section,
             jobs: jobs_section,
             disk: raw.disk.map(disk::disk).transpose()?,
-            reversibility: raw
-                .reversibility
-                .map(reversibility::reversibility)
-                .transpose()?,
+            reversibility: raw.reversibility.map(reversibility::reversibility),
             approvals: approvals(&raw.approvals)?,
             flow: FlowConfig {
                 rule_of_two: raw.flow.rule_of_two.unwrap_or(true),

@@ -354,13 +354,14 @@ fn tally(parts: &[(u64, &str)]) -> String {
 #[cfg(test)]
 #[must_use]
 pub fn prompt(passes: &[Pass]) -> Option<String> {
-    prompt_with(passes, None)
+    prompt_with(passes, None, false)
 }
 
 /// [`prompt`], with `extra` before what to do, such as the clean-up of a
-/// full block (ADR `memory-makes-room`).
+/// full block (ADR `memory-makes-room`). It asks for a skill draft only
+/// with `skills`, when the assistant has the tool for one.
 #[must_use]
-pub fn prompt_with(passes: &[Pass], extra: Option<&str>) -> Option<String> {
+pub fn prompt_with(passes: &[Pass], extra: Option<&str>, skills: bool) -> Option<String> {
     let facts: Vec<&String> = passes.iter().flat_map(|pass| &pass.facts).collect();
     let edits: Vec<&Edit> = passes.iter().flat_map(|pass| &pass.edits).collect();
     if facts.is_empty() && edits.is_empty() {
@@ -404,7 +405,7 @@ pub fn prompt_with(passes: &[Pass], extra: Option<&str>) -> Option<String> {
         text.push_str(extra);
         text.push('\n');
     }
-    text.push_str(crate::wake::REFLECT_PROMPT);
+    text.push_str(crate::wake::reflect_prompt(skills));
     Some(text)
 }
 
@@ -578,10 +579,21 @@ mod tests {
         assert!(note < text.find(crate::wake::REFLECT_PROMPT).unwrap());
     }
 
+    #[cfg(feature = "skills")]
+    #[test]
+    fn the_prompt_asks_for_a_skill_only_when_the_skills_are_on() {
+        let done = pass("pass-a", &["r:s0"], &["mark likes tea"], "completed");
+        let passes = [done];
+        let on = prompt_with(&passes, None, true).unwrap();
+        assert!(on.contains("propose_skill"), "{on}");
+        let off = prompt_with(&passes, None, false).unwrap();
+        assert!(!off.contains("propose_skill"), "{off}");
+    }
+
     #[test]
     fn an_extra_section_comes_before_what_to_do() {
         let done = pass("pass-a", &["r:s0"], &["mark likes tea"], "completed");
-        let text = prompt_with(&[done], Some("Make room.")).unwrap();
+        let text = prompt_with(&[done], Some("Make room."), false).unwrap();
         let extra = text.find("Make room.\n").expect("the extra section");
         assert!(extra > text.find(MEMORY_NOTE).unwrap());
         assert!(text.ends_with(crate::wake::REFLECT_PROMPT));

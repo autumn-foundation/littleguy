@@ -30,6 +30,14 @@ directory, and the two would drift apart.
   quotes the open error and says the memory is off, so the zerg Memory
   tab and `lg memory` show it.
 
+- **The pages say it.** The chat, the workspace, the history and the
+  manage page show an alert with the cause while the memory is down
+  (issue #493). `lg recall` answers the cause too, not "off".
+- **The error names its step.** The plugin gives each storage failure one
+  fixed text, so no value leaks. So the open and the move from
+  `memory.db` name the step they stopped at, with the place of the row and
+  the row counts, and no value.
+
 ## Consequences
 
 - An agent with a broken memory still chats, and its owner sees the

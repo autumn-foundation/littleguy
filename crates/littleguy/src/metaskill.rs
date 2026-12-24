@@ -64,7 +64,7 @@ pub fn path(dir: &Path) -> PathBuf {
 pub fn load(dir: &Path) -> Result<Metaskill> {
     let file = path(dir);
     let text = match std::fs::read_to_string(&file) {
-        Ok(text) => text,
+        Ok(text) => littleguy_core::metaskill::without_mark(&text).to_owned(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Metaskill {
                 text: STARTING.to_owned(),
@@ -127,10 +127,14 @@ pub fn write(dir: &Path, text: &str) -> Result<Vec<String>> {
     Ok(Vec::new())
 }
 
-/// The text with Unix line ends and one final line end, as a form sends
-/// it with Windows line ends.
+/// The text with Unix line ends, one final line end and no byte order
+/// mark. A form sends Windows line ends, and some Windows editors put the
+/// mark first.
 fn normal(text: &str) -> String {
-    let mut text = text.replace("\r\n", "\n").trim_end().to_owned();
+    let mut text = littleguy_core::metaskill::without_mark(text)
+        .replace("\r\n", "\n")
+        .trim_end()
+        .to_owned();
     text.push('\n');
     text
 }

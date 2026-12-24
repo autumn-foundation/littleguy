@@ -74,6 +74,12 @@ pub struct DaemonArgs {
     /// measures the tick. The summary prints the cost of one tick.
     #[arg(long, default_value_t = 0)]
     pub idle: u64,
+    /// Profile a restart. A daemon with no valgrind takes the messages and
+    /// stops. Then the tool runs the next start of that daemon, until its
+    /// socket opens. The summary prints the cost of the start and of the
+    /// fills of the vector index of the memory.
+    #[arg(long)]
+    pub restart: bool,
     /// How many seconds the daemon may take to open its socket. Valgrind
     /// runs code ten to fifty times slower.
     #[arg(long, default_value_t = 300)]
@@ -329,48 +335,139 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     let socket = home.join("lg.sock");
     let log = out.join(format!("daemon.{}.stderr", args.tool.name()));
 
-    let mut serve = Process::new("valgrind");
-    serve
-        .args(valgrind_args(args.tool, &out))
-        .arg(&lg)
+    let start = Instant::now();
+    let limit = Duration::from_secs(args.start_secs);
+    if args.restart {
+        // The messages of a restart run natively: only the next start is
+        // under the tool.
+        let mut serve = serve_command(Process::new(&lg), &home, &socket, &log)?;
+        let mut filler = Daemon::spawn(&mut serve)?;
+        wait_for(&socket, &mut filler, limit)?;
+        send(&lg, &home, &socket, args.messages, topic_message)?;
+        filler.stop()?;
+        // A stopped daemon may leave its socket, and the wait below reads it.
+        if socket.exists() {
+            std::fs::remove_file(&socket).context("removing the last socket")?;
+        }
+    }
+    let mut valgrind = Process::new("valgrind");
+    valgrind.args(valgrind_args(args.tool, &out)).arg(&lg);
+    let mut serve = serve_command(valgrind, &home, &socket, &log)?;
+    println!("$ {serve:?}");
+    let mut daemon = Daemon {
+        child: serve.spawn().context("starting valgrind")?,
+    };
+    wait_for(&socket, &mut daemon, limit)?;
+    println!("socket open after {:.1}s", start.elapsed().as_secs_f64());
+    if !args.restart {
+        send(&lg, &home, &socket, args.messages, trip_message)?;
+    }
+    println!(
+        "{} messages after {:.1}s",
+        args.messages,
+        start.elapsed().as_secs_f64()
+    );
+    if args.idle > 0 {
+        std::thread::sleep(Duration::from_secs(args.idle));
+        println!("idle for {}s", args.idle);
+    }
+    daemon.stop()?;
+    summarize(&out, args.tool, args.restart)
+}
+
+/// `lg serve` with the offline model on the files of `home`, as arguments
+/// of `runner`: `lg` itself, or valgrind with `lg` as its last argument.
+fn serve_command(mut runner: Process, home: &Path, socket: &Path, log: &Path) -> Result<Process> {
+    runner
         .arg("--socket")
-        .arg(&socket)
+        .arg(socket)
         .arg("serve")
         .args(["--model", "offline"])
         .arg("--config")
-        .arg(&config)
+        .arg(home.join("lg.toml"))
         .arg("--db")
         .arg(home.join("lg.db"))
         // A clean environment: an `LG_*` variable of the shell, such as
         // `LG_MODEL` or `LG_REASONING`, would change the workload.
         .env_clear()
         .envs(path_env())
-        .env("HOME", &home)
+        .env("HOME", home)
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("RUST_LOG", "warn")
         .stdin(Stdio::null())
-        .stdout(File::create(&log)?)
-        .stderr(File::create(&log)?.try_clone()?);
-    println!("$ {serve:?}");
-    let mut daemon = Daemon {
-        child: serve.spawn().context("starting valgrind")?,
-    };
-    let started = Instant::now();
-    wait_for(&socket, &mut daemon, Duration::from_secs(args.start_secs))?;
-    println!("socket open after {:.1}s", started.elapsed().as_secs_f64());
+        .stdout(File::create(log)?)
+        .stderr(File::create(log)?.try_clone()?);
+    Ok(runner)
+}
 
-    for n in 0..args.messages {
-        let text = format!("Message {n}: remember that the Lisbon trip is in May.");
+/// The text of message `n` of a run. The texts differ in one number, so two
+/// runs compare the cost of one message.
+fn trip_message(n: u32) -> String {
+    format!("Message {n}: remember that the Lisbon trip is in May.")
+}
+
+/// The text of message `n` before a restart. The vector index of the memory
+/// compares the texts, so they spread over people, verbs and places, as
+/// the messages of an owner do.
+fn topic_message(n: u32) -> String {
+    const PEOPLE: [&str; 7] = [
+        "Ana",
+        "Ben",
+        "the dentist",
+        "Chloe",
+        "my landlord",
+        "Dev",
+        "Eli",
+    ];
+    const DOES: [&str; 5] = [
+        "moved to",
+        "called about",
+        "works near",
+        "wants to visit",
+        "sold",
+    ];
+    const THINGS: [&str; 11] = [
+        "the flat in Alfama",
+        "a green bicycle",
+        "the May trip",
+        "the tax form",
+        "a tea shop",
+        "the old piano",
+        "Porto",
+        "the river walk",
+        "the school run",
+        "a blue car",
+        "the garden",
+    ];
+    let pick = |words: &[&'static str]| words[n as usize % words.len()];
+    format!(
+        "Note {n}: {} {} {}.",
+        pick(&PEOPLE),
+        pick(&DOES),
+        pick(&THINGS)
+    )
+}
+
+/// Sends `messages` messages through `lg chat`, each with the text of
+/// `text`.
+fn send(
+    lg: &Path,
+    home: &Path,
+    socket: &Path,
+    messages: u32,
+    text: fn(u32) -> String,
+) -> Result<()> {
+    for n in 0..messages {
         // A clean environment here too: `LG_SOCKET` would send the
         // message to another socket.
-        let sent = Process::new(&lg)
+        let sent = Process::new(lg)
             .arg("--socket")
-            .arg(&socket)
-            .args(["chat", &text, "--message-id", &format!("profile-{n}")])
+            .arg(socket)
+            .args(["chat", &text(n), "--message-id", &format!("profile-{n}")])
             .env_clear()
             .envs(path_env())
-            .env("HOME", &home)
+            .env("HOME", home)
             .output()
             .with_context(|| format!("message {n}"))?;
         if !sent.status.success() {
@@ -380,17 +477,7 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
             );
         }
     }
-    println!(
-        "{} messages after {:.1}s",
-        args.messages,
-        started.elapsed().as_secs_f64()
-    );
-    if args.idle > 0 {
-        std::thread::sleep(Duration::from_secs(args.idle));
-        println!("idle for {}s", args.idle);
-    }
-    daemon.stop()?;
-    summarize(&out, args.tool)
+    Ok(())
 }
 
 /// The function of the daemon tick in a callgrind summary.
@@ -448,6 +535,32 @@ const FLUSHER: (&str, &str) = (
     "<aletheiadb::storage::wal::concurrent_system::ConcurrentWalSystem>::flush_loop ",
     "<aletheiadb::storage::wal::concurrent_system::BackgroundFlusher>::drain_and_flush ",
 );
+
+/// The fill of the vector index of the memory: it adds the vector of each
+/// node to the index, one HNSW insert each. A start runs it.
+const INDEX_FILL: &str = "<aletheiadb::storage::current::CurrentStorage>::fill_vector_index ";
+
+/// The insert of one vector into the index.
+const INDEX_ADD: &str =
+    "<aletheiadb::index::vector::hnsw::HnswIndex as aletheiadb::index::vector::VectorIndex>::add ";
+
+/// The lines of the summary of a restart: its whole cost, then the fills
+/// of the vector index and the vectors that they added.
+pub fn restart_lines(tree: &str) -> String {
+    let total = tree
+        .lines()
+        .find(|line| line.contains("PROGRAM TOTALS"))
+        .and_then(|line| line.split_whitespace().next())
+        .map_or_else(|| String::from("?"), |count| count.replace(',', ""));
+    let fills = match per_call(tree, INDEX_FILL) {
+        Some((cost, fills)) => {
+            let vectors = per_call(tree, INDEX_ADD).map_or(0, |(_, calls)| calls);
+            format!("index fills: {fills}, {vectors} vectors added, {cost} instructions")
+        }
+        None => String::from("index fills: none"),
+    };
+    format!("restart: {total} instructions\n{fills}")
+}
 
 /// The inclusive cost and the call count of the function `name` in a
 /// `callgrind_annotate --inclusive=yes --tree=caller` summary.
@@ -523,7 +636,7 @@ fn count_of(line: &str) -> Option<u64> {
 
 /// Prints where the profile is, and for callgrind writes the top functions
 /// by inclusive cost to `daemon.callgrind.txt`.
-fn summarize(out: &Path, tool: Tool) -> Result<()> {
+fn summarize(out: &Path, tool: Tool, restart: bool) -> Result<()> {
     match tool {
         Tool::Callgrind => {
             let profile = out.join("daemon.callgrind.out");
@@ -560,6 +673,9 @@ fn summarize(out: &Path, tool: Tool) -> Result<()> {
                 }
             }
             let _ = writeln!(head, "{}", flusher_line(&tree));
+            if restart {
+                let _ = writeln!(head, "{}", restart_lines(&tree));
+            }
             if let Some((cost, ops)) = per_call(&tree, OP_FN) {
                 let _ = writeln!(head, "op: {ops} calls, {} instructions each", cost / ops);
                 for (label, name) in PER_OP {
@@ -763,6 +879,42 @@ mod tests {
 ";
         assert_eq!(per_call(tree, TICK_FN), Some((213_082_439, 26)));
         assert_eq!(per_call(tree, "nothing::here "), None);
+    }
+
+    #[test]
+    fn the_restart_lines_count_the_fills_and_the_vectors() {
+        let tree = "\
+711,669,318 (100.0%)  PROGRAM TOTALS
+
+320,899,240 (45.09%)  < /src/current.rs:<aletheiadb::db::AletheiaDB>::rebuild_vector_index (2x) [/lg]
+100,146,852 (14.07%)  < /src/vector.rs:<aletheiadb::db::AletheiaDB>::enable_temporal_vector_index_impl (1x) [/lg]
+421,046,092 (59.16%)  *  /src/current.rs:<aletheiadb::storage::current::CurrentStorage>::fill_vector_index [/lg]
+
+419,813,883 (58.99%)  < /src/current.rs:<aletheiadb::storage::current::CurrentStorage>::fill_vector_index (945x) [/lg]
+419,813,883 (58.99%)  *  /src/hnsw.rs:<aletheiadb::index::vector::hnsw::HnswIndex as aletheiadb::index::vector::VectorIndex>::add [/lg]
+";
+        assert_eq!(
+            restart_lines(tree),
+            "restart: 711669318 instructions\n\
+             index fills: 3, 945 vectors added, 421046092 instructions"
+        );
+        assert_eq!(
+            restart_lines("9 (100.0%)  PROGRAM TOTALS\n"),
+            "restart: 9 instructions\nindex fills: none"
+        );
+    }
+
+    #[test]
+    fn the_messages_before_a_restart_differ() {
+        let texts: std::collections::BTreeSet<String> = (0..385)
+            .map(|n| {
+                topic_message(n)
+                    .split_once(": ")
+                    .map(|(_, rest)| rest.to_owned())
+            })
+            .map(Option::unwrap_or_default)
+            .collect();
+        assert_eq!(texts.len(), 385, "each text of 7 x 5 x 11 comes once");
     }
 
     #[test]

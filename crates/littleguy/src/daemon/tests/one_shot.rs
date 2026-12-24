@@ -127,9 +127,9 @@ async fn a_message_too_long_for_the_engine_says_so() {
     let Response::Error { message } = response else {
         panic!("a message over the cap was sent");
     };
-    assert!(message.contains("too long"), "{message}");
-    assert!(message.contains("262144"), "{message}");
-    assert!(!message.contains("signal_payload"), "{message}");
+    assert!(message.contains("too long"), "it says what is wrong");
+    assert!(message.contains("262144"), "it names the cap");
+    assert!(!message.contains("signal_payload"), "no word of the engine");
     assert_eq!(model.calls(), 0);
     let response = daemon.handle_request(UID, request("l-2", "hello")).await;
     assert_eq!(

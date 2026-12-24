@@ -404,6 +404,14 @@ The record of a kept skill with none is derived:
   overlap compares tool names, so a mistyped name hides a duplicate. The
   tools of the engine count, such as `load_skill` and `memory`. A merge
   across agents may also name the tools of its sources.
-- A kept record stays: only an accepted draft replaces it, and an owner
-  add forgets it, so the skill is due again. The same record again
+- Each record keeps the text that it describes: the text of its accepted
+  draft, or the text that `record_skill` read. An owner can also edit the
+  file in the skills folder (ADR 0024). A record whose text the skill no
+  longer has counts as no record: the listing, the clusters and the
+  distinctness gate leave it out, and the skill is due again (issue 566).
+  littleguy writes the script sections by itself, so a new section is no
+  edit. A derived record from before the text was kept is due once more.
+- A kept record of the current text stays: only an accepted draft replaces
+  it, and an owner add forgets it, so the skill is due again. The same
+  record of the same text again
   answers as the first call did, since a restart may run the call again.

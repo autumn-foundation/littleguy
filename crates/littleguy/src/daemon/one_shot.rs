@@ -9,11 +9,13 @@
 //! until the next wake of the runtime, at most one second at a time, and
 //! drives the op again, until the op ends or a call waits for an approval.
 
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Result;
-use autumn_harvest_agent::{AgentId, AgentState, sqlite};
-use autumn_harvest_sqlite::RunState;
+use autumn_harvest::WorkflowEvent;
+use autumn_harvest_agent::{AGENT_WORKFLOW_NAME, AgentId, AgentState, AgentStop, sqlite};
+use autumn_harvest_sqlite::{ExecutionFilter, RunState, SqliteReader};
 
 use super::Daemon;
 use crate::approvals::Requester;
@@ -84,6 +86,82 @@ fn ended(before: Option<&AgentState>, state: Option<&AgentState>) -> bool {
     )
 }
 
+/// The agent state that `event` carries: a state snapshot, or the input
+/// of a checkpoint or of a start.
+pub fn state_in(event: &WorkflowEvent) -> Option<AgentState> {
+    let value = match event {
+        WorkflowEvent::SideEffectRecorded {
+            name: Some(name),
+            value,
+            ..
+        } if name == autumn_harvest::entity::ENTITY_STATE_SIDE_EFFECT => value,
+        WorkflowEvent::WorkflowContinuedAsNew { input, .. }
+        | WorkflowEvent::WorkflowStarted { input, .. } => input,
+        _ => return None,
+    };
+    let state = value.get("state").filter(|state| state.is_object())?;
+    serde_json::from_value(state.clone()).ok()
+}
+
+/// The states of the life `incarnation` of `id`, oldest first, from the
+/// runtime database `db`. They reach back to the state with `segments`
+/// runs. It reads the newest page of executions: each op ends its
+/// execution, and a drive runs few ticks.
+fn states_since(
+    db: &Path,
+    id: &AgentId,
+    incarnation: &str,
+    segments: u64,
+) -> Result<Vec<AgentState>> {
+    let reader = SqliteReader::open(db)?;
+    let filter = ExecutionFilter::new()
+        .workflow_name(AGENT_WORKFLOW_NAME)
+        .workflow_id(id.as_str());
+    let page = reader.list_executions(&filter)?;
+    let mut runs = Vec::new();
+    for exec in page
+        .executions
+        .iter()
+        .filter_map(autumn_harvest_sqlite::ExecutionSummary::execution_id)
+    {
+        let events = reader.load_history(exec)?;
+        let states: Vec<_> = events
+            .iter()
+            .filter_map(state_in)
+            .filter(|state| state.incarnation == incarnation)
+            .collect();
+        // An execution that starts before the op is the last one to read.
+        let starts_before = states
+            .first()
+            .is_some_and(|state| state.segments <= segments);
+        runs.push(states);
+        if starts_before {
+            break;
+        }
+    }
+    Ok(runs.into_iter().rev().flatten().collect())
+}
+
+/// How the message op after `before` stopped, or `None` when it failed.
+/// `states` holds the state after each op, oldest first. A wake can run
+/// before the message or after it. A heartbeat adds to `ticks`, and a
+/// follow-up adds to `chain`. A message adds to neither, and it sets
+/// `chain` to zero.
+fn stop_of_message(before: AgentState, states: Vec<AgentState>) -> Option<AgentStop> {
+    let start = before.segments;
+    let mut last = before;
+    for state in states {
+        let ran = state.segments > start && state.segments > last.segments;
+        if ran && state.ticks == last.ticks && state.chain == 0 {
+            return (state.failures <= last.failures)
+                .then_some(state.last_stop)
+                .flatten();
+        }
+        last = state;
+    }
+    None
+}
+
 impl Daemon {
     /// This daemon with each op finished before its answer, as `lg run`
     /// needs. `lg serve` leaves a retry of a model call to its ticker.
@@ -91,6 +169,37 @@ impl Daemon {
     pub const fn finishing_ops(mut self) -> Self {
         self.finish = Finish::Here;
         self
+    }
+
+    /// How the op of the last message stopped, or `None` when it failed,
+    /// waits or never ran. The `last_stop` of the state is no such answer:
+    /// a failed op leaves the stop of the op before it there.
+    #[must_use]
+    pub const fn op_stop(&self) -> Option<AgentStop> {
+        self.op_stop
+    }
+
+    /// How the message op after `before` stopped, when a tick ran in the
+    /// same drive, before the op or after it. `state` can then name the stop
+    /// of the tick, so this reads the state after the op from the history.
+    /// `None` when the op failed. `lg serve` reads no such stop, so its
+    /// daemon skips the read.
+    pub(super) fn stop_beside_ticks(
+        &self,
+        id: &AgentId,
+        before: Option<&AgentState>,
+        state: &AgentState,
+    ) -> Option<AgentStop> {
+        if self.finish == Finish::Ticker {
+            return None;
+        }
+        let before = before.cloned().unwrap_or_default();
+        let states = states_since(&self.kit.runtime, id, &state.incarnation, before.segments)
+            .inspect_err(|error| {
+                tracing::warn!(error = %format!("{error:#}"), "the stop of the op is not known");
+            })
+            .ok()?;
+        stop_of_message(before, states)
     }
 
     /// Holds every run of this daemon read-only: the daemon of an eval

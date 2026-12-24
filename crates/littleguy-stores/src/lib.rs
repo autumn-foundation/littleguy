@@ -123,7 +123,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 40;
+pub const SCHEMA_VERSION: i64 = 41;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -286,10 +286,12 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     validated_text  TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS skill_records (
-    name    TEXT PRIMARY KEY,
-    record  TEXT NOT NULL,
-    trace   TEXT NOT NULL,
-    kept_ms INTEGER NOT NULL
+    name        TEXT PRIMARY KEY,
+    record      TEXT NOT NULL,
+    trace       TEXT NOT NULL,
+    kept_ms     INTEGER NOT NULL,
+    description TEXT,
+    body        TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_vets (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1557,6 +1559,20 @@ fn prepare(conn: &Connection) -> Result<(), StoreError> {
             [],
         )?;
     }
+    if found < 41 {
+        // Version 41 (issue 566): the record of an accepted draft describes
+        // the text of that draft. A derived record names no text, so it
+        // stays without one, and its skill is due again.
+        conn.execute(
+            "UPDATE skill_records SET (description, body) = \
+             (SELECT d.description, d.body FROM skill_drafts d \
+              WHERE d.name = skill_records.name AND d.status = 'accepted' \
+              AND d.record = skill_records.record AND d.trace = skill_records.trace \
+              ORDER BY d.id DESC LIMIT 1) \
+             WHERE body IS NULL /* scan: the upgrade reads the kept records once */",
+            [],
+        )?;
+    }
     #[cfg(feature = "plans")]
     plans::repair_goals(conn, sql_profile::now_ms())?;
     // A current file takes no write, so a start does not wait for a lock.
@@ -1660,6 +1676,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 39 (ADR `the-owner-undoes-a-step`): the version before each
     // guarded write, so an undo of two writes of one note reaches both.
     ("note_priors", "before", "INTEGER"),
+    // Version 41 (issue 566): the text that a record describes. None says
+    // that a file from before this version does not know it.
+    ("skill_records", "description", "TEXT"),
+    ("skill_records", "body", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

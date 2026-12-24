@@ -575,3 +575,117 @@ async fn a_tick_under_enforce_writes_and_reads_notes_without_an_ask() {
     assert!(!model.answered("denied"), "no call was refused");
     assert!(model.answered("coffee"), "the read got the note");
 }
+
+/// A model that never ends the op of a person: each turn says some text and
+/// calls a tool. The first turn moves the clock past the next heartbeat,
+/// so the tick runs in the same drive. The tick answers at once.
+#[derive(Debug)]
+struct SlowTask(HandClock);
+
+impl AgentModel for SlowTask {
+    fn chat<'a>(
+        &'a self,
+        request: &'a autumn_harvest_agent::ChatRequest,
+    ) -> autumn_harvest_agent::BoxFuture<
+        'a,
+        Result<autumn_harvest_agent::ChatResponse, autumn_harvest_agent::AgentError>,
+    > {
+        use autumn_harvest_agent::{ChatRole, ContentPart, StopReason};
+        // The newest of the task and the tick is the op that runs.
+        let ticks = request
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.role == ChatRole::User)
+            .map(MemoryModel::text)
+            .find_map(|text| {
+                let tick = crate::wake::is_tick(&text);
+                (tick || text.contains("a big task")).then_some(tick)
+            })
+            .unwrap_or_default();
+        let (content, stop_reason) = if ticks {
+            let text = String::from("The tick is done.");
+            (vec![ContentPart::Text(text)], StopReason::EndTurn)
+        } else {
+            self.0.set("2026-11-14T13:00:01Z");
+            (
+                vec![
+                    ContentPart::Text(String::from("Half done.")),
+                    ContentPart::ToolCall {
+                        id: String::from("call-1"),
+                        name: String::from("list_files"),
+                        arguments: serde_json::json!({}),
+                    },
+                ],
+                StopReason::ToolUse,
+            )
+        };
+        Box::pin(async move {
+            Ok(autumn_harvest_agent::ChatResponse {
+                content,
+                stop_reason,
+                usage: autumn_harvest_agent::TokenUsage::new(3, 1),
+            })
+        })
+    }
+}
+
+/// `lg run` reads how its own op stopped, also when a heartbeat runs right
+/// after the op in the same drive. The state then names the stop of the
+/// heartbeat.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_keeps_its_stop_when_a_tick_shares_its_drive() {
+    use autumn_harvest_agent::AgentStop;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let mut config = tick_config(TickWrites::Workspace, "Look around.");
+    config.max_steps = Some(1);
+    let (daemon, _) = noon(dir.path(), &config, &outside).await;
+    drop(daemon);
+    let clock = HandClock::at("2026-11-14T12:00:10Z");
+    let model = Arc::new(SlowTask(clock.clone()));
+    let mut daemon = open_on(dir.path(), &config, &outside, &clock, model).finishing_ops();
+    let before = daemon.state().await.unwrap().unwrap();
+    daemon
+        .handle_request(UID, request("p-2", "a big task"))
+        .await;
+    let after = daemon.state().await.unwrap().unwrap();
+    assert_eq!(
+        after.segments,
+        before.segments + 2,
+        "the tick shared the drive"
+    );
+    assert_eq!(after.last_stop, Some(AgentStop::Completed));
+    assert_eq!(daemon.op_stop(), Some(AgentStop::StepsExhausted));
+}
+
+/// A heartbeat can come due after the daemon reads the state and before the
+/// message goes out, such as while the gate asks its model. Then the first
+/// segment after that state is the heartbeat, not the op.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_keeps_its_stop_when_a_tick_runs_before_it() {
+    use autumn_harvest_agent::AgentStop;
+    let dir = tempfile::tempdir().unwrap();
+    let outside = Outside::default();
+    let mut config = tick_config(TickWrites::Workspace, "Look around.");
+    config.max_steps = Some(1);
+    let (daemon, _) = noon(dir.path(), &config, &outside).await;
+    drop(daemon);
+    let clock = HandClock::at("2026-11-14T12:00:10Z");
+    let model = Arc::new(SlowTask(clock.clone()));
+    let mut daemon = open_on(dir.path(), &config, &outside, &clock, model).finishing_ops();
+    let before = daemon.state().await.unwrap().unwrap();
+    clock.set("2026-11-14T13:00:01Z");
+    daemon
+        .handle_request(UID, request("p-2", "a big task"))
+        .await;
+    let after = daemon.state().await.unwrap().unwrap();
+    assert_eq!(after.segments, before.segments + 2, "the tick ran first");
+    assert_eq!(after.ticks, before.ticks + 1);
+    assert_eq!(after.last_stop, Some(AgentStop::StepsExhausted));
+    let id = daemon.routing.assistant().clone();
+    assert_eq!(
+        daemon.stop_beside_ticks(&id, Some(&before), &after),
+        Some(AgentStop::StepsExhausted)
+    );
+}

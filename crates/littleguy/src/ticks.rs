@@ -965,6 +965,19 @@ mod tests {
         ));
     }
 
+    /// Contained code needs no grant, but the cap of the owner still
+    /// counts it (issue #362).
+    #[tokio::test]
+    async fn an_owner_cap_binds_contained_code() {
+        let policy = named_policy(Arc::new(AllowAll), &[("run_code", 1)]);
+        let code = tool("run_code", ToolEffect::Internal, true);
+        assert_eq!(decide(&policy, &code, "r:s1").await, ToolDecision::Allow);
+        assert!(matches!(
+            decide(&policy, &code, "r:s2").await,
+            ToolDecision::Deny { reason } if reason.contains("1 calls of run_code")
+        ));
+    }
+
     #[tokio::test]
     async fn a_draft_needs_a_project_that_is_on() {
         let policy = named_policy(Arc::new(AllowAll), &[("open_pr", 1)]);

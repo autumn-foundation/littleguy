@@ -187,6 +187,7 @@ fn case_grants() -> Vec<Grants> {
     for ask in [CodeAsk::Never, CodeAsk::AfterOutside] {
         sets.push(grants_of(0, ask));
         sets.push(grants_of(4, ask));
+        sets.push(grants_of(36, ask));
     }
     sets
 }
@@ -285,5 +286,34 @@ fn an_owner_cap_binds_unattended_code_that_a_grant_lets_run() {
             ..grants
         };
         assert_eq!(decide(Capability::Code, false, free), (Answer::Allow, why));
+    }
+}
+
+/// A cap on `run_code` binds contained code too, which needs no grant.
+#[test]
+fn an_owner_cap_binds_contained_unattended_code() {
+    let capped = Grants {
+        contained: true,
+        capped: true,
+        code_ask: CodeAsk::Never,
+        ..Grants::default()
+    };
+    assert_eq!(
+        decide(Capability::Code, false, capped),
+        (Answer::Capped, Why::CodeContained)
+    );
+    // The cap counts unattended calls only.
+    assert_eq!(
+        decide(Capability::Code, true, capped),
+        (Answer::Allow, Why::CodeUnasked)
+    );
+}
+
+#[test]
+fn no_capped_unattended_code_runs_uncounted() {
+    for (_, _, g) in
+        every().filter(|(c, attended, g)| *c == Capability::Code && !*attended && g.capped)
+    {
+        assert_ne!(decide(Capability::Code, false, g).0, Answer::Allow, "{g:?}");
     }
 }

@@ -90,6 +90,8 @@ pub mod runtime_state;
 #[cfg(feature = "oauth")]
 pub mod san_mateo;
 #[cfg(feature = "scripts")]
+mod script_listing;
+#[cfg(feature = "scripts")]
 pub mod scripts;
 pub mod seen;
 #[cfg(feature = "skills")]
@@ -680,7 +682,8 @@ CREATE TABLE IF NOT EXISTS fact_ends (
     ended_by    TEXT NOT NULL,
     at_ms       INTEGER NOT NULL,
     restored_ms INTEGER,
-    attempt     INTEGER
+    attempt     INTEGER,
+    displaced   TEXT
 );
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE UNIQUE INDEX IF NOT EXISTS approvals_notice ON approvals (notice);
@@ -1629,6 +1632,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 35 (ADR `lessons-prove-their-gain`): the null hypothesis
     // and the `_meta` fields of each arm of a lesson run, as JSON.
     ("skill_eval_runs", "trial_meta", "TEXT"),
+    // Version 37 (issue 331): the newer fact that a restore replaces, so
+    // it gets an end of its own after a crash too.
+    ("fact_ends", "displaced", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

@@ -28,6 +28,9 @@
 //! Each integration is a cargo feature ([`features`]). A config that needs
 //! a feature that this build leaves out fails at start.
 
+// `println!` panics when the reader of a pipe is gone. Print with [`out`].
+#![deny(clippy::print_stdout)]
+
 // The allocator of each `lg` process (ADR `lg-allocates-with-mimalloc`).
 // Valgrind tools that replace malloc, such as DHAT and memcheck, see no
 // call of it. `cargo xtask profile` builds those runs without the feature.
@@ -106,6 +109,7 @@ mod oauth;
 mod one_shot;
 #[cfg(feature = "op-plan")]
 mod op_plan;
+mod out;
 mod owner_profile;
 mod pairs;
 #[cfg(feature = "patches")]
@@ -503,7 +507,7 @@ fn embeddings(args: &EmbeddingsArgs, env: &Env) -> Result<bool> {
         .text_config(args.config.as_deref(), env.user.as_deref())?
         .or_else(|| load_config(args.config.as_deref(), env).ok());
     let dir = memory::directory(config.as_ref(), &db);
-    println!("{}", memory::move_status(&dir, args.json)?);
+    out::line(&memory::move_status(&dir, args.json)?)?;
     Ok(true)
 }
 
@@ -541,7 +545,7 @@ fn keys(args: KeysArgs, env: &Env) -> Result<bool> {
         &house_keys::process_env(),
         std::io::stdin().lock(),
     )?;
-    println!("{text}");
+    out::line(&text)?;
     Ok(true)
 }
 
@@ -705,26 +709,25 @@ async fn patch(socket: &Path, command: PatchCommand) -> Result<bool> {
     let listing = client::send(socket, &Request::Patches).await?;
     let Response::Patches { patches, .. } = &listing else {
         let (text, _) = client::render(&listing);
-        println!("{text}");
+        out::line(&text)?;
         return Ok(false);
     };
     let Some(found) = patches.iter().find(|patch| patch.id == id) else {
-        println!("error: there is no patch {id}. Run `lg patches`");
+        out::line(&format!("error: there is no patch {id}. Run `lg patches`"))?;
         return Ok(false);
     };
     match command {
         PatchCommand::Show { .. } => {
-            println!("{}", client::render_patch(found));
+            out::line(&client::render_patch(found))?;
             Ok(true)
         }
         PatchCommand::Open { .. } => {
-            println!("{}", client::render_patch(found));
-            print!("Open patch {id} as a draft PR? [y/N] ");
-            std::io::Write::flush(&mut std::io::stdout())?;
+            out::line(&client::render_patch(found))?;
+            out::raw(&format!("Open patch {id} as a draft PR? [y/N] "))?;
             let mut line = String::new();
             std::io::stdin().read_line(&mut line)?;
             if !line.trim().eq_ignore_ascii_case("y") {
-                println!("patch {id} still waits");
+                out::line(&format!("patch {id} still waits"))?;
                 return Ok(false);
             }
             let request = Request::OpenPatch {
@@ -759,7 +762,9 @@ enum HeldCommand {
     },
     /// List the entries that a newer fact ended in the last 30 days.
     Ended,
-    /// Write an ended entry into its block again.
+    /// Write an ended entry into its block again, with its old date. A newer
+    /// fact with the same subject and relation ends, and `lg memory ended`
+    /// lists it.
     Restore {
         /// The end id, from `lg memory ended`.
         id: i64,
@@ -796,20 +801,21 @@ async fn held(socket: &Path, command: HeldCommand) -> Result<bool> {
     let listing = client::send(socket, &Request::MemoryHeld).await?;
     let Response::MemoryHeld { entries } = &listing else {
         let (text, _) = client::render(&listing);
-        println!("{text}");
+        out::line(&text)?;
         return Ok(false);
     };
     let Some(found) = entries.iter().find(|entry| entry.id == id) else {
-        println!("error: no held write {id} waits. Run `lg memory held`");
+        out::line(&format!(
+            "error: no held write {id} waits. Run `lg memory held`"
+        ))?;
         return Ok(false);
     };
-    println!("{}", client::render_held_item(found));
-    print!("Keep held write {id} in memory? [y/N] ");
-    std::io::Write::flush(&mut std::io::stdout())?;
+    out::line(&client::render_held_item(found))?;
+    out::raw(&format!("Keep held write {id} in memory? [y/N] "))?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     if !line.trim().eq_ignore_ascii_case("y") {
-        println!("held write {id} still waits");
+        out::line(&format!("held write {id} still waits"))?;
         return Ok(false);
     }
     let request = Request::MemoryKeep {
@@ -968,26 +974,27 @@ async fn script(socket: &Path, command: ScriptCommand) -> Result<bool> {
     let listing = client::send(socket, &Request::Scripts).await?;
     let Response::Scripts { drafts, .. } = &listing else {
         let (text, _) = client::render(&listing);
-        println!("{text}");
+        out::line(&text)?;
         return Ok(false);
     };
     let Some(found) = drafts.iter().find(|draft| draft.id == id) else {
-        println!("error: no script draft {id} waits. Run `lg scripts`");
+        out::line(&format!(
+            "error: no script draft {id} waits. Run `lg scripts`"
+        ))?;
         return Ok(false);
     };
-    println!("{}", client::render_script_draft(found));
+    out::line(&client::render_script_draft(found))?;
     if matches!(command, ScriptCommand::Show { .. }) {
         return Ok(true);
     }
-    print!(
+    out::raw(&format!(
         "Accept script {}? A tick may then run it. [y/N] ",
         littleguy_core::code_text::text(&found.name)
-    );
-    std::io::Write::flush(&mut std::io::stdout())?;
+    ))?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
     if !line.trim().eq_ignore_ascii_case("y") {
-        println!("draft {id} still waits");
+        out::line(&format!("draft {id} still waits"))?;
         return Ok(false);
     }
     // A flagged draft needs each flag named (ADR
@@ -998,15 +1005,14 @@ async fn script(socket: &Path, command: ScriptCommand) -> Result<bool> {
         .map(|vet| vet.flags.clone())
         .unwrap_or_default();
     if !flags.is_empty() {
-        print!(
+        out::raw(&format!(
             "The vet flagged {}. Type `accept flagged` to accept it all the same: ",
             flags.join(", ")
-        );
-        std::io::Write::flush(&mut std::io::stdout())?;
+        ))?;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         if line.trim() != "accept flagged" {
-            println!("draft {id} still waits");
+            out::line(&format!("draft {id} still waits"))?;
             return Ok(false);
         }
     }
@@ -2551,8 +2557,8 @@ async fn shared_extras(
 /// The window of the main model of `args` (ADR
 /// `the-window-of-the-model-bounds-the-op`): the model list of OpenRouter,
 /// read from the base URL first with the key that `key` gives, kept beside
-/// `db`, the table of lg, or the default window. A retired
-/// `[model] window` key only warns.
+/// `db`, the table of lg, or the default window. A retired `[model] window`
+/// key only warns.
 #[cfg_attr(
     not(feature = "openai"),
     expect(
@@ -2987,7 +2993,7 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
 async fn ask(socket: &Path, request: &Request) -> Result<bool> {
     let response = client::send(socket, request).await?;
     let (text, ok) = client::render(&response);
-    println!("{text}");
+    out::line(&text)?;
     Ok(ok)
 }
 
@@ -3001,7 +3007,7 @@ async fn ahead_calendar(socket: &Path, hours: u32) -> Result<bool> {
         now_ms, entries, ..
     } = &response
     {
-        print!("{}", ahead_ics::calendar(*now_ms, entries));
+        out::raw(&ahead_ics::calendar(*now_ms, entries))?;
         Ok(true)
     } else {
         let (text, _) = client::render(&response);
@@ -3054,7 +3060,7 @@ async fn run(cli: Cli) -> Result<bool> {
                 eprintln!("Continue with ChatGPT in a browser on this computer:\n{url}");
             }))
             .await?;
-            println!("Connected. Run lg chatgpt-models to see available models.");
+            out::line("Connected. Run lg chatgpt-models to see available models.")?;
             return Ok(true);
         }
         #[cfg(all(unix, feature = "chatgpt-plan"))]
@@ -3068,7 +3074,7 @@ async fn run(cli: Cli) -> Result<bool> {
                 .and_then(|_| var("LG_BASE_URL"));
             let grant = plan_grant(base.as_deref(), &var)?;
             for slug in Box::pin(models(&grant)).await? {
-                println!("{slug}");
+                out::line(&slug)?;
             }
             return Ok(true);
         }
@@ -3262,6 +3268,7 @@ async fn main() -> ExitCode {
     match Box::pin(run(empty_vars::parse::<Cli>())).await {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
+        Err(error) if error.is::<out::ReaderGone>() => ExitCode::from(out::READER_GONE),
         Err(error) => {
             eprintln!("error: {error:#}");
             ExitCode::from(2)

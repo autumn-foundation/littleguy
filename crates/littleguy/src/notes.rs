@@ -2,10 +2,10 @@
 //!
 //! A note is text under a name in `memory.db`, beside the ideas and goals.
 //! A tick is refused `write_file` and `delete_file`, unless the owner sets
-//! `[tools] tick_writes = "workspace"`. Then a note in the workspace cannot
-//! be fixed unattended. These notes can: `note` writes and deletes, is
-//! `Internal`, as `plan` is, and persists on a tick. `read_note` reads one
-//! note, or lists them. A note can hold what a page said, so it carries the
+//! `[permissions] unattended = ["workspace"]`. Then a note in the
+//! workspace cannot be fixed unattended. These notes can: `note` writes
+//! and deletes, is `Internal`, as `plan` is, and persists on a tick.
+//! `read_note` reads one note, or lists them. A note can hold what a page said, so it carries the
 //! `untrusted_input` label, as `list_plans` does. Reads and changes stay
 //! in two tools, so a run that may only read keeps `read_note` (ADR
 //! `one-tool-per-family`).

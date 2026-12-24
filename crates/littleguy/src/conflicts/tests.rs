@@ -417,8 +417,11 @@ async fn a_restore_after_a_crash_writes_the_entry_once() {
             .restored_ms
             .is_some()
     );
-    let gym = conflict::without_date(GYM);
-    assert_eq!(kit.entries().await, vec![TEA.to_owned(), gym]);
+    assert_eq!(
+        kit.entries().await,
+        vec![TEA.to_owned(), GYM.to_owned()],
+        "a restored entry keeps its date"
+    );
 }
 
 #[tokio::test]
@@ -491,4 +494,57 @@ async fn a_restore_that_broke_before_the_commit_keeps_its_state_and_applies_late
         kit.entries().await,
         vec![TEA.to_owned(), String::from("gym")]
     );
+}
+
+/// A later move, with the key of `ROME`.
+const OSLO: &str = "mark | lives in | Oslo (2026-12-12) [episodes: 1:s3]";
+const MOVED: &str = "mark | moved | away from Rome (2026-12-11) [episodes: 1:s2]";
+
+/// The block holds one fact for each key. So a restore ends the newer fact
+/// of the key, and the owner can take that back (issue 331).
+#[tokio::test]
+async fn a_restore_ends_the_newer_fact_of_its_key_and_that_end_restores_too() {
+    let kit = Kit::with(&[TEA, OSLO]).await;
+    let rome = kit
+        .record
+        .record_end(SCOPE, "memory", ROME, MOVED, 1)
+        .unwrap();
+    restore(&kit.record, kit.store.as_ref(), rome)
+        .await
+        .unwrap();
+    assert_eq!(kit.entries().await, vec![TEA.to_owned(), ROME.to_owned()]);
+    let ends = kit.record.ends_since(2).unwrap();
+    assert_eq!(ends.len(), 1, "the owner sees the end of the newer fact");
+    assert_eq!(
+        (ends[0].entry.as_str(), ends[0].ended_by.as_str()),
+        (OSLO, ROME)
+    );
+    assert_eq!(ends[0].block, "memory");
+    assert_eq!(ends[0].restored_ms, None);
+
+    restore(&kit.record, kit.store.as_ref(), ends[0].id)
+        .await
+        .unwrap();
+    assert_eq!(kit.entries().await, vec![TEA.to_owned(), OSLO.to_owned()]);
+}
+
+#[tokio::test]
+async fn a_restore_after_a_crash_still_records_the_newer_fact_that_it_ended() {
+    let kit = Kit::with(&[OSLO]).await;
+    let rome = kit
+        .record
+        .record_end(SCOPE, "memory", ROME, MOVED, 1)
+        .unwrap();
+    let crashing = crate::held::crash::AfterCommit {
+        inner: Arc::clone(&kit.store) as Arc<dyn MemoryStore>,
+    };
+    restore(&kit.record, &crashing, rome).await.unwrap_err();
+    assert_eq!(kit.record.ends_since(2).unwrap(), Vec::new());
+    restore(&kit.record, kit.store.as_ref(), rome)
+        .await
+        .unwrap();
+    assert_eq!(kit.entries().await, vec![ROME.to_owned()]);
+    let ends = kit.record.ends_since(2).unwrap();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].entry, OSLO);
 }

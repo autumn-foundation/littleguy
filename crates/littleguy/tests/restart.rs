@@ -185,6 +185,30 @@ fn chat_answers_and_a_killed_daemon_resumes_without_paying_twice() -> TestResult
     kill(second)
 }
 
+/// Issue 344: `lg chat | head` closes the pipe before `lg` prints. The
+/// command ends as one that SIGPIPE stops does, with no panic text.
+#[test]
+fn a_reader_that_goes_ends_the_command_quietly() -> TestResult {
+    let paths = paths()?;
+    let daemon = serve(&paths)?;
+    for words in [&["chat", "hello"][..], &["scripts"]] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let output = Command::new(LG)
+            .arg("--socket")
+            .arg(&paths.socket)
+            .args(words)
+            .env("LG_LOG", "warn")
+            .stdout(writer)
+            .stderr(Stdio::piped())
+            .spawn()?
+            .wait_with_output()?;
+        assert_eq!(String::from_utf8(output.stderr)?, "", "{words:?}");
+        assert_eq!(output.status.code(), Some(141), "{words:?}");
+    }
+    kill(daemon)
+}
+
 /// The trimmed stdout of `lg history` with `args`.
 #[cfg(feature = "history")]
 fn history(socket: &Path, args: &[&str]) -> TestResult<String> {

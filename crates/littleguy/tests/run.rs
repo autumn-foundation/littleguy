@@ -320,6 +320,8 @@ mod on_a_provider {
     enum Canned {
         /// A call of `run_code` with these arguments.
         Code(Value),
+        /// The text, and beside it a call of `run_code` with the arguments.
+        Said(&'static str, Value),
         /// A plain answer.
         Text(&'static str),
         /// An HTTP error.
@@ -399,6 +401,11 @@ mod on_a_provider {
     /// The message and finish reason of `canned`, as one choice.
     fn choice(canned: &Canned, n: usize) -> (Value, &'static str) {
         match canned {
+            Canned::Said(text, arguments) => {
+                let (mut message, finish) = choice(&Canned::Code(arguments.clone()), n);
+                message["content"] = json!(text);
+                (message, finish)
+            }
             Canned::Code(arguments) => (
                 json!({"role": "assistant", "content": null, "tool_calls": [{
                     "index": 0,
@@ -895,6 +902,65 @@ mod on_a_provider {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(stdout(&output)?, "Done.");
         assert_eq!(provider.requests()?.len(), 2);
+        Ok(())
+    }
+
+    /// A call of `run_code` that prints `n`, so no two calls repeat.
+    fn echo(n: usize) -> Value {
+        json!({"runtime": "sh", "code": format!("echo {n}")})
+    }
+
+    #[test]
+    fn a_task_past_its_tool_rounds_prints_the_part_of_its_answer() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![
+            Canned::Said("A first look.", echo(1)),
+            Canned::Said("Half of the answer.", echo(2)),
+            // This turn meets the cap, so its call never runs.
+            Canned::Said("All tests pass now.", echo(3)),
+        ])?;
+        let work = place.path("work");
+        std::fs::create_dir_all(&work)?;
+        let config = place.config(&coding_config(&work))?;
+        let output = on_provider(&place, &provider.base, &config)
+            .args(["--max-steps", "2", "go"])
+            .output()?;
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let answer = stdout(&output)?;
+        assert!(answer.starts_with("Half of the answer."), "{output:?}");
+        assert!(answer.contains("I stopped early"), "{output:?}");
+        assert!(!answer.contains("All tests pass"), "{output:?}");
+        let log = stderr(&output);
+        assert!(log.contains("lg run: steps_exhausted, 2 rounds"), "{log}");
+        assert_eq!(provider.requests()?.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_task_that_fails_never_prints_the_part_of_an_earlier_task() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![
+            Canned::Said("Half of the answer.", echo(1)),
+            Canned::Said("More to do.", echo(2)),
+            Canned::Status(400),
+        ])?;
+        let work = place.path("work");
+        std::fs::create_dir_all(&work)?;
+        let config = place.config(&coding_config(&work))?;
+        let db = place.path("kept.db");
+        let task = || {
+            on_provider(&place, &provider.base, &config)
+                .arg("--db")
+                .arg(&db)
+                .args(["--max-steps", "1", "go"])
+                .output()
+        };
+        let first = task()?;
+        assert!(stdout(&first)?.starts_with("Half of"), "{first:?}");
+        let second = task()?;
+        assert_eq!(second.status.code(), Some(1), "{second:?}");
+        assert_eq!(stdout(&second)?, "", "{second:?}");
+        assert_eq!(provider.requests()?.len(), 3);
         Ok(())
     }
 

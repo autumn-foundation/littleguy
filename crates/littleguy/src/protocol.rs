@@ -623,7 +623,8 @@ pub enum Request {
     /// is proposed again until one of them changes (ADR
     /// `skills-consolidate-before-accept`). Only the owner may.
     DeclineSkillMerge {
-        /// The digest of the cluster, from `skill_consolidation`.
+        /// The digest of the cluster, or of an open ask that no draft
+        /// answers, from `skill_consolidation`.
         digest: String,
     },
     /// Ask the assistant to merge kept skills of several agents into one
@@ -634,6 +635,7 @@ pub enum Request {
     /// answers with the skills listing. Only the owner may.
     ProposeMerge {
         /// The key of the call, such as the digest of the cluster in zerg.
+        /// It has no control character.
         key: String,
         /// The skills to merge, 2 to 8.
         sources: Vec<OutsideSource>,
@@ -1525,6 +1527,32 @@ pub struct SkillConsolidation {
     /// Each merge draft that waits, with its evidence.
     #[serde(default)]
     pub merges: Vec<PendingMerge>,
+    /// Each open ask of the owner for a merge across agents, the oldest
+    /// first. The owner closes one that no draft answers by its digest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<OpenMergeAsk>,
+}
+
+/// An open ask of the owner for a merge across agents, which
+/// `propose_merge` sent (ADR `skills-consolidate-before-accept`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenMergeAsk {
+    /// Its number, the `outside` of the merge that answers it.
+    pub id: i64,
+    /// The digest of its sources. `decline_skill_merge` with it closes an
+    /// ask that no draft answers.
+    pub digest: String,
+    /// Each source, as `agent/name`.
+    pub sources: Vec<String>,
+    /// The merge draft that answers it: one that waits, or one that the
+    /// gate closed as `no_gain`. A decline of that draft closes the ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<i64>,
+    /// Whether the gate closed that draft as `no_gain`. It is then not
+    /// among the waiting drafts of the listing, and the owner may still
+    /// accept it anyway or decline it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
 }
 
 /// Where a cluster stands with its merge.

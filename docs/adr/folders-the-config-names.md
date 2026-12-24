@@ -3,6 +3,7 @@
 ## Status
 
 Accepted, 2026-12-15. Fixes issue #121. Amends ADR 0024 and ADR 0046.
+Amended 2026-12-24: `[san_mateo] catalog` takes the same rule (issue #591).
 
 ## Context
 
@@ -30,6 +31,10 @@ folder started at the folder of the config file.
   - the path starts with `~` and `HOME` is not set.
 - At the start, such an error stops littleguy. At a reload, the error
   refuses the new config, and the old config stays.
+- `[san_mateo] catalog` names a file, not a folder. It takes the same
+  rule. Before, a relative catalog started at the working folder, and the
+  error of a missing file did not name that folder. Now the error gives the
+  full path.
 - A flag such as `lg run --skills-dir` is not expanded. A relative flag
   starts at the working folder, as a shell path does.
 - `crates/littleguy-core/src/folder_path.rs` reads the shape of a path
@@ -44,6 +49,8 @@ folder started at the folder of the config file.
   folder, not at the working folder. Move the files to the new folder by
   hand. Until then, the skills do not load and the scripts show as
   missing.
+- A relative `[san_mateo] catalog` also starts at the config folder now. If
+  the file is not there, `lg serve` stops at start and names the full path.
 - An older build wrote accepted scripts to a folder named `~` in its
   working folder. These files stay there. Move them with a quoted path,
   such as `mv './~/notes/scripts/'* ~/notes/scripts/`. Never type an

@@ -195,7 +195,10 @@ assistant, because the ok flag of `lg chat` is too lax:
   before, a call that waits for an approval (the message names the call
   and says that `lg run` cannot approve it), an early stop such as
   `steps_exhausted` (the part of the answer still goes to stdout), and
-  `--timeout`.
+  `--timeout`. When the last turn asks for a tool, the part is the last text
+  that the model wrote beside a tool round that ran. The text of the turn
+  that met the cap stays out, because it can claim work that never ran. It
+  is in the trajectory.
 - `2`: the task could not start: a bad config, a refused section, a
   missing key, a database that another daemon holds.
 - `129`, `130` or `143`: a signal stopped the task.

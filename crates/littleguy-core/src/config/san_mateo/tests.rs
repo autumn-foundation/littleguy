@@ -366,7 +366,10 @@ fn the_remote_takes_either_name_of_the_token_variable_and_not_both() {
         );
     }
     let both = refused(&remote("bearer_env = \"T\", token_env = \"T\""));
-    assert!(both.contains("token_env"), "{both}");
+    assert!(
+        both.contains("san_mateo.remote has both token_env and bearer_env"),
+        "{both}"
+    );
     let neither = Config::parse(
         "owner = \"m\"\n[san_mateo]\nremote = { url = \"https://zerg.fly.dev/sm\" }\n",
     );

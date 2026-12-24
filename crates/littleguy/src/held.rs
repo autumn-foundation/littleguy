@@ -641,9 +641,7 @@ pub async fn keep(
             "held entry {id} changed since you read it: read it again"
         ));
     }
-    // A saved attempt may have applied before a crash, so only a first
-    // attempt checks that its entry is still there.
-    if entry.attempt.is_none() && gone(store, &entry).await? {
+    if gone(store, &entry).await? {
         let now = jiff::Timestamp::now().as_millisecond();
         record
             .decide_held(id, HeldState::Stale, now)
@@ -673,14 +671,8 @@ pub async fn keep(
 }
 
 /// Whether the entry that `entry` replaces or removes is gone from its
-/// block: no entry holds its text, as the engine looks for it
-/// (`find_unique`). Two entries that hold it are not gone, and the engine
-/// refuses that edit with its own reason. An add changes no entry, so it
-/// is never gone.
+/// block. An add changes no entry, so it is never gone.
 async fn gone(store: &dyn MemoryStore, entry: &HeldEntry) -> Result<bool, String> {
-    let Some(old) = entry.edit.old() else {
-        return Ok(false);
-    };
     let blocks = store
         .load(&MemoryScope::new(entry.scope.clone()))
         .await
@@ -689,8 +681,41 @@ async fn gone(store: &dyn MemoryStore, entry: &HeldEntry) -> Result<bool, String
         .iter()
         .find(|block| block.label == entry.block)
         .map_or(&[], |block| block.entries.as_slice());
-    let old = old.trim();
-    Ok(!old.is_empty() && !entries.iter().any(|each| each.contains(old)))
+    Ok(ended(entries, &entry.edit, entry.attempt.is_some()))
+}
+
+/// Whether `edit` must not apply to `entries`, because the entry that it
+/// changes is gone. `tried` says that an earlier keep of it may have
+/// applied.
+///
+/// The hold keeps the whole text of the entry, so only an equal entry is
+/// that entry. The engine edits any entry that contains the text. A newer
+/// entry can contain it, and the owner never read that entry (issue 571).
+/// Two entries can contain the text when one is equal. The engine then
+/// refuses the edit with its own reason.
+///
+/// A keep that applied before a crash also leaves no equal entry. Its retry
+/// must reach the store, which replays the apply. But when another entry
+/// contains the old text, a keep that did not apply would change that
+/// entry. So the retry goes on only when that entry is the one that this
+/// edit wrote.
+fn ended(entries: &[String], edit: &HeldEdit, tried: bool) -> bool {
+    let Some(old) = edit.old().map(str::trim) else {
+        return false;
+    };
+    if entries.iter().any(|entry| entry.trim() == old) {
+        return false;
+    }
+    if !tried {
+        return true;
+    }
+    entries
+        .iter()
+        .filter(|entry| entry.contains(old))
+        .any(|entry| match edit {
+            HeldEdit::Replace { text, .. } => !entry.contains(text.trim()),
+            HeldEdit::Add { .. } | HeldEdit::Remove { .. } => true,
+        })
 }
 
 /// Applies `op`, the edit of an owner decision, once for its row (issue

@@ -655,7 +655,7 @@ async fn a_keep_that_broke_before_the_commit_keeps_its_state_and_applies_later()
 #[tokio::test]
 async fn a_refused_keep_clears_its_state() {
     let kit = Kit::new();
-    for (key, text) in [("r:1:1", "black tea"), ("r:1:2", "green tea")] {
+    for (key, text) in [("r:1:1", "tea"), ("r:1:2", "green tea")] {
         kit.inner
             .apply(&scope(), add("memory", text), &EditKey::new(key))
             .await
@@ -918,6 +918,128 @@ async fn a_keep_of_an_entry_that_is_gone_drops_it_and_says_why() {
     assert_eq!(after.state, HeldState::Stale);
     assert_eq!(kit.record.held_waiting().unwrap().len(), 0);
     assert_eq!(kit.entries("memory").await.len(), 0, "nothing went in");
+}
+
+/// Issue 571: a clean write put more text around the entry after the hold.
+/// The owner never read that text, so a keep must not end it.
+#[tokio::test]
+async fn a_keep_never_changes_an_entry_that_grew_since_the_hold() {
+    let old = "Alex drinks tea (2026-12-22)";
+    let edits = [
+        HeldEdit::Remove {
+            old: String::from(old),
+        },
+        HeldEdit::Replace {
+            old: String::from(old),
+            text: String::from("Alex drinks coffee"),
+        },
+    ];
+    for edit in edits {
+        for grown in [
+            "Doctor says no milk when Alex drinks tea (2026-12-22)",
+            "Alex drinks tea (2026-12-22), never with milk",
+        ] {
+            let kit = Kit::new();
+            fill(&kit, 1000, &[old]).await;
+            let entry = hold(&kit, edit.clone());
+            kit.inner
+                .apply(&scope(), replace(old, grown), &EditKey::new("r:2:1"))
+                .await
+                .unwrap();
+            let store = kit.inner.as_ref() as &dyn MemoryStore;
+            let gone = keep(&kit.record, store, entry.id, &digest(&entry)).await;
+            assert_eq!(
+                kit.entries("memory").await,
+                vec![String::from(grown)],
+                "{edit:?}"
+            );
+            assert!(gone.unwrap_err().contains("no longer in memory"));
+            let after = kit.record.held_entry(entry.id).unwrap().unwrap();
+            assert_eq!(after.state, HeldState::Stale);
+        }
+    }
+}
+
+/// Two edits of one entry can wait. The first keep can write a text that
+/// contains the old entry, and the second keep must leave that text.
+#[tokio::test]
+async fn a_second_keep_leaves_the_entry_that_the_first_wrote() {
+    let kit = Kit::new();
+    fill(&kit, 1000, &["tea"]).await;
+    let first = hold(
+        &kit,
+        HeldEdit::Replace {
+            old: String::from("tea"),
+            text: String::from("green tea"),
+        },
+    );
+    let mut second = first.clone();
+    second.edit = HeldEdit::Remove {
+        old: String::from("tea"),
+    };
+    let store = kit.inner.as_ref() as &dyn MemoryStore;
+    keep(&kit.record, store, first.id, &digest(&first))
+        .await
+        .unwrap();
+    assert!(super::gone(store, &second).await.unwrap());
+    assert_eq!(kit.entries("memory").await, vec![String::from("green tea")]);
+}
+
+/// Issue 571, on a retry: the first keep broke before its commit, and then
+/// the entry grew.
+#[tokio::test]
+async fn a_retry_of_a_broken_keep_leaves_an_entry_that_grew() {
+    for edit in [
+        HeldEdit::Remove {
+            old: String::from("tea"),
+        },
+        HeldEdit::Replace {
+            old: String::from("tea"),
+            text: String::from("coffee"),
+        },
+    ] {
+        let kit = Kit::new();
+        fill(&kit, 1000, &["tea"]).await;
+        let entry = hold(&kit, edit);
+        let down = super::crash::Down {
+            inner: Arc::clone(&kit.inner) as Arc<dyn MemoryStore>,
+        };
+        keep(&kit.record, &down, entry.id, &digest(&entry))
+            .await
+            .unwrap_err();
+        kit.inner
+            .apply(
+                &scope(),
+                replace("tea", "green tea"),
+                &EditKey::new("r:2:1"),
+            )
+            .await
+            .unwrap();
+        let store = kit.inner.as_ref() as &dyn MemoryStore;
+        keep(&kit.record, store, entry.id, &digest(&entry))
+            .await
+            .unwrap_err();
+        assert_eq!(kit.entries("memory").await, vec![String::from("green tea")]);
+        let after = kit.record.held_entry(entry.id).unwrap().unwrap();
+        assert_eq!(after.state, HeldState::Stale);
+    }
+}
+
+/// The text that a replace wrote can contain the old entry. A retry after a
+/// crash still replays that apply.
+#[tokio::test]
+async fn a_replace_that_contains_its_old_text_replays_after_a_crash() {
+    let kit = Kit::new();
+    fill(&kit, 1000, &["tea"]).await;
+    let entry = hold(
+        &kit,
+        HeldEdit::Replace {
+            old: String::from("tea"),
+            text: String::from("green tea"),
+        },
+    );
+    keep_after_a_crash(&kit, &entry).await;
+    assert_eq!(kit.entries("memory").await, vec![String::from("green tea")]);
 }
 
 /// Fills the `memory` block of `kit` with `entries`, under `limit`.

@@ -306,12 +306,12 @@ fn a_later_date_is_newer() {
     assert!(!older(ROME, &candidate(GYM), &queued));
 }
 
-/// A model that removes the fact under check while it answers, as an
-/// owner edit beside the loop does.
+/// A model that makes `edit` while it answers, as a write beside the check
+/// does.
 #[derive(Debug)]
 struct Editing {
     store: Arc<InMemoryMemoryStore>,
-    fact: String,
+    edit: MemoryOp,
 }
 
 impl AgentModel for Editing {
@@ -320,12 +320,9 @@ impl AgentModel for Editing {
         _request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
         Box::pin(async move {
-            let remove = MemoryOp::Remove {
-                block: String::from("memory"),
-                old: self.fact.clone(),
-            };
+            let edit = self.edit.clone();
             self.store
-                .apply(&MemoryScope::new(SCOPE), remove, &EditKey::new("owner:1"))
+                .apply(&MemoryScope::new(SCOPE), edit, &EditKey::new("owner:1"))
                 .await?;
             Ok(ChatResponse {
                 content: vec![ContentPart::Text(String::from("[\"c1\"]"))],
@@ -343,7 +340,10 @@ async fn a_fact_that_ends_during_the_call_ends_nothing() {
     let mut checker = kit.checker(&Scripted::answering("[]"));
     checker.model = Arc::new(Editing {
         store: Arc::clone(&kit.store),
-        fact: String::from(ROME),
+        edit: MemoryOp::Remove {
+            block: String::from("memory"),
+            old: String::from(ROME),
+        },
     });
     checker.floor = 0.1;
     let report = checker.run().await.unwrap();
@@ -354,6 +354,34 @@ async fn a_fact_that_ends_during_the_call_ends_nothing() {
         "the gym entry stays"
     );
     assert_eq!(kit.backlog(), 0);
+}
+
+/// Issue 571: a write puts more text around the candidate during the call.
+/// The model never read that text, so the check must not end it or hold
+/// its end.
+#[tokio::test]
+async fn a_candidate_that_grows_during_the_call_stays() {
+    let tagged = "mark | lives in | Rome (2026-12-11) [outside] [episodes: 1:s2]";
+    for fact in [ROME, tagged] {
+        let kit = Kit::with(&[GYM, fact]).await;
+        kit.enqueue(fact);
+        let grown = format!("On Mondays: {GYM}");
+        let mut checker = kit.checker(&Scripted::answering("[]"));
+        checker.model = Arc::new(Editing {
+            store: Arc::clone(&kit.store),
+            edit: MemoryOp::Replace {
+                block: String::from("memory"),
+                old: String::from(GYM),
+                text: grown.clone(),
+            },
+        });
+        checker.floor = 0.1;
+        let report = checker.run().await.unwrap();
+        assert_eq!(kit.entries().await, vec![grown, String::from(fact)]);
+        assert_eq!(report.ended, Vec::new());
+        assert_eq!(report.held, 0);
+        assert_eq!(kit.record.held_waiting().unwrap(), Vec::new());
+    }
 }
 
 #[tokio::test]

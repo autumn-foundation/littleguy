@@ -49,6 +49,7 @@ fn the_tool_says_what_the_host_does_unlike_the_engine_tool() {
     for part in [
         dir.path().to_str().unwrap(),
         "persist",
+        "not in your workspace",
         "no isolation",
         "network",
         "sh",
@@ -164,4 +165,33 @@ fn a_signal_or_a_timeout_has_no_exit_code() {
     let late = view(&outcome(RunStatus::TimedOut));
     assert_eq!(late["exit_code"], Value::Null);
     assert_eq!(late["status"]["kind"], "timed_out");
+}
+
+/// A clone that the code made stays on the disk, and `read_file` does not
+/// see it. Its answer sends the model back to the code (Mark, 2026-12-24).
+#[tokio::test]
+async fn a_file_that_the_code_made_is_on_the_disk_and_not_in_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let code = HostCode::new(runtime(dir.path()), dir.path());
+    let mut call = ctx();
+    call.workspace = Some(autumn_harvest_agent::WorkspaceHandle::new(
+        autumn_harvest_agent::Workspace::default(),
+    ));
+    let run = async |text: &str| {
+        code.execute(json!({"runtime": "sh", "code": text}), &call)
+            .await
+            .unwrap()
+    };
+    run("mkdir -p clone && echo '[package]' > clone/Cargo.toml").await;
+    let read = littleguy_tools::file_tools()
+        .into_iter()
+        .find(|tool| tool.name() == "read_file")
+        .unwrap();
+    let error = read
+        .execute(json!({"path": "clone/Cargo.toml"}), &call)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not a folder of the machine"), "{error}");
+    assert_eq!(run("cat clone/Cargo.toml").await["stdout"], "[package]\n");
 }

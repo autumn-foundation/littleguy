@@ -6,6 +6,12 @@
 //! succeeds, so a crash never keeps half a change. The workspace checks
 //! each path: a path is plain and relative, so it never leaves the
 //! workspace.
+//!
+//! The workspace is a store beside the database, not a folder of the
+//! machine. A file on the disk is never in it by itself. A model that does
+//! not know this clones a repository, reads it with `read_file` and gets
+//! nothing. So `read_file` and `list_files` say it before the call, and a
+//! refused path says it after.
 
 use std::sync::Arc;
 
@@ -16,6 +22,11 @@ use crate::{offset_field, offset_schema, refuse, text_field, window};
 
 /// The most characters that one `read_file` returns.
 pub const MAX_READ_CHARS: usize = 100_000;
+
+/// What a refused path tells the model about the workspace.
+const NOT_THE_DISK: &str = "The workspace is a store of its own, not a folder of the machine. \
+     It never shows a file on the disk, such as a cloned repository. Read that file with the \
+     tool that reaches it, such as run_code, if you have one.";
 
 /// The workspace of a call.
 fn workspace(ctx: &ToolContext) -> Result<&WorkspaceHandle, AgentError> {
@@ -49,9 +60,11 @@ fn read(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
     let path = text_field(input, "path")?;
     let offset = offset_field(input)?;
     workspace(ctx)?.with(|files| {
-        let file = files
-            .get(path)
-            .ok_or_else(|| refuse(format!("there is no file at `{path}`")))?;
+        let file = files.get(path).ok_or_else(|| {
+            refuse(format!(
+                "there is no file at `{path}` in your workspace. {NOT_THE_DISK}"
+            ))
+        })?;
         let text =
             std::str::from_utf8(&file.data).map_err(|_| refuse(format!("`{path}` is not text")))?;
         let (text, truncated, length) = window(text, offset, MAX_READ_CHARS);
@@ -95,7 +108,8 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
     vec![
         FnTool::with_context(
             "read_file",
-            "Read a text file of your workspace. A long file comes in windows: `length` is \
+            "Read a text file of your workspace, a store of its own that does not hold the \
+             files on the disk of the machine, such as a cloned repository. A long file comes in windows: `length` is \
              its size in characters, and `offset` starts a window further in. Read on \
              until `offset` plus the characters you got reaches `length`.",
             read_schema(),
@@ -129,7 +143,8 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
         .shared(),
         FnTool::with_context(
             "list_files",
-            "List the files of your workspace, with their sizes.",
+            "List the files of your workspace, with their sizes. The files on the disk of the \
+             machine are not in it.",
             json!({"type": "object", "properties": {}}),
             |_input, ctx| async move { list(&ctx) },
         )

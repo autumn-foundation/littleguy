@@ -30,7 +30,7 @@ const TURNS_PER_DAY: u32 = 4;
 /// Fills the tick log of `home` with `days` days, and answers the rows
 /// that the log keeps, one JSON line for each.
 fn seed(root: &Path, home: &Path, days: u32) -> Result<String> {
-    Ok(sh::cargo()
+    let rows = sh::cargo()
         .args([
             "run",
             "--quiet",
@@ -48,7 +48,8 @@ fn seed(root: &Path, home: &Path, days: u32) -> Result<String> {
         .arg(home.join("memory.db"))
         .arg(days.to_string())
         .dir(root)
-        .output()?)
+        .output()?;
+    Ok(rows)
 }
 
 /// How many ticks the daemon of `profile` logged.

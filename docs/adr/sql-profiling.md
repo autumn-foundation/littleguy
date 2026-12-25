@@ -131,6 +131,16 @@ schema version. Four reads change:
   every item, by a JSON list of keys, so the count does not grow with the
   library. `cargo xtask profile sql --skills 32` measures it, and
   `docs/sql-profiles/skills-listing/` keeps the counters.
+- **The trim of the tick log.** The log keeps the newest 500 ticks, and the
+  newest 500 briefs also when they are older. So after a year almost every
+  old row is a brief that stays. Each tick walked those rows for one that
+  is no brief, and then counted the briefs from the newest one. Now a tick
+  deletes only the rows that it pushes past the newest 500, and a brief,
+  which comes about once a day, reads the whole log. A trim that stepped
+  through the index of the kinds read little too, but SQLite compiles a
+  statement again at each call, and that longer text cost more time than
+  it saved. `cargo xtask profile sql --ticks 365` measures one heartbeat,
+  and `docs/sql-profiles/tick-log-trim/` keeps the counters.
 
 ## Consequences
 

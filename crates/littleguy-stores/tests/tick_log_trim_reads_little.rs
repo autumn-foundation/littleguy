@@ -17,7 +17,7 @@ use littleguy_stores::tick_log::{BRIEF, MAX_TICKS, Tick};
 
 /// The most VM steps that the trim of one heartbeat may take, at any count
 /// of old briefs.
-const MAX_TRIM_VM_STEPS: u64 = 300;
+const MAX_TRIM_VM_STEPS: u64 = 100;
 
 fn tick(kind: &str, n: i64) -> Tick {
     Tick {

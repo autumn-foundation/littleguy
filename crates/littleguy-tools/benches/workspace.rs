@@ -1,5 +1,5 @@
-//! Instruction counts of `grep_files` over a workspace of source code,
-//! under callgrind (ADR `profile-under-valgrind`).
+//! Instruction counts of `grep_files` and `search_notes` over a workspace
+//! of source code, under callgrind (ADR `profile-under-valgrind`).
 //!
 //! Each bench calls the tool as the agent loop does, on a workspace that
 //! the setup builds. A search of code mostly reads lines that do not
@@ -22,7 +22,7 @@ use std::hint::black_box;
 
 use autumn_harvest_agent::{RunId, ToolContext, Workspace, WorkspaceHandle};
 use gungraun::prelude::*;
-use littleguy_tools::{DEFAULT_GREP_MATCHES, grep_files_tool};
+use littleguy_tools::{DEFAULT_GREP_MATCHES, grep_files_tool, search_notes_tool};
 use serde_json::{Value, json};
 use tokio::runtime::{Builder, Runtime};
 
@@ -118,9 +118,68 @@ fn dense(input: Option<Call>) -> Option<Value> {
     grep(input, "store", 100_000)
 }
 
+/// The call on a workspace as [`call`] builds it, where one file in 7 holds
+/// a character outside ASCII near its middle. That is the share in the
+/// code of this repository.
+fn noted(files: usize) -> Option<Call> {
+    let (runtime, ctx) = call(files)?;
+    ctx.workspace
+        .as_ref()?
+        .with(|workspace| {
+            (0..files).step_by(7).try_for_each(|file| {
+                let text = format!("{}// Öl für Ægir.\n{}", source(file, 12), source(file, 13));
+                workspace.write(&format!("src/part_{file:04}.rs"), text)
+            })
+        })
+        .ok()?;
+    Some((runtime, ctx))
+}
+
+/// What `search_notes` answers to `query`, as [`grep`] does for a pattern.
+fn search(call: Option<Call>, query: &str) -> Option<Value> {
+    let (runtime, ctx) = call?;
+    let input = json!({"query": black_box(query)});
+    black_box(
+        runtime
+            .block_on(search_notes_tool().execute(input, &ctx))
+            .ok(),
+    )
+}
+
+// Four words, and few files hold one: the usual half memory of a file.
+#[library_benchmark]
+#[bench::files_15(args = (15), setup = noted)]
+#[bench::files_150(args = (150), setup = noted)]
+#[bench::files_600(args = (600), setup = noted)]
+fn rare_words(input: Option<Call>) -> Option<Value> {
+    search(input, "house key ring rotation")
+}
+
+// Words that each file holds many times.
+#[library_benchmark]
+#[bench::files_150(args = (150), setup = noted)]
+fn common_words(input: Option<Call>) -> Option<Value> {
+    search(input, "store row error")
+}
+
+// A word outside ASCII. One file in 7 holds it.
+#[library_benchmark]
+#[bench::files_150(args = (150), setup = noted)]
+fn other_letters(input: Option<Call>) -> Option<Value> {
+    search(input, "ægir")
+}
+
 library_benchmark_group!(
     name = workspace,
-    benchmarks = [definition, anchored, common, dense]
+    benchmarks = [
+        definition,
+        anchored,
+        common,
+        dense,
+        rare_words,
+        common_words,
+        other_letters
+    ]
 );
 
 main!(library_benchmark_groups = workspace);

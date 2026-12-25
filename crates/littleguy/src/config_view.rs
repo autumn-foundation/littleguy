@@ -488,9 +488,13 @@ mod tests {
         assert_eq!(value["hooks"]["token_set"], false);
         assert_eq!(value["agent"]["max_request_bytes"], 600_000);
         assert_eq!(value["agent"]["user_about_chars"], 16);
-        assert_eq!(value["compaction"]["at_percent"], 80);
-        assert_eq!(value["compaction"]["max_resets"], 4);
-        assert_eq!(value["compaction"]["notes_bytes"], 8_192);
+        if cfg!(feature = "compaction") {
+            assert_eq!(value["compaction"]["at_percent"], 80);
+            assert_eq!(value["compaction"]["max_resets"], 4);
+            assert_eq!(value["compaction"]["notes_bytes"], 8_192);
+        } else {
+            assert_eq!(value.get("compaction"), Some(&Value::Null));
+        }
         assert_eq!(value["research"]["max_tokens_per_call"], 640_000);
         assert_eq!(value["research"]["concurrency"], 8);
         assert_eq!(value["research"]["max_tokens_per_item"], Value::Null);
@@ -534,8 +538,12 @@ mod tests {
         assert_eq!(value["refine"], Value::Null);
         // Compaction runs with its defaults when the config has no section
         // (ADR `the-window-of-the-model-bounds-the-op`).
-        assert_eq!(value["compaction"]["at_percent"], 80);
-        assert_eq!(value["compaction"]["soft_percent"], 60);
+        if cfg!(feature = "compaction") {
+            assert_eq!(value["compaction"]["at_percent"], 80);
+            assert_eq!(value["compaction"]["soft_percent"], 60);
+        } else {
+            assert_eq!(value.get("compaction"), Some(&Value::Null));
+        }
         assert_eq!(value["agent"]["request_cap"], Value::Null, "the engine cap");
         assert_eq!(value["agent"]["model_window"], Value::Null, "not known");
         let off = Config::parse("owner = \"mark\"\n[compaction]\nenabled = false").unwrap();
@@ -544,7 +552,11 @@ mod tests {
             Value::Null
         );
         // The plan of an op is on by default too.
-        assert_eq!(value["plan"]["ops"], "all");
+        if cfg!(feature = "op-plan") {
+            assert_eq!(value["plan"]["ops"], "all");
+        } else {
+            assert_eq!(value.get("plan"), Some(&Value::Null));
+        }
         let no_plan = Config::parse("owner = \"mark\"\n[plan]\nenabled = false").unwrap();
         assert_eq!(
             summary(&no_plan, &boot(), None, &keys())["plan"],

@@ -38,6 +38,15 @@ fn report(baseline_ok: bool, rows: &[(&str, Outcome)]) -> ArmReport {
     ArmReport {
         baseline_ok,
         mutants: rows.iter().map(|(n, o)| ((*n).to_owned(), *o)).collect(),
+        cut: false,
+    }
+}
+
+/// A report that the clock cut, with a good baseline.
+fn cut(rows: &[(&str, Outcome)]) -> ArmReport {
+    ArmReport {
+        cut: true,
+        ..report(true, rows)
     }
 }
 
@@ -230,6 +239,74 @@ async fn a_failed_old_baseline_is_unmeasured() {
     assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
     assert!(run.reason.contains("tests of the base"), "{}", run.reason);
     assert_eq!(run.gained, 0);
+}
+
+/// The end of a run whose arms answer `new` and `old`, of four mutants,
+/// and the names that the old arm ran.
+async fn end_of(
+    new: ArmReport,
+    old: ArmReport,
+) -> (littleguy_stores::mutant_runs::MutantRun, Vec<String>) {
+    let (rig, stores, id) = queued(true).await;
+    let (settings, tool) = setup(
+        &rig,
+        Fake {
+            names: ["a", "b", "c", "d"].map(String::from).to_vec(),
+            new: Some(Ok(new)),
+            old: Some(Ok(old)),
+            ..Fake::default()
+        },
+    );
+    pass(&stores, &settings, 1_000).await.unwrap();
+    let ran = tool.calls.lock().unwrap()[2].2.clone();
+    (stores.mutant_run(id).unwrap().unwrap(), ran)
+}
+
+#[tokio::test]
+async fn a_cut_run_judges_what_ran_and_never_refuses_for_no_gain() {
+    use Outcome::{Caught, Missed};
+    // The old arm runs only what the new arm reached.
+    let (run, ran) = end_of(
+        cut(&[("a", Caught), ("b", Missed)]),
+        report(true, &[("a", Missed), ("b", Missed)]),
+    )
+    .await;
+    assert_eq!(ran, ["a", "b"]);
+    assert_eq!(run.verdict.as_deref(), Some("gain"));
+    assert_eq!((run.counted, run.gained), (2, 1));
+
+    // A mutant that did not run could show the gain.
+    for (new, old) in [
+        (
+            cut(&[("a", Caught), ("b", Missed)]),
+            report(true, &[("a", Caught), ("b", Missed)]),
+        ),
+        (
+            report(true, &[("a", Caught), ("b", Missed), ("c", Missed)]),
+            cut(&[("a", Caught), ("b", Missed)]),
+        ),
+    ] {
+        let (run, _) = end_of(new, old).await;
+        assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
+        assert!(
+            run.reason.contains("time ran out after 2 of 4 mutants"),
+            "{}",
+            run.reason
+        );
+    }
+
+    // A lost kill is a loss, whatever the rest shows.
+    let (run, _) = end_of(cut(&[("a", Missed)]), report(true, &[("a", Caught)])).await;
+    assert_eq!(run.verdict.as_deref(), Some("no_gain"));
+    assert_eq!(run.lost, 1);
+}
+
+#[test]
+fn a_run_stops_before_its_wall_clock() {
+    for (timeout, soft) in [(3_600, 3_540), (60, 54), (5, 4), (1, 1)] {
+        let timeout = std::time::Duration::from_secs(timeout);
+        assert_eq!(super::soft_limit(timeout), soft);
+    }
 }
 
 #[tokio::test]
@@ -626,4 +703,84 @@ async fn cargo_mutants_finds_no_gain_in_a_test_that_adds_nothing() {
         run.survivors.iter().any(|name| name.contains("big")),
         "{run:?}"
     );
+}
+
+/// A crate in `dir` whose one test sleeps for `secs`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn slow_crate(dir: &std::path::Path, secs: u64) {
+    for (path, text) in [
+        (
+            "Cargo.toml",
+            String::from(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+            ),
+        ),
+        (
+            "Cargo.lock",
+            String::from("version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n"),
+        ),
+        ("src/lib.rs", String::from("pub mod calc;\n")),
+        ("src/calc.rs", String::from(CALC)),
+        (
+            "src/calc/tests.rs",
+            format!(
+                "#[test]\nfn slow() {{\n    std::thread::sleep(std::time::Duration::from_secs({secs}));\n    \
+                 std::fs::write(\"ended\", \"x\").unwrap();\n}}\n"
+            ),
+        ),
+    ] {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+}
+
+/// The time of a real run ends in a slow test. The run gives what it has,
+/// and no process of the build lives on.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_run_ends_its_build_and_keeps_the_outcomes() {
+    if !host_has_cargo_mutants() {
+        eprintln!("this host has no cargo-mutants, so the real run is not measured here");
+        return;
+    }
+    let config = littleguy_core::Config::parse(
+        "owner = \"m\"\n[sandbox]\nbackend = \"host\"\nnetwork = true\nwork_dir = \"/tmp\"\n",
+    )
+    .unwrap();
+    let tool = super::CargoMutants {
+        sandbox: config.sandbox.unwrap(),
+        secrets: Vec::new(),
+    };
+    let run = |secs: u64, timeout: u64| {
+        let tool = tool.clone();
+        async move {
+            let root = tempfile::tempdir().unwrap();
+            let call = ArmCall {
+                dir: root.path().join("new"),
+                out: root.path().join("out"),
+                target: root.path().join("target"),
+                files: vec![String::from("src/calc.rs")],
+                timeout: std::time::Duration::from_secs(timeout),
+            };
+            slow_crate(&call.dir, secs);
+            std::fs::create_dir_all(&call.out).unwrap();
+            let names = tool.list(&call).await.unwrap();
+            tool.fetch(&call).await.unwrap();
+            let report = tool.run(&call, &names).await;
+            (root, call, names, report)
+        }
+    };
+    // Each test run takes 4 s, so the baseline ends and not every mutant.
+    let (_root, _call, names, report) = run(4, 20).await;
+    let report = report.unwrap();
+    assert!(report.cut && report.baseline_ok, "{report:?}");
+    assert!(report.mutants.len() < names.len(), "{report:?}");
+    // The baseline itself is late.
+    let (_root, call, _names, report) = run(12, 8).await;
+    let why = report.unwrap_err();
+    assert!(why.contains("ran past 8 s"), "{why}");
+    // The test that ran would end by now, and write its file.
+    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+    assert!(!call.dir.join("ended").exists(), "the build lives on");
 }

@@ -199,6 +199,7 @@ fn a_failed_or_missing_baseline_is_not_ok() {
 fn report(baseline_ok: bool, rows: &[(&str, Outcome)]) -> ArmReport {
     ArmReport {
         baseline_ok,
+        cut: false,
         mutants: rows.iter().map(|(n, o)| ((*n).to_owned(), *o)).collect(),
     }
 }

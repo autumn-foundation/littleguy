@@ -706,15 +706,12 @@ async fn news_after_an_undo_in_a_tick_still_counts() {
     let dir = tempfile::tempdir().unwrap();
     let model = Scripted::new([
         write("n1", "coffee"),
-        call(
-            "m1",
-            "memory",
-            json!({"action": "add", "text": "The owner likes tea."}),
-        ),
+        call("p1", "pause", json!({})),
         done(),
     ]);
     let mut config = undo_config(ReversibilityMode::Enforce);
     config.tools.plans = true;
+    config.permissions.tools.insert(String::from("pause"));
     let clock = HandClock::at("2026-11-14T12:00:00Z");
     let hand = clock.clone();
     let mut daemon = open_paused(dir.path(), &config, &model, true).with_clock(move || hand.now());

@@ -370,11 +370,13 @@ refine = []
 # `a-prompt-edit-proves-itself`). `lg refine measure` judges a system prompt
 # of the owner the same way.
 prompt-optimizer = ["skills", "trajectory", "littleguy-stores/prompts"]
-# The two model requests of the prompt coach in zerg: which words of a text
-# cover an item, and an edit that fits an answer into the text. Code checks
-# both (ADR `the-coach-checks-its-quotes`). They use the model of `refine`
-# through the prompt optimizer. It adds no crate.
-coach = ["refine", "prompt-optimizer"]
+# The model requests of the prompt coach in zerg: which words of a text
+# cover an item, an edit that fits an answer into the text (ADR
+# `the-coach-checks-its-quotes`), and a correction that the owner gave three
+# times (ADR `a-correction-given-three-times`). Code checks each one. They
+# use the model of `refine` through the prompt optimizer, and `history-find`
+# reads the messages. It adds no crate.
+coach = ["refine", "prompt-optimizer", "history-find"]
 # `[[camel.route]]`: Apache Camel routes that feed the assistant. A route
 # with `reply` waits for the answer and returns it (ADR 0054). A route with
 # `tool` is a route that the assistant calls (ADR 0055).

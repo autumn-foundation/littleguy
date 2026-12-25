@@ -163,3 +163,87 @@ async fn the_coach_is_off_without_refine_and_refuses_what_is_too_long() {
     assert!(matches!(refused, Response::Error { message } if message.contains("only the owner")));
     assert_eq!(model.asked.lock().unwrap().len(), 0);
 }
+
+const ASK_REPEATS: &str = "messages that its";
+
+/// Sends `text` with the message id `id`, and expects the reply "ok".
+async fn say(daemon: &mut Daemon, id: &str, text: &str) {
+    let chat = Request::Chat {
+        message_id: id.to_owned(),
+        text: text.to_owned(),
+    };
+    let answer = daemon.handle_request(UID, chat).await;
+    assert!(
+        matches!(answer, Response::Reply { .. }),
+        "{id} got no reply"
+    );
+}
+
+fn repeats_request() -> Request {
+    Request::CoachRepeats {
+        text: TEXT.to_owned(),
+        aside: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_given_three_times_comes_back_with_its_quotes() {
+    let dir = tempfile::tempdir().unwrap();
+    // The history shows only the `cli-` turns. Both kinds are the owner's.
+    // The frame of the colleague keeps its message out, so the ids are 1
+    // to 4.
+    let reply = r#"{"repeats": [{"line": "Keep an answer to five lines.", "messages": [
+        {"id": 1, "quote": "keep it to five lines"},
+        {"id": 3, "quote": "keep it to five lines"},
+        {"id": 4, "quote": "Too long"}]}]}"#;
+    let (mut daemon, model) = open(dir.path(), true, &["ok", "ok", "ok", "ok", "ok", reply]);
+    say(&mut daemon, "zerg-1", "too long, keep it to five lines").await;
+    say(&mut daemon, "cli-2", "what is new?").await;
+    let colleague = Request::ChatFrom {
+        message_id: String::from("zerg-3"),
+        from: String::from("agent:mark.boss"),
+        text: String::from("keep it to nine lines"),
+    };
+    daemon.handle_request(UID, colleague).await;
+    say(&mut daemon, "zerg-4", "again, keep it to five lines").await;
+    say(&mut daemon, "zerg-5", "Too long").await;
+
+    let answer = daemon.handle_request(UID, repeats_request()).await;
+    let Response::CoachRepeats { read, repeats } = answer else {
+        panic!("expected the repeats");
+    };
+    assert_eq!(read, 4);
+    assert_eq!(repeats.len(), 1);
+    assert_eq!(repeats[0].line, "Keep an answer to five lines.");
+    let quotes: Vec<&str> = repeats[0]
+        .said
+        .iter()
+        .map(|said| said.quote.as_str())
+        .collect();
+    assert_eq!(
+        quotes,
+        ["Too long", "keep it to five lines", "keep it to five lines"]
+    );
+    let asked = model.asked.lock().unwrap().last().unwrap().clone();
+    assert!(asked.contains(ASK_REPEATS) && asked.contains("Watch Rust news"));
+    assert!(
+        !asked.contains("nine lines"),
+        "a colleague is not the owner"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_messages_cost_no_model_call_for_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut daemon, model) = open(dir.path(), true, &["ok", "ok"]);
+    say(&mut daemon, "zerg-1", "too long").await;
+    say(&mut daemon, "zerg-2", "too long").await;
+    assert_eq!(
+        daemon.handle_request(UID, repeats_request()).await,
+        Response::CoachRepeats {
+            read: 2,
+            repeats: Vec::new()
+        }
+    );
+    assert_eq!(model.asked.lock().unwrap().len(), 2);
+}

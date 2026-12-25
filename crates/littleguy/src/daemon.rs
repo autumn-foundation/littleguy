@@ -2412,6 +2412,7 @@ impl Daemon {
             | Request::DiskSweep { .. }
             | Request::CoachQuotes { .. }
             | Request::CoachTidy { .. }
+            | Request::CoachRepeats { .. }
             | Request::Plans
             | Request::Conversations
             | Request::Conversation { .. }

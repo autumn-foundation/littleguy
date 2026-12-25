@@ -448,6 +448,7 @@ pub fn render(response: &Response) -> (String, bool) {
             ),
             true,
         ),
+        Response::CoachRepeats { read, repeats } => (render_repeats(*read, repeats), true),
         Response::PromptRunQueued { id } => (
             format!(
                 "prompt run {id} waits. It runs beside the assistant. \
@@ -1997,6 +1998,24 @@ fn render_reload(
         ));
     }
     lines.extend(notes.iter().map(|note| format!("note: {note}")));
+    lines.join("\n")
+}
+
+/// Each correction that comes back, with the words that give it.
+fn render_repeats(read: usize, repeats: &[littleguy_core::coach::repeats::Repeat]) -> String {
+    if repeats.is_empty() {
+        return format!("no correction comes back in {read} messages");
+    }
+    let mut lines = Vec::new();
+    for repeat in repeats {
+        lines.push(format!("{} ({} messages)", repeat.line, repeat.said.len()));
+        lines.extend(
+            repeat
+                .said
+                .iter()
+                .map(|said| format!("  \"{}\"", said.quote)),
+        );
+    }
     lines.join("\n")
 }
 

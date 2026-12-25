@@ -245,8 +245,9 @@ pub fn loaded(op: &[ChatMessage], catalog: &[String]) -> Vec<(Kind, String)> {
 }
 
 /// The messages of the op that `asked` opened: from the last user message
-/// whose text is `asked`, up to the next user message. An op that the
-/// transcript does not hold has no messages.
+/// whose text is `asked`, up to the next user message. The note of an undo
+/// is part of the op. An op that the transcript does not hold has no
+/// messages.
 #[must_use]
 pub fn op_messages<'a>(transcript: &'a [ChatMessage], asked: &str) -> &'a [ChatMessage] {
     let asked = littleguy_core::clock::unstamped(asked.trim()).trim();
@@ -264,7 +265,7 @@ pub fn op_messages<'a>(transcript: &'a [ChatMessage], asked: &str) -> &'a [ChatM
             // at the next user message, so a tick load is not counted.
             let end = transcript[start + 1..]
                 .iter()
-                .position(|message| message.role == ChatRole::User)
+                .position(crate::engine_note::opens_turn)
                 .map_or(transcript.len(), |at| start + 1 + at);
             &transcript[start..end]
         })

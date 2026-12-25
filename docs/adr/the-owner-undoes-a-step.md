@@ -48,6 +48,9 @@ default stays `off`, so nothing changes for a fleet that does not ask.
   `a-colleague-is-not-the-owner`). The `tool_undo:` prefix is reserved, so
   the daemon sends the signal through the runtime. No hook route reaches
   it. The model reads the fixed note of the engine, never who asked.
+- **The note is not a message of a person.** The engine sends the note as a
+  user message. `engine_note` finds it, so it shows on no page, ends no
+  tick, and is not the owner's word for the reviewer (issue #657).
 - **An ask is remembered.** The engine keeps a signal outside the history
   until the run reads it. The stores keep the ask, so a card does not offer
   a step twice, also after a restart.

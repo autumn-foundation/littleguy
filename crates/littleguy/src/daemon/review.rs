@@ -49,11 +49,12 @@ pub(super) enum Decision {
 /// The text of the user turns of `transcript`, then `current`, oldest
 /// first. A tool result is not the owner's word, so it never counts. A
 /// message from a colleague is not the owner's word either (ADR
-/// `a-colleague-is-not-the-owner`).
+/// `a-colleague-is-not-the-owner`), and the engine writes the note of an
+/// undo.
 pub(super) fn owner_words(transcript: &[ChatMessage], current: Option<&str>) -> Vec<String> {
     let mut words: Vec<String> = transcript
         .iter()
-        .filter(|message| message.role == ChatRole::User)
+        .filter(|message| crate::engine_note::opens_turn(message))
         .filter(|message| {
             !message.content.iter().any(
                 |part| matches!(part, ContentPart::Text(text) if crate::guard::is_colleague_text(text)),
@@ -262,6 +263,8 @@ mod tests {
             user("one"),
             ChatMessage::text(ChatRole::Assistant, "the assistant says"),
             page,
+            // The engine writes the note of an undo (issue #657).
+            crate::engine_note::tests::note(),
             user("two"),
         ];
         assert_eq!(

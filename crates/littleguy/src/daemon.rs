@@ -1045,7 +1045,7 @@ pub fn part_of_answer(
     let start = after
         .transcript
         .iter()
-        .rposition(|message| message.role == ChatRole::User)?;
+        .rposition(crate::engine_note::opens_turn)?;
     let text = after.transcript[start + 1..]
         .iter()
         .rev()
@@ -1058,7 +1058,7 @@ pub fn part_of_answer(
 /// The answer to the person who asked `asked`, from the transcript: the
 /// last text of the assistant after the newest message with that text, and
 /// before the next message of anyone. A tick prompt is such a message, so a
-/// tick answer never counts.
+/// tick answer never counts. The note of an undo is not one.
 fn answer_in(transcript: &[autumn_harvest_agent::ChatMessage], asked: &str) -> Response {
     use autumn_harvest_agent::ChatRole;
     let asked = asked.trim();
@@ -1068,7 +1068,7 @@ fn answer_in(transcript: &[autumn_harvest_agent::ChatMessage], asked: &str) -> R
         .and_then(|start| {
             transcript[start + 1..]
                 .iter()
-                .take_while(|message| message.role != ChatRole::User)
+                .take_while(|message| !crate::engine_note::opens_turn(message))
                 .filter(|message| message.role == ChatRole::Assistant)
                 .map(message_text)
                 .filter(|text| !text.is_empty())
@@ -1139,7 +1139,7 @@ fn refused_in_tick(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Stri
     let parts = asked.map_or(&[][..], |asked| &transcript[asked + 1..]);
     let parts = parts
         .iter()
-        .take_while(|message| message.role != ChatRole::User)
+        .take_while(|message| !crate::engine_note::opens_turn(message))
         .flat_map(|message| &message.content);
     // A provider can use a call id again in a later turn, so each result
     // takes the newest call of its id.
@@ -6144,8 +6144,8 @@ fn keep_news(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMessage]
 }
 
 /// The text turns of `transcript`, oldest first. A turn joins the text
-/// parts of one message. Tool calls, tool results and system text are not
-/// turns, and a message with no text is left out.
+/// parts of one message. Tool calls, tool results, system text and the note
+/// of an undo are not turns, and a message with no text is left out.
 fn turns(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Turn> {
     spine(transcript).turns
 }
@@ -6161,6 +6161,11 @@ fn spine(transcript: &[autumn_harvest_agent::ChatMessage]) -> crate::unread::kep
     // tool call before its news.
     let mut after_tick = false;
     for message in transcript {
+        // The engine writes the note of an undo for the model. It ends no
+        // tick (issue #657).
+        if crate::engine_note::is_note(message) {
+            continue;
+        }
         let text = message_text(message);
         if text.is_empty() {
             continue;
@@ -6275,6 +6280,10 @@ mod tests {
         let refused = refused_in_tick(&transcript);
         assert_eq!(refused, ["write_file", "mail_send"]);
         assert!(refused_in_tick(&transcript[9..]).is_empty(), "no tick");
+        // The note of an undo does not end the tick (issue #657).
+        let mut undone = transcript;
+        undone.insert(6, crate::engine_note::tests::note());
+        assert_eq!(refused_in_tick(&undone), ["write_file", "mail_send"]);
         let mut trace = crate::trace::TickTrace {
             run_id: String::from("r:s1"),
             tools: vec![String::from("now"), String::from("fetch")],
@@ -7242,6 +7251,35 @@ mod tests {
                 Speaker::Unprompted,
                 Speaker::Unprompted
             ]
+        );
+    }
+
+    /// The engine writes the note of an undo, not a person. So it is no
+    /// turn, and the news of its tick stays news (issue #657).
+    #[test]
+    fn the_note_of_an_undo_is_no_turn_and_keeps_the_tick() {
+        use autumn_harvest_agent::{ChatMessage, ChatRole};
+        let tick = format!("{}\nCheck your goals.", crate::wake::HEARTBEAT_MARK);
+        let note = crate::engine_note::tests::note;
+        let transcript = vec![
+            ChatMessage::text(ChatRole::User, "hi"),
+            note(),
+            ChatMessage::text(ChatRole::Assistant, "hello"),
+            ChatMessage::text(ChatRole::User, tick),
+            note(),
+            ChatMessage::text(ChatRole::Assistant, "Goal 1 shipped."),
+        ];
+        let from: Vec<Speaker> = turns(&transcript).iter().map(|turn| turn.from).collect();
+        assert_eq!(
+            from,
+            [Speaker::Person, Speaker::Assistant, Speaker::Unprompted]
+        );
+        assert_eq!(
+            answer_in(&transcript, "hi"),
+            Response::Reply {
+                text: String::from("hello"),
+                usage: None
+            }
         );
     }
 
@@ -9647,6 +9685,13 @@ mod tests {
         };
         assert!(text.starts_with("Two."), "{text}");
         assert!(text.contains("I stopped early"), "{text}");
+        // The note of an undo does not start an op (issue #657).
+        let mut undone = after;
+        undone.transcript.push(crate::engine_note::tests::note());
+        assert!(matches!(
+            part_of_answer(None, &undone),
+            Some(Response::Reply { text, .. }) if text.starts_with("Two.")
+        ));
         // An op with no text of its own never takes the text of the op
         // before it.
         let silent = stopped(AgentStop::StepsExhausted, 1, &[""]);

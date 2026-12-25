@@ -12,7 +12,7 @@
 //! keeps the rule.
 
 use anyhow::Result;
-use autumn_harvest_agent::{AgentState, AgentStatus, ChatRole};
+use autumn_harvest_agent::{AgentState, AgentStatus};
 use littleguy_core::{Config, Inbound};
 use littleguy_stores::camel_replies::KeptReply;
 use tokio::sync::mpsc;
@@ -210,7 +210,7 @@ fn answer_again(state: Option<AgentState>, run: Option<&str>, inbound: &Inbound)
             .transcript
             .iter()
             .rev()
-            .find(|message| message.role == ChatRole::User)
+            .find(|message| crate::engine_note::opens_turn(message))
             .is_some_and(|message| message_text(message) == inbound.text.trim());
         (run.is_some() && last.as_deref() == run && asked)
             .then(|| answer_in(&state.transcript, &inbound.text))
@@ -230,5 +230,34 @@ fn outcome(kept: KeptReply) -> Result<String, String> {
         Ok(kept.text)
     } else {
         Err(kept.text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use autumn_harvest_agent::{ChatMessage, ChatRole};
+    use littleguy_core::{ChannelId, MessageId, SenderId};
+
+    use super::*;
+
+    /// The note of an undo is not the message of a later op (issue #657).
+    #[test]
+    fn an_undo_in_the_op_keeps_the_answer_for_a_redelivery() {
+        let inbound = Inbound {
+            channel: ChannelId::new(CAMEL_CHANNEL).unwrap(),
+            sender: SenderId::new("ask").unwrap(),
+            message_id: MessageId::new("m-1").unwrap(),
+            text: String::from("note it"),
+        };
+        let mut state = AgentState::default();
+        state.segments = 1;
+        state.transcript = vec![
+            ChatMessage::text(ChatRole::User, "note it"),
+            crate::engine_note::tests::note(),
+            ChatMessage::text(ChatRole::Assistant, "Done."),
+        ];
+        let run = run_id(&state, 0);
+        let reply = answer_again(Some(state), Some(&run), &inbound);
+        assert_eq!((reply.ok, reply.text.as_str()), (true, "Done."));
     }
 }

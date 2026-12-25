@@ -379,6 +379,73 @@ async fn the_owner_undoes_a_booked_and_a_cancelled_wake() {
     assert!(off.is_some_and(|off| off < 60_000), "the timer: {off:?}");
 }
 
+/// The owner takes back what the assistant did to its ideas and goals
+/// (ADR `a-plan-write-takes-back-itself`). An undo of the first call takes
+/// each later one back too, the newest first.
+#[cfg(feature = "plans")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_undoes_the_writes_of_a_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        call(
+            "p0",
+            "plan",
+            json!({"action": "conclude_idea", "idea": 1, "note": "No."}),
+        ),
+        call(
+            "p1",
+            "plan",
+            json!({"action": "goal_progress", "goal": 1, "note": "Done.", "finished": true}),
+        ),
+        call(
+            "p2",
+            "plan",
+            json!({"action": "add_idea", "title": "New", "body": "why"}),
+        ),
+        call(
+            "p3",
+            "plan",
+            json!({"action": "research_idea", "idea": 2, "note": "More."}),
+        ),
+        call(
+            "p4",
+            "plan",
+            json!({"action": "propose_goal", "title": "Go", "why": "w", "from_idea": 2}),
+        ),
+        call("q1", "pause", json!({})),
+        done(),
+    ]);
+    let mut config = undo_config(ReversibilityMode::Enforce);
+    config.tools.plans = true;
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let now = jiff::Timestamp::now().as_millisecond();
+    stores.add_idea("i", "Old", "why", now).unwrap();
+    let goal = stores
+        .propose_goal("g", "Watch", "why", Some(3600), None, now)
+        .unwrap();
+    stores.accept_goal(goal, now).unwrap();
+    let before = stores.plans().unwrap();
+    let paused = daemon.handle_request(UID, request("u-1", "plan it")).await;
+    assert!(
+        matches!(paused, Response::Waiting { approval: 1, .. }),
+        "no plan call asks"
+    );
+    let after = stores.plans().unwrap();
+    assert_eq!(after.ideas[0].title, "New");
+    assert_eq!(after.goals[0].title, "Go");
+    let steps = waiting(&mut daemon).await.undo;
+    assert_eq!(steps.len(), 5, "{steps:?}");
+    let first = steps.last().unwrap().call.clone();
+    let asked = daemon.handle_request(UID, undo(&first)).await;
+    assert!(matches!(asked, Response::Noted { .. }));
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert_eq!(stores.plans().unwrap(), before);
+    let note = model.undo_note();
+    // The pause goes back too, as the newest call of the unit.
+    assert_eq!(note.matches(": restored;").count(), 6, "{note}");
+}
+
 /// An approval of a call that nobody can take back commits the unit. So an
 /// undo that was asked before it comes too late, and the note says so.
 #[tokio::test(flavor = "multi_thread")]

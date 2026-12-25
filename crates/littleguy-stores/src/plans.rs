@@ -22,9 +22,12 @@
 //! it, and a drop declines the goal.
 //!
 //! Each insert of a tool call carries the key of that call. A retried call
-//! therefore adds one row, and gets back the same id.
+//! therefore adds one row, and gets back the same id. The key also names
+//! the write that an undo takes back (ADR `a-plan-write-takes-back-itself`).
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
+use littleguy_core::plan_undo::{Filed, ended_by, take_note, withdraw};
+use littleguy_core::wake_undo::Step;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::{Failure, SqliteStores};
@@ -226,6 +229,51 @@ fn status(tx: &Transaction<'_>, table: &str, id: i64) -> Result<Option<String>, 
         .optional()?)
 }
 
+/// The status of the row `id` of `table` that the call `key` added, if
+/// the row exists.
+fn status_of_call(
+    tx: &Transaction<'_>,
+    table: &str,
+    id: i64,
+    key: &str,
+) -> Result<Option<String>, Failure> {
+    if keyed(tx, table, key)? == Some(id) {
+        status(tx, table, id)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The note that the call `key` wrote on the item `owner`, and the newest
+/// note of that item, both in `table`.
+fn note_of_call(
+    tx: &Transaction<'_>,
+    table: &str,
+    owner: i64,
+    key: &str,
+) -> Result<Option<(i64, i64)>, Failure> {
+    let column = owner_column(table);
+    Ok(tx
+        .query_row(
+            &format!(
+                "SELECT id, (SELECT MAX(id) FROM {table} WHERE {column} = ?1) \
+                 FROM {table} WHERE key = ?2 AND {column} = ?1"
+            ),
+            params![owner, key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// The column of `table` that names the item of a note.
+fn owner_column(table: &str) -> &'static str {
+    if table == "goal_notes" {
+        "goal"
+    } else {
+        "idea"
+    }
+}
+
 /// The rows of `table` with `status`.
 fn count(tx: &Transaction<'_>, table: &str, status: &str) -> Result<i64, Failure> {
     Ok(tx.query_row(
@@ -244,11 +292,7 @@ fn add_note(
     text: &str,
     now_ms: i64,
 ) -> Result<(), Failure> {
-    let column = if table == "goal_notes" {
-        "goal"
-    } else {
-        "idea"
-    };
+    let column = owner_column(table);
     tx.execute(
         &format!(
             "INSERT INTO {table} ({column}, text, at_ms, key) VALUES (?1, ?2, ?3, ?4) \
@@ -643,6 +687,12 @@ impl SqliteStores {
                 return Ok(Err(refuse(format!("goal {id} is not active"))));
             }
             add_note(tx, "goal_notes", id, key, note, now_ms)?;
+            // The undo of this call puts the check back.
+            tx.execute(
+                "UPDATE goal_notes SET before_ms = \
+                 (SELECT next_check_ms FROM goals WHERE id = ?1) WHERE key = ?2",
+                params![id, key],
+            )?;
             if finished {
                 move_goal(tx, id, GoalStatus::Active, GoalStatus::Done)?;
             } else {
@@ -650,6 +700,139 @@ impl SqliteStores {
             }
             Ok(Ok(()))
         })?
+    }
+
+    /// Takes back the idea `id` that the call `key` filed: the idea is
+    /// dropped. Its row stays, so a late try of the call files nothing.
+    ///
+    /// An idea that has a note, or a goal that waits, stays. So does one
+    /// that is answered or promoted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn undo_idea(&self, key: &str, id: i64) -> Result<Step, AgentError> {
+        self.write(|tx| {
+            let filed = match status_of_call(tx, "ideas", id, key)?.as_deref() {
+                Some("open") => Filed::Waiting,
+                Some("dropped") | None => Filed::Withdrawn,
+                Some(_) => Filed::Decided,
+            };
+            let built_on = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM idea_notes WHERE idea = ?1) \
+                 OR EXISTS (SELECT 1 FROM goals WHERE idea = ?1 AND status = ?2)",
+                params![id, GoalStatus::Proposed.as_str()],
+                |row| row.get(0),
+            )?;
+            let step = withdraw(filed, built_on);
+            if step == Step::Apply {
+                tx.execute(
+                    "UPDATE ideas SET status = 'dropped' WHERE id = ?1",
+                    params![id],
+                )?;
+            }
+            Ok(step)
+        })
+    }
+
+    /// Takes back the goal `id` that the call `key` proposed: the goal is
+    /// declined, and its idea stays open. A goal that the owner accepted
+    /// stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn undo_goal(&self, key: &str, id: i64) -> Result<Step, AgentError> {
+        self.write(|tx| {
+            let found = status_of_call(tx, "goals", id, key)?;
+            let filed = match found.as_deref().map(GoalStatus::parse) {
+                Some(Some(GoalStatus::Proposed)) => Filed::Waiting,
+                Some(Some(GoalStatus::Declined)) | None => Filed::Withdrawn,
+                Some(_) => Filed::Decided,
+            };
+            // Only an active goal takes a note, so nothing names a goal
+            // that waits.
+            let step = withdraw(filed, false);
+            if step == Step::Apply {
+                move_goal(tx, id, GoalStatus::Proposed, GoalStatus::Declined)?;
+            }
+            Ok(step)
+        })
+    }
+
+    /// Takes back the note that the call `key` wrote on the idea `id`. When
+    /// that note concluded the idea, the idea is open again, if
+    /// [`MAX_OPEN_IDEAS`] leaves room.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn undo_idea_note(&self, key: &str, id: i64) -> Result<Step, AgentError> {
+        self.write(|tx| {
+            let note = note_of_call(tx, "idea_notes", id, key)?;
+            let answered = status(tx, "ideas", id)?.as_deref() == Some("answered");
+            let ended = note.is_some_and(|(note, newest)| ended_by(answered, note, newest));
+            let open = count(tx, "ideas", "open")?;
+            let step = take_note(note.is_some(), ended, open, MAX_OPEN_IDEAS);
+            if step == Step::Apply {
+                tx.execute("DELETE FROM idea_notes WHERE key = ?1", params![key])?;
+                if ended {
+                    tx.execute(
+                        "UPDATE ideas SET status = 'open' WHERE id = ?1",
+                        params![id],
+                    )?;
+                }
+            }
+            Ok(step)
+        })
+    }
+
+    /// Takes back the note that the call `key` wrote on the goal `id`. When
+    /// that note finished the goal, the goal is active again, if
+    /// [`MAX_ACTIVE_GOALS`] leaves room.
+    ///
+    /// The next check goes back to its time before the note. A time that
+    /// passed since is due at once. A check that a later note moved stays,
+    /// and so does a goal that the owner dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn undo_goal_note(&self, key: &str, id: i64, now_ms: i64) -> Result<Step, AgentError> {
+        self.write(|tx| {
+            let note = note_of_call(tx, "goal_notes", id, key)?;
+            let stands = status(tx, "goals", id)?.and_then(|text| GoalStatus::parse(&text));
+            let done = stands == Some(GoalStatus::Done);
+            let ended = note.is_some_and(|(note, newest)| ended_by(done, note, newest));
+            let active = count(tx, "goals", GoalStatus::Active.as_str())?;
+            let step = take_note(note.is_some(), ended, active, MAX_ACTIVE_GOALS);
+            if step != Step::Apply {
+                return Ok(step);
+            }
+            let before: Option<i64> = tx.query_row(
+                "SELECT before_ms FROM goal_notes WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )?;
+            tx.execute("DELETE FROM goal_notes WHERE key = ?1", params![key])?;
+            if ended {
+                move_goal(tx, id, GoalStatus::Done, GoalStatus::Active)?;
+            }
+            let last = note.is_some_and(|(note, newest)| note == newest);
+            if ended || (last && stands == Some(GoalStatus::Active)) {
+                // A note from before schema 45 does not know the check. A
+                // goal with an interval always has one, so it is planned
+                // from now.
+                plan_check(tx, id, now_ms)?;
+                if before.is_some() {
+                    tx.execute(
+                        "UPDATE goals SET next_check_ms = ?2 WHERE id = ?1",
+                        params![id, before],
+                    )?;
+                }
+            }
+            Ok(step)
+        })
     }
 
     /// The active goals whose check is due at `now_ms`.
@@ -1541,5 +1724,164 @@ mod tests {
         let idea = plans.ideas.iter().find(|idea| idea.id == 2).unwrap();
         assert_eq!(idea.notes.len(), usize::try_from(LISTED_NOTES).unwrap());
         assert_eq!(idea.notes.last().unwrap().at_ms, 199);
+    }
+
+    /// Each write of one op, taken back newest first, leaves the plans as
+    /// they were (ADR `a-plan-write-takes-back-itself`).
+    #[test]
+    fn an_undo_of_each_write_leaves_the_plans_as_they_were() {
+        let stores = stores();
+        let old = stores.add_idea("i", "Old", "b", 0).unwrap();
+        let goal = stores
+            .propose_goal("g", "Watch", "w", Some(60), None, 0)
+            .unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        let before = stores.plans().unwrap();
+        let new = stores.add_idea("a", "New", "b", 1).unwrap();
+        stores.research_idea("b", new, "n", 2).unwrap();
+        let from = stores
+            .propose_goal("c", "Go", "w", None, Some(new), 3)
+            .unwrap();
+        stores.conclude_idea("d", old, "No.", 4).unwrap();
+        stores
+            .goal_progress("e", goal, "Checked.", false, 5)
+            .unwrap();
+        stores.goal_progress("f", goal, "Done.", true, 6).unwrap();
+        // The idea has a note and a goal, so it cannot go first.
+        assert_eq!(stores.undo_idea("a", new).unwrap(), Step::Conflict);
+        let undo = || {
+            [
+                stores.undo_goal_note("f", goal, 9).unwrap(),
+                stores.undo_goal_note("e", goal, 9).unwrap(),
+                stores.undo_idea_note("d", old).unwrap(),
+                stores.undo_goal("c", from).unwrap(),
+                stores.undo_idea_note("b", new).unwrap(),
+                stores.undo_idea("a", new).unwrap(),
+            ]
+        };
+        assert_eq!(undo(), [Step::Apply; 6]);
+        assert_eq!(stores.plans().unwrap(), before);
+        assert_eq!(undo(), [Step::AlreadyRestored; 6]);
+        assert_eq!(stores.plans().unwrap(), before);
+        // A late try of a filing call finds its row, and files nothing.
+        assert_eq!(stores.add_idea("a", "New", "b", 9).unwrap(), new);
+        assert_eq!(stores.plans().unwrap(), before);
+    }
+
+    /// A decision of the owner stays.
+    #[test]
+    fn an_undo_never_takes_back_what_the_owner_decided() {
+        let stores = stores();
+        let idea = stores.add_idea("a", "Idea", "b", 0).unwrap();
+        let goal = stores
+            .propose_goal("g", "Go", "w", None, Some(idea), 0)
+            .unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        assert_eq!(stores.undo_goal("g", goal).unwrap(), Step::Conflict);
+        assert_eq!(stores.undo_idea("a", idea).unwrap(), Step::Conflict);
+        stores
+            .goal_progress("n", goal, "Checked.", false, 1)
+            .unwrap();
+        stores.drop_goal(goal).unwrap();
+        assert_eq!(stores.undo_goal_note("n", goal, 2).unwrap(), Step::Apply);
+        assert_eq!(stores.plans().unwrap().goals, [], "it stays dropped");
+        // The owner declined, or another call filed the item: nothing to do.
+        let other = stores.propose_goal("h", "No", "w", None, None, 0).unwrap();
+        assert_eq!(stores.undo_goal("g", other).unwrap(), Step::AlreadyRestored);
+        assert_eq!(stores.plans().unwrap().goals.len(), 1);
+        stores.decline_goal(other).unwrap();
+        assert_eq!(stores.undo_goal("h", other).unwrap(), Step::AlreadyRestored);
+    }
+
+    /// The idea was reopened, and another call concluded it. The undo of
+    /// the first conclusion removes its note alone.
+    #[test]
+    fn an_undo_reopens_only_what_its_own_note_ended() {
+        let stores = stores();
+        let idea = stores.add_idea("a", "Idea", "b", 0).unwrap();
+        stores.conclude_idea("c1", idea, "No.", 1).unwrap();
+        stores.reopen_idea(idea).unwrap();
+        stores.conclude_idea("c2", idea, "Still no.", 2).unwrap();
+        assert_eq!(stores.undo_idea_note("c1", idea).unwrap(), Step::Apply);
+        let answered = &stores.plans().unwrap().answered[0];
+        assert_eq!(answered.notes.len(), 1);
+        assert_eq!(answered.notes[0].text, "Still no.");
+        assert_eq!(stores.undo_idea_note("c2", idea).unwrap(), Step::Apply);
+        assert_eq!(stores.plans().unwrap().ideas[0].notes, []);
+    }
+
+    /// A later note of another call moved the check, so the undo of an
+    /// older note leaves the check where it is.
+    #[test]
+    fn an_undo_leaves_a_check_that_a_later_note_moved() {
+        let stores = stores();
+        let goal = stores
+            .propose_goal("g", "Watch", "w", Some(60), None, 0)
+            .unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        let next = || stores.plans().unwrap().goals[0].next_check_ms;
+        stores
+            .goal_progress("n1", goal, "One.", false, 1_000)
+            .unwrap();
+        stores
+            .goal_progress("n2", goal, "Two.", false, 2_000)
+            .unwrap();
+        assert_eq!(stores.undo_goal_note("n1", goal, 9).unwrap(), Step::Apply);
+        assert_eq!(next(), Some(62_000));
+        assert_eq!(stores.undo_goal_note("n2", goal, 9).unwrap(), Step::Apply);
+        assert_eq!(next(), Some(61_000));
+    }
+
+    /// No undo passes a bound of the plans.
+    #[test]
+    fn an_undo_with_no_room_leaves_the_item_ended() {
+        let stores = stores();
+        let idea = stores.add_idea("a", "Idea", "b", 0).unwrap();
+        stores.conclude_idea("c", idea, "No.", 1).unwrap();
+        for n in 0..MAX_OPEN_IDEAS {
+            stores.add_idea(&format!("i{n}"), "More", "b", 2).unwrap();
+        }
+        assert_eq!(stores.undo_idea_note("c", idea).unwrap(), Step::Conflict);
+        assert_eq!(stores.plans().unwrap().answered[0].notes.len(), 1);
+        let active = |n: i64| {
+            let id = stores
+                .propose_goal(&format!("g{n}"), "Go", "w", None, None, 0)
+                .unwrap();
+            assert!(stores.accept_goal(id, 0).unwrap());
+            id
+        };
+        let goal = active(-1);
+        stores.goal_progress("d", goal, "Done.", true, 1).unwrap();
+        for n in 0..MAX_ACTIVE_GOALS {
+            active(n);
+        }
+        assert_eq!(stores.undo_goal_note("d", goal, 2).unwrap(), Step::Conflict);
+    }
+
+    /// A file from before schema 45 has no `before_ms`. A goal that comes
+    /// back is planned from the time of the undo, so it is never lost.
+    #[test]
+    fn a_note_of_an_older_file_plans_the_check_from_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("memory.db");
+        let stores = SqliteStores::open(&path).unwrap();
+        let goal = stores
+            .propose_goal("g", "Watch", "w", Some(60), None, 0)
+            .unwrap();
+        stores.accept_goal(goal, 0).unwrap();
+        stores.goal_progress("d", goal, "Done.", true, 1).unwrap();
+        drop(stores);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE goal_notes DROP COLUMN before_ms; PRAGMA user_version = 43",
+        )
+        .unwrap();
+        drop(conn);
+        let stores = SqliteStores::open(&path).unwrap();
+        assert_eq!(
+            stores.undo_goal_note("d", goal, 5_000).unwrap(),
+            Step::Apply
+        );
+        assert_eq!(stores.plans().unwrap().goals[0].next_check_ms, Some(65_000));
     }
 }

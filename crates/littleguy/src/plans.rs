@@ -17,9 +17,10 @@
 //! Each tool in the request costs room on every model call, so one tool
 //! holds each family of changes, with an `action` (ADR
 //! `one-tool-per-family`). `plan` files, researches and concludes ideas,
-//! and proposes and works on goals. `list_plans` lists them all, and with
-//! a `draft` it reads one skill draft in full. Reads and changes stay in
-//! two tools: a run that may only read keeps `list_plans`.
+//! and proposes and works on goals. It takes back its own write, so it
+//! lives in `plan_tool`. `list_plans` lists them all, and with a `draft`
+//! it reads one skill draft in full. Reads and changes stay in two tools:
+//! a run that may only read keeps `list_plans`.
 //!
 //! `wake` books a wake: a look at something again at a later time
 //! (ADR 0023). The daemon aims the engine timer at the next one. The tool
@@ -34,15 +35,19 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use autumn_harvest_agent::Tool;
+#[cfg(any(feature = "plans", feature = "followups"))]
+use autumn_harvest_agent::ToolContext;
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::flow::labels;
-#[cfg(any(feature = "plans", feature = "skills"))]
+#[cfg(any(feature = "plans", feature = "followups"))]
+use autumn_harvest_agent::reversibility::{Executed, Inverse, TargetRef, UndoToken};
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::{AgentError, ErrorKind};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use autumn_harvest_agent::{FnTool, ToolEffect};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use jiff::Timestamp;
-#[cfg(any(feature = "plans", feature = "skills"))]
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use littleguy_core::call_key;
 use littleguy_stores::SqliteStores;
 #[cfg(feature = "plans")]
@@ -50,11 +55,8 @@ use littleguy_stores::plans::{Goal, Idea, Note};
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 use serde_json::{Value, json};
 
-#[cfg(feature = "plans")]
-use crate::tool_input::{flag, optional_whole};
-
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
 }
 
@@ -66,19 +68,44 @@ fn time(ms: Option<i64>) -> Value {
 }
 
 #[cfg(any(feature = "plans", feature = "skills"))]
-fn refuse(message: impl Into<String>) -> AgentError {
+pub fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
 }
 
 #[cfg(any(feature = "plans", feature = "skills"))]
-fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
+pub fn text<'a>(input: &'a Value, name: &str) -> Result<&'a str, AgentError> {
     littleguy_core::tool_args::text(input, name).map_err(refuse)
 }
 
 #[cfg(any(feature = "plans", feature = "skills"))]
-fn id(input: &Value, name: &str) -> Result<i64, AgentError> {
+pub fn id(input: &Value, name: &str) -> Result<i64, AgentError> {
     littleguy_core::tool_args::whole(&input[name])
         .ok_or_else(|| refuse(format!("`{name}` must be a whole number")))
+}
+
+/// `error` of a call that changed nothing, as a refusal. The store and the
+/// readers of an input give `Tool` for a rule that the call broke, before
+/// any write. The engine reads `Tool` as an unknown outcome.
+#[cfg(any(feature = "plans", feature = "followups"))]
+pub fn as_refusal(error: AgentError) -> AgentError {
+    if error.kind() == ErrorKind::Tool {
+        AgentError::new(ErrorKind::Refused, error.message())
+    } else {
+        error
+    }
+}
+
+/// `answer` with the token that takes the call of `ctx` back from `target`.
+#[cfg(any(feature = "plans", feature = "followups"))]
+pub fn executed(answer: Value, target: String, inverse: Inverse, ctx: &ToolContext) -> Executed {
+    let Ok(target) = TargetRef::new(target) else {
+        return Executed::new(answer);
+    };
+    let mut token = UndoToken::new(call_key(ctx), target, inverse).with_idempotent_inverse();
+    if let Some(until) = ctx.undo_deadline {
+        token = token.with_valid_until(until);
+    }
+    Executed::new(answer).with_undo(token)
 }
 
 #[cfg(feature = "plans")]
@@ -301,12 +328,8 @@ impl Default for WakeLinks {
     }
 }
 
-/// The longest time between two checks of a goal, in minutes.
-#[cfg(feature = "plans")]
-const MAX_CHECK_MINUTES: i64 = littleguy_stores::plans::MAX_CHECK_EVERY_SECS / 60;
-
 #[cfg(any(feature = "plans", feature = "skills"))]
-fn object(properties: &Value, required: &[&str]) -> Value {
+pub fn object(properties: &Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": properties, "required": required})
 }
 
@@ -370,7 +393,7 @@ pub fn tools(
     )));
     // The goal and idea tool comes right after `list_plans`.
     #[cfg(feature = "plans")]
-    let tools = tools.chain(std::iter::once(plan_tool(stores)));
+    let tools = tools.chain(std::iter::once(crate::plan_tool::tool(stores)));
     #[cfg(feature = "skills")]
     let tools = tools.chain(skills.map(|skills| propose_skill(stores, skills)));
     #[cfg(feature = "skills")]
@@ -1383,130 +1406,11 @@ fn active_skills(dir: Option<&std::path::Path>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The refusal of an `action` that a tool does not have.
-#[cfg(feature = "plans")]
-fn unknown_action(action: &str, known: &[&str]) -> AgentError {
-    refuse(format!(
-        "there is no action `{action}`. Use one of: {}",
-        known.join(", ")
-    ))
-}
-
-/// The actions of `plan`. Each one keeps the name of the tool that it
-/// replaced, so a prompt that names one still reads (ADR
-/// `one-tool-per-family`).
-#[cfg(feature = "plans")]
-pub const PLAN_ACTIONS: [&str; 5] = [
-    "add_idea",
-    "research_idea",
-    "conclude_idea",
-    "propose_goal",
-    "goal_progress",
-];
-
-/// `plan`: files, researches and concludes ideas, and proposes and works on
-/// goals. Each call does one `action`.
-#[cfg(feature = "plans")]
-fn plan_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
-    let shared = Arc::clone(stores);
-    FnTool::with_context(
-        "plan",
-        "Change your ideas and goals. One action per call:\n\
-         - add_idea (title, body): file an idea, something worth planning or researching \
-         that might become a goal. File one when the owner mentions something worth \
-         exploring, or when you notice one yourself.\n\
-         - research_idea (idea, note): add a research note to an open idea: what you found, \
-         what is still unknown, and what it would take.\n\
-         - conclude_idea (idea, note): conclude an open idea that your research answered \
-         and that needs no goal. The note says the answer. You cannot conclude an idea \
-         while a goal from it waits for the owner. The idea leaves the open list \
-         of list_plans; the owner sees it under Answered on the Workspace page and can \
-         reopen it. To act on an idea, propose a goal instead.\n\
-         - propose_goal (title, why, check_every_minutes, from_idea): propose a goal, a \
-         thing to do. It does nothing until the owner accepts it on the Workspace page; \
-         tell them you proposed it. Name the idea it comes from, if any. Ask for checks \
-         when the goal means watching something over time.\n\
-         - goal_progress (goal, note, finished): note progress on an active goal, or a \
-         check that found nothing new. A goal with checks is due again one interval \
-         later. Set `finished` when the goal is done.",
-        object(
-            &json!({
-                "action": {"type": "string", "enum": PLAN_ACTIONS},
-                "title": {"type": "string", "description": "add_idea, propose_goal: a short name."},
-                "body": {"type": "string", "description": "add_idea: what the idea is, and why it might matter."},
-                "idea": {"type": "integer", "description": "research_idea, conclude_idea: the id of the idea."},
-                "note": {"type": "string", "description": "research_idea, conclude_idea, goal_progress: the note. For conclude_idea, the answer, and why the idea needs no more work."},
-                "why": {"type": "string", "description": "propose_goal: why it matters, and what done looks like."},
-                "check_every_minutes": {"type": "integer", "minimum": 1, "maximum": MAX_CHECK_MINUTES, "description": "propose_goal: how often to check on it, from one minute to one year, if at all."},
-                "from_idea": {"type": "integer", "description": "propose_goal: the idea that it comes from."},
-                "goal": {"type": "integer", "description": "goal_progress: the id of the goal."},
-                "finished": {"type": "boolean", "description": "goal_progress: the goal is done."},
-            }),
-            &["action"],
-        ),
-        move |input, ctx| {
-            let stores = Arc::clone(&shared);
-            async move {
-                let key = call_key(&ctx);
-                let now = now_ms();
-                match text(&input, "action")? {
-                    "add_idea" => {
-                        let id = stores.add_idea(
-                            &key,
-                            text(&input, "title")?,
-                            text(&input, "body")?,
-                            now,
-                        )?;
-                        Ok(json!({"idea": id}))
-                    }
-                    "research_idea" => {
-                        let idea = id(&input, "idea")?;
-                        stores.research_idea(&key, idea, text(&input, "note")?, now)?;
-                        Ok(json!({"idea": idea, "noted": true}))
-                    }
-                    "conclude_idea" => {
-                        let idea = id(&input, "idea")?;
-                        stores.conclude_idea(&key, idea, text(&input, "note")?, now)?;
-                        Ok(json!({"idea": idea, "status": "answered"}))
-                    }
-                    "propose_goal" => {
-                        let every = optional_whole(&input, "check_every_minutes")?
-                            .map(|minutes| minutes.saturating_mul(60));
-                        let idea = optional_whole(&input, "from_idea")?;
-                        let goal = stores.propose_goal(
-                            &key,
-                            text(&input, "title")?,
-                            text(&input, "why")?,
-                            every,
-                            idea,
-                            now,
-                        )?;
-                        Ok(json!({"goal": goal, "status": "proposed"}))
-                    }
-                    "goal_progress" => {
-                        let goal = id(&input, "goal")?;
-                        let finished = flag(&input, "finished")?;
-                        stores.goal_progress(&key, goal, text(&input, "note")?, finished, now)?;
-                        Ok(json!({"goal": goal, "finished": finished}))
-                    }
-                    other => Err(unknown_action(other, &PLAN_ACTIONS)),
-                }
-            }
-        },
-    )
-    .effect(ToolEffect::Internal)
-    // The store keys each write by the call key, so a call that a
-    // restart starts again lands once (issue #474).
-    .idempotent()
-    .shared()
-}
-
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "plans")]
-    use autumn_harvest_agent::ToolContext;
-
     use super::*;
+    #[cfg(feature = "plans")]
+    use crate::plan_tool::tool as plan_tool;
 
     /// The context of the call `call` in round `step` of one run.
     #[cfg(feature = "plans")]
@@ -1669,7 +1573,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(
                 error.kind(),
-                autumn_harvest_agent::ErrorKind::Tool,
+                autumn_harvest_agent::ErrorKind::Refused,
                 "{every}"
             );
             assert!(error.message().contains(says), "{every}: {error}");

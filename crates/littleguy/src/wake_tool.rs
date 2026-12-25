@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::reversibility::{
-    CompensationStatus, Executed, Inverse, Reversibility, TargetRef, UndoToken,
+    CompensationStatus, Executed, Inverse, Reversibility, UndoToken,
 };
 use autumn_harvest_agent::{AgentError, ErrorKind, Tool, ToolContext, ToolEffect};
 use jiff::Timestamp;
@@ -30,7 +30,7 @@ use littleguy_core::{call_key, tool_args};
 use littleguy_stores::SqliteStores;
 use serde_json::{Value, json};
 
-use crate::plans::WakeLinks;
+use crate::plans::{WakeLinks, as_refusal, executed};
 
 /// The prefix of the target of a wake.
 const TARGET: &str = "wake:";
@@ -48,16 +48,6 @@ const DESCRIPTION: &str = "Book a wake, or cancel one. action=book: you wake on 
 /// A refusal of a call that changed nothing.
 fn refused(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Refused, message)
-}
-
-/// `error` of the store. The store gives `Tool` for a rule that the call
-/// broke, before any write.
-fn from_store(error: AgentError) -> AgentError {
-    if error.kind() == ErrorKind::Tool {
-        refused(error.message())
-    } else {
-        error
-    }
 }
 
 /// An epoch millisecond as RFC 3339, in UTC.
@@ -119,7 +109,7 @@ impl WakeTool {
             let wake = self
                 .stores
                 .add_wake(key, at, about, now)
-                .map_err(from_store)?;
+                .map_err(as_refusal)?;
             self.changed();
             (wake, at)
         };
@@ -173,18 +163,6 @@ impl WakeTool {
             Step::Conflict => CompensationStatus::Conflict,
         })
     }
-}
-
-/// `done` with the token that takes it back.
-fn executed(done: Done, ctx: &ToolContext) -> Executed {
-    let Ok(target) = TargetRef::new(format!("{TARGET}{}", done.wake)) else {
-        return Executed::new(done.answer);
-    };
-    let mut token = UndoToken::new(call_key(ctx), target, done.inverse).with_idempotent_inverse();
-    if let Some(until) = ctx.undo_deadline {
-        token = token.with_valid_until(until);
-    }
-    Executed::new(done.answer).with_undo(token)
 }
 
 impl Tool for WakeTool {
@@ -246,7 +224,10 @@ impl Tool for WakeTool {
         input: Value,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Executed, AgentError>> {
-        let done = self.run(&input, ctx).map(|done| executed(done, ctx));
+        let done = self.run(&input, ctx).map(|done| {
+            let target = format!("{TARGET}{}", done.wake);
+            executed(done.answer, target, done.inverse, ctx)
+        });
         Box::pin(std::future::ready(done))
     }
 

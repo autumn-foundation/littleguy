@@ -147,6 +147,51 @@ pub(super) fn find(db: &RuntimeReads, assistant: &AgentId, words: &str) -> Resul
     })
 }
 
+/// The prefix of the op keys of a chat from zerg. The history leaves those
+/// turns out (ADR `a-named-message-is-a-turn`), and the coach reads them.
+#[cfg(feature = "coach")]
+const ZERG_PREFIX: &str = "zerg-";
+
+/// The last messages that the owner wrote on the web, in the CLI and in
+/// zerg, oldest first, as the coach reads them. A message of a colleague
+/// comes through the same door, and its frame keeps it out.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read.
+#[cfg(feature = "coach")]
+pub(super) fn said(
+    db: &RuntimeReads,
+    assistant: &AgentId,
+) -> Result<Vec<littleguy_core::coach::repeats::Message>> {
+    use littleguy_core::coach::repeats::{MAX_READ, Message, clipped};
+    let mut said = Vec::new();
+    for key_prefix in [crate::client::MESSAGE_ID_PREFIX, ZERG_PREFIX] {
+        let turns = Agent {
+            key_prefix,
+            ..agent(assistant)
+        };
+        let found = conversations::find::find(db, turns, "", MAX_READ, |text| {
+            let text = crate::clock::unstamped(text);
+            let text = clipped(text);
+            (!text.is_empty() && !littleguy_core::colleague::is_framed(&text)).then_some(text)
+        })?;
+        said.extend(
+            found
+                .hits
+                .into_iter()
+                .map(|(place, text)| (place.seq, place.at_ms, text)),
+        );
+    }
+    said.sort_unstable_by_key(|(seq, ..)| *seq);
+    let old = said.len().saturating_sub(MAX_READ);
+    Ok(said
+        .into_iter()
+        .skip(old)
+        .map(|(_, at_ms, text)| Message { at_ms, text })
+        .collect())
+}
+
 /// The turns of one op.
 pub(super) fn op_turns(op: &PastOp) -> Result<Vec<PastTurn>> {
     // The person wrote the text, not the clock line (ADR 0065).

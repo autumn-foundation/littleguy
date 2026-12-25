@@ -225,6 +225,8 @@ pub struct ArmReport {
     pub baseline_ok: bool,
     /// The outcome of each mutant, by name.
     pub mutants: BTreeMap<String, Outcome>,
+    /// Whether the clock stopped the arm before its last mutant.
+    pub cut: bool,
 }
 
 /// The outcome of a summary of `cargo mutants`, or `None` for another one.

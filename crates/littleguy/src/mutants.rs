@@ -60,10 +60,18 @@ pub struct ArmCall {
 
 /// The mutant tool of a toolchain.
 pub trait MutantTool: Send + Sync {
+    /// Downloads what the build of `call` needs, since the arms build
+    /// offline. A failure is no end: the host may hold it all already.
+    fn fetch<'a>(&'a self, _call: &'a ArmCall) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// The names of the mutants of `call.files`.
     fn list<'a>(&'a self, call: &'a ArmCall) -> BoxFuture<'a, Result<Vec<String>, String>>;
 
-    /// Runs the mutants named `names`, and reads what the tests did.
+    /// Runs the mutants named `names`, and reads what the tests did. A
+    /// report that the clock [`cut`](ArmReport::cut) holds the mutants that
+    /// ran in time.
     fn run<'a>(
         &'a self,
         call: &'a ArmCall,
@@ -289,6 +297,34 @@ fn still_runs(stores: &SqliteStores, id: i64) -> bool {
     }
 }
 
+/// The end of a run of `picked` mutants whose two baselines passed.
+fn ending(old: &ArmReport, new: &ArmReport, picked: usize) -> Measured {
+    let compared = mutant_plan::compare(old, new);
+    let judged = compared.judgement;
+    // A mutant that did not run could show the gain, so a cut run rejects
+    // no branch for the lack of one. A lost kill still does. The counts and
+    // the survivors stay, so the agent can act on them.
+    let cut = (new.cut || old.cut) && judged.lost == 0 && judged.gained == 0;
+    let (verdict, reason) = if cut {
+        let reason = format!(
+            "the time ran out after {} of {} mutants, and none of them shows a gain",
+            judged.counted, picked
+        );
+        (Verdict::Unmeasured, reason)
+    } else {
+        (judged.verdict, String::new())
+    };
+    Measured::Ended(MutantEnding {
+        verdict: String::from(verdict.label()),
+        reason,
+        counted: judged.counted,
+        lost: judged.lost,
+        gained: judged.gained,
+        missed: compared.missed,
+        survivors: compared.survivors,
+    })
+}
+
 /// Builds the arms of `run` under `root`, runs both, and judges them.
 async fn measure(
     stores: &SqliteStores,
@@ -327,6 +363,10 @@ async fn measure(
         Ok(names) => names,
         Err(why) => return unmeasured(why),
     };
+    if let Err(why) = settings.tool.fetch(&new_call).await {
+        let why = projects.redact_text(&why);
+        tracing::warn!(run = run.id, %why, "the crates of a mutant run were not fetched");
+    }
     let max = usize::try_from(projects.config.mutants.max_mutants).unwrap_or(usize::MAX);
     let names = mutant_plan::sample(&run.head, names, max);
     if names.is_empty() {
@@ -344,12 +384,26 @@ async fn measure(
             "the tests of the branch fail with no mutant, or the branch does not build",
         );
     }
+    // An empty list of names means every mutant to the tool, so the old arm
+    // must not run with one.
+    if new_report.cut && new_report.mutants.is_empty() {
+        return unmeasured(format!(
+            "the time ran out after 0 of {} mutants",
+            names.len()
+        ));
+    }
     // The old arm is built only now. Code of the new arm that runs in its
     // run then finds no old arm to change.
     if let Err(why) = projects.build_arm(&project, run, root, Arm::Old).await {
         return unmeasured(format!("the old arm was not built: {why}"));
     }
-    let old_report = match settings.tool.run(&old_call, &names).await {
+    // A mutant that the new arm did not reach compares with nothing.
+    let paired: Vec<String> = if new_report.cut {
+        new_report.mutants.keys().cloned().collect()
+    } else {
+        names.clone()
+    };
+    let old_report = match settings.tool.run(&old_call, &paired).await {
         Ok(report) => report,
         Err(why) => return unmeasured(why),
     };
@@ -362,17 +416,7 @@ async fn measure(
              the two suites",
         );
     }
-    let compared = mutant_plan::compare(&old_report, &new_report);
-    let judged = compared.judgement;
-    Measured::Ended(MutantEnding {
-        verdict: String::from(judged.verdict.label()),
-        reason: String::new(),
-        counted: judged.counted,
-        lost: judged.lost,
-        gained: judged.gained,
-        missed: compared.missed,
-        survivors: compared.survivors,
-    })
+    ending(&old_report, &new_report, names.len())
 }
 
 /// `cargo mutants` on the `host` backend.
@@ -394,15 +438,55 @@ pub struct CargoMutants {
 const NO_TOOL: i32 = 90;
 
 /// The script of a call: `$1` is the config file, `$2` the output folder,
-/// `$3` `list` or `run`.
+/// `$3` `list`, `fetch` or `run`, and `$4` the seconds that a run may take.
+///
+/// `cargo mutants` starts each build in a process group of its own. So a
+/// kill of the group of this script would leave the build running. The
+/// script stops the tool with a SIGINT instead: the tool then ends its
+/// build, and the outcomes so far are whole.
+///
+/// The build shares its host with the daemon. On Linux the kernel ends a
+/// process of this script first when the memory runs out, not the daemon.
 const SCRIPT: &str = r#"set -u
+{ echo 1000 >/proc/self/oom_score_adj; } 2>/dev/null
+if [ "$3" = fetch ]; then
+  exec cargo fetch --locked >"$2/fetch.log" 2>&1
+fi
 cargo mutants --version >/dev/null 2>&1 || exit 90
 if [ "$3" = list ]; then
   exec cargo mutants --list --json --config "$1" >"$2/list.json" 2>"$2/list.log"
 fi
-exec cargo mutants --in-place --no-shuffle --baseline run --config "$1" --output "$2" \
-  >"$2/run.log" 2>&1
+cargo mutants --in-place --no-shuffle --baseline run --config "$1" --output "$2" \
+  >"$2/run.log" 2>&1 &
+tool=$!
+{ sleep "$4"; : >"$2/late"; kill -INT "$tool"; } >/dev/null 2>&1 &
+wait "$tool"
+code=$?
+if [ -e "$2/late" ]; then exit 91; fi
+exit "$code"
 "#;
+
+/// The compilers that an arm runs at once. Each one can hold gigabytes, and
+/// cargo would start one per core of the Sprite.
+const BUILD_JOBS: &str = "2";
+
+/// The status of the script when the time of a run is over.
+const LATE: i32 = 91;
+
+/// The seconds that the tool may run inside the wall clock `timeout`. The
+/// rest is for its end, before the backend kills the script.
+fn soft_limit(timeout: Duration) -> u64 {
+    let secs = timeout.as_secs();
+    secs.saturating_sub((secs / 10).clamp(1, 60)).max(1)
+}
+
+/// The reason of an arm that ran out of time with nothing to compare.
+fn too_late(timeout: Duration) -> String {
+    format!(
+        "the mutant tool ran past {} s in one arm",
+        timeout.as_secs()
+    )
+}
 
 /// Whether a run of `cargo mutants` that ended with `code` wrote its
 /// outcome file. 0: all caught. 2: some missed. 3: some timed out. 4: the
@@ -483,8 +567,14 @@ impl CargoMutants {
             .with_arg(path_of(&file))
             .with_arg(path_of(&call.out))
             .with_arg(mode)
-            .with_env("CARGO_NET_OFFLINE", "true")
+            .with_arg(soft_limit(call.timeout).to_string())
+            .with_env("CARGO_NET_OFFLINE", (mode != "fetch").to_string())
             .with_env("CARGO_TERM_COLOR", "never")
+            // Nobody debugs an arm. Debug info only costs a Sprite memory
+            // and disk.
+            .with_env("CARGO_BUILD_JOBS", BUILD_JOBS)
+            .with_env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .with_env("CARGO_PROFILE_TEST_DEBUG", "0")
             .with_env("CARGO_TARGET_DIR", path_of(&call.target));
         let cancel = tokio_util::sync::CancellationToken::new();
         let outcome = runtime
@@ -493,12 +583,7 @@ impl CargoMutants {
             .map_err(|e| format!("the mutant tool did not run: {e}"))?;
         let code = match outcome.status {
             RunStatus::Exited { code } => code,
-            RunStatus::TimedOut => {
-                return Err(format!(
-                    "the mutant tool ran past {} s in one arm",
-                    call.timeout.as_secs()
-                ));
-            }
+            RunStatus::TimedOut => return Err(too_late(call.timeout)),
             RunStatus::Signaled { signal } => {
                 return Err(format!("the mutant tool ended on signal {signal}"));
             }
@@ -511,6 +596,23 @@ impl CargoMutants {
 }
 
 impl MutantTool for CargoMutants {
+    /// `cargo fetch` with the lockfile of the arm. It downloads, and builds
+    /// nothing. A sandbox with no network gets none here.
+    fn fetch<'a>(&'a self, call: &'a ArmCall) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if !self.sandbox.network {
+                return Ok(());
+            }
+            match self.script(call, "", "fetch").await? {
+                0 => Ok(()),
+                code => Err(format!(
+                    "cargo fetch ended with {code}: {}",
+                    tail_of(&call.out.join("fetch.log"))
+                )),
+            }
+        })
+    }
+
     fn list<'a>(&'a self, call: &'a ArmCall) -> BoxFuture<'a, Result<Vec<String>, String>> {
         Box::pin(async move {
             let config = mutant_plan::tool_config(&call.files, None);
@@ -534,6 +636,18 @@ impl MutantTool for CargoMutants {
         Box::pin(async move {
             let config = mutant_plan::tool_config(&call.files, Some(names));
             let code = self.script(call, &config, "run").await?;
+            if code == LATE {
+                // The time can end before the tool writes an outcome.
+                return read_output(&call.out.join("mutants.out/outcomes.json"))
+                    .ok()
+                    .and_then(|text| mutant_plan::parse_outcomes(&text).ok())
+                    .filter(|report| report.baseline_ok)
+                    .map(|report| ArmReport {
+                        cut: true,
+                        ..report
+                    })
+                    .ok_or_else(|| too_late(call.timeout));
+            }
             if !wrote_outcomes(code) {
                 return Err(format!(
                     "cargo mutants ended with {code}: {}",

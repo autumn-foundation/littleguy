@@ -177,6 +177,14 @@ follows the window and clears with a new conversation.
   `a-fact-ends-what-it-makes-false` follows the same rule for an entry that
   changes during its model call. A held edit from before issue 332 can name
   only a part of an entry. It ends as `stale` too.
+- **Amended 2026-12-25: a pass remove takes the mark of its own pass**
+  (issue 648). A remove carries no episode ids. Before this, its mark came
+  from the episodes in the text of the entry that goes. Those belong to the
+  pass that wrote the entry. So a pass that read a page removed a clean fact
+  with no hold, and after a restart a clean pass waited. Now the request of
+  each pass gives the mark of the pass to the entries that it lists. An
+  entry that the last pass did not list counts as marked. A crash between
+  the model turn and the write loses the mark, so that remove waits.
 - **Notes keep today's rule.** `read_note` is outside text as a whole, so
   a note never marks a run as clean. A note can hold what a page said, and
   its reader is marked. The clean-up of ADR `memory-makes-room` moves

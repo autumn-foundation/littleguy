@@ -12,7 +12,6 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -20,6 +19,8 @@ use autumn_harvest::aead_codec::DataKey;
 use littleguy_core::house_keys::is_sealable;
 use san_mateo::{KeyRing, Secret};
 use serde::{Deserialize, Serialize};
+
+use crate::system::private_file;
 
 use super::{DEFAULT_KEY_ID, KEY_ID_VAR, KEY_VAR, RETIRED_VAR, WORKSPACE_KEY, path_for};
 
@@ -141,11 +142,9 @@ impl Store {
     /// Runs `change` on the file under the lock, then writes the file.
     fn update<T>(&self, change: impl FnOnce(&mut Sealed) -> Result<T>) -> Result<T> {
         let lock_path = self.path.with_extension("json.lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).write(true);
+        let lock = private_file(&mut options)
             .open(&lock_path)
             .with_context(|| format!("opening {}", lock_path.display()))?;
         lock.lock()
@@ -160,11 +159,9 @@ impl Store {
     fn write(&self, sealed: &Sealed) -> Result<()> {
         let tmp = self.path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(sealed)?;
-        let mut file: File = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        let mut file: File = private_file(&mut options)
             .open(&tmp)
             .with_context(|| format!("writing {}", tmp.display()))?;
         file.write_all(text.as_bytes())?;
@@ -177,9 +174,7 @@ impl Store {
         // can take the workspace key and leave the snapshots it encrypted.
         let folder = self.path.parent().filter(|p| !p.as_os_str().is_empty());
         let folder = folder.unwrap_or_else(|| Path::new("."));
-        File::open(folder)
-            .and_then(|folder| folder.sync_all())
-            .with_context(|| format!("syncing {}", folder.display()))
+        crate::system::sync_folder(folder).with_context(|| format!("syncing {}", folder.display()))
     }
 
     /// Each name with the id of the key that sealed it, in order.
@@ -227,11 +222,7 @@ impl Store {
             crate::paths::private_folder(folder)?;
         }
         let path = self.path.with_file_name(USE_LOCK);
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
+        private_file(OpenOptions::new().create(true).truncate(false).write(true))
             .open(&path)
             .with_context(|| format!("opening {}", path.display()))
     }

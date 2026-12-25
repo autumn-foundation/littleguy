@@ -13,6 +13,8 @@
 //! The limits do not prove that the meaning stays. The owner reads the edit
 //! before it lands.
 
+pub mod repeats;
+
 use serde_json::Value;
 
 use crate::quote::{self, MAX_QUOTE_CHARS, MIN_QUOTE_WORDS};

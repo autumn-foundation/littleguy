@@ -30,6 +30,7 @@ async fn synced() -> (Rig, Arc<SqliteStores>) {
 }
 
 /// Runs git on the checkout of the project, as the daemon lays it out.
+#[cfg(unix)]
 fn checkout_git(rig: &Rig, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t"])
@@ -130,6 +131,7 @@ async fn issue_and_pull_numbers_alone_are_refused() {
     assert_eq!(kept(&stores), 0);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn each_wrong_handle_stays_unchecked() {
     let (rig, stores) = synced().await;

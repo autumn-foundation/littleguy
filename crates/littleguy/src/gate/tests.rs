@@ -284,9 +284,12 @@ fn the_op_ends_at_the_next_user_message() {
         user("hi"),
         answer.clone(),
         user("[littleguy tick] look around"),
-        answer,
+        answer.clone(),
     ];
     assert_eq!(op_messages(&transcript, "hi").len(), 2);
+    // The note of an undo is still the op (issue #657).
+    let undone = vec![user("hi"), crate::engine_note::tests::note(), answer];
+    assert_eq!(op_messages(&undone, "hi").len(), 3);
 }
 
 #[tokio::test]

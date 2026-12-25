@@ -886,9 +886,11 @@ fn statement_key(sql: &Cow<'_, str>) -> Option<usize> {
     }
 }
 
-/// The file and line of `site`, from `src/` on.
+/// The file and line of `site`, from `src/` on. A build on Windows writes
+/// backslashes, and the profile reads the same on each system.
 fn short_site(site: &Location<'_>) -> String {
-    let file = site.file();
+    let path = site.file().replace('\\', "/");
+    let file = path.as_str();
     let file = file.find("src/").map_or(file, |at| &file[at + 4..]);
     format!("{file}:{}", site.line())
 }

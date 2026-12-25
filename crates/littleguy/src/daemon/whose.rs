@@ -111,7 +111,7 @@ fn after_call(transcript: &[ChatMessage], call: &str) -> Option<String> {
     while end > 0 {
         let start = transcript[..end]
             .iter()
-            .rposition(|message| message.role == ChatRole::User)
+            .rposition(crate::engine_note::opens_turn)
             .unwrap_or(0);
         let turn = &transcript[start..end];
         let of_tick = crate::wake::is_tick(&message_text(&transcript[start]));
@@ -251,6 +251,18 @@ mod tests {
             text(of_request(&record(1, "c-1"), None, &two)).as_deref(),
             Some("my answer")
         );
+    }
+
+    /// The note of an undo comes between the call and the answer, and it
+    /// starts no turn (issue #657).
+    #[test]
+    fn an_undo_in_the_op_keeps_its_answer() {
+        let note = crate::engine_note::tests::note;
+        let mine = vec![user("mine"), call("c-1"), note(), said("my answer")];
+        let found = |turns| text(of_request(&record(1, "c-1"), None, &state(4, "", turns)));
+        assert_eq!(found(mine).as_deref(), Some("my answer"));
+        let news = vec![tick(), note(), call("c-1"), said("private news")];
+        assert_eq!(found(news), None, "a tick answers no person");
     }
 
     #[test]

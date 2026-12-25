@@ -497,9 +497,9 @@ async fn a_refusal_comes_back_when_the_daemon_closes_early() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("old.sock");
-    let listener = tokio::net::UnixListener::bind(&path).unwrap();
+    let listener = crate::local::bind(&path).unwrap();
     let old = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
+        let stream = crate::local::accept(&listener).await.unwrap();
         let (read, mut write) = stream.into_split();
         let mut head = Vec::new();
         read.take(u64::try_from(crate::protocol::MAX_REQUEST_BYTES).unwrap() + 1)

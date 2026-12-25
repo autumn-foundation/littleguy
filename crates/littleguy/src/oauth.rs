@@ -1772,6 +1772,7 @@ proxy = { base_url = "https://eu.widgets.example.com" }
         assert_eq!(rows(&keeper, "sm_integrations"), 1);
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_linked_old_file_stops_the_start() {
         let dir = tempfile::tempdir().unwrap();

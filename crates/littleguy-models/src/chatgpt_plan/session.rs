@@ -2,7 +2,6 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -185,14 +184,15 @@ impl Session {
     ///
     /// An error if there is no usable configuration directory.
     pub fn local() -> Result<Self, AgentError> {
-        let root = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".config"))
-            })
+        let folder = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        // On Windows, the config of a user lives in their roaming profile.
+        let root = folder("XDG_CONFIG_HOME")
+            .or_else(|| folder("APPDATA").filter(|_| cfg!(windows)))
+            .or_else(|| folder("HOME").map(|home| home.join(".config")))
             .filter(|path| path.is_absolute())
             .ok_or_else(|| config("ChatGPT plan needs an absolute configuration directory"))?;
         Ok(Self(root.join("littleguy").join("chatgpt-plan")))
@@ -213,21 +213,18 @@ impl Session {
     }
 
     fn lock(&self) -> Result<File, AgentError> {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.0)
-            .map_err(|_| bad_storage())?;
+        let mut folder = fs::DirBuilder::new();
+        folder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+        folder.create(&self.0).map_err(|_| bad_storage())?;
         self.check_directory()?;
         let path = self.0.join("session.lock");
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|_| bad_storage())?;
+        let mut options = OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let lock = options.open(path).map_err(|_| bad_storage())?;
         let meta = lock.metadata().map_err(|_| bad_storage())?;
         if !meta.is_file() || !private(&meta) {
             return Err(bad_storage());
@@ -302,9 +299,7 @@ impl Session {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) => return Err(bad_storage()),
         }
-        File::open(&self.0)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| bad_storage())
+        sync_folder(&self.0)
     }
 
     fn host(&self) -> Result<String, AgentError> {
@@ -383,7 +378,35 @@ impl Record {
     }
 }
 
+/// Syncs the names in `folder`, so a rename or a removal there lasts.
+#[cfg(unix)]
+fn sync_folder(folder: &Path) -> Result<(), AgentError> {
+    File::open(folder)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| bad_storage())
+}
+
+/// Windows opens no folder as a file. NTFS keeps its names in its own
+/// journal.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Unix side can fail, and both share one signature"
+)]
+const fn sync_folder(_folder: &Path) -> Result<(), AgentError> {
+    Ok(())
+}
+
+/// Windows has no modes. The session is in the profile of the user, which
+/// other users cannot open.
+#[cfg(windows)]
+const fn private(_meta: &fs::Metadata) -> bool {
+    true
+}
+
+#[cfg(unix)]
 fn private(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
     // The six low mode bits grant access to the group or other users.
     meta.uid() == rustix::process::geteuid().as_raw() && meta.mode().trailing_zeros() >= 6
 }
@@ -414,9 +437,7 @@ fn write_private(folder: &Path, name: &str, bytes: &[u8]) -> Result<(), AgentErr
         .and_then(|()| temp.as_file().sync_all())
         .map_err(|_| bad_storage())?;
     temp.persist(folder.join(name)).map_err(|_| bad_storage())?;
-    File::open(folder)
-        .and_then(|dir| dir.sync_all())
-        .map_err(|_| bad_storage())
+    sync_folder(folder)
 }
 
 fn random() -> Result<String, AgentError> {
@@ -700,6 +721,7 @@ pub async fn models(grant: &Grant) -> Result<Vec<String>, AgentError> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn private_storage_serializes_updates_and_refuses_symlinks() {
         let temp = tempfile::tempdir().unwrap();

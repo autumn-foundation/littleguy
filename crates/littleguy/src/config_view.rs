@@ -137,7 +137,12 @@ fn is_set(name: &str) -> bool {
     clippy::too_many_lines,
     reason = "one allow list of fields reads best in one place"
 )]
-pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Window>) -> Value {
+pub fn summary(
+    config: &Config,
+    boot: &Boot,
+    window: Option<crate::window::Window>,
+    keys: &crate::house_keys::HouseKeys,
+) -> Value {
     let features: Vec<&str> = crate::features::ALL
         .iter()
         .filter(|feature| feature.on)
@@ -185,7 +190,7 @@ pub fn summary(config: &Config, boot: &Boot, window: Option<crate::window::Windo
         "tools": {
             "web_fetch": config.tools.web_fetch,
             "web_search": config.tools.web_search,
-            "web_search_key_set": is_set("LG_BRAVE_API_KEY"),
+            "web_search_key_set": crate::tools::search_key(keys).is_some(),
             "files": config.tools.files,
             "runs": config.tools.runs,
             "plans": config.tools.plans,
@@ -389,9 +394,10 @@ pub fn with_summary(
     config: &Config,
     boot: &Boot,
     window: Option<crate::window::Window>,
+    keys: &crate::house_keys::HouseKeys,
 ) -> crate::tools::Tools {
     if config.tools.runs {
-        tools.with([config_tool(summary(config, boot, window))])
+        tools.with([config_tool(summary(config, boot, window, keys))])
     } else {
         tools
     }
@@ -426,6 +432,10 @@ pub fn config_tool(summary: Value) -> Arc<dyn Tool> {
 mod tests {
     use super::*;
 
+    fn keys() -> crate::house_keys::HouseKeys {
+        crate::house_keys::HouseKeys::env_only(Arc::new(|_| None))
+    }
+
     fn boot() -> Boot {
         Boot {
             started_at: "2026-11-17T03:00:00.250Z".parse::<Timestamp>().unwrap(),
@@ -453,7 +463,7 @@ mod tests {
 
     #[test]
     fn the_summary_says_what_is_on_and_leaks_no_id_path_url_or_prompt() {
-        let text = summary(&full(), &boot(), None).to_string();
+        let text = summary(&full(), &boot(), None, &keys()).to_string();
         for private in [
             "123456789012345678",
             "876543210987654321",
@@ -467,7 +477,7 @@ mod tests {
         ] {
             assert!(!text.contains(private), "the summary holds {private}");
         }
-        let value = summary(&full(), &boot(), None);
+        let value = summary(&full(), &boot(), None, &keys());
         assert_eq!(value["heartbeat"]["every_minutes"], 45);
         assert_eq!(value["heartbeat"]["quiet"], "22:00-08:00");
         assert_eq!(value["discord"]["chat"]["allowed_senders"], 1);
@@ -478,9 +488,13 @@ mod tests {
         assert_eq!(value["hooks"]["token_set"], false);
         assert_eq!(value["agent"]["max_request_bytes"], 600_000);
         assert_eq!(value["agent"]["user_about_chars"], 16);
-        assert_eq!(value["compaction"]["at_percent"], 80);
-        assert_eq!(value["compaction"]["max_resets"], 4);
-        assert_eq!(value["compaction"]["notes_bytes"], 8_192);
+        if cfg!(feature = "compaction") {
+            assert_eq!(value["compaction"]["at_percent"], 80);
+            assert_eq!(value["compaction"]["max_resets"], 4);
+            assert_eq!(value["compaction"]["notes_bytes"], 8_192);
+        } else {
+            assert_eq!(value.get("compaction"), Some(&Value::Null));
+        }
         assert_eq!(value["research"]["max_tokens_per_call"], 640_000);
         assert_eq!(value["research"]["concurrency"], 8);
         assert_eq!(value["research"]["max_tokens_per_item"], Value::Null);
@@ -491,13 +505,13 @@ mod tests {
     #[test]
     fn the_summary_shows_the_catalog_and_the_kept_tools() {
         let plain = Config::parse("owner = \"mark\"").unwrap();
-        let value = summary(&plain, &boot(), None);
+        let value = summary(&plain, &boot(), None, &keys());
         assert_eq!(value["tools"]["catalog"], cfg!(feature = "catalog"));
         assert_eq!(value["tools"]["catalog_keep"], serde_json::json!([]));
         let mut off = plain;
         off.tools.catalog = Some(false);
         off.tools.catalog_keep = vec![String::from("run_log")];
-        let value = summary(&off, &boot(), None);
+        let value = summary(&off, &boot(), None, &keys());
         assert_eq!(value["tools"]["catalog"], false);
         assert_eq!(value["tools"]["catalog_keep"][0], "run_log");
     }
@@ -509,7 +523,7 @@ mod tests {
              work_dir = \"/private/app\"\napprove = \"dangerous\"",
         )
         .unwrap();
-        let value = summary(&host, &boot(), None);
+        let value = summary(&host, &boot(), None, &keys());
         assert_eq!(value["sandbox"]["backend"], "host");
         assert_eq!(value["sandbox"]["network"], true);
         assert_eq!(value["sandbox"]["approve"], "dangerous");
@@ -519,26 +533,40 @@ mod tests {
     #[test]
     fn an_absent_section_is_null_and_differs_from_off() {
         let plain = Config::parse("owner = \"mark\"").unwrap();
-        let value = summary(&plain, &boot(), None);
+        let value = summary(&plain, &boot(), None, &keys());
         assert_eq!(value["heartbeat"], Value::Null, "no [heartbeat] section");
         assert_eq!(value["refine"], Value::Null);
         // Compaction runs with its defaults when the config has no section
         // (ADR `the-window-of-the-model-bounds-the-op`).
-        assert_eq!(value["compaction"]["at_percent"], 80);
-        assert_eq!(value["compaction"]["soft_percent"], 60);
+        if cfg!(feature = "compaction") {
+            assert_eq!(value["compaction"]["at_percent"], 80);
+            assert_eq!(value["compaction"]["soft_percent"], 60);
+        } else {
+            assert_eq!(value.get("compaction"), Some(&Value::Null));
+        }
         assert_eq!(value["agent"]["request_cap"], Value::Null, "the engine cap");
         assert_eq!(value["agent"]["model_window"], Value::Null, "not known");
         let off = Config::parse("owner = \"mark\"\n[compaction]\nenabled = false").unwrap();
-        assert_eq!(summary(&off, &boot(), None)["compaction"], Value::Null);
+        assert_eq!(
+            summary(&off, &boot(), None, &keys())["compaction"],
+            Value::Null
+        );
         // The plan of an op is on by default too.
-        assert_eq!(value["plan"]["ops"], "all");
+        if cfg!(feature = "op-plan") {
+            assert_eq!(value["plan"]["ops"], "all");
+        } else {
+            assert_eq!(value.get("plan"), Some(&Value::Null));
+        }
         let no_plan = Config::parse("owner = \"mark\"\n[plan]\nenabled = false").unwrap();
-        assert_eq!(summary(&no_plan, &boot(), None)["plan"], Value::Null);
+        assert_eq!(
+            summary(&no_plan, &boot(), None, &keys())["plan"],
+            Value::Null
+        );
         let found = crate::window::Window {
             tokens: 200_000,
             source: crate::window::Source::Table,
         };
-        let known = summary(&plain, &boot(), Some(found));
+        let known = summary(&plain, &boot(), Some(found), &keys());
         assert_eq!(known["agent"]["request_cap"], 600_000);
         assert_eq!(known["agent"]["model_window"]["tokens"], 200_000);
         assert_eq!(known["agent"]["model_window"]["source"], "table");
@@ -552,14 +580,17 @@ mod tests {
         );
         let five = Config::parse("owner = \"mark\"\n[model]\nprefix_cache_ttl = \"5m\"").unwrap();
         assert_eq!(
-            summary(&five, &boot(), None)["model"]["prefix_cache_ttl"],
+            summary(&five, &boot(), None, &keys())["model"]["prefix_cache_ttl"],
             "5m"
         );
         assert_eq!(value["skills"]["off_without_refine"], true);
         assert_eq!(value["skills"]["catalog"], cfg!(feature = "skill-catalog"));
         assert_eq!(value["skills"]["catalog_keep"], serde_json::json!([]));
         let off = Config::parse("owner = \"mark\"\n[tools]\nfiles = false").unwrap();
-        assert_eq!(summary(&off, &boot(), None)["tools"]["files"], false);
+        assert_eq!(
+            summary(&off, &boot(), None, &keys())["tools"]["files"],
+            false
+        );
         assert!(value["build"]["features"].as_array().is_some());
         assert_eq!(value["agent"]["window"], 80);
         assert_eq!(
@@ -568,7 +599,7 @@ mod tests {
         );
         let still = Config::parse("owner = \"mark\"\nsteady_window = false").unwrap();
         assert_eq!(
-            summary(&still, &boot(), None)["agent"]["steady_window"],
+            summary(&still, &boot(), None, &keys())["agent"]["steady_window"],
             false
         );
     }
@@ -582,7 +613,7 @@ mod tests {
              host = \"lg-mark\"\n",
         )
         .unwrap();
-        let value = summary(&durable, &boot(), None);
+        let value = summary(&durable, &boot(), None, &keys());
         assert_eq!(value["durability"]["replica"], "s3");
         assert_eq!(value["durability"]["rpo_secs"], 45);
         assert_eq!(value["durability"]["fenced_by_zerg"], true);
@@ -594,18 +625,21 @@ mod tests {
         let folder =
             Config::parse("owner = \"mark\"\n[durability.replica]\npath = \"/private/r\"\n")
                 .unwrap();
-        let value = summary(&folder, &boot(), None);
+        let value = summary(&folder, &boot(), None, &keys());
         assert_eq!(value["durability"]["replica"], "folder");
         assert_eq!(value["durability"]["fenced_by_zerg"], false);
         assert!(!value.to_string().contains("/private/r"), "no path");
         let plain = Config::parse("owner = \"mark\"").unwrap();
-        assert_eq!(summary(&plain, &boot(), None)["durability"], Value::Null);
+        assert_eq!(
+            summary(&plain, &boot(), None, &keys())["durability"],
+            Value::Null
+        );
     }
 
     #[test]
     fn the_summary_says_which_boot_and_which_build_it_is() {
         let plain = Config::parse("owner = \"mark\"").unwrap();
-        let value = summary(&plain, &boot(), None);
+        let value = summary(&plain, &boot(), None, &keys());
         assert_eq!(value["boot"]["started_at"], "2026-11-17T03:00:00.250Z");
         assert_eq!(value["boot"]["id"], "00112233aabbccdd");
         assert_eq!(value["build"]["version"], VERSION);

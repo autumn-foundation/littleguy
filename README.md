@@ -16,6 +16,10 @@ cargo run --bin lg -- chat "hello"
 # littleguy (offline): you said 'hello'
 ```
 
+On Windows, download `lg-x86_64-pc-windows-msvc.exe` from the releases as
+`lg.exe`, and run `lg serve` in one terminal and `lg chat "hello"` in
+another. See [On Windows](#on-windows).
+
 The default model is an offline echo, so it needs no key and no network.
 The owner is `$USER` unless a config file names one. To set one up, copy
 [`lg.toml.example`](lg.toml.example) to `~/.config/littleguy/lg.toml`
@@ -97,7 +101,7 @@ tick_reasoning = "low"        # openai and openrouter only
 
 ### Use a ChatGPT plan
 
-On Unix, `lg chatgpt-login` prints a local-browser sign-in link.
+`lg chatgpt-login` prints a local-browser sign-in link.
 Allow ChatGPT plan usage, run `lg chatgpt-models`, then try one task:
 
 ```sh
@@ -112,6 +116,20 @@ line that it prints on the Model keys page of zerg. That host forgets the
 grant, zerg refreshes it, and every agent of yours with
 `provider = "chatgpt-plan"` uses it through zerg
 ([ADR](docs/adr/the-chatgpt-plan-through-a-relay.md)).
+
+## On Windows
+
+`lg` runs on Windows as it does on Linux, with these differences (ADR
+[`lg-runs-on-windows`](docs/adr/lg-runs-on-windows.md)):
+
+- **Folders.** The config is `%APPDATA%\littleguy\lg.toml`, and the data
+  is in `%LOCALAPPDATA%\littleguy`. Read these for `~/.config/littleguy`
+  and `~/.local/share/littleguy` on this page.
+- **Running code is not available yet.** The sandbox needs Linux, so
+  `run_code`, saved scripts and background jobs are off. `lg serve` with a
+  `[sandbox]` in its config stops at start and says so.
+
+No other feature is left out.
 
 ## Build features
 
@@ -1626,8 +1644,7 @@ fresh assistant in the bridge process, at its first prompt, on a database
 of its own in a private temp folder, as `lg run` opens one. It reads the
 config, the model flags and the keys as `lg run` does, and refuses a
 section that `lg run` does not start. The folder goes when the editor
-ends the bridge, so nothing of the session stays. It is Unix only, as
-`lg run` is.
+ends the bridge, so nothing of the session stays.
 
 ```json
 {

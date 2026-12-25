@@ -31,7 +31,8 @@ fn opened(config: &Config) -> (BTreeSet<(String, String)>, BTreeSet<String>) {
 }
 
 /// A config that turns on most tools: the run log, the plans and their
-/// wakes, skills, a sandbox, scripts and jobs.
+/// wakes, skills, a sandbox, scripts and jobs. The code of the last three
+/// runs only on Linux, so another system refuses their sections.
 fn broad(dir: &Path) -> Config {
     let mut config = config();
     config.tools.runs = true;
@@ -41,7 +42,7 @@ fn broad(dir: &Path) -> Config {
     {
         config.refine = Some(littleguy_core::RefineConfig::default());
     }
-    #[cfg(feature = "sandbox")]
+    #[cfg(all(feature = "sandbox", target_os = "linux"))]
     {
         config.sandbox = Some(littleguy_core::SandboxConfig {
             backend: littleguy_core::SandboxBackend::Process,
@@ -52,21 +53,21 @@ fn broad(dir: &Path) -> Config {
             env: littleguy_core::RunEnv::default(),
         });
     }
-    #[cfg(feature = "scripts")]
+    #[cfg(all(feature = "scripts", target_os = "linux"))]
     {
         config.scripts = Some(littleguy_core::ScriptsConfig {
             dir: Some(dir.join("scripts")),
             network: false,
         });
     }
-    #[cfg(feature = "jobs")]
+    #[cfg(all(feature = "jobs", target_os = "linux"))]
     {
         config.jobs = Some(littleguy_core::JobsConfig {
             running: 2,
             limits: littleguy_core::RunLimits::default(),
         });
     }
-    #[cfg(not(feature = "scripts"))]
+    #[cfg(not(all(feature = "scripts", target_os = "linux")))]
     let _ = dir;
     config
 }
@@ -84,13 +85,13 @@ const UNDECLARED: &[&str] = &[
     "editor_edit",
     #[cfg(feature = "catalog")]
     "execute_tool",
-    #[cfg(feature = "scripts")]
+    #[cfg(all(feature = "scripts", target_os = "linux"))]
     "propose_script",
     #[cfg(feature = "skills")]
     "propose_skill",
-    #[cfg(feature = "scripts")]
+    #[cfg(all(feature = "scripts", target_os = "linux"))]
     "run_script",
-    #[cfg(feature = "jobs")]
+    #[cfg(all(feature = "jobs", target_os = "linux"))]
     "start_job",
     #[cfg(feature = "web")]
     "web_fetch",

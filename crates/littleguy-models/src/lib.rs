@@ -15,7 +15,7 @@
 
 #[cfg(feature = "batch")]
 pub mod batch;
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(feature = "chatgpt-plan")]
 pub mod chatgpt_plan;
 #[cfg(feature = "claude")]
 pub mod claude;

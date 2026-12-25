@@ -18,7 +18,6 @@
 
 use std::collections::BTreeSet;
 use std::fs::{File, TryLockError};
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
@@ -89,30 +88,28 @@ pub struct Space {
     pub free: u64,
 }
 
+#[cfg(unix)]
+#[path = "sweep/unix.rs"]
+mod files;
+#[cfg(windows)]
+#[path = "sweep/windows.rs"]
+mod files;
+
 /// The space of the file system that holds `path`.
 ///
 /// # Errors
 ///
-/// Returns the error of `statvfs`.
+/// Returns an error when the file system does not answer.
 pub fn space(path: &Path) -> std::io::Result<Space> {
-    capacity(path).map(|(space, _)| space)
-}
-
-fn capacity(path: &Path) -> std::io::Result<(Space, Option<u64>)> {
-    let stat = rustix::fs::statvfs(path)?;
-    let space = Space {
-        total: stat.f_blocks.saturating_mul(stat.f_frsize),
-        free: stat.f_bavail.saturating_mul(stat.f_frsize),
-    };
-    Ok((space, (stat.f_files > 0).then_some(stat.f_favail)))
+    files::capacity(path).map(|(space, _)| space)
 }
 
 // A missing temp directory must not hide a healthy primary reading.
 fn temp_disk(primary: &Path, temp: &Path) -> Option<super::TempDisk> {
-    if primary.metadata().ok()?.dev() == temp.metadata().ok()?.dev() {
+    if files::disk_of(primary)? == files::disk_of(temp)? {
         return None;
     }
-    let (space, free_inodes) = capacity(temp).ok()?;
+    let (space, free_inodes) = files::capacity(temp).ok()?;
     Some(super::TempDisk {
         path: temp.display().to_string(),
         total_bytes: space.total,
@@ -180,7 +177,7 @@ impl Disk {
     /// Returns why the space cannot be read.
     pub fn health(&self) -> std::io::Result<DiskHealth> {
         let settings = self.settings();
-        let (space, free_inodes) = capacity(&settings.disk_path)?;
+        let (space, free_inodes) = files::capacity(&settings.disk_path)?;
         let temp = temp_disk(&settings.disk_path, &std::env::temp_dir());
         let observed_ms = Some(jiff::Timestamp::now().as_millisecond());
         let state = self.state();
@@ -318,9 +315,7 @@ pub fn sweep(
     folders.sort_by_key(|folder| (folder.kind == FolderKind::Cache, folder.last_used_ms));
     let building = builders();
     // Only a folder on the measured file system frees its space.
-    let disk_dev = std::fs::metadata(&settings.disk_path)
-        .ok()
-        .map(|meta| meta.dev());
+    let disk = files::disk_of(&settings.disk_path);
     let mut report = SweepReport {
         started_ms: now_ms,
         asked,
@@ -335,8 +330,7 @@ pub fn sweep(
             FolderKind::Build => (stale_ms, idle, folder.busy || fresh),
             FolderKind::Cache => (u64::MAX, false, folder.busy || fresh || building),
         };
-        let on_disk =
-            disk_dev.is_some() && std::fs::metadata(path).ok().map(|meta| meta.dev()) == disk_dev;
+        let on_disk = disk.is_some() && files::disk_of(path) == disk;
         let room = if on_disk { short } else { 0 };
         let why = pick(busy, idle_ms, stale, room, asked_all);
         if why == Pick::Keep {
@@ -468,7 +462,7 @@ fn take_locks(path: &Path) -> Option<Vec<File>> {
 }
 
 /// Whether a cargo or a rustc process runs on this machine. A machine
-/// with no `/proc`, such as macOS, cannot tell, so it counts as building
+/// with no `/proc`, such as macOS or Windows, cannot tell, so it counts as building
 /// and keeps each cache.
 fn builders_run() -> bool {
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -553,7 +547,7 @@ pub fn size_and_use(path: &Path) -> (u64, i64) {
     let mut last_ms = i64::MIN;
     // Cargo hard-links each artifact into its profile folder, so a file
     // with more than one link counts once.
-    let mut linked = std::collections::HashSet::new();
+    let mut linked = files::Linked::default();
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -563,19 +557,16 @@ pub fn size_and_use(path: &Path) -> (u64, i64) {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.nlink() <= 1 || linked.insert((meta.dev(), meta.ino())) {
-                bytes = bytes.saturating_add(meta.blocks().saturating_mul(512));
-            }
+            bytes = bytes.saturating_add(linked.bytes_of(&meta));
             if meta.is_dir() {
                 stack.push(entry.path());
             } else {
-                let used_s = meta.mtime().max(meta.atime());
-                last_ms = last_ms.max(used_s.saturating_mul(1000));
+                last_ms = last_ms.max(files::used_ms(&meta));
             }
         }
     }
     if last_ms == i64::MIN {
-        last_ms = std::fs::metadata(path).map_or(0, |meta| meta.mtime().saturating_mul(1000));
+        last_ms = std::fs::metadata(path).map_or(0, |meta| files::changed_ms(&meta));
     }
     (bytes, last_ms)
 }

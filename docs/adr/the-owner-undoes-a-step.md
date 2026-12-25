@@ -8,9 +8,11 @@ Accepted, 2026-12-24, for issue #478.
 
 The engine can undo a step while its op runs (autumn-harvest#3025). It
 needs `Enforce`, a tool that compensates, and an undo source on the
-worker. The notes of `lg` compensate (issue #477), and the engine takes
-back its own memory edits. `[reversibility]` stopped at `shadow` (ADR
-`write-reversibility-in-shadow`), so no owner could ask for an undo.
+worker. The notes of `lg` compensate (issue #477). The engine takes back
+a memory edit only on a store that compensates, and the stores of `lg` did
+not when this ADR was written (issue #658). `[reversibility]` stopped at
+`shadow` (ADR `write-reversibility-in-shadow`), so no owner could ask for an
+undo.
 
 An undo can move only while a call waits. An op that ended has no run to
 signal. So the approval card is the one place where an undo helps.
@@ -48,6 +50,9 @@ default stays `off`, so nothing changes for a fleet that does not ask.
   `a-colleague-is-not-the-owner`). The `tool_undo:` prefix is reserved, so
   the daemon sends the signal through the runtime. No hook route reaches
   it. The model reads the fixed note of the engine, never who asked.
+- **The note is not a message of a person.** The engine sends the note as a
+  user message. `engine_note` finds it, so it shows on no page, ends no
+  tick, and is not the owner's word for the reviewer (issue #657).
 - **An ask is remembered.** The engine keeps a signal outside the history
   until the run reads it. The stores keep the ask, so a card does not offer
   a step twice, also after a restart.
@@ -82,8 +87,10 @@ default stays `off`, so nothing changes for a fleet that does not ask.
   only reads have a waiver. So a write of a file asks, in a chat and on a
   tick. More tools that compensate lower this load. `plan` compensates
   since ADR `a-plan-write-takes-back-itself`.
-- An undo back to a step also takes back each later step, the memory edits
-  of the engine included.
+- An undo back to a step also takes back each later step. A memory edit is
+  such a step since ADR `a-memory-edit-takes-back-its-own-write`. Before
+  it, each memory edit asked, and an approval of one ended the undo of the
+  steps before it.
 - The engine decides at the end. A card can offer a step that the engine
   refuses, because a note changed since, and the note to the model says so.
 - `reversibility` stays a restart section, and the downgrade risk of issue

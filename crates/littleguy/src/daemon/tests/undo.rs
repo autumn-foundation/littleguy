@@ -446,6 +446,52 @@ async fn the_owner_undoes_the_writes_of_a_plan() {
     assert_eq!(note.matches(": restored;").count(), 6, "{note}");
 }
 
+/// The entries of the `memory` block of the assistant.
+async fn facts(stores: &SqliteStores) -> Vec<String> {
+    use autumn_harvest_agent::memory::MemoryStore;
+
+    let scope = crate::memory::assistant_scope("mark");
+    let blocks = MemoryStore::load(stores, &scope).await.unwrap();
+    let block = blocks.into_iter().find(|block| block.label == "memory");
+    block.unwrap().entries
+}
+
+/// Issue #658: a memory edit asks nothing, keeps the undo of the note
+/// before it, and goes back with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_undoes_a_memory_edit_and_the_note_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let add = json!({"action": "add", "block": "memory", "text": "Mark likes tea"});
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        call("m1", "memory", add),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let paused = daemon.handle_request(UID, request("u-1", "note it")).await;
+    assert!(matches!(paused, Response::Waiting { approval: 1, .. }));
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.tool, "pause", "the memory edit does not ask");
+    let tools: Vec<&str> = entry.undo.iter().map(|step| step.tool.as_str()).collect();
+    assert_eq!(tools, ["memory", "note"]);
+    assert_eq!(facts(&stores).await.len(), 1);
+
+    let asked = daemon.handle_request(UID, undo("n1")).await;
+    assert!(matches!(asked, Response::Noted { .. }));
+    let deny = Request::Deny {
+        id: 1,
+        reason: None,
+    };
+    daemon.handle_request(UID, deny).await;
+    assert_eq!(facts(&stores).await, Vec::<String>::new());
+    assert_eq!(drinks(&daemon), "green tea");
+    let note = model.undo_note();
+    assert_eq!(note.matches(": restored;").count(), 2, "{note}");
+}
+
 /// An approval of a call that nobody can take back commits the unit. So an
 /// undo that was asked before it comes too late, and the note says so.
 #[tokio::test(flavor = "multi_thread")]
@@ -683,4 +729,79 @@ async fn the_owner_clears_a_demotion() {
     daemon.handle_request(UID, request("u-2", "hi")).await;
     let after = daemon.handle_request(UID, Request::Reversibility).await;
     assert_eq!(demoted(after), []);
+}
+
+/// The turns of the chat page, by speaker and text.
+async fn page(daemon: &mut Daemon) -> Vec<(Speaker, String)> {
+    let (turns, _, _) = thread(daemon).await;
+    turns
+        .into_iter()
+        .map(|turn| (turn.from, turn.text))
+        .collect()
+}
+
+/// The note of the engine is for the model. The chat page never shows it as
+/// words of the owner (issue #657).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chat_page_never_shows_the_undo_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    daemon.handle_request(UID, request("u-1", "note it")).await;
+    daemon.handle_request(UID, undo("n1")).await;
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert!(model.undo_note().contains("n1"), "the model reads it");
+    assert_eq!(
+        page(&mut daemon).await,
+        [
+            (Speaker::Person, String::from("note it")),
+            (Speaker::Assistant, String::from("Done.")),
+        ]
+    );
+}
+
+/// The news of a tick keeps its label and its badge after an undo (issue
+/// #657).
+#[cfg(all(feature = "followups", any(feature = "discord", feature = "sandbox")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn news_after_an_undo_in_a_tick_still_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let mut config = undo_config(ReversibilityMode::Enforce);
+    config.tools.plans = true;
+    config.permissions.tools.insert(String::from("pause"));
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let hand = clock.clone();
+    let mut daemon = open_paused(dir.path(), &config, &model, true).with_clock(move || hand.now());
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let at = |text: &str| text.parse::<Timestamp>().unwrap().as_millisecond();
+    let (now, due) = (at("2026-11-14T12:00:00Z"), at("2026-11-14T12:30:00Z"));
+    stores.add_wake("w-1", due, "the deploy", now).unwrap();
+    daemon.tick().await.unwrap();
+    clock.set("2026-11-14T12:30:01Z");
+    tick_until(&mut daemon, || !stores.open_approvals().unwrap().is_empty()).await;
+    assert_eq!(drinks(&daemon), "coffee");
+    let entry = waiting(&mut daemon).await;
+    daemon.handle_request(UID, undo(&entry.undo[0].call)).await;
+    let deny = Request::Deny {
+        id: entry.id,
+        reason: None,
+    };
+    daemon.handle_request(UID, deny).await;
+    tick_until(&mut daemon, || model.asked() == 3).await;
+    assert!(model.undo_note().contains("n1"));
+    assert_eq!(
+        page(&mut daemon).await,
+        [(Speaker::Unprompted, String::from("Done."))]
+    );
+    assert_eq!(unread_count(&mut daemon).await, 1);
 }

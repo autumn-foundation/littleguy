@@ -282,7 +282,12 @@ impl View {
     /// It waits on the model. Beside the loop, it holds no chat back.
     #[cfg(feature = "coach")]
     async fn coach(&self, request: &Request) -> Result<Response> {
-        super::coach::answer(self.refine.as_deref(), request).await
+        // Only the repeats read the messages of the owner.
+        let said = match request {
+            Request::CoachRepeats { .. } => super::history::said(&self.runtime, &self.assistant)?,
+            _ => Vec::new(),
+        };
+        super::coach::answer(self.refine.as_deref(), request, &said).await
     }
 
     /// The coach is off in a build without it.
@@ -543,6 +548,25 @@ impl View {
         }
     }
 
+    /// The goals and the ideas.
+    #[cfg(feature = "plans")]
+    fn plans(&self) -> Result<Response> {
+        super::plans::listing_of(&self.config, self.stores.as_deref())
+    }
+
+    /// The goals and the ideas are off in a build without them.
+    #[cfg(not(feature = "plans"))]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the build with plans reads the store of the view, which can fail"
+    )]
+    fn plans(&self) -> Result<Response> {
+        Ok(Response::Off {
+            message: crate::features::missing("goals and ideas", "plans"),
+        })
+    }
+
     /// The answer to `request`, when it is a read. `None` for any other
     /// request, and for a state that the snapshot cannot give.
     pub(super) async fn answer(&self, request: &Request) -> Option<Result<Response>> {
@@ -604,24 +628,21 @@ impl View {
             }
             #[cfg(not(feature = "disk"))]
             Request::Disk | Request::DiskSweep { .. } => Ok(super::disk::answer(request)),
-            #[cfg(feature = "plans")]
-            Request::Plans => super::plans::listing_of(&self.config, self.stores.as_deref()),
+            Request::Plans => self.plans(),
             Request::Skills => self.skills_listing(false),
             Request::SkillConsolidation => self.skills_listing(true),
             // A dry run waits on one model call per item. Beside the loop,
             // it holds no chat, approval or timer back.
             Request::VetKept { name } => self.vet_kept(name.as_deref()).await,
-            Request::CoachQuotes { .. } | Request::CoachTidy { .. } => self.coach(request).await,
+            Request::CoachQuotes { .. }
+            | Request::CoachTidy { .. }
+            | Request::CoachRepeats { .. } => self.coach(request).await,
             #[cfg(feature = "refine")]
             Request::Overlays | Request::OverlayShow { .. } => {
                 super::refine::read(self.refine.as_deref(), request.clone()).await
             }
             #[cfg(feature = "oauth")]
             Request::Connections => crate::oauth::listing(self.connections.as_ref()).await,
-            #[cfg(not(feature = "plans"))]
-            Request::Plans => Ok(Response::Off {
-                message: crate::features::missing("goals and ideas", "plans"),
-            }),
             #[cfg(not(feature = "refine"))]
             Request::Overlays => Ok(Response::Off {
                 message: crate::features::missing("lg refine", "refine"),

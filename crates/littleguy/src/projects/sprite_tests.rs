@@ -495,9 +495,12 @@ fn changes(tree: &Path, op: &Value) -> (u16, Value) {
         } else {
             let file = tree.join(&path);
             let bytes = std::fs::read(&file).unwrap();
+            #[cfg(unix)]
             let mode = std::os::unix::fs::PermissionsExt::mode(
                 &std::fs::metadata(&file).unwrap().permissions(),
             );
+            #[cfg(windows)]
+            let mode = 0;
             files.push(json!({
                 "path": path,
                 "base64": STANDARD.encode(bytes),
@@ -795,6 +798,7 @@ async fn the_shell_mode_never_points_at_the_typed_tools() {
     assert!(!refused.contains("project_edit"), "{refused}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_branch_from_a_project_sprite_keeps_the_executable_bit_of_the_sprite() {
     let (rig, fake) = sprite_rig(false).await;
@@ -853,16 +857,20 @@ async fn a_branch_from_a_project_sprite_keeps_every_check() {
     assert!(refused.contains(".github"), "{refused}");
     std::fs::write(fake.tree().join(".github/workflows/ci.yml"), "on: push\n").unwrap();
     // Windows reads `.github.` as `.github`: the push refuses it too.
-    std::fs::create_dir_all(fake.tree().join(".github./workflows")).unwrap();
-    std::fs::write(fake.tree().join(".github./workflows/x.yml"), "on: evil\n").unwrap();
-    let refused = rig
-        .refused(
-            "propose_branch",
-            json!({"project": "app", "topic": "x", "message": "m"}),
-        )
-        .await;
-    assert!(refused.contains(".github./workflows/x.yml"), "{refused}");
-    std::fs::remove_dir_all(fake.tree().join(".github.")).unwrap();
+    // It also makes no folder of that name, so the fake Sprite needs Unix.
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(fake.tree().join(".github./workflows")).unwrap();
+        std::fs::write(fake.tree().join(".github./workflows/x.yml"), "on: evil\n").unwrap();
+        let refused = rig
+            .refused(
+                "propose_branch",
+                json!({"project": "app", "topic": "x", "message": "m"}),
+            )
+            .await;
+        assert!(refused.contains(".github./workflows/x.yml"), "{refused}");
+        std::fs::remove_dir_all(fake.tree().join(".github.")).unwrap();
+    }
     // A house key in a file is refused.
     std::fs::write(fake.tree().join("key.txt"), "sk-live-0123456789").unwrap();
     let refused = rig
@@ -902,6 +910,8 @@ async fn a_sync_keeps_a_dirty_project_sprite_unless_it_discards() {
     );
 }
 
+// The fake Sprite runs the code in the shell of this machine.
+#[cfg(unix)]
 #[tokio::test]
 async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_call() {
     let (rig, fake) = sprite_rig(false).await;

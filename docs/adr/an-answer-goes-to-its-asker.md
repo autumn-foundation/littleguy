@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-23, by the Warden persona run. It waits for Mark.
+Accepted, 2026-12-24. Mark merged it with #651.
 
 ## Context
 

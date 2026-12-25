@@ -14,6 +14,7 @@ use std::collections::{BTreeSet, HashSet};
 use anyhow::Result;
 use autumn_harvest::ExecutionId;
 use autumn_harvest::jiff::Timestamp;
+use autumn_harvest_agent::memory::MEMORY_TOOL;
 use autumn_harvest_agent::reversibility::{
     ClearTarget, DemotionClear, ReconcileAnswer, ReconcileVerdict, Reversibility, UndoRequest,
     Waiver, WaiverSource, native_key, undo_signal,
@@ -70,24 +71,27 @@ fn demoted_tools(state: &AgentState) -> Vec<DemotedTool> {
 /// `config` waives.
 ///
 /// - Under `enforce`, each tool that only reads.
-/// - Under `shadow`, also each tool that [`enforce_lifts`]. The engine
-///   keeps the class clamp in a shadow run, because such a run holds no
-///   undo token. So without the waiver it counts a stop that `enforce`
-///   would not make.
+/// - Under `shadow`, also each tool that [`enforce_lifts`], and the
+///   `memory` tool of the engine, which `tools` does not hold: the stores
+///   of `lg` take back an edit (ADR
+///   `a-memory-edit-takes-back-its-own-write`). The engine keeps the class
+///   clamp in a shadow run, because such a run holds no undo token. So
+///   without the waiver it counts a stop that `enforce` would not make.
 /// - Under `off`, none.
 pub(super) fn waived_tools(
     config: &Config,
     tools: &[std::sync::Arc<dyn Tool>],
 ) -> BTreeSet<String> {
-    let waives: fn(&dyn Tool) -> bool = match mode_of(config) {
+    let shadow = match mode_of(config) {
         ReversibilityMode::Off => return BTreeSet::new(),
-        ReversibilityMode::Shadow => |tool| reads(tool) || enforce_lifts(tool),
-        ReversibilityMode::Enforce => reads,
+        ReversibilityMode::Shadow => true,
+        ReversibilityMode::Enforce => false,
     };
     tools
         .iter()
-        .filter(|tool| waives(tool.as_ref()))
+        .filter(|tool| reads(tool.as_ref()) || (shadow && enforce_lifts(tool.as_ref())))
         .map(|tool| tool.name().to_owned())
+        .chain(shadow.then(|| MEMORY_TOOL.to_owned()))
         .collect()
 }
 

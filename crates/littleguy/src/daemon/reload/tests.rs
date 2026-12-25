@@ -604,7 +604,8 @@ mod camel {
     fn route(inbox: &Path) -> String {
         format!(
             "[[camel.route]]\nid = \"inbox\"\nfrom = \"file:{}?initialDelay=0&delay=100&delete=true\"\nprompt = \"A file arrived.\"",
-            inbox.display()
+            // TOML reads a backslash as an escape.
+            inbox.display().to_string().replace('\\', "/")
         )
     }
 

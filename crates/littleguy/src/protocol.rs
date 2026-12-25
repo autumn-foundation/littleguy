@@ -339,6 +339,18 @@ pub enum Request {
         /// The answer of the owner.
         answer: String,
     },
+    /// Which corrections the owner gave at least three times in the kept
+    /// messages, each with one line for the standing text. One model call
+    /// quotes the messages, and code checks each quote. Nothing is saved.
+    /// Only the owner may (ADR `a-correction-given-three-times`).
+    CoachRepeats {
+        /// The standing text as it stands in the form. A line that it holds
+        /// does not come back.
+        text: String,
+        /// The repeats that the owner set aside.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        aside: Vec<littleguy_core::coach::repeats::Aside>,
+    },
     /// Start a run of the prompt optimizer. Only the owner may.
     PromptOptimize {
         /// The key of the request. A second request with the same key gets
@@ -2808,6 +2820,13 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         why: Option<String>,
     },
+    /// The corrections that the owner gave at least three times.
+    CoachRepeats {
+        /// The messages of the owner that the model read.
+        read: usize,
+        /// The corrections, at most three.
+        repeats: Vec<littleguy_core::coach::repeats::Repeat>,
+    },
     /// A prompt run waits. For a retry with a key, it names the first run.
     /// That run can be finished.
     PromptRunQueued {
@@ -3984,6 +4003,23 @@ mod tests {
                 tidy,
                 r#"{"kind":"coach_tidy","text":"Be kind.","ask":"Who reads it?","answer":"me"}"#,
             ),
+            (
+                Request::CoachRepeats {
+                    text: String::from("Be kind."),
+                    aside: Vec::new(),
+                },
+                r#"{"kind":"coach_repeats","text":"Be kind."}"#,
+            ),
+            (
+                Request::CoachRepeats {
+                    text: String::from("Be kind."),
+                    aside: vec![littleguy_core::coach::repeats::Aside {
+                        said_ms: vec![10, 20],
+                        at_ms: 30,
+                    }],
+                },
+                r#"{"kind":"coach_repeats","text":"Be kind.","aside":[{"said_ms":[10,20],"at_ms":30}]}"#,
+            ),
         ] {
             assert_eq!(serde_json::to_string(&request).unwrap(), wire);
             assert_eq!(serde_json::from_str::<Request>(wire).unwrap(), request);
@@ -4009,6 +4045,19 @@ mod tests {
             (
                 edit,
                 r#"{"kind":"coach_tidy","edit":{"replace":"kind","with":"kind to me"}}"#,
+            ),
+            (
+                Response::CoachRepeats {
+                    read: 9,
+                    repeats: vec![littleguy_core::coach::repeats::Repeat {
+                        line: String::from("Be brief."),
+                        said: vec![littleguy_core::coach::repeats::Said {
+                            at_ms: 10,
+                            quote: String::from("Too long"),
+                        }],
+                    }],
+                },
+                r#"{"kind":"coach_repeats","read":9,"repeats":[{"line":"Be brief.","said":[{"at_ms":10,"quote":"Too long"}]}]}"#,
             ),
         ] {
             assert_eq!(serde_json::to_string(&answer).unwrap(), wire);

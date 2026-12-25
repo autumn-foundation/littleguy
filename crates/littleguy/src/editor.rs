@@ -141,7 +141,7 @@ impl Socket {
 }
 
 /// The read side of a connection to the daemon.
-type Reader = BufReader<tokio::net::unix::OwnedReadHalf>;
+type Reader = BufReader<crate::local::ReadHalf>;
 
 impl Daemon for Socket {
     async fn call(&self, request: WireRequest) -> Result<WireResponse, DaemonError> {

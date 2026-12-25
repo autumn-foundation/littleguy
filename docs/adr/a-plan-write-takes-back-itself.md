@@ -69,8 +69,7 @@ inside its bound.
   forward would write the note again.
 - An undo that gives `Conflict` stops the walk, so each older step keeps
   its effect. The note to the model says so.
-- An older `lg` does not open a file of schema 45. The memory undo of
-  issue #658 takes schema 44.
+- An older `lg` does not open a file of schema 45.
 
 ## Alternatives
 

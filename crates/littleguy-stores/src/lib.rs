@@ -42,11 +42,15 @@ use std::sync::{Mutex, PoisonError};
 use autumn_harvest_agent::episode::{
     Appended, Cleared, Episode, EpisodeLog, EpisodeStore, PassMark,
 };
-use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore};
+use autumn_harvest_agent::memory::{
+    EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, MemoryUndo, MemoryUndone, Tracked,
+};
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+
+use memory_undo::Rule;
 
 #[cfg(feature = "aletheia")]
 pub mod aletheia;
@@ -72,6 +76,7 @@ pub mod kept_answers;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
+mod memory_undo;
 #[cfg(feature = "skills")]
 pub mod metaskill_edits;
 #[cfg(feature = "mutants")]
@@ -148,6 +153,7 @@ CREATE TABLE IF NOT EXISTS memory_edits (
     scope TEXT NOT NULL,
     key   TEXT NOT NULL,
     error TEXT,
+    outcome TEXT,
     UNIQUE (scope, key)
 );
 CREATE TABLE IF NOT EXISTS episode_logs (
@@ -1275,7 +1281,8 @@ impl SqliteStores {
             block: block.to_owned(),
             old: text.to_owned(),
         };
-        self.apply_now(scope, &op, key, &BTreeSet::new(), whole_entry::remove)
+        self.apply_now(scope, &op, key, &BTreeSet::new(), Rule::WholeEntry)
+            .map(|tracked| tracked.block)
     }
 
     /// Applies one memory edit by `rule`, once for its key.
@@ -1285,50 +1292,62 @@ impl SqliteStores {
         op: &MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-        rule: whole_entry::Rule,
-    ) -> Result<MemoryBlock, AgentError> {
+        rule: Rule,
+    ) -> Result<Tracked, AgentError> {
         self.write(|tx| {
             let mut blocks = self.blocks(tx, scope)?;
-            let stored: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT error FROM memory_edits WHERE scope = ?1 AND key = ?2",
-                    params![scope.as_str(), key.as_str()],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match stored {
+            if let Some(stored) = stored_edit(tx, scope, key)? {
                 // An edit fails only by the rules of `apply_op`, so each stored
                 // error is a refusal. Engine 0.12 gives a refusal the kind
                 // `Refused` (autumn-harvest #3012). A row of an older build holds
                 // a refusal too, so it replays as `Refused` as well.
-                Some(Some(message)) => Ok(Err(AgentError::refused(message))),
-                Some(None) => Ok(current(&blocks, op)),
-                None => {
-                    let result = rule(&mut blocks, op, labels);
-                    tx.execute(
-                        "INSERT INTO memory_edits (scope, key, error) VALUES (?1, ?2, ?3)",
-                        params![
-                            scope.as_str(),
-                            key.as_str(),
-                            result.as_ref().err().map(AgentError::message)
-                        ],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM memory_edits WHERE scope = ?1 AND seq <= \
-                         (SELECT MAX(seq) FROM memory_edits WHERE scope = ?1) - ?2",
-                        params![scope.as_str(), MAX_EDIT_KEYS],
-                    )?;
-                    if result.is_ok() {
-                        tx.execute(
-                            "INSERT INTO memory_scopes (scope, blocks) VALUES (?1, ?2) \
-                             ON CONFLICT (scope) DO UPDATE SET blocks = excluded.blocks",
-                            params![scope.as_str(), encode(&blocks)?],
-                        )?;
-                    }
-                    Ok(result)
-                }
+                return Ok(match stored.error {
+                    Some(message) => Err(AgentError::refused(message)),
+                    None => current(&blocks, op).map(|block| {
+                        Tracked::new(block, memory_undo::rerun(op, stored.outcome.as_deref()))
+                    }),
+                });
             }
+            let result = rule.apply(&mut blocks, op, labels, key);
+            let outcome = result
+                .as_ref()
+                .ok()
+                .and_then(|(_, change)| memory_undo::outcome_of(change.as_ref()?));
+            let error = result.as_ref().err().map(AgentError::message);
+            save_edit(tx, scope, key, error, outcome)?;
+            if result.is_ok() {
+                save_blocks(tx, scope, &blocks)?;
+            }
+            Ok(result.map(|(block, change)| {
+                Tracked::new(block, change.map(|change| memory_undo::undo_of(op, change)))
+            }))
         })?
+    }
+
+    /// Takes the tracked edit `undo` of the call `writer` back, once for
+    /// the undo key `key`.
+    fn undo_now(
+        &self,
+        scope: &MemoryScope,
+        undo: &MemoryUndo,
+        writer: &EditKey,
+        key: &EditKey,
+    ) -> Result<MemoryUndone, AgentError> {
+        self.write(|tx| {
+            let stored = stored_edit(tx, scope, key)?;
+            if let Some(stored) = stored {
+                return Ok(memory_undo::undone_of(stored.outcome.as_deref())
+                    .unwrap_or(MemoryUndone::Conflict));
+            }
+            let mut blocks = self.blocks(tx, scope)?;
+            let held = stored_edit(tx, scope, writer)?.is_some();
+            let undone = memory_undo::run(&mut blocks, undo, writer, held);
+            save_edit(tx, scope, key, None, Some(memory_undo::word(undone)))?;
+            if undone == MemoryUndone::Restored {
+                save_blocks(tx, scope, &blocks)?;
+            }
+            Ok(undone)
+        })
     }
 
     /// The blocks of `scope`, or the template for a new scope.
@@ -1383,13 +1402,10 @@ impl MemoryStore for SqliteStores {
         op: MemoryOp,
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(std::future::ready(self.apply_now(
-            scope,
-            &op,
-            key,
-            &BTreeSet::new(),
-            autumn_harvest_agent::memory::apply_to,
-        )))
+        Box::pin(std::future::ready(
+            self.apply_now(scope, &op, key, &BTreeSet::new(), Rule::Engine)
+                .map(|tracked| tracked.block),
+        ))
     }
 
     fn apply_labelled<'a>(
@@ -1399,13 +1415,40 @@ impl MemoryStore for SqliteStores {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
+        Box::pin(std::future::ready(
+            self.apply_now(scope, &op, key, labels, Rule::Engine)
+                .map(|tracked| tracked.block),
+        ))
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
         Box::pin(std::future::ready(self.apply_now(
             scope,
             &op,
             key,
             labels,
-            autumn_harvest_agent::memory::apply_to,
+            Rule::Tracked,
         )))
+    }
+
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        Box::pin(std::future::ready(self.undo_now(scope, undo, writer, key)))
     }
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {
@@ -1479,6 +1522,68 @@ impl EpisodeStore for SqliteStores {
             Ok(cleared)
         })))
     }
+}
+
+/// What a scope keeps with one edit key.
+struct StoredEdit {
+    /// The refusal of a failed edit.
+    error: Option<String>,
+    /// What a tracked add changed, or what an undo did.
+    outcome: Option<String>,
+}
+
+/// What `scope` keeps with `key`, or `None` when it does not hold the key.
+fn stored_edit(
+    conn: &Connection,
+    scope: &MemoryScope,
+    key: &EditKey,
+) -> Result<Option<StoredEdit>, Failure> {
+    Ok(conn
+        .query_row(
+            "SELECT error, outcome FROM memory_edits WHERE scope = ?1 AND key = ?2",
+            params![scope.as_str(), key.as_str()],
+            |row| {
+                Ok(StoredEdit {
+                    error: row.get(0)?,
+                    outcome: row.get(1)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Keeps `key` with its result, and forgets the oldest keys of `scope`.
+fn save_edit(
+    tx: &Transaction<'_>,
+    scope: &MemoryScope,
+    key: &EditKey,
+    error: Option<&str>,
+    outcome: Option<&str>,
+) -> Result<(), Failure> {
+    tx.execute(
+        "INSERT INTO memory_edits (scope, key, error, outcome) VALUES (?1, ?2, ?3, ?4)",
+        params![scope.as_str(), key.as_str(), error, outcome],
+    )?;
+    tx.execute(
+        "DELETE FROM memory_edits WHERE scope = ?1 AND seq <= \
+         (SELECT MAX(seq) FROM memory_edits WHERE scope = ?1) - ?2",
+        params![scope.as_str(), MAX_EDIT_KEYS],
+    )?;
+    Ok(())
+}
+
+/// Keeps `blocks` as the blocks of `scope`.
+fn save_blocks(
+    tx: &Transaction<'_>,
+    scope: &MemoryScope,
+    blocks: &[MemoryBlock],
+) -> Result<(), Failure> {
+    tx.execute(
+        "INSERT INTO memory_scopes (scope, blocks) VALUES (?1, ?2) \
+         ON CONFLICT (scope) DO UPDATE SET blocks = excluded.blocks",
+        params![scope.as_str(), encode(&blocks)?],
+    )?;
+    Ok(())
 }
 
 /// The block that `op` names, unchanged.
@@ -1719,9 +1824,11 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 43 (ADR `a-booked-wake-takes-back-its-own-write`): the key of
     // the call that cancelled a wake, so only its undo books it again.
     ("wakes", "cancelled_by", "TEXT"),
+    // Version 44 (ADR `a-memory-edit-takes-back-its-own-write`): what a
+    // tracked add changed, or what an undo did, so a retry answers the same.
+    ("memory_edits", "outcome", "TEXT"),
     // Version 45 (ADR `a-plan-write-takes-back-itself`): the next check of
     // the goal before a progress note, so an undo of the note restores it.
-    // Issue 658 takes version 44.
     ("goal_notes", "before_ms", "INTEGER"),
 ];
 

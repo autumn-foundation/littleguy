@@ -127,7 +127,9 @@ pub fn time_of(key: &str, text: &str, day: jiff::civil::Time) -> Result<i64, Age
     if let Ok(at) = text.parse::<jiff::Timestamp>() {
         return Ok(at.as_millisecond());
     }
-    if let Ok(date) = text.parse::<jiff::civil::Date>() {
+    // The parse of a `Date` also takes a time with no zone, and drops its
+    // hour. Such a text is not a date, so the strict format refuses it.
+    if let Ok(date) = jiff::civil::Date::strptime("%Y-%m-%d", text) {
         let at = jiff::tz::TimeZone::UTC
             .to_timestamp(date.to_datetime(day))
             .map_err(|e| refuse(format!("`{key}`: {e}")))?;
@@ -953,6 +955,10 @@ mod tests {
             json!({"query": "tea", "limit": 0}),
             json!({"query": "tea", "limit": "five"}),
             json!({"query": "tea", "as_of": "last spring"}),
+            // A time with no zone is not a whole day.
+            json!({"query": "tea", "as_of": "2026-03-01T09:00:00"}),
+            json!({"query": "tea", "as_of": "2026-03-01 09:00"}),
+            json!({"query": "tea", "as_of": "2026-03-01T09"}),
         ] {
             let error = parse(&input, &scope()).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Tool, "{input}");

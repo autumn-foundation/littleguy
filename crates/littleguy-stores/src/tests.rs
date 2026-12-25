@@ -5,7 +5,8 @@ use std::task::{Context, Poll, Waker};
 use autumn_harvest_agent::AgentStop;
 use autumn_harvest_agent::episode::{Episode, EpisodeStore, PassMark};
 use autumn_harvest_agent::memory::{
-    EditKey, InMemoryMemoryStore, MemoryOp, MemoryScope, MemoryStore,
+    EditKey, InMemoryMemoryStore, MemoryChange, MemoryOp, MemoryScope, MemoryStore, MemoryUndo,
+    MemoryUndone,
 };
 use proptest::prelude::*;
 
@@ -1140,4 +1141,100 @@ fn a_whole_entry_leaves_and_the_longer_one_that_holds_its_text_stays() {
     let part = store.remove_whole(&scope(), "memory", "Mark likes", &EditKey::new("k5"));
     assert!(part.is_err());
     assert_eq!(entries(&store), [long]);
+}
+
+fn replace(old: &str, text: &str) -> MemoryOp {
+    MemoryOp::Replace {
+        block: String::from("memory"),
+        old: String::from(old),
+        text: String::from(text),
+    }
+}
+
+/// Applies `op` as a tracked edit under `key`. Returns its undo.
+fn tracked(store: &SqliteStores, op: MemoryOp, key: &str) -> Option<MemoryUndo> {
+    let labels = BTreeSet::from([String::from("outside")]);
+    now(store.apply_tracked(&scope(), op, &EditKey::new(key), &labels))
+        .unwrap()
+        .undo
+}
+
+/// Takes the edit `writer` back under the key `u-<writer>`.
+fn undo(store: &SqliteStores, undo: &MemoryUndo, writer: &str) -> MemoryUndone {
+    let key = EditKey::new(format!("u-{writer}"));
+    now(store.undo_edit(&scope(), undo, &EditKey::new(writer), &key)).unwrap()
+}
+
+#[test]
+fn an_undo_of_each_memory_edit_puts_the_blocks_back() {
+    let store = SqliteStores::open_in_memory().unwrap();
+    assert!(store.compensates());
+    tracked(&store, add("tea"), "k0").unwrap();
+    tracked(&store, add("rain"), "k1").unwrap();
+    let edits = [add("snow"), replace("tea", "coffee"), remove("tea")];
+    for (n, op) in edits.into_iter().enumerate() {
+        let before = now(MemoryStore::load(&store, &scope())).unwrap();
+        let key = format!("e{n}");
+        let token = tracked(&store, op, &key).unwrap();
+        assert_ne!(now(MemoryStore::load(&store, &scope())).unwrap(), before);
+        assert_eq!(undo(&store, &token, &key), MemoryUndone::Restored);
+        // The text, the labels, the writers and the places are back.
+        assert_eq!(now(MemoryStore::load(&store, &scope())).unwrap(), before);
+        // A retry answers the same, and changes nothing.
+        now(store.apply(&scope(), add("later"), &EditKey::new(format!("l{n}")))).unwrap();
+        let after = entries(&store);
+        assert_eq!(undo(&store, &token, &key), MemoryUndone::Restored);
+        assert_eq!(entries(&store), after);
+        now(store.apply(&scope(), remove("later"), &EditKey::new(format!("m{n}")))).unwrap();
+    }
+}
+
+#[test]
+fn a_retried_add_gives_its_undo_again_and_an_untracked_one_gives_none() {
+    let store = SqliteStores::open_in_memory().unwrap();
+    let first = tracked(&store, add("tea"), "k1");
+    assert_eq!(first.as_ref().unwrap().change, MemoryChange::Appended);
+    assert_eq!(tracked(&store, add("tea"), "k1"), first);
+    let same = tracked(&store, add("tea"), "k2").unwrap();
+    assert_eq!(same.change, MemoryChange::Unchanged);
+    assert_eq!(tracked(&store, add("tea"), "k2").unwrap(), same);
+    // The undo of an add that found its text there leaves the text.
+    assert_eq!(undo(&store, &same, "k2"), MemoryUndone::AlreadyRestored);
+    assert_eq!(entries(&store), ["tea"]);
+    // A key of an older build tells no change, so the call keeps no token.
+    now(store.apply(&scope(), add("rain"), &EditKey::new("k3"))).unwrap();
+    assert_eq!(tracked(&store, add("rain"), "k3"), None);
+}
+
+/// A clear erases the memory for good, so no undo brings its text back.
+#[test]
+fn an_undo_after_a_clear_brings_no_text_back() {
+    let store = SqliteStores::open_in_memory().unwrap();
+    tracked(&store, add("secret"), "k0").unwrap();
+    tracked(&store, add("other secret two"), "k1").unwrap();
+    let removed = tracked(&store, remove("other"), "k2").unwrap();
+    let replaced = tracked(&store, replace("secret", "plain"), "k3").unwrap();
+    now(MemoryStore::clear(&store, &scope())).unwrap();
+    assert_eq!(undo(&store, &removed, "k2"), MemoryUndone::Conflict);
+    assert_eq!(undo(&store, &replaced, "k3"), MemoryUndone::Conflict);
+    assert_eq!(undo(&store, &removed, "k2"), MemoryUndone::Conflict);
+    assert_eq!(entries(&store), Vec::<String>::new());
+}
+
+#[test]
+fn a_version_43_file_keeps_its_edit_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    let store = SqliteStores::open(&path).unwrap();
+    now(store.apply(&scope(), add("tea"), &EditKey::new("k1"))).unwrap();
+    drop(store);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("ALTER TABLE memory_edits DROP COLUMN outcome; PRAGMA user_version = 43;")
+        .unwrap();
+    drop(conn);
+    let store = SqliteStores::open(&path).unwrap();
+    assert_eq!(tracked(&store, add("tea"), "k1"), None);
+    let token = tracked(&store, add("rain"), "k2").unwrap();
+    assert_eq!(undo(&store, &token, "k2"), MemoryUndone::Restored);
+    assert_eq!(entries(&store), ["tea"]);
 }

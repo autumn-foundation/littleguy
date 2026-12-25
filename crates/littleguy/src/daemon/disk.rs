@@ -21,11 +21,7 @@ fn default_cargo_home() -> Option<PathBuf> {
     std::env::var_os("CARGO_HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .map(|home| PathBuf::from(home).join(".cargo"))
-        })
+        .or_else(|| crate::paths::home().map(|home| home.join(".cargo")))
         .filter(|home| home.is_dir())
 }
 

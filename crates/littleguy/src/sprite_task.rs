@@ -27,7 +27,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use littleguy_core::sprite_hold::{HoldStep, hold_step};
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -42,6 +44,7 @@ const EXPIRE_SECS: u64 = 300;
 const REFRESH: Duration = Duration::from_secs(60);
 
 /// How long one call to the socket may take.
+#[cfg(unix)]
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How soon a put that failed tries again. A Sprite pauses about thirty
@@ -333,7 +336,18 @@ async fn put(socket: &Path, name: &str) -> std::io::Result<()> {
     call(socket, "PUT", name, &body).await
 }
 
+/// A Sprite runs Linux, so Windows has no Sprite API to call.
+#[cfg(windows)]
+#[expect(
+    clippy::unused_async,
+    reason = "the Unix side waits, and both share one signature"
+)]
+async fn call(_socket: &Path, _method: &str, _name: &str, _body: &str) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// Sends one call on the socket, and fails unless it answers 2xx.
+#[cfg(unix)]
 async fn call(socket: &Path, method: &str, name: &str, body: &str) -> std::io::Result<()> {
     let run = async {
         let mut stream = UnixStream::connect(socket).await?;
@@ -361,6 +375,7 @@ async fn call(socket: &Path, method: &str, name: &str, body: &str) -> std::io::R
         .map_err(|_| std::io::Error::other("the Sprite API did not answer"))?
 }
 
+#[cfg(unix)]
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};

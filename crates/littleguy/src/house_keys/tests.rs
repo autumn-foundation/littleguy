@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
@@ -50,6 +51,30 @@ fn set(db: &Path, env: &Env, name: &str, value: &str) {
     .unwrap();
 }
 
+#[cfg(feature = "self-debug")]
+#[test]
+fn the_summary_reports_search_key_presence_without_the_name_or_value() {
+    let (_dir, db) = db();
+    let config = littleguy_core::Config::parse("owner = \"mark\"").unwrap();
+    let name = crate::tools::SEARCH_KEY_ENV;
+    let check = |vars, expected: bool| {
+        let keys = HouseKeys::load(&db, vars).unwrap();
+        let boot = crate::config_view::Boot::this_process();
+        let view = crate::config_view::summary(&config, boot, None, &keys);
+        assert_eq!(view["tools"]["web_search_key_set"], expected);
+        let text = view.to_string();
+        assert!(!text.contains(name));
+        assert!(!text.contains("search-fixture"));
+    };
+    check(env(&[]), false);
+    check(env(&[(name, "")]), false);
+    check(env(&[(name, "  ")]), false);
+    check(env(&[(name, "search-fixture")]), true);
+    let ring = env(&[(KEY_VAR, &key(7))]);
+    set(&db, &ring, name, "search-fixture");
+    check(ring, true);
+}
+
 #[test]
 fn with_no_file_each_secret_comes_from_the_environment() {
     let (_dir, db) = db();
@@ -86,6 +111,7 @@ fn a_sealed_key_opens_and_wins_over_the_environment() {
     assert_eq!(lookup("ANTHROPIC_API_KEY").as_deref(), Some("sk-sealed"));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_file_is_private_to_the_owner() {
     let (_dir, db) = db();

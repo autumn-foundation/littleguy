@@ -9,7 +9,8 @@
 //!   by the id of the episode.
 //! - [`PassMarks`] reads the episode ids of each consolidation pass from
 //!   its request. Each episode of a pass takes the mark of the whole pass,
-//!   so a fact that names fewer episodes drops no mark.
+//!   so a fact that names fewer episodes drops no mark. A remove names no
+//!   episode, so it takes the mark of the pass that listed its entry.
 //! - [`Held`] wraps the memory store. It asks the kernel
 //!   (`littleguy_core::held::choose`) what each write does: go in, go in
 //!   with a tag, or wait for the owner.
@@ -17,14 +18,15 @@
 //! The engine labels stay as they are. The wrapper reads its own mark,
 //! never removes a label, and the Rule of Two sees each label as before.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest_agent::episode::{
     Appended, Cleared, Episode, EpisodeLog, EpisodeStore, PassMark,
 };
 use autumn_harvest_agent::memory::{
-    EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, apply_op,
+    EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, MemoryUndo, MemoryUndone, Tracked,
+    apply_op,
 };
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ChatRequest, ContentPart, ErrorKind};
@@ -36,6 +38,7 @@ use littleguy_core::list_marker;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::held::{HeldEdit, HeldEntry, HeldSource, HeldState, NewHeld};
 
+use crate::edit_route::Route;
 use crate::guard::Untrusted;
 
 /// What the `memory` tool reads when its write waits for the owner.
@@ -54,6 +57,14 @@ const MAX_PASS_MARKS: usize = 4_096;
 #[derive(Debug)]
 pub struct PassMarks {
     by_episode: Mutex<HashMap<String, bool>>,
+    /// The entries that the last pass may remove, when that pass is clean.
+    ///
+    /// The engine runs one pass of an agent at a time, and its request lists
+    /// each entry that it can remove. So the last request before a remove is
+    /// the request of its pass. An entry that is not here counts as marked.
+    /// A crash between the model turn and the write loses this set, so the
+    /// remove then waits for the owner.
+    removable: Mutex<HashSet<String>>,
     /// The marks of the episodes, by their ids.
     record: Arc<SqliteStores>,
 }
@@ -64,6 +75,7 @@ impl PassMarks {
     pub fn new(record: Arc<SqliteStores>) -> Self {
         Self {
             by_episode: Mutex::default(),
+            removable: Mutex::default(),
             record,
         }
     }
@@ -96,11 +108,34 @@ impl PassMarks {
             .unwrap_or_else(PoisonError::into_inner);
         sources.is_empty() || sources.iter().any(|id| map.get(id) != Some(&false))
     }
+
+    /// Records the pass that listed `entries`, with the mark `marked`. It
+    /// takes the place of the pass before it.
+    fn note_entries(&self, entries: Vec<String>, marked: bool) {
+        let entries = if marked { Vec::new() } else { entries };
+        *self
+            .removable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = entries.into_iter().collect();
+    }
+
+    /// Whether a pass remove of the entry `old` comes from outside text. The
+    /// episodes in `old` are those of the pass that wrote it, so they say
+    /// nothing about the pass that removes it (issue 648).
+    #[must_use]
+    pub fn marked_remove(&self, old: &str) -> bool {
+        !self
+            .removable
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&one_line(old))
+    }
 }
 
 impl crate::memory::PassNote for PassMarks {
-    /// Notes the marks of the pass of `request`, from the marks of its
-    /// episodes. A store that fails marks the pass.
+    /// Notes the mark of the pass of `request` for its episodes and for the
+    /// entries that it lists, from the marks of its episodes. A store that
+    /// fails marks the pass.
     fn note(&self, request: &ChatRequest) {
         let episodes = episode_ids(request);
         let marked = self.record.any_marked(&episodes).unwrap_or_else(|error| {
@@ -108,6 +143,7 @@ impl crate::memory::PassNote for PassMarks {
             true
         });
         Self::note(self, &episodes, marked);
+        self.note_entries(listed_entries(request), marked);
     }
 }
 
@@ -166,25 +202,44 @@ impl Parts {
 /// `<episode id="...">` of its user messages. The engine escapes each id.
 #[must_use]
 pub fn episode_ids(request: &ChatRequest) -> Vec<String> {
-    const OPEN: &str = "<episode id=\"";
-    let mut ids = Vec::new();
+    between(request, "<episode id=\"", "\"")
+}
+
+/// The block entries in the request of a pass: the text of each
+/// `<fact id="...">`. The engine escapes each entry and puts it on one line.
+fn listed_entries(request: &ChatRequest) -> Vec<String> {
+    between(request, "<fact id=\"", "</fact>")
+        .iter()
+        .filter_map(|fact| fact.split_once("\">"))
+        .map(|(_, entry)| entry.to_owned())
+        .collect()
+}
+
+/// Each unescaped text between `open` and `close` in `request`.
+fn between(request: &ChatRequest, open: &str, close: &str) -> Vec<String> {
+    let mut found = Vec::new();
     for message in &request.messages {
         for part in &message.content {
             let ContentPart::Text(text) = part else {
                 continue;
             };
             let mut rest = text.as_str();
-            while let Some(at) = rest.find(OPEN) {
-                let after = &rest[at + OPEN.len()..];
-                let Some(end) = after.find('"') else {
+            while let Some(at) = rest.find(open) {
+                let after = &rest[at + open.len()..];
+                let Some(end) = after.find(close) else {
                     break;
                 };
-                ids.push(unescape(&after[..end]));
+                found.push(unescape(&after[..end]));
                 rest = &after[end..];
             }
         }
     }
-    ids
+    found
+}
+
+/// `text` with each line break as a space, as the engine lists an entry.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ")
 }
 
 /// `text` with the entities of the engine escape undone.
@@ -395,11 +450,12 @@ impl Held {
     /// Whether the write of `op` under `key` came from outside text.
     fn marked(&self, op: &MemoryOp, key: &EditKey) -> bool {
         if key.as_str().starts_with(PASS_KEY) {
-            let text = match op {
-                MemoryOp::Add { text, .. } | MemoryOp::Replace { text, .. } => text.as_str(),
-                MemoryOp::Remove { old, .. } => old.as_str(),
-            };
-            self.passes.marked(&sources_of(text))
+            match op {
+                MemoryOp::Add { text, .. } | MemoryOp::Replace { text, .. } => {
+                    self.passes.marked(&sources_of(text))
+                }
+                MemoryOp::Remove { old, .. } => self.passes.marked_remove(old),
+            }
         } else {
             self.mark.seen() || self.mark.colleague().seen()
         }
@@ -471,11 +527,14 @@ impl Held {
         op: MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-    ) -> Result<MemoryBlock, AgentError> {
+        route: Route,
+    ) -> Result<Tracked, AgentError> {
         let guarded = held::guarded(op.block());
         let marked = guarded && self.marked(&op, key);
         if !marked || self.policy == OutsidePolicy::Off {
-            return self.inner.apply_labelled(scope, op, key, labels).await;
+            return route
+                .send(self.inner.as_ref(), scope, op, key, labels)
+                .await;
         }
         let pass = key.as_str().starts_with(PASS_KEY);
         let write = self.read(scope, &op, pass).await?;
@@ -484,7 +543,11 @@ impl Held {
         // Under hold, `appliable` gives that error.
         let old_tagged = write.old_entry.as_deref().is_none_or(held::tagged);
         match held::choose(self.policy, guarded, marked, write.as_edit, old_tagged) {
-            Choice::Write => self.inner.apply_labelled(scope, op, key, labels).await,
+            Choice::Write => {
+                route
+                    .send(self.inner.as_ref(), scope, op, key, labels)
+                    .await
+            }
             Choice::Tag => {
                 let op = match op {
                     MemoryOp::Add { block, text } => MemoryOp::Add {
@@ -498,9 +561,15 @@ impl Held {
                     },
                     remove @ MemoryOp::Remove { .. } => remove,
                 };
-                self.inner.apply_labelled(scope, op, key, labels).await
+                route
+                    .send(self.inner.as_ref(), scope, op, key, labels)
+                    .await
             }
-            Choice::Hold => self.hold(scope, op, key, labels, &write).await,
+            // Nothing went in, so there is nothing to undo.
+            Choice::Hold => self
+                .hold(scope, op, key, labels, &write)
+                .await
+                .map(|block| Tracked::new(block, None)),
         }
     }
 
@@ -558,7 +627,9 @@ impl Held {
             "a memory write from outside text waits for the owner"
         );
         if !pass {
-            return Err(AgentError::new(ErrorKind::Tool, HELD_REPLY));
+            // A refusal: the edit changed no memory. Another kind reads as an
+            // unknown outcome under `enforce`, and holds the next edit.
+            return Err(AgentError::refused(HELD_REPLY));
         }
         // The pass counts the fact as written, so its episodes do not stay
         // pending. The block stays as it was.
@@ -584,7 +655,11 @@ impl MemoryStore for Held {
         op: MemoryOp,
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(async move { self.apply_held(scope, op, key, &BTreeSet::new()).await })
+        Box::pin(async move {
+            self.apply_held(scope, op, key, &BTreeSet::new(), Route::Plain)
+                .await
+                .map(|tracked| tracked.block)
+        })
     }
 
     fn apply_labelled<'a>(
@@ -594,7 +669,35 @@ impl MemoryStore for Held {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(self.apply_held(scope, op, key, labels))
+        Box::pin(async move {
+            self.apply_held(scope, op, key, labels, Route::Plain)
+                .await
+                .map(|tracked| tracked.block)
+        })
+    }
+
+    fn compensates(&self) -> bool {
+        self.inner.compensates()
+    }
+
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
+        Box::pin(self.apply_held(scope, op, key, labels, Route::Tracked))
+    }
+
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        self.inner.undo_edit(scope, undo, writer, key)
     }
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {

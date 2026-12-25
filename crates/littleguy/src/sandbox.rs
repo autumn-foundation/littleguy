@@ -797,7 +797,7 @@ fn firecracker(_config: &FirecrackerConfig) -> Result<Arc<dyn Backend>> {
 /// The error for a `backend` that this system does not have.
 fn only_on_linux(backend: &str) -> String {
     format!(
-        "the {backend} sandbox backend runs only on Linux, and this lg runs on {}",
+        "lg cannot run code on {} yet: the {backend} sandbox backend runs only on Linux. Remove [sandbox] from the config to start without run_code",
         std::env::consts::OS
     )
 }
@@ -1056,6 +1056,8 @@ mod tests {
         }
     }
 
+    // The process backend runs only on Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_owner_path_comes_before_the_engine_path() {
         let mut settings = config(littleguy_core::SandboxLimits::default());
@@ -1081,6 +1083,8 @@ mod tests {
         }
     }
 
+    // The process backend runs only on Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_runtime_takes_the_owner_limits() {
         let limits = littleguy_core::SandboxLimits {
@@ -1107,6 +1111,8 @@ mod tests {
         assert_eq!(policy.max_limits.max_file_bytes, 512 << 20);
     }
 
+    // The process backend runs only on Linux.
+    #[cfg(target_os = "linux")]
     #[cfg(feature = "jobs")]
     #[test]
     fn the_job_runtime_gives_the_job_limits_to_a_call_that_asks_none() {

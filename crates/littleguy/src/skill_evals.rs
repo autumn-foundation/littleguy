@@ -1422,10 +1422,7 @@ fn fresh_dir(prefix: &str) -> Result<PathBuf> {
         .map_or(0, |since| since.as_nanos());
     let made = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{made}", std::process::id()));
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
+    crate::system::private_dir()
         .create(&dir)
         .with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)

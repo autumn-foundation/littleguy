@@ -239,7 +239,12 @@ async fn tally_after(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_note_write_and_a_read_count_no_stop_in_shadow_as_under_enforce() {
     let write = serde_json::json!({"action": "write", "name": "todo", "text": "buy milk"});
-    let calls = [("note", write), ("read_note", serde_json::json!({}))];
+    let add = serde_json::json!({"action": "add", "block": "memory", "text": "Mark likes tea"});
+    let calls = [
+        ("note", write),
+        ("memory", add),
+        ("read_note", serde_json::json!({})),
+    ];
     for (name, arguments) in calls {
         for mode in [ReversibilityMode::Shadow, ReversibilityMode::Enforce] {
             let tally = Box::pin(tally_after(mode, name, arguments.clone(), 2)).await;
@@ -311,5 +316,6 @@ fn each_mode_waives_only_what_enforce_would_run() {
     assert!(!enforce.contains("note"), "enforce reads the lifted class");
     let mut shadow = waived(ReversibilityMode::Shadow);
     assert!(shadow.remove("note"));
+    assert!(shadow.remove("memory"), "the stores take back an edit");
     assert_eq!(shadow, enforce, "a claim with no undo gets no waiver");
 }

@@ -43,6 +43,7 @@ fn a_command_shows_as_one_short_line() {
 /// A link to a file that does not exist does not resolve, but a write
 /// follows it. So it counts as outside, also when the link sits inside.
 #[cfg(unix)]
+#[cfg(unix)]
 #[test]
 fn a_dangling_link_counts_as_outside() {
     let dir = tempfile::tempdir().unwrap();
@@ -57,6 +58,7 @@ fn a_dangling_link_counts_as_outside() {
 
 /// A file and a link to it are one file, also a new file in a linked
 /// folder.
+#[cfg(unix)]
 #[cfg(unix)]
 #[test]
 fn a_link_and_its_file_are_one_file() {

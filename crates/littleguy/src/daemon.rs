@@ -40,13 +40,13 @@ use littleguy_core::{
 };
 use littleguy_stores::SqliteStores;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tracing::Instrument as _;
 
 use crate::approvals::Requester;
 use crate::camel::Camel;
 use crate::chats::Chats;
+use crate::local;
 #[cfg(feature = "oauth")]
 use crate::oauth::Connections;
 use crate::pairs::{Entry, PairStore};
@@ -1045,7 +1045,7 @@ pub fn part_of_answer(
     let start = after
         .transcript
         .iter()
-        .rposition(|message| message.role == ChatRole::User)?;
+        .rposition(crate::engine_note::opens_turn)?;
     let text = after.transcript[start + 1..]
         .iter()
         .rev()
@@ -1058,7 +1058,7 @@ pub fn part_of_answer(
 /// The answer to the person who asked `asked`, from the transcript: the
 /// last text of the assistant after the newest message with that text, and
 /// before the next message of anyone. A tick prompt is such a message, so a
-/// tick answer never counts.
+/// tick answer never counts. The note of an undo is not one.
 fn answer_in(transcript: &[autumn_harvest_agent::ChatMessage], asked: &str) -> Response {
     use autumn_harvest_agent::ChatRole;
     let asked = asked.trim();
@@ -1068,7 +1068,7 @@ fn answer_in(transcript: &[autumn_harvest_agent::ChatMessage], asked: &str) -> R
         .and_then(|start| {
             transcript[start + 1..]
                 .iter()
-                .take_while(|message| message.role != ChatRole::User)
+                .take_while(|message| !crate::engine_note::opens_turn(message))
                 .filter(|message| message.role == ChatRole::Assistant)
                 .map(message_text)
                 .filter(|text| !text.is_empty())
@@ -1139,7 +1139,7 @@ fn refused_in_tick(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Stri
     let parts = asked.map_or(&[][..], |asked| &transcript[asked + 1..]);
     let parts = parts
         .iter()
-        .take_while(|message| message.role != ChatRole::User)
+        .take_while(|message| !crate::engine_note::opens_turn(message))
         .flat_map(|message| &message.content);
     // A provider can use a call id again in a later turn, so each result
     // takes the newest call of its id.
@@ -2412,6 +2412,7 @@ impl Daemon {
             | Request::DiskSweep { .. }
             | Request::CoachQuotes { .. }
             | Request::CoachTidy { .. }
+            | Request::CoachRepeats { .. }
             | Request::Plans
             | Request::Conversations
             | Request::Conversation { .. }
@@ -4527,31 +4528,19 @@ fn cli_inbound(uid: u32, message_id: String, text: String) -> Result<Inbound> {
 /// Binds the private socket at `path`.
 ///
 /// A socket file that no daemon answers on is stale, and is removed. A live
-/// one is an error. The socket gets mode 0600, so only its owner connects.
+/// one is an error. Only the owner connects (see [`local`]).
 ///
 /// # Errors
 ///
 /// Returns an error when another daemon answers on `path`, or the bind fails.
-pub async fn bind(path: &Path) -> Result<UnixListener> {
+pub async fn bind(path: &Path) -> Result<local::Listener> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         crate::paths::private_folder(parent)?;
     }
-    if path.exists() {
-        if UnixStream::connect(path).await.is_ok() {
-            bail!("a daemon already answers on {}", path.display());
-        }
-        std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))?;
+    if local::connect(path).await.is_ok() {
+        bail!("a daemon already answers on {}", path.display());
     }
-    let listener =
-        UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
-    set_private(path)?;
-    Ok(listener)
-}
-
-fn set_private(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("setting the mode of {}", path.display()))
+    local::bind(path)
 }
 
 /// One piece of work for the runtime task.
@@ -5216,7 +5205,7 @@ async fn hook_tick(daemon: &mut Daemon) -> Ticked {
 /// Returns an error only when the loop cannot start.
 pub fn run(
     daemon: Daemon,
-    listener: UnixListener,
+    listener: local::Listener,
     links: Links,
     camel: Option<Camel>,
     jobs: Jobs,
@@ -5381,7 +5370,7 @@ async fn stop_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
-    listener: UnixListener,
+    listener: local::Listener,
     links: Links,
     mut camel: Option<Camel>,
     jobs: Jobs,
@@ -5614,14 +5603,14 @@ async fn decide_press(jobs: &mpsc::Sender<Sent>, press: Press) -> Option<gate::P
 }
 
 async fn accept_loop(
-    listener: UnixListener,
+    listener: local::Listener,
     tx: mpsc::Sender<Sent>,
     live: Arc<live::Live>,
     reads: Arc<Reads>,
 ) {
     loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
+        match local::accept(&listener).await {
+            Ok(stream) => {
                 let tx = tx.clone();
                 let live = Arc::clone(&live);
                 let reads = Arc::clone(&reads);
@@ -5641,7 +5630,7 @@ async fn accept_loop(
 
 /// Writes one JSON line.
 async fn write_line(
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    write: &mut local::WriteHalf,
     line: &(impl serde::Serialize + Sync),
 ) -> Result<()> {
     let mut out = serde_json::to_vec(line)?;
@@ -5694,7 +5683,7 @@ async fn stream_chat(
     watch: Watch<'_>,
     tx: &mpsc::Sender<Sent>,
     taps: &live::Live,
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    write: &mut local::WriteHalf,
 ) -> Result<Response> {
     let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
     let message_id = match watch {
@@ -5736,7 +5725,7 @@ const HANG_UP_CHECK: Duration = Duration::from_secs(1);
 async fn relay(
     answer: oneshot::Receiver<Response>,
     mut taken: mpsc::Receiver<live::Piece>,
-    write: &mut tokio::net::unix::OwnedWriteHalf,
+    write: &mut local::WriteHalf,
 ) -> Result<Response> {
     let mut answer = std::pin::pin!(answer);
     let mut written = Ok(());
@@ -5772,12 +5761,9 @@ async fn relay(
 ///
 /// The bridge closes its write side after it sends its request. So an end
 /// of file on the read side is not a hang-up.
-async fn hung_up(write: &tokio::net::unix::OwnedWriteHalf) {
-    loop {
-        match write.ready(tokio::io::Interest::WRITABLE).await {
-            Ok(ready) if !ready.is_write_closed() => tokio::time::sleep(HANG_UP_CHECK).await,
-            _ => return,
-        }
+async fn hung_up(write: &local::WriteHalf) {
+    while local::open(write).await {
+        tokio::time::sleep(HANG_UP_CHECK).await;
     }
 }
 
@@ -5837,18 +5823,18 @@ fn owner_only(uid: u32, reads: &Reads, answer: impl FnOnce() -> Response) -> Res
 }
 
 async fn serve_connection(
-    stream: UnixStream,
+    stream: local::Stream,
     tx: mpsc::Sender<Sent>,
     taps: &live::Live,
     reads: &Reads,
 ) -> Result<()> {
-    let peer = stream.peer_cred().context("reading the peer credentials")?;
-    let uid = peer.uid();
+    let peer = local::caller(&stream).context("reading the peer credentials")?;
+    let uid = peer.uid;
     let (read, mut write) = stream.into_split();
     // A caller with another uid is no owner, and the uid rules hold for it.
     // A caller with our uid must also be in our user namespace.
-    if uid == rustix::process::getuid().as_raw() && !in_our_user_namespace(peer.pid()) {
-        tracing::warn!(pid = ?peer.pid(), "refused a socket caller from a sandbox");
+    if uid == crate::system::uid() && !in_our_user_namespace(peer.pid) {
+        tracing::warn!(pid = ?peer.pid, "refused a socket caller from a sandbox");
         let refused = Response::Error {
             message: String::from(SANDBOXED_PEER),
         };
@@ -6144,8 +6130,8 @@ fn keep_news(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMessage]
 }
 
 /// The text turns of `transcript`, oldest first. A turn joins the text
-/// parts of one message. Tool calls, tool results and system text are not
-/// turns, and a message with no text is left out.
+/// parts of one message. Tool calls, tool results, system text and the note
+/// of an undo are not turns, and a message with no text is left out.
 fn turns(transcript: &[autumn_harvest_agent::ChatMessage]) -> Vec<Turn> {
     spine(transcript).turns
 }
@@ -6161,6 +6147,11 @@ fn spine(transcript: &[autumn_harvest_agent::ChatMessage]) -> crate::unread::kep
     // tool call before its news.
     let mut after_tick = false;
     for message in transcript {
+        // The engine writes the note of an undo for the model. It ends no
+        // tick (issue #657).
+        if crate::engine_note::is_note(message) {
+            continue;
+        }
         let text = message_text(message);
         if text.is_empty() {
             continue;
@@ -6186,6 +6177,7 @@ fn spine(transcript: &[autumn_harvest_agent::ChatMessage]) -> crate::unread::kep
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[cfg(feature = "discord")]
@@ -6275,6 +6267,10 @@ mod tests {
         let refused = refused_in_tick(&transcript);
         assert_eq!(refused, ["write_file", "mail_send"]);
         assert!(refused_in_tick(&transcript[9..]).is_empty(), "no tick");
+        // The note of an undo does not end the tick (issue #657).
+        let mut undone = transcript;
+        undone.insert(6, crate::engine_note::tests::note());
+        assert_eq!(refused_in_tick(&undone), ["write_file", "mail_send"]);
         let mut trace = crate::trace::TickTrace {
             run_id: String::from("r:s1"),
             tools: vec![String::from("now"), String::from("fetch")],
@@ -7245,6 +7241,35 @@ mod tests {
         );
     }
 
+    /// The engine writes the note of an undo, not a person. So it is no
+    /// turn, and the news of its tick stays news (issue #657).
+    #[test]
+    fn the_note_of_an_undo_is_no_turn_and_keeps_the_tick() {
+        use autumn_harvest_agent::{ChatMessage, ChatRole};
+        let tick = format!("{}\nCheck your goals.", crate::wake::HEARTBEAT_MARK);
+        let note = crate::engine_note::tests::note;
+        let transcript = vec![
+            ChatMessage::text(ChatRole::User, "hi"),
+            note(),
+            ChatMessage::text(ChatRole::Assistant, "hello"),
+            ChatMessage::text(ChatRole::User, tick),
+            note(),
+            ChatMessage::text(ChatRole::Assistant, "Goal 1 shipped."),
+        ];
+        let from: Vec<Speaker> = turns(&transcript).iter().map(|turn| turn.from).collect();
+        assert_eq!(
+            from,
+            [Speaker::Person, Speaker::Assistant, Speaker::Unprompted]
+        );
+        assert_eq!(
+            answer_in(&transcript, "hi"),
+            Response::Reply {
+                text: String::from("hello"),
+                usage: None
+            }
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_bad_message_id_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -7288,10 +7313,17 @@ mod tests {
         );
     }
 
+    /// Sends `line` as it is, and reads one line. A Unix socket tells the
+    /// daemon the end of a line with no newline. A pipe of Windows cannot,
+    /// so there such a line gets one.
     async fn raw(socket: &Path, line: &[u8]) -> Response {
-        let stream = UnixStream::connect(socket).await.unwrap();
+        let mut line = line.to_vec();
+        if cfg!(windows) && !line.ends_with(b"\n") {
+            line.push(b'\n');
+        }
+        let stream = local::connect(socket).await.unwrap();
         let (read, mut write) = stream.into_split();
-        write.write_all(line).await.unwrap();
+        write.write_all(&line).await.unwrap();
         write.shutdown().await.unwrap();
         let mut answer = String::new();
         BufReader::new(read).read_line(&mut answer).await.unwrap();
@@ -7300,7 +7332,7 @@ mod tests {
 
     /// Sends `line`, and reads every line of the answer.
     async fn lines(socket: &Path, line: &serde_json::Value) -> Vec<serde_json::Value> {
-        let stream = UnixStream::connect(socket).await.unwrap();
+        let stream = local::connect(socket).await.unwrap();
         let (read, mut write) = stream.into_split();
         write
             .write_all(format!("{line}\n").as_bytes())
@@ -7322,7 +7354,7 @@ mod tests {
     async fn a_chat_stream_writes_its_pieces_then_the_answer() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let model = Arc::new(OfflineModel::new());
         let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
         let listener = bind(&socket).await.unwrap();
@@ -7379,7 +7411,7 @@ mod tests {
     async fn the_loop_answers_over_the_socket_and_stops() {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let model = Arc::new(OfflineModel::new());
         let daemon = Daemon::open(&dir.path().join("lg.db"), &config(), model, uid, false).unwrap();
         let listener = bind(&socket).await.unwrap();
@@ -7402,6 +7434,7 @@ mod tests {
             // The cap cuts a character in two. The daemon still answers.
             let mut cut = vec![b'x'; MAX_REQUEST_BYTES];
             cut.extend("é".repeat(1 << 18).bytes());
+            cut.push(b'\n');
             let cut = crate::client::exchange(&socket, &cut, wait).await;
             let not_utf8 = raw(&socket, b"\xff\n").await;
             // The client and the daemon take a line at the cap.
@@ -7479,6 +7512,7 @@ mod tests {
         assert!(error.contains("lock"), "{error}");
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_live_socket_is_refused_and_a_stale_one_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
@@ -7809,7 +7843,7 @@ mod tests {
         let fake = FakeDiscord::start().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let model = Arc::new(OfflineModel::new());
         let daemon = Daemon::open(
             &dir.path().join("lg.db"),
@@ -7896,7 +7930,7 @@ mod tests {
         let fake = FakeSlack::start().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("lg.sock");
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let model = Arc::new(OfflineModel::new());
         let extras = Extras {
             slack: true,
@@ -7997,7 +8031,7 @@ mod tests {
             ..Extras::default()
         };
         let model = Arc::clone(model) as Arc<dyn AgentModel>;
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         Daemon::open_with(&dir.join("lg.db"), &config(), model, uid, false, extras).unwrap()
     }
 
@@ -8014,7 +8048,7 @@ mod tests {
             api: SlackApi::web_only(fake.api_base.clone(), BOT_TOKEN),
             secret: SigningSecret::new("s").unwrap(),
         };
-        let uid = rustix::process::getuid().as_raw();
+        let uid = crate::system::uid();
         let message = |ts: &str, text: &str| DmMessage {
             id: ts.to_owned(),
             channel_id: String::from("D555"),
@@ -9647,6 +9681,13 @@ mod tests {
         };
         assert!(text.starts_with("Two."), "{text}");
         assert!(text.contains("I stopped early"), "{text}");
+        // The note of an undo does not start an op (issue #657).
+        let mut undone = after;
+        undone.transcript.push(crate::engine_note::tests::note());
+        assert!(matches!(
+            part_of_answer(None, &undone),
+            Some(Response::Reply { text, .. }) if text.starts_with("Two.")
+        ));
         // An op with no text of its own never takes the text of the op
         // before it.
         let silent = stopped(AgentStop::StepsExhausted, 1, &[""]);
@@ -13881,6 +13922,7 @@ mod tests {
     mod openrouter;
     #[cfg(feature = "patches")]
     mod patches;
+    #[cfg(unix)]
     mod private_files;
     mod prompt_lint;
     #[cfg(feature = "camel")]

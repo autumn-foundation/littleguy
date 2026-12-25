@@ -794,6 +794,7 @@ async fn a_change_to_ci_past_the_output_cut_is_refused() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn the_scan_reads_the_blob_of_each_name() {
     use std::os::unix::ffi::OsStrExt;
@@ -1034,6 +1035,7 @@ fn a_shown_name_hides_a_key_that_holds_another_key() {
     assert_eq!(many.chars().count(), MAX_NAME_CHARS + 1);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn a_read_stays_in_the_checkout() {
     let rig = rig(false);
@@ -1075,6 +1077,7 @@ async fn a_read_stays_in_the_checkout() {
     assert!(other.contains("The projects: app"), "{other}");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn no_hook_and_no_checkout_git_file_reaches_the_daemon() {
     let rig = rig(false);
@@ -1137,10 +1140,11 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
     assert!(git.work_tree.is_absolute(), "{}", git.work_tree.display());
     assert!(git.meta_dir.is_absolute(), "{}", git.meta_dir.display());
     assert!(git.meta_dir.ends_with("projects/.git/app"));
-    dir.set(PathBuf::from("/srv/agent/projects"));
+    let moved = std::env::temp_dir().join("agent/projects");
+    dir.set(moved.clone());
     let git = projects.git(&project);
-    assert_eq!(git.work_tree, Path::new("/srv/agent/projects/app"));
-    assert_eq!(git.meta_dir, Path::new("/srv/agent/projects/.git/app"));
+    assert_eq!(git.work_tree, moved.join("app"));
+    assert_eq!(git.meta_dir, moved.join(".git/app"));
 }
 
 #[test]

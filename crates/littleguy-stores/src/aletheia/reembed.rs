@@ -43,8 +43,8 @@ use super::edges::EDGES_PER_WRITE;
 use super::fill::take_off;
 use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, Fnv, GOAL, IDEA, LOG,
-    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, TOOL, find_all, find_one, patch,
-    text,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, TOOL, find_all, find_one, int,
+    patch, text,
 };
 use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, log_settings, mirror, now_ms};
 
@@ -463,6 +463,16 @@ async fn open_raw(path: &Path) -> Result<AletheiaDb, AletheiaDbError> {
     config.timeout_ms = CALL_TIMEOUT_MS;
     config.database = log_settings();
     AletheiaDb::open(config).await
+}
+
+/// The length of the vectors that the closed directory `dir` records, or
+/// `None` when it records none.
+pub(super) async fn stored_dimensions(dir: &Path) -> Result<Option<u32>, AletheiaDbError> {
+    let meta = open_raw(dir)
+        .await?
+        .read(|tx| find_one(tx, META, "kind", META))
+        .await?;
+    Ok(meta.and_then(|meta| u32::try_from(int(&meta, "dimensions")).ok()))
 }
 
 /// The node counts and digests of each label.

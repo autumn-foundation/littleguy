@@ -293,6 +293,8 @@ async fn a_cut_run_judges_what_ran_and_never_refuses_for_no_gain() {
             "{}",
             run.reason
         );
+        assert_eq!((run.counted, run.missed), (2, 1));
+        assert_eq!(run.survivors, ["b"]);
     }
 
     // A lost kill is a loss, whatever the rest shows.

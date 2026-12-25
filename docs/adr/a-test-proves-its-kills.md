@@ -302,8 +302,8 @@ branch, zerg#434, showed what the runner lacked:
   reached.
 - **A cut run never refuses for the lack of a gain.** A mutant that did
   not run could show it. So a cut run with no gain and no loss ends
-  `unmeasured`, and its reason states how many mutants ran. A lost kill
-  still ends it `no_gain`.
+  `unmeasured`, and its reason states how many mutants ran. Its counts and
+  survivors stay in `project_status`. A lost kill still ends it `no_gain`.
 - **A build is bounded in memory.** The build of zerg#434 held more than
   8 GB with one compiler per core. The arms build on the Sprite of the
   agent, beside `lg serve`. So an arm runs two compilers at once, and

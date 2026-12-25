@@ -383,17 +383,22 @@ async fn measure(
     let compared = mutant_plan::compare(&old_report, &new_report);
     let judged = compared.judgement;
     // A mutant that did not run could show the gain, so a cut run rejects
-    // no branch for the lack of one. A lost kill still does.
-    if (new_report.cut || old_report.cut) && judged.lost == 0 && judged.gained == 0 {
-        return unmeasured(format!(
+    // no branch for the lack of one. A lost kill still does. The counts and
+    // the survivors stay, so the agent can act on them.
+    let cut = (new_report.cut || old_report.cut) && judged.lost == 0 && judged.gained == 0;
+    let (verdict, reason) = if cut {
+        let reason = format!(
             "the time ran out after {} of {} mutants, and none of them shows a gain",
             judged.counted,
             names.len()
-        ));
-    }
+        );
+        (Verdict::Unmeasured, reason)
+    } else {
+        (judged.verdict, String::new())
+    };
     Measured::Ended(MutantEnding {
-        verdict: String::from(judged.verdict.label()),
-        reason: String::new(),
+        verdict: String::from(verdict.label()),
+        reason,
         counted: judged.counted,
         lost: judged.lost,
         gained: judged.gained,

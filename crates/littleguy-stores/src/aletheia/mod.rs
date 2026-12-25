@@ -71,7 +71,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use autumn_harvest_agent::episode::{
     Appended, Cleared, Episode, EpisodeLog, EpisodeStore, PassMark,
 };
-use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore};
+use autumn_harvest_agent::memory::{
+    EditKey, MemoryBlock, MemoryChange, MemoryOp, MemoryScope, MemoryStore, MemoryUndo,
+    MemoryUndone, Tracked,
+};
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ErrorKind};
 use autumn_plugin_aletheiadb::tuning::{
@@ -100,6 +103,7 @@ use self::rebuild::Read;
 pub use self::recall::{Grounding, NOTE_EXCERPT, Recall, RecallKind, Recalled, Via};
 pub use self::research::{Grade, Learned, Unchecked};
 use self::step::{At, MoveStep, named, stopped};
+use crate::memory_undo::{self, Rule};
 pub use littleguy_core::recall_window::Window;
 
 /// The most edit keys that one memory scope keeps, as in the SQLite store.
@@ -876,14 +880,9 @@ impl AletheiaStores {
             block: block.to_owned(),
             old: text.to_owned(),
         };
-        self.apply_now(
-            scope,
-            &op,
-            key,
-            &BTreeSet::new(),
-            crate::whole_entry::remove,
-        )
-        .await
+        self.apply_now(scope, &op, key, &BTreeSet::new(), Rule::WholeEntry)
+            .await
+            .map(|tracked| tracked.block)
     }
 
     /// Applies one memory edit by `rule`, once for its key.
@@ -893,52 +892,122 @@ impl AletheiaStores {
         op: &MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-        rule: crate::whole_entry::Rule,
-    ) -> Result<MemoryBlock, AgentError> {
+        rule: Rule,
+    ) -> Result<Tracked, AgentError> {
         let _writer = self.writer.lock().await;
-        let scope = scope.as_str().to_owned();
-        let key_id = join(&[&scope, key.as_str()]);
-        let template = self.template();
-        let (stored, before) = {
-            let scope = scope.clone();
-            let key_id = key_id.clone();
-            self.db
-                .read(move |tx| {
-                    let stored = find_one(tx, EDIT_KEY, "id", &key_id)?.map(|n| text(&n, "error"));
-                    let before = scope_blocks(tx, &scope, &template)?;
-                    Ok((stored, before.unwrap_or(template)))
-                })
-                .await
-                .map_err(|e| agent(&e))?
-        };
+        let (stored, before) = self.read_edit(scope, key).await?;
         if let Some(stored) = stored {
             // An edit fails only by the rules of `apply_op`, so each stored
             // error is a refusal. Engine 0.12 gives a refusal the kind
             // `Refused` (autumn-harvest #3012). A row of an older build holds
             // a refusal too, so it replays as `Refused` as well.
-            return stored.map_or_else(
-                || current(&before, op),
-                |message| Err(AgentError::refused(message)),
-            );
+            return match stored.error {
+                Some(message) => Err(AgentError::refused(message)),
+                None => current(&before, op).map(|block| {
+                    Tracked::new(block, memory_undo::rerun(op, stored.outcome.as_deref()))
+                }),
+            };
         }
         let mut after = before.clone();
-        let result = rule(&mut after, op, labels);
-        let changes = if result.is_ok() {
-            changes(&before, &after)
-        } else {
-            Changes::default()
+        let result = rule.apply(&mut after, op, labels, key);
+        let edit = Edit {
+            error: result.as_ref().err().map(|e| e.message().to_owned()),
+            outcome: result
+                .as_ref()
+                .ok()
+                .and_then(|(_, change)| memory_undo::outcome_of(change.as_ref()?)),
+            replace: matches!(op, MemoryOp::Replace { .. }),
+            fact_key: Some(key.as_str().to_owned()),
         };
+        let after = result.is_ok().then_some(after);
+        self.write_edit(scope, key, edit, &before, after).await?;
+        result.map(|(block, change)| {
+            Tracked::new(block, change.map(|change| memory_undo::undo_of(op, change)))
+        })
+    }
+
+    /// Takes the tracked edit `undo` of the call `writer` back, once for
+    /// the undo key `key`.
+    ///
+    /// The undo writes a version of its own, as each edit does. So the fact
+    /// that it takes back ends, and an old entry that it puts back is a new
+    /// fact with the key of its first write. A recall as of a past time
+    /// still reads the memory as it was.
+    async fn undo_now(
+        &self,
+        scope: &MemoryScope,
+        undo: &MemoryUndo,
+        writer: &EditKey,
+        key: &EditKey,
+    ) -> Result<MemoryUndone, AgentError> {
+        let _writer = self.writer.lock().await;
+        let (stored, before) = self.read_edit(scope, key).await?;
+        if let Some(stored) = stored {
+            // A move from SQLite brings a key without its outcome. A second
+            // node for one key would break the store, so the undo stops.
+            return Ok(
+                memory_undo::undone_of(stored.outcome.as_deref()).unwrap_or(MemoryUndone::Conflict)
+            );
+        }
+        let held = self.read_edit(scope, writer).await?.0.is_some();
+        let mut after = before.clone();
+        let undone = memory_undo::run(&mut after, undo, writer, held);
+        let edit = Edit {
+            error: None,
+            outcome: Some(memory_undo::word(undone)),
+            replace: matches!(undo.change, MemoryChange::Replaced { .. }),
+            fact_key: memory_undo::old_writer(undo).map(str::to_owned),
+        };
+        let after = (undone == MemoryUndone::Restored).then_some(after);
+        self.write_edit(scope, key, edit, &before, after).await?;
+        Ok(undone)
+    }
+
+    /// What `scope` keeps with `key`, and its blocks.
+    async fn read_edit(
+        &self,
+        scope: &MemoryScope,
+        key: &EditKey,
+    ) -> Result<(Option<StoredEdit>, Vec<MemoryBlock>), AgentError> {
+        let scope = scope.as_str().to_owned();
+        let key_id = join(&[&scope, key.as_str()]);
+        let template = self.template();
+        self.db
+            .read(move |tx| {
+                let stored = find_one(tx, EDIT_KEY, "id", &key_id)?.map(|node| StoredEdit {
+                    error: text(&node, "error"),
+                    outcome: text(&node, "outcome"),
+                });
+                let blocks = scope_blocks(tx, &scope, &template)?;
+                Ok((stored, blocks.unwrap_or(template)))
+            })
+            .await
+            .map_err(|e| agent(&e))
+    }
+
+    /// Keeps `key` with the result `edit`, and forgets the oldest key. With
+    /// `after`, it also keeps those blocks and writes the facts that changed
+    /// since `before`. The caller holds the lock of the writer.
+    async fn write_edit(
+        &self,
+        scope: &MemoryScope,
+        key: &EditKey,
+        edit: Edit,
+        before: &[MemoryBlock],
+        after: Option<Vec<MemoryBlock>>,
+    ) -> Result<(), AgentError> {
+        let changes = after
+            .as_deref()
+            .map(|after| changes(before, after))
+            .unwrap_or_default();
         let texts: Vec<String> = changes.added.iter().map(|e| e.text.clone()).collect();
         let vectors = self.embed_quietly(&texts).await;
-        let error = result.as_ref().err().map(|e| e.message().to_owned());
-        let blocks = if result.is_ok() {
-            Some(serde_json::to_string(&after).map_err(undecodable)?)
-        } else {
-            None
-        };
+        let blocks = after
+            .map(|after| serde_json::to_string(&after).map_err(undecodable))
+            .transpose()?;
+        let scope = scope.as_str().to_owned();
+        let key_id = join(&[&scope, key.as_str()]);
         let key = key.as_str().to_owned();
-        let replace = matches!(op, MemoryOp::Replace { .. });
-        let fact_key = key.clone();
         self.db
             .write(move |tx| {
                 let at = now()?;
@@ -952,7 +1021,8 @@ impl AletheiaStores {
                         vec![
                             ("id", Value::from(key_id)),
                             ("key", Value::from(key)),
-                            ("error", error.map_or(Value::Null, Value::from)),
+                            ("error", edit.error.map_or(Value::Null, Value::from)),
+                            ("outcome", edit.outcome.map_or(Value::Null, Value::from)),
                             ("seq", Value::from(seq)),
                             ("slot", Value::from(join(&[&scope, &seq.to_string()]))),
                         ],
@@ -974,14 +1044,13 @@ impl AletheiaStores {
                     &scope,
                     &changes,
                     &vectors,
-                    replace,
-                    Some(&fact_key),
+                    edit.replace,
+                    edit.fact_key.as_deref(),
                     false,
                 )
             })
             .await
-            .map_err(|e| agent(&e))?;
-        result
+            .map_err(|e| agent(&e))
     }
 
     /// Runs `change` on the log of `scope` and writes what changed, in one
@@ -1118,6 +1187,26 @@ fn current(blocks: &[MemoryBlock], op: &MemoryOp) -> Result<MemoryBlock, AgentEr
         .find(|block| block.label == op.block())
         .cloned()
         .ok_or_else(|| AgentError::refused(format!("no memory block {:?}", op.block())))
+}
+
+/// What a scope keeps with one edit key.
+struct StoredEdit {
+    /// The refusal of a failed edit.
+    error: Option<String>,
+    /// What a tracked add changed, or what an undo did.
+    outcome: Option<String>,
+}
+
+/// The result of one edit or of one undo, for its write.
+struct Edit {
+    /// The refusal of a failed edit.
+    error: Option<String>,
+    /// What a tracked add changed, or what an undo did.
+    outcome: Option<&'static str>,
+    /// Whether the new fact links to the one that it takes the place of.
+    replace: bool,
+    /// The key that each new fact keeps.
+    fact_key: Option<String>,
 }
 
 /// One memory entry, with its block and its flow labels.
@@ -1566,14 +1655,9 @@ impl MemoryStore for AletheiaStores {
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
         Box::pin(async move {
-            self.apply_now(
-                scope,
-                &op,
-                key,
-                &BTreeSet::new(),
-                autumn_harvest_agent::memory::apply_to,
-            )
-            .await
+            self.apply_now(scope, &op, key, &BTreeSet::new(), Rule::Engine)
+                .await
+                .map(|tracked| tracked.block)
         })
     }
 
@@ -1585,15 +1669,34 @@ impl MemoryStore for AletheiaStores {
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
         Box::pin(async move {
-            self.apply_now(
-                scope,
-                &op,
-                key,
-                labels,
-                autumn_harvest_agent::memory::apply_to,
-            )
-            .await
+            self.apply_now(scope, &op, key, labels, Rule::Engine)
+                .await
+                .map(|tracked| tracked.block)
         })
+    }
+
+    fn compensates(&self) -> bool {
+        true
+    }
+
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
+        Box::pin(async move { self.apply_now(scope, &op, key, labels, Rule::Tracked).await })
+    }
+
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        Box::pin(self.undo_now(scope, undo, writer, key))
     }
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {

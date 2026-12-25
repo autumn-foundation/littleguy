@@ -32,12 +32,16 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use autumn_harvest_agent::consolidate::PASS_SYSTEM;
-use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore};
+use autumn_harvest_agent::memory::{
+    EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, MemoryUndo, MemoryUndone, Tracked,
+};
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatMessage, ChatRequest, ChatResponse, ChatRole,
     ContentPart, TokenUsage,
 };
 use littleguy_core::fact_key;
+
+use crate::edit_route::Route;
 
 /// The rule that the model of a pass reads after the episodes.
 pub const RULE: &str = "littleguy keeps one current fact for each subject and relation. A new \
@@ -375,10 +379,13 @@ impl Superseding {
         op: MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-    ) -> Result<MemoryBlock, AgentError> {
+        route: Route,
+    ) -> Result<Tracked, AgentError> {
         let op = self.edit(scope, &op).await?.unwrap_or(op);
         let Some(dating) = &self.dating else {
-            return self.inner.apply_labelled(scope, op, key, labels).await;
+            return route
+                .send(self.inner.as_ref(), scope, op, key, labels)
+                .await;
         };
         let now = jiff::Timestamp::now();
         let op = dated(
@@ -395,9 +402,11 @@ impl Superseding {
             }
             _ => None,
         };
-        let block = self.inner.apply_labelled(scope, op, key, labels).await?;
+        let tracked = route
+            .send(self.inner.as_ref(), scope, op, key, labels)
+            .await?;
         if let Some((label, text)) = fact
-            && block.entries.contains(&text)
+            && tracked.block.entries.contains(&text)
             && let Err(error) =
                 dating
                     .record
@@ -405,7 +414,7 @@ impl Superseding {
         {
             tracing::warn!(%error, "a new fact skips its conflict check");
         }
-        Ok(block)
+        Ok(tracked)
     }
 }
 
@@ -442,8 +451,9 @@ impl MemoryStore for Superseding {
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
         Box::pin(async move {
-            self.apply_superseding(scope, op, key, &BTreeSet::new())
+            self.apply_superseding(scope, op, key, &BTreeSet::new(), Route::Plain)
                 .await
+                .map(|tracked| tracked.block)
         })
     }
 
@@ -454,7 +464,35 @@ impl MemoryStore for Superseding {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(self.apply_superseding(scope, op, key, labels))
+        Box::pin(async move {
+            self.apply_superseding(scope, op, key, labels, Route::Plain)
+                .await
+                .map(|tracked| tracked.block)
+        })
+    }
+
+    fn compensates(&self) -> bool {
+        self.inner.compensates()
+    }
+
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
+        Box::pin(self.apply_superseding(scope, op, key, labels, Route::Tracked))
+    }
+
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        self.inner.undo_edit(scope, undo, writer, key)
     }
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {

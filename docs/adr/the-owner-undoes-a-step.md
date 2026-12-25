@@ -8,9 +8,11 @@ Accepted, 2026-12-24, for issue #478.
 
 The engine can undo a step while its op runs (autumn-harvest#3025). It
 needs `Enforce`, a tool that compensates, and an undo source on the
-worker. The notes of `lg` compensate (issue #477), and the engine takes
-back its own memory edits. `[reversibility]` stopped at `shadow` (ADR
-`write-reversibility-in-shadow`), so no owner could ask for an undo.
+worker. The notes of `lg` compensate (issue #477). The engine takes back
+a memory edit only on a store that compensates, and the stores of `lg` did
+not when this ADR was written (issue #658). `[reversibility]` stopped at
+`shadow` (ADR `write-reversibility-in-shadow`), so no owner could ask for an
+undo.
 
 An undo can move only while a call waits. An op that ended has no run to
 signal. So the approval card is the one place where an undo helps.
@@ -81,8 +83,10 @@ default stays `off`, so nothing changes for a fleet that does not ask.
 - A write that no undo takes back is also `(internal, irreversible)`, and
   only reads have a waiver. So a write of the plan or of a file asks, in a
   chat and on a tick. More tools that compensate lower this load.
-- An undo back to a step also takes back each later step, the memory edits
-  of the engine included.
+- An undo back to a step also takes back each later step. A memory edit is
+  such a step since ADR `a-memory-edit-takes-back-its-own-write`. Before
+  it, each memory edit asked, and an approval of one ended the undo of the
+  steps before it.
 - The engine decides at the end. A card can offer a step that the engine
   refuses, because a note changed since, and the note to the model says so.
 - `reversibility` stays a restart section, and the downgrade risk of issue

@@ -17,9 +17,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore};
+use autumn_harvest_agent::memory::{
+    EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, MemoryUndo, MemoryUndone, Tracked,
+};
 use autumn_harvest_agent::{AgentError, BoxFuture};
 use littleguy_core::list_marker::{entry_text, may_resolve, resolve_old};
+
+use crate::edit_route::Route;
 
 /// A memory store that tidies each edit before the store below applies it.
 #[derive(Debug)]
@@ -79,9 +83,12 @@ impl Tidy {
         op: MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-    ) -> Result<MemoryBlock, AgentError> {
+        route: Route,
+    ) -> Result<Tracked, AgentError> {
         let op = self.tidy(scope, op).await?;
-        self.inner.apply_labelled(scope, op, key, labels).await
+        route
+            .send(self.inner.as_ref(), scope, op, key, labels)
+            .await
     }
 }
 
@@ -99,7 +106,11 @@ impl MemoryStore for Tidy {
         op: MemoryOp,
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(async move { self.apply_tidy(scope, op, key, &BTreeSet::new()).await })
+        Box::pin(async move {
+            self.apply_tidy(scope, op, key, &BTreeSet::new(), Route::Plain)
+                .await
+                .map(|tracked| tracked.block)
+        })
     }
 
     fn apply_labelled<'a>(
@@ -109,7 +120,35 @@ impl MemoryStore for Tidy {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(self.apply_tidy(scope, op, key, labels))
+        Box::pin(async move {
+            self.apply_tidy(scope, op, key, labels, Route::Plain)
+                .await
+                .map(|tracked| tracked.block)
+        })
+    }
+
+    fn compensates(&self) -> bool {
+        self.inner.compensates()
+    }
+
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
+        Box::pin(self.apply_tidy(scope, op, key, labels, Route::Tracked))
+    }
+
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        self.inner.undo_edit(scope, undo, writer, key)
     }
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {

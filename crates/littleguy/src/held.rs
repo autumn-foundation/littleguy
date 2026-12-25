@@ -24,7 +24,8 @@ use autumn_harvest_agent::episode::{
     Appended, Cleared, Episode, EpisodeLog, EpisodeStore, PassMark,
 };
 use autumn_harvest_agent::memory::{
-    EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, apply_op,
+    EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, MemoryUndo, MemoryUndone, Tracked,
+    apply_op,
 };
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ChatRequest, ContentPart, ErrorKind};
@@ -36,6 +37,7 @@ use littleguy_core::list_marker;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::held::{HeldEdit, HeldEntry, HeldSource, HeldState, NewHeld};
 
+use crate::edit_route::Route;
 use crate::guard::Untrusted;
 
 /// What the `memory` tool reads when its write waits for the owner.
@@ -471,11 +473,14 @@ impl Held {
         op: MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-    ) -> Result<MemoryBlock, AgentError> {
+        route: Route,
+    ) -> Result<Tracked, AgentError> {
         let guarded = held::guarded(op.block());
         let marked = guarded && self.marked(&op, key);
         if !marked || self.policy == OutsidePolicy::Off {
-            return self.inner.apply_labelled(scope, op, key, labels).await;
+            return route
+                .send(self.inner.as_ref(), scope, op, key, labels)
+                .await;
         }
         let pass = key.as_str().starts_with(PASS_KEY);
         let write = self.read(scope, &op, pass).await?;
@@ -484,7 +489,11 @@ impl Held {
         // Under hold, `appliable` gives that error.
         let old_tagged = write.old_entry.as_deref().is_none_or(held::tagged);
         match held::choose(self.policy, guarded, marked, write.as_edit, old_tagged) {
-            Choice::Write => self.inner.apply_labelled(scope, op, key, labels).await,
+            Choice::Write => {
+                route
+                    .send(self.inner.as_ref(), scope, op, key, labels)
+                    .await
+            }
             Choice::Tag => {
                 let op = match op {
                     MemoryOp::Add { block, text } => MemoryOp::Add {
@@ -498,9 +507,15 @@ impl Held {
                     },
                     remove @ MemoryOp::Remove { .. } => remove,
                 };
-                self.inner.apply_labelled(scope, op, key, labels).await
+                route
+                    .send(self.inner.as_ref(), scope, op, key, labels)
+                    .await
             }
-            Choice::Hold => self.hold(scope, op, key, labels, &write).await,
+            // Nothing went in, so there is nothing to undo.
+            Choice::Hold => self
+                .hold(scope, op, key, labels, &write)
+                .await
+                .map(|block| Tracked::new(block, None)),
         }
     }
 
@@ -558,7 +573,9 @@ impl Held {
             "a memory write from outside text waits for the owner"
         );
         if !pass {
-            return Err(AgentError::new(ErrorKind::Tool, HELD_REPLY));
+            // A refusal: the edit changed no memory. Another kind reads as an
+            // unknown outcome under `enforce`, and holds the next edit.
+            return Err(AgentError::refused(HELD_REPLY));
         }
         // The pass counts the fact as written, so its episodes do not stay
         // pending. The block stays as it was.
@@ -584,7 +601,11 @@ impl MemoryStore for Held {
         op: MemoryOp,
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(async move { self.apply_held(scope, op, key, &BTreeSet::new()).await })
+        Box::pin(async move {
+            self.apply_held(scope, op, key, &BTreeSet::new(), Route::Plain)
+                .await
+                .map(|tracked| tracked.block)
+        })
     }
 
     fn apply_labelled<'a>(
@@ -594,7 +615,35 @@ impl MemoryStore for Held {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(self.apply_held(scope, op, key, labels))
+        Box::pin(async move {
+            self.apply_held(scope, op, key, labels, Route::Plain)
+                .await
+                .map(|tracked| tracked.block)
+        })
+    }
+
+    fn compensates(&self) -> bool {
+        self.inner.compensates()
+    }
+
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
+        Box::pin(self.apply_held(scope, op, key, labels, Route::Tracked))
+    }
+
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        self.inner.undo_edit(scope, undo, writer, key)
     }
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {

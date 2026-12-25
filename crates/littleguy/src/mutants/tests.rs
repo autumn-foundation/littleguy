@@ -303,6 +303,26 @@ async fn a_cut_run_judges_what_ran_and_never_refuses_for_no_gain() {
     assert_eq!(run.lost, 1);
 }
 
+/// The tool reads an empty list of names as every mutant.
+#[tokio::test]
+async fn a_cut_run_with_no_mutant_done_skips_the_old_arm() {
+    let (rig, stores, id) = queued(true).await;
+    let (settings, tool) = setup(
+        &rig,
+        Fake {
+            names: ["a", "b"].map(String::from).to_vec(),
+            new: Some(Ok(cut(&[]))),
+            old: Some(Ok(report(true, &[]))),
+            ..Fake::default()
+        },
+    );
+    pass(&stores, &settings, 1_000).await.unwrap();
+    assert_eq!(tool.calls.lock().unwrap().len(), 2, "a list and one run");
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
+    assert_eq!(run.reason, "the time ran out after 0 of 2 mutants");
+}
+
 #[test]
 fn a_run_stops_before_its_wall_clock() {
     for (timeout, soft) in [(3_600, 3_540), (60, 54), (5, 4), (1, 1)] {

@@ -297,6 +297,34 @@ fn still_runs(stores: &SqliteStores, id: i64) -> bool {
     }
 }
 
+/// The end of a run of `picked` mutants whose two baselines passed.
+fn ending(old: &ArmReport, new: &ArmReport, picked: usize) -> Measured {
+    let compared = mutant_plan::compare(old, new);
+    let judged = compared.judgement;
+    // A mutant that did not run could show the gain, so a cut run rejects
+    // no branch for the lack of one. A lost kill still does. The counts and
+    // the survivors stay, so the agent can act on them.
+    let cut = (new.cut || old.cut) && judged.lost == 0 && judged.gained == 0;
+    let (verdict, reason) = if cut {
+        let reason = format!(
+            "the time ran out after {} of {} mutants, and none of them shows a gain",
+            judged.counted, picked
+        );
+        (Verdict::Unmeasured, reason)
+    } else {
+        (judged.verdict, String::new())
+    };
+    Measured::Ended(MutantEnding {
+        verdict: String::from(verdict.label()),
+        reason,
+        counted: judged.counted,
+        lost: judged.lost,
+        gained: judged.gained,
+        missed: compared.missed,
+        survivors: compared.survivors,
+    })
+}
+
 /// Builds the arms of `run` under `root`, runs both, and judges them.
 async fn measure(
     stores: &SqliteStores,
@@ -356,6 +384,14 @@ async fn measure(
             "the tests of the branch fail with no mutant, or the branch does not build",
         );
     }
+    // An empty list of names means every mutant to the tool, so the old arm
+    // must not run with one.
+    if new_report.cut && new_report.mutants.is_empty() {
+        return unmeasured(format!(
+            "the time ran out after 0 of {} mutants",
+            names.len()
+        ));
+    }
     // The old arm is built only now. Code of the new arm that runs in its
     // run then finds no old arm to change.
     if let Err(why) = projects.build_arm(&project, run, root, Arm::Old).await {
@@ -380,31 +416,7 @@ async fn measure(
              the two suites",
         );
     }
-    let compared = mutant_plan::compare(&old_report, &new_report);
-    let judged = compared.judgement;
-    // A mutant that did not run could show the gain, so a cut run rejects
-    // no branch for the lack of one. A lost kill still does. The counts and
-    // the survivors stay, so the agent can act on them.
-    let cut = (new_report.cut || old_report.cut) && judged.lost == 0 && judged.gained == 0;
-    let (verdict, reason) = if cut {
-        let reason = format!(
-            "the time ran out after {} of {} mutants, and none of them shows a gain",
-            judged.counted,
-            names.len()
-        );
-        (Verdict::Unmeasured, reason)
-    } else {
-        (judged.verdict, String::new())
-    };
-    Measured::Ended(MutantEnding {
-        verdict: String::from(verdict.label()),
-        reason,
-        counted: judged.counted,
-        lost: judged.lost,
-        gained: judged.gained,
-        missed: compared.missed,
-        survivors: compared.survivors,
-    })
+    ending(&old_report, &new_report, names.len())
 }
 
 /// `cargo mutants` on the `host` backend.

@@ -149,7 +149,8 @@ impl HouseKeys {
         let keys = Self { sealed, env };
         for name in keys.shadowed() {
             tracing::warn!(
-                "{name} is sealed and also set in the environment. The sealed value runs: unset {name}"
+                "The sealed value of {name} overrides the environment. If the sealed value is stale, \
+                 update it with `lg keys set {name}` and restart lg serve. Otherwise, unset {name}."
             );
         }
         tracing::info!(sealed = ?keys.sealed_names(), "the house keys are open");

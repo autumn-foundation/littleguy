@@ -2291,6 +2291,7 @@ train and one in three held out, and a run needs three on each side.
 lg refine case add "What day is the review?" --contains tuesday --absent monday
 lg refine case list     # every case with its side; skill cases are read-only
 lg refine optimize      # start a run beside the assistant
+lg refine measure new.md  # test your own system prompt against the one that runs
 lg refine runs          # the runs, newest first, and the size of the next one
 lg refine run 3         # its causes, edits, verdicts and trials
 ```
@@ -2306,6 +2307,13 @@ as an inactive overlay version, so you still activate it. A change of
 the model measures the active edit again against the config prompt. The
 trials show in `lg spend` as `(prompt evals)`.
 [ADR: A prompt edit proves itself](docs/adr/a-prompt-edit-proves-itself.md)
+explains the design.
+
+`lg refine measure <file>` tests a system prompt that you wrote, before
+you save it. It runs your text and the current one on the held-out cases
+and gives the same verdicts. It saves nothing: put the text in `system`
+yourself. A config change during the run ends it, so save after it ends.
+[ADR: An owner edit is measured](docs/adr/an-owner-edit-is-measured.md)
 explains the design.
 
 ## Config

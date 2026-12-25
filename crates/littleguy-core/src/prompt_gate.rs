@@ -305,5 +305,17 @@ pub fn too_few(train: usize, held_out: usize) -> Option<String> {
     ))
 }
 
+/// Why a measure of an edit that the owner wrote cannot start with
+/// `held_out` cases, or `None`. No step of a measure reads a train case.
+#[must_use]
+pub fn too_few_held_out(held_out: usize) -> Option<String> {
+    (held_out < MIN_CASES_PER_SIDE).then(|| {
+        format!(
+            "a measure needs at least {MIN_CASES_PER_SIDE} held-out cases. It has {held_out}. Add \
+             cases: about one in three is held out"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests;

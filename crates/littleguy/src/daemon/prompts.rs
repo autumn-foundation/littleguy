@@ -1,9 +1,11 @@
 //! The prompt requests of the daemon (ADR `a-prompt-edit-proves-itself`):
-//! the cases, a case drafted from a wrong reply, a start of a run and the
-//! runs. The runs themselves go on beside the loop, in
+//! the cases, a case drafted from a wrong reply, a start of a run, a measure
+//! of a text of the owner and the runs. The runs themselves go on beside the loop, in
 //! `crate::prompt_evals`. Every request here is the owner's.
 
 use anyhow::{Result, bail};
+use autumn_harvest_agent::ProfileOverlay;
+use littleguy_core::coach::MAX_TEXT_BYTES;
 use littleguy_core::config::OptimizeConfig;
 use littleguy_core::prompt_gate::{self, Side};
 use littleguy_core::skill_gate::{self, Check, EvalCase};
@@ -25,6 +27,9 @@ const COSTED_TRIALS: u32 = 50;
 
 /// The id prefix of the read-only cases of skills.
 const SKILL_PREFIX: &str = "skill:";
+
+/// Why a second run cannot start.
+const RUN_OPEN: &str = "a prompt run is open already: wait for it to end";
 
 /// The system prompt of a case drafted from a wrong reply.
 const DRAFT_SYSTEM: &str = "The owner of an assistant marked a reply as wrong. Write one to \
@@ -106,32 +111,101 @@ impl Daemon {
             Request::PromptOptimize { key } => {
                 queue_optimize(&stores, optimize, self.refine.is_some(), key.as_ref(), now)?
             }
-            Request::PromptRun { id } => {
-                let Some(run) = stores.prompt_run(id)? else {
-                    bail!("no prompt run {id}");
+            Request::PromptMeasure { system, key } => {
+                let running = self.kit.config.system.clone();
+                let active = match self.refine.clone() {
+                    Some(refine) => Some(refine.active_overlay().await?),
+                    None => None,
                 };
-                let trials = stores
-                    .prompt_trials(id)?
-                    .into_iter()
-                    .map(|trial| PromptTrialEntry {
-                        case_id: trial.case_id,
-                        arm: trial.arm,
-                        side: trial.side,
-                        round: trial.round,
-                        score: trial.score,
-                        status: trial.status,
-                        ms: trial.ms,
-                    })
-                    .collect();
-                Response::PromptRun {
-                    report: run.report.clone(),
-                    run: Box::new(entry(run)),
-                    trials,
-                }
+                queue_measure(
+                    &stores,
+                    optimize,
+                    active.as_ref(),
+                    &running,
+                    &system,
+                    key.as_ref(),
+                    now,
+                )?
             }
+            Request::PromptRun { id } => shown(&stores, id)?,
             other => bail!("not a prompt request: {other:?}"),
         })
     }
+}
+
+/// The run `id`, with its report and its trials.
+fn shown(stores: &SqliteStores, id: i64) -> Result<Response> {
+    let Some(run) = stores.prompt_run(id)? else {
+        bail!("no prompt run {id}");
+    };
+    let trials = stores
+        .prompt_trials(id)?
+        .into_iter()
+        .map(|trial| PromptTrialEntry {
+            case_id: trial.case_id,
+            arm: trial.arm,
+            side: trial.side,
+            round: trial.round,
+            score: trial.score,
+            status: trial.status,
+            ms: trial.ms,
+        })
+        .collect();
+    Ok(Response::PromptRun {
+        report: run.report.clone(),
+        run: Box::new(entry(run)),
+        trials,
+    })
+}
+
+/// Queues a measure of `system` (ADR `an-owner-edit-is-measured`). `active`
+/// is the overlay that runs, or `None` with the refine loop off. `running`
+/// is the system prompt of the config. The alert of the active edit stays,
+/// since this run does not test it.
+///
+/// # Errors
+///
+/// Returns an error when the run cannot start or the store fails.
+fn queue_measure(
+    stores: &SqliteStores,
+    optimize: Option<OptimizeConfig>,
+    active: Option<&ProfileOverlay>,
+    running: &str,
+    system: &str,
+    key: Option<&MessageId>,
+    now: i64,
+) -> Result<Response> {
+    if let Some(key) = key
+        && let Some(id) = stores.keyed_prompt_run(key.as_str())?
+    {
+        return Ok(Response::PromptRunQueued { id });
+    }
+    if let Some(why) = off(optimize, active.is_some()) {
+        bail!(why);
+    }
+    if system.trim().is_empty() {
+        bail!("the text to measure is empty");
+    }
+    if system.len() > MAX_TEXT_BYTES {
+        bail!(
+            "the text has {} bytes, over the cap of {MAX_TEXT_BYTES}",
+            system.len()
+        );
+    }
+    if active.is_some_and(|active| active.system.is_some()) {
+        bail!(prompt_evals::PROMPT_ACTIVE);
+    }
+    if system.trim() == running.trim() {
+        bail!("this text runs already, so there is no edit to measure");
+    }
+    if let Some(why) = too_few_held_out(side_counts(stores)?.1) {
+        bail!(why);
+    }
+    let config = optimize.unwrap_or_default();
+    let Some(id) = prompt_evals::queue_measure(stores, &config, system, key, now)? else {
+        bail!(RUN_OPEN);
+    };
+    Ok(Response::PromptRunQueued { id })
 }
 
 /// Queues an optimize run of the owner. A new run answers the alert of a
@@ -159,7 +233,7 @@ fn queue_optimize(
     }
     let config = optimize.unwrap_or_default();
     let Some(id) = prompt_evals::queue(stores, &config, OPTIMIZE, OWNER, key, now)? else {
-        bail!("a prompt run is open already: wait for it to end");
+        bail!(RUN_OPEN);
     };
     stores.clear_prompt_alert()?;
     Ok(Response::PromptRunQueued { id })
@@ -197,6 +271,8 @@ fn listing(stores: &SqliteStores, optimize: Option<OptimizeConfig>) -> Result<Re
         mean_trial_usd_micros: stores.prompt_trial_mean_cost(COSTED_TRIALS)?,
         max_trials: config.max_trials,
         blocked: blocked_by(optimize, true, train, held_out),
+        measure_trials: u64::from(config.trials) * u64::from(held_out) * 2,
+        measure_blocked: off(optimize, true).or_else(|| too_few_held_out(held_out)),
     };
     let runs = stores
         .prompt_runs(LISTED_RUNS)?
@@ -216,6 +292,12 @@ fn blocked(
     optimize: Option<OptimizeConfig>,
     has_refine: bool,
 ) -> Result<Option<String>> {
+    let (train, held_out) = side_counts(stores)?;
+    Ok(blocked_by(optimize, has_refine, train, held_out))
+}
+
+/// The train cases and the held-out cases.
+fn side_counts(stores: &SqliteStores) -> Result<(u32, u32)> {
     let cases = prompt_evals::cases(stores)?;
     let count = |side: Side| {
         let n = cases
@@ -224,12 +306,7 @@ fn blocked(
             .count();
         u32::try_from(n).unwrap_or(u32::MAX)
     };
-    Ok(blocked_by(
-        optimize,
-        has_refine,
-        count(Side::Train),
-        count(Side::HeldOut),
-    ))
+    Ok((count(Side::Train), count(Side::HeldOut)))
 }
 
 fn blocked_by(
@@ -238,18 +315,26 @@ fn blocked_by(
     train: u32,
     held_out: u32,
 ) -> Option<String> {
+    off(optimize, has_refine).or_else(|| prompt_gate::too_few(to_usize(train), to_usize(held_out)))
+}
+
+/// Why no run of any kind can start with this config, if none can.
+fn off(optimize: Option<OptimizeConfig>, has_refine: bool) -> Option<String> {
     let Some(config) = optimize.filter(|_| has_refine) else {
         return Some(String::from(
             "the refine loop is off: add a [refine] section to the config",
         ));
     };
-    if !config.on {
-        return Some(String::from(
-            "the prompt optimizer is off: set [refine.optimize] on = true",
-        ));
-    }
-    let to_usize = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
-    prompt_gate::too_few(to_usize(train), to_usize(held_out))
+    (!config.on)
+        .then(|| String::from("the prompt optimizer is off: set [refine.optimize] on = true"))
+}
+
+fn too_few_held_out(held_out: u32) -> Option<String> {
+    prompt_gate::too_few_held_out(to_usize(held_out))
+}
+
+fn to_usize(n: u32) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 /// A new case id that no case has.

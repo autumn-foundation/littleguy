@@ -55,6 +55,13 @@ pub fn render_cases(
     if let Some(blocked) = &estimate.blocked {
         let _ = writeln!(text, "it cannot start yet: {blocked}");
     }
+    if estimate.measure_blocked.is_none() && estimate.measure_trials > 0 {
+        let _ = writeln!(
+            text,
+            "a measure of your own system prompt makes {} trials",
+            estimate.measure_trials
+        );
+    }
     if !runs.is_empty() {
         text.push_str("\nruns, newest first:\n");
     }
@@ -84,6 +91,17 @@ pub fn render_run(run: &PromptRunEntry, report: &str, trials: &[PromptTrialEntry
              then `lg refine activate {version}` to use it"
         );
     }
+    let better = match (run.kind.as_str(), run.state.as_str()) {
+        ("measure", "gain") => Some("your text did better"),
+        ("measure", "trim") => Some("your text is shorter and broke no case"),
+        _ => None,
+    };
+    if let Some(better) = better {
+        let _ = write!(
+            text,
+            "\n{better}. Put it in `system` of the config to use it"
+        );
+    }
     let report: serde_json::Value = serde_json::from_str(report).unwrap_or_default();
     if let Some(causes) = report["hypotheses"]
         .as_array()
@@ -105,9 +123,10 @@ pub fn render_run(run: &PromptRunEntry, report: &str, trials: &[PromptTrialEntry
             );
         }
     }
+    // A check and a measure write no edit and screen none.
     if let Some(edits) = report["candidates"]
         .as_array()
-        .filter(|list| !list.is_empty())
+        .filter(|list| run.kind == "optimize" && !list.is_empty())
     {
         text.push_str("\n\nedits:");
         for edit in edits {

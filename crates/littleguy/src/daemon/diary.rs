@@ -335,6 +335,7 @@ mod tests {
             margin: 100,
             k: 3,
             key: None,
+            report: "{}",
         };
         let id = stores.queue_prompt_run(&run, 10).unwrap().unwrap();
         let trial = PromptTrial {

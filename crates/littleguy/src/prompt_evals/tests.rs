@@ -614,3 +614,83 @@ fn the_train_view_holds_no_held_out_result() {
     assert!(!view.contains("winner"), "{view}");
     assert!(view.contains("400"), "{view}");
 }
+
+/// Queues a measure of `system`.
+fn measure(stores: &SqliteStores, system: &str) -> i64 {
+    queue_measure(stores, &OptimizeConfig::default(), system, None, 1)
+        .unwrap()
+        .unwrap()
+}
+
+/// The held-out cases judge the text of the owner. The run asks no model
+/// for an edit, reads no train case and stores no version.
+#[tokio::test]
+async fn an_owner_edit_is_measured_on_the_held_out_cases_only() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    add_cases(&stores, 0, 3);
+    let mind = Mind::new(r#"{"max_steps": 7}"#, RULE, &[]);
+    measure(&stores, "Be good.");
+    let run = drive(&stores, &settings(), Some(&mind), &Fake::new("good")).await;
+    assert_eq!(
+        (run.kind.as_str(), run.state.as_str()),
+        (MEASURE, "gain"),
+        "{run:?}"
+    );
+    assert_eq!((run.note, run.version), (None, None));
+    assert!(mind.stored.lock().unwrap().is_empty(), "nothing is stored");
+    assert!(mind.briefs.lock().unwrap().is_empty(), "no model is asked");
+    let trials = stores.prompt_trials(run.id).unwrap();
+    assert_eq!(trials.len(), 3 * 5 * 2);
+    assert!(trials.iter().all(|trial| trial.side == "held_out"));
+    let report: Report = serde_json::from_str(&run.report).unwrap();
+    assert_eq!(report.owner_system, None, "the text is an arm now");
+    assert_eq!(report.held_out[0].arm, EDIT);
+    assert_eq!(report.held_out[0].fixed, 3);
+    // Only the system prompt differs between the two arms.
+    let edit: ProfileOverlay = serde_json::from_str(&report.candidates[0].text.overlay).unwrap();
+    let base: ProfileOverlay = serde_json::from_str(&report.base.unwrap().overlay).unwrap();
+    assert_eq!(edit.system.as_deref(), Some("Be good."));
+    assert_eq!(base, mind.active);
+    assert_eq!(
+        ProfileOverlay {
+            system: None,
+            ..edit
+        },
+        base
+    );
+}
+
+#[tokio::test]
+async fn an_owner_edit_that_changes_no_answer_is_no_gain() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    add_cases(&stores, 3, 3);
+    let mind = Mind::new("{}", RULE, &[]);
+    measure(&stores, "Be kind to everybody.");
+    let run = drive(&stores, &settings(), Some(&mind), &Fake::new("good")).await;
+    assert_eq!((run.state.as_str(), run.note), ("no_gain", None));
+}
+
+/// With a system prompt in the active version, the text of the config does
+/// not run, so its edit changes nothing.
+#[tokio::test]
+async fn an_owner_edit_under_an_active_prompt_is_unmeasured() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    add_cases(&stores, 3, 3);
+    let mind = Mind::new(r#"{"system": "good"}"#, RULE, &[]);
+    measure(&stores, "Be good.");
+    let run = drive(&stores, &settings(), Some(&mind), &Fake::new("good")).await;
+    assert_eq!(run.state, "unmeasured");
+    assert_eq!(run.note.as_deref(), Some(PROMPT_ACTIVE));
+    assert_eq!(stores.prompt_trials(run.id).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn a_measure_with_too_few_held_out_cases_is_unmeasured() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    add_cases(&stores, 5, 2);
+    measure(&stores, "Be good.");
+    let mind = Mind::new("{}", RULE, &[]);
+    let run = drive(&stores, &settings(), Some(&mind), &Fake::new("good")).await;
+    assert_eq!(run.state, "unmeasured");
+    assert!(run.note.unwrap().contains("3 held-out cases"));
+}

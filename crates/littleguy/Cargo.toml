@@ -367,7 +367,8 @@ refine = []
 # `[refine.optimize]` and `lg refine optimize`: prompt cases with a fixed
 # train or held-out side, and runs that diagnose failed trials, write one
 # overlay per cause and judge it on held-out cases (ADR
-# `a-prompt-edit-proves-itself`).
+# `a-prompt-edit-proves-itself`). `lg refine measure` judges a system prompt
+# of the owner the same way.
 prompt-optimizer = ["skills", "trajectory", "littleguy-stores/prompts"]
 # The two model requests of the prompt coach in zerg: which words of a text
 # cover an item, and an edit that fits an answer into the text. Code checks

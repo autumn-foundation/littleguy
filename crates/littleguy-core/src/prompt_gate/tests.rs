@@ -123,6 +123,12 @@ fn a_run_needs_three_cases_on_each_side() {
 }
 
 #[test]
+fn a_measure_needs_three_held_out_cases_only() {
+    assert_eq!(too_few_held_out(3), None);
+    assert!(too_few_held_out(2).is_some_and(|why| why.contains("It has 2.")));
+}
+
+#[test]
 fn a_label_reads_back() {
     for verdict in [
         Verdict::Unmeasured,

@@ -346,6 +346,16 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<MessageId>,
     },
+    /// Measure a system prompt that the owner wrote against the one that
+    /// runs now, on the held-out cases (ADR `an-owner-edit-is-measured`).
+    /// Nothing is saved. Only the owner may.
+    PromptMeasure {
+        /// The whole new text of `system`.
+        system: String,
+        /// The key of the request, as in [`Request::PromptOptimize`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<MessageId>,
+    },
     /// One prompt run, with its report and its trials. Only the owner may.
     PromptRun {
         /// The run.
@@ -1105,7 +1115,7 @@ pub struct PromptCaseEntry {
 pub struct PromptRunEntry {
     /// Its number.
     pub id: i64,
-    /// `optimize` or `check`.
+    /// `optimize`, `check` or `measure`.
     pub kind: String,
     /// Why it ran, such as `owner` or `model changed`.
     pub reason: String,
@@ -1169,6 +1179,13 @@ pub struct PromptEstimate {
     /// Why a run cannot start yet, if it cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<String>,
+    /// The trials of a measure: the held-out trials of two texts.
+    #[serde(default)]
+    pub measure_trials: u64,
+    /// Why a measure cannot start yet, if it cannot. It needs held-out
+    /// cases only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure_blocked: Option<String>,
 }
 
 /// One eval run of a skill or a draft (ADR `a-skill-proves-its-gain`).
@@ -3906,6 +3923,22 @@ mod tests {
         assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), keyed);
         let empty = serde_json::json!({"kind": "prompt_optimize", "key": ""});
         assert!(serde_json::from_value::<Request>(empty).is_err());
+    }
+
+    #[test]
+    fn a_measure_request_has_the_shape_that_zerg_sends() {
+        let measure = Request::PromptMeasure {
+            system: String::from("Be brief."),
+            key: Some(MessageId::new("m-1").unwrap()),
+        };
+        let wire =
+            serde_json::json!({"kind": "prompt_measure", "system": "Be brief.", "key": "m-1"});
+        assert_eq!(serde_json::to_value(&measure).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), measure);
+        // An estimate of an older release has no measure.
+        let old = serde_json::json!({"train": 3, "held_out": 3, "trials": 9});
+        let old: PromptEstimate = serde_json::from_value(old).unwrap();
+        assert_eq!((old.measure_trials, old.measure_blocked), (0, None));
     }
 
     #[test]

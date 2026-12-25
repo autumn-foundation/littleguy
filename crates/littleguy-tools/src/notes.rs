@@ -78,32 +78,86 @@ fn snippet(text: &str, at: usize) -> String {
     shown
 }
 
+/// The characters outside ASCII whose lowercase holds an ASCII letter: `İ`
+/// gives `i` and a dot, and the Kelvin sign gives `k`.
+const LOWER_TO_ASCII: [char; 2] = ['\u{130}', '\u{212a}'];
+
+/// A copy of `text` in lowercase, as far as a search for `words` needs it.
+#[derive(Debug)]
+enum Lower {
+    /// Only the ASCII letters are in lowercase, so each byte keeps its place.
+    Ascii(String),
+    /// Each letter is in lowercase. That can change the length of a
+    /// character.
+    Full(String),
+}
+
+impl Lower {
+    /// An ASCII word finds the same characters in both copies, and the ASCII
+    /// copy costs far less. That does not hold for a text with one of
+    /// [`LOWER_TO_ASCII`], or for a word outside ASCII.
+    fn of(text: &str, words: &[String]) -> Self {
+        let ascii = words.iter().all(|word| word.is_ascii())
+            && (text.is_ascii() || !LOWER_TO_ASCII.iter().any(|c| text.contains(*c)));
+        if ascii {
+            Self::Ascii(text.to_ascii_lowercase())
+        } else {
+            Self::Full(text.to_lowercase())
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Ascii(lower) | Self::Full(lower) => lower,
+        }
+    }
+
+    /// The byte of `text` where the character at byte `at` of this copy
+    /// starts. The count of characters finds it in a full copy.
+    fn place(&self, text: &str, at: usize) -> usize {
+        match self {
+            Self::Ascii(_) => at,
+            Self::Full(lower) => {
+                let chars = lower[..at].chars().count();
+                text.char_indices().nth(chars).map_or(0, |(index, _)| index)
+            }
+        }
+    }
+}
+
+/// The hits of `word` in `lower`, at most [`MAX_HITS_PER_WORD`], and the byte
+/// of the first.
+///
+/// Most files hold no word of a query. `contains` compares many bytes at a
+/// time and `match_indices` does not, so `contains` goes first.
+fn hits(lower: &str, word: &str) -> (usize, Option<usize>) {
+    if !lower.contains(word) {
+        return (0, None);
+    }
+    let mut found = lower.match_indices(word).take(MAX_HITS_PER_WORD);
+    let first = found.next().map(|(at, _)| at);
+    (usize::from(first.is_some()) + found.count(), first)
+}
+
 /// How `path` with `text` matches `words`, or `None` when it holds none.
 fn score(path: &str, text: &str, words: &[String]) -> Option<Match> {
-    let lower_text = text.to_lowercase();
+    let lower = Lower::of(text, words);
     let lower_path = path.to_lowercase();
     let mut matched = 0;
     let mut score = 0;
     let mut first: Option<usize> = None;
     for word in words {
-        let hits = lower_text.matches(word.as_str()).count();
+        let (hits, at) = hits(lower.as_str(), word);
         let in_path = lower_path.contains(word.as_str());
         if hits == 0 && !in_path {
             continue;
         }
         matched += 1;
-        score += hits.min(MAX_HITS_PER_WORD) + if in_path { PATH_WEIGHT } else { 0 };
-        if first.is_none() {
-            first = lower_text.find(word.as_str());
-        }
+        score += hits + if in_path { PATH_WEIGHT } else { 0 };
+        first = first.or(at);
     }
-    // The hit is a byte in the lowercase text. Lowercase can change the
-    // length of a character, so the snippet finds it by its count of
-    // characters in the text. A word only in the path shows the start.
-    let at = first.map_or(0, |first| {
-        let chars = lower_text[..first].chars().count();
-        text.char_indices().nth(chars).map_or(0, |(index, _)| index)
-    });
+    // A word only in the path shows the start.
+    let at = first.map_or(0, |at| lower.place(text, at));
     (matched > 0).then(|| Match {
         path: path.to_owned(),
         matched,
@@ -231,6 +285,8 @@ pub fn search_notes_tool() -> Arc<dyn Tool> {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -260,5 +316,64 @@ mod tests {
         // texts differ after it.
         let found = score("p.md", "İİİ İstanbul has tea.", &words("tea")).unwrap();
         assert!(found.snippet.contains("tea"));
+    }
+
+    #[test]
+    fn only_two_characters_outside_ascii_lowercase_to_an_ascii_letter() {
+        let found: Vec<char> = ('\u{80}'..=char::MAX)
+            .filter(|c| c.to_lowercase().any(|lower| lower.is_ascii()))
+            .collect();
+        assert_eq!(found, LOWER_TO_ASCII);
+    }
+
+    /// The search before `Lower`: each count over a full lowercase copy of
+    /// the text. The property test holds [`score`] to it.
+    fn score_by_copy(path: &str, text: &str, words: &[String]) -> Option<Match> {
+        let lower_text = text.to_lowercase();
+        let lower_path = path.to_lowercase();
+        let mut matched = 0;
+        let mut score = 0;
+        let mut first: Option<usize> = None;
+        for word in words {
+            let hits = lower_text.matches(word.as_str()).count();
+            let in_path = lower_path.contains(word.as_str());
+            if hits == 0 && !in_path {
+                continue;
+            }
+            matched += 1;
+            score += hits.min(MAX_HITS_PER_WORD) + if in_path { PATH_WEIGHT } else { 0 };
+            if first.is_none() {
+                first = lower_text.find(word.as_str());
+            }
+        }
+        // The hit is a byte in the lowercase text. Lowercase can change the
+        // length of a character, so the snippet finds it by its count of
+        // characters in the text. A word only in the path shows the start.
+        let at = first.map_or(0, |first| {
+            let chars = lower_text[..first].chars().count();
+            text.char_indices().nth(chars).map_or(0, |(index, _)| index)
+        });
+        (matched > 0).then(|| Match {
+            path: path.to_owned(),
+            matched,
+            score,
+            snippet: snippet(text, at),
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4000))]
+
+        /// The search gives the score and the snippet that the search over a
+        /// full lowercase copy gave.
+        #[test]
+        fn the_search_agrees_with_the_search_over_a_copy(
+            path in "[aAkKiİß/. ]{0,8}",
+            text in "([aAkKiIsSσΣςİ\u{212a}\u{307}ßéÉ—\n ]|ak|KI|x{90}){0,60}",
+            query in "([aAkKiIsSσΣςİ\u{212a}\u{307}ßéÉ]{1,3} ?){1,4}",
+        ) {
+            let words = words(&query);
+            prop_assert_eq!(score(&path, &text, &words), score_by_copy(&path, &text, &words));
+        }
     }
 }

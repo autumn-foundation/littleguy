@@ -274,3 +274,38 @@ The first build differs from the decision in these points.
   <run>` opens a branch.
 - **The cargo feature `mutants`** holds the gate. A build without it has
   no runner, and `[projects.mutants]` fails `lg serve` at start.
+
+## Amendment: the first runs with the tool
+
+2026-12-25. Mark reported that his coding agent repeats "Mutant gate
+unmeasured, host has no cargo-mutants". No Sprite had the tool, so the
+gate had never measured a branch there. zerg now installs it with a setup
+script (zerg ADR `a-setup-script-per-owner`). A run of the tool on a real
+branch, zerg#434, showed what the runner lacked:
+
+- **The daemon fetches the crates first.** The arms build offline. A
+  project with a Sprite of its own never builds on the Sprite of the
+  agent, so nothing filled the cargo cache there. The runner now runs
+  `cargo fetch --locked` in the `new` arm, with the network that the
+  `host` backend has. It downloads and builds nothing. When the fetch
+  fails, the run goes on with the cache that the host has.
+- **A late run stops its build.** `cargo mutants` starts each build in a
+  process group of its own. At `timeout_secs` the backend killed only the
+  group of the tool, so the build lived on and held its memory. The runner
+  now stops the tool with a SIGINT before the wall clock ends, and the
+  tool ends its build.
+- **A late run keeps what it measured.** An arm that ran out of time
+  ended the whole run `unmeasured`. On four cores a build of zerg and its
+  baseline took 12 minutes, and one missed mutant took 4. So an hour holds
+  about a dozen mutants of the 100 in the sample. The runner now reads the
+  outcomes so far, and the `old` arm runs only the mutants that `new`
+  reached.
+- **A cut run never refuses for the lack of a gain.** A mutant that did
+  not run could show it. So a cut run with no gain and no loss ends
+  `unmeasured`, and its reason states how many mutants ran. Its counts and
+  survivors stay in `project_status`. A lost kill still ends it `no_gain`.
+- **A build is bounded in memory.** The build of zerg#434 held more than
+  8 GB with one compiler per core. The arms build on the Sprite of the
+  agent, beside `lg serve`. So an arm runs two compilers at once, and
+  writes no debug info. On Linux the script asks the kernel to end the
+  build first when the memory runs out, so the daemon lives on.

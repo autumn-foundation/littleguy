@@ -413,7 +413,7 @@ async fn the_owner_undoes_a_memory_edit_and_the_note_before_it() {
     assert_eq!(facts(&stores).await.len(), 1);
 
     let asked = daemon.handle_request(UID, undo("n1")).await;
-    assert!(matches!(asked, Response::Noted { .. }), "{asked:?}");
+    assert!(matches!(asked, Response::Noted { .. }));
     let deny = Request::Deny {
         id: 1,
         reason: None,

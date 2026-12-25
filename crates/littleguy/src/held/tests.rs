@@ -102,6 +102,8 @@ async fn a_tool_write_from_outside_text_waits_for_the_owner() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains(HELD_REPLY), "{error}");
+    // Under `enforce`, another kind holds the next edit (issue #658).
+    assert_eq!(error.kind(), ErrorKind::Refused);
     assert!(
         kit.entries("memory").await.is_empty(),
         "the block stays as it was"

@@ -70,6 +70,7 @@ mod discover;
 mod disk;
 #[cfg(feature = "durability")]
 mod durability;
+mod edit_route;
 #[cfg(feature = "acp")]
 mod editor;
 mod empty_vars;

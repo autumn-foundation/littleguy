@@ -4,7 +4,8 @@ use std::sync::Arc;
 use autumn_harvest_agent::AgentStop;
 use autumn_harvest_agent::episode::{Episode, EpisodeStore, InMemoryEpisodeStore, PassMark};
 use autumn_harvest_agent::memory::{
-    EditKey, InMemoryMemoryStore, MemoryOp, MemoryScope, MemoryStore,
+    EditKey, InMemoryMemoryStore, MemoryChange, MemoryOp, MemoryScope, MemoryStore, MemoryUndo,
+    MemoryUndone,
 };
 use littleguy_core::embed::{Embedder, HashingEmbedder};
 use proptest::prelude::*;
@@ -1381,4 +1382,86 @@ async fn a_whole_entry_leaves_and_the_longer_one_that_holds_its_text_stays() {
         .await;
     assert!(part.is_err());
     assert_eq!(entries(&store).await, [long]);
+}
+
+/// Applies `op` as a tracked edit under `key`. Returns its undo.
+async fn tracked(store: &AletheiaStores, op: MemoryOp, key: &str) -> Option<MemoryUndo> {
+    let labels = BTreeSet::from([String::from("outside")]);
+    store
+        .apply_tracked(&scope(), op, &EditKey::new(key), &labels)
+        .await
+        .unwrap()
+        .undo
+}
+
+/// Takes the edit `writer` back under the key `u-<writer>`.
+async fn undo(store: &AletheiaStores, undo: &MemoryUndo, writer: &str) -> MemoryUndone {
+    let key = EditKey::new(format!("u-{writer}"));
+    store
+        .undo_edit(&scope(), undo, &EditKey::new(writer), &key)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_undo_of_each_memory_edit_puts_the_blocks_and_the_facts_back() {
+    let store = store().await;
+    assert!(store.compensates());
+    tracked(&store, add("tea"), "k0").await.unwrap();
+    tracked(&store, add("rain"), "k1").await.unwrap();
+    let edits = [add("snow"), replace("tea", "coffee"), remove("tea")];
+    for (n, op) in edits.into_iter().enumerate() {
+        let before = MemoryStore::load(&store, &scope()).await.unwrap();
+        let key = format!("e{n}");
+        let token = tracked(&store, op, &key).await.unwrap();
+        // The undo and its retry give one answer, and one change.
+        for _ in 0..2 {
+            assert_eq!(undo(&store, &token, &key).await, MemoryUndone::Restored);
+            let after = MemoryStore::load(&store, &scope()).await.unwrap();
+            assert_eq!(after, before);
+        }
+        // The live facts are the entries, so a recall finds the same ones.
+        let mut live: Vec<String> = store
+            .db
+            .read(|tx| {
+                let facts = find_all(tx, FACT, "scope", scope().as_str())?;
+                let live = facts.iter().filter(|fact| text(fact, "live").is_some());
+                Ok(live.filter_map(|fact| text(fact, "text")).collect())
+            })
+            .await
+            .unwrap();
+        live.sort();
+        assert_eq!(live, ["rain", "tea"]);
+    }
+}
+
+#[tokio::test]
+async fn a_retried_add_gives_its_undo_again() {
+    let store = store().await;
+    let first = tracked(&store, add("tea"), "k1").await;
+    assert_eq!(first.as_ref().unwrap().change, MemoryChange::Appended);
+    assert_eq!(tracked(&store, add("tea"), "k1").await, first);
+    let same = tracked(&store, add("tea"), "k2").await.unwrap();
+    assert_eq!(same.change, MemoryChange::Unchanged);
+    assert_eq!(
+        undo(&store, &same, "k2").await,
+        MemoryUndone::AlreadyRestored
+    );
+    assert_eq!(entries(&store).await, ["tea"]);
+}
+
+/// A clear erases the memory for good, so no undo brings its text back.
+#[tokio::test]
+async fn an_undo_after_a_clear_brings_no_text_back() {
+    let store = store().await;
+    tracked(&store, add("secret"), "k0").await.unwrap();
+    tracked(&store, add("other two"), "k1").await.unwrap();
+    let removed = tracked(&store, remove("other"), "k2").await.unwrap();
+    let replaced = tracked(&store, replace("secret", "plain"), "k3")
+        .await
+        .unwrap();
+    MemoryStore::clear(&store, &scope()).await.unwrap();
+    assert_eq!(undo(&store, &removed, "k2").await, MemoryUndone::Conflict);
+    assert_eq!(undo(&store, &replaced, "k3").await, MemoryUndone::Conflict);
+    assert_eq!(entries(&store).await, Vec::<String>::new());
 }

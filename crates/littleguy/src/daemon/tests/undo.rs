@@ -379,6 +379,52 @@ async fn the_owner_undoes_a_booked_and_a_cancelled_wake() {
     assert!(off.is_some_and(|off| off < 60_000), "the timer: {off:?}");
 }
 
+/// The entries of the `memory` block of the assistant.
+async fn facts(stores: &SqliteStores) -> Vec<String> {
+    use autumn_harvest_agent::memory::MemoryStore;
+
+    let scope = crate::memory::assistant_scope("mark");
+    let blocks = MemoryStore::load(stores, &scope).await.unwrap();
+    let block = blocks.into_iter().find(|block| block.label == "memory");
+    block.unwrap().entries
+}
+
+/// Issue #658: a memory edit asks nothing, keeps the undo of the note
+/// before it, and goes back with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_undoes_a_memory_edit_and_the_note_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let add = json!({"action": "add", "block": "memory", "text": "Mark likes tea"});
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        call("m1", "memory", add),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let paused = daemon.handle_request(UID, request("u-1", "note it")).await;
+    assert!(matches!(paused, Response::Waiting { approval: 1, .. }));
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.tool, "pause", "the memory edit does not ask");
+    let tools: Vec<&str> = entry.undo.iter().map(|step| step.tool.as_str()).collect();
+    assert_eq!(tools, ["memory", "note"]);
+    assert_eq!(facts(&stores).await.len(), 1);
+
+    let asked = daemon.handle_request(UID, undo("n1")).await;
+    assert!(matches!(asked, Response::Noted { .. }), "{asked:?}");
+    let deny = Request::Deny {
+        id: 1,
+        reason: None,
+    };
+    daemon.handle_request(UID, deny).await;
+    assert_eq!(facts(&stores).await, Vec::<String>::new());
+    assert_eq!(drinks(&daemon), "green tea");
+    let note = model.undo_note();
+    assert_eq!(note.matches(": restored;").count(), 2, "{note}");
+}
+
 /// An approval of a call that nobody can take back commits the unit. So an
 /// undo that was asked before it comes too late, and the note says so.
 #[tokio::test(flavor = "multi_thread")]

@@ -12,11 +12,15 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use autumn_harvest_agent::AgentError;
-use autumn_harvest_agent::memory::{EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore};
+use autumn_harvest_agent::memory::{
+    EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, MemoryUndo, MemoryUndone, Tracked,
+};
 use autumn_harvest_agent::model::BoxFuture;
 use littleguy_core::{memory_copies, memory_room};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::memory_left::Left;
+
+use crate::edit_route::Route;
 
 /// The prefix of the key of one clean-up in `sent_reports`.
 pub const KEY: &str = "cleanup:";
@@ -297,7 +301,8 @@ impl Recorded {
         op: MemoryOp,
         key: &EditKey,
         labels: &BTreeSet<String>,
-    ) -> Result<MemoryBlock, AgentError> {
+        route: Route,
+    ) -> Result<Tracked, AgentError> {
         let left = self.leaving(scope, &op, key, labels).await?;
         // The record comes first. A crash after it leaves a record of an
         // entry that is still in the block, never an entry with no record.
@@ -305,7 +310,9 @@ impl Recorded {
             Some((left, _)) => self.log.record_left(left)?,
             None => false,
         };
-        let applied = self.inner.apply_labelled(scope, op, key, labels).await;
+        let applied = route
+            .send(self.inner.as_ref(), scope, op, key, labels)
+            .await;
         // A failed edit takes nothing out, so its record goes, also the
         // record of an earlier attempt. A new record also goes when the
         // block holds at least as many copies of its entry as before. Then
@@ -336,7 +343,11 @@ impl MemoryStore for Recorded {
         op: MemoryOp,
         key: &'a EditKey,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(async move { self.apply_recorded(scope, op, key, &BTreeSet::new()).await })
+        Box::pin(async move {
+            self.apply_recorded(scope, op, key, &BTreeSet::new(), Route::Plain)
+                .await
+                .map(|tracked| tracked.block)
+        })
     }
 
     fn apply_labelled<'a>(
@@ -346,7 +357,44 @@ impl MemoryStore for Recorded {
         key: &'a EditKey,
         labels: &'a BTreeSet<String>,
     ) -> BoxFuture<'a, Result<MemoryBlock, AgentError>> {
-        Box::pin(self.apply_recorded(scope, op, key, labels))
+        Box::pin(async move {
+            self.apply_recorded(scope, op, key, labels, Route::Plain)
+                .await
+                .map(|tracked| tracked.block)
+        })
+    }
+
+    fn compensates(&self) -> bool {
+        self.inner.compensates()
+    }
+
+    fn apply_tracked<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        op: MemoryOp,
+        key: &'a EditKey,
+        labels: &'a BTreeSet<String>,
+    ) -> BoxFuture<'a, Result<Tracked, AgentError>> {
+        Box::pin(self.apply_recorded(scope, op, key, labels, Route::Tracked))
+    }
+
+    fn undo_edit<'a>(
+        &'a self,
+        scope: &'a MemoryScope,
+        undo: &'a MemoryUndo,
+        writer: &'a EditKey,
+        key: &'a EditKey,
+    ) -> BoxFuture<'a, Result<MemoryUndone, AgentError>> {
+        Box::pin(async move {
+            let undone = self.inner.undo_edit(scope, undo, writer, key).await?;
+            // The entry that the edit took out is back in its block, so the
+            // record that it left is not true. An entry that the undo of an
+            // add takes out gets no record: the owner asked for it.
+            if undone == MemoryUndone::Restored {
+                self.log.forget_left(scope.as_str(), writer.as_str())?;
+            }
+            Ok(undone)
+        })
     }
 
     fn clear<'a>(&'a self, scope: &'a MemoryScope) -> BoxFuture<'a, Result<(), AgentError>> {
@@ -604,6 +652,37 @@ mod tests {
         assert!(!text.contains("note tool"), "{text}");
         assert!(text.contains("A note keeps no flow labels"));
         assert!(!section(&found, false, false, true).contains("note tool"));
+    }
+
+    #[tokio::test]
+    async fn an_undo_puts_the_entry_back_and_forgets_that_it_left() {
+        let log = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let store = Recorded::new(log.clone(), Arc::clone(&log));
+        assert!(store.compensates());
+        let scope = MemoryScope::new("s");
+        let labels = BTreeSet::new();
+        store
+            .apply(&scope, add("tea"), &EditKey::new("k0"))
+            .await
+            .unwrap();
+        let key = EditKey::new("k1");
+        let undo = store
+            .apply_tracked(&scope, remove("tea"), &key, &labels)
+            .await
+            .unwrap()
+            .undo
+            .unwrap();
+        assert_eq!(log.memory_left(10).unwrap().len(), 1);
+        for _ in 0..2 {
+            let undone = store
+                .undo_edit(&scope, &undo, &key, &EditKey::new("u1"))
+                .await
+                .unwrap();
+            assert_eq!(undone, MemoryUndone::Restored);
+            assert_eq!(log.memory_left(10).unwrap(), Vec::new());
+        }
+        let blocks = MemoryStore::load(&store, &scope).await.unwrap();
+        assert_eq!(blocks[0].entries, ["tea"]);
     }
 
     fn recorded() -> (Recorded, Arc<SqliteStores>) {

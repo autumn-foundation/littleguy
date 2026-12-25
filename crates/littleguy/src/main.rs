@@ -74,6 +74,7 @@ mod edit_route;
 #[cfg(feature = "acp")]
 mod editor;
 mod empty_vars;
+mod engine_note;
 #[cfg(feature = "explore")]
 mod explore;
 #[cfg(feature = "fact-overwrite")]

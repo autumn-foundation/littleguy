@@ -663,3 +663,81 @@ async fn the_owner_clears_a_demotion() {
     let after = daemon.handle_request(UID, Request::Reversibility).await;
     assert_eq!(demoted(after), []);
 }
+
+/// The turns of the chat page, by speaker and text.
+async fn page(daemon: &mut Daemon) -> Vec<(Speaker, String)> {
+    let (turns, _, _) = thread(daemon).await;
+    turns
+        .into_iter()
+        .map(|turn| (turn.from, turn.text))
+        .collect()
+}
+
+/// The note of the engine is for the model. The chat page never shows it as
+/// words of the owner (issue #657).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chat_page_never_shows_the_undo_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, true);
+    daemon.handle_request(UID, request("u-1", "note it")).await;
+    daemon.handle_request(UID, undo("n1")).await;
+    daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+    assert!(model.undo_note().contains("n1"), "the model reads it");
+    assert_eq!(
+        page(&mut daemon).await,
+        [
+            (Speaker::Person, String::from("note it")),
+            (Speaker::Assistant, String::from("Done.")),
+        ]
+    );
+}
+
+/// The news of a tick keeps its label and its badge after an undo (issue
+/// #657).
+#[cfg(all(feature = "followups", any(feature = "discord", feature = "sandbox")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn news_after_an_undo_in_a_tick_still_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        write("n1", "coffee"),
+        call(
+            "m1",
+            "memory",
+            json!({"action": "add", "text": "The owner likes tea."}),
+        ),
+        done(),
+    ]);
+    let mut config = undo_config(ReversibilityMode::Enforce);
+    config.tools.plans = true;
+    let clock = HandClock::at("2026-11-14T12:00:00Z");
+    let hand = clock.clone();
+    let mut daemon = open_paused(dir.path(), &config, &model, true).with_clock(move || hand.now());
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    let at = |text: &str| text.parse::<Timestamp>().unwrap().as_millisecond();
+    let (now, due) = (at("2026-11-14T12:00:00Z"), at("2026-11-14T12:30:00Z"));
+    stores.add_wake("w-1", due, "the deploy", now).unwrap();
+    daemon.tick().await.unwrap();
+    clock.set("2026-11-14T12:30:01Z");
+    tick_until(&mut daemon, || !stores.open_approvals().unwrap().is_empty()).await;
+    assert_eq!(drinks(&daemon), "coffee");
+    let entry = waiting(&mut daemon).await;
+    daemon.handle_request(UID, undo(&entry.undo[0].call)).await;
+    let deny = Request::Deny {
+        id: entry.id,
+        reason: None,
+    };
+    daemon.handle_request(UID, deny).await;
+    tick_until(&mut daemon, || model.asked() == 3).await;
+    assert!(model.undo_note().contains("n1"));
+    assert_eq!(
+        page(&mut daemon).await,
+        [(Speaker::Unprompted, String::from("Done."))]
+    );
+    assert_eq!(unread_count(&mut daemon).await, 1);
+}

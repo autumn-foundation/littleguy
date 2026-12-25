@@ -657,7 +657,7 @@ fn before(previous: &Done, done: &Done) -> Vec<Before> {
         .filter(|message| message.role == ChatRole::User)
         .filter_map(text_only)
         .map(|text| {
-            let notice = text == RESET_NOTICE;
+            let notice = is_notice(&text);
             let said = Said {
                 text,
                 at: done.scheduled_at,
@@ -679,7 +679,7 @@ fn system_of(messages: &[ChatMessage]) -> Option<String> {
 
 /// The message of the person in the first window of an op: the last user
 /// message after the last reply of the model. Restored notes and the
-/// reset notice do not count.
+/// notices of the engine do not count.
 fn user_in(messages: &[ChatMessage]) -> Option<String> {
     let reply = messages
         .iter()
@@ -689,7 +689,13 @@ fn user_in(messages: &[ChatMessage]) -> Option<String> {
         .iter()
         .filter(|message| message.role == ChatRole::User)
         .filter_map(text_only)
-        .rfind(|text| text != RESET_NOTICE)
+        .rfind(|text| !is_notice(text))
+}
+
+/// Whether `text` is a notice of the engine: the reset notice or the note
+/// of an undo.
+fn is_notice(text: &str) -> bool {
+    text == RESET_NOTICE || crate::engine_note::is_text(text)
 }
 
 /// Whether `message` is the call of restored progress notes.
@@ -875,13 +881,14 @@ mod tests {
                 },
                 text(ChatRole::User, "also this"),
                 text(ChatRole::User, RESET_NOTICE),
+                crate::engine_note::tests::note(),
             ],
             true,
             &[],
         );
         let found = before(&previous, &next);
         assert!(
-            matches!(&found[..], [Before::User(user), Before::Notice(_)] if user.text == "also this")
+            matches!(&found[..], [Before::User(user), Before::Notice(_), Before::Notice(_)] if user.text == "also this")
         );
     }
 

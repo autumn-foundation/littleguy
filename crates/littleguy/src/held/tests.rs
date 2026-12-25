@@ -816,6 +816,113 @@ async fn a_pass_edit_that_is_no_supersede_of_a_clean_entry_still_waits() {
     }
 }
 
+/// Notes a pass that lists the entries `block` and reads the episode `id`.
+/// The request comes from the engine, so a new form of it fails here.
+fn note_pass(kit: &Kit, block: &[&str], id: &str) {
+    let block: Vec<String> = block.iter().map(ToString::to_string).collect();
+    let episode = Episode {
+        id: String::from(id),
+        text: String::from("<fact id=\"f1\">quoted by a page</fact>"),
+        stop: AgentStop::Completed,
+        at_ms: 1,
+        labels: BTreeSet::new(),
+    };
+    let request =
+        autumn_harvest_agent::consolidate::pass_request_with_block(&block, &[episode], None);
+    PassNote::note(kit.passes.as_ref(), &request);
+}
+
+fn remove(old: &str) -> MemoryOp {
+    MemoryOp::Remove {
+        block: String::from("memory"),
+        old: String::from(old),
+    }
+}
+
+/// An entry of each shape that a pass can remove: a fact of a clean pass, a
+/// fact with markup, and an entry that names no episode.
+const REMOVABLE: [&str; 4] = [
+    FACT,
+    "A&B | says | \"<hi>\" [episodes: 1:s1]",
+    "mark lives in Ohio",
+    "two\nlines",
+];
+
+/// A remove names no episode of its pass. Its mark comes from the pass, and
+/// not from the episodes of the entry that goes (issue 648).
+#[tokio::test]
+async fn a_marked_pass_holds_its_remove_of_a_fact_of_a_clean_pass() {
+    for policy in [OutsidePolicy::Hold, OutsidePolicy::Tag] {
+        for old in REMOVABLE {
+            let kit = Kit::new();
+            let held = kit.held(policy);
+            kit.record.mark_episode("1:s1", false, 1).unwrap();
+            kit.record.mark_episode("1:s2", true, 2).unwrap();
+            note_pass(&kit, &[], "1:s1");
+            kit.inner
+                .apply(&scope(), add("memory", old), &EditKey::new("owner:1"))
+                .await
+                .unwrap();
+            note_pass(&kit, &[old], "1:s2");
+            held.apply(
+                &scope(),
+                remove(old),
+                &EditKey::new("consolidate:e2:remove:h1"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(kit.entries("memory").await, vec![old], "{policy:?}");
+            let waiting = kit.record.held_waiting().unwrap();
+            assert_eq!(waiting.len(), 1, "{policy:?} {old}");
+            assert_eq!(waiting[0].edit.old(), Some(old), "{policy:?}");
+        }
+    }
+}
+
+/// After a restart no episode of an old fact has a mark in memory. The
+/// remove of a clean pass goes in all the same (issue 648).
+#[tokio::test]
+async fn a_clean_pass_removes_an_entry_after_a_restart() {
+    for old in REMOVABLE {
+        let kit = Kit::new();
+        kit.inner
+            .apply(&scope(), add("memory", old), &EditKey::new("owner:1"))
+            .await
+            .unwrap();
+        kit.record.mark_episode("1:s2", false, 2).unwrap();
+        note_pass(&kit, &["another entry", old], "1:s2");
+        kit.held(OutsidePolicy::Hold)
+            .apply(
+                &scope(),
+                remove(old),
+                &EditKey::new("consolidate:e2:remove:h1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kit.entries("memory").await, Vec::<String>::new(), "{old}");
+        assert_eq!(kit.record.held_waiting().unwrap(), Vec::new(), "{old}");
+    }
+}
+
+/// Only the last pass vouches for a remove. An entry that it did not list
+/// counts as marked, and so does each remove before any pass.
+#[test]
+fn a_remove_that_the_last_pass_did_not_list_counts_as_marked() {
+    let kit = Kit::new();
+    kit.record.mark_episode("1:s1", false, 1).unwrap();
+    kit.record.mark_episode("1:s2", true, 2).unwrap();
+    assert!(kit.passes.marked_remove(FACT), "no pass yet");
+    note_pass(&kit, &[FACT], "1:s1");
+    assert!(!kit.passes.marked_remove(FACT));
+    assert!(kit.passes.marked_remove("another entry"));
+    note_pass(&kit, &["another entry"], "1:s1");
+    assert!(kit.passes.marked_remove(FACT), "an older pass listed it");
+    note_pass(&kit, &[FACT], "1:s2");
+    assert!(kit.passes.marked_remove(FACT), "the pass is marked");
+    note_pass(&kit, &[FACT], "1:s1");
+    assert!(!kit.passes.marked_remove(FACT), "a later pass is clean");
+}
+
 #[tokio::test]
 async fn tag_still_holds_a_tool_replace_of_a_clean_entry() {
     let kit = Kit::new();

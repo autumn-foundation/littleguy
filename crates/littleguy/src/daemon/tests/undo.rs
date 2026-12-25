@@ -120,6 +120,7 @@ enum Ends {
 #[derive(Debug)]
 struct Pause {
     clean: bool,
+    effect: ToolEffect,
     ends: Ends,
     labels: Vec<String>,
 }
@@ -129,6 +130,7 @@ impl Pause {
         use autumn_harvest_agent::flow::labels;
         Self {
             clean,
+            effect: ToolEffect::External,
             ends: Ends::Well,
             labels: vec![
                 String::from(labels::UNTRUSTED_INPUT),
@@ -159,7 +161,7 @@ impl Tool for Pause {
     }
 
     fn effect(&self) -> ToolEffect {
-        ToolEffect::External
+        self.effect
     }
 
     fn labels(&self) -> &[String] {
@@ -706,18 +708,21 @@ async fn news_after_an_undo_in_a_tick_still_counts() {
     let dir = tempfile::tempdir().unwrap();
     let model = Scripted::new([
         write("n1", "coffee"),
-        call(
-            "m1",
-            "memory",
-            json!({"action": "add", "text": "The owner likes tea."}),
-        ),
+        call("p1", "pause", json!({})),
         done(),
     ]);
     let mut config = undo_config(ReversibilityMode::Enforce);
     config.tools.plans = true;
     let clock = HandClock::at("2026-11-14T12:00:00Z");
     let hand = clock.clone();
-    let mut daemon = open_paused(dir.path(), &config, &model, true).with_clock(move || hand.now());
+    // A tick may call only a tool with an internal effect. This one has no
+    // undo, so the call asks.
+    let pause = Pause {
+        effect: ToolEffect::Internal,
+        ..Pause::new(false)
+    };
+    let mut daemon =
+        open_with_pause(dir.path(), &config, &model, pause).with_clock(move || hand.now());
     let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
     let at = |text: &str| text.parse::<Timestamp>().unwrap().as_millisecond();
     let (now, due) = (at("2026-11-14T12:00:00Z"), at("2026-11-14T12:30:00Z"));

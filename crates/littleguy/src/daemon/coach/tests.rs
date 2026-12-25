@@ -173,7 +173,10 @@ async fn say(daemon: &mut Daemon, id: &str, text: &str) {
         text: text.to_owned(),
     };
     let answer = daemon.handle_request(UID, chat).await;
-    assert!(matches!(answer, Response::Reply { .. }), "{answer:?}");
+    assert!(
+        matches!(answer, Response::Reply { .. }),
+        "{id} got no reply"
+    );
 }
 
 fn repeats_request() -> Request {
@@ -207,7 +210,7 @@ async fn a_correction_given_three_times_comes_back_with_its_quotes() {
 
     let answer = daemon.handle_request(UID, repeats_request()).await;
     let Response::CoachRepeats { read, repeats } = answer else {
-        panic!("expected the repeats: {answer:?}");
+        panic!("expected the repeats");
     };
     assert_eq!(read, 4);
     assert_eq!(repeats.len(), 1);

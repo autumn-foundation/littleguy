@@ -42,7 +42,6 @@ autumn-plugin-aletheiadb = { workspace = true, optional = true }
 littleguy-tools = { workspace = true }
 # The allocator of `lg` (feature `mimalloc`).
 mimalloc = { version = "0.1.52", optional = true }
-rustix = { workspace = true, features = ["fs"] }
 san-mateo = { version = "0.3", optional = true }
 san-mateo-camel = { version = "0.3", optional = true }
 async-trait = { version = "0.1", optional = true }
@@ -69,6 +68,16 @@ tracing-opentelemetry = { version = "0.34", optional = true, default-features = 
 # client (feature `project-sprite`). Each feature adds what it needs.
 reqwest_13 = { package = "reqwest", version = "0.13", optional = true, default-features = false, features = ["rustls-no-provider"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# The free space of a disk (feature `disk`). The standard library has no
+# call for it, and this repository has no unsafe code.
+fs4 = { version = "1.1", optional = true, default-features = false }
+# A job that ends each child of `lg run` with it.
+win32job = "2.1"
+
 [features]
 default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
@@ -86,7 +95,7 @@ acp-load = ["acp", "history", "littleguy-acp/load"]
 # cargo cache once an hour, removes a build that nobody used for a week, and
 # removes the oldest builds when the disk runs low. It never removes a build
 # that cargo holds (ADR `old-builds-leave-the-disk`).
-disk = []
+disk = ["dep:fs4"]
 # `update_plan`: an op keeps one plan, shown at the tail of each request,
 # and a context reset keeps it (ADR `the-harness-fits-the-model`).
 op-plan = []

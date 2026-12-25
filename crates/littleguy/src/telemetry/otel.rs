@@ -579,9 +579,10 @@ mod tests {
                 .find(|kv| kv.key.as_str() == key)
                 .map(|kv| kv.value.to_string())
         };
+        // The compiler writes the path as its system does.
         assert_eq!(
-            attribute("code.file.path").as_deref(),
-            Some("crates/littleguy/src/telemetry/otel.rs")
+            attribute("code.file.path").map(|path| path.replace('\\', "/")),
+            Some(String::from("crates/littleguy/src/telemetry/otel.rs"))
         );
         assert!(attribute("code.line.number").is_some());
     }

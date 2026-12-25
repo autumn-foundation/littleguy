@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 
 use littleguy_core::OwnerName;
@@ -139,7 +140,8 @@ fn lg_run_places_the_folders_at_the_folder_of_the_original_config() {
     };
     // An eval trial runs on a copy, and `--config-folder` names the folder
     // of the original.
-    let original = Path::new("/etc/lg");
+    let original = dir.path().join("etc");
+    let original = original.as_path();
     let loaded = run_config(Some(&copy), Some(original), &env).unwrap();
     assert_eq!(loaded.folder.as_deref(), Some(original));
     assert_eq!(loaded.config.skills.dir, Some(original.join("skills")));
@@ -384,6 +386,7 @@ fn an_answer_that_cannot_be_written_is_a_failure() {
     assert!(report(&late, None, Duration::ZERO, &mut Full));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_fresh_place_is_private_and_goes_at_the_end() {
     let base = tempfile::tempdir().unwrap();

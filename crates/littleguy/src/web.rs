@@ -493,7 +493,7 @@ where
     if plan.hooks {
         tracing::info!(url = %base_url(plan.bind), "the hooks serve");
     }
-    Box::pin(
+    let app = Box::pin(
         app_starting(starting, plan)
             .on_startup(move |state| {
                 // The hook is `Fn`, and the daemon starts once.
@@ -520,8 +520,14 @@ where
                 }
             })
             .run(),
-    )
-    .await;
+    );
+    // On Windows `lg` cannot send itself a signal that stops the app.
+    tokio::select! {
+        () = app => {}
+        () = crate::system::stop_asked() => {
+            tracing::info!("lg serve stops itself");
+        }
+    }
     // The app can also end without its hooks, as when no route serves.
     stop.notify_one();
     let running = task.lock().unwrap_or_else(PoisonError::into_inner).take();

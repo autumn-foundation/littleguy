@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 
@@ -86,6 +87,7 @@ fn a_sealed_key_opens_and_wins_over_the_environment() {
     assert_eq!(lookup("ANTHROPIC_API_KEY").as_deref(), Some("sk-sealed"));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_file_is_private_to_the_owner() {
     let (_dir, db) = db();

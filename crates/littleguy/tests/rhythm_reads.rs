@@ -8,6 +8,8 @@
 //! The test counts through the socket of a real `lg serve`, so the counts
 //! are those of the pages.
 
+// The test writes each request on the Unix socket itself.
+#![cfg(unix)]
 #![cfg(feature = "brief-wait")]
 
 use std::error::Error;

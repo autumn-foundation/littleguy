@@ -130,12 +130,12 @@ It reaches the assistant over one of two transports:
 The bridge is the same for both. Only the transport changes.
 
 The bridge runs where the editor runs, and that is often Windows or
-macOS. `lg` builds on Unix only: the daemon and `lg chat` use a Unix
-socket. So the bridge is its own small crate, `littleguy-acp`, with no
+macOS. `lg` built on Unix only then, and runs on Windows since ADR
+`lg-runs-on-windows`. So the bridge is its own small crate, `littleguy-acp`, with no
 engine, store or model in it. It builds on Linux, macOS and Windows. Its
-binary is `lg-acp`, and `lg acp` runs the same code on Unix. The release
+binary is `lg-acp`, and `lg acp` runs the same code. The release
 adds an `lg-acp` asset for each of the three systems. The local transport
-is Unix only. On Windows the bridge reaches a Sprite through zerg.
+is part of `lg`, so `lg-acp` reaches a Sprite through zerg only.
 
 The bridge keeps its own copy of the few wire kinds that it uses
 (`littleguy_acp::wire`). The `Request` and `Response` of the daemon reach

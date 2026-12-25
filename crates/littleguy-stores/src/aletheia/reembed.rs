@@ -269,7 +269,24 @@ fn sync_parent(dir: &Path) -> Result<(), MoveError> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::File::open(parent)?.sync_all()?;
+    sync_folder(parent)
+}
+
+/// Syncs the names in `folder`, so a rename in it lasts.
+#[cfg(unix)]
+fn sync_folder(folder: &Path) -> Result<(), MoveError> {
+    std::fs::File::open(folder)?.sync_all()?;
+    Ok(())
+}
+
+/// Windows opens no folder as a file. NTFS keeps its names in its own
+/// journal.
+#[cfg(windows)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "the Unix side can fail, and both share one signature"
+)]
+const fn sync_folder(_folder: &Path) -> Result<(), MoveError> {
     Ok(())
 }
 
@@ -430,11 +447,12 @@ fn copy_tree(from: &Path, to: &Path, at: &[String]) -> Result<(), MoveError> {
             copy_tree(&entry.path(), &target, &inner)?;
         } else {
             std::fs::copy(entry.path(), &target)?;
-            std::fs::File::open(&target)?.sync_all()?;
+            // Windows syncs only a file that is open for a write.
+            let file = std::fs::File::options().write(true).open(&target)?;
+            file.sync_all()?;
         }
     }
-    std::fs::File::open(to)?.sync_all()?;
-    Ok(())
+    sync_folder(to)
 }
 
 /// Opens the directory at `path` with no vector index. The move takes the

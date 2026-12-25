@@ -149,8 +149,8 @@ fn the_measure_counts_bytes_and_the_last_use() {
 #[test]
 fn a_stale_build_goes_and_a_recent_one_stays() {
     let root = tempfile::tempdir().unwrap();
-    let old = root.path().join("old/target");
-    let new = root.path().join("new/target");
+    let old = root.path().join("old").join("target");
+    let new = root.path().join("new").join("target");
     build(&old);
     build(&new);
     let now = now_ms();
@@ -266,8 +266,8 @@ fn a_low_disk_removes_the_oldest_builds_until_the_goal() {
     assert_eq!(
         paths,
         [
-            root.path().join("b/target").display().to_string(),
-            root.path().join("c/target").display().to_string()
+            root.path().join("b").join("target").display().to_string(),
+            root.path().join("c").join("target").display().to_string()
         ]
     );
     assert!(root.path().join("a/target").exists());
@@ -467,6 +467,7 @@ async fn an_asked_no_op_sweep_publishes_its_report_and_stops_running() {
     assert_eq!(last.kept_busy, 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_process_scan_reads_this_machine() {
     // The test starts its own builder: `sleep` through a link named
@@ -508,6 +509,8 @@ fn the_process_scan_reads_this_machine() {
     );
 }
 
+// On Windows each link counts (see `files::Linked`).
+#[cfg(unix)]
 #[test]
 fn a_hard_linked_artifact_counts_once() {
     let root = tempfile::tempdir().unwrap();
@@ -538,6 +541,7 @@ fn a_folder_on_another_disk_goes_only_as_stale() {
     assert!(target.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn temp_on_the_same_device_or_missing_is_omitted() {
     let root = tempfile::tempdir().unwrap();
@@ -545,7 +549,7 @@ fn temp_on_the_same_device_or_missing_is_omitted() {
     assert!(temp_disk(root.path(), &alias).is_none());
     std::os::unix::fs::symlink(root.path(), &alias).unwrap();
     assert!(temp_disk(root.path(), &alias).is_none());
-    let (bytes, inodes) = capacity(root.path()).unwrap();
+    let (bytes, inodes) = files::capacity(root.path()).unwrap();
     let stat = rustix::fs::statvfs(root.path()).unwrap();
     assert_eq!(bytes.total, stat.f_blocks.saturating_mul(stat.f_frsize));
     assert_eq!(inodes.is_some(), stat.f_files > 0);

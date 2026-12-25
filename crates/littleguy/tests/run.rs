@@ -277,6 +277,8 @@ fn the_database_of_lg_db_is_not_read() -> TestResult {
     Ok(())
 }
 
+// Only Linux has `/dev/full`.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_answer_that_cannot_be_written_fails_the_task() -> TestResult {
     let place = Place::new()?;
@@ -296,6 +298,7 @@ fn an_answer_that_cannot_be_written_fails_the_task() -> TestResult {
 }
 
 /// Whether the process `pid` runs: it is in the table and no zombie.
+#[cfg(unix)]
 fn runs(pid: i32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         stat.rsplit(')')
@@ -305,6 +308,7 @@ fn runs(pid: i32) -> bool {
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn a_process_that_a_wrapper_started_before_lg_lives_on() -> TestResult {
     // A wrapper starts a service, then becomes lg with `exec`. The service
@@ -349,6 +353,10 @@ mod on_a_provider {
         /// A call of `run_code` with these arguments.
         Code(Value),
         /// The text, and beside it a call of `run_code` with the arguments.
+        #[cfg_attr(
+            windows,
+            expect(dead_code, reason = "only the tests that run code use it")
+        )]
         Said(&'static str, Value),
         /// A plain answer.
         Text(&'static str),
@@ -490,6 +498,7 @@ mod on_a_provider {
 
     /// A config for the fake provider: code runs on the host in `work`, at
     /// once, and the memory is off.
+    #[cfg(unix)]
     fn coding_config(work: &Path) -> String {
         format!(
             "owner = \"tester\"\n\
@@ -513,6 +522,8 @@ mod on_a_provider {
         command
     }
 
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_coding_task_runs_code_on_the_host_and_answers() -> TestResult {
         let place = Place::new()?;
@@ -555,6 +566,8 @@ mod on_a_provider {
     /// A task that used its rounds names the flag that gives more. Its
     /// fresh database goes, so there is nothing to go on from. A `--db`
     /// that stays can go on (issue #578).
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_task_out_of_rounds_names_the_flag_and_only_a_kept_db_goes_on() -> TestResult {
         let place = Place::new()?;
@@ -588,6 +601,8 @@ mod on_a_provider {
     /// denied, and the model reads the denial. A section that `lg run`
     /// does not start is dropped, not refused.
     #[test]
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     fn a_trial_only_reads_and_drops_the_sections_that_lg_run_does_not_start() -> TestResult {
         let place = Place::new()?;
         let provider = Provider::start(vec![
@@ -626,6 +641,7 @@ mod on_a_provider {
     /// The trajectory of the coding task holds the `run_code` call and its
     /// result, and its steps follow the ATIF rules that Harbor checks.
     #[cfg(feature = "trajectory")]
+    #[cfg(unix)]
     fn check_trajectory(path: &Path) -> TestResult {
         let trajectory: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
         assert_eq!(trajectory["session_id"], "task-1");
@@ -666,6 +682,8 @@ mod on_a_provider {
     /// task under its own session, so it writes none.
     #[cfg(feature = "trajectory")]
     #[test]
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     fn a_task_that_runs_no_op_writes_no_trajectory_of_an_earlier_task() -> TestResult {
         let place = Place::new()?;
         let provider = Provider::start(vec![
@@ -768,6 +786,8 @@ mod on_a_provider {
 
     /// The last line of the log names how this task ended, never how an
     /// earlier task on the same database stopped (issue #576).
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn the_summary_does_not_take_the_stop_of_an_earlier_task() -> TestResult {
         let place = Place::new()?;
@@ -965,10 +985,13 @@ mod on_a_provider {
     }
 
     /// A call of `run_code` that prints `n`, so no two calls repeat.
+    #[cfg(unix)]
     fn echo(n: usize) -> Value {
         json!({"runtime": "sh", "code": format!("echo {n}")})
     }
 
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_task_past_its_tool_rounds_prints_the_part_of_its_answer() -> TestResult {
         let place = Place::new()?;
@@ -998,6 +1021,8 @@ mod on_a_provider {
         Ok(())
     }
 
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_task_that_fails_never_prints_the_part_of_an_earlier_task() -> TestResult {
         let place = Place::new()?;
@@ -1094,6 +1119,7 @@ mod on_a_provider {
 
     /// Whether the process whose pid is in the file `pid` is gone, or a zombie
     /// that no longer runs. It waits up to two seconds for the end.
+    #[cfg(unix)]
     fn is_dead(pid: &std::path::Path) -> TestResult<bool> {
         let pid = std::fs::read_to_string(pid)?;
         let stat = format!("/proc/{}/stat", pid.trim());
@@ -1114,9 +1140,11 @@ mod on_a_provider {
 
     /// Code that writes the pid of its main process and of a background
     /// child to the work folder, then waits for the child.
+    #[cfg(unix)]
     const STAYS: &str = "echo $$ > main.pid; (sleep 300) & echo $! > child.pid; wait";
 
     /// Waits until the code of [`STAYS`] wrote both pids in `work`.
+    #[cfg(unix)]
     fn wait_for_pids(work: &Path) -> TestResult {
         let started = Instant::now();
         while !(work.join("main.pid").exists() && work.join("child.pid").exists()) {
@@ -1128,6 +1156,8 @@ mod on_a_provider {
         Ok(())
     }
 
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
     #[test]
     fn a_task_past_its_timeout_kills_its_code_and_leaves_nothing() -> TestResult {
         let place = Place::new()?;
@@ -1149,6 +1179,7 @@ mod on_a_provider {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_signal_stops_the_task_and_cleans_up() -> TestResult {
         for (signal, status) in [
@@ -1199,7 +1230,7 @@ mod on_a_provider {
 
 /// A task whose telemetry goes to a collector that takes each connection
 /// and never answers.
-#[cfg(feature = "otel")]
+#[cfg(all(feature = "otel", unix))]
 mod with_a_silent_collector {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
@@ -1244,6 +1275,7 @@ mod with_a_silent_collector {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_signal_while_the_telemetry_goes_out_stops_the_task() -> TestResult {
         let place = Place::new()?;

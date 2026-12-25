@@ -21,7 +21,7 @@ pub fn client() -> Result<reqwest::Client, AgentError> {
     build(|builder| builder)
 }
 
-#[cfg(all(unix, feature = "chatgpt-plan"))]
+#[cfg(feature = "chatgpt-plan")]
 pub fn credential_client() -> Result<reqwest::Client, AgentError> {
     build(|builder| builder.redirect(reqwest::redirect::Policy::none()))
 }

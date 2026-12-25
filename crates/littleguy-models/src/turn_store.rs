@@ -104,23 +104,28 @@ pub fn read_regular(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
 /// Make `dir` for the turn files, with mode 0700. A turn holds what the
 /// assistant says to the owner, so no other user reads it. An old folder
 /// that is open to others loses the bits of the group and of other users.
+/// Windows has no modes: there the folder takes the access list of its
+/// parent.
 ///
 /// # Errors
 ///
 /// Returns an error when the directory cannot be made or its mode cannot
 /// be set.
 pub fn private_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     let failed = |e: std::io::Error| format!("cannot create {}: {e}", dir.display());
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(failed)?;
-    let mode = std::fs::metadata(dir).map_err(failed)?.permissions().mode();
-    if mode & 0o077 != 0 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & 0o700))
-            .map_err(failed)?;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir).map_err(failed)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir).map_err(failed)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & 0o700))
+                .map_err(failed)?;
+        }
     }
     Ok(())
 }
@@ -192,6 +197,7 @@ mod tests {
         assert_eq!(read_regular(&path).unwrap(), Some(b"two".to_vec()));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_symlink_or_a_directory_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -215,11 +221,13 @@ mod tests {
     }
 
     /// A file at `path` with `bytes`, last changed `age` ago.
+    #[cfg(unix)]
     fn aged(path: &Path, age: Duration) {
         let file = std::fs::File::create(path).unwrap();
         file.set_modified(SystemTime::now() - age).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn pruning_removes_only_old_turn_files() {
         let dir = tempfile::tempdir().unwrap();

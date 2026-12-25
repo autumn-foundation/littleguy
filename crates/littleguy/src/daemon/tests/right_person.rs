@@ -14,7 +14,7 @@ async fn a_message_that_comes_again_never_gets_the_answer_to_the_owner() {
     let fake = FakeDiscord::start().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("lg.sock");
-    let uid = rustix::process::getuid().as_raw();
+    let uid = crate::system::uid();
     let mut config = config();
     config.discord.allowed.push(discord_sender("43").unwrap());
     let daemon = Daemon::open(

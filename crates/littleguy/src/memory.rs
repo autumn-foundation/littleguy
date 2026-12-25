@@ -975,6 +975,7 @@ mod tests {
 
     /// AletheiaDB is the default memory. The rows of an older daemon stay in
     /// `memory.db`, so a start takes that file back from the other users.
+    #[cfg(unix)]
     #[cfg(feature = "aletheia")]
     #[tokio::test]
     async fn a_start_on_aletheia_takes_back_an_open_memory_db() {
@@ -1524,7 +1525,10 @@ mod tests {
             prefix: String::from("littleguy"),
             ownership: None,
         });
-        assert_eq!(directory(Some(&config), &db), data);
+        assert_eq!(
+            std::fs::canonicalize(directory(Some(&config), &db)).unwrap(),
+            std::fs::canonicalize(&data).unwrap()
+        );
         assert_eq!(directory(None, &db), old);
         drop(stores);
         durability.close().await;
@@ -1865,6 +1869,7 @@ mod tests {
     /// A move to new embeddings that stopped after the retire and before
     /// the promote finishes at the next start. The private mode of the
     /// memory folder must not make the folder before the move settles.
+    #[cfg(unix)]
     #[cfg(feature = "aletheia")]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_start_finishes_a_move_that_stopped_before_its_promote() {

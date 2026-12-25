@@ -89,6 +89,12 @@ enum Command {
     /// Build the release `lg` for `x86_64` Linux into `dist/`, with its
     /// SHA-256. The release workflow publishes both.
     Dist,
+    /// Build the release `lg.exe` for `x86_64` Windows into `dist/`, with
+    /// its SHA-256. The release workflow runs it on Windows.
+    DistWindows,
+    /// Test the crates that `lg` runs on Windows, and run `lg serve` there.
+    /// CI runs it on Windows. It also runs on Linux.
+    Windows,
     /// Build the release `lg-acp` for this machine into `dist/`, with its
     /// SHA-256. The release workflow runs it on Linux, macOS and Windows.
     DistAcp,
@@ -267,9 +273,47 @@ fn coverage(args: &CoverageArgs) -> Result<()> {
 /// The target of the release binary. zerg installs it on each Sprite.
 const DIST_TARGET: &str = "x86_64-unknown-linux-gnu";
 
-/// The name of the release binary, and of its SHA-256 file with `.sha256`.
-fn dist_name() -> String {
-    format!("lg-{DIST_TARGET}")
+/// The target of the release binary for Windows (ADR `lg-runs-on-windows`).
+const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+
+/// The name of the release binary for `target`, and of its SHA-256 file
+/// with `.sha256`.
+fn dist_name(target: &str) -> String {
+    format!("lg-{target}{}", exe_of(target))
+}
+
+/// The end of the name of a program for `target`: `.exe` on Windows.
+fn exe_of(target: &str) -> &'static str {
+    if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    }
+}
+
+/// Runs the tests of the Windows build. The repository checks and clippy
+/// run on Linux, where every test runs too. The build has no debug info
+/// and links with the linker of Rust: the linker of MSVC writes a large
+/// debug file for each test binary, and took the first run past 50 minutes.
+fn windows() -> Result<()> {
+    sh::cargo()
+        .args([
+            "test",
+            "--workspace",
+            "--exclude",
+            "xtask",
+            "--exclude",
+            BRAIN,
+            "--features",
+            "littleguy/full",
+            "--locked",
+            "--no-fail-fast",
+        ])
+        .dir(repo_root())
+        .env("CARGO_PROFILE_DEV_DEBUG", "0")
+        .env("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER", "rust-lld")
+        .echo()
+        .run()
 }
 
 /// The features of the release binary. zerg installs one binary on every
@@ -278,7 +322,7 @@ fn dist_name() -> String {
 const DIST_FEATURES: &str = "full";
 
 /// The cargo arguments that build the release binary.
-const fn dist_args() -> [&'static str; 11] {
+const fn dist_args(target: &str) -> [&str; 11] {
     [
         "build",
         "--release",
@@ -290,14 +334,14 @@ const fn dist_args() -> [&'static str; 11] {
         "--features",
         DIST_FEATURES,
         "--target",
-        DIST_TARGET,
+        target,
     ]
 }
 
-/// Builds the release `lg` into `dist/`, and writes its SHA-256 beside it
-/// in the format of `sha256sum`. zerg checks the binary against it before
-/// it runs it (zerg ADR 0009).
-fn dist() -> Result<()> {
+/// Builds the release `lg` for `target` into `dist/`, and writes its
+/// SHA-256 beside it in the format of `sha256sum`. zerg checks the binary
+/// against it before it runs it (zerg ADR 0009).
+fn dist_lg(target: &str) -> Result<()> {
     let root = repo_root();
     // The binary names its commit on each span, so the index of an owner
     // finds the code that ran (zerg ADR `runtime-in-the-index`).
@@ -306,23 +350,45 @@ fn dist() -> Result<()> {
         .dir(&root)
         .output()?;
     sh::cargo()
-        .args(dist_args())
+        .args(dist_args(target))
         .dir(&root)
         .env("LG_GIT_REVISION", revision.trim())
         .echo()
         .run()?;
     let out = root.join("dist");
     fs::create_dir_all(&out)?;
-    let name = dist_name();
+    let name = dist_name(target);
     let built = root
         .join("target")
-        .join(DIST_TARGET)
+        .join(target)
         .join("release")
-        .join("lg");
-    std::fs::copy(&built, out.join(&name))
-        .with_context(|| format!("copying {}", built.display()))?;
-    let sum = sh::cmd("sha256sum").arg(&name).dir(&out).output()?;
-    fs::write_string(out.join(format!("{name}.sha256")), sum)?;
+        .join(format!("lg{}", exe_of(target)));
+    ship(&built, &out, &name)
+}
+
+/// Copies the program `built` to `name` in the folder `out`, and writes its
+/// SHA-256 beside it.
+fn ship(built: &Path, out: &Path, name: &str) -> Result<()> {
+    std::fs::copy(built, out.join(name)).with_context(|| format!("copying {}", built.display()))?;
+    let bytes = std::fs::read(out.join(name))?;
+    fs::write_string(
+        out.join(format!("{name}.sha256")),
+        sha256_line(&bytes, name),
+    )?;
+    Ok(())
+}
+
+/// Builds the `lg` for Windows (see [`dist_lg`]).
+fn dist_windows() -> Result<()> {
+    dist_lg(WINDOWS_TARGET)
+}
+
+/// Builds the `lg` for Linux (see [`dist_lg`]), with the config schema
+/// beside it.
+fn dist() -> Result<()> {
+    dist_lg(DIST_TARGET)?;
+    let root = repo_root();
+    let out = root.join("dist");
     std::fs::copy(root.join(CONFIG_SCHEMA), out.join("lg-config.schema.json"))
         .with_context(|| format!("copying {CONFIG_SCHEMA}"))?;
     Ok(())
@@ -330,12 +396,7 @@ fn dist() -> Result<()> {
 
 /// The name of the release `lg-acp` for `target`, with `.exe` on Windows.
 fn acp_name(target: &str) -> String {
-    let exe = if target.contains("windows") {
-        ".exe"
-    } else {
-        ""
-    };
-    format!("lg-acp-{target}{exe}")
+    format!("lg-acp-{target}{}", exe_of(target))
 }
 
 /// The target triple of the toolchain on this machine.
@@ -379,26 +440,13 @@ fn dist_acp() -> Result<()> {
         "lg-acp",
     ])?;
     let target = host_target()?;
-    let exe = if target.contains("windows") {
-        ".exe"
-    } else {
-        ""
-    };
     let built = root
         .join("target")
         .join("release")
-        .join(format!("lg-acp{exe}"));
+        .join(format!("lg-acp{}", exe_of(&target)));
     let out = root.join("dist");
     fs::create_dir_all(&out)?;
-    let name = acp_name(&target);
-    std::fs::copy(&built, out.join(&name))
-        .with_context(|| format!("copying {}", built.display()))?;
-    let bytes = std::fs::read(out.join(&name))?;
-    fs::write_string(
-        out.join(format!("{name}.sha256")),
-        sha256_line(&bytes, &name),
-    )?;
-    Ok(())
+    ship(&built, &out, &acp_name(&target))
 }
 
 /// The cargo arguments that build the release `lg-brain`.
@@ -488,6 +536,8 @@ fn run(command: &Command) -> Result<()> {
         Command::ConfigSchema(args) => config_schema(args.write),
         Command::Container => container::check(&repo_root()),
         Command::Dist => dist(),
+        Command::DistWindows => dist_windows(),
+        Command::Windows => windows(),
         Command::DistAcp => dist_acp(),
         Command::DistBrain => dist_brain(),
         Command::Release => release::publish(&repo_root()),
@@ -548,14 +598,29 @@ mod tests {
     }
 
     #[test]
-    fn the_release_builds_every_integration_for_linux() {
-        let args = dist_args();
-        assert!(args.windows(2).any(|pair| pair == ["--features", "full"]));
-        assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--target", DIST_TARGET])
+    fn the_release_builds_every_integration_for_linux_and_windows() {
+        for target in [DIST_TARGET, WINDOWS_TARGET] {
+            let args = dist_args(target);
+            assert!(args.windows(2).any(|pair| pair == ["--features", "full"]));
+            assert!(args.windows(2).any(|pair| pair == ["--target", target]));
+            assert!(args.contains(&"--locked"));
+        }
+        assert_eq!(dist_name(DIST_TARGET), "lg-x86_64-unknown-linux-gnu");
+        assert_eq!(dist_name(WINDOWS_TARGET), "lg-x86_64-pc-windows-msvc.exe");
+    }
+
+    #[test]
+    fn a_shipped_program_has_its_sha256_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let built = dir.path().join("lg.exe");
+        std::fs::write(&built, "abc").unwrap();
+        ship(&built, dir.path(), "lg-here.exe").unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("lg-here.exe")).unwrap(),
+            b"abc"
         );
-        assert!(args.contains(&"--locked"));
+        let sum = std::fs::read_to_string(dir.path().join("lg-here.exe.sha256")).unwrap();
+        assert_eq!(sum, sha256_line(b"abc", "lg-here.exe"));
     }
 
     #[test]
@@ -564,7 +629,10 @@ mod tests {
         assert!(args.windows(2).any(|pair| pair == ["-p", BRAIN]));
         assert!(args.windows(2).any(|pair| pair == ["--bin", "lg-brain"]));
         assert!(args.contains(&DIST_TARGET) && args.contains(&"--locked"));
-        assert!(!dist_args().contains(&BRAIN), "`lg` holds no DuckDB");
+        assert!(
+            !dist_args(DIST_TARGET).contains(&BRAIN),
+            "`lg` holds no DuckDB"
+        );
     }
 
     #[test]
@@ -602,6 +670,8 @@ mod tests {
             "labels",
             "onramp",
             "dist-acp",
+            "dist-windows",
+            "windows",
             "dist-brain",
             "brain",
         ] {

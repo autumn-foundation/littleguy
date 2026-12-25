@@ -12,7 +12,6 @@ base64 = { version = "0.23", optional = true }
 form_urlencoded = { version = "1", optional = true }
 getrandom = { version = "0.4", optional = true }
 jsonwebtoken = { version = "11.1", optional = true, default-features = false, features = ["aws_lc_rs"] }
-rustix = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 uuid = { version = "1", optional = true }
@@ -24,6 +23,10 @@ sha2 = { version = "0.11", optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
+
+# The owner of a session file. Windows has no uid.
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
 
 [features]
 # Subscription-backed Responses API and local Sign in with ChatGPT.

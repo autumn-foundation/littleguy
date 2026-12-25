@@ -57,6 +57,7 @@ pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
 pub mod permissions;
+pub mod plan_undo;
 pub mod plural;
 pub mod project_sprite;
 pub mod projection;

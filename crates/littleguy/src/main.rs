@@ -119,6 +119,8 @@ mod pairs;
 #[cfg(feature = "patches")]
 mod patches;
 mod paths;
+#[cfg(feature = "plans")]
+mod plan_tool;
 mod plans;
 #[cfg(feature = "projects")]
 mod projects;

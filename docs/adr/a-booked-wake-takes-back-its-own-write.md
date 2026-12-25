@@ -66,7 +66,8 @@ A wake is a row in `memory.db`, and littleguy controls each write to it.
 - An undo that gives `Conflict` stops the walk, so each older step keeps
   its effect. The note to the model says so.
 - An older `lg` does not open a file of schema 43.
-- The writes of `plan` are the next candidate.
+- The writes of `plan` are the next candidate. ADR
+  `a-plan-write-takes-back-itself` builds it.
 
 ## Alternatives
 

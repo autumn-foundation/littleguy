@@ -674,6 +674,9 @@ async fn open_on_fleet(
         // index fails the open. The index is derived data, so the open
         // forgets it once and tries again.
         Err(error) if data.exists() => {
+            if let Some(other) = AletheiaStores::other_dimensions(data, embedder).await {
+                return Ok(Err(other));
+            }
             tracing::info!(error = %format!("{error:#}"), "the memory opens again without its temporal vector index");
             AletheiaStores::forget_history(data)?;
             durability.open_memory(template).await?
@@ -1741,6 +1744,39 @@ mod tests {
         let fresh = dir.path().join("fresh");
         let durability = durable(&fresh, &replica).await;
         let stores = open_durable_with(&durability, &fresh.join("lg.db"), 0, hashing(32))
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        drop(stores);
+        durability.close().await;
+    }
+
+    /// A daemon that died before its first save leaves no index files. A
+    /// new embedder at the next start still moves the memory.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_memory_with_no_index_files_moves_to_new_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        add_fact(&*stores, "Mark drinks tea").await;
+        drop(stores);
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        durability.close().await;
+        let vectors = ["indexes", "indexes", "vector"];
+        std::fs::remove_dir_all(vectors.iter().fold(data, |at, part| at.join(part))).unwrap();
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(32))
             .await
             .unwrap();
         assert_eq!(

@@ -52,6 +52,7 @@ pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
 pub mod permissions;
+pub mod plan_undo;
 pub mod projection;
 pub mod quiet;
 pub mod recall_window;

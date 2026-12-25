@@ -69,6 +69,10 @@ first step existed.
   when the daemon saved nodes later than vectors.
 - A lost or cut index still fills. The tests of `aletheia/index_tests.rs`
   take index files away and swap in old ones.
+- A fill at the start of a move to new dimensions meets vectors of the old
+  length, and the open fails. So a failed open reads the dimensions that
+  the directory records (`other_dimensions`). When they differ from the
+  config, the memory moves, as it does with a kept index.
 - The check reads each node with a vector once. It computes no distance.
 - The index keeps the graph of links that it was saved with. Before, each
   start linked each vector again. The search is approximate in both cases.

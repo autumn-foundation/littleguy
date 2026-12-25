@@ -1143,6 +1143,15 @@ fn changes_takes_a_time_or_a_whole_day_and_the_last_week_by_default() {
         (json!({"view": "changes", "since": "last week"}), "`since`"),
         (json!({"view": "changes", "until": "soon"}), "`until`"),
         (json!({"view": "changes", "since": 5}), "`since`"),
+        // A time with no zone is not a whole day.
+        (
+            json!({"view": "changes", "since": "2026-12-01T09:00"}),
+            "`since`",
+        ),
+        (
+            json!({"view": "changes", "until": "2026-12-01T09:00:00"}),
+            "`until`",
+        ),
         (json!({"view": "changes", "since": "2028-01-01"}), "`since`"),
         (
             json!({"view": "changes", "since": "2026-12-02", "until": "2026-12-01"}),

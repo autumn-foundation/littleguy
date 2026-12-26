@@ -9,7 +9,7 @@
 //! runtime, never through a hook: the engine reserves their names, and
 //! only the owner may send one.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 use autumn_harvest::ExecutionId;
@@ -67,8 +67,8 @@ fn demoted_tools(state: &AgentState) -> Vec<DemotedTool> {
         .collect()
 }
 
-/// The names of the tools of `tools` whose `(internal, irreversible)` cell
-/// `config` waives.
+/// The tools of `tools` whose irreversible cell `config` waives, each with
+/// the scope of its cell.
 ///
 /// - Under `enforce`, each tool that only reads.
 /// - Under `shadow`, also each tool that [`enforce_lifts`], and the
@@ -81,18 +81,28 @@ fn demoted_tools(state: &AgentState) -> Vec<DemotedTool> {
 pub(super) fn waived_tools(
     config: &Config,
     tools: &[std::sync::Arc<dyn Tool>],
-) -> BTreeSet<String> {
+) -> BTreeMap<String, ToolEffect> {
     let shadow = match mode_of(config) {
-        ReversibilityMode::Off => return BTreeSet::new(),
+        ReversibilityMode::Off => return BTreeMap::new(),
         ReversibilityMode::Shadow => true,
         ReversibilityMode::Enforce => false,
     };
     tools
         .iter()
         .filter(|tool| reads(tool.as_ref()) || (shadow && enforce_lifts(tool.as_ref())))
-        .map(|tool| tool.name().to_owned())
-        .chain(shadow.then(|| MEMORY_TOOL.to_owned()))
+        .map(|tool| (tool.name().to_owned(), cell_scope(tool.as_ref())))
+        .chain(shadow.then(|| (MEMORY_TOOL.to_owned(), ToolEffect::Internal)))
         .collect()
+}
+
+/// The scope of the table cell of `tool`. The table has no read column, so
+/// a read counts as `Internal`.
+fn cell_scope(tool: &dyn Tool) -> ToolEffect {
+    if reads(tool) {
+        ToolEffect::Internal
+    } else {
+        tool.effect()
+    }
 }
 
 /// Whether `tool` only reads.
@@ -103,15 +113,18 @@ fn reads(tool: &dyn Tool) -> bool {
 /// Whether `enforce` runs each call of `tool` with no ask of its table,
 /// because the tool takes back its own write.
 ///
-/// The table allows an `Internal` call below irreversible in each kind of
-/// run. A `Write` that leaves a residue, such as a mail draft, still asks
-/// when no person watches, so it gets no waiver.
+/// The table allows an `Internal` call below irreversible and a clean
+/// `Write`, such as a file write, in each kind of run. A `Write` that
+/// leaves a residue, such as a mail draft, still asks when no person
+/// watches, so it gets no waiver.
 fn enforce_lifts(tool: &dyn Tool) -> bool {
-    tool.effect() == ToolEffect::Internal
-        && tool.compensates()
+    tool.compensates()
         && matches!(
-            tool.reversibility(),
-            Reversibility::Clean | Reversibility::Residue
+            (tool.effect(), tool.reversibility()),
+            (
+                ToolEffect::Internal,
+                Reversibility::Clean | Reversibility::Residue
+            ) | (ToolEffect::Write, Reversibility::Clean)
         )
 }
 
@@ -121,12 +134,12 @@ fn enforce_lifts(tool: &dyn Tool) -> bool {
 /// as `(internal, irreversible)`, and the table asks for that cell. A read
 /// changes nothing, so the owner of the config waives the cell of each
 /// one. A waiver never lowers the ask of a point of no return.
-pub(super) fn waivers(waived: BTreeSet<String>) -> Vec<Waiver> {
+pub(super) fn waivers(waived: BTreeMap<String, ToolEffect>) -> Vec<Waiver> {
     waived
         .into_iter()
-        .map(|tool| Waiver::Native {
+        .map(|(tool, scope)| Waiver::Native {
             tool,
-            scope: ToolEffect::Internal,
+            scope,
             class: Reversibility::Irreversible,
             sources: WaiverSource::KNOWN.into_iter().collect(),
             expires_at: None,

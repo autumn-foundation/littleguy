@@ -95,3 +95,6 @@ default stays `off`, so nothing changes for a fleet that does not ask.
 - `reversibility` stays a restart section, and the downgrade risk of issue
   #475 applies: drain the runs before a return to an older release.
 - The editor bridge shows only approve and deny.
+- `write_file` and `delete_file` compensate since ADR
+  `a-file-write-takes-back-itself`, so a file write no longer asks by its
+  class.

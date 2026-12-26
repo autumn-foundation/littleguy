@@ -94,20 +94,17 @@ async fn an_op_in_shadow_counts_each_call_and_what_enforce_would_do() {
     let counters = state.reversibility.expect("an op in shadow keeps counters");
     assert_eq!(counters.shadow_starts, 1);
     assert_eq!(counters.enforce_starts, 0);
-    // No class of the workspace write is verified by the harness, and the
-    // tool does not compensate, so the write reads as irreversible. The
-    // table of enforce asks for that cell, and the app allows the call: one
-    // `would_ask` in the (write, irreversible) cell.
-    assert_eq!(
-        counters.calls.declared.write_irreversible, 1,
-        "{counters:?}"
-    );
-    assert_eq!(counters.attended_calls.declared.write_irreversible, 1);
-    assert_eq!(counters.would_ask.write_irreversible, 1);
+    // The tool takes back its own write, so it declares a clean class and
+    // `enforce` runs it with no ask. A shadow run holds no undo token, and
+    // the engine would count an ask there. The waiver of the tool keeps the
+    // count at none (ADR `a-file-write-takes-back-itself`).
+    assert_eq!(counters.calls.declared.write_clean, 1, "{counters:?}");
+    assert_eq!(counters.attended_calls.declared.write_clean, 1);
+    assert_eq!(counters.would_ask.write_irreversible, 0);
     assert_eq!(counters.units, 1);
     let tally = littleguy_core::reversibility::Tally::of(&counters);
-    assert_eq!((tally.calls, tally.attended, tally.stopped), (1, 1, 1));
-    assert_eq!(tally.stopped_per_mille, 1000);
+    assert_eq!((tally.calls, tally.attended, tally.stopped), (1, 1, 0));
+    assert_eq!(tally.stopped_per_mille, 0);
 
     // A second op adds to the same counters.
     daemon
@@ -120,7 +117,7 @@ async fn an_op_in_shadow_counts_each_call_and_what_enforce_would_do() {
     assert_eq!(mode, "shadow");
     let counters = counters.expect("the counters of two ops");
     assert_eq!(counters.shadow_starts, 2);
-    assert_eq!(counters.would_ask.write_irreversible, 2);
+    assert_eq!(counters.calls.declared.write_clean, 2);
 
     // The read beside the loop gives the same answer.
     daemon.publish();
@@ -244,6 +241,11 @@ async fn a_note_write_and_a_read_count_no_stop_in_shadow_as_under_enforce() {
         ("note", write),
         ("memory", add),
         ("read_note", serde_json::json!({})),
+        (
+            "write_file",
+            serde_json::json!({"path": "a.md", "text": "tea"}),
+        ),
+        ("delete_file", serde_json::json!({"path": "a.md"})),
     ];
     for (name, arguments) in calls {
         for mode in [ReversibilityMode::Shadow, ReversibilityMode::Enforce] {
@@ -286,15 +288,17 @@ async fn a_second_note_write_of_one_op_still_counts_a_pivot_ask_in_shadow() {
     assert_eq!(pivots, [1, 0]);
 }
 
-/// A write that leaves a residue still asks when no person watches, and a
-/// file write has no undo. So neither gets a waiver.
+/// Under `shadow`, a tool that takes back its own write gets a waiver of its
+/// own cell. A tool that only claims a class, with no undo, gets none.
 #[cfg(feature = "notes")]
 #[test]
 fn each_mode_waives_only_what_enforce_would_run() {
     use crate::daemon::reversibility::waived_tools;
+    use autumn_harvest_agent::ToolEffect;
 
     let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
     let mut tools = crate::notes::tools(&stores, None);
+    tools.extend(littleguy_tools::file_tools());
     tools.push(Arc::new(
         autumn_harvest_agent::FnTool::new(
             "draft",
@@ -302,7 +306,7 @@ fn each_mode_waives_only_what_enforce_would_run() {
             serde_json::json!({"type": "object"}),
             |_input| async { Ok(serde_json::json!({})) },
         )
-        .effect(autumn_harvest_agent::ToolEffect::Internal)
+        .effect(ToolEffect::Internal)
         .reversibility(autumn_harvest_agent::reversibility::Reversibility::Clean),
     ));
     let mut config = config();
@@ -312,10 +316,17 @@ fn each_mode_waives_only_what_enforce_would_run() {
     };
     assert!(waived(ReversibilityMode::Off).is_empty());
     let enforce = waived(ReversibilityMode::Enforce);
-    assert!(enforce.contains("read_note"));
-    assert!(!enforce.contains("note"), "enforce reads the lifted class");
+    assert_eq!(enforce.get("read_note"), Some(&ToolEffect::Internal));
+    assert_eq!(enforce.get("read_file"), Some(&ToolEffect::Internal));
+    assert!(
+        !enforce.contains_key("note"),
+        "enforce reads the lifted class"
+    );
     let mut shadow = waived(ReversibilityMode::Shadow);
-    assert!(shadow.remove("note"));
-    assert!(shadow.remove("memory"), "the stores take back an edit");
+    assert_eq!(shadow.remove("note"), Some(ToolEffect::Internal));
+    // The stores take back an edit.
+    assert_eq!(shadow.remove("memory"), Some(ToolEffect::Internal));
+    assert_eq!(shadow.remove("write_file"), Some(ToolEffect::Write));
+    assert_eq!(shadow.remove("delete_file"), Some(ToolEffect::Write));
     assert_eq!(shadow, enforce, "a claim with no undo gets no waiver");
 }

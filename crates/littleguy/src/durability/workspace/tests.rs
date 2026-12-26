@@ -237,10 +237,16 @@ async fn an_encrypted_workspace_opens_on_a_new_disk_with_the_same_ring() {
     assert_eq!(note(&open(&b), &head).await, "green");
 
     // Without the key, the start stops before it makes another one.
-    std::fs::remove_file(replica.join(TENANT).join("workspace-key")).unwrap();
+    let key = replica.join(TENANT).join("workspace-key");
+    let away = dir.path().join("key-away");
+    std::fs::rename(&key, &away).unwrap();
     let c = dir.path().join("c");
     let error = place(&flaky(&replica), &c).pull().unwrap_err();
     assert!(format!("{error:#}").contains("is not there"), "{error:#}");
+    // The files are on the disk already. The next start still gets the key.
+    std::fs::rename(&away, &key).unwrap();
+    place(&flaky(&replica), &c).pull().unwrap();
+    assert_eq!(note(&open(&c), &head).await, "green");
 }
 
 /// Ships the workspace of `fleet` with its runtime, then closes.

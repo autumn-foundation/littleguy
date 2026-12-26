@@ -150,11 +150,15 @@ impl Place {
         let mut encrypted = false;
         for name in self.list()? {
             let target = self.folder.join(&name);
-            if target.exists() || !self.fetch(&name, &target)? {
-                continue;
+            if !target.exists() {
+                if !self.fetch(&name, &target)? {
+                    continue;
+                }
+                pulled += 1;
             }
+            // A file that is there counts too. An earlier start can have
+            // stopped between the files and the key.
             encrypted |= is_encrypted(&target)?;
-            pulled += 1;
         }
         // The key comes before the house keys open, which would make a new
         // one.
@@ -205,16 +209,21 @@ impl Place {
     /// Brings back the sealed data key of the encrypted snapshots.
     #[cfg(feature = "sealed-keys")]
     fn pull_key(&self) -> Result<()> {
+        let keys = crate::house_keys::Store::beside(&self.db);
         let sealed = match self.destination.get(&self.key) {
             Ok(bytes) => String::from_utf8(bytes)
                 .map_err(|_| anyhow!("{} in the replica is not text", self.key))?,
+            // This disk encrypted its own copy, and the key did not ship yet.
+            Err(DestinationError::NotFound { .. }) if keys.sealed_workspace_key()?.is_some() => {
+                return Ok(());
+            }
             Err(DestinationError::NotFound { .. }) => bail!(
                 "the workspace in the replica is encrypted, and its key {} is not there",
                 self.key
             ),
             Err(error) => return Err(refused("downloading", &self.key, &error)),
         };
-        if !crate::house_keys::Store::beside(&self.db).adopt_workspace_key(&sealed)? {
+        if !keys.adopt_workspace_key(&sealed)? {
             tracing::warn!(
                 "house-keys.json holds another workspace key than the replica: a workspace file \
                  that came back may not open"

@@ -1047,8 +1047,7 @@ impl Kit {
         let _ = config;
         // The assistant can read what this load of the config turned on.
         #[cfg(feature = "self-debug")]
-        let tools =
-            crate::config_view::with_summary(tools, config, &self.boot, self.window, &self.keys);
+        let tools = crate::config_view::with_summary(tools, config, &self.boot, self.window);
         // The line comes after the summary, so it lists `config_summary` as
         // the catalog line does.
         tracing::info!(tools = ?tools.names(), "the assistant tools");

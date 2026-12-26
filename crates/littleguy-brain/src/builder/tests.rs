@@ -215,3 +215,65 @@ fn a_damaged_book_starts_new() {
     std::fs::write(dir.path().join("book.json"), b"{").unwrap();
     assert!(open(dir.path()).status().agents.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_hangs_ends_alone_and_the_others_build() {
+    tls();
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        read: Duration::from_secs(2),
+        reader: |path| {
+            if path.file_name().is_some_and(|name| name == "a.backup") {
+                std::thread::sleep(Duration::from_secs(6));
+            }
+            (Limits::default().reader)(path)
+        },
+        ..Limits::default()
+    };
+    let brain = Brain::open_with(dir.path(), Path::new("/no/socket"), limits).unwrap();
+    let request = BuildRequest {
+        sources: vec![
+            served("a", &["tea is good"]).await,
+            served("b", &["jazz is good"]).await,
+        ],
+        keep: vec![key("a"), key("b")],
+    };
+    assert!(brain.start(request.clone()));
+    let mut seen = None;
+    while seen.is_none() {
+        seen = brain
+            .status()
+            .reading
+            .filter(|reading| reading.step == Step::Read);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(seen.unwrap().agent, key("a"));
+    tokio::time::timeout(Duration::from_secs(20), brain.wedged())
+        .await
+        .unwrap();
+    let status = brain.status();
+    assert!(status.finished_ms.is_some());
+    assert_eq!((status.done, &status.reading), (2, &None));
+    let error = status.agents[&key("a")].error.as_deref().unwrap();
+    assert!(error.contains("took more than"), "{error}");
+    assert_eq!(all(&brain, &["b"]).await, ["jazz is good"]);
+    // The process ends now, so no build may start.
+    assert!(!brain.start(request));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_that_hangs_ends_alone() {
+    tls();
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Limits {
+        download: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let brain = Brain::open_with(dir.path(), Path::new("/no/socket"), limits).unwrap();
+    // This port takes the call and never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/x", silent.local_addr().unwrap());
+    let status = build(&brain, vec![source("a", url, b"m")], &["a"]).await;
+    let error = status.agents[&key("a")].error.as_deref().unwrap();
+    assert!(error.contains("the download took more than"), "{error}");
+}

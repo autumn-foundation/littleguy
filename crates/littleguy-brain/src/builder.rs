@@ -9,14 +9,21 @@
 //! backup that a build reads now. When the process dies there, as when a
 //! backup does not fit the memory, the next start finds that name. It
 //! records the error, and later builds read that backup last.
+//!
+//! A read can also hang. Each step of a read has a time limit, so the build
+//! goes on with the other backups. Nothing can stop the thread of a read
+//! that hangs, so [`Brain::wedged`] then tells the binary to start again
+//! after the build.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use littleguy_stores::backup_facts;
+use littleguy_stores::backup_facts::{self, BackupFact};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 
 use crate::fact::FORMAT;
 use crate::fetch::{Source, fetch};
@@ -26,6 +33,55 @@ use crate::warehouse::{AgentKey, Page, Query, Warehouse, WarehouseError, Written
 /// The error of a backup that a build did not survive.
 const DIED: &str = "the reader stopped while it read this backup: it may not fit the memory of \
                     the Sprite";
+
+/// The longest download of one backup.
+const DOWNLOAD_LIMIT: Duration = Duration::from_mins(15);
+
+/// The longest restore of one backup with the write of its facts. A normal
+/// one takes seconds.
+const READ_LIMIT: Duration = Duration::from_mins(10);
+
+/// The step of a read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    /// The backup downloads.
+    Download,
+    /// The backup restores, and its facts go into the warehouse.
+    Read,
+}
+
+/// The backup that a build reads now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reading {
+    /// The assistant.
+    pub agent: AgentKey,
+    /// What the build does with its backup.
+    pub step: Step,
+    /// How long this step runs already, in seconds.
+    pub secs: u64,
+}
+
+/// How a build reads the facts of the backup at a path.
+type Reader = fn(&Path) -> Result<Vec<BackupFact>, String>;
+
+/// The time limits of one read, and its reader. A test sets its own.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    download: Duration,
+    read: Duration,
+    reader: Reader,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            download: DOWNLOAD_LIMIT,
+            read: READ_LIMIT,
+            reader: |path| backup_facts::live_facts(path).map_err(|error| error.to_string()),
+        }
+    }
+}
 
 /// What a build does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +132,8 @@ pub struct Status {
     pub done: usize,
     /// The backups of the running build.
     pub total: usize,
+    /// The backup that the running build reads now.
+    pub reading: Option<Reading>,
     /// When the last build ended, in epoch milliseconds.
     pub finished_ms: Option<i64>,
     /// How each assistant did.
@@ -88,6 +146,10 @@ struct State {
     book: Book,
     done: usize,
     total: usize,
+    /// The backup that the build reads now, and when its step started.
+    reading: Option<(AgentKey, Step, Instant)>,
+    /// Whether a read hung. Its thread still runs.
+    wedged: bool,
 }
 
 #[derive(Debug)]
@@ -101,6 +163,9 @@ struct Inner {
     http: reqwest::Client,
     building: AtomicBool,
     state: Mutex<State>,
+    limits: Limits,
+    /// Tells the binary that a build ended with a read that hangs.
+    wedged: Notify,
 }
 
 /// The warehouse of one owner, with its builds.
@@ -142,6 +207,11 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
 }
 
+/// `limit` in words.
+fn minutes(limit: Duration) -> String {
+    format!("{} minutes", limit.as_secs() / 60)
+}
+
 /// Marks the build as ended, also after a panic.
 struct Building<'a>(&'a AtomicBool);
 
@@ -160,6 +230,10 @@ impl Brain {
     /// Returns an error when the disk fails or the HTTP client does not
     /// start.
     pub fn open(dir: &Path, socket: &Path) -> Result<Self, OpenError> {
+        Self::open_with(dir, socket, Limits::default())
+    }
+
+    fn open_with(dir: &Path, socket: &Path, limits: Limits) -> Result<Self, OpenError> {
         let tmp = dir.join("tmp");
         empty(&tmp)?;
         let book_file = dir.join("book.json");
@@ -186,6 +260,8 @@ impl Brain {
                 book,
                 ..State::default()
             }),
+            limits,
+            wedged: Notify::new(),
         }));
         brain.0.save(&brain.0.state().book)?;
         Ok(brain)
@@ -199,9 +275,21 @@ impl Brain {
             building: self.0.building.load(Ordering::SeqCst),
             done: state.done,
             total: state.total,
+            reading: state.reading.as_ref().map(|(agent, step, since)| Reading {
+                agent: agent.clone(),
+                step: *step,
+                secs: since.elapsed().as_secs(),
+            }),
             finished_ms: state.book.finished_ms,
             agents: state.book.agents.clone(),
         }
+    }
+
+    /// Waits until a build ends with a read that hangs. The process must
+    /// then end, because only that stops the thread of the read. The brain
+    /// starts no other build before.
+    pub async fn wedged(&self) {
+        self.0.wedged.notified().await;
     }
 
     /// Answers `query` on a blocking thread.
@@ -231,12 +319,17 @@ impl Brain {
         }
         let brain = self.clone();
         tokio::spawn(async move {
-            let _building = Building(&brain.0.building);
+            let building = Building(&brain.0.building);
             let hold = Hold::start(&brain.0.socket);
             if let Err(error) = brain.0.build(request).await {
                 tracing::error!(%error, "the build did not end");
             }
             hold.release().await;
+            if brain.0.state().wedged {
+                // The next build waits for the new process.
+                std::mem::forget(building);
+                brain.0.wedged.notify_one();
+            }
         });
         true
     }
@@ -307,8 +400,15 @@ impl Inner {
             return Ok(());
         }
         self.note(|book| book.reading = Some(source.agent.clone()))?;
-        let path = self.tmp.join("snapshot.backup");
+        tracing::info!(
+            agent = source.agent.as_str(),
+            bytes = source.len,
+            "a build reads a backup"
+        );
+        // A read that hangs can still open its file, so each has its own.
+        let path = self.tmp.join(format!("{}.backup", source.agent.as_str()));
         let read = self.load(source, &path).await;
+        self.state().reading = None;
         // The backup is private, so it leaves the disk at once.
         match std::fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
@@ -343,22 +443,41 @@ impl Inner {
 
     /// Downloads, restores and writes the facts of `source`.
     async fn load(&self, source: &Source, path: &Path) -> Result<Written, String> {
-        fetch(&self.http, source, path)
+        let Limits {
+            download,
+            read,
+            reader,
+        } = self.limits;
+        self.step(source, Step::Download);
+        tokio::time::timeout(download, fetch(&self.http, source, path))
             .await
+            .map_err(|_| format!("the download took more than {}", minutes(download)))?
             .map_err(|error| error.to_string())?;
         let (warehouse, agent, path) = (
             self.warehouse.clone(),
             source.agent.clone(),
             path.to_owned(),
         );
-        tokio::task::spawn_blocking(move || {
-            let facts = backup_facts::live_facts(&path).map_err(|error| error.to_string())?;
+        self.step(source, Step::Read);
+        let task = tokio::task::spawn_blocking(move || {
+            let facts = reader(&path)?;
             warehouse
                 .write(&agent, &facts)
                 .map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|_| String::from("the read of the backup crashed"))?
+        });
+        let Ok(ended) = tokio::time::timeout(read, task).await else {
+            self.state().wedged = true;
+            return Err(format!(
+                "the read of the backup took more than {}, so the build went on without it",
+                minutes(read)
+            ));
+        };
+        ended.map_err(|_| String::from("the read of the backup crashed"))?
+    }
+
+    /// Notes that the read of `source` is at `step` now.
+    fn step(&self, source: &Source, step: Step) {
+        self.state().reading = Some((source.agent.clone(), step, Instant::now()));
     }
 }
 

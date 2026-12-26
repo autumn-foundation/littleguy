@@ -2025,7 +2025,7 @@ git_token_env = "ZERG_MCP_TOKEN"           # the git proxy takes no grant token
 name = "app"
 integration = "github"
 repo = "acme/app"
-# base = "main"
+# base = "trunk"       # the default is the default branch of the repository
 # unattended = false   # true lets a heartbeat code here, builds included
 # sprite = false       # zerg writes true when the project has a project Sprite
 ```

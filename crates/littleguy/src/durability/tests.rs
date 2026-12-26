@@ -867,7 +867,7 @@ pub(super) async fn open_owned(
 
 /// Writes `value` as the one row of the test table of the open runtime at
 /// `path`. The checkpoint stays off, as the daemon keeps it.
-fn write_runtime(path: &Path, value: &str) {
+pub(super) fn write_runtime(path: &Path, value: &str) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
         "PRAGMA wal_autocheckpoint = 0; CREATE TABLE IF NOT EXISTS lg_test (v TEXT); DELETE FROM lg_test;",

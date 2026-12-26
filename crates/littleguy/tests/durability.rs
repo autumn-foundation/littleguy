@@ -394,6 +394,38 @@ fn the_aletheia_memory_ships_with_the_tenant_and_comes_back() -> TestResult {
     Ok(())
 }
 
+/// The workspace snapshots ship beside the runtime, and a new home brings
+/// them back (ADR `the-workspace-ships-to-the-replica`).
+#[test]
+fn the_workspace_ships_with_the_runtime_and_comes_back() -> TestResult {
+    let host = host()?;
+    // A snapshot of the engine: a scope, then a generation and a digest.
+    let name = format!("workspace/{}/{:016x}-{}", "a".repeat(64), 7, "b".repeat(64));
+    let file = host.path(&name);
+    std::fs::create_dir_all(file.parent().ok_or("the snapshot has no folder")?)?;
+    std::fs::write(&file, "\"the files\"")?;
+    let running = serve(&host)?;
+    answer(&chat(&host, "m-1", "tea")?)?;
+    stop(running)?;
+    let shipped = host.path(&format!("replica/littleguy/tenants/mark/{name}"));
+    assert_eq!(std::fs::read_to_string(shipped)?, "\"the files\"");
+
+    let fresh = tempfile::tempdir()?;
+    let other = Host {
+        config: fresh.path().join("lg.toml"),
+        db: fresh.path().join("lg.db"),
+        socket: fresh.path().join("lg.sock"),
+        dir: fresh,
+    };
+    let config = std::fs::read_to_string(&host.config)?
+        .replace("[durability]\n", "[durability]\nrestore_missing = true\n");
+    std::fs::write(&other.config, config)?;
+    let running = serve(&other)?;
+    assert_eq!(std::fs::read_to_string(other.path(&name))?, "\"the files\"");
+    stop(running)?;
+    Ok(())
+}
+
 /// What the owner says in the tests of the file modes. A file that holds
 /// it holds the turns of the owner.
 const SENTINEL: &str = "SENTINEL-PIN-4417";

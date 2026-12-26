@@ -102,6 +102,7 @@ pub mod vet_verdict;
 pub mod wake_undo;
 pub mod window_start;
 pub mod word_cut;
+pub mod workspace_ship;
 
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,

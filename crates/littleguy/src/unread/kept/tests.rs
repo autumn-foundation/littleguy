@@ -1,7 +1,7 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::unread::mark_of;
+use crate::unread::{mark_of, resume};
 
 fn turn(from: Speaker, text: &str) -> Turn {
     Turn {
@@ -304,6 +304,15 @@ proptest! {
             let spine = spine_of(&window);
             kept_after(&spine, mark.as_ref(), &mut kept);
             prop_assert_eq!(count(&spine, mark.as_ref(), &kept), unread);
+            // The spine finds the mark as a hash of each turn does.
+            prop_assert_eq!(
+                spine.resume(mark.as_ref()),
+                resume(&spine.turns, mark.as_ref())
+            );
+            prop_assert_eq!(
+                count(&spine, mark.as_ref(), &[]),
+                crate::unread::count(&spine.turns, mark.as_ref())
+            );
         }
     }
 }

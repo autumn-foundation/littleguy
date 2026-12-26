@@ -11,7 +11,7 @@
 //! Discord message shows only while the window holds it.
 
 use anyhow::Result;
-use autumn_harvest_agent::{AgentId, AgentState};
+use autumn_harvest_agent::AgentId;
 use littleguy_acp::load::{MAX_REPLAY, replay_from};
 use littleguy_stores::conversations;
 use littleguy_stores::runtime_reads::RuntimeReads;
@@ -68,12 +68,11 @@ pub(super) fn kept(
     Ok(kept)
 }
 
-/// The replay of `kept` and the window of `state`: the last turns, and how
-/// many come before them. Read `kept` before `state`. An op that ends
+/// The replay of `kept` and the turns of `window`: the last turns, and how
+/// many come before them. Read `kept` before the state of `window`. An op that ends
 /// between the two reads is then only in the window, and never looks like
 /// one that the window dropped.
-pub(super) fn answer(kept: Vec<Kept>, state: Option<&AgentState>) -> Response {
-    let window = state.map_or_else(Vec::new, |state| super::turns(&state.transcript));
+pub(super) fn answer(kept: Vec<Kept>, window: Vec<Turn>) -> Response {
     let mut turns = joined(kept, window);
     let older = replay_from(turns.len(), MAX_REPLAY);
     turns.drain(..older);

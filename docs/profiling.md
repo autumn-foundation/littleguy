@@ -225,3 +225,28 @@ daemon now keeps one connection for these reads (ADR
 `strace` counts 2,472 syscalls for 80 reads after 45 messages, down from
 7,982. What is left of a history and a rhythm read walks each op of the
 history, so it grows with the history.
+
+### The pages: an open tab
+
+The run of 2026-12-26 read the chat page and the polls of an open tab,
+which repeat once a minute. Each read decoded the state of the assistant,
+built the thread and hashed each turn, also when no message came since the
+last read. The daemon now keeps the decoded conversation until the engine
+records a new snapshot (ADR `a-page-decodes-the-conversation-once`). The
+numbers are the mean of `--pages 10`, in the handler of the request.
+
+| Path | Before | After |
+|---|---|---|
+| Chat page, 45 messages | 1,234,125 | 465,081 (-62%) |
+| Chat page, 200 messages | 1,228,738 | 465,997 (-62%) |
+| News poll, 45 messages | 1,132,751 | 362,880 (-68%) |
+| News poll, 200 messages | 1,130,966 | 364,469 (-68%) |
+| Badge poll, 45 messages | 549,122 | 112,205 (-80%) |
+| Badge poll, 200 messages | 545,451 | 113,027 (-79%) |
+| State read of one op, 45 messages | 749,483 | 535,262 (-29%) |
+| State read of one op, 200 messages | 921,407 | 594,238 (-36%) |
+
+One op falls by 1.0% to 1.6%. The window holds 80 messages, so the cost of
+a page is the same after 45 and after 200 messages. What is left of a
+badge poll is mostly SQL: the check of the run, the kept news and the seen
+mark.

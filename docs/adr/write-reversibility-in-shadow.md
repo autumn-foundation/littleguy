@@ -83,7 +83,8 @@ run answer that.
   table asks for it. The test sees one `would_ask` in the (write,
   irreversible) cell for one workspace `write_file`. A tool that
   compensates (issues #476 and #477) lowers that count. The numbers then
-  show whether `Enforce` can be turned on.
+  show whether `Enforce` can be turned on. `write_file` compensates since
+  ADR `a-file-write-takes-back-itself`, so it now counts no stop.
 - The startup lint test of issue #474
   (`daemon/tests/reruns.rs`) already fails on `UnsafeRetriable` and
   `Clamped` in the tools of a broad config, so this change adds no lint

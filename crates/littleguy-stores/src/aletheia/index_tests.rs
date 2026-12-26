@@ -131,6 +131,23 @@ async fn a_lost_index_fills_again() {
     assert_eq!(best(&path, 0).await, TOPICS);
 }
 
+/// A save that did not end drops the index files. A new embedder at the
+/// same start moves the memory, as it does with the files there.
+#[tokio::test]
+async fn a_lost_index_does_not_stop_a_move_to_new_dimensions() {
+    for history in [0, TEST_HISTORY] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DIRECTORY);
+        write(&path, history, 0..8, true).await;
+        std::fs::remove_dir_all(vectors(&path)).unwrap();
+        let wider = Arc::new(littleguy_core::embed::HashingEmbedder::new(32));
+        let store = AletheiaStores::open(&path, wider, history).await.unwrap();
+        let journal = reembed::status(&path).unwrap().expect("the memory moved");
+        assert_eq!((journal.from.dimensions, journal.to.dimensions), (64, 32));
+        node_of(&store.db, TOPICS[0]).await;
+    }
+}
+
 #[tokio::test]
 async fn an_index_that_lost_vectors_fills_again() {
     for history in [0, TEST_HISTORY] {

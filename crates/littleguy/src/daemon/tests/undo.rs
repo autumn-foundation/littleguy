@@ -425,6 +425,146 @@ async fn the_owner_undoes_a_memory_edit_and_the_note_before_it() {
     assert_eq!(note.matches(": restored;").count(), 2, "{note}");
 }
 
+/// A `write_file` of `text` at `path`.
+fn file(id: &str, path: &str, text: &str) -> ChatResponse {
+    call(id, "write_file", json!({"path": path, "text": text}))
+}
+
+/// A `delete_file` at `path`.
+fn delete(id: &str, path: &str) -> ChatResponse {
+    call(id, "delete_file", json!({"path": path}))
+}
+
+/// The files of the workspace, with their text, as the owner reads them.
+async fn files(daemon: &mut Daemon) -> Vec<(String, String)> {
+    let Response::Workspace { files } = daemon.handle_request(UID, Request::Workspace).await else {
+        panic!("no listing");
+    };
+    let mut read = Vec::new();
+    for file in files {
+        let path = file.path.clone();
+        let ask = Request::WorkspaceFile { path: file.path };
+        let Response::WorkspaceFile { text, .. } = daemon.handle_request(UID, ask).await else {
+            panic!("a listed file does not read");
+        };
+        read.push((path, text.unwrap()));
+    }
+    read
+}
+
+/// The list of `files`, for a compare.
+fn held<const N: usize>(files: [(&str, &str); N]) -> Vec<(String, String)> {
+    let own = |(path, text): (&str, &str)| (path.to_owned(), text.to_owned());
+    files.into_iter().map(own).collect()
+}
+
+/// A file write and a delete ask nothing, and the owner takes both back
+/// with the note between them (ADR `a-file-write-takes-back-itself`). The
+/// next op, also after a restart, works on the files that came back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_undoes_file_writes_and_a_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = undo_config(ReversibilityMode::Enforce);
+    let model = Scripted::new([
+        file("f0", "todo.md", "buy tea"),
+        done(),
+        file("f1", "todo.md", "buy coffee"),
+        write("n1", "coffee"),
+        file("f2", "plan/new.md", "a plan"),
+        delete("d1", "todo.md"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    let first = daemon.handle_request(UID, request("u-0", "a list")).await;
+    assert_eq!(reply_text(&first), "Done.", "a file write does not ask");
+    let paused = daemon.handle_request(UID, request("u-1", "redo it")).await;
+    assert!(matches!(paused, Response::Waiting { approval: 1, .. }));
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.tool, "pause", "no file call asks");
+    let tools: Vec<&str> = entry.undo.iter().map(|step| step.tool.as_str()).collect();
+    assert_eq!(tools, ["delete_file", "write_file", "note", "write_file"]);
+
+    let asked = daemon.handle_request(UID, undo("f1")).await;
+    assert!(matches!(asked, Response::Noted { .. }));
+    let deny = Request::Deny {
+        id: 1,
+        reason: None,
+    };
+    daemon.handle_request(UID, deny).await;
+    let note = model.undo_note();
+    assert_eq!(note.matches(": restored;").count(), 4, "{note}");
+    assert_eq!(files(&mut daemon).await, held([("todo.md", "buy tea")]));
+    assert_eq!(drinks(&daemon), "green tea");
+    drop(daemon);
+
+    let model = Scripted::new([
+        // The write comes first: the engine asks for a write after a read
+        // (autumn-harvest#3191).
+        file("f3", "more.md", "milk"),
+        call("r1", "read_file", json!({"path": "todo.md"})),
+        done(),
+    ]);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    let went = daemon.handle_request(UID, request("u-2", "go on")).await;
+    assert_eq!(reply_text(&went), "Done.");
+    assert!(model.answered("buy tea"), "the next op reads the old text");
+    let both = held([("more.md", "milk"), ("todo.md", "buy tea")]);
+    assert_eq!(files(&mut daemon).await, both);
+}
+
+/// The first file of a workspace has nothing before it, so its undo leaves
+/// no file. The undo of the newer step alone keeps the older one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_keeps_the_file_writes_before_it() {
+    for (back_to, left) in [("f2", held([("a.md", "one")])), ("f1", held([]))] {
+        let dir = tempfile::tempdir().unwrap();
+        let model = Scripted::new([
+            file("f1", "a.md", "one"),
+            file("f2", "a.md", "two"),
+            call("p1", "pause", json!({})),
+            done(),
+        ]);
+        let config = undo_config(ReversibilityMode::Enforce);
+        let mut daemon = open_paused(dir.path(), &config, &model, true);
+        daemon.handle_request(UID, request("u-1", "note it")).await;
+        daemon.handle_request(UID, undo(back_to)).await;
+        daemon.handle_request(UID, Request::Approve { id: 1 }).await;
+        assert_eq!(files(&mut daemon).await, left, "back to {back_to}");
+    }
+}
+
+/// A file call that the workspace refuses changed nothing. So it leaves no
+/// unknown outcome, asks nothing, and keeps the undo of the steps before
+/// it. A delete of no file has an undo that moves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_file_call_keeps_the_undo_of_the_steps_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Scripted::new([
+        file("f1", "a.md", "one"),
+        file("f2", "../escape", "two"),
+        call("f3", "write_file", json!({"path": "b.md"})),
+        delete("d1", "none.md"),
+        file("f4", "b.md", "three"),
+        call("p1", "pause", json!({})),
+        done(),
+    ]);
+    let config = undo_config(ReversibilityMode::Enforce);
+    let mut daemon = open_paused(dir.path(), &config, &model, false);
+    daemon.handle_request(UID, request("u-1", "note it")).await;
+    let entry = waiting(&mut daemon).await;
+    assert_eq!(entry.tool, "pause", "no later file call is held");
+    assert_eq!(entry.undo.len(), 3, "{:?}", entry.undo);
+    let asked = daemon.handle_request(UID, undo("f1")).await;
+    assert!(matches!(asked, Response::Noted { .. }));
+    let deny = Request::Deny {
+        id: 1,
+        reason: None,
+    };
+    daemon.handle_request(UID, deny).await;
+    assert_eq!(files(&mut daemon).await, held([]));
+}
+
 /// An approval of a call that nobody can take back commits the unit. So an
 /// undo that was asked before it comes too late, and the note says so.
 #[tokio::test(flavor = "multi_thread")]

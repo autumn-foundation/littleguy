@@ -624,7 +624,7 @@ pub fn harness(
     #[cfg(feature = "reversibility")]
     let waived = reversibility::waived_tools(config, tools.all());
     #[cfg(not(feature = "reversibility"))]
-    let waived = std::collections::BTreeSet::new();
+    let waived = std::collections::BTreeMap::new();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -701,7 +701,7 @@ fn opted_in(
     mut profile: AgentProfile,
     config: &Config,
     runtime: &Path,
-    waived: std::collections::BTreeSet<String>,
+    waived: std::collections::BTreeMap<String, autumn_harvest_agent::ToolEffect>,
 ) -> AgentHarness {
     use autumn_harvest_agent::reversibility::RevMode;
     use littleguy_core::ReversibilityMode;
@@ -737,7 +737,7 @@ fn opted_in(
     profile: AgentProfile,
     _config: &Config,
     _runtime: &Path,
-    _waived: std::collections::BTreeSet<String>,
+    _waived: std::collections::BTreeMap<String, autumn_harvest_agent::ToolEffect>,
 ) -> AgentHarness {
     harness.agent(profile)
 }

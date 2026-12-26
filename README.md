@@ -2207,6 +2207,10 @@ force_path_style = true
 # secret_access_key_env = "LG_REPLICA_SECRET_ACCESS_KEY"
 ```
 
+The files of `workspace/` do not ship. After a new disk, littleguy starts
+with an empty workspace and a wake tells you which files it remembers
+([ADR](docs/adr/a-lost-workspace-starts-empty.md)).
+
 With the `aletheia` feature, the AletheiaDB memory lives in
 `<root>/memory/<owner>.aletheia/`. It ships a generation, a whole backup,
 every `rpo_secs` when it changed and at close, and comes back on a new

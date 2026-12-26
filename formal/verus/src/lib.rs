@@ -88,6 +88,7 @@ pub mod unread;
 pub mod vet_verdict;
 pub mod wake_undo;
 pub mod window_start;
+pub mod workspace_ship;
 
 verus! {
 

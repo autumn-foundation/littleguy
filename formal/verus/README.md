@@ -87,6 +87,7 @@ skip the download.
 | `src/vet_verdict.rs` `rank`, `worst_from`, `verdict_rank` | `crates/littleguy-core/src/vet_verdict.rs` | A committed high or an unjustified answer flags. When one answer flags, the whole text flags. A clear needs each answer low and justified. A failed call always flags |
 | `src/wake_undo.rs` `take_back`, `room`, `put_back`, one lemma | `crates/littleguy-core/src/wake_undo.rs` | The undo of a booking cancels exactly a wake that waits, and never says that it took back a wake that ran. The undo of a cancel makes a wake wait again exactly when this call cancelled it and there is room. So no undo passes the bound of the wakes that wait or the bound of the chain |
 | `src/window_start.rs` `first_kept`, `first_from` | `crates/littleguy-core/src/window_start.rs` | A history that fits the window keeps each message. A cut lands only at a place where a history may start. When a place fits the window, the kept history fits it, and no longer history that starts at a place fits. When none fits, the last exchange stays whole |
+| `src/workspace_ship.rs` `may_prune` | `crates/littleguy-core/src/workspace_ship.rs` | A snapshot of the workspace leaves the replica only when the disk dropped it, the replica holds each other one, and the runtime shipped to its end after that. A snapshot of a newer host never leaves, and an empty disk removes nothing |
 
 The test `verus_mirror` in `littleguy-core` fails when a mirrored body drifts
 from its Rust source.

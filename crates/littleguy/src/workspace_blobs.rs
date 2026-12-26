@@ -74,6 +74,20 @@ fn snapshot_key(key: &str) -> Option<(u64, &str)> {
     Some((u64::from_str_radix(generation, 16).ok()?, digest))
 }
 
+/// The generation of `name`, a file that a backup of the workspace keeps: a
+/// snapshot or a reset marker. A scratch name is `None`.
+#[cfg(feature = "durability")]
+pub fn kept_generation(name: &str) -> Option<u64> {
+    if let Some((generation, _)) = snapshot_key(name) {
+        return Some(generation);
+    }
+    let generation = name.strip_suffix("-reset")?;
+    if generation.len() != 16 || !generation.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(generation, 16).ok()
+}
+
 /// What the store holds of the scope of one head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Found {

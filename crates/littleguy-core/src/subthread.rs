@@ -96,6 +96,40 @@ pub const fn takes(holder: Option<u64>, seat: u64) -> bool {
     // mirror-end takes
 }
 
+/// The marks of a conversation: what it holds that the owner did not write.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// It holds text from outside, such as a web page.
+    pub outside: bool,
+    /// It holds a message from a colleague, an agent that is not the owner.
+    pub colleague: bool,
+}
+
+/// The marks of a side thread with the marks `to`, after a message of a
+/// conversation with the marks `from`.
+///
+/// The thread keeps each mark for its whole life, because the message
+/// stays in it.
+#[must_use]
+pub const fn joined(from: Marks, to: Marks) -> Marks {
+    // mirror-begin joined
+    Marks {
+        outside: from.outside || to.outside,
+        colleague: from.colleague || to.colleague,
+    }
+    // mirror-end joined
+}
+
+/// Whether the turn of a side thread counts as one that a person watches.
+/// `by_main` says that the main chat asked for the turn, and `watched`
+/// that a person watched the run that asked.
+#[must_use]
+pub const fn attended(by_main: bool, watched: bool) -> bool {
+    // mirror-begin attended
+    !by_main || watched
+    // mirror-end attended
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +184,29 @@ mod tests {
         assert!(takes(Some(3), 3));
         assert!(!takes(Some(MAIN_SEAT), 3));
         assert!(!takes(Some(3), MAIN_SEAT));
+    }
+
+    #[test]
+    fn a_message_brings_its_marks_and_takes_none() {
+        let marks = |outside, colleague| Marks { outside, colleague };
+        for (from, to, both) in [
+            (
+                marks(false, false),
+                marks(false, false),
+                marks(false, false),
+            ),
+            (marks(true, false), marks(false, false), marks(true, false)),
+            (marks(false, false), marks(true, true), marks(true, true)),
+            (marks(false, true), marks(true, false), marks(true, true)),
+        ] {
+            assert_eq!(joined(from, to), both);
+        }
+    }
+
+    #[test]
+    fn a_turn_has_no_more_rights_than_the_run_that_asked() {
+        assert!(attended(false, false), "the owner wrote it");
+        assert!(attended(true, true));
+        assert!(!attended(true, false), "a heartbeat asked");
     }
 }

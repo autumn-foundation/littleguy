@@ -474,9 +474,31 @@ fn answer_turn(text: &str, ok: bool) -> Markup {
     }
 }
 
+/// Where the owner comes from.
+#[derive(Debug, Deserialize)]
+struct Origin {
+    /// The side thread that goes to the main chat.
+    from: Option<littleguy_core::SubthreadId>,
+}
+
+impl Origin {
+    /// The text that waits in the box. The owner reads it and sends it, so
+    /// a link sends nothing.
+    fn draft(&self) -> String {
+        self.from
+            .map(|id| crate::threads_command::to_main(id, ""))
+            .unwrap_or_default()
+    }
+}
+
 /// The page of the owner: the conversation, and the box to write in.
 #[get("/")]
-async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
+async fn index(
+    State(state): State<AppState>,
+    session: Session,
+    csrf: CsrfToken,
+    Query(origin): Query<Origin>,
+) -> Response {
     let web = match signed(&state, &session, false).await {
         Ok(web) => web,
         Err(refused) => return *refused,
@@ -515,6 +537,7 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
                 pending: &pending,
                 polls: &unread::poller(&mark, read, 0, false),
                 send: Some("/chat"),
+                draft: &origin.draft(),
                 hints: &html! {
                     // The thread starts over in place. Memory, notes and the
                     // workspace stay.
@@ -543,6 +566,8 @@ struct Room<'a> {
     polls: &'a Markup,
     /// Where a message goes. `None` for a conversation that takes none.
     send: Option<&'a str>,
+    /// The text that waits in the box.
+    draft: &'a str,
     /// What stands after the key hints.
     hints: &'a Markup,
 }
@@ -575,7 +600,7 @@ fn conversation(room: &Room<'_>) -> Markup {
                     // until the answer settles.
                     form #composer hx-post=(send) hx-target="#thread" hx-swap="beforeend" {
                         textarea name="text" rows="1" required aria-label="Message"
-                            placeholder="Message littleguy" {}
+                            placeholder="Message littleguy" { (room.draft) }
                         button type="submit" { "Send" }
                     }
                     div.hint {

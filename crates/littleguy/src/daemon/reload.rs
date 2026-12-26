@@ -230,6 +230,10 @@ pub(super) struct Kit {
     /// The durable copies of the runtime files of the threads.
     #[cfg(feature = "subthreads")]
     pub(super) thread_files: Option<Arc<dyn crate::subthreads::Files>>,
+    /// The way of the tools of the main chat to its side threads. `None`
+    /// in a daemon that runs none, such as that of a side thread.
+    #[cfg(feature = "subthreads")]
+    pub(super) thread_host: Option<super::subthreads::HostLink>,
     /// The tools of the last assembly, as the harness got them. A test
     /// reads what each one declares (issue #474).
     #[cfg(test)]
@@ -677,6 +681,17 @@ impl Kit {
         #[cfg(feature = "subthreads")]
         if let Some(seat) = &self.seat {
             tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
+        }
+        #[cfg(feature = "subthreads")]
+        if let Some(host) = self.thread_host.clone() {
+            let main = super::subthreads::tools::Main {
+                stores: self.stores()?,
+                host,
+                mark: Arc::clone(&self.untrusted),
+                watched: Arc::clone(&self.presence.watched),
+                reports: cfg!(feature = "followups") && config.tools.plans,
+            };
+            tools = tools.with(super::subthreads::tools::tools(&main, config.tools.files));
         }
         #[cfg(feature = "patches")]
         {
@@ -1692,6 +1707,9 @@ impl Daemon {
         if merged.is_err() {
             self.config_text = previous;
         }
+        // The side threads have the new config before the owner reads that
+        // it applied.
+        self.publish();
         merged
     }
 
@@ -1717,7 +1735,10 @@ impl Daemon {
         let config = merge.config.clone();
         let built = self.kit.assemble(&config, &self.chats)?;
         let table = routing(&config, self.owner_uid, &self.store, &self.kit.services)?;
-        crate::memory::schedule(&mut self.rt, &config.memory)?;
+        // The memory passes run in the main chat only.
+        if !self.kit.is_seated() {
+            crate::memory::schedule(&mut self.rt, &config.memory)?;
+        }
         sqlite::register(&mut self.rt, Arc::new(built.harness));
         // New code can block a run in a new place, so the next tick drives.
         // A new assistant makes the kept list name the wrong run. A new

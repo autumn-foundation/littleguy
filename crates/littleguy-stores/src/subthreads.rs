@@ -31,7 +31,7 @@ pub enum Opener {
 }
 
 impl Opener {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Owner => "owner",
             Self::Assistant => "assistant",
@@ -49,7 +49,7 @@ impl Opener {
     }
 }
 
-const fn phase_text(phase: Phase) -> &'static str {
+pub(crate) const fn phase_text(phase: Phase) -> &'static str {
     match phase {
         Phase::Idle => "idle",
         Phase::Working => "working",
@@ -98,9 +98,9 @@ impl Subthread {
     }
 }
 
-const COLUMNS: &str = "id, title, opener, phase, created_ms, active_ms";
+pub(crate) const COLUMNS: &str = "id, title, opener, phase, created_ms, active_ms";
 
-fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
+pub(crate) fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
     let id: u32 = row.get(0)?;
     let opener: String = row.get(2)?;
     let phase: String = row.get(3)?;
@@ -120,7 +120,7 @@ fn subthread(row: &Row<'_>) -> rusqlite::Result<Subthread> {
     })
 }
 
-fn find(conn: &Connection, id: SubthreadId) -> rusqlite::Result<Option<Subthread>> {
+pub(crate) fn find(conn: &Connection, id: SubthreadId) -> rusqlite::Result<Option<Subthread>> {
     conn.query_row(
         &format!("SELECT {COLUMNS} FROM subthreads WHERE id = ?1"),
         params![id.get()],

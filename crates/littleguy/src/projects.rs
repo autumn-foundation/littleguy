@@ -591,6 +591,93 @@ fn cut(text: &str, max: usize) -> String {
 const SPRITE_CHANGES_NOTE: &str = "the changes live on the project Sprite: call project_status \
      with this project to list them";
 
+/// The ref that records the default branch of the remote.
+const DEFAULT_REF: &str = "refs/remotes/origin/HEAD";
+
+/// The base branch of a checkout from an older `lg`, which recorded no
+/// default branch. That `lg` took `main` for each project with no `base`.
+const OLD_BASE: &str = "main";
+
+/// The base branch of `project`: its `base`, or the default branch that
+/// the last sync recorded. `None` when neither names one yet.
+async fn base_of(git: &Git, project: &Project) -> Option<String> {
+    if project.base.is_some() {
+        return project.base.clone();
+    }
+    let recorded = git
+        .ok(&["symbolic-ref", "-q", DEFAULT_REF], false)
+        .await
+        .ok()
+        .and_then(|name| {
+            name.trim()
+                .strip_prefix("refs/remotes/origin/")
+                .map(str::to_owned)
+        });
+    if recorded.is_some() {
+        return recorded;
+    }
+    let old = format!("refs/remotes/origin/{OLD_BASE}");
+    git.ok(&["rev-parse", "--verify", "-q", &old], false)
+        .await
+        .ok()
+        .map(|_| String::from(OLD_BASE))
+}
+
+/// [`base_of`], or the refusal of a project whose base is not known.
+async fn needed_base(git: &Git, project: &Project) -> Result<String, AgentError> {
+    base_of(git, project).await.ok_or_else(|| {
+        refuse(format!(
+            "the base branch of {} is not known yet. Call project_sync first",
+            project.name
+        ))
+    })
+}
+
+/// The branch that HEAD names in `listed`, the output of `git ls-remote
+/// --symref <url> HEAD`. Its line reads `ref: refs/heads/<branch>`, a tab
+/// and `HEAD`.
+fn default_branch(listed: &str) -> Option<&str> {
+    listed.lines().find_map(|line| {
+        let (target, name) = line.strip_prefix("ref: ")?.split_once('\t')?;
+        (name == "HEAD")
+            .then(|| target.strip_prefix("refs/heads/"))
+            .flatten()
+    })
+}
+
+/// The base branch for a sync: the `base` of `project`, or the default
+/// branch of the remote. It asks at each sync, so a renamed default branch
+/// needs no change of the config.
+async fn remote_base(git: &Git, project: &Project) -> Result<String, AgentError> {
+    if let Some(base) = &project.base {
+        return Ok(base.clone());
+    }
+    let listed = git
+        .ok(&["ls-remote", "--symref", &git.url, "HEAD"], true)
+        .await
+        .map_err(refuse)?;
+    let branch = default_branch(&listed).ok_or_else(|| {
+        refuse(format!(
+            "{} names no default branch. An empty repository has none: push a first commit. \
+             Or the owner sets `base` on the project",
+            project.repo
+        ))
+    })?;
+    // The name comes from the remote and goes into a refspec next.
+    git.ok(
+        &["check-ref-format", &format!("refs/heads/{branch}")],
+        false,
+    )
+    .await
+    .map_err(|_| {
+        refuse(format!(
+            "the default branch of {} has a bad name",
+            project.repo
+        ))
+    })?;
+    Ok(branch.to_owned())
+}
+
 /// The state of one project: whether it is checked out, its head, and the
 /// files that changed.
 async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentError> {
@@ -627,14 +714,16 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
     } else {
         json!(status.lines().collect::<Vec<&str>>())
     };
-    let base_ref = format!("refs/remotes/origin/{}", project.base);
-    let ahead = git
-        .ok(
-            &["rev-list", "--count", &format!("{base_ref}..HEAD")],
-            false,
-        )
-        .await
-        .unwrap_or_default();
+    let base = base_of(&git, project).await;
+    let ahead = match &base {
+        Some(base) => {
+            let range = format!("refs/remotes/origin/{base}..HEAD");
+            git.ok(&["rev-list", "--count", &range], false)
+                .await
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
     let pushed = git
         .ok(
             &[
@@ -649,7 +738,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
     let mut found = json!({
         "project": project.name,
         "repo": project.repo,
-        "base": project.base,
+        "base": base,
         "unattended": project.unattended,
         "sprite": project.sprite,
         "checked_out": true,
@@ -780,11 +869,17 @@ async fn sync(
         }
         git.ok(&["init", "-q"], false).await.map_err(refuse)?;
     }
-    let base_spec = format!("+refs/heads/{0}:refs/remotes/origin/{0}", project.base);
+    let base = remote_base(&git, project).await?;
+    let base_spec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
     git.ok(&["fetch", "-q", "--no-tags", &git.url, &base_spec], true)
         .await
         .map_err(refuse)?;
-    let mut target = format!("refs/remotes/origin/{}", project.base);
+    let mut target = format!("refs/remotes/origin/{base}");
+    if project.base.is_none() {
+        git.ok(&["symbolic-ref", DEFAULT_REF, &target], false)
+            .await
+            .map_err(refuse)?;
+    }
     let mut note = None;
     if let Some(topic) = topic {
         let branch = projects.branch(topic);
@@ -796,8 +891,7 @@ async fn sync(
             Ok(_) => target = format!("refs/remotes/origin/{branch}"),
             Err(_) => {
                 note = Some(format!(
-                    "{branch} does not exist yet, so the checkout starts at {}",
-                    project.base
+                    "{branch} does not exist yet, so the checkout starts at {base}"
                 ));
             }
         }
@@ -1064,7 +1158,7 @@ async fn push_branch(
     // Check before the commit, so that a refused topic leaves the
     // checkout as it was.
     refuse_clash(projects, &git, topic, &branch).await?;
-    let base_ref = format!("refs/remotes/origin/{}", project.base);
+    let base_ref = format!("refs/remotes/origin/{}", needed_base(&git, project).await?);
     // The index of a project Sprite tree lives to the end of the push.
     let (git, _index) = if sprite {
         sprite_tree(projects, project, git).await?
@@ -1513,11 +1607,12 @@ async fn post_pr(
     title: &str,
     body: &str,
 ) -> Result<Value, AgentError> {
+    let base = needed_base(&projects.git(project), project).await?;
     let request = json!({
         "title": title,
         "body": body,
         "head": branch,
-        "base": project.base,
+        "base": base,
         "draft": true,
     });
     let answer = projects

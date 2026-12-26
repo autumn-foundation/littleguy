@@ -51,7 +51,9 @@ conversation in the same file waits for the first one, whatever `lg` does.
   thread to take it off the list, and can restore it. Its turns stay readable.
 - **The thread files ship.** With `[durability]`, each file ships under the
   replica of its owner while it is open, and the close ships the rest. A host
-  with an empty volume gets it back at the first use.
+  with an empty volume gets it back at the first use. The files of the
+  thread ship beside it, as those of the main chat do (ADR
+  `the-workspace-ships-to-the-replica`).
 - **One door.** `in_subthread` wraps a request of the socket or the owner
   hook. A thread takes messages, decisions and reads. Anything else goes to
   the main chat. The web page and `lg chat --thread` use the same door.
@@ -85,7 +87,3 @@ conversation in the same file waits for the first one, whatever `lg` does.
   it, not when the account connects.
 - The diary, the history and the rhythm read the main chat only. The spend
   counts the threads.
-- The workspace folder of a thread does not ship to the replica, as that of
-  the main chat does not. A thread on a new disk starts its next turn with
-  an empty workspace, and the main chat gets a wake that names the thread
-  (ADR `a-lost-workspace-starts-empty`).

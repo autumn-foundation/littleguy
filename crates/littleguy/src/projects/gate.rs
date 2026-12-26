@@ -254,7 +254,10 @@ impl Projects {
     /// does not open on a fault.
     async fn range_changes_tests(&self, project: &Project, head: &str) -> bool {
         let git = self.git(project);
-        let base = format!("refs/remotes/origin/{}", project.base);
+        let Some(base) = super::base_of(&git, project).await else {
+            return true;
+        };
+        let base = format!("refs/remotes/origin/{base}");
         let Ok(fork) = git.ok(&["merge-base", &base, head], false).await else {
             return true;
         };

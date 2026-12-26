@@ -262,6 +262,34 @@ impl Store {
         })
     }
 
+    /// The sealed value of [`WORKSPACE_KEY`], as the file holds it. The
+    /// backup of the workspace ships it, so only the ring opens it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file does not read.
+    #[cfg(feature = "durability")]
+    pub fn sealed_workspace_key(&self) -> Result<Option<String>> {
+        Ok(self.read()?.keys.remove(WORKSPACE_KEY))
+    }
+
+    /// Puts `sealed` in the file as [`WORKSPACE_KEY`], unless the file holds
+    /// one. Returns whether the file now holds `sealed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file does not read or write.
+    #[cfg(feature = "durability")]
+    pub fn adopt_workspace_key(&self, sealed: &str) -> Result<bool> {
+        self.update(|file| {
+            let held = file
+                .keys
+                .entry(String::from(WORKSPACE_KEY))
+                .or_insert_with(|| sealed.to_owned());
+            Ok(held == sealed)
+        })
+    }
+
     /// Removes `name`. Returns whether the file held it.
     ///
     /// # Errors

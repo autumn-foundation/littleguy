@@ -23,9 +23,6 @@ pub const MAX_PROJECT_NAME: usize = 32;
 /// The most projects of one config.
 pub const MAX_PROJECTS: usize = 32;
 
-/// The branch that a project starts from when it names none.
-pub const DEFAULT_PROJECT_BASE: &str = "main";
-
 /// How the model works on the files of a checkout (ADR
 /// `the-harness-fits-the-model`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -175,8 +172,9 @@ struct RawProject {
     integration: String,
     /// The repository, `owner/name`.
     repo: String,
-    /// The branch that work starts from and each PR targets. The default
-    /// is `main`.
+    /// The branch that work starts from and each PR targets. With no
+    /// `base`, it is the default branch of the repository, which each
+    /// `project_sync` reads again.
     base: Option<String>,
     /// Whether a heartbeat, a wake or another run that no person watches
     /// may code in the project: sync, edit, run code, push a branch and
@@ -237,8 +235,9 @@ pub struct Project {
     pub integration: String,
     /// The repository, `owner/name`.
     pub repo: String,
-    /// The branch that work starts from and each PR targets.
-    pub base: String,
+    /// The branch that work starts from and each PR targets. `None` is
+    /// the default branch of the repository.
+    pub base: Option<String>,
     /// Whether a run that no person watches may code in the project.
     pub unattended: bool,
     /// Whether the work tree lives on the project Sprite of the project.
@@ -386,10 +385,9 @@ fn projects(
                 project.name, project.repo
             )));
         }
-        let base = project
-            .base
-            .unwrap_or_else(|| String::from(DEFAULT_PROJECT_BASE));
-        if !is_branch(&base) {
+        if let Some(base) = &project.base
+            && !is_branch(base)
+        {
             return Err(bad(format!(
                 "project `{}`: base `{base}` is not a branch name",
                 project.name
@@ -408,7 +406,7 @@ fn projects(
             name: project.name,
             integration: project.integration,
             repo: project.repo.to_ascii_lowercase(),
-            base,
+            base: project.base,
             unattended,
             sprite: project.sprite.unwrap_or(false),
         });

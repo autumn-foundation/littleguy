@@ -867,7 +867,7 @@ pub(super) async fn open_owned(
 
 /// Writes `value` as the one row of the test table of the open runtime at
 /// `path`. The checkpoint stays off, as the daemon keeps it.
-fn write_runtime(path: &Path, value: &str) {
+pub(super) fn write_runtime(path: &Path, value: &str) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
         "PRAGMA wal_autocheckpoint = 0; CREATE TABLE IF NOT EXISTS lg_test (v TEXT); DELETE FROM lg_test;",
@@ -1464,7 +1464,8 @@ async fn startup_keeps_the_opening_epoch_when_the_lease_lapses() {
 }
 
 /// The runtime of a side thread ships while it is open, and a host with an
-/// empty volume gets it back. Another thread keeps a file of its own.
+/// empty volume gets it back with the files of the thread. Another thread
+/// keeps a file of its own.
 #[cfg(feature = "subthreads")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_file_of_a_side_thread_follows_its_tenant() {
@@ -1472,6 +1473,12 @@ async fn the_file_of_a_side_thread_follows_its_tenant() {
     let replica = dir.path().join("replica");
     let (a, b) = (dir.path().join("volume-a"), dir.path().join("volume-b"));
     let table = Arc::new(Table::default());
+    let snapshot = |file: &Path| {
+        let key = format!("{:016x}-{}", 2, "b".repeat(64));
+        crate::tools::workspace_for(file)
+            .join("a".repeat(64))
+            .join(key)
+    };
 
     let fleet = open_owned(&a, &replica, "lg-a", &table).await.unwrap();
     let files = fleet.subthread_files().unwrap();
@@ -1482,6 +1489,9 @@ async fn the_file_of_a_side_thread_follows_its_tenant() {
         let open = autumn_harvest_sqlite::SqliteRuntime::open_replicated(&file).unwrap();
         let shipping = files.ship(folder, &file).unwrap();
         write_runtime(&file, value);
+        let saved = snapshot(&file);
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        std::fs::write(&saved, format!("\"{value}\"")).unwrap();
         drop(open);
         // The drop ships what the last tick did not see.
         drop(shipping);
@@ -1495,6 +1505,8 @@ async fn the_file_of_a_side_thread_follows_its_tenant() {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         files.settle(folder, &file).unwrap();
         assert_eq!(runtime_row(&file), value);
+        let saved = std::fs::read_to_string(snapshot(&file)).unwrap();
+        assert_eq!(saved, format!("\"{value}\""));
     }
     fleet.close().await;
 }

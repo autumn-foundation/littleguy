@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 
 #[cfg(target_os = "linux")]
 use super::{MAX_LISTED_FILES, cut};
-use super::{MAX_NAME_CHARS, Projects, agent_of_token, is_topic, shown_name, tools};
+use super::{
+    MAX_NAME_CHARS, Projects, agent_of_token, default_branch, is_topic, shown_name, tools,
+};
 use crate::patches::scannable;
 
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";
@@ -167,7 +169,7 @@ pub fn rig_with(
             name: String::from("app"),
             integration: String::from("github"),
             repo: String::from("acme/app"),
-            base: String::from("main"),
+            base: None,
             unattended: ticks,
             sprite: false,
         }],
@@ -387,6 +389,94 @@ async fn an_agent_clones_edits_pushes_its_branch_and_opens_a_draft() {
     assert_eq!(body["head"], "lg/mark/fix-b");
     assert_eq!(body["base"], "main");
     assert_eq!(body["draft"], true);
+}
+
+/// Renames the branch `main` of the remote to `name`. The HEAD of the
+/// remote follows, so `name` is the default branch, and `main` is gone.
+fn rename_default(rig: &Rig, name: &str) {
+    sh_git(&rig.remote, &["branch", "-m", "main", name]);
+}
+
+#[tokio::test]
+async fn a_project_with_no_base_follows_the_default_branch() {
+    let rig = rig(false);
+    rename_default(&rig, "trunk-dev");
+    let synced = rig.ok("project_sync", json!({"project": "app"})).await;
+    assert_eq!(synced["moved_to"], "refs/remotes/origin/trunk-dev");
+    assert_eq!(synced["base"], "trunk-dev");
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/new.rs", "create": "pub fn c() {}\n"}]}),
+    )
+    .await;
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "t", "message": "Add c"}),
+    )
+    .await;
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["base"], "trunk-dev");
+    assert_eq!(status["commits_past_base"], 1);
+    rig.ok(
+        "open_pr",
+        json!({"project": "app", "topic": "t", "title": "Add c", "body": "Tested."}),
+    )
+    .await;
+    let calls = rig.api.calls.lock().unwrap().clone();
+    let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
+    assert_eq!(body["base"], "trunk-dev");
+}
+
+#[tokio::test]
+async fn a_sync_follows_a_renamed_default_branch_and_an_old_checkout() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    // An older lg recorded no default branch. Its base was `main`.
+    let meta = rig.dir.join(".git/app");
+    sh_git(&meta, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    let old = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(old["base"], "main");
+    rename_default(&rig, "release/next");
+    let synced = rig.ok("project_sync", json!({"project": "app"})).await;
+    assert_eq!(synced["base"], "release/next");
+    assert_eq!(synced["moved_to"], "refs/remotes/origin/release/next");
+}
+
+#[tokio::test]
+async fn a_named_base_wins_over_the_default_branch() {
+    let rig = rig_with(
+        false,
+        &[],
+        |mut config| {
+            config.projects[0].base = Some(String::from("stable"));
+            config
+        },
+        |projects| projects,
+    );
+    sh_git(&rig.remote, &["branch", "stable", "main"]);
+    let synced = rig.ok("project_sync", json!({"project": "app"})).await;
+    assert_eq!(synced["base"], "stable");
+    assert_eq!(synced["moved_to"], "refs/remotes/origin/stable");
+}
+
+#[tokio::test]
+async fn a_repository_with_no_default_branch_says_so() {
+    let rig = rig(false);
+    sh_git(&rig.remote, &["update-ref", "-d", "refs/heads/main"]);
+    let refused = rig.refused("project_sync", json!({"project": "app"})).await;
+    assert!(refused.contains("no default branch"), "{refused}");
+    // The failed sync leaves a git folder, and no guess at the base.
+    let status = rig.ok("project_status", json!({"project": "app"})).await;
+    assert_eq!(status["base"], Value::Null);
+}
+
+#[test]
+fn the_default_branch_is_the_target_of_head_alone() {
+    let listed =
+        "ref: refs/heads/x\trefs/remotes/up/HEAD\nref: refs/heads/trunk-dev\tHEAD\n0a\tHEAD\n";
+    assert_eq!(default_branch(listed), Some("trunk-dev"));
+    assert_eq!(default_branch("0a\tHEAD\n"), None);
+    assert_eq!(default_branch(""), None);
 }
 
 #[tokio::test]
@@ -1119,7 +1209,7 @@ fn the_folder_set_after_the_tools_is_the_folder_they_use() {
             name: String::from("app"),
             integration: String::from("github"),
             repo: String::from("acme/app"),
-            base: String::from("main"),
+            base: None,
             unattended: false,
             sprite: false,
         }],

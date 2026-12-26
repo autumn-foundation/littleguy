@@ -4,9 +4,11 @@
 //! Each side thread has a runtime file of its own. It ships under the
 //! replica of its owner, as the runtime of the main chat does, but only
 //! while a turn holds it open. The close of a turn ships the last frames.
+//! The files of the thread ship beside it (ADR
+//! `the-workspace-ships-to-the-replica`).
 //! Without this, a new host would know the threads and lose what they said.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -15,7 +17,7 @@ use autumn_web::db::fleet_replication::replica_root;
 use autumn_web::replication::{ReplicaDestination, ReplicationSettings};
 use littleguy_core::OwnerName;
 
-use super::{Durability, Fence, RuntimeShipper, settle_runtime, start_shipper};
+use super::{Durability, Fence, RuntimeShipper, settle_runtime, start_shipper, workspace};
 use crate::subthreads::Files;
 
 /// The replica of the thread files of one owner.
@@ -28,6 +30,8 @@ struct ThreadFiles {
     fence: Fence,
     owner: OwnerName,
     restore_missing: bool,
+    /// The database of the main chat. The house keys live beside it.
+    home: PathBuf,
 }
 
 impl std::fmt::Debug for ThreadFiles {
@@ -58,6 +62,13 @@ impl ThreadFiles {
     fn root_of(&self, folder: &str) -> String {
         format!("{}/threads/{folder}", self.root)
     }
+
+    /// Where the files of the thread folder `folder` live and ship. They
+    /// are beside `file`, the runtime of the thread.
+    fn workspace(&self, folder: &str, file: &Path) -> workspace::Place {
+        workspace::Place::new(Arc::clone(&self.destination), &self.root, &self.home)
+            .of_thread(&self.root_of(folder), file)
+    }
 }
 
 impl Files for ThreadFiles {
@@ -66,6 +77,7 @@ impl Files for ThreadFiles {
             &self.destination,
             &self.root_of(folder),
             file,
+            &self.workspace(folder, file),
             self.epoch,
             self.restore_missing,
         )?;
@@ -88,6 +100,7 @@ impl Files for ThreadFiles {
             self.epoch,
             &self.fence,
             &self.owner,
+            self.workspace(folder, file),
             "lg-thread-ship",
         )?;
         Ok(Box::new(Shipping(Some(shipper))))
@@ -113,6 +126,7 @@ impl Durability {
             fence: self.fence.clone(),
             owner: tenant.owner.clone(),
             restore_missing: self.restore_missing,
+            home: self.db.clone(),
         }))
     }
 }

@@ -84,8 +84,9 @@ default stays `off`, so nothing changes for a fleet that does not ask.
   waits for the owner. autumn-harvest#3191 asks for the fix. `lg` does not
   work around the rule. Until then, `enforce` asks often.
 - A write that no undo takes back is also `(internal, irreversible)`, and
-  only reads have a waiver. So a write of the plan or of a file asks, in a
-  chat and on a tick. More tools that compensate lower this load.
+  only reads have a waiver. So a write of a file asks, in a chat and on a
+  tick. More tools that compensate lower this load. `plan` compensates
+  since ADR `a-plan-write-takes-back-itself`.
 - An undo back to a step also takes back each later step. A memory edit is
   such a step since ADR `a-memory-edit-takes-back-its-own-write`. Before
   it, each memory edit asked, and an approval of one ended the undo of the

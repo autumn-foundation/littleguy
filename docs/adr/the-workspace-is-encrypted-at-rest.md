@@ -44,7 +44,9 @@ Two facts of the engine shape the change:
   remove` refuses it while `workspace/` exists, and while a running `lg`
   holds the shared lock `workspace-key.lock`. That `lg` would encrypt with
   a key that no file holds. An owner who lost the ring key stops `lg`,
-  moves the folder away, removes the key and starts again.
+  moves the folder away, removes the key and starts again. That start
+  gives the assistant an empty workspace
+  ([ADR](a-lost-workspace-starts-empty.md)).
 - **With no ring, nothing changes.** The snapshots stay plain, and the
   warning stays, because it is true.
 

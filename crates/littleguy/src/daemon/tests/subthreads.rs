@@ -365,6 +365,28 @@ async fn a_thread_shares_the_memory_and_copies_the_files() {
     .await;
 }
 
+/// A host on a new disk has the runtime file of a thread and not its files
+/// (ADR `a-lost-workspace-starts-empty`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_that_lost_its_files_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let serve = |text: &'static str, id: &'static str| {
+        let daemon = open_main(dir.path(), &config(), &Arc::default());
+        serving(dir.path(), daemon, move |handle| async move {
+            let one = match listed(&handle).await.first() {
+                Some(entry) => entry.id,
+                None => new_thread(&handle, "k-1").await,
+            };
+            assert_eq!(say(&handle, one, id, text).await, "noted");
+        })
+    };
+    serve("save plan.md tea", "c-1").await;
+    let folder = crate::tools::workspace_for(&dir_of_thread(dir.path()).join("lg.db"));
+    std::fs::remove_dir_all(&folder).unwrap();
+    serve("save other.md milk", "c-2").await;
+    assert!(folder.exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_reads_the_main_chat_and_knows_what_it_is() {
     let dir = tempfile::tempdir().unwrap();

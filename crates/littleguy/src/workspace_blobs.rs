@@ -12,11 +12,23 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use autumn_harvest::payload_codec::PayloadCodecs;
 use autumn_harvest_agent::{
-    AgentError, BoxFuture, DirWorkspaceBlobs, WorkspaceBlobs, WorkspaceStore,
+    AgentError, BoxFuture, DirWorkspaceBlobs, Workspace, WorkspaceBlobs, WorkspaceMount,
+    WorkspaceRef, WorkspaceStore,
 };
+
+/// What a page says when the files are gone and `lg` still runs.
+pub const GONE: &str = "the saved files of this workspace are gone from the disk. \
+     The next start of lg gives the assistant an empty workspace";
+
+/// How often a page looks again while the engine deletes old snapshots.
+const LOOKS: u32 = 10;
+
+/// The pause between two looks.
+const LOOK_PAUSE: Duration = Duration::from_millis(50);
 
 /// The store of the harness under `root`. It replaces a plain snapshot on
 /// disk with its envelope when it reads one.
@@ -47,6 +59,138 @@ fn open(root: PathBuf, codecs: PayloadCodecs, write_back: bool) -> WorkspaceStor
         write_back,
     };
     WorkspaceStore::new(Arc::new(blobs), codecs)
+}
+
+/// The generation and the digest in `key`, the key of a snapshot
+/// ([`WorkspaceRef::key`]). A reset marker and a scratch name are `None`.
+fn snapshot_key(key: &str) -> Option<(u64, &str)> {
+    let (generation, digest) = key.split_once('-')?;
+    let hex = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+    };
+    if !hex(generation, 16) || !hex(digest, 64) {
+        return None;
+    }
+    Some((u64::from_str_radix(generation, 16).ok()?, digest))
+}
+
+/// What the store holds of the scope of one head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Found {
+    /// Whether the start clears the workspace (`lost_workspace::lost`).
+    pub lost: bool,
+    /// Whether the store holds a snapshot of the scope.
+    pub others: bool,
+}
+
+/// Looks for `head` in `scope` of `store`.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot list the scope. Then nothing
+/// proves a loss.
+pub async fn find(
+    store: &WorkspaceStore,
+    scope: &str,
+    head: &WorkspaceRef,
+) -> Result<Found, AgentError> {
+    let keys = store.blobs().list(scope).await?;
+    let newest = keys
+        .iter()
+        .filter_map(|key| snapshot_key(key))
+        .map(|(generation, _)| generation)
+        .max();
+    Ok(Found {
+        lost: littleguy_core::lost_workspace::lost(
+            keys.contains(&head.key()),
+            head.generation,
+            newest,
+        ),
+        others: newest.is_some(),
+    })
+}
+
+/// Copies each snapshot of `scope` in `store` to a store under `aside`,
+/// with the same layout. Returns how many it copied.
+///
+/// # Errors
+///
+/// Returns an error when a snapshot cannot be read or written.
+pub async fn copy_aside(
+    store: &WorkspaceStore,
+    scope: &str,
+    aside: PathBuf,
+) -> Result<usize, AgentError> {
+    let target = DirWorkspaceBlobs::new(aside);
+    let mut copied = 0;
+    for key in store.blobs().list(scope).await? {
+        if snapshot_key(&key).is_none() {
+            continue;
+        }
+        if let Some(bytes) = store.blobs().get(scope, &key).await? {
+            target.put(scope, &key, bytes).await?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// The workspace at `head`, for a page of the owner.
+///
+/// The end of an op deletes the older snapshots, and only then commits the
+/// state that names the new one. The steps between can take minutes, such
+/// as a consolidation of the memory. A page that reads the state in that
+/// gap has a head that is gone. The one newer snapshot is then the head
+/// that the op commits, so the page shows that one. While the deletion
+/// still runs there can be more than one, so the page looks again.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot read, or when the files are gone.
+pub async fn page(
+    store: &WorkspaceStore,
+    scope: &str,
+    head: Option<WorkspaceRef>,
+) -> anyhow::Result<Workspace> {
+    let at = |head: Option<WorkspaceRef>| WorkspaceMount {
+        scope: scope.to_owned(),
+        head,
+        generation: 0,
+    };
+    let Some(head) = head else {
+        return Ok(store.load(&at(None)).await?);
+    };
+    let mut wanted = head.clone();
+    for _ in 0..LOOKS {
+        let failed = match store.load(&at(Some(wanted.clone()))).await {
+            Ok(workspace) => return Ok(workspace),
+            Err(failed) => failed,
+        };
+        let keys = store.blobs().list(scope).await?;
+        if keys.contains(&wanted.key()) {
+            // The snapshot is there, so the read failed for another reason.
+            return Err(failed.into());
+        }
+        let newer: Vec<(u64, &str)> = keys
+            .iter()
+            .filter_map(|key| snapshot_key(key))
+            .filter(|(generation, _)| *generation > head.generation)
+            .collect();
+        match newer[..] {
+            [] => break,
+            [(generation, digest)] => {
+                // The load reads only the key and checks the digest.
+                wanted = WorkspaceRef {
+                    digest: digest.to_owned(),
+                    bytes: 0,
+                    files: 0,
+                    generation,
+                };
+            }
+            _ => tokio::time::sleep(LOOK_PAUSE).await,
+        }
+    }
+    anyhow::bail!(GONE)
 }
 
 /// A blob store that reads a plain snapshot as an envelope of `codecs`.

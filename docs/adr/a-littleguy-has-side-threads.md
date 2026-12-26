@@ -86,4 +86,6 @@ conversation in the same file waits for the first one, whatever `lg` does.
 - The diary, the history and the rhythm read the main chat only. The spend
   counts the threads.
 - The workspace folder of a thread does not ship to the replica, as that of
-  the main chat does not (issue #703).
+  the main chat does not. A thread on a new disk starts its next turn with
+  an empty workspace, and the main chat gets a wake that names the thread
+  (ADR `a-lost-workspace-starts-empty`).

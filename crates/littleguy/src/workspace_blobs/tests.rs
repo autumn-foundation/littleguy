@@ -176,3 +176,73 @@ async fn a_failed_upgrade_does_not_fail_the_read() {
     assert_eq!(text(&full, &head).await.unwrap(), "green tea");
     assert!(!enveloped(&snapshot(dir.path())));
 }
+
+fn coffee() -> Workspace {
+    let mut workspace = Workspace::default();
+    workspace.write("notes/coffee.md", "black").unwrap();
+    workspace
+}
+
+/// A page can read the state just before the op that deleted its snapshot
+/// commits. The files are not lost, so the page shows them.
+#[tokio::test]
+async fn a_page_shows_the_new_head_when_the_old_one_is_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = reader(dir.path().to_path_buf(), PayloadCodecs::default());
+    let old = store.save(SCOPE, 1, &tea()).await.unwrap();
+    let new = store.save(SCOPE, 2, &coffee()).await.unwrap();
+    store.retain(SCOPE, &new).await.unwrap();
+    let shown = page(&store, SCOPE, Some(old)).await.unwrap();
+    assert_eq!(shown.read_text("notes/coffee.md"), Some("black"));
+}
+
+/// The deletion runs file by file, so a page can find two newer snapshots.
+/// It waits for the one that stays.
+#[tokio::test]
+async fn a_page_waits_for_the_end_of_the_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = reader(dir.path().to_path_buf(), PayloadCodecs::default());
+    let old = store.save(SCOPE, 1, &tea()).await.unwrap();
+    store.save(SCOPE, 2, &tea()).await.unwrap();
+    let new = store.save(SCOPE, 2, &coffee()).await.unwrap();
+    store.blobs().delete(SCOPE, &old.key()).await.unwrap();
+    let (shown, deleted) = tokio::join!(page(&store, SCOPE, Some(old)), async {
+        tokio::time::sleep(LOOK_PAUSE).await;
+        store.retain(SCOPE, &new).await
+    });
+    assert_eq!(deleted.unwrap(), 1);
+    let shown = shown.unwrap();
+    assert_eq!(shown.read_text("notes/coffee.md"), Some("black"));
+}
+
+#[tokio::test]
+async fn a_page_says_when_the_files_are_gone_and_when_they_are_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = reader(dir.path().to_path_buf(), PayloadCodecs::default());
+    let head = store.save(SCOPE, 1, &tea()).await.unwrap();
+    let file = snapshot(dir.path());
+    std::fs::write(&file, b"\"{}\"").unwrap();
+    let damaged = page(&store, SCOPE, Some(head.clone())).await.unwrap_err();
+    assert_ne!(damaged.to_string(), GONE, "the snapshot is still there");
+    std::fs::remove_file(&file).unwrap();
+    let gone = page(&store, SCOPE, Some(head)).await.unwrap_err();
+    assert_eq!(gone.to_string(), GONE);
+    let empty = page(&store, SCOPE, None).await.unwrap();
+    assert!(empty.files().is_empty());
+}
+
+#[test]
+fn only_the_key_of_a_snapshot_has_a_generation_and_a_digest() {
+    let digest = "a".repeat(64);
+    let key = format!("{:016x}-{digest}", 7);
+    assert_eq!(snapshot_key(&key), Some((7, digest.as_str())));
+    for other in [
+        String::from("0000000000000007-reset"),
+        format!("{key}.tmp-{}", "0".repeat(32)),
+        format!("7-{digest}"),
+        format!("{}-{digest}", "g".repeat(16)),
+        String::from("notes"),
+    ] {
+        assert_eq!(snapshot_key(&other), None, "{other}");
+    }
+}

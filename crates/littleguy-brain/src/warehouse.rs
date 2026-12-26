@@ -223,6 +223,10 @@ impl Warehouse {
         self.dir.join(format!("{}.parquet", agent.as_str()))
     }
 
+    fn staged(&self, agent: &AgentKey) -> PathBuf {
+        self.dir.join(format!("{}.next", agent.as_str()))
+    }
+
     /// Whether the warehouse holds a file of `agent`.
     #[must_use]
     pub fn holds(&self, agent: &AgentKey) -> bool {
@@ -236,6 +240,18 @@ impl Warehouse {
     /// Returns an error when `DuckDB` or the disk fails. The old file then
     /// stays.
     pub fn write(&self, agent: &AgentKey, facts: &[BackupFact]) -> Result<Written, WarehouseError> {
+        let written = self.stage(agent, facts)?;
+        self.publish(agent)?;
+        Ok(written)
+    }
+
+    /// Writes `facts` to a file beside the facts of `agent`. No query reads
+    /// it before [`Self::publish`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `DuckDB` or the disk fails.
+    pub fn stage(&self, agent: &AgentKey, facts: &[BackupFact]) -> Result<Written, WarehouseError> {
         let conn = connect()?;
         conn.execute_batch(
             "CREATE TABLE facts (agent VARCHAR, block VARCHAR, text VARCHAR, body VARCHAR,
@@ -269,14 +285,23 @@ impl Warehouse {
             }
             rows.flush()?;
         }
-        let next = self.dir.join(format!("{}.next", agent.as_str()));
+        let next = self.staged(agent);
         conn.execute_batch(&format!(
             "COPY facts TO {} (FORMAT parquet, COMPRESSION zstd)",
             literal(&next.to_string_lossy())
         ))?;
         std::fs::File::open(&next)?.sync_all()?;
-        std::fs::rename(&next, self.file(agent))?;
         Ok(written)
+    }
+
+    /// Replaces the facts of `agent` with the staged ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the disk fails. The old file then stays.
+    pub fn publish(&self, agent: &AgentKey) -> Result<(), WarehouseError> {
+        std::fs::rename(self.staged(agent), self.file(agent))?;
+        Ok(())
     }
 
     /// Deletes the file of each assistant that is not in `keep`.

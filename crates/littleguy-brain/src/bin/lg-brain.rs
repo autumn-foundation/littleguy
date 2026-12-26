@@ -60,6 +60,13 @@ async fn main() -> anyhow::Result<()> {
     // leaves nothing that the next start does not clear.
     std::fs::create_dir_all(std::env::temp_dir()).context("making the temporary directory")?;
     tracing::info!(%listen, "the Elder Brain serves");
-    app(brain, token, listen).run().await;
-    Ok(())
+    tokio::select! {
+        () = app(brain.clone(), token, listen).run() => Ok(()),
+        () = brain.wedged() => {
+            tracing::error!("a read of a backup hangs; the service starts again");
+            // A return waits for the thread that hangs. The Sprite starts
+            // the service again after an exit with an error.
+            std::process::exit(1);
+        }
+    }
 }

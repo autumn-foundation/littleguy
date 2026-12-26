@@ -445,7 +445,7 @@ async fn files(daemon: &mut Daemon) -> Vec<(String, String)> {
         let path = file.path.clone();
         let ask = Request::WorkspaceFile { path: file.path };
         let Response::WorkspaceFile { text, .. } = daemon.handle_request(UID, ask).await else {
-            panic!("no file at {path}");
+            panic!("a listed file does not read");
         };
         read.push((path, text.unwrap()));
     }
@@ -486,7 +486,7 @@ async fn the_owner_undoes_file_writes_and_a_delete() {
     assert_eq!(tools, ["delete_file", "write_file", "note", "write_file"]);
 
     let asked = daemon.handle_request(UID, undo("f1")).await;
-    assert!(matches!(asked, Response::Noted { .. }), "{asked:?}");
+    assert!(matches!(asked, Response::Noted { .. }));
     let deny = Request::Deny {
         id: 1,
         reason: None,
@@ -556,7 +556,7 @@ async fn a_refused_file_call_keeps_the_undo_of_the_steps_before_it() {
     assert_eq!(entry.tool, "pause", "no later file call is held");
     assert_eq!(entry.undo.len(), 3, "{:?}", entry.undo);
     let asked = daemon.handle_request(UID, undo("f1")).await;
-    assert!(matches!(asked, Response::Noted { .. }), "{asked:?}");
+    assert!(matches!(asked, Response::Noted { .. }));
     let deny = Request::Deny {
         id: 1,
         reason: None,

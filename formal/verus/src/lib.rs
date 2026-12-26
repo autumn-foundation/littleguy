@@ -76,6 +76,7 @@ pub mod skill_gate;
 pub mod slot_watch;
 pub mod sources;
 pub mod sprite_hold;
+pub mod subthread;
 pub mod tag_end;
 pub mod tenant_name;
 pub mod tick_calls;

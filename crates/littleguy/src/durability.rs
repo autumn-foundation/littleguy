@@ -37,6 +37,8 @@
 mod memory;
 mod ownership;
 mod release;
+#[cfg(feature = "subthreads")]
+mod threads;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -300,6 +302,9 @@ pub struct Durability {
     settings: ReplicationSettings,
     /// The first part of each replica key.
     prefix: String,
+    /// Whether a missing file comes back from the replica.
+    #[cfg(feature = "subthreads")]
+    restore_missing: bool,
     runtime: Mutex<Option<RuntimeShipper>>,
     ownership: Option<OwnershipLoop>,
     watch: Option<tokio::task::JoinHandle<()>>,
@@ -444,6 +449,8 @@ impl Durability {
             destination: Arc::clone(&destination),
             settings: replication_settings(config, &root),
             prefix: config.prefix.clone(),
+            #[cfg(feature = "subthreads")]
+            restore_missing: config.restore_missing,
             runtime: Mutex::new(None),
             ownership,
             watch: None,
@@ -509,25 +516,15 @@ impl Durability {
             verify_interval: None,
             ..self.settings.clone()
         };
-        let status = Arc::new(ReplicationStatus::new(self.destination.describe()));
-        let replicator = Replicator::new(settings, Arc::clone(&self.destination), status)
-            .with_epoch(tenant.epoch);
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let stop = Arc::clone(&stop);
-            let fence = self.fence.clone();
-            let interval = self.settings.sync_interval;
-            let owner = tenant.owner.clone();
-            std::thread::Builder::new()
-                .name(format!("lg-runtime-{owner}"))
-                .spawn(move || ship_runtime_loop(replicator, &stop, interval, &fence, &owner))
-                .context("starting the runtime shipper")?
-        };
-        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(RuntimeShipper {
-            owner: tenant.owner.clone(),
-            stop,
-            thread,
-        });
+        let shipper = start_shipper(
+            settings,
+            &self.destination,
+            tenant.epoch,
+            &self.fence,
+            &tenant.owner,
+            &format!("lg-runtime-{}", tenant.owner),
+        )?;
+        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(shipper);
         Ok(())
     }
 
@@ -989,6 +986,36 @@ fn note_ship(owner: &OwnerName, report: &TickReport, took: Duration) {
             Some(format!("replicator {what}")),
         );
     }
+}
+
+/// Starts the thread `name`, which ships the runtime file of `settings`
+/// for `owner` under `epoch` until its stop is set.
+fn start_shipper(
+    settings: ReplicationSettings,
+    destination: &Arc<dyn ReplicaDestination>,
+    epoch: Option<u64>,
+    fence: &Fence,
+    owner: &OwnerName,
+    name: &str,
+) -> Result<RuntimeShipper> {
+    let interval = settings.sync_interval;
+    let status = Arc::new(ReplicationStatus::new(destination.describe()));
+    let replicator = Replicator::new(settings, Arc::clone(destination), status).with_epoch(epoch);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let stop = Arc::clone(&stop);
+        let fence = fence.clone();
+        let owner = owner.clone();
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || ship_runtime_loop(replicator, &stop, interval, &fence, &owner))
+            .context("starting the runtime shipper")?
+    };
+    Ok(RuntimeShipper {
+        owner: owner.clone(),
+        stop,
+        thread,
+    })
 }
 
 /// Ships one runtime every `interval` until `stop`, then ships what is

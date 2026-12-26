@@ -1,0 +1,1184 @@
+//! The side threads of a running assistant (ADR
+//! `a-littleguy-has-side-threads`).
+//!
+//! Each thread has its own small runtime file and, while a turn runs, its
+//! own [`Daemon`] in a task of this process. So the main chat and each
+//! thread run at the same time, and an idle thread is only rows on disk. A
+//! request opens the daemon of its thread, and the daemon closes when no
+//! request holds it. A read of a thread opens no daemon.
+//!
+//! The daemons share what the assistant is: the config, the models, the
+//! tools, the memory and the sandboxes. Each one keeps its own marks: the
+//! wait for a decision, outside text, who watches the run, and the usage.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use autumn_harvest_agent::{AGENT_WORKFLOW_NAME, AgentId, AgentModel, WorkspaceMount, sqlite};
+use littleguy_core::subthread::{Event, Phase};
+use littleguy_core::{Config, SubthreadId};
+use littleguy_stores::SqliteStores;
+use littleguy_stores::runtime_reads::RuntimeReads;
+use littleguy_stores::runtime_state::StateReader;
+use littleguy_stores::subthreads::{Moved, Opener, Subthread};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::reads::View;
+use super::{Daemon, Extras, Handle, Job, Sent, busy, live};
+use crate::protocol::{
+    ApprovalEntry, AskingSubthread, Request, Response, SubthreadEntry, SubthreadOpener,
+    SubthreadPhase,
+};
+use crate::subthreads::lookup::MainChat;
+use crate::subthreads::{Files, Seat, name_from, system_tail};
+
+/// The folder of the threads, beside the database of the main chat.
+const FOLDER: &str = "threads";
+
+/// The runtime file of a thread, in its folder.
+const FILE: &str = "lg.db";
+
+/// The longest that a turn holds its daemon for a wake of its run, such as
+/// the backoff of a model retry. A later wake waits on disk.
+const HOLD_FOR_WAKE: Duration = Duration::from_mins(15);
+
+/// What the daemon of a thread opens from: the parts of the main daemon as
+/// they are now. The main daemon gives a new one after each job, so a
+/// reload reaches the next turn of each thread.
+pub(super) struct Seed {
+    /// The reads of the main chat.
+    pub(super) view: Arc<View>,
+    /// The durable tenant database, which holds the stores.
+    pub(super) tenant: Option<PathBuf>,
+    /// The model of the assistant.
+    pub(super) model: Arc<dyn AgentModel>,
+    /// The parts that `lg serve` started once, for one thread daemon.
+    pub(super) extras: Box<dyn Fn() -> Extras + Send + Sync>,
+    /// The parts of a seat that the main daemon owns.
+    #[cfg(any(
+        feature = "projects",
+        feature = "jobs",
+        feature = "followups",
+        feature = "mutants"
+    ))]
+    pub(super) seat: SeatParts,
+    /// The folders that a config with none gets.
+    pub(super) folders: Folders,
+    /// The durable copies of the runtime files of the threads.
+    pub(super) files: Option<Arc<dyn Files>>,
+}
+
+/// The parts of a [`Seat`] that the main daemon owns.
+#[cfg(any(
+    feature = "projects",
+    feature = "jobs",
+    feature = "followups",
+    feature = "mutants"
+))]
+pub(super) struct SeatParts {
+    #[cfg(feature = "projects")]
+    pub(super) holds: Arc<crate::subthreads::holds::Holds>,
+    #[cfg(feature = "jobs")]
+    pub(super) jobs: Option<Arc<crate::jobs::Jobs>>,
+    #[cfg(feature = "followups")]
+    pub(super) wake_links: crate::plans::WakeLinks,
+    #[cfg(feature = "mutants")]
+    pub(super) mutants: crate::mutants::Bell,
+}
+
+/// The folders of the main daemon.
+pub(super) struct Folders {
+    pub(super) home: Option<PathBuf>,
+    pub(super) config: Option<PathBuf>,
+    #[cfg(feature = "projects")]
+    pub(super) projects: Option<PathBuf>,
+    #[cfg(feature = "scripts")]
+    pub(super) scripts: Option<PathBuf>,
+    #[cfg(feature = "skills")]
+    pub(super) skills: Option<PathBuf>,
+}
+
+/// The config of a side thread: the config of the main chat without the
+/// parts that act on their own or take messages. Those stay with the main
+/// chat. A decision of a thread comes from the owner on the pages or the
+/// command line, so no chat service asks for it.
+fn config_for(main: &Config, id: SubthreadId) -> Config {
+    let mut config = main.clone();
+    config.brief = None;
+    config.heartbeat = None;
+    config.council = None;
+    config.hooks = None;
+    config.chat_relay = None;
+    config.durability = None;
+    config.approvals.approver = None;
+    config.system.push_str(&system_tail(id));
+    config
+}
+
+impl Seed {
+    /// The memory store of the main chat. With `make`, a daemon that keeps
+    /// no store opens one. Without it, a daemon with no store gives `None`.
+    fn stores(&self, make: bool) -> Result<Option<Arc<SqliteStores>>> {
+        if let Some(stores) = &self.view.stores {
+            return Ok(Some(Arc::clone(stores)));
+        }
+        let kept = self.tenant.is_some() || crate::memory::path_for(&self.view.db).exists();
+        (make || kept)
+            .then(|| crate::memory::open(&self.view.db, self.tenant.as_deref()))
+            .transpose()
+    }
+
+    /// The runtime file of `thread`.
+    fn file_of(&self, thread: &Subthread) -> PathBuf {
+        self.view
+            .db
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(FOLDER)
+            .join(thread.folder())
+            .join(FILE)
+    }
+
+    /// The daemon of `thread` on its file `db`.
+    fn open(&self, thread: &Subthread, db: &Path, stores: &SqliteStores) -> Result<Daemon> {
+        let config = config_for(&self.view.config, thread.id);
+        let seat = Seat {
+            id: thread.id,
+            #[cfg(feature = "refine")]
+            home_db: self.view.db.clone(),
+            stores: Arc::new(stores.for_subthread(thread.id)),
+            main: MainChat {
+                runtime: Arc::clone(&self.view.runtime),
+                state: Arc::clone(&self.view.state_reader),
+                assistant: self.view.assistant.clone(),
+            },
+            #[cfg(feature = "projects")]
+            holds: Arc::clone(&self.seat.holds),
+            #[cfg(feature = "jobs")]
+            jobs: self.seat.jobs.clone(),
+            #[cfg(feature = "followups")]
+            wake_links: self.seat.wake_links.clone(),
+            #[cfg(feature = "mutants")]
+            mutants: self.seat.mutants.clone(),
+        };
+        let extras = Extras {
+            // A file that ships opens with its checkpoint off.
+            runtime: self.files.is_some().then(|| db.to_path_buf()),
+            seat: Some(seat),
+            ..(self.extras)()
+        };
+        let daemon = Daemon::open_with(
+            db,
+            &config,
+            Arc::clone(&self.model),
+            self.view.owner_uid,
+            false,
+            extras,
+        )?
+        .finishing_ops()
+        .with_home(self.folders.home.clone());
+        Ok(self.with_folders(daemon))
+    }
+
+    /// `daemon` with the folders of the main daemon.
+    fn with_folders(&self, mut daemon: Daemon) -> Daemon {
+        if let Some(dir) = &self.folders.config {
+            daemon = daemon.with_config_dir(dir.clone());
+        }
+        #[cfg(feature = "projects")]
+        if let Some(dir) = &self.folders.projects {
+            daemon = daemon.with_projects_base(dir.clone());
+        }
+        #[cfg(feature = "scripts")]
+        if let Some(dir) = &self.folders.scripts {
+            daemon = daemon.with_scripts_dir(dir.clone());
+        }
+        #[cfg(feature = "skills")]
+        if let Some(dir) = &self.folders.skills {
+            daemon = daemon.with_skills_dir(dir.clone());
+        }
+        daemon
+    }
+
+    /// The reads of `thread` on its file `db`, with no daemon.
+    fn view_of(&self, thread: &Subthread, db: PathBuf, stores: &SqliteStores) -> View {
+        let stores = Arc::new(stores.for_subthread(thread.id));
+        View {
+            next_wake_ms: None,
+            next_answer_ms: None,
+            approvals: Some(Arc::clone(&stores)),
+            stores: Some(stores),
+            runtime: Arc::new(RuntimeReads::new(&db)),
+            state_reader: Arc::new(StateReader::default()),
+            db,
+            ..(*self.view).clone()
+        }
+    }
+}
+
+/// A running daemon of a thread.
+struct Running {
+    /// The queue of its loop. The loop ends when the last sender goes, so
+    /// this one is weak.
+    jobs: mpsc::WeakSender<Sent>,
+    live: Arc<live::Live>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// The one place where a thread runs. The lock makes two requests share
+/// one daemon, because a runtime file takes one writer.
+type Slot = Arc<tokio::sync::Mutex<Option<Running>>>;
+
+/// The side threads of one assistant.
+pub struct Threads {
+    seed: RwLock<Option<Arc<Seed>>>,
+    slots: Mutex<BTreeMap<SubthreadId, Slot>>,
+    /// When a thread that waits needs a drive: the deadline of its
+    /// approval. A restart reads it again from the file.
+    wakes: Mutex<BTreeMap<SubthreadId, i64>>,
+    /// The threads whose file is level with the durable store.
+    settled: tokio::sync::Mutex<std::collections::BTreeSet<SubthreadId>>,
+    /// Whether the host stops.
+    closing: watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for Threads {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Threads").finish_non_exhaustive()
+    }
+}
+
+impl Default for Threads {
+    fn default() -> Self {
+        Self {
+            seed: RwLock::default(),
+            slots: Mutex::default(),
+            wakes: Mutex::default(),
+            settled: tokio::sync::Mutex::default(),
+            closing: watch::Sender::new(false),
+        }
+    }
+}
+
+/// The time now, in epoch milliseconds.
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// `thread` as the protocol shows it.
+fn entry_of(thread: &Subthread) -> SubthreadEntry {
+    SubthreadEntry {
+        id: thread.id,
+        title: thread.title.clone(),
+        phase: match thread.phase {
+            Phase::Idle => SubthreadPhase::Idle,
+            Phase::Working => SubthreadPhase::Working,
+            Phase::Waiting => SubthreadPhase::Waiting,
+            Phase::Archived => SubthreadPhase::Archived,
+        },
+        opener: match thread.opener {
+            Opener::Owner => SubthreadOpener::Owner,
+            Opener::Assistant => SubthreadOpener::Assistant,
+        },
+        created_ms: thread.created_ms,
+        active_ms: thread.active_ms,
+    }
+}
+
+/// An error answer.
+fn refused(message: impl Into<String>) -> Response {
+    Response::Error {
+        message: message.into(),
+    }
+}
+
+/// The answer for a thread that the store does not know.
+fn unknown(id: SubthreadId) -> Response {
+    refused(format!("no side thread {id}. lg threads lists them"))
+}
+
+/// The answer for a move that the phase of `thread` does not allow.
+fn why_not(thread: &Subthread) -> Response {
+    let name = entry_of(thread).name();
+    refused(match thread.phase {
+        Phase::Archived => {
+            format!(
+                "{name} is archived. Restore it first: lg threads restore {}",
+                thread.id.get()
+            )
+        }
+        Phase::Working => format!("{name} works now. Try again when its turn ends"),
+        Phase::Waiting => {
+            format!("{name} waits for your decision. Approve or deny its request first")
+        }
+        Phase::Idle => format!("{name} is not archived"),
+    })
+}
+
+/// The text of a message in `request`, for the name of an untitled thread.
+/// `None` when the request sends none.
+fn message_in(request: &Request) -> Option<&str> {
+    match request {
+        Request::Chat { text, .. }
+        | Request::ChatStream { text, .. }
+        | Request::EditorChat { text, .. } => Some(text),
+        _ => None,
+    }
+}
+
+/// Whether a thread takes `request`: a chat, a decision of its own call, or
+/// a read of its conversation and its files. The rest is the main chat's.
+const fn takes(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Chat { .. }
+            | Request::ChatStream { .. }
+            | Request::EditorChat { .. }
+            | Request::EditorDecide { .. }
+            | Request::EditorAnswer { .. }
+            | Request::EditorStop { .. }
+            | Request::Approve { .. }
+            | Request::Deny { .. }
+            | Request::Undo { .. }
+            | Request::Reconcile { .. }
+            | Request::History
+            | Request::Thread
+            | Request::Approvals
+            | Request::Workspace
+            | Request::WorkspaceFile { .. }
+    )
+}
+
+/// Whether only a daemon that hosts the threads answers `request`.
+const fn needs_threads(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Subthreads
+            | Request::SubthreadOpen { .. }
+            | Request::SubthreadRename { .. }
+            | Request::SubthreadArchive { .. }
+            | Request::SubthreadRestore { .. }
+            | Request::InSubthread { .. }
+    )
+}
+
+/// Whether `request` runs a turn of the thread.
+const fn runs(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Chat { .. }
+            | Request::ChatStream { .. }
+            | Request::EditorChat { .. }
+            | Request::EditorDecide { .. }
+            | Request::Approve { .. }
+            | Request::Deny { .. }
+    )
+}
+
+/// Whether `request` streams or answers beside the loop of its thread, so
+/// the caller needs a handle on that loop.
+pub const fn streams(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::ChatStream { .. }
+            | Request::EditorChat { .. }
+            | Request::EditorDecide { .. }
+            | Request::EditorAnswer { .. }
+            | Request::EditorStop { .. }
+    )
+}
+
+/// Whether `request`, which a thread can answer, may have run a turn. Such
+/// a turn can book a wake of the main chat.
+pub(super) const fn may_run(request: &Request) -> bool {
+    match request {
+        Request::InSubthread { request, .. } => runs(request),
+        Request::Approve { .. } | Request::Deny { .. } => true,
+        _ => false,
+    }
+}
+
+/// How long the status after a turn of a thread waits for the main chat.
+/// The main chat can run a long turn, and the thread must not wait for it.
+const STATUS_WAIT: Duration = Duration::from_secs(2);
+
+/// The approval that `request` of the main chat decides, if it does.
+const fn decided(request: &Request) -> Option<i64> {
+    match request {
+        Request::Approve { id }
+        | Request::Deny { id, .. }
+        | Request::Undo { id: Some(id), .. }
+        | Request::Reconcile { id, .. } => Some(*id),
+        _ => None,
+    }
+}
+
+impl Threads {
+    /// Keeps `seed` for the next turn of each thread.
+    pub(super) fn refresh(&self, seed: Seed) {
+        *self.seed.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(seed));
+    }
+
+    /// The newest seed.
+    fn seed(&self) -> Result<Arc<Seed>> {
+        self.seed
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .context("the side threads did not start")
+    }
+
+    /// The first deadline of a thread that waits.
+    pub(super) fn next_wake_ms(&self) -> Option<i64> {
+        self.wakes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .copied()
+            .min()
+    }
+
+    /// Goes on with each turn that a stop of the host cut, and learns the
+    /// deadline of each thread that waits.
+    pub(super) fn resume(self: &Arc<Self>) {
+        let cut = self.seed().and_then(|seed| {
+            let Some(stores) = seed.stores(false)? else {
+                return Ok(Vec::new());
+            };
+            Ok(stores.subthreads()?)
+        });
+        match cut {
+            Ok(threads) => {
+                for thread in threads {
+                    if matches!(thread.phase, Phase::Working | Phase::Waiting) {
+                        self.poke(thread.id);
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "the side threads were not read");
+            }
+        }
+    }
+
+    /// Drives each thread whose deadline passed at `now_ms`.
+    pub(super) fn wake_due(self: &Arc<Self>, now_ms: i64) {
+        let due: Vec<SubthreadId> = {
+            let mut wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
+            let due = wakes
+                .iter()
+                .filter(|(_, at)| **at <= now_ms)
+                .map(|(id, _)| *id)
+                .collect();
+            wakes.retain(|_, at| *at > now_ms);
+            due
+        };
+        for id in due {
+            self.poke(id);
+        }
+    }
+
+    /// Opens the daemon of `id` once, beside the caller. It drives its run
+    /// to rest at the open.
+    fn poke(self: &Arc<Self>, id: SubthreadId) {
+        let threads = Arc::clone(self);
+        crate::sprite_task::spawn(async move {
+            if let Err(error) = threads.enter(id).await {
+                tracing::warn!(%id, error = %format!("{error:#}"), "a side thread did not go on");
+            }
+        });
+    }
+
+    /// Ends each thread after its job, for the stop of the host. No thread
+    /// starts after this.
+    pub(super) async fn close(&self) {
+        self.closing.send_replace(true);
+        let slots: Vec<Slot> = {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.values().cloned().collect()
+        };
+        for slot in slots {
+            let running = slot.lock().await.take();
+            if let Some(running) = running
+                && let Err(error) = running.task.await
+            {
+                tracing::warn!(%error, "a side thread did not end well");
+            }
+        }
+    }
+
+    /// A handle on the running daemon of `id`, which opens when it does
+    /// not run. The daemon runs while the handle lives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the host stops, the thread is not known or its
+    /// file does not open.
+    async fn enter(self: &Arc<Self>, id: SubthreadId) -> Result<Handle> {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(slots.entry(id).or_default())
+        };
+        let mut running = slot.lock().await;
+        // The stop takes each slot after it sets the flag, so a thread that
+        // starts here before the flag is one that the stop waits for.
+        if *self.closing.borrow() {
+            anyhow::bail!("the daemon is stopping");
+        }
+        let uid = self.seed()?.view.owner_uid;
+        if let Some(now) = running.as_ref()
+            && let Some(tx) = now.jobs.upgrade()
+        {
+            return Ok(Handle::on(tx, uid, Arc::clone(&now.live)));
+        }
+        // The last daemon still closes its file. The next one opens after.
+        if let Some(last) = running.take() {
+            let _ = last.task.await;
+        }
+        let (tx, rx) = mpsc::channel(64);
+        let (ready, opened) = oneshot::channel();
+        // Boxed, so the future of each caller stays small.
+        let task = crate::sprite_task::spawn(Box::pin(Arc::clone(self).run(id, rx, ready)));
+        let live = opened.await.context("the side thread did not open")??;
+        *running = Some(Running {
+            jobs: tx.downgrade(),
+            live: Arc::clone(&live),
+            task,
+        });
+        drop(running);
+        Ok(Handle::on(tx, uid, live))
+    }
+
+    /// The loop of the thread `id`: it opens the daemon, says so on
+    /// `ready`, and runs each job until no one holds the queue.
+    async fn run(
+        self: Arc<Self>,
+        id: SubthreadId,
+        mut jobs: mpsc::Receiver<Sent>,
+        ready: oneshot::Sender<Result<Arc<live::Live>>>,
+    ) {
+        let (mut daemon, stores, ship) = match self.open(id).await {
+            Ok(opened) => opened,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
+        let _ = ready.send(Ok(daemon.live()));
+        // A turn that a stop of the host cut goes on, and a deadline that
+        // passed ends its wait.
+        self.settle(&mut daemon, &stores, id).await;
+        let mut closing = self.closing.subscribe();
+        loop {
+            let sent = tokio::select! {
+                sent = jobs.recv() => sent,
+                _ = closing.wait_for(|closing| *closing) => None,
+            };
+            let Some(Sent { job, from }) = sent else {
+                break;
+            };
+            let span = crate::telemetry::job_span(&from, job.kind());
+            let turn = Box::pin(self.job(&mut daemon, &stores, id, job));
+            tracing::Instrument::instrument(turn, span).await;
+        }
+        self.keep_wake(&daemon, id);
+        // The file closes before the last ship, and both block.
+        let closed = tokio::task::spawn_blocking(move || {
+            drop(daemon);
+            drop(ship);
+        });
+        if let Err(error) = closed.await {
+            tracing::warn!(%id, %error, "a side thread did not close well");
+        }
+    }
+
+    /// Keeps the deadline of the thread `id` while it waits for a
+    /// decision, so the tick of the host drives it then.
+    fn keep_wake(&self, daemon: &Daemon, id: SubthreadId) {
+        let at = daemon.waiting.and_then(|_| daemon.next_wake_ms());
+        let mut wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
+        match at {
+            Some(at) => wakes.insert(id, at),
+            None => wakes.remove(&id),
+        };
+    }
+
+    /// Opens the daemon of the thread `id`. The third part ships its file
+    /// until it drops.
+    async fn open(
+        &self,
+        id: SubthreadId,
+    ) -> Result<(Daemon, Arc<SqliteStores>, Option<Box<dyn Send>>)> {
+        let seed = self.seed()?;
+        let stores = seed.stores(true)?.context("the memory store is off")?;
+        let thread = stores
+            .subthread(id)?
+            .with_context(|| format!("no side thread {id}"))?;
+        let db = self.level(&seed, &thread).await?;
+        let mut daemon = seed.open(&thread, &db, &stores)?;
+        let ship = match seed.files.clone() {
+            Some(files) => {
+                let folder = thread.folder();
+                let file = db.clone();
+                Some(tokio::task::spawn_blocking(move || files.ship(&folder, &file)).await??)
+            }
+            None => None,
+        };
+        daemon.start_beside(&seed.view).await?;
+        Ok((daemon, stores, ship))
+    }
+
+    /// The runtime file of `thread`, level with the durable store. The
+    /// first use in a process brings back a file that the host lost.
+    async fn level(&self, seed: &Seed, thread: &Subthread) -> Result<PathBuf> {
+        let db = seed.file_of(thread);
+        let Some(files) = seed.files.clone() else {
+            return Ok(db);
+        };
+        let mut settled = self.settled.lock().await;
+        if !settled.contains(&thread.id) {
+            if let Some(parent) = db.parent() {
+                crate::paths::private_folder(parent)?;
+            }
+            let folder = thread.folder();
+            let file = db.clone();
+            tokio::task::spawn_blocking(move || files.settle(&folder, &file)).await??;
+            settled.insert(thread.id);
+        }
+        drop(settled);
+        Ok(db)
+    }
+
+    /// Runs one job of the thread `id`, with its phase before and after.
+    async fn job(&self, daemon: &mut Daemon, stores: &SqliteStores, id: SubthreadId, job: Job) {
+        let Job::Socket {
+            uid,
+            request,
+            reply,
+        } = job
+        else {
+            // A handle of a thread sends requests only.
+            tracing::warn!(%id, "a side thread dropped a job that it does not take");
+            return;
+        };
+        let answer = if runs(&request) {
+            match stores.move_subthread(id, Event::Start, now_ms()) {
+                Ok(Moved::Done(_)) => {
+                    if let Some(name) = message_in(&request).and_then(name_from)
+                        && let Err(error) = stores.name_subthread(id, &name, true)
+                    {
+                        tracing::warn!(%id, %error, "a side thread got no name");
+                    }
+                    if let Err(error) = daemon.know_marks().await {
+                        tracing::error!(error = %format!("{error:#}"), "the marks were not read");
+                    }
+                    let answer = daemon.handle_request(uid, request).await;
+                    self.settle(daemon, stores, id).await;
+                    answer
+                }
+                Ok(Moved::Refused(thread)) => why_not(&thread),
+                Ok(Moved::Unknown) => unknown(id),
+                Err(error) => refused(error.to_string()),
+            }
+        } else {
+            daemon.handle_request(uid, request).await
+        };
+        // A client that hung up gets no answer. The turn still ran.
+        let _ = reply.send(answer);
+    }
+
+    /// Drives the thread `id` to rest, lets go of its projects, and sets
+    /// the phase that it rests in.
+    async fn settle(&self, daemon: &mut Daemon, stores: &SqliteStores, id: SubthreadId) {
+        if let Err(error) = Box::pin(daemon.rest()).await {
+            tracing::warn!(%id, error = %format!("{error:#}"), "a side thread did not come to rest");
+        }
+        daemon.publish();
+        let event = if daemon.waiting.is_some() {
+            Event::Ask
+        } else {
+            Event::End
+        };
+        // At an open, the phase can be the one of the last stop.
+        let moved = stores.subthread(id).and_then(|thread| {
+            let working = thread.is_some_and(|thread| thread.phase == Phase::Working);
+            if event == Event::End && !working {
+                stores.move_subthread(id, Event::Start, now_ms())?;
+            }
+            stores.move_subthread(id, event, now_ms())
+        });
+        if let Err(error) = moved {
+            tracing::warn!(%id, %error, "the phase of a side thread did not change");
+        }
+    }
+
+    /// The answer to `request` when it is one of the threads, or one that
+    /// the main chat and the threads answer together. `main` is the reads
+    /// of the main chat. `None` leaves it to the main chat.
+    pub(super) async fn answer(
+        self: &Arc<Self>,
+        main: &View,
+        request: &Request,
+    ) -> Option<Response> {
+        let answer = match request {
+            Request::Subthreads => self.listing(),
+            Request::SubthreadOpen { key, title } => self.open_new(key, title.as_deref()),
+            Request::SubthreadRename { thread, title } => self.rename(*thread, title),
+            Request::SubthreadArchive { thread } => self.shift(*thread, Event::Archive),
+            Request::SubthreadRestore { thread } => self.shift(*thread, Event::Restore),
+            Request::InSubthread { thread, request } => self.ask(*thread, request).await,
+            Request::Approvals => return self.approvals(main).await,
+            #[cfg(feature = "self-debug")]
+            Request::Spend { since_ms } => return self.spend(main, *since_ms).await,
+            _ => {
+                let approval = decided(request)?;
+                let asked = self.asked_by(approval);
+                match asked {
+                    Ok(None) => return None,
+                    Ok(Some(id)) => self.ask(id, request).await,
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        Some(answer.unwrap_or_else(|error| {
+            tracing::error!(error = %format!("{error:#}"), "a side thread request failed");
+            refused(format!("{error:#}"))
+        }))
+    }
+
+    /// The thread that asked for the approval `id`. `None` for the main
+    /// chat.
+    fn asked_by(&self, id: i64) -> Result<Option<SubthreadId>> {
+        let Some(stores) = self.seed()?.stores(false)? else {
+            return Ok(None);
+        };
+        Ok(stores.subthread_of_approval(id)?)
+    }
+
+    /// The list of the threads.
+    fn listing(&self) -> Result<Response> {
+        let threads = match self.seed()?.stores(false)? {
+            Some(stores) => stores.subthreads()?,
+            None => Vec::new(),
+        };
+        Ok(Response::Subthreads {
+            entries: threads.iter().map(entry_of).collect(),
+        })
+    }
+
+    /// Opens a thread of the owner.
+    fn open_new(&self, key: &str, title: Option<&str>) -> Result<Response> {
+        let stores = self
+            .seed()?
+            .stores(true)?
+            .context("the memory store is off")?;
+        let title = title.and_then(name_from);
+        let thread = stores.open_subthread(key, title.as_deref(), Opener::Owner, now_ms())?;
+        Ok(Response::Subthread {
+            entry: entry_of(&thread),
+        })
+    }
+
+    /// Gives the thread `id` another name.
+    fn rename(&self, id: SubthreadId, title: &str) -> Result<Response> {
+        let Some(title) = name_from(title) else {
+            return Ok(refused("a side thread needs a name"));
+        };
+        let Some(stores) = self.seed()?.stores(false)? else {
+            return Ok(unknown(id));
+        };
+        stores.name_subthread(id, &title, false)?;
+        Ok(stores.subthread(id)?.map_or_else(
+            || unknown(id),
+            |thread| Response::Subthread {
+                entry: entry_of(&thread),
+            },
+        ))
+    }
+
+    /// Archives or restores the thread `id`.
+    fn shift(&self, id: SubthreadId, event: Event) -> Result<Response> {
+        let Some(stores) = self.seed()?.stores(false)? else {
+            return Ok(unknown(id));
+        };
+        Ok(match stores.move_subthread(id, event, now_ms())? {
+            Moved::Done(thread) => Response::Subthread {
+                entry: entry_of(&thread),
+            },
+            Moved::Refused(thread) => why_not(&thread),
+            Moved::Unknown => unknown(id),
+        })
+    }
+
+    /// The answer of the thread `id` to `request`: a read from its file,
+    /// any other request through its loop.
+    async fn ask(self: &Arc<Self>, id: SubthreadId, request: &Request) -> Result<Response> {
+        if !takes(request) {
+            return Ok(refused(
+                "a side thread takes only messages and decisions. Ask the main chat for this",
+            ));
+        }
+        if let Some(answer) = self.read(id, request).await? {
+            return Ok(answer);
+        }
+        let handle = self.enter(id).await?;
+        handle.ask_loop(request.clone()).await
+    }
+
+    /// The answer to a read of the thread `id`, from its file. `None` for
+    /// another request, and when only the loop can read the state.
+    async fn read(&self, id: SubthreadId, request: &Request) -> Result<Option<Response>> {
+        let seed = self.seed()?;
+        let found = match seed.stores(false)? {
+            Some(stores) => stores.subthread(id)?.map(|thread| (thread, stores)),
+            None => None,
+        };
+        let Some((thread, stores)) = found else {
+            return Ok(Some(unknown(id)));
+        };
+        if !matches!(
+            request,
+            Request::History
+                | Request::Thread
+                | Request::Approvals
+                | Request::Workspace
+                | Request::WorkspaceFile { .. }
+        ) {
+            return Ok(None);
+        }
+        let db = self.level(&seed, &thread).await?;
+        let view = seed.view_of(&thread, db, &stores);
+        // The kept news in the store is that of the main chat.
+        if matches!(request, Request::Thread) {
+            return view
+                .state()
+                .map(|state| Ok(super::thread_of(state?.as_ref(), &[])))
+                .transpose();
+        }
+        view.answer(request).await.transpose()
+    }
+
+    /// The approvals of the main chat and of each thread, oldest first.
+    /// `None` when no thread waits.
+    async fn approvals(&self, main: &View) -> Option<Response> {
+        let waiting = self
+            .waiting()
+            .inspect_err(|error| {
+                tracing::warn!(error = %format!("{error:#}"), "the side threads were not read");
+            })
+            .unwrap_or_default();
+        if waiting.is_empty() {
+            return None;
+        }
+        let mut all: Vec<ApprovalEntry> = match main.answer(&Request::Approvals).await? {
+            Ok(Response::Approvals { entries }) => entries,
+            // A main chat that never asks still shows what a thread asks.
+            Ok(Response::Off { .. }) => Vec::new(),
+            Ok(other) => return Some(other),
+            Err(error) => return Some(refused(format!("{error:#}"))),
+        };
+        for thread in waiting {
+            let asking = AskingSubthread {
+                id: thread.id,
+                name: entry_of(&thread).name(),
+            };
+            match self.read(thread.id, &Request::Approvals).await {
+                Ok(Some(Response::Approvals { entries })) => {
+                    all.extend(entries.into_iter().map(|entry| ApprovalEntry {
+                        subthread: Some(asking.clone()),
+                        ..entry
+                    }));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(id = %thread.id, error = %format!("{error:#}"),
+                        "the approvals of a side thread were not read");
+                }
+            }
+        }
+        all.sort_by_key(|entry| entry.id);
+        Some(Response::Approvals { entries: all })
+    }
+
+    /// The threads that wait for the owner.
+    fn waiting(&self) -> Result<Vec<Subthread>> {
+        let Some(stores) = self.seed()?.stores(false)? else {
+            return Ok(Vec::new());
+        };
+        let mut threads = stores.subthreads()?;
+        threads.retain(|thread| thread.phase == Phase::Waiting);
+        Ok(threads)
+    }
+
+    /// What the main chat and the threads spent since `since_ms`. A row of
+    /// the threads says so after its model. `None` when no thread ran
+    /// since.
+    #[cfg(feature = "self-debug")]
+    async fn spend(&self, main: &View, since_ms: i64) -> Option<Response> {
+        let rows = self
+            .thread_spend(since_ms)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(error = %format!("{error:#}"), "the spend of the side threads was not read");
+            })
+            .unwrap_or_default();
+        if rows.is_empty() {
+            return None;
+        }
+        match main.answer(&Request::Spend { since_ms }).await? {
+            Ok(Response::Spend {
+                since_ms,
+                mut models,
+                partial,
+            }) => {
+                models.extend(rows);
+                Some(Response::Spend {
+                    since_ms,
+                    models,
+                    partial,
+                })
+            }
+            Ok(other) => Some(other),
+            Err(error) => Some(refused(format!("{error:#}"))),
+        }
+    }
+
+    /// One row a model of what the threads spent since `since_ms`.
+    #[cfg(feature = "self-debug")]
+    async fn thread_spend(&self, since_ms: i64) -> Result<Vec<crate::protocol::ModelSpend>> {
+        let seed = self.seed()?;
+        let Some(stores) = seed.stores(false)? else {
+            return Ok(Vec::new());
+        };
+        let files: Vec<PathBuf> = stores
+            .subthreads()?
+            .iter()
+            .filter(|thread| thread.active_ms >= since_ms)
+            .map(|thread| seed.file_of(thread))
+            .filter(|file| file.exists())
+            .collect();
+        let rows = tokio::task::spawn_blocking(move || {
+            let mut rows = Vec::new();
+            for file in files {
+                let log =
+                    littleguy_stores::runlog::RunLog::over(Arc::new(RuntimeReads::new(&file)));
+                rows.extend(log.usage(since_ms)?);
+            }
+            Ok::<_, autumn_harvest_agent::AgentError>(rows)
+        })
+        .await??;
+        let count = |n: i64| u64::try_from(n).unwrap_or(0);
+        let mut models: BTreeMap<String, crate::protocol::ModelSpend> = BTreeMap::new();
+        for row in rows {
+            let model = format!("{} (threads)", row.model);
+            let sum = models
+                .entry(model.clone())
+                .or_insert(crate::protocol::ModelSpend {
+                    model,
+                    calls: 0,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cost_usd_micros: 0,
+                    unpriced_calls: 0,
+                });
+            sum.calls += count(row.calls);
+            sum.input_tokens += count(row.input_tokens);
+            sum.output_tokens += count(row.output_tokens);
+            sum.cost_usd_micros += count(row.cost_usd_micros);
+            sum.unpriced_calls += count(row.unpriced);
+        }
+        Ok(models.into_values().collect())
+    }
+}
+
+impl Handle {
+    /// A handle on the loop behind `jobs`, with no reads beside it.
+    const fn on(jobs: mpsc::Sender<Sent>, uid: u32, live: Arc<live::Live>) -> Self {
+        Self {
+            tx: jobs,
+            uid,
+            live: Some(live),
+            reads: None,
+        }
+    }
+
+    /// A handle on the side thread `id`, for a chat that streams. The
+    /// daemon of the thread runs while the handle lives.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this daemon hosts no threads, or the thread
+    /// does not open.
+    pub async fn thread(&self, id: SubthreadId) -> Result<Self> {
+        self.threads_ready(&Request::Subthreads).await;
+        let reads = self.reads.as_ref().context("this daemon has no reads")?;
+        reads.enter_thread(id).await
+    }
+
+    /// Waits for the loop to host the side threads, when `request` is for
+    /// one. The web server can take a request just before the loop starts.
+    pub(super) async fn threads_ready(&self, request: &Request) {
+        let hosted = |reads: &Arc<super::Reads>| reads.threads().is_some();
+        if needs_threads(request) && !self.reads.as_ref().is_none_or(hosted) {
+            // The loop answers its first job after it hosts them.
+            let _ = self.status().await;
+        }
+    }
+
+    /// The status of the main chat after a turn of a side thread. A tick
+    /// arms a wake that the turn booked. When the main chat is busy, the
+    /// last status that it gave answers.
+    pub async fn status_beside(&self) -> super::HookStatus {
+        if let Ok(Ok(ticked)) = tokio::time::timeout(STATUS_WAIT, self.tick()).await {
+            return ticked.status;
+        }
+        self.reads
+            .as_ref()
+            .and_then(|reads| reads.status())
+            .unwrap_or_default()
+    }
+}
+
+impl super::Reads {
+    /// A handle on the running daemon of the side thread `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this daemon hosts no threads, or the thread
+    /// does not open.
+    pub(super) async fn enter_thread(&self, id: SubthreadId) -> Result<Handle> {
+        self.threads()
+            .context("this assistant has no side threads here")?
+            .enter(id)
+            .await
+    }
+}
+
+impl Daemon {
+    /// Hosts the side threads of this daemon, and goes on with each turn
+    /// that a stop cut.
+    pub(super) fn start_threads(&self) -> Arc<Threads> {
+        let threads = self.reads.host(Arc::default());
+        // The host reads what a thread opens from the published state.
+        self.publish();
+        threads.resume();
+        threads
+    }
+
+    /// What the daemon of a side thread opens from now.
+    pub(super) fn seed(&self) -> Seed {
+        let kit = &self.kit;
+        Seed {
+            view: Arc::new(self.view()),
+            tenant: kit.tenant.clone(),
+            model: Arc::clone(&kit.model),
+            extras: kit.extras_beside(),
+            #[cfg(any(
+                feature = "projects",
+                feature = "jobs",
+                feature = "followups",
+                feature = "mutants"
+            ))]
+            seat: SeatParts {
+                #[cfg(feature = "projects")]
+                holds: Arc::clone(&kit.holds),
+                #[cfg(feature = "jobs")]
+                jobs: kit.jobs.clone(),
+                #[cfg(feature = "followups")]
+                wake_links: kit.wake_links.clone(),
+                #[cfg(feature = "mutants")]
+                mutants: kit.mutants.bell(),
+            },
+            folders: Folders {
+                home: kit.home.clone(),
+                config: self.config_dir().map(Path::to_path_buf),
+                #[cfg(feature = "projects")]
+                projects: kit.projects_base.clone(),
+                #[cfg(feature = "scripts")]
+                scripts: kit.scripts_default.clone(),
+                #[cfg(feature = "skills")]
+                skills: self.skills_default.clone(),
+            },
+            files: kit.thread_files.clone(),
+        }
+    }
+
+    /// Drives the run of this side thread until it rests: it ended its op,
+    /// or it waits for the owner. A run in the backoff of a model retry
+    /// naps and goes on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime or the store fails.
+    async fn rest(&mut self) -> Result<()> {
+        let id = self.assistant().clone();
+        loop {
+            self.know_marks().await?;
+            let run = busy::drive(&mut self.rt, &self.kit.runtime, &id).await?;
+            if self.settle(run.as_ref(), None).await?.is_some() {
+                return Ok(());
+            }
+            self.waiting = None;
+            let now = (self.clock)().as_millisecond();
+            let Some(wake) = self.next_wake_ms() else {
+                return Ok(());
+            };
+            let hold = i64::try_from(HOLD_FOR_WAKE.as_millis()).unwrap_or(i64::MAX);
+            if wake.saturating_sub(now) > hold {
+                tracing::debug!(wake, "a side thread rests before a wake that is far off");
+                return Ok(());
+            }
+            tokio::time::sleep(super::one_shot::nap(now, Some(wake))).await;
+        }
+    }
+
+    /// Starts the run of a new side thread with a copy of the workspace of
+    /// the main chat, whose reads are `main`. A thread that has a run keeps
+    /// its own files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the workspace cannot be read or written, or
+    /// the run does not start.
+    async fn start_beside(&mut self, main: &View) -> Result<()> {
+        let id: AgentId = self.assistant().clone();
+        if !self.kit.config.tools.files || sqlite::current_run(&self.rt, &id)?.is_some() {
+            return Ok(());
+        }
+        let Some(state) = main.state() else {
+            tracing::warn!(
+                "the workspace of the main chat cannot be read, so a thread starts empty"
+            );
+            return Ok(());
+        };
+        let Some(state) = state?.filter(|state| state.workspace.is_some()) else {
+            return Ok(());
+        };
+        let labels = state.workspace_labels.clone();
+        let files = match main.workspace(Some(state)).await {
+            Ok(files) => files,
+            // A host that lost the files says so on the Files page.
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "a side thread starts with no files");
+                return Ok(());
+            }
+        };
+        let store = crate::workspace_blobs::store(
+            crate::tools::workspace_for(&self.kit.db),
+            self.kit.keys.workspace_codecs(),
+        );
+        let scope = WorkspaceMount::agent_scope(id.as_str());
+        let head = store.save(&scope, 1, &files).await?;
+        let mut state = autumn_harvest_agent::AgentState::default();
+        state.workspace = Some(head);
+        state.workspace_labels = labels;
+        state.workspace_generation = 1;
+        let input = serde_json::json!({"state": state});
+        self.rt
+            .start_workflow_with_id(AGENT_WORKFLOW_NAME, id.as_str(), input)?;
+        Ok(())
+    }
+}

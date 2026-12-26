@@ -1462,3 +1462,39 @@ async fn startup_keeps_the_opening_epoch_when_the_lease_lapses() {
     fleet.close().await;
     assert_eq!(epoch, Some(1));
 }
+
+/// The runtime of a side thread ships while it is open, and a host with an
+/// empty volume gets it back. Another thread keeps a file of its own.
+#[cfg(feature = "subthreads")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_file_of_a_side_thread_follows_its_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let (a, b) = (dir.path().join("volume-a"), dir.path().join("volume-b"));
+    let table = Arc::new(Table::default());
+
+    let fleet = open_owned(&a, &replica, "lg-a", &table).await.unwrap();
+    let files = fleet.subthread_files().unwrap();
+    for (folder, value) in [("1-10", "one"), ("2-20", "two")] {
+        let file = a.join("threads").join(folder).join("lg.db");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        files.settle(folder, &file).unwrap();
+        let open = autumn_harvest_sqlite::SqliteRuntime::open_replicated(&file).unwrap();
+        let shipping = files.ship(folder, &file).unwrap();
+        write_runtime(&file, value);
+        drop(open);
+        // The drop ships what the last tick did not see.
+        drop(shipping);
+    }
+    fleet.close().await;
+
+    let fleet = open_owned(&b, &replica, "lg-b", &table).await.unwrap();
+    let files = fleet.subthread_files().unwrap();
+    for (folder, value) in [("1-10", "one"), ("2-20", "two")] {
+        let file = b.join("threads").join(folder).join("lg.db");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        files.settle(folder, &file).unwrap();
+        assert_eq!(runtime_row(&file), value);
+    }
+    fleet.close().await;
+}

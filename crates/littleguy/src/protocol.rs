@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use littleguy_core::MessageId;
+use littleguy_core::{MessageId, SubthreadId};
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
@@ -190,6 +190,46 @@ pub enum Request {
         from: String,
         /// The text.
         text: String,
+    },
+    /// List the side threads, the newest change first (ADR
+    /// `a-littleguy-has-side-threads`). Only the owner may.
+    Subthreads,
+    /// Open a side thread: another conversation with the same assistant,
+    /// beside this one. It runs nothing until its first message. Only the
+    /// owner may.
+    SubthreadOpen {
+        /// The id of the request. A retry with the same id opens one thread.
+        key: String,
+        /// The name. A thread with no name takes it from its first message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Give a side thread another name. Only the owner may.
+    SubthreadRename {
+        /// The thread.
+        thread: SubthreadId,
+        /// The new name.
+        title: String,
+    },
+    /// Put a side thread away. It keeps its history. A thread that works
+    /// or waits for the owner refuses. Only the owner may.
+    SubthreadArchive {
+        /// The thread.
+        thread: SubthreadId,
+    },
+    /// Take an archived side thread back. Only the owner may.
+    SubthreadRestore {
+        /// The thread.
+        thread: SubthreadId,
+    },
+    /// Send `request` to a side thread. A thread takes a chat, a decision
+    /// of its own call, and a read of its conversation and its files. Only
+    /// the owner may.
+    InSubthread {
+        /// The thread.
+        thread: SubthreadId,
+        /// What the thread gets.
+        request: Box<Self>,
     },
     /// Redeem a pairing code. Only the owner may.
     Pair {
@@ -2314,11 +2354,88 @@ impl ConnectNeed {
     }
 }
 
+/// Where a side thread stands (ADR `a-littleguy-has-side-threads`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubthreadPhase {
+    /// Nothing runs. The thread takes a message.
+    Idle,
+    /// A turn runs.
+    Working,
+    /// A call waits for the owner.
+    Waiting,
+    /// The owner put the thread away.
+    Archived,
+}
+
+impl SubthreadPhase {
+    /// The words of this phase in a list.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Waiting => "waiting for you",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+/// Who opened a side thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubthreadOpener {
+    /// The owner.
+    Owner,
+    /// The main chat of the assistant.
+    Assistant,
+}
+
+/// One side thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubthreadEntry {
+    /// Its number.
+    pub id: SubthreadId,
+    /// Its name, once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Where it stands.
+    pub phase: SubthreadPhase,
+    /// Who opened it.
+    pub opener: SubthreadOpener,
+    /// When it was opened, in epoch milliseconds.
+    pub created_ms: i64,
+    /// When it last changed, in epoch milliseconds.
+    pub active_ms: i64,
+}
+
+impl SubthreadEntry {
+    /// The name that a list shows.
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.title
+            .clone()
+            .unwrap_or_else(|| format!("Thread {}", self.id))
+    }
+}
+
+/// The side thread that asks for an approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskingSubthread {
+    /// Its number.
+    pub id: SubthreadId,
+    /// The name that a list shows.
+    pub name: String,
+}
+
 /// One call that waits for an approval or for a connect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalEntry {
     /// The request number.
     pub id: i64,
+    /// The side thread that asks. The main chat has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subthread: Option<AskingSubthread>,
     /// The tool.
     pub tool: String,
     /// What the call does, as the approver sees it.
@@ -2695,6 +2812,16 @@ pub enum Response {
     Paired {
         /// The sender that may talk to the assistant now.
         sender: String,
+    },
+    /// The side threads, the newest change first.
+    Subthreads {
+        /// One entry a thread.
+        entries: Vec<SubthreadEntry>,
+    },
+    /// One side thread, after it opened or changed.
+    Subthread {
+        /// The thread.
+        entry: SubthreadEntry,
     },
     /// The allowed senders.
     Pairs {
@@ -4289,6 +4416,67 @@ mod tests {
                 partial: false,
             }
         );
+    }
+
+    #[test]
+    fn the_requests_of_the_side_threads_round_trip() {
+        for request in [
+            Request::Subthreads,
+            Request::SubthreadOpen {
+                key: String::from("k-1"),
+                title: None,
+            },
+            Request::SubthreadRename {
+                thread: SubthreadId::new(3).unwrap(),
+                title: String::from("Docs"),
+            },
+            Request::SubthreadArchive {
+                thread: SubthreadId::new(3).unwrap(),
+            },
+            Request::SubthreadRestore {
+                thread: SubthreadId::new(3).unwrap(),
+            },
+            Request::InSubthread {
+                thread: SubthreadId::new(3).unwrap(),
+                request: Box::new(Request::ChatStream {
+                    message_id: String::from("cli-1"),
+                    text: String::from("hello"),
+                }),
+            },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+    }
+
+    /// zerg reads these answers, so their wire form stays.
+    #[test]
+    fn the_answers_of_the_side_threads_round_trip() {
+        let entry = SubthreadEntry {
+            id: SubthreadId::new(3).unwrap(),
+            title: None,
+            phase: SubthreadPhase::Waiting,
+            opener: SubthreadOpener::Owner,
+            created_ms: 10,
+            active_ms: 20,
+        };
+        assert_eq!(entry.name(), "Thread #3");
+        let shape = r#"{"id":3,"phase":"waiting","opener":"owner","created_ms":10,"active_ms":20}"#;
+        for (answer, wire) in [
+            (
+                Response::Subthreads {
+                    entries: vec![entry.clone()],
+                },
+                format!(r#"{{"kind":"subthreads","entries":[{shape}]}}"#),
+            ),
+            (
+                Response::Subthread { entry },
+                format!(r#"{{"kind":"subthread","entry":{shape}}}"#),
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Response>(&wire).unwrap(), answer);
+        }
     }
 
     #[test]

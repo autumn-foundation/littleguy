@@ -37,7 +37,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest_agent::episode::{
     Appended, Cleared, Episode, EpisodeLog, EpisodeStore, PassMark,
@@ -47,6 +47,7 @@ use autumn_harvest_agent::memory::{
 };
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ErrorKind};
+use littleguy_core::SubthreadId;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
@@ -112,6 +113,8 @@ mod skill_listing;
 #[cfg(feature = "skills")]
 pub mod skill_vets;
 pub mod sql_profile;
+#[cfg(feature = "subthreads")]
+pub mod subthreads;
 #[cfg(feature = "skills")]
 pub mod task_skills;
 pub mod tick_calls;
@@ -129,7 +132,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 44;
+pub const SCHEMA_VERSION: i64 = 45;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -180,7 +183,17 @@ CREATE TABLE IF NOT EXISTS approvals (
     requester TEXT,
     verdict   TEXT,
     closed    INTEGER NOT NULL DEFAULT 0,
-    goal      TEXT
+    goal      TEXT,
+    subthread INTEGER
+);
+CREATE TABLE IF NOT EXISTS subthreads (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    key        TEXT NOT NULL UNIQUE,
+    title      TEXT,
+    opener     TEXT NOT NULL,
+    phase      TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    active_ms  INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS kept_answers (
     approval INTEGER PRIMARY KEY,
@@ -711,6 +724,7 @@ CREATE TABLE IF NOT EXISTS fact_ends (
 );
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE UNIQUE INDEX IF NOT EXISTS approvals_notice ON approvals (notice);
+CREATE INDEX IF NOT EXISTS subthreads_active ON subthreads (active_ms, id);
 CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
 CREATE INDEX IF NOT EXISTS goals_status ON goals (status, next_check_ms);
@@ -809,6 +823,7 @@ const TABLES: &[&str] = &[
     "sent_reports",
     "episode_clears",
     "approvals",
+    "subthreads",
     "ideas",
     "idea_notes",
     "goals",
@@ -866,7 +881,10 @@ enum Source {
 /// Its `Debug` output shows no entry and no episode, because both can hold
 /// personal data.
 pub struct SqliteStores {
-    source: Source,
+    source: Arc<Source>,
+    /// The side thread that uses these stores, or none for the main chat.
+    /// It only scopes the approvals ([`approvals`]).
+    seat: Option<SubthreadId>,
     /// The blocks of a new scope. [`SqliteStores::set_limits`] sizes them.
     template: Mutex<Vec<MemoryBlock>>,
     /// The last keyed settle of the kept news that changed nothing
@@ -921,7 +939,8 @@ impl SqliteStores {
         let path = path.as_ref().to_path_buf();
         prepare(&connect_shared(&path)?)?;
         Ok(Self {
-            source: Source::Shared(path),
+            source: Arc::new(Source::Shared(path)),
+            seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
             kept: Mutex::new(None),
@@ -959,7 +978,8 @@ impl SqliteStores {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         prepare(&conn)?;
         Ok(Self {
-            source: Source::Held(Mutex::new(conn)),
+            source: Arc::new(Source::Held(Mutex::new(conn))),
+            seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
             kept: Mutex::new(None),
@@ -1137,7 +1157,7 @@ impl SqliteStores {
         let profiler = sql_profile::global();
         let db = sql_profile::DbName::Stores;
         let asked = std::time::Instant::now();
-        match &self.source {
+        match &*self.source {
             Source::Held(conn) => {
                 let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
                 profiler.run(db, site, asked.elapsed(), &mut conn, f)
@@ -1173,7 +1193,7 @@ impl SqliteStores {
     /// write waits for.
     #[track_caller]
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T, Failure>) -> Result<T, AgentError> {
-        let shared = matches!(self.source, Source::Shared(_));
+        let shared = matches!(*self.source, Source::Shared(_));
         self.connected(|conn| {
             if !shared {
                 return f(conn);
@@ -1826,6 +1846,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 44 (ADR `a-memory-edit-takes-back-its-own-write`): what a
     // tracked add changed, or what an undo did, so a retry answers the same.
     ("memory_edits", "outcome", "TEXT"),
+    // Version 45 (ADR `a-littleguy-has-side-threads`): the side thread that
+    // asks. None is the main chat, so each old row is one of the main chat.
+    ("approvals", "subthread", "INTEGER"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

@@ -18,7 +18,11 @@ use std::sync::Arc;
 use autumn_harvest_agent::{AgentError, FnTool, Tool, ToolContext, ToolEffect, WorkspaceHandle};
 use serde_json::{Value, json};
 
+use change::FileChange;
+
 use crate::{offset_field, offset_schema, refuse, text_field, window};
+
+mod change;
 
 /// The most characters that one `read_file` returns.
 pub const MAX_READ_CHARS: usize = 100_000;
@@ -78,13 +82,6 @@ fn read(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
     })
 }
 
-fn write(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
-    let path = text_field(input, "path")?;
-    let text = text_field(input, "text")?;
-    workspace(ctx)?.with(|files| files.write(path, text))?;
-    Ok(json!({"path": path, "bytes": text.len()}))
-}
-
 fn list(ctx: &ToolContext) -> Result<Value, AgentError> {
     let files: Vec<Value> = workspace(ctx)?.with(|files| {
         files
@@ -94,12 +91,6 @@ fn list(ctx: &ToolContext) -> Result<Value, AgentError> {
             .collect()
     });
     Ok(json!({"files": files}))
-}
-
-fn delete(input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
-    let path = text_field(input, "path")?;
-    let deleted = workspace(ctx)?.with(|files| files.remove(path));
-    Ok(json!({"path": path, "deleted": deleted}))
 }
 
 /// The four file tools of the workspace.
@@ -119,28 +110,7 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
         .idempotent()
         .uses_workspace()
         .shared(),
-        FnTool::with_context(
-            "write_file",
-            "Write a text file in your workspace. It replaces a file at the same path. \
-             The workspace keeps it across conversations. A run with no one present, such \
-             as a heartbeat, changes the workspace only when the owner allows it. Otherwise \
-             it is refused there.",
-            path_schema(Some(("text", "The whole content of the file."))),
-            |input, ctx| async move { write(&input, &ctx) },
-        )
-        // A read-only run never saves the workspace, so a write there would
-        // answer success and vanish. As a Write, the engine refuses it. A
-        // tick that the owner lets write the workspace is not read-only, and
-        // littleguy's tick rule allows this tool there because it uses the
-        // workspace.
-        // A call changes only the workspace of its run, and the engine
-        // saves that workspace after the call ends. A call that a restart
-        // starts again starts from the last saved workspace, so it lands
-        // once (issue #474).
-        .effect(ToolEffect::Write)
-        .idempotent()
-        .uses_workspace()
-        .shared(),
+        Arc::new(FileChange::Write),
         FnTool::with_context(
             "list_files",
             "List the files of your workspace, with their sizes. The files on the disk of the \
@@ -152,21 +122,6 @@ pub fn file_tools() -> Vec<Arc<dyn Tool>> {
         .idempotent()
         .uses_workspace()
         .shared(),
-        FnTool::with_context(
-            "delete_file",
-            "Delete a file of your workspace. A run with no one present, such as a \
-             heartbeat, changes the workspace only when the owner allows it. Otherwise it \
-             is refused there.",
-            path_schema(None),
-            |input, ctx| async move { delete(&input, &ctx) },
-        )
-        // A call changes only the workspace of its run, and the engine
-        // saves that workspace after the call ends. A call that a restart
-        // starts again starts from the last saved workspace, so it lands
-        // once (issue #474).
-        .effect(ToolEffect::Write)
-        .idempotent()
-        .uses_workspace()
-        .shared(),
+        Arc::new(FileChange::Delete),
     ]
 }

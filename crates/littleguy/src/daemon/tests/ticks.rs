@@ -576,6 +576,44 @@ async fn a_tick_under_enforce_writes_and_reads_notes_without_an_ask() {
     assert!(model.answered("coffee"), "the read got the note");
 }
 
+/// A tick under `enforce` that the owner lets write the workspace writes
+/// its files with no ask, as it does under `off`. Without that permission
+/// the write is still refused (ADR `a-file-write-takes-back-itself`).
+#[cfg(feature = "reversibility")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tick_under_enforce_writes_files_only_with_the_permission() {
+    for (writes, kept) in [(TickWrites::Workspace, true), (TickWrites::None, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = Outside::default();
+        let mut config = tick_config(writes, "tidy the files");
+        config.tools.catalog = Some(false);
+        config.reversibility = Some(littleguy_core::ReversibilityConfig {
+            mode: littleguy_core::ReversibilityMode::Enforce,
+        });
+        let write = |id: &str, path: &str| {
+            let input = serde_json::json!({"path": path, "text": "tidy"});
+            undo::call(id, "write_file", input)
+        };
+        let model = undo::Scripted::new([
+            // The op of `noon_on`.
+            undo::done(),
+            write("f1", "one.md"),
+            write("f2", "two.md"),
+            undo::done(),
+        ]);
+        let model = Arc::clone(&model) as Arc<dyn AgentModel>;
+        let (mut daemon, clock) = noon_on(dir.path(), &config, &outside, model).await;
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        // An open idea gives the heartbeat work.
+        stores.add_idea("k", "Docs", "Links rot.", 1).unwrap();
+        run_the_tick(&mut daemon, &clock).await;
+        assert_eq!(stores.open_approvals().unwrap(), Vec::new(), "no new wait");
+        let found = files(&mut daemon).await;
+        assert_eq!(found.contains(&String::from("one.md")), kept, "{found:?}");
+        assert_eq!(found.contains(&String::from("two.md")), kept, "{found:?}");
+    }
+}
+
 /// A model that never ends the op of a person: each turn says some text and
 /// calls a tool. The first turn moves the clock past the next heartbeat,
 /// so the tick runs in the same drive. The tick answers at once.

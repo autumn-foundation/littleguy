@@ -43,6 +43,7 @@ pub mod ids;
 pub mod lately;
 pub mod latency;
 pub mod list_marker;
+pub mod lost_workspace;
 pub mod mcp_meta;
 pub mod memory_copies;
 pub mod memory_room;

@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use autumn_harvest_agent::reversibility::{CompensationStatus, Reversibility};
 use autumn_harvest_agent::{ErrorKind, Tool, ToolEffect, Workspace, WorkspaceHandle};
 use serde_json::json;
 
@@ -124,6 +125,46 @@ async fn the_file_tools_need_a_workspace() {
             ToolEffect::Write
         ]
     );
+}
+
+/// Each file change returns a token, also one that changed nothing or that
+/// has a path too long for a target. The token names no text of the file.
+#[tokio::test]
+async fn a_file_change_returns_its_undo_token() {
+    let call = ctx(Some(WorkspaceHandle::new(Workspace::default())));
+    let long = "p".repeat(510);
+    for (name, path, target) in [
+        ("write_file", "notes/tea.md", "file:notes/tea.md"),
+        ("write_file", long.as_str(), "file"),
+        ("delete_file", "notes/tea.md", "file:notes/tea.md"),
+        ("delete_file", "none.md", "file:none.md"),
+    ] {
+        let change = tool(name);
+        assert!(change.compensates());
+        assert_eq!(change.reversibility(), Reversibility::Clean);
+        let input = json!({"path": path, "text": "a secret"});
+        let done = change.execute_effect(input, &call).await.unwrap();
+        let token = done.undo.unwrap();
+        assert_eq!(token.key(), call.effect_key());
+        assert_eq!(token.target().as_str(), target);
+        assert!(!serde_json::to_string(&token).unwrap().contains("secret"));
+        let status = change.compensate(&token, &call).await.unwrap();
+        assert_eq!(status, CompensationStatus::Restored);
+    }
+}
+
+/// A call that fails saved nothing, so its error is a refusal.
+#[tokio::test]
+async fn a_file_change_that_fails_is_a_refusal() {
+    let call = ctx(Some(WorkspaceHandle::new(Workspace::default())));
+    for (name, input) in [
+        ("write_file", json!({"path": "../escape", "text": "x"})),
+        ("write_file", json!({"path": "a.md"})),
+        ("delete_file", json!({})),
+    ] {
+        let error = tool(name).execute_effect(input, &call).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Refused, "{name}");
+    }
 }
 
 #[tokio::test]

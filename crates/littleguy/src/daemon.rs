@@ -625,7 +625,7 @@ pub fn harness(
     #[cfg(feature = "reversibility")]
     let waived = reversibility::waived_tools(config, tools.all());
     #[cfg(not(feature = "reversibility"))]
-    let waived = std::collections::BTreeSet::new();
+    let waived = std::collections::BTreeMap::new();
     let (mut harness, mut profile) = tools.apply(harness, profile);
     // The `sweep` tool reads many sources in read-only runs of their own
     // (ADR 0044).
@@ -702,7 +702,7 @@ fn opted_in(
     mut profile: AgentProfile,
     config: &Config,
     runtime: &Path,
-    waived: std::collections::BTreeSet<String>,
+    waived: std::collections::BTreeMap<String, autumn_harvest_agent::ToolEffect>,
 ) -> AgentHarness {
     use autumn_harvest_agent::reversibility::RevMode;
     use littleguy_core::ReversibilityMode;
@@ -738,7 +738,7 @@ fn opted_in(
     profile: AgentProfile,
     _config: &Config,
     _runtime: &Path,
-    _waived: std::collections::BTreeSet<String>,
+    _waived: std::collections::BTreeMap<String, autumn_harvest_agent::ToolEffect>,
 ) -> AgentHarness {
     harness.agent(profile)
 }
@@ -3284,6 +3284,9 @@ impl Daemon {
                 let transcript = state.as_ref().map_or(&[][..], |state| &state.transcript);
                 self.kit.untrusted.reset(transcript);
                 colleague.reset(transcript);
+                if let Some(head) = state.as_ref().and_then(|state| state.workspace.as_ref()) {
+                    self.mend_workspace(head).await;
+                }
             }
             Err(error) => {
                 tracing::debug!(error = %format!("{error:#}"), "no state to read the marks from");
@@ -3331,12 +3334,7 @@ impl Daemon {
         let scope = autumn_harvest_agent::WorkspaceMount::agent_scope(self.assistant().as_str());
         async move {
             let head = query.await?.and_then(|state| state.workspace);
-            let mount = autumn_harvest_agent::WorkspaceMount {
-                scope,
-                head,
-                generation: 0,
-            };
-            Ok(store.load(&mount).await?)
+            crate::workspace_blobs::page(&store, &scope, head).await
         }
     }
 
@@ -4124,8 +4122,15 @@ impl Daemon {
         else {
             bail!("fleet wakes need `[tools] plans`, where the wakes live");
         };
+        self.book_due_wake(stores, &format!("fleet:{key}"), note)
+    }
+
+    /// Books a wake that is due now in `stores` under `key`. The next tick
+    /// arms it.
+    #[cfg(feature = "followups")]
+    fn book_due_wake(&self, stores: &SqliteStores, key: &str, note: &str) -> Result<()> {
         let now = (self.clock)().as_millisecond();
-        stores.add_due_wake(&format!("fleet:{key}"), note, now)?;
+        stores.add_due_wake(key, note, now)?;
         self.kit
             .wake_links
             .changed
@@ -6005,6 +6010,7 @@ mod history;
 #[cfg(feature = "lately")]
 mod lately;
 pub mod live;
+mod lost_files;
 mod merge;
 pub mod one_shot;
 #[cfg(feature = "skills")]
@@ -13951,6 +13957,7 @@ mod tests {
     // follow-ups.
     #[cfg(all(feature = "jobs", feature = "scripts", feature = "followups"))]
     mod jobs;
+    mod lost_files;
     #[cfg(feature = "mutants")]
     mod mutants;
     mod one_shot;

@@ -21,7 +21,7 @@ use littleguy_stores::verdicts::{NewVerdict, Verdict};
 use serde_json::{Value, json};
 
 use super::git::Git;
-use super::{Projects, refuse, told};
+use super::{Projects, base_of, refuse, told};
 
 /// The most bytes of a file that a line check reads. A longer file keeps
 /// its path checked and its line unchecked.
@@ -69,13 +69,19 @@ async fn check_commit(git: &Git, project: &Project, id: &str) -> Option<String> 
     let Ok(full) = git.ok(&["rev-parse", "--verify", "-q", &spec], false).await else {
         return Some(String::from("not a commit of the checkout"));
     };
-    let base = format!("refs/remotes/origin/{}", project.base);
+    let Some(base) = base_of(git, project).await else {
+        return Some(String::from("the base branch is not known yet"));
+    };
+    let base_ref = format!("refs/remotes/origin/{base}");
     match git
-        .run(&["merge-base", "--is-ancestor", full.trim(), &base], false)
+        .run(
+            &["merge-base", "--is-ancestor", full.trim(), &base_ref],
+            false,
+        )
         .await
     {
         Ok(output) if output.ok => None,
-        Ok(_) => Some(format!("not on the base branch `{}`", project.base)),
+        Ok(_) => Some(format!("not on the base branch `{base}`")),
         Err(error) => Some(error),
     }
 }

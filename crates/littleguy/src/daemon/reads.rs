@@ -852,12 +852,9 @@ impl View {
             crate::tools::workspace_for(&self.db),
             self.workspace_codecs.clone(),
         );
-        let mount = WorkspaceMount {
-            scope: WorkspaceMount::agent_scope(self.assistant.as_str()),
-            head: state.and_then(|state| state.workspace.clone()),
-            generation: 0,
-        };
-        Ok(store.load(&mount).await?)
+        let scope = WorkspaceMount::agent_scope(self.assistant.as_str());
+        let head = state.and_then(|state| state.workspace.clone());
+        crate::workspace_blobs::page(&store, &scope, head).await
     }
 
     async fn workspace_files(&self, state: Option<Arc<Conversation>>) -> Result<Response> {

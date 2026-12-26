@@ -579,7 +579,7 @@ async fn a_tick_under_enforce_writes_and_reads_notes_without_an_ask() {
 /// A tick under `enforce` that the owner lets write the workspace writes
 /// its files with no ask, as it does under `off`. Without that permission
 /// the write is still refused (ADR `a-file-write-takes-back-itself`).
-#[cfg(feature = "reversibility")]
+#[cfg(all(feature = "reversibility", feature = "notes"))]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tick_under_enforce_writes_files_only_with_the_permission() {
     for (writes, kept) in [(TickWrites::Workspace, true), (TickWrites::None, false)] {

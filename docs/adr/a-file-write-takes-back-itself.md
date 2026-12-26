@@ -69,7 +69,10 @@ open only when its tool compensates.
   reads a file and then writes it asks once for that write, and the undo
   reaches back to the read only. This is the known limit of
   autumn-harvest#3191, and it holds for `note` too.
-- An undo takes back whole snapshots, so it is the newest calls first. The
+- `shadow` still counts a pivot ask for a later call of the same op. In a
+  shadow run the engine keeps each write as a point of no return, as ADR
+  `a-note-takes-back-its-own-write` says for `note`.
+- An undo takes back whole snapshots, from the newest call on. The
   undo of an older write takes each newer one back too, as for each other
   step.
 - `run_code` with shared files, and `start_job`, also use the workspace.

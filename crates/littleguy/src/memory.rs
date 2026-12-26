@@ -207,7 +207,11 @@ pub fn pass_notes(_held: Option<&HeldParts>) -> Option<Arc<dyn PassNote>> {
 
 /// The memory scope of the assistant of `owner`, as the engine names it:
 /// `agent:<kind>/<owner>`. The episodes live in `<scope>:episodes`.
-#[cfg(any(feature = "aletheia", feature = "fact-overwrite"))]
+#[cfg(any(
+    feature = "aletheia",
+    feature = "fact-overwrite",
+    all(test, feature = "reversibility", feature = "notes")
+))]
 #[must_use]
 pub fn assistant_scope(owner: &str) -> autumn_harvest_agent::memory::MemoryScope {
     autumn_harvest_agent::memory::MemoryScope::new(format!(

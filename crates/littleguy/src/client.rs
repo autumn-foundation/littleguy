@@ -503,6 +503,12 @@ pub fn render(response: &Response) -> (String, bool) {
             (render_history(turns), true)
         }
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
+        Response::TabCounts {
+            goals,
+            skills,
+            patches,
+            scripts,
+        } => (render_tab_counts(*goals, *skills, *patches, *scripts), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
         Response::Answered => (String::from("the editor answer is in"), true),
@@ -1817,6 +1823,19 @@ fn render_thread(turns: &[Turn], earlier: &[crate::protocol::KeptNews]) -> Strin
         .join("\n\n")
 }
 
+/// What waits on each tab of the workspace page, on one line.
+fn render_tab_counts(
+    goals: u32,
+    skills: u32,
+    patches: Option<u32>,
+    scripts: Option<u32>,
+) -> String {
+    let mut parts = vec![format!("{goals} goals"), format!("{skills} skill drafts")];
+    parts.extend(patches.map(|n| format!("{n} patches")));
+    parts.extend(scripts.map(|n| format!("{n} script drafts")));
+    format!("waiting for you: {}", parts.join(", "))
+}
+
 /// One block per turn, oldest first.
 fn render_history(turns: &[Turn]) -> String {
     if turns.is_empty() {
@@ -2122,6 +2141,27 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
+
+    #[test]
+    fn the_tab_counts_leave_out_a_tab_that_is_off() {
+        let counts = |patches, scripts| Response::TabCounts {
+            goals: 2,
+            skills: 0,
+            patches,
+            scripts,
+        };
+        assert_eq!(
+            render(&counts(None, None)),
+            (
+                String::from("waiting for you: 2 goals, 0 skill drafts"),
+                true
+            )
+        );
+        assert_eq!(
+            render(&counts(Some(0), Some(3))).0,
+            "waiting for you: 2 goals, 0 skill drafts, 0 patches, 3 script drafts"
+        );
+    }
 
     /// Issue 545: the owner reads each open ask for a merge across agents.
     #[test]

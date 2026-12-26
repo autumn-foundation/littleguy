@@ -85,6 +85,16 @@ pub(super) fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
     })
 }
 
+/// Why the listing is off, or `None` when it answers. The count of the
+/// skills tab is off with it.
+pub(super) fn listing_off_for(
+    has_dir: bool,
+    has_refine: bool,
+    config: &SkillsConfig,
+) -> Option<String> {
+    metaskill_off_for(has_dir, has_refine, config.mode)
+}
+
 /// Why the metaskill is off, or `None` when it works. A task skill goes
 /// into the turn, not into the overlay. So with `mode = "metaskill"` the
 /// metaskill works with no `[refine]` section (issue #383). In shelf mode
@@ -116,7 +126,7 @@ pub(super) fn listing_of(
     let off = if consolidation_only {
         off_for(dir.is_some(), has_refine)
     } else {
-        metaskill_off_for(dir.is_some(), has_refine, config.mode)
+        listing_off_for(dir.is_some(), has_refine, config)
     };
     if let Some(message) = off {
         return Ok(Response::Off { message });

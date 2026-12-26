@@ -13,7 +13,7 @@ use autumn_web::session::Session;
 use maud::{Markup, html};
 use serde::Deserialize;
 
-use super::{Answer, Counts, Request, Tab, ask, note, signed, skill_button, skills_view, tabs};
+use super::{Answer, Request, Tab, ask, note, signed, skill_button, skills_view, tabs};
 use crate::protocol::{MetaskillEditEntry, MetaskillEntry, ModeComparison};
 
 /// The action that accepts an edit with a gain.
@@ -296,13 +296,9 @@ pub(super) async fn set_metaskill(
     } else {
         (ask(&web, Request::Skills).await, Some(note(&answer)))
     };
-    let shown = refused_text(skills.clone(), notice.is_some().then_some(form.text));
+    let shown = refused_text(skills, notice.is_some().then_some(form.text));
     let view = skills_view(&shown, Some(METASKILL_ID), None, notice, None);
-    let counts = Counts {
-        skills,
-        ..Counts::of(&web).await
-    };
-    html! { (view) (tabs(Tab::Skills, &counts, true)) }.into_response()
+    html! { (view) (tabs(&web, Tab::Skills, true).await) }.into_response()
 }
 
 /// `skills` with `text` in place of the metaskill text, so a refused form

@@ -462,7 +462,7 @@ impl Inner {
         let task = tokio::task::spawn_blocking(move || {
             let facts = reader(&path)?;
             warehouse
-                .write(&agent, &facts)
+                .stage(&agent, &facts)
                 .map_err(|error| error.to_string())
         });
         let Ok(ended) = tokio::time::timeout(read, task).await else {
@@ -472,7 +472,13 @@ impl Inner {
                 minutes(read)
             ));
         };
-        ended.map_err(|_| String::from("the read of the backup crashed"))?
+        let written = ended.map_err(|_| String::from("the read of the backup crashed"))??;
+        // Only a read in time gets here, so a late one never changes the
+        // facts that the book describes.
+        self.warehouse
+            .publish(&source.agent)
+            .map_err(|error| error.to_string())?;
+        Ok(written)
     }
 
     /// Notes that the read of `source` is at `step` now.

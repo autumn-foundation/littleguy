@@ -223,10 +223,11 @@ async fn a_read_that_hangs_ends_alone_and_the_others_build() {
     let limits = Limits {
         read: Duration::from_secs(2),
         reader: |path| {
+            let facts = (Limits::default().reader)(path);
             if path.file_name().is_some_and(|name| name == "a.backup") {
-                std::thread::sleep(Duration::from_secs(6));
+                std::thread::sleep(Duration::from_secs(4));
             }
-            (Limits::default().reader)(path)
+            facts
         },
         ..Limits::default()
     };
@@ -259,6 +260,23 @@ async fn a_read_that_hangs_ends_alone_and_the_others_build() {
     assert_eq!(all(&brain, &["b"]).await, ["jazz is good"]);
     // The process ends now, so no build may start.
     assert!(!brain.start(request));
+    // The late read ends, and its facts stay out of the warehouse.
+    let staged = dir.path().join("facts");
+    let late = || {
+        std::fs::read_dir(&staged).unwrap().any(|entry| {
+            let name = entry.unwrap().file_name();
+            name.to_string_lossy().starts_with("a.")
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !late() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!brain.0.warehouse.holds(&key("a")));
 }
 
 #[tokio::test(flavor = "multi_thread")]

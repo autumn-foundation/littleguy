@@ -25,6 +25,7 @@ use littleguy_stores::SqliteStores;
 use littleguy_stores::runtime_reads::{RuntimeFile as _, RuntimeReads};
 use littleguy_stores::runtime_state::{EntityState, StateReader};
 
+use super::conversation::{Conversation, spine_of};
 use crate::protocol::{Request, Response, WorkspaceEntry};
 
 /// Everything that a read needs, as the daemon had it after its last job.
@@ -55,7 +56,7 @@ pub struct View {
     /// The daemon keeps its connection and closes it.
     pub(super) runtime: Arc<RuntimeReads>,
     /// The reader of the state of the assistant, which the daemon keeps.
-    pub(super) state_reader: Arc<StateReader>,
+    pub(super) state_reader: Arc<StateReader<Conversation>>,
     pub(super) assistant: AgentId,
     /// The pairs, from the routing in memory.
     pub(super) pairs: Response,
@@ -422,7 +423,9 @@ impl View {
     #[cfg(feature = "reversibility")]
     fn reversibility(&self) -> Option<Result<Response>> {
         let state = self.state()?;
-        Some(state.map(|state| super::reversibility::answer(&self.config, state.as_ref())))
+        Some(state.map(|state| {
+            super::reversibility::answer(&self.config, state.as_deref().map(Conversation::state))
+        }))
     }
 
     /// What the owner can do on `record` beside the decision (ADR
@@ -696,7 +699,7 @@ impl View {
             Request::History => {
                 let state = self.state()?;
                 state.map(|state| Response::History {
-                    turns: state.map_or_else(Vec::new, |state| super::turns(&state.transcript)),
+                    turns: spine_of(state.as_ref()).turns.clone(),
                 })
             }
             #[cfg(feature = "acp-load")]
@@ -705,7 +708,10 @@ impl View {
                 // least as new as each op.
                 let kept = super::replay::kept(&self.runtime, &self.assistant, *conversation);
                 let state = self.state()?;
-                state.and_then(|state| Ok(super::replay::answer(kept?, state.as_ref())))
+                state.and_then(|state| {
+                    let window = spine_of(state.as_ref()).turns.clone();
+                    Ok(super::replay::answer(kept?, window))
+                })
             }
             // The seen mark is page bookkeeping in one row that no run
             // owns, so the write needs no loop. Before the stores open, the
@@ -716,19 +722,21 @@ impl View {
                 // at least as new as the anchor of each row.
                 let kept = stores.kept_news();
                 let state = self.state()?;
-                state.and_then(|state| super::unread_of(state.as_ref(), stores, &kept?))
+                state.and_then(|state| super::unread_of(&spine_of(state.as_ref()), stores, &kept?))
             }
             Request::MarkSeen { mark, shown } => {
                 let stores = self.stores.as_deref()?;
                 let state = self.state()?;
-                state.and_then(|state| super::mark_seen(state.as_ref(), stores, mark, *shown))
+                state.and_then(|state| {
+                    super::mark_seen(&spine_of(state.as_ref()), stores, mark, *shown)
+                })
             }
             Request::Thread => {
                 // Read the kept news before the thread. Then the thread is
                 // at least as new as the anchor of each row.
                 let kept = self.stores.as_deref()?.kept_news();
                 let state = self.state()?;
-                state.and_then(|state| Ok(super::thread_of(state.as_ref(), &kept?)))
+                state.and_then(|state| Ok(super::thread_of(&spine_of(state.as_ref()), &kept?)))
             }
             _ => return None,
         })
@@ -826,10 +834,10 @@ impl View {
     /// The committed state of the assistant, or `None` with no run. The
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
-    fn state(&self) -> Option<Result<Option<AgentState>>> {
+    fn state(&self) -> Option<Result<Option<Arc<Conversation>>>> {
         match committed_state(&self.state_reader, self.runtime.path(), &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
-            Ok(Committed::State(state)) => Some(Ok(Some(*state))),
+            Ok(Committed::State(state)) => Some(Ok(Some(state))),
             Ok(Committed::Unknown) => None,
             Err(error) => Some(Err(error)),
         }
@@ -838,7 +846,7 @@ impl View {
     /// The workspace of the assistant at `state`.
     async fn workspace(
         &self,
-        state: Option<AgentState>,
+        state: Option<Arc<Conversation>>,
     ) -> Result<autumn_harvest_agent::Workspace> {
         let store = crate::workspace_blobs::reader(
             crate::tools::workspace_for(&self.db),
@@ -846,13 +854,13 @@ impl View {
         );
         let mount = WorkspaceMount {
             scope: WorkspaceMount::agent_scope(self.assistant.as_str()),
-            head: state.and_then(|state| state.workspace),
+            head: state.and_then(|state| state.workspace.clone()),
             generation: 0,
         };
         Ok(store.load(&mount).await?)
     }
 
-    async fn workspace_files(&self, state: Option<AgentState>) -> Result<Response> {
+    async fn workspace_files(&self, state: Option<Arc<Conversation>>) -> Result<Response> {
         let files = self
             .workspace(state)
             .await?
@@ -866,7 +874,11 @@ impl View {
         Ok(Response::Workspace { files })
     }
 
-    async fn workspace_file(&self, state: Option<AgentState>, path: String) -> Result<Response> {
+    async fn workspace_file(
+        &self,
+        state: Option<Arc<Conversation>>,
+        path: String,
+    ) -> Result<Response> {
         let workspace = self.workspace(state).await?;
         let Some(file) = workspace.get(&path) else {
             return Ok(Response::Error {
@@ -882,12 +894,15 @@ impl View {
 }
 
 /// What the runtime database holds as the state of the assistant.
+///
+/// `S` is the state: the decoded one by default, and the conversation that
+/// the reader keeps in [`committed_state`].
 #[derive(Debug)]
-pub(super) enum Committed {
+pub(super) enum Committed<S = Box<AgentState>> {
     /// The assistant has no run.
     NoRun,
     /// The newest committed state.
-    State(Box<AgentState>),
+    State(S),
     /// The run has no snapshot that a reader can use, so the loop reads it.
     Unknown,
 }
@@ -897,29 +912,37 @@ pub(super) enum Committed {
 /// and after each op (`autumn_harvest::entity`), and the newest one is the
 /// state that the runtime query gives.
 ///
+/// The reader keeps the decoded state until the next snapshot, so two reads
+/// with none between them share one [`Conversation`].
+///
 /// # Errors
 ///
 /// Returns an error when the file cannot be read or a snapshot does not
 /// decode.
 pub(super) fn committed_state(
-    reader: &StateReader,
+    reader: &StateReader<Conversation>,
     db: &std::path::Path,
     id: &AgentId,
-) -> Result<Committed> {
+) -> Result<Committed<Arc<Conversation>>> {
     if !db.exists() {
         return Ok(Committed::NoRun);
     }
-    let read = reader.read_with(
+    let read = reader.read_kept(
         db,
         autumn_harvest_agent::AGENT_WORKFLOW_NAME,
         id.as_str(),
         autumn_harvest::entity::ENTITY_STATE_SIDE_EFFECT,
-        |text| Ok(decode_snapshot(text)),
+        |text| {
+            Ok::<_, anyhow::Error>(match decode_snapshot(text)? {
+                Committed::State(state) => Some(Conversation::new(*state)),
+                Committed::NoRun | Committed::Unknown => None,
+            })
+        },
     )?;
     match read {
         EntityState::NoRun => Ok(Committed::NoRun),
         EntityState::Unknown => Ok(Committed::Unknown),
-        EntityState::Snapshot(decoded) => decoded,
+        EntityState::Snapshot(kept) => Ok(Committed::State(kept)),
     }
 }
 

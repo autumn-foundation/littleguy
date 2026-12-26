@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 
 use smop::prelude::*;
 
+mod pages;
+
 /// A valgrind tool that the harness can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Tool {
@@ -80,6 +82,12 @@ pub struct DaemonArgs {
     /// of one read.
     #[arg(long, default_value_t = 0)]
     pub reads: u32,
+    /// How many times a browser tab of the owner opens the chat and polls
+    /// after the messages. An open tab polls once a minute, so these
+    /// requests repeat all day. The summary prints the cost of one page
+    /// and of one poll.
+    #[arg(long, default_value_t = 0)]
+    pub pages: u32,
     /// Profile a restart. A daemon with no valgrind takes the messages and
     /// stops. Then the tool runs the next start of that daemon, until its
     /// socket opens. The summary prints the cost of the start and of the
@@ -325,9 +333,9 @@ pub fn wait_for(socket: &Path, daemon: &mut Daemon, limit: Duration) -> Result<(
     )
 }
 
-/// Runs the client `lg` with `args` against the daemon at `socket`, or
-/// fails with what it said.
-fn ask(lg: &Path, home: &Path, socket: &Path, args: &[&str]) -> Result<()> {
+/// Runs the client `lg` with `args` against the daemon at `socket`. It
+/// returns what the client printed, or fails with what it said.
+fn ask(lg: &Path, home: &Path, socket: &Path, args: &[&str]) -> Result<String> {
     // A clean environment here too: `LG_SOCKET` would send the request to
     // another socket.
     let sent = Process::new(lg)
@@ -345,7 +353,7 @@ fn ask(lg: &Path, home: &Path, socket: &Path, args: &[&str]) -> Result<()> {
             String::from_utf8_lossy(&sent.stderr).trim()
         );
     }
-    Ok(())
+    Ok(String::from_utf8_lossy(&sent.stdout).into_owned())
 }
 
 /// Runs `lg serve` under `args.tool`, sends `args.messages` messages, stops
@@ -361,7 +369,11 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     }
     fs::create_dir_all(&home)?;
     let config = home.join("lg.toml");
-    fs::write_string(&config, DAEMON_CONFIG)?;
+    let mut text = String::from(DAEMON_CONFIG);
+    if args.pages > 0 {
+        text = pages::at_a_free_port(&text)?;
+    }
+    fs::write_string(&config, text)?;
     let socket = home.join("lg.sock");
     let log = out.join(format!("daemon.{}.stderr", args.tool.name()));
 
@@ -402,12 +414,18 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
             ask(&lg, &home, &socket, &[command])?;
         }
     }
+    if args.pages > 0 {
+        let mut tab = pages::Tab::sign_in(&ask(&lg, &home, &socket, &["ui"])?)?;
+        for _ in 0..args.pages {
+            tab.visit()?;
+        }
+    }
     if args.idle > 0 {
         std::thread::sleep(Duration::from_secs(args.idle));
         println!("idle for {}s", args.idle);
     }
     daemon.stop()?;
-    summarize(&out, args.tool, args.restart)
+    summarize(&out, args)
 }
 
 /// `lg serve` with the offline model on the files of `home`, as arguments
@@ -692,8 +710,8 @@ fn count_of(line: &str) -> Option<u64> {
 
 /// Prints where the profile is, and for callgrind writes the top functions
 /// by inclusive cost to `daemon.callgrind.txt`.
-fn summarize(out: &Path, tool: Tool, restart: bool) -> Result<()> {
-    match tool {
+fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
+    match args.tool {
         Tool::Callgrind => {
             let profile = out.join("daemon.callgrind.out");
             let summary = sh::cmd("callgrind_annotate")
@@ -729,7 +747,7 @@ fn summarize(out: &Path, tool: Tool, restart: bool) -> Result<()> {
                 }
             }
             let _ = writeln!(head, "{}", flusher_line(&tree));
-            if restart {
+            if args.restart {
                 let _ = writeln!(head, "{}", restart_lines(&tree));
             }
             if let Some((cost, ops)) = per_call(&tree, OP_FN) {
@@ -740,7 +758,10 @@ fn summarize(out: &Path, tool: Tool, restart: bool) -> Result<()> {
                     }
                 }
             }
-            for line in read_lines(&tree) {
+            for line in read_lines(&tree)
+                .into_iter()
+                .chain(pages::lines(&tree, args.pages))
+            {
                 let _ = writeln!(head, "{line}");
             }
             println!(

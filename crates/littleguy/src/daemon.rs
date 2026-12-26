@@ -54,6 +54,7 @@ use crate::protocol::{
     PairEntry, Request, Response, Speaker, Turn, WorkspaceEntry, too_long, too_long_for,
 };
 use crate::wake::Wake;
+use conversation::Conversation;
 
 /// The channel id of the local socket.
 pub const CLI_CHANNEL: &str = "cli";
@@ -1652,7 +1653,7 @@ pub struct Daemon {
     disk: Option<Arc<crate::disk::sweep::Disk>>,
     /// The reader of the committed state of the assistant. It keeps what
     /// it read, so a read walks only the newer events.
-    state_reader: Arc<littleguy_stores::runtime_state::StateReader>,
+    state_reader: Arc<littleguy_stores::runtime_state::StateReader<Conversation>>,
     /// The reads of the past conversations and the ledger that the owner
     /// starts. They keep one connection (ADR
     /// `the-owner-reads-keep-a-connection`).
@@ -2136,16 +2137,14 @@ impl Daemon {
                 None
             }
         };
+        let before = before.as_deref().map(Conversation::state);
         // As in `attend`, no run takes a message that a paused assistant
         // holds.
-        if before
-            .as_ref()
-            .is_none_or(|state| state.status == autumn_harvest_agent::AgentStatus::Open)
-        {
+        if before.is_none_or(|state| state.status == autumn_harvest_agent::AgentStatus::Open) {
             self.kit.presence.goals.expect_batch(senders);
         }
         let ticked = self.tick().await;
-        self.settle_goals(&id, before.as_ref()).await;
+        self.settle_goals(&id, before).await;
         if let Err(error) = ticked {
             tracing::warn!(error = %format!("{error:#}"), "driving after a camel batch failed");
             return;
@@ -2193,15 +2192,17 @@ impl Daemon {
         clippy::needless_pass_by_ref_mut,
         reason = "the job loop future must be Send, and the daemon is not Sync"
     )]
-    async fn op_state(&mut self, id: &AgentId) -> Result<Option<autumn_harvest_agent::AgentState>> {
+    async fn op_state(&mut self, id: &AgentId) -> Result<Option<Arc<Conversation>>> {
         match reads::committed_state(&self.state_reader, &self.kit.runtime, id) {
-            Ok(reads::Committed::State(state)) => return Ok(Some(*state)),
+            Ok(reads::Committed::State(state)) => return Ok(Some(state)),
             Ok(reads::Committed::NoRun | reads::Committed::Unknown) => {}
             Err(error) => {
                 tracing::debug!(error = %format!("{error:#}"), "the snapshot read failed, so the query reads the state");
             }
         }
-        Ok(sqlite::state(&self.rt, id).await?)
+        Ok(sqlite::state(&self.rt, id)
+            .await?
+            .map(|state| Arc::new(Conversation::new(state))))
     }
 
     /// Drives the op of a message or a decision on the assistant run `id`.
@@ -2819,17 +2820,15 @@ impl Daemon {
         // A tick that ran first can bring news. Keep it before the op can
         // push it out of the window or wait for a decision.
         if let Some(state) = &before {
-            keep_news(&self.kit, &state.transcript);
+            keep_news_of(&self.kit, Arc::clone(state.spine()));
         }
-        let failures_before = before.as_ref().map_or(0, |state| state.failures);
-        self.mark_input(before.as_ref(), inbound);
+        let before = before.as_deref().map(Conversation::state);
+        let failures_before = before.map_or(0, |state| state.failures);
+        self.mark_input(before, inbound);
         // The task skills of this op come after the ticks that ran first.
         // A tick keeps its own rows (ADR `a-metaskill-writes-the-skill`).
         #[cfg(feature = "skills")]
-        self.mark_task_op(
-            inbound,
-            before.as_ref().map(|state| run_id(state, state.segments)),
-        );
+        self.mark_task_op(inbound, before.map(|state| run_id(state, state.segments)));
         // The gate names the context that fits the message (ADR
         // `a-gate-picks-the-context`). It may ask a model, which takes
         // time. So the run of the op is named after it.
@@ -2844,18 +2843,17 @@ impl Daemon {
         // that the op expects. Then no run is named, so no piece of a tick
         // reaches the reader, and no tick reaches the files of an editor.
         // The answer still comes whole at the end.
-        match &before {
+        match before {
             Some(state) if crate::ticks::wake_near(state, (self.clock)().as_millisecond()) => {
                 tracing::info!("a wake is due before this op, so its pieces go to no reader");
             }
             Some(state) => self.live.expect(&run_id(state, state.segments)),
             None => self.live.expect_first(),
         }
-        let attend = self.attendance(before.as_ref());
-        let paused = before
-            .as_ref()
-            .is_some_and(|state| state.status != autumn_harvest_agent::AgentStatus::Open);
-        let sent = self.send_op(&id, inbound, held, before.as_ref());
+        let attend = self.attendance(before);
+        let paused =
+            before.is_some_and(|state| state.status != autumn_harvest_agent::AgentStatus::Open);
+        let sent = self.send_op(&id, inbound, held, before);
         let run = match sent {
             Ok((mark, true)) => {
                 // Only an op that the engine took runs. A duplicate names no
@@ -2868,7 +2866,7 @@ impl Daemon {
         };
         // The first mode ends with the op, also when the op failed.
         self.kit.presence.attended.first(false);
-        self.settle_goals(&id, before.as_ref()).await;
+        self.settle_goals(&id, before).await;
         let (mark, run) = run?;
         self.op_words = Some(inbound.text.clone());
         let Some(run) = run else {
@@ -2883,10 +2881,7 @@ impl Daemon {
             .map_or(Requester::Cli, |service| {
                 Requester::Chat(service, reply_to.to_owned())
             });
-        if let Some(approval) = self
-            .settle_op(&id, before.as_ref(), run, &requester)
-            .await?
-        {
+        if let Some(approval) = self.settle_op(&id, before, run, &requester).await? {
             // The op ends after the decision, so `resume` records its loads.
             #[cfg(feature = "gate")]
             {
@@ -2896,10 +2891,14 @@ impl Daemon {
         }
         let state = self.op_state(&id).await?;
         #[cfg(feature = "gate")]
-        self.record_loads(&routed, state.as_ref(), &inbound.text);
+        self.record_loads(
+            &routed,
+            state.as_deref().map(Conversation::state),
+            &inbound.text,
+        );
         // The proposals of this op get their marks before any answer.
         #[cfg(feature = "council")]
-        self.mark_proposals(started, state.as_ref())?;
+        self.mark_proposals(started, state.as_deref().map(Conversation::state))?;
         let Some(state) = state else {
             return Ok(Response::NoAnswer {
                 reason: String::from("the assistant has no running run"),
@@ -2908,18 +2907,18 @@ impl Daemon {
         #[cfg(feature = "aletheia")]
         self.keep_research(&state.transcript);
         // A tick that ran after the op can bring news.
-        keep_news(&self.kit, &state.transcript);
+        keep_news_of(&self.kit, Arc::clone(state.spine()));
         // The state names the last op of the drive. When a tick ran after
         // this message, its answer, stop and failures are the tick's. Then
         // the answer of this message is in the transcript.
-        let alone = whose::alone(before.as_ref().map(whose::Mark::of).as_ref(), &state);
+        let alone = whose::alone(before.map(whose::Mark::of).as_ref(), &state);
         // The answer stands even when the ledger cannot be read. A tick
         // that ran after the op in the same drive counts in it too.
         let usage = usage::since(&self.rt, mark)
             .inspect_err(|error| tracing::warn!(%error, "the usage of an op is not known"))
             .ok();
         if !alone {
-            self.op_stop = self.stop_beside_ticks(&id, before.as_ref(), &state);
+            self.op_stop = self.stop_beside_ticks(&id, before, &state);
             return Ok(with_usage(
                 answer_in(&state.transcript, &inbound.text),
                 usage,
@@ -2929,6 +2928,7 @@ impl Daemon {
             return Ok(Response::NoAnswer {
                 reason: state
                     .last_error
+                    .clone()
                     .unwrap_or_else(|| String::from("the op failed")),
             });
         }
@@ -3106,7 +3106,12 @@ impl Daemon {
         let kept = replay::kept(&view.runtime, &view.assistant, conversation);
         // The query starts now, so the future holds no borrow of the daemon.
         let query = self.state();
-        async move { Ok(replay::answer(kept?, query.await?.as_ref())) }
+        async move {
+            let window = query
+                .await?
+                .map_or_else(Vec::new, |state| turns(&state.transcript));
+            Ok(replay::answer(kept?, window))
+        }
     }
 
     /// The replay is off in a build without it.
@@ -3158,7 +3163,7 @@ impl Daemon {
         let stores = self.kit.stores()?;
         let kept = stores.kept_news()?;
         let state = self.state().await?;
-        unread_of(state.as_ref(), &stores, &kept)
+        unread_of(&spine_at(state.as_ref()), &stores, &kept)
     }
 
     /// The chat thread with the kept news that left the window.
@@ -3170,7 +3175,7 @@ impl Daemon {
     async fn thread(&mut self) -> Result<Response> {
         let kept = self.kit.stores()?.kept_news()?;
         let state = self.state().await?;
-        Ok(thread_of(state.as_ref(), &kept))
+        Ok(thread_of(&spine_at(state.as_ref()), &kept))
     }
 
     /// Keeps `mark` as the point that the owner saw last, and drops the
@@ -3187,7 +3192,7 @@ impl Daemon {
     ) -> Result<Response> {
         let stores = self.kit.stores()?;
         let state = self.state().await?;
-        mark_seen(state.as_ref(), &stores, mark, shown)
+        mark_seen(&spine_at(state.as_ref()), &stores, mark, shown)
     }
 
     /// Starts a new conversation, and marks its empty thread as seen. The
@@ -5985,6 +5990,7 @@ mod busy;
 mod conflicts;
 #[cfg(feature = "gate")]
 mod context_gate;
+mod conversation;
 #[cfg(feature = "council")]
 mod council;
 #[cfg(feature = "diary")]
@@ -6050,41 +6056,38 @@ mod slack;
 pub use slack::SlackInbox;
 
 /// The spine of the conversation at `state`.
-fn spine_of(state: Option<&autumn_harvest_agent::AgentState>) -> crate::unread::kept::Spine {
+fn spine_at(state: Option<&autumn_harvest_agent::AgentState>) -> crate::unread::kept::Spine {
     state.map_or_else(Default::default, |state| spine(&state.transcript))
 }
 
-/// The unread answer for the conversation at `state`, against the seen
-/// mark and the `kept` news in `stores`. The caller reads `kept` before
-/// `state`. Then the thread is at least as new as the anchor of each row.
+/// The unread answer for the thread `spine`, against the seen mark and the
+/// `kept` news in `stores`. The caller reads `kept` before the state of
+/// `spine`. Then the thread is at least as new as the anchor of each row.
 ///
 /// # Errors
 ///
 /// Returns an error when the stores cannot read the mark.
 fn unread_of(
-    state: Option<&autumn_harvest_agent::AgentState>,
+    spine: &crate::unread::kept::Spine,
     stores: &SqliteStores,
     kept: &[crate::protocol::KeptNews],
 ) -> Result<Response> {
     let mark = stores.seen_mark()?;
     Ok(Response::Unread {
-        count: crate::unread::kept::count(&spine_of(state), mark.as_ref(), kept),
+        count: crate::unread::kept::count(spine, mark.as_ref(), kept),
     })
 }
 
-/// The chat thread at `state`: its turns, the rows of `kept` that left
-/// the window, and the newest row. The caller reads `kept` before `state`.
-fn thread_of(
-    state: Option<&autumn_harvest_agent::AgentState>,
-    kept: &[crate::protocol::KeptNews],
-) -> Response {
-    let spine = spine_of(state);
-    let earlier = crate::unread::kept::left(&spine, kept)
+/// The chat thread of `spine`: its turns, the rows of `kept` that left the
+/// window, and the newest row. The caller reads `kept` before the state of
+/// `spine`.
+fn thread_of(spine: &crate::unread::kept::Spine, kept: &[crate::protocol::KeptNews]) -> Response {
+    let earlier = crate::unread::kept::left(spine, kept)
         .into_iter()
         .cloned()
         .collect();
     Response::Thread {
-        turns: spine.turns,
+        turns: spine.turns.clone(),
         earlier,
         kept: kept.iter().map(|row| row.id).max().unwrap_or(0),
     }
@@ -6092,20 +6095,19 @@ fn thread_of(
 
 /// Keeps `mark` as the point that the owner saw last. The kept news that
 /// the page showed goes: each row up to `shown`, and each row that `mark`
-/// covers in the conversation at `state`.
+/// covers in the thread `spine`.
 ///
 /// # Errors
 ///
 /// Returns an error when the stores cannot write.
 fn mark_seen(
-    state: Option<&autumn_harvest_agent::AgentState>,
+    spine: &crate::unread::kept::Spine,
     stores: &SqliteStores,
     mark: &crate::protocol::SeenMark,
     shown: u64,
 ) -> Result<Response> {
-    let spine = spine_of(state);
     stores.settle_news(Some(mark), |_, kept| {
-        crate::unread::kept::seen(&spine, mark, kept, shown)
+        crate::unread::kept::seen(spine, mark, kept, shown)
     })?;
     Ok(Response::Seen)
 }
@@ -6119,10 +6121,15 @@ fn mark_seen(
 /// the next see the same spine. Then the store skips the read of the rows
 /// (`docs/sql-profiles/kept-news-settle-once`).
 fn keep_news(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMessage]) {
+    keep_news_of(kit, Arc::new(spine(transcript)));
+}
+
+/// Keeps the unread news of the thread `spine`, as [`keep_news`] does.
+fn keep_news_of(kit: &reload::Kit, spine: Arc<crate::unread::kept::Spine>) {
     let Some(stores) = &kit.stores else {
         return;
     };
-    if let Err(error) = stores.settle_news_keyed(spine(transcript), |spine, mark, kept| {
+    if let Err(error) = stores.settle_news_keyed(spine, |spine, mark, kept| {
         crate::unread::kept::keep(spine, mark, kept)
     }) {
         tracing::warn!(%error, "the news did not keep");
@@ -6447,7 +6454,7 @@ mod tests {
             "the snapshot gives the state, so the op replays no run"
         );
         assert_eq!(
-            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(read.as_deref().map(Conversation::state)).unwrap(),
             serde_json::to_value(&engine).unwrap(),
             "the op reads the state that the query gives"
         );
@@ -6479,6 +6486,35 @@ mod tests {
             .handle_request(UID, request("m-9", "hello again"))
             .await;
         same_state(&mut daemon).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_reads_between_two_ops_share_one_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let mut daemon = open(&db, Arc::new(OfflineModel::new()));
+        let id = daemon.assistant().clone();
+        let mut last: Option<Arc<Conversation>> = None;
+        for n in 0..3 {
+            daemon
+                .handle_request(UID, request(&format!("m-{n}"), &format!("hello {n}")))
+                .await;
+            let kept = daemon.op_state(&id).await.unwrap().unwrap();
+            daemon.publish();
+            for read in [Request::Thread, Request::Unread, Request::History] {
+                let beside = daemon.reads().answer(UID, &read).await;
+                let looped = daemon.handle_request(UID, read).await;
+                assert_eq!(beside, Some(looped), "a kept thread answers as a new one");
+            }
+            assert_eq!(kept.spine().turns, turns(&kept.transcript));
+            let again = daemon.op_state(&id).await.unwrap().unwrap();
+            assert!(Arc::ptr_eq(&kept, &again), "no op ran, so no read decodes");
+            assert!(
+                last.is_none_or(|last| !Arc::ptr_eq(&last, &kept)),
+                "an op makes a new conversation"
+            );
+            last = Some(kept);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

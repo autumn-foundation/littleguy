@@ -738,7 +738,7 @@ mod shared {
         }
         now(stores.apply(&scope(), add("Mark drinks tea"), &EditKey::new("k1"))).unwrap();
         drop(stores);
-        // Each call closed its own connection, and none checkpointed.
+        // Each connection of the stores closed, and none checkpointed.
         let frames: i64 = keeper
             .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| row.get(1))
             .unwrap();
@@ -773,6 +773,70 @@ mod shared {
         assert_eq!(mode, "wal");
         // 1 is NORMAL: a sync at each checkpoint, none at a commit.
         assert_eq!(sync, 1);
+        drop(keeper);
+    }
+
+    /// Regression: each call on the shared file opened a connection, read
+    /// the whole schema and started with an empty page cache. A call then
+    /// cost 0.5 ms with a warm disk. On a Sprite with a cold disk, a lookup
+    /// by key took 282 ms.
+    #[test]
+    fn a_shared_call_reuses_the_connection_of_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let stores = SqliteStores::open_shared(&path).unwrap();
+        let mark = |n: i64| {
+            stores
+                .connected(|conn| {
+                    let was: i64 = conn.query_row("PRAGMA cache_size", [], |row| row.get(0))?;
+                    conn.pragma_update(None, "cache_size", n)?;
+                    Ok::<_, rusqlite::Error>(was)
+                })
+                .unwrap()
+        };
+        let first = mark(77);
+        assert_eq!(mark(78), 77, "the second call got the same connection");
+        // A call that fails closes its connection.
+        let failed: Result<(), rusqlite::Error> =
+            stores.connected(|_| Err(rusqlite::Error::InvalidQuery));
+        assert!(failed.is_err());
+        assert_eq!(mark(79), first);
+        // A write of another connection shows in the kept one.
+        assert!(!stores.was_sent("theirs").unwrap());
+        keeper
+            .execute("INSERT INTO sent_reports (key) VALUES ('theirs')", [])
+            .unwrap();
+        assert!(stores.was_sent("theirs").unwrap());
+        // After the close no connection stays, and a late call still works.
+        stores.close_kept();
+        assert_eq!(mark(80), first);
+        assert_eq!(mark(81), first);
+        drop(keeper);
+    }
+
+    /// The kept connection holds no lock between two calls. So the
+    /// replication can still empty the WAL.
+    #[test]
+    fn the_kept_connection_lets_the_keeper_empty_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let stores = SqliteStores::open_shared(&path).unwrap();
+        stores.mark_sent("one").unwrap();
+        assert!(stores.was_sent("one").unwrap());
+        let busy: i64 = keeper
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(busy, 0);
+        assert_eq!(
+            std::fs::metadata(dir.path().join("mark.db-wal"))
+                .unwrap()
+                .len(),
+            0
+        );
+        stores.mark_sent("two").unwrap();
+        assert!(stores.was_sent("one").unwrap() && stores.was_sent("two").unwrap());
         drop(keeper);
     }
 

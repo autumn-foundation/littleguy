@@ -50,6 +50,7 @@ use autumn_harvest_agent::{AgentError, ErrorKind};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
+use kept_connection::KeptConnection;
 use memory_undo::Rule;
 
 #[cfg(feature = "aletheia")]
@@ -73,6 +74,7 @@ pub mod fetch_log;
 pub mod gate_log;
 pub mod held;
 pub mod kept_answers;
+mod kept_connection;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
@@ -854,12 +856,18 @@ enum Source {
     /// One connection for the life of the stores. The lock lets one call
     /// use it at a time.
     Held(Mutex<Connection>),
-    /// A file that another part keeps open and checkpoints. Each call opens
-    /// its own connection, and closes it before it returns. The calls do
-    /// not wait for each other: the locks of the file in WAL mode keep them
-    /// apart. A read runs beside a write, and a write waits for the lock of
-    /// the file ([`BUSY_TIMEOUT`]).
-    Shared(PathBuf),
+    /// A file that another part keeps open and checkpoints. One connection
+    /// stays between two calls, and a call that finds it taken opens its
+    /// own. So the calls do not wait for each other: the locks of the file
+    /// in WAL mode keep them apart. A read runs beside a write, and a write
+    /// waits for the lock of the file ([`BUSY_TIMEOUT`]).
+    Shared {
+        /// The file.
+        path: PathBuf,
+        /// The connection between two calls (ADR
+        /// `the-stores-keep-a-connection`).
+        kept: KeptConnection,
+    },
 }
 
 /// The memory and the episode log of every agent, in one SQLite file.
@@ -910,9 +918,10 @@ impl SqliteStores {
     /// database (ADR 0017).
     ///
     /// The fleet replicates the file, so only the fleet replication may
-    /// checkpoint the WAL. Each call opens a connection with the checkpoint
-    /// off, and closes it at once. A connection that is not the last one open does
-    /// not checkpoint at its close.
+    /// checkpoint the WAL. The stores keep one connection with the
+    /// checkpoint off, also at its close. It holds no transaction between
+    /// two calls, so it never blocks a checkpoint. Call
+    /// [`close_kept`](Self::close_kept) before the fleet closes the file.
     ///
     /// # Errors
     ///
@@ -922,7 +931,10 @@ impl SqliteStores {
         let path = path.as_ref().to_path_buf();
         prepare(&connect_shared(&path)?)?;
         Ok(Self {
-            source: Source::Shared(path),
+            source: Source::Shared {
+                path,
+                kept: KeptConnection::default(),
+            },
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
             kept: Mutex::new(None),
@@ -945,6 +957,16 @@ impl SqliteStores {
             return Err(StoreError::Sqlite(rusqlite::Error::InvalidQuery));
         }
         prepare(&conn)
+    }
+
+    /// Closes the connection that the stores keep on a shared file, for
+    /// good. The fleet must be the last to close its file. A later call
+    /// opens its own connection and closes it. Stores with a file of their
+    /// own keep their connection.
+    pub fn close_kept(&self) {
+        if let Source::Shared { kept, .. } = &self.source {
+            kept.close();
+        }
     }
 
     fn with_connection(mut conn: Connection) -> Result<Self, StoreError> {
@@ -1127,7 +1149,7 @@ impl SqliteStores {
     /// call under the file and line of its caller (ADR sql-profiling).
     ///
     /// The call waits for the connection: for the lock of the held one, or
-    /// for the open of its own on the shared file. The profile counts that
+    /// for an open on the shared file when none is kept. The profile counts that
     /// time as the wait of the call.
     #[track_caller]
     fn connected<T, E: From<rusqlite::Error>>(
@@ -1143,10 +1165,22 @@ impl SqliteStores {
                 let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
                 profiler.run(db, site, asked.elapsed(), &mut conn, f)
             }
-            Source::Shared(path) => {
-                let mut conn = connect_shared(path)?;
-                profiler.attach(&mut conn, db)?;
-                profiler.run(db, site, asked.elapsed(), &mut conn, f)
+            Source::Shared { path, kept } => {
+                let mut conn = if let Some(conn) = kept.take() {
+                    conn
+                } else {
+                    let mut conn = connect_shared(path)?;
+                    profiler.attach(&mut conn, db)?;
+                    conn
+                };
+                let answer = profiler.run(db, site, asked.elapsed(), &mut conn, f);
+                // A call that failed may leave a state that the next call
+                // must not see, such as an attached file. So its connection
+                // closes.
+                if answer.is_ok() {
+                    kept.give_back(conn);
+                }
+                answer
             }
         }
     }
@@ -1174,7 +1208,7 @@ impl SqliteStores {
     /// write waits for.
     #[track_caller]
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T, Failure>) -> Result<T, AgentError> {
-        let shared = matches!(self.source, Source::Shared(_));
+        let shared = matches!(self.source, Source::Shared { .. });
         self.connected(|conn| {
             if !shared {
                 return f(conn);
@@ -1645,7 +1679,7 @@ pub fn is_busy(error: &rusqlite::Error) -> bool {
 /// The file must exist: the part that keeps it open creates it. The
 /// connection does not checkpoint after a commit
 /// (`wal_autocheckpoint = 0`) or at its close, and it waits up to 5 s for a
-/// lock. Close it at the end of each call.
+/// lock. Close it before that part closes the file.
 ///
 /// # Errors
 ///

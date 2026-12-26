@@ -228,9 +228,9 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
         .join(run.id.to_string());
     // One run measures at a time. So the arms of a run that a crash
     // stopped can go, and a run that a restart put back starts clean.
-    remove_arms(&settings.projects.dir.get().join(ARMS_DIR));
+    remove_arms(settings.projects.dir.get().join(ARMS_DIR)).await;
     let measured = measure(stores, settings, &run, &root).await;
-    remove_arms(&root);
+    remove_arms(root).await;
     let ending = match measured {
         Measured::Ended(ending) => ending,
         Measured::Superseded => return Ok(Pass::Superseded),
@@ -255,12 +255,19 @@ pub async fn pass(stores: &SqliteStores, settings: &Settings, now: i64) -> Resul
     }
 }
 
-/// Removes the arm folder `root`.
-fn remove_arms(root: &Path) {
-    if let Err(error) = std::fs::remove_dir_all(root)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!(%error, dir = %root.display(), "the arms of a mutant run stay on the disk");
+/// Removes the arm folder `root`. The build folders of the arms hold
+/// gigabytes in many files, so the blocking pool does it, and the daemon
+/// keeps its worker threads.
+async fn remove_arms(root: PathBuf) {
+    let removed = tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&root) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            tracing::warn!(%error, dir = %root.display(), "the arms of a mutant run stay on the disk");
+        }
+        _ => {}
+    })
+    .await;
+    if let Err(error) = removed {
+        tracing::warn!(%error, "the removal of the arms did not end");
     }
 }
 

@@ -264,3 +264,19 @@ PR is not a destructive action."
 - **Not built yet**: `run_code` in a project, `project_fetch`, the
   toolchains, `[projects] limits` and `egress`, and the branch record in
   the inbox. They come with the engine release.
+
+## Amendment: the base is the default branch of the repository
+
+2026-12-26. A project with no `base` took `main`. zerg writes the project
+list from its GitHub roles and names no `base`, so the first
+`project_sync` of each repository with another default branch failed.
+
+- **`project_sync` asks the remote** with `git ls-remote --symref`, and
+  records the answer in `refs/remotes/origin/HEAD` of the git folder.
+  `propose_branch`, `open_pr` and the checks read that ref. A renamed
+  default branch needs a sync and no change of the config.
+- **A `base` in the config wins.** Then no sync asks the remote.
+- **zerg writes no `base`.** The remote knows its default branch, and a
+  copy in the config would go stale.
+- A checkout from an older `lg` has no such ref. Its base stays `main`
+  until the next sync.

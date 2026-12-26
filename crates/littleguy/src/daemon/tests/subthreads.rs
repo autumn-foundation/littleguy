@@ -757,6 +757,26 @@ mod asking {
         .await;
     }
 
+    /// A client can hold its handle, so the daemon of the thread stays open.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deadline_ends_the_wait_of_an_open_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(CountingBackend::default());
+        let config = sandbox_config(None, 2);
+        let daemon = open_asking(dir.path(), &config, &backend);
+        serving(dir.path(), daemon, |handle| async move {
+            let one = new_thread(&handle, "k-1").await;
+            let thread = handle.thread(one).await.unwrap();
+            let asked = thread.ask(request("c-1", "run echo hi")).await.unwrap();
+            approval_of(&asked);
+            until(&handle, one, SubthreadPhase::Idle).await;
+            assert_eq!(waiting(&handle).await, []);
+            assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+            drop(thread);
+        })
+        .await;
+    }
+
     /// No message and no decision comes. The deadline alone ends the wait,
     /// and the status of the host says when it needs a tick for that.
     #[tokio::test(flavor = "multi_thread")]

@@ -219,6 +219,27 @@ impl Seed {
     }
 }
 
+/// What the loop of a thread does next.
+enum Next {
+    /// Runs a job.
+    Job(Sent),
+    /// Drives the run, whose deadline passed.
+    Drive,
+    /// Closes the daemon.
+    End,
+}
+
+/// Waits until `deadline`, or for ever with none. It waits a second at
+/// least, so a deadline that a drive cannot clear never makes a loop spin.
+async fn passed(deadline: Option<i64>) {
+    let Some(at) = deadline else {
+        return std::future::pending().await;
+    };
+    let left = u64::try_from(at.saturating_sub(now_ms())).unwrap_or(0);
+    let nap = Duration::from_millis(left).max(Duration::from_secs(1));
+    tokio::time::sleep(nap).await;
+}
+
 /// A running daemon of a thread.
 struct Running {
     /// The queue of its loop. The loop ends when the last sender goes, so
@@ -573,12 +594,22 @@ impl Threads {
         self.settle(&mut daemon, &stores, id).await;
         let mut closing = self.closing.subscribe();
         loop {
-            let sent = tokio::select! {
-                sent = jobs.recv() => sent,
-                _ = closing.wait_for(|closing| *closing) => None,
+            // A client can hold its handle for longer than a decision
+            // waits. So the host knows the deadline now, and the loop
+            // drives it.
+            let deadline = self.keep_wake(&daemon, id);
+            let next = tokio::select! {
+                sent = jobs.recv() => sent.map_or(Next::End, Next::Job),
+                _ = closing.wait_for(|closing| *closing) => Next::End,
+                () = passed(deadline) => Next::Drive,
             };
-            let Some(Sent { job, from }) = sent else {
-                break;
+            let Sent { job, from } = match next {
+                Next::Job(sent) => sent,
+                Next::Drive => {
+                    self.settle(&mut daemon, &stores, id).await;
+                    continue;
+                }
+                Next::End => break,
             };
             let span = crate::telemetry::job_span(&from, job.kind());
             let turn = Box::pin(self.job(&mut daemon, &stores, id, job));
@@ -596,14 +627,16 @@ impl Threads {
     }
 
     /// Keeps the deadline of the thread `id` while it waits for a
-    /// decision, so the tick of the host drives it then.
-    fn keep_wake(&self, daemon: &Daemon, id: SubthreadId) {
+    /// decision, so the tick of the host drives it then. Returns it.
+    fn keep_wake(&self, daemon: &Daemon, id: SubthreadId) -> Option<i64> {
         let at = daemon.waiting.and_then(|_| daemon.next_wake_ms());
         let mut wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
         match at {
             Some(at) => wakes.insert(id, at),
             None => wakes.remove(&id),
         };
+        drop(wakes);
+        at
     }
 
     /// Opens the daemon of the thread `id`. The third part ships its file

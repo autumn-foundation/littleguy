@@ -64,8 +64,10 @@ Two causes give that error.
 
 ## Consequences
 
-- The files themselves are still lost with the disk. Shipping the workspace
-  is the next step, and this decision stays as its fallback.
+- The files themselves are still lost with the disk of a home with no
+  `[durability]`. With it, they ship and come back
+  ([ADR](the-workspace-ships-to-the-replica.md)), and this decision stays as
+  the fallback.
 - Two databases in one folder still share `workspace/` (issue #678). A
   start there finds the newer snapshot of the other database and clears
   nothing. The Files page of the older one then shows those files.

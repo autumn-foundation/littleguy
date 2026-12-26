@@ -20,45 +20,16 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # The files of the fleet. One job builds and publishes them, so a release
-  # never waits for Windows, and two commits never publish out of order.
+  # The files of the fleet. This part builds and publishes them alone, so a
+  # release never waits for Windows. Two runs never publish at once or out
+  # of order, and a run is never cancelled halfway. The newest commit that
+  # waits takes the place of an older one.
   linux:
-    name: Linux x86_64 release
-    # The oldest supported runner, so the binary needs an old glibc only.
-    runs-on: ubuntu-22.04
-    timeout-minutes: 90
-    # Two runs never publish at once, and a run is never cancelled halfway.
-    # The newest commit that waits takes the place of an older one.
+    name: Linux
+    uses: ./.github/workflows/release-linux.yml
     concurrency:
       group: release-${{ github.ref }}
       cancel-in-progress: false
-    outputs:
-      published: ${{ steps.publish.outcome == 'success' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build lg and its SHA-256
-        id: lg
-        run: cargo xtask dist
-      # A failed build of another program never holds back the lg of the
-      # fleet. The job still fails.
-      - name: Build lg-brain and its SHA-256
-        if: ${{ !cancelled() && steps.lg.outcome == 'success' }}
-        run: cargo xtask dist-brain
-      - name: Build lg-acp and its SHA-256
-        if: ${{ !cancelled() && steps.lg.outcome == 'success' }}
-        run: cargo xtask dist-acp
-      # A push to main replaces the `edge` prerelease. A `v*` tag makes its
-      # release.
-      - name: Publish the release
-        id: publish
-        if: ${{ !cancelled() && steps.lg.outcome == 'success' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: cargo xtask release
 
   # The programs of the other systems join the release of their own commit.
   # `cargo xtask release-add` adds nothing when a newer commit replaced
@@ -73,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        os: [macos-26, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     concurrency:

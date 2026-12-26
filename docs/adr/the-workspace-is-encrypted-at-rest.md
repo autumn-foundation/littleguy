@@ -67,7 +67,9 @@ Two facts of the engine shape the change:
   ring. Such a home needs `LG_SAN_MATEO_KEY` at each later start.
 - A malformed `LG_SAN_MATEO_KEY` stops the start, also with no
   `[san_mateo]` section.
-- A backup needs `house-keys.json` and `workspace/` together.
+- A backup needs `house-keys.json` and `workspace/` together. The replica of
+  `[durability]` holds the sealed `workspace-key` beside the snapshots
+  ([ADR](the-workspace-ships-to-the-replica.md)).
 - An `lg` from before this change cannot read an encrypted workspace, so a
   downgrade loses the use of the files until the next upgrade.
 - An encrypted snapshot takes about a third more disk, because the

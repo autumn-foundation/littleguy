@@ -185,14 +185,15 @@ fn an_outcome_file_gives_each_mutant() {
 }
 
 #[test]
-fn a_failed_or_missing_baseline_is_not_ok() {
+fn a_failed_baseline_is_distinct_from_a_missing_one() {
     assert!(
         !parse_outcomes(&outcomes("Failure", &[]))
             .unwrap()
             .baseline_ok
     );
     let none = r#"{"outcomes": []}"#;
-    assert!(!parse_outcomes(none).unwrap().baseline_ok);
+    let error = parse_outcomes(none).unwrap_err();
+    assert!(error.to_string().contains("no baseline result"));
     assert!(parse_outcomes("{").is_err());
 }
 

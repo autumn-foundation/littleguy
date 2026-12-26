@@ -240,22 +240,24 @@ fn outcome_of(summary: &str) -> Option<Outcome> {
     }
 }
 
-/// The report of `mutants.out/outcomes.json`. A file with no baseline, or
-/// a baseline that did not succeed, has a failed baseline. The report
-/// drops a mutant with another summary.
+/// The report of `mutants.out/outcomes.json`. Only an explicit
+/// baseline success passes. Unknown mutant summaries are ignored.
 ///
 /// # Errors
 ///
-/// Returns an error when `text` is not the JSON of an outcome file.
+/// Returns an error when `text` is not the JSON of an outcome file or
+/// the tool reported no baseline.
 pub fn parse_outcomes(text: &str) -> Result<ArmReport, ReadError> {
     let doc: Value = serde_json::from_str(text).map_err(|e| ReadError(e.to_string()))?;
     let items = doc["outcomes"]
         .as_array()
         .ok_or_else(|| ReadError(String::from("the file has no outcomes")))?;
     let mut report = ArmReport::default();
+    let mut saw_baseline = false;
     for item in items {
         let summary = item["summary"].as_str().unwrap_or_default();
         if item["scenario"].as_str() == Some("Baseline") {
+            saw_baseline = true;
             report.baseline_ok = summary == "Success";
             continue;
         }
@@ -265,6 +267,11 @@ pub fn parse_outcomes(text: &str) -> Result<ArmReport, ReadError> {
         if let (true, Some(outcome)) = (fits(name), outcome_of(summary)) {
             report.mutants.insert(name.to_owned(), outcome);
         }
+    }
+    if !saw_baseline {
+        return Err(ReadError(String::from(
+            "outcomes.json contains no baseline result",
+        )));
     }
     Ok(report)
 }

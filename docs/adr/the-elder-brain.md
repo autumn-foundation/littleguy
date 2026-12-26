@@ -74,6 +74,11 @@ and which assistant knows a thing at all.
   directory. The book of the builds names the backup that the process read
   when it stopped. That backup gets the error, and later builds read it
   last, so one large memory never keeps the others out.
+- **A read that hangs ends alone.** A download has 15 minutes, and a restore
+  has 10. Then the backup gets the error, and the build goes on. Nothing can
+  stop the thread of a restore that hangs. So `lg-brain` exits after that
+  build, and the Sprite starts it again. The status names the backup that a
+  build reads, and for how long already.
 - **The crate has a gate of its own.** DuckDB is a large C++ build. So
   `cargo xtask brain` runs clippy and the tests of this crate, in a CI job
   of its own. The other commands leave the crate out, and the coverage

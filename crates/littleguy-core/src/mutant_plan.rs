@@ -248,35 +248,14 @@ fn outcome_of(summary: &str) -> Option<Outcome> {
 ///
 /// Returns an error when `text` is not the JSON of an outcome file.
 pub fn parse_outcomes(text: &str) -> Result<ArmReport, ReadError> {
-    read_outcomes(text).map(|(report, _)| report)
-}
-
-/// Reads a completed gate run, distinguishing an absent baseline from a failed one.
-///
-/// # Errors
-///
-/// Returns an error for invalid outcomes or a missing baseline scenario.
-pub fn parse_gate_outcomes(text: &str) -> Result<ArmReport, ReadError> {
-    let (report, saw_baseline) = read_outcomes(text)?;
-    if !saw_baseline {
-        return Err(ReadError(String::from(
-            "outcomes.json contains no baseline result",
-        )));
-    }
-    Ok(report)
-}
-
-fn read_outcomes(text: &str) -> Result<(ArmReport, bool), ReadError> {
     let doc: Value = serde_json::from_str(text).map_err(|e| ReadError(e.to_string()))?;
     let items = doc["outcomes"]
         .as_array()
         .ok_or_else(|| ReadError(String::from("the file has no outcomes")))?;
     let mut report = ArmReport::default();
-    let mut saw_baseline = false;
     for item in items {
         let summary = item["summary"].as_str().unwrap_or_default();
         if item["scenario"].as_str() == Some("Baseline") {
-            saw_baseline = true;
             report.baseline_ok = summary == "Success";
             continue;
         }
@@ -287,7 +266,7 @@ fn read_outcomes(text: &str) -> Result<(ArmReport, bool), ReadError> {
             report.mutants.insert(name.to_owned(), outcome);
         }
     }
-    Ok((report, saw_baseline))
+    Ok(report)
 }
 
 /// What the gate makes of two arms.

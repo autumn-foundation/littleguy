@@ -1462,3 +1462,29 @@ async fn startup_keeps_the_opening_epoch_when_the_lease_lapses() {
     fleet.close().await;
     assert_eq!(epoch, Some(1));
 }
+
+/// A forced move can recover the last shipped row, not the final local write.
+#[tokio::test(flavor = "multi_thread")]
+async fn forced_move_after_failed_ship_recovers_only_the_shipped_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let saved = dir.path().join("saved");
+    let (a, b) = (dir.path().join("volume-a"), dir.path().join("volume-b"));
+    let table = Arc::new(Table::default());
+    serve_once(&a, &replica, "lg-a", &table, "shipped").await;
+    let fleet = open_long_lease(&a, &replica, &table).await;
+    let runtime = fleet.tenant().unwrap().runtime().to_path_buf();
+    std::fs::rename(&replica, &saved).unwrap();
+    std::fs::write(&replica, b"offline").unwrap();
+    write_runtime(&runtime, "local");
+    fleet.close().await;
+    assert_eq!(table.live(), vec![String::from("lg-a")]);
+    assert_eq!(runtime_row(&runtime), "local");
+
+    std::fs::remove_file(&replica).unwrap();
+    std::fs::rename(&saved, &replica).unwrap();
+    table.give_to("lg-b");
+    let fleet = open_owned(&b, &replica, "lg-b", &table).await.unwrap();
+    assert_eq!(runtime_row(fleet.tenant().unwrap().runtime()), "shipped");
+    fleet.close().await;
+}

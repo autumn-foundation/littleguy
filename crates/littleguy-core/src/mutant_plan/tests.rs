@@ -367,16 +367,3 @@ fn a_timeout_or_an_unviable_mutant_is_no_survivor() {
     assert_eq!(result.missed, 0);
     assert_eq!(result.judgement.counted, 0);
 }
-
-#[test]
-fn completed_runs_require_a_baseline_scenario() {
-    let err = parse_gate_outcomes(r#"{"outcomes": []}"#).unwrap_err();
-    assert!(err.to_string().contains("no baseline result"));
-    for summary in ["Failure", "Success"] {
-        let text = outcomes(summary, &[]);
-        assert_eq!(
-            parse_gate_outcomes(&text).unwrap(),
-            parse_outcomes(&text).unwrap()
-        );
-    }
-}

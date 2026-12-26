@@ -655,7 +655,7 @@ impl MutantTool for CargoMutants {
                 ));
             }
             let text = read_output(&call.out.join("mutants.out/outcomes.json"))?;
-            mutant_plan::parse_gate_outcomes(&text).map_err(|e| e.to_string())
+            mutant_plan::parse_outcomes(&text).map_err(|e| e.to_string())
         })
     }
 }

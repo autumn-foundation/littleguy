@@ -764,7 +764,7 @@ mod tests {
             name: name.to_owned(),
             integration: String::from("github"),
             repo: String::from("acme/app"),
-            base: String::from("main"),
+            base: None,
             unattended,
             sprite: false,
         };

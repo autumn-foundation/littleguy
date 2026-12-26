@@ -351,8 +351,8 @@ pub use jobs::{
 };
 pub use plan::{PlanConfig, PlanOps};
 pub use projects::{
-    DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools,
-    ProjectsConfig, is_project_name,
+    MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools, ProjectsConfig,
+    is_project_name,
 };
 pub use reversibility::{ReversibilityConfig, ReversibilityMode};
 pub use run_env::{
@@ -6775,7 +6775,7 @@ mod tests {
                 name: String::from("app"),
                 integration: String::from("github"),
                 repo: String::from("acme/app"),
-                base: String::from("main"),
+                base: None,
                 unattended: false,
                 sprite: false,
             })
@@ -6814,6 +6814,11 @@ mod tests {
         );
         assert!(bad(&format!("{}{}", one(""), one(""))).contains("two projects"));
         assert!(bad(&one("base = \"a..b/../c\"\n")).contains("branch"));
+        let dev = parse(&one("base = \"dev/next\"\n"))
+            .unwrap()
+            .projects
+            .unwrap();
+        assert_eq!(dev.projects[0].base.as_deref(), Some("dev/next"));
         assert!(bad("[projects]\ngit_url = \"http://zerg.example/git\"\n").contains("https"));
         assert!(
             bad("[[projects.project]]\nname = \"App\"\nintegration = \"github\"\nrepo = \"a/b\"\n")

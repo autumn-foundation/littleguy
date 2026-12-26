@@ -129,7 +129,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 44;
+pub const SCHEMA_VERSION: i64 = 45;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -221,7 +221,8 @@ CREATE TABLE IF NOT EXISTS goal_notes (
     goal  INTEGER NOT NULL,
     text  TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
-    key   TEXT UNIQUE
+    key   TEXT UNIQUE,
+    before_ms INTEGER
 );
 CREATE TABLE IF NOT EXISTS skill_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1826,6 +1827,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 44 (ADR `a-memory-edit-takes-back-its-own-write`): what a
     // tracked add changed, or what an undo did, so a retry answers the same.
     ("memory_edits", "outcome", "TEXT"),
+    // Version 45 (ADR `a-plan-write-takes-back-itself`): the next check of
+    // the goal before a progress note, so an undo of the note restores it.
+    ("goal_notes", "before_ms", "INTEGER"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

@@ -2025,7 +2025,7 @@ git_token_env = "ZERG_MCP_TOKEN"           # the git proxy takes no grant token
 name = "app"
 integration = "github"
 repo = "acme/app"
-# base = "main"
+# base = "trunk"       # the default is the default branch of the repository
 # unattended = false   # true lets a heartbeat code here, builds included
 # sprite = false       # zerg writes true when the project has a project Sprite
 ```
@@ -2206,6 +2206,10 @@ force_path_style = true
 # access_key_id_env = "LG_REPLICA_ACCESS_KEY_ID"          # the defaults
 # secret_access_key_env = "LG_REPLICA_SECRET_ACCESS_KEY"
 ```
+
+The files of `workspace/` do not ship. After a new disk, littleguy starts
+with an empty workspace and a wake tells you which files it remembers
+([ADR](docs/adr/a-lost-workspace-starts-empty.md)).
 
 With the `aletheia` feature, the AletheiaDB memory lives in
 `<root>/memory/<owner>.aletheia/`. It ships a generation, a whole backup,

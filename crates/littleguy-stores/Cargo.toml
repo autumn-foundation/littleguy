@@ -126,6 +126,10 @@ required-features = ["plans"]
 name = "news_fixture"
 
 [[example]]
+name = "ticks_fixture"
+required-features = ["self-debug"]
+
+[[example]]
 name = "skills_fixture"
 required-features = ["skills"]
 
@@ -176,6 +180,10 @@ name = "kept_news_settle_once"
 
 [[test]]
 name = "kept_news_read_once"
+
+[[test]]
+name = "tick_log_trim_reads_little"
+required-features = ["self-debug"]
 
 [lints]
 workspace = true

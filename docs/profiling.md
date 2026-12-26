@@ -44,6 +44,7 @@ cargo xtask profile daemon --tool dhat
 cargo xtask profile daemon --tool memcheck --messages 3
 cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
 cargo xtask profile daemon --messages 45 --reads 10 # and the reads of the owner
+cargo xtask profile daemon --messages 45 --pages 10 # and the chat page and its polls
 cargo xtask profile daemon --messages 300 --restart # only the next start
 ```
 
@@ -65,6 +66,12 @@ owner reads the history, the rhythm, the diary and the spend N times
 through `lg`, and the summary prints the cost of one read. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
+
+With `--pages N` a browser tab of the owner signs in, opens the chat N
+times, and polls the news and the unread badge after each. An open tab
+polls once a minute. The summary prints the cost of one page and of one
+poll in its handler, without the middleware of autumn-web and without the
+one hash of the assets that the first page takes.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of

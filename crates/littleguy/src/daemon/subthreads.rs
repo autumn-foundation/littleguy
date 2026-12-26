@@ -954,14 +954,14 @@ impl Threads {
     /// since.
     #[cfg(feature = "self-debug")]
     async fn spend(&self, main: &View, since_ms: i64) -> Option<Response> {
-        let rows = self
-            .thread_spend(since_ms)
-            .await
-            .inspect_err(|error| {
+        let (rows, missed) = match self.thread_spend(since_ms).await {
+            Ok(spent) => spent,
+            Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "the spend of the side threads was not read");
-            })
-            .unwrap_or_default();
-        if rows.is_empty() {
+                (Vec::new(), true)
+            }
+        };
+        if rows.is_empty() && !missed {
             return None;
         }
         match main.answer(&Request::Spend { since_ms }).await? {
@@ -974,7 +974,7 @@ impl Threads {
                 Some(Response::Spend {
                     since_ms,
                     models,
-                    partial,
+                    partial: partial || missed,
                 })
             }
             Ok(other) => Some(other),
@@ -982,20 +982,31 @@ impl Threads {
         }
     }
 
-    /// One row a model of what the threads spent since `since_ms`.
+    /// One row a model of what the threads spent since `since_ms`, and
+    /// whether the file of a thread did not come back to a new host.
     #[cfg(feature = "self-debug")]
-    async fn thread_spend(&self, since_ms: i64) -> Result<Vec<crate::protocol::ModelSpend>> {
+    async fn thread_spend(
+        &self,
+        since_ms: i64,
+    ) -> Result<(Vec<crate::protocol::ModelSpend>, bool)> {
         let seed = self.seed()?;
         let Some(stores) = seed.stores(false)? else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
-        let files: Vec<PathBuf> = stores
-            .subthreads()?
-            .iter()
-            .filter(|thread| thread.active_ms >= since_ms)
-            .map(|thread| seed.file_of(thread))
-            .filter(|file| file.exists())
-            .collect();
+        let mut threads = stores.subthreads()?;
+        threads.retain(|thread| thread.active_ms >= since_ms);
+        let (mut files, mut missed) = (Vec::new(), false);
+        for thread in &threads {
+            match self.level(&seed, thread).await {
+                // A thread with no message yet has no file.
+                Ok(file) if file.exists() => files.push(file),
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(id = %thread.id, error = %format!("{error:#}"), "the spend of a side thread was not read");
+                    missed = true;
+                }
+            }
+        }
         let rows = tokio::task::spawn_blocking(move || {
             let mut rows = Vec::new();
             for file in files {
@@ -1026,7 +1037,7 @@ impl Threads {
             sum.cost_usd_micros += count(row.cost_usd_micros);
             sum.unpriced_calls += count(row.unpriced);
         }
-        Ok(models.into_values().collect())
+        Ok((models.into_values().collect(), missed))
     }
 }
 

@@ -561,6 +561,81 @@ async fn the_spend_counts_the_threads() {
     .await;
 }
 
+/// A durable store that is the folder `from`, or one that never answers.
+#[cfg(feature = "self-debug")]
+#[derive(Debug)]
+struct Shelf {
+    from: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "self-debug")]
+impl crate::subthreads::Files for Shelf {
+    fn settle(&self, folder: &str, file: &Path) -> anyhow::Result<()> {
+        let from = self.from.as_ref().context("the store is away")?;
+        for kept in std::fs::read_dir(from.join(folder))? {
+            let kept = kept?;
+            std::fs::copy(kept.path(), file.with_file_name(kept.file_name()))?;
+        }
+        Ok(())
+    }
+
+    fn ship(&self, _: &str, _: &Path) -> anyhow::Result<Box<dyn Send>> {
+        Ok(Box::new(()))
+    }
+}
+
+/// A new host has the rows of the threads and none of their files.
+#[cfg(feature = "self-debug")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_spend_brings_back_the_files_of_the_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &config(), &Arc::default());
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        say(&handle, one, "c-1", "hello").await;
+    })
+    .await;
+    let kept = dir
+        .path()
+        .join("kept")
+        .join(dir_of_thread(dir.path()).file_name().unwrap());
+    std::fs::create_dir_all(&kept).unwrap();
+    for file in std::fs::read_dir(dir_of_thread(dir.path())).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), kept.join(file.file_name())).unwrap();
+        }
+    }
+    for (from, expected) in [
+        (None, (0, true)),
+        (Some(dir.path().join("kept")), (1, false)),
+    ] {
+        std::fs::remove_dir_all(dir.path().join("threads")).unwrap();
+        let extras = Extras {
+            thread_files: Some(Arc::new(Shelf { from })),
+            ..Extras::default()
+        };
+        let model: Arc<dyn AgentModel> = Arc::new(MemoryModel::default());
+        let db = dir.path().join("lg.db");
+        let daemon = Daemon::open_with(&db, &config(), model, UID, false, extras).unwrap();
+        serving(dir.path(), daemon, move |handle| async move {
+            // The main chat keeps a day of its log, so only a thread can make
+            // the answer partial.
+            let since_ms = Timestamp::now().as_millisecond() - 86_400_000;
+            let answer = ask(&handle, Request::Spend { since_ms }).await;
+            let Response::Spend {
+                models, partial, ..
+            } = answer
+            else {
+                panic!("the spend comes back: {answer:?}");
+            };
+            let calls: u64 = models.iter().map(|row| row.calls).sum();
+            assert_eq!((calls, partial), expected, "{models:?}");
+        })
+        .await;
+    }
+}
+
 #[cfg(feature = "sandbox")]
 mod asking {
     use std::sync::atomic::Ordering;

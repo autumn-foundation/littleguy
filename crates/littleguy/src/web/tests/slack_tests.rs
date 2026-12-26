@@ -51,6 +51,18 @@ async fn slack_rig() -> (Rig, FakeSlack) {
     (rig, fake)
 }
 
+/// The signature covers the body, so a hook of Slack reads a body before it
+/// knows who sent it. It takes no more than Slack sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_hook_reads_no_huge_body_of_a_stranger() {
+    let (rig, _fake) = slack_rig().await;
+    let huge = "a".repeat(8 * 1024 * 1024);
+    for path in [EVENTS, INTERACTIONS] {
+        let request = rig.client.post(path).body(huge.clone());
+        request.send().await.assert_status(413);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_events_hook_answers_the_challenge_with_a_good_signature_only() {
     let (rig, _fake) = slack_rig().await;

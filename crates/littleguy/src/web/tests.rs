@@ -796,6 +796,49 @@ async fn a_loopback_hook_serves_the_pages_too() {
         .assert_status(200);
 }
 
+/// A hook that reads its whole body, as the hooks of Slack do.
+#[autumn_web::post("/hooks/length")]
+async fn length(body: axum::body::Bytes) -> String {
+    body.len().to_string()
+}
+
+/// A caller who sends a byte a second holds the hook for a bounded time.
+#[tokio::test(start_paused = true)]
+async fn a_body_that_trickles_in_does_not_hold_a_hook() {
+    use std::time::Duration;
+
+    use autumn_plugin_markstream::sse::stream;
+    use axum::body::{Body, Bytes};
+    use tower::ServiceExt as _;
+
+    let plan = Plan::of(&hooked("0.0.0.0:8080"));
+    let app = TestApp::new()
+        .config(settings(&plan))
+        .routes(autumn_web::routes![length])
+        .layer(edge(&plan))
+        .build()
+        .into_router();
+    let send = |body: Body| {
+        let request = axum::http::Request::post("/hooks/length")
+            .body(body)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(300), app.clone().oneshot(request))
+    };
+    let whole = send(Body::from("0123456789")).await.unwrap().unwrap();
+    assert_eq!(whole.status(), 200);
+
+    let drip = stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Some((
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"a")),
+            (),
+        ))
+    });
+    let slow = send(Body::from_stream(drip)).await;
+    let slow = slow.expect("the hook waits for the whole body").unwrap();
+    assert_eq!(slow.status(), 400);
+}
+
 #[test]
 fn the_edge_admits_only_the_hooks_on_a_public_bind() {
     let public = Edge::of(&Plan::of(&hooked("0.0.0.0:8080")));

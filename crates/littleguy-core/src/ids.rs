@@ -44,6 +44,15 @@ pub enum IdError {
         /// The id type.
         kind: &'static str,
     },
+    /// The text is not a number.
+    #[error("the {kind} is not a number")]
+    NotANumber {
+        /// The id type.
+        kind: &'static str,
+    },
+    /// The number 0 is the main chat, not a side thread.
+    #[error("a side thread is never number 0")]
+    MainSeat,
 }
 
 /// The device names Windows refuses as a file name, with or without an
@@ -157,6 +166,75 @@ id_type!(
     "owner name"
 );
 
+/// The number of a side thread (ADR `a-littleguy-has-side-threads`).
+///
+/// It is never 0, which is the seat of the main chat
+/// ([`crate::subthread::MAIN_SEAT`]). It shows as `#3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct SubthreadId(u32);
+
+impl SubthreadId {
+    /// Checks `number` and wraps it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `number` is 0.
+    pub const fn new(number: u32) -> Result<Self, IdError> {
+        if number == 0 {
+            return Err(IdError::MainSeat);
+        }
+        Ok(Self(number))
+    }
+
+    /// The id as a number.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// The seat of the thread in the kernel.
+    #[must_use]
+    pub fn seat(self) -> u64 {
+        u64::from(self.0)
+    }
+}
+
+impl TryFrom<u32> for SubthreadId {
+    type Error = IdError;
+
+    fn try_from(number: u32) -> Result<Self, Self::Error> {
+        Self::new(number)
+    }
+}
+
+impl From<SubthreadId> for u32 {
+    fn from(id: SubthreadId) -> Self {
+        id.0
+    }
+}
+
+impl std::str::FromStr for SubthreadId {
+    type Err = IdError;
+
+    /// Reads `3` or `#3`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.strip_prefix('#')
+            .unwrap_or(text)
+            .parse::<u32>()
+            .map_err(|_| IdError::NotANumber {
+                kind: "thread number",
+            })
+            .and_then(Self::new)
+    }
+}
+
+impl fmt::Display for SubthreadId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
 /// The retry key of one tool call: the engine's effect key of the run,
 /// the tool round and the provider call id (issue #474).
 ///
@@ -215,6 +293,19 @@ mod tests {
             let b = call_key(&ctx(&run_b, step_b, &call_b));
             proptest::prop_assert_eq!(a == b, same);
         }
+    }
+
+    #[test]
+    fn a_thread_number_reads_with_or_without_its_mark() {
+        let three = SubthreadId::new(3).unwrap();
+        assert_eq!("3".parse(), Ok(three));
+        assert_eq!("#3".parse(), Ok(three));
+        assert_eq!(three.to_string(), "#3");
+        assert_eq!(three.seat(), 3);
+        assert_eq!("0".parse::<SubthreadId>(), Err(IdError::MainSeat));
+        assert!("main".parse::<SubthreadId>().is_err());
+        assert_eq!(serde_json::to_string(&three).unwrap(), "3");
+        assert!(serde_json::from_str::<SubthreadId>("0").is_err());
     }
 
     #[test]

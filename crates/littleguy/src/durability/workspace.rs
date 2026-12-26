@@ -95,6 +95,18 @@ impl Place {
         }
     }
 
+    /// The workspace of a side thread of this owner, which ships under the
+    /// replica key `root`. It lives beside `file`, the runtime of the
+    /// thread. The data key stays the one of the owner.
+    #[cfg(feature = "subthreads")]
+    pub(super) fn of_thread(self, root: &str, file: &Path) -> Self {
+        Self {
+            root: format!("{root}/workspace/"),
+            folder: crate::tools::workspace_for(file),
+            ..self
+        }
+    }
+
     /// The names that the replica holds.
     fn list(&self) -> Result<BTreeSet<String>> {
         let keys = self
@@ -162,7 +174,10 @@ impl Place {
         }
         // The key comes before the house keys open, which would make a new
         // one.
-        if encrypted {
+        //
+        // A side thread can have files when the main chat has none. Its
+        // files come back later, so the key comes back for them too.
+        if encrypted || self.ships_key()? {
             self.pull_key()?;
         }
         if pulled > 0 {
@@ -204,6 +219,15 @@ impl Place {
             Ok(true)
         };
         write(&scratch)
+    }
+
+    /// Whether the replica holds the data key of the owner.
+    fn ships_key(&self) -> Result<bool> {
+        let keys = self
+            .destination
+            .list(&self.key)
+            .map_err(|error| refused("listing", &self.key, &error))?;
+        Ok(keys.contains(&self.key))
     }
 
     /// Brings back the sealed data key of the encrypted snapshots.

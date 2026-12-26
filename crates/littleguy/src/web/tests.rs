@@ -1351,6 +1351,8 @@ async fn a_tick_of_a_stopped_daemon_is_an_error() {
 mod relay_tests;
 #[cfg(feature = "slack")]
 mod slack_tests;
+#[cfg(feature = "subthreads")]
+mod subthread_tests;
 mod unread_tests;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2820,9 +2822,10 @@ impl autumn_harvest::sandbox::SandboxBackend for Echo {
     }
 }
 
+/// A rig whose model asks for each `run_code` call, and whose sandbox runs
+/// nothing.
 #[cfg(feature = "sandbox")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_that_waits_is_decided_in_the_chat() {
+async fn asking_rig() -> Rig {
     let mut config = config(false);
     config.tools.files = false;
     config.sandbox = Some(littleguy_core::SandboxConfig {
@@ -2842,7 +2845,13 @@ async fn a_call_that_waits_is_decided_in_the_chat() {
         sandbox: Some(runtime),
         ..daemon::Extras::default()
     };
-    let rig = rig_extras(&config, None, Arc::new(Saver), extras).await;
+    rig_extras(&config, None, Arc::new(Saver), extras).await
+}
+
+#[cfg(feature = "sandbox")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_waits_is_decided_in_the_chat() {
+    let rig = asking_rig().await;
     let token = sign_in(&rig).await;
 
     // No call waits: the chat shows no card.
@@ -3627,11 +3636,12 @@ const OPEN_PAGES: [&str; 2] = ["/login", "/logout"];
 
 /// A query with each field that a page reads, so the handler of each GET
 /// route runs, and not only its extractor.
-const QUERY: &str = "before=1&key=x&turns=1&tail=1&kept=1&hidden=1&days=7";
+const QUERY: &str = "open=1&page=1&asks=1&before=1&key=x&turns=1&tail=1&kept=1&hidden=1&days=7";
 
 /// A form with each field that a page reads, so the handler of each POST
 /// route runs, and not only its extractor.
-const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
+const FORM: &str =
+    "text=x&title=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
 
 /// `pattern` with each `{name}` part as `1`, as a caller would send it.
 fn filled(pattern: &str) -> String {

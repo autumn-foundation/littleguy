@@ -280,15 +280,38 @@
   // The calls that wait show as cards under the thread. An answer may
   // leave one, so the cards load again after each answer.
   const cards = () => {
-    if (document.getElementById("pending")) {
-      htmx.ajax("GET", "/chat/pending", { target: "#pending", swap: "outerHTML" });
+    const src = document.getElementById("pending")?.dataset.src;
+    if (src) {
+      htmx.ajax("GET", src, { target: "#pending", swap: "outerHTML" });
     }
   };
+
+  // The list of the side threads shows what each one does now.
+  const threads = () => {
+    const list = document.getElementById("threads");
+    if (list) {
+      htmx.trigger(list, "lg-threads");
+    }
+  };
+
+  // A side thread can be in a turn when its page opens. The box waits for
+  // the end of that turn, which takes this element away.
+  let joined = document.getElementById("working") !== null;
+  if (joined) {
+    setBusy(true);
+  }
+  document.body.addEventListener("htmx:afterSettle", () => {
+    if (joined && !document.getElementById("working")) {
+      joined = false;
+      settle();
+    }
+  });
 
   // The answer settles with its whole text, or fails.
   const settle = () => {
     setBusy(false);
     cards();
+    threads();
     keepUp();
     box.focus();
   };

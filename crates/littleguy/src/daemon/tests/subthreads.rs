@@ -569,6 +569,15 @@ mod asking {
     use super::*;
 
     fn open_asking(dir: &Path, config: &Config, backend: &Arc<CountingBackend>) -> Daemon {
+        open_with(dir, config, backend, Arc::new(MemoryModel::default()))
+    }
+
+    fn open_with(
+        dir: &Path,
+        config: &Config,
+        backend: &Arc<CountingBackend>,
+        model: Arc<dyn AgentModel>,
+    ) -> Daemon {
         let backend: Arc<dyn autumn_harvest::sandbox::SandboxBackend> = Arc::clone(backend) as _;
         let runtime =
             crate::sandbox::runtime_on(backend, config.sandbox.as_ref().unwrap()).unwrap();
@@ -576,7 +585,6 @@ mod asking {
             sandbox: Some(runtime),
             ..Extras::default()
         };
-        let model = Arc::new(MemoryModel::default());
         Daemon::open_with(&dir.join("lg.db"), config, model, UID, false, extras).unwrap()
     }
 
@@ -680,6 +688,75 @@ mod asking {
         .await;
     }
 
+    /// Lists the skills after each command, in the same turn.
+    #[cfg(feature = "skill-catalog")]
+    #[derive(Debug, Default)]
+    struct ThenSkills(MemoryModel);
+
+    #[cfg(feature = "skill-catalog")]
+    impl AgentModel for ThenSkills {
+        fn chat<'a>(
+            &'a self,
+            request: &'a ChatRequest,
+        ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+            use autumn_harvest_agent::ContentPart;
+            let ran = littleguy_core::op_plan::before_tail(&request.messages)
+                .last()
+                .is_some_and(|message| {
+                    message.content.iter().any(|part| {
+                        matches!(part, ContentPart::ToolResult { content, .. }
+                            if content.contains("stdout"))
+                    })
+                });
+            Box::pin(async move {
+                let mut answer = self.0.chat(request).await?;
+                if ran {
+                    answer.content = vec![ContentPart::ToolCall {
+                        id: String::from("call-2"),
+                        name: String::from("discover_skills"),
+                        arguments: serde_json::json!({"query": "report"}),
+                    }];
+                    answer.stop_reason = autumn_harvest_agent::StopReason::ToolUse;
+                }
+                Ok(answer)
+            })
+        }
+    }
+
+    /// The daemon that opens for the decision goes on with the old turn, and
+    /// no message of the owner readied its skills.
+    #[cfg(feature = "skill-catalog")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_after_a_restart_finds_the_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelf = dir.path().join("skills");
+        crate::skills::write(&shelf, "weekly-report", "Write the report.", "Do.", "mark").unwrap();
+        let backend = Arc::new(CountingBackend::default());
+        let mut config = sandbox_config(None, 3600);
+        config.refine = Some(littleguy_core::RefineConfig::default());
+        let open = || {
+            open_with(
+                dir.path(),
+                &config,
+                &backend,
+                Arc::new(ThenSkills::default()),
+            )
+            .with_skills_dir(shelf.clone())
+        };
+        serving(dir.path(), open(), |handle| async move {
+            let one = new_thread(&handle, "k-1").await;
+            let asked = ask(&handle, beside(one, request("c-1", "run echo hi"))).await;
+            approval_of(&asked);
+        })
+        .await;
+        serving(dir.path(), open(), |handle| async move {
+            let id = waiting(&handle).await[0].0;
+            let ran = reply(ask(&handle, Request::Approve { id }).await);
+            assert!(ran.contains("weekly-report"), "{ran}");
+        })
+        .await;
+    }
+
     /// No message and no decision comes. The deadline alone ends the wait,
     /// and the status of the host says when it needs a tick for that.
     #[tokio::test(flavor = "multi_thread")]
@@ -695,14 +772,16 @@ mod asking {
             approval_of(&asked);
             let wait = async {
                 loop {
-                    if let Some(at) = handle.status().await.unwrap().next_wake_ms {
-                        break at;
+                    // The daemon has a later wake of its own.
+                    if let Some(at) = handle.status().await.unwrap().next_wake_ms
+                        && (before..before + 10_000).contains(&at)
+                    {
+                        break;
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             };
-            let at = tokio::time::timeout(LONG, wait).await.unwrap();
-            assert!((before..before + 10_000).contains(&at), "{at} {before}");
+            tokio::time::timeout(LONG, wait).await.unwrap();
             until(&handle, one, SubthreadPhase::Idle).await;
             assert_eq!(waiting(&handle).await, []);
             assert_eq!(backend.runs.load(Ordering::SeqCst), 0);

@@ -628,6 +628,9 @@ impl Threads {
             None => None,
         };
         daemon.start_beside(&seed.view).await?;
+        // The drive at the open can go on with a turn that waited. So the
+        // daemon knows its marks and its skills folder before it.
+        daemon.ready_one_shot().await?;
         Ok((daemon, stores, ship))
     }
 

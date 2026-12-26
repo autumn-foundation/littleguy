@@ -2165,7 +2165,8 @@ due timers and answers once the runs block, so the host stays awake while
 they work. Call it from a cron. With `[hooks]`, the app serves on the
 hooks address, and the pages serve only when that address is loopback.
 With `SLACK_SIGNING_SECRET`, Slack calls its own two hooks, and the Slack
-signature guards them.
+signature guards them. The app holds at most 256 connections, and a caller
+gets 10 s for the head of a request and 30 s for its body.
 [ADR 0015](docs/adr/0015-hooks-that-wake-the-host.md) explains the design.
 
 On a Sprite, run `lg serve` as a service, so a cold boot starts it again,

@@ -198,7 +198,9 @@ fn a_stranger_with_half_a_body_is_refused_before_the_body() -> TestResult {
         ("/hooks/owner", 401),
         ("/hooks/wake", 401),
         ("/hooks/handoff", 404),
-        // The scan for a form token reads the body of a form.
+        ("/hooks/tick", 401),
+        // autumn-web looks for its own tokens in the body of a form.
+        ("/health", 405),
         ("/nothing", 404),
     ] {
         let part = format!(

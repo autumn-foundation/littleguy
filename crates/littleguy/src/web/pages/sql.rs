@@ -6,11 +6,14 @@
 //! file and line. It asks the daemon with an owner request, as each page
 //! does. A reset clears the totals, so the owner can measure one action.
 
+use std::time::Duration;
+
 use autumn_web::AppState;
 use autumn_web::prelude::*;
 use autumn_web::reexports::axum::response::{IntoResponse, Redirect, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
+use littleguy_stores::sql_profile::pressure::Stall;
 use littleguy_stores::sql_profile::{self, Plan, Slow, SlowKind, Snapshot, StatementStat, millis};
 
 use super::{Answer, Request, ask, bar, note, page, signed, unread, when};
@@ -130,6 +133,21 @@ fn connections(snapshot: &Snapshot) -> Markup {
     }
 }
 
+/// What the machine was short of during a slow entry, or `None` when it was
+/// short of nothing that the page can show.
+fn shortage(stall: Stall) -> Option<String> {
+    let parts: Vec<String> = [
+        ("the disk", stall.io),
+        ("a core", stall.cpu),
+        ("memory", stall.memory),
+    ]
+    .into_iter()
+    .filter(|(_, took)| *took >= Duration::from_millis(1))
+    .map(|(name, took)| format!("{name} for {}", millis(took)))
+    .collect();
+    (!parts.is_empty()).then(|| format!("the machine waited on {}", parts.join(", ")))
+}
+
 /// The last slow statements and calls.
 fn slow_list(list: &[Slow]) -> Markup {
     html! {
@@ -159,6 +177,9 @@ fn slow_list(list: &[Slow]) -> Markup {
                                         }
                                         @if !slow.paused.is_zero() {
                                             " (the process paused for " (millis(slow.paused)) " of it)"
+                                        }
+                                        @if let Some(short) = shortage(slow.stall) {
+                                            " (" (short) ")"
                                         }
                                     }
                                     td { code { (slow.site.as_deref().unwrap_or("-")) } }
@@ -277,7 +298,6 @@ fn sites(snapshot: &Snapshot) -> Markup {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
     use littleguy_stores::sql_profile::{DbName, PlanFlags, Profiler};
 
@@ -323,5 +343,34 @@ mod tests {
         assert!(html.contains("scans wakes in full"), "{html}");
         assert!(html.contains("class=\"flagged\""), "{html}");
         assert!(html.contains("role=\"alert\""), "{html}");
+    }
+
+    #[test]
+    fn a_slow_entry_names_what_the_machine_was_short_of() {
+        assert_eq!(shortage(Stall::default()), None);
+        // A share under a millisecond would show as 0.
+        let tiny = Stall {
+            cpu: Duration::from_micros(400),
+            ..Stall::default()
+        };
+        assert_eq!(shortage(tiny), None);
+        let entry = Slow {
+            at_ms: 0,
+            db: DbName::Stores,
+            kind: SlowKind::Call,
+            took: Duration::from_secs(10),
+            site: None,
+            paused: Duration::ZERO,
+            stall: Stall {
+                io: Duration::from_millis(9_500),
+                memory: Duration::from_millis(250),
+                ..Stall::default()
+            },
+        };
+        let page = slow_list(&[entry]).into_string();
+        assert!(
+            page.contains("(the machine waited on the disk for 9500.00 ms, memory for 250.00 ms)"),
+            "{page}"
+        );
     }
 }

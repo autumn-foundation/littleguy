@@ -8,12 +8,12 @@
 
 use std::panic::Location;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use autumn_harvest_agent::AgentError;
 use rusqlite::Connection;
 
+use crate::kept_connection::KeptConnection;
 use crate::runtime_state::open;
 use crate::sql_profile::{self, DbName};
 
@@ -83,15 +83,7 @@ impl RuntimeFile for PathBuf {
 #[derive(Debug)]
 pub struct RuntimeReads {
     db: PathBuf,
-    kept: Mutex<Kept>,
-}
-
-/// The connection between two reads.
-#[derive(Debug, Default)]
-struct Kept {
-    conn: Option<Connection>,
-    /// Whether no connection may stay after its read.
-    closed: bool,
+    kept: KeptConnection,
 }
 
 impl RuntimeReads {
@@ -100,7 +92,7 @@ impl RuntimeReads {
     pub fn new(db: impl Into<PathBuf>) -> Self {
         Self {
             db: db.into(),
-            kept: Mutex::default(),
+            kept: KeptConnection::default(),
         }
     }
 
@@ -117,31 +109,7 @@ impl RuntimeReads {
     /// write cannot checkpoint the WAL, so the runtime must close last. A
     /// later read opens its own connection and closes it.
     pub fn close(&self) {
-        let conn = {
-            let mut kept = self.kept();
-            kept.closed = true;
-            kept.conn.take()
-        };
-        drop(conn);
-    }
-
-    fn kept(&self) -> std::sync::MutexGuard<'_, Kept> {
-        self.kept.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Keeps `conn` for the next read, unless one is kept already or the
-    /// reads are closed. Then it closes, after the lock.
-    fn give_back(&self, conn: Connection) {
-        let spare = {
-            let mut kept = self.kept();
-            if kept.closed || kept.conn.is_some() {
-                Some(conn)
-            } else {
-                kept.conn = Some(conn);
-                None
-            }
-        };
-        drop(spare);
+        self.kept.close();
     }
 }
 
@@ -157,7 +125,7 @@ impl RuntimeFile for RuntimeReads {
         read: impl FnOnce(&Connection) -> Result<T, AgentError>,
     ) -> Result<T, AgentError> {
         let site = Location::caller();
-        let kept = self.kept().conn.take();
+        let kept = self.kept.take();
         let mut conn = match kept {
             Some(conn) => conn,
             None => open(&self.db).map_err(|error| fail(&error))?,
@@ -167,7 +135,7 @@ impl RuntimeFile for RuntimeReads {
                 read(conn)
             });
         if answer.is_ok() {
-            self.give_back(conn);
+            self.kept.give_back(conn);
         }
         answer
     }
@@ -231,7 +199,7 @@ mod tests {
             })
             .unwrap();
         assert!(!inner);
-        assert!(reads.kept().conn.is_some());
+        assert!(reads.kept.stays());
         assert!(reads.read(fail, marked).unwrap());
     }
 
@@ -258,9 +226,9 @@ mod tests {
         let reads = RuntimeReads::new(&db);
         for _ in 0..2 {
             reads.read(fail, marked).unwrap();
-            let conn = reads.kept().conn.take().unwrap();
+            let conn = reads.kept.take().unwrap();
             conn.execute("DELETE FROM harvest_signals", []).unwrap_err();
-            reads.give_back(conn);
+            reads.kept.give_back(conn);
         }
     }
 
@@ -280,7 +248,7 @@ mod tests {
             !reads.read(fail, marked).unwrap(),
             "a late read still answers"
         );
-        assert!(reads.kept().conn.is_none());
+        assert!(!reads.kept.stays());
         writer
             .execute(
                 "INSERT INTO harvest_executions (exec_id, workflow_name, input_json, state) \

@@ -1736,6 +1736,11 @@ impl Drop for Daemon {
         self.state_reader.close();
         self.owner_reads.close();
         self.commits.close();
+        // The fleet must close the tenant database last. A task that still
+        // holds the stores then opens its own connection for each call.
+        if let Some(stores) = &self.kit.stores {
+            stores.close_kept();
+        }
     }
 }
 

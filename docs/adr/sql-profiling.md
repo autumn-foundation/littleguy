@@ -109,7 +109,14 @@ schema version. Four reads change:
   showed holds of 600 s and 1,800 s that stalled nothing. A thread notes
   the time each second (`sql_profile::pause`). A gap past 6 s is a pause.
   Each slow entry records how much of it was a pause, and the SQL page
-  says so.
+  says so. Only the rest of its time makes a call slow, and only that
+  counts in the totals and in the `ms` of the log. SQLite times a
+  statement with the wall clock, which jumps at a wake, so the time of a
+  statement stops at the time of its call.
+- **A machine that is short.** A slow entry says how much of its time the
+  machine waited on the disk, a core or memory (`sql_profile::pressure`,
+  ADR `the-stores-keep-a-connection`). Without it, a lookup by key that
+  took 282 ms looked like a slow query.
 - **A bound on a hold.** A store call takes a closure that is not
   `async`, so it cannot hold the connection across an await. It can still
   block on something other than SQLite. In a test, or with
@@ -121,7 +128,8 @@ schema version. Four reads change:
   a `StateReader` with its connection, the running run and the newest
   snapshot, and walks only the events after its last read. The engine
   gains the `harvest_entity_state` projection on SQLite in
-  autumn-harvest#3088. littleguy reads it after the engine upgrade.
+  autumn-harvest#3088. The reader takes its row since ADR
+  `the-stores-keep-a-connection`.
 
 - **The skills listing.** Each view of the goals, skills, patches and
   scripts tabs reads it. It read the vet, the accepted drafts, the eval

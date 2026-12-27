@@ -44,6 +44,7 @@ cargo xtask profile daemon --tool dhat
 cargo xtask profile daemon --tool memcheck --messages 3
 cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
 cargo xtask profile daemon --messages 45 --reads 10 # and the reads of the owner
+cargo xtask profile daemon --messages 45 --pages 10 # and the chat page and its polls
 cargo xtask profile daemon --messages 300 --restart # only the next start
 ```
 
@@ -65,6 +66,12 @@ owner reads the history, the rhythm, the diary and the spend N times
 through `lg`, and the summary prints the cost of one read. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
+
+With `--pages N` a browser tab of the owner signs in, opens the chat N
+times, and polls the news and the unread badge after each. An open tab
+polls once a minute. The summary prints the cost of one page and of one
+poll in its handler, without the middleware of autumn-web and without the
+one hash of the assets that the first page takes.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of
@@ -218,3 +225,28 @@ daemon now keeps one connection for these reads (ADR
 `strace` counts 2,472 syscalls for 80 reads after 45 messages, down from
 7,982. What is left of a history and a rhythm read walks each op of the
 history, so it grows with the history.
+
+### The pages: an open tab
+
+The run of 2026-12-26 read the chat page and the polls of an open tab,
+which repeat once a minute. Each read decoded the state of the assistant,
+built the thread and hashed each turn, also when no message came since the
+last read. The daemon now keeps the decoded conversation until the engine
+records a new snapshot (ADR `a-page-decodes-the-conversation-once`). The
+numbers are the mean of `--pages 10`, in the handler of the request.
+
+| Path | Before | After |
+|---|---|---|
+| Chat page, 45 messages | 1,234,125 | 465,081 (-62%) |
+| Chat page, 200 messages | 1,228,738 | 465,997 (-62%) |
+| News poll, 45 messages | 1,132,751 | 362,880 (-68%) |
+| News poll, 200 messages | 1,130,966 | 364,469 (-68%) |
+| Badge poll, 45 messages | 549,122 | 112,205 (-80%) |
+| Badge poll, 200 messages | 545,451 | 113,027 (-79%) |
+| State read of one op, 45 messages | 749,483 | 535,262 (-29%) |
+| State read of one op, 200 messages | 921,407 | 594,238 (-36%) |
+
+One op falls by 1.0% to 1.6%. The window holds 80 messages, so the cost of
+a page is the same after 45 and after 200 messages. What is left of a
+badge poll is mostly SQL: the check of the run, the kept news and the seen
+mark.

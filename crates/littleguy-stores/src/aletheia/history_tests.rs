@@ -60,6 +60,9 @@ async fn a_cleared_episode_is_found_as_of_a_time_before_the_clear() {
     assert_eq!(past[0].kind, RecallKind::Episode);
     assert_eq!(past[0].at_ms, 1_700_000_000_000);
     assert!(!past[0].current, "the clear removed it");
+    // The engine dates the clear in microseconds, and an as-of time is a
+    // whole millisecond. So the millisecond of the clear is before it.
+    tick().await;
     let after = dentist(&store, Some(now_ms())).await;
     assert_eq!(after, Vec::new(), "gone as of a time after the clear");
 }

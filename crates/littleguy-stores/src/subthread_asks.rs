@@ -1,0 +1,606 @@
+//! What the main chat asks of its side threads (ADR
+//! `a-littleguy-has-side-threads`).
+//!
+//! A message of the main chat to a thread is a row here before any turn
+//! runs. The daemon runs the rows of a thread one after another, and a
+//! restart goes on with the rows that wait. So the tool call that writes
+//! one never waits for the turn, and no message gets lost.
+//!
+//! The row of the thread holds the state of its turn: who watches it,
+//! whether it owes the main chat a report, and whether it stops.
+
+use autumn_harvest_agent::AgentError;
+use littleguy_core::SubthreadId;
+use littleguy_core::subthread::{Marks, Phase, joined};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use super::SqliteStores;
+use super::subthreads::{COLUMNS, Opener, Subthread, find, phase_text, subthread};
+
+/// How long the same message to one thread counts as a loop.
+pub const REPEAT_MS: i64 = 60 * 60 * 1_000;
+
+/// One message from the main chat that waits for its turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ask {
+    /// Its row.
+    pub id: i64,
+    /// The key of the call that sent it. It is the message id of the turn.
+    pub key: String,
+    /// The message.
+    pub text: String,
+    /// Whether a person watched the run that sent it.
+    pub attended: bool,
+}
+
+/// Who asks, and how.
+#[derive(Debug, Clone, Copy)]
+pub struct Asker<'a> {
+    /// The key of the call. A retried call finds its first message.
+    pub key: &'a str,
+    /// Whether a person watched the run of the call.
+    pub attended: bool,
+    /// The marks of the main chat at the call.
+    pub marks: Marks,
+    /// The time now, in epoch milliseconds.
+    pub now_ms: i64,
+}
+
+/// What a message to a thread did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// It waits for its turn in this thread.
+    Waits(Subthread),
+    /// This thread has the same message already.
+    Repeat(Subthread),
+    /// The owner opened the thread, so only the owner writes in it.
+    OfOwner(Subthread),
+    /// The thread is archived.
+    Archived(Subthread),
+    /// No thread has the number.
+    Unknown,
+}
+
+/// The state of the turn of a thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Turn {
+    /// Whether a person watches it.
+    pub attended: bool,
+    /// Whether the main chat gets a report at its end.
+    pub owes: bool,
+    /// Whether the main chat stopped it.
+    pub stopping: bool,
+    /// The marks that the thread started with.
+    pub marks: Marks,
+}
+
+fn marks_in(conn: &Connection, id: SubthreadId) -> rusqlite::Result<Marks> {
+    conn.query_row(
+        "SELECT outside, colleague FROM subthreads WHERE id = ?1",
+        params![id.get()],
+        |row| {
+            Ok(Marks {
+                outside: row.get(0)?,
+                colleague: row.get(1)?,
+            })
+        },
+    )
+}
+
+/// The thread of the message that the call `key` sent before.
+fn asked_before(conn: &Connection, key: &str) -> rusqlite::Result<Option<Subthread>> {
+    let thread: Option<u32> = conn
+        .query_row(
+            "SELECT thread FROM subthread_asks WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(id) = thread.and_then(|number| SubthreadId::new(number).ok()) else {
+        return Ok(None);
+    };
+    find(conn, id)
+}
+
+fn put(
+    tx: &Transaction<'_>,
+    id: SubthreadId,
+    text: &str,
+    asker: &Asker<'_>,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO subthread_asks (key, thread, text, attended, at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![asker.key, id.get(), text, asker.attended, asker.now_ms],
+    )?;
+    Ok(())
+}
+
+impl SqliteStores {
+    /// Opens a side thread of the assistant with the message `brief`. The
+    /// thread takes the marks of the main chat. The same brief opens no
+    /// second thread while the first one is not archived.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn open_asked(
+        &self,
+        title: Option<&str>,
+        brief: &str,
+        asker: &Asker<'_>,
+    ) -> Result<Asked, AgentError> {
+        self.write(|tx| {
+            if let Some(thread) = asked_before(tx, asker.key)? {
+                return Ok(Asked::Waits(thread));
+            }
+            // The brief is the message with the key of its thread.
+            let mut statement = tx.prepare(&format!(
+                "SELECT {COLUMNS} FROM subthreads WHERE opener = ?1 AND phase != ?2 \
+                 AND key IN (SELECT key FROM subthread_asks \
+                             WHERE thread = subthreads.id AND text = ?3)"
+            ))?;
+            let same = statement
+                .query_row(
+                    params![
+                        Opener::Assistant.as_str(),
+                        phase_text(Phase::Archived),
+                        brief
+                    ],
+                    subthread,
+                )
+                .optional()?;
+            if let Some(thread) = same {
+                return Ok(Asked::Repeat(thread));
+            }
+            tx.execute(
+                "INSERT INTO subthreads \
+                 (key, title, opener, phase, created_ms, active_ms, outside, colleague) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)",
+                params![
+                    asker.key,
+                    title,
+                    Opener::Assistant.as_str(),
+                    phase_text(Phase::Idle),
+                    asker.now_ms,
+                    asker.marks.outside,
+                    asker.marks.colleague,
+                ],
+            )?;
+            let thread = tx.query_row(
+                &format!("SELECT {COLUMNS} FROM subthreads WHERE id = last_insert_rowid()"),
+                [],
+                subthread,
+            )?;
+            put(tx, thread.id, brief, asker)?;
+            Ok(Asked::Waits(thread))
+        })
+    }
+
+    /// Sends `text` from the main chat to the thread `id`, which the
+    /// assistant opened. The thread keeps the marks of the message. The same text again within [`REPEAT_MS`] is a
+    /// loop, and it is refused.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn ask_subthread(
+        &self,
+        id: SubthreadId,
+        text: &str,
+        asker: &Asker<'_>,
+    ) -> Result<Asked, AgentError> {
+        self.write(|tx| {
+            if let Some(thread) = asked_before(tx, asker.key)? {
+                return Ok(Asked::Waits(thread));
+            }
+            let Some(thread) = find(tx, id)? else {
+                return Ok(Asked::Unknown);
+            };
+            if thread.opener == Opener::Owner {
+                return Ok(Asked::OfOwner(thread));
+            }
+            if thread.phase == Phase::Archived {
+                return Ok(Asked::Archived(thread));
+            }
+            let repeated: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM subthread_asks \
+                 WHERE thread = ?1 AND at_ms > ?2 AND text = ?3)",
+                params![id.get(), asker.now_ms.saturating_sub(REPEAT_MS), text],
+                |row| row.get(0),
+            )?;
+            if repeated {
+                return Ok(Asked::Repeat(thread));
+            }
+            let marks = joined(asker.marks, marks_in(tx, id)?);
+            tx.execute(
+                "UPDATE subthreads SET outside = ?2, colleague = ?3 WHERE id = ?1",
+                params![id.get(), marks.outside, marks.colleague],
+            )?;
+            put(tx, id, text, asker)?;
+            Ok(Asked::Waits(thread))
+        })
+    }
+
+    /// The first message that waits for a turn of the thread `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub fn next_ask(&self, id: SubthreadId) -> Result<Option<Ask>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT id, key, text, attended FROM subthread_asks \
+                     WHERE thread = ?1 AND state = 'waits' ORDER BY id LIMIT 1",
+                    params![id.get()],
+                    |row| {
+                        Ok(Ask {
+                            id: row.get(0)?,
+                            key: row.get(1)?,
+                            text: row.get(2)?,
+                            attended: row.get(3)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    /// Ends the message `ask`: its turn took it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn end_ask(&self, ask: i64) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE subthread_asks SET state = 'done' WHERE id = ?1",
+                params![ask],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The threads with work for the daemon: a message that waits, or a
+    /// report that no wake brought yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub fn subthreads_with_work(&self) -> Result<Vec<SubthreadId>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id FROM subthreads WHERE phase != 'archived' AND (owes OR id IN \
+                 (SELECT thread FROM subthread_asks WHERE state = 'waits'))",
+            )?;
+            let rows = statement.query_map([], |row| row.get::<_, u32>(0))?;
+            let ids: Vec<u32> = rows.collect::<rusqlite::Result<_>>()?;
+            Ok(ids
+                .into_iter()
+                .filter_map(|id| SubthreadId::new(id).ok())
+                .collect())
+        })
+    }
+
+    /// The state of the turn of the thread `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub fn turn_of(&self, id: SubthreadId) -> Result<Option<Turn>, AgentError> {
+        self.read(|conn| {
+            let turn = conn
+                .query_row(
+                    "SELECT attended, owes, stopping FROM subthreads WHERE id = ?1",
+                    params![id.get()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((attended, owes, stopping)) = turn else {
+                return Ok(None);
+            };
+            Ok(Some(Turn {
+                attended,
+                owes,
+                stopping,
+                marks: marks_in(conn, id)?,
+            }))
+        })
+    }
+
+    /// Starts a turn of the thread `id`: whether a person watches it, and
+    /// whether it owes the main chat a report.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn begin_turn(
+        &self,
+        id: SubthreadId,
+        attended: bool,
+        owes: bool,
+    ) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE subthreads SET attended = ?2, owes = ?3, stopping = 0 WHERE id = ?1",
+                params![id.get(), attended, owes],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Notes that the main chat has the report of the thread `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn reported(&self, id: SubthreadId) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE subthreads SET owes = 0 WHERE id = ?1",
+                params![id.get()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Stops the thread `id` for the main chat: no message that waits runs,
+    /// the turn ends early, and it owes no report. The main chat stops only
+    /// a thread that the assistant opened.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn stop_asked(&self, id: SubthreadId) -> Result<Asked, AgentError> {
+        self.write(|tx| {
+            let Some(thread) = find(tx, id)? else {
+                return Ok(Asked::Unknown);
+            };
+            if thread.opener == Opener::Owner {
+                return Ok(Asked::OfOwner(thread));
+            }
+            let runs = matches!(thread.phase, Phase::Working | Phase::Waiting);
+            tx.execute(
+                "UPDATE subthread_asks SET state = 'stopped' WHERE thread = ?1 AND state = 'waits'",
+                params![id.get()],
+            )?;
+            tx.execute(
+                "UPDATE subthreads SET stopping = ?2, owes = 0 WHERE id = ?1",
+                params![id.get(), runs],
+            )?;
+            Ok(Asked::Waits(thread))
+        })
+    }
+
+    /// Notes that the stop of the thread `id` is done.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn stopped(&self, id: SubthreadId) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE subthreads SET stopping = 0 WHERE id = ?1",
+                params![id.get()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The text that names the files of the last merge of the thread `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read.
+    pub fn merge_base(&self, id: SubthreadId) -> Result<Option<String>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT base FROM subthreads WHERE id = ?1",
+                    params![id.get()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    /// Keeps `base` as the text that names the files of the last merge of
+    /// the thread `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot write.
+    pub fn set_merge_base(&self, id: SubthreadId, base: &str) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE subthreads SET base = ?2 WHERE id = ?1",
+                params![id.get(), base],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use littleguy_core::subthread::Event;
+
+    use super::*;
+
+    const CLEAN: Marks = Marks {
+        outside: false,
+        colleague: false,
+    };
+
+    const fn asker(key: &str, now_ms: i64) -> Asker<'_> {
+        Asker {
+            key,
+            attended: true,
+            marks: CLEAN,
+            now_ms,
+        }
+    }
+
+    fn stores() -> SqliteStores {
+        SqliteStores::open_in_memory().unwrap()
+    }
+
+    fn opened(stores: &SqliteStores, key: &str, brief: &str) -> Subthread {
+        match stores.open_asked(None, brief, &asker(key, 1)).unwrap() {
+            Asked::Waits(thread) => thread,
+            other => panic!("a new brief opens a thread: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_messages_of_a_thread_run_in_order_and_once() {
+        let stores = stores();
+        let thread = opened(&stores, "c1", "fix the docs");
+        assert_eq!(thread.opener, Opener::Assistant);
+        assert_eq!(opened(&stores, "c1", "fix the docs"), thread, "a retry");
+        for _ in 0..2 {
+            assert_eq!(
+                stores
+                    .ask_subthread(thread.id, "and the site", &asker("c2", 2))
+                    .unwrap(),
+                Asked::Waits(thread.clone())
+            );
+        }
+        assert_eq!(stores.subthreads_with_work().unwrap(), [thread.id]);
+        let first = stores.next_ask(thread.id).unwrap().unwrap();
+        assert_eq!(
+            (first.text.as_str(), first.attended),
+            ("fix the docs", true)
+        );
+        stores.end_ask(first.id).unwrap();
+        let second = stores.next_ask(thread.id).unwrap().unwrap();
+        assert_eq!(
+            (second.key.as_str(), second.text.as_str()),
+            ("c2", "and the site")
+        );
+        stores.end_ask(second.id).unwrap();
+        assert_eq!(stores.next_ask(thread.id).unwrap(), None);
+        assert_eq!(stores.subthreads_with_work().unwrap(), []);
+    }
+
+    #[test]
+    fn a_repeated_brief_or_message_is_a_loop() {
+        let stores = stores();
+        let one = opened(&stores, "c1", "fix the docs");
+        let again = stores
+            .open_asked(None, "fix the docs", &asker("c2", 9))
+            .unwrap();
+        assert_eq!(again, Asked::Repeat(one.clone()));
+        // A later message with that text is not the brief of its thread.
+        let two = opened(&stores, "c3", "fix the site");
+        stores
+            .ask_subthread(two.id, "once more", &asker("c4", 10))
+            .unwrap();
+        opened(&stores, "c5", "once more");
+        assert_eq!(
+            stores
+                .ask_subthread(two.id, "once more", &asker("c6", 11))
+                .unwrap(),
+            Asked::Repeat(two.clone())
+        );
+        assert_eq!(
+            stores
+                .ask_subthread(two.id, "once more", &asker("c7", 11 + REPEAT_MS))
+                .unwrap(),
+            Asked::Waits(two)
+        );
+        // An archived thread is out of the way.
+        stores.move_subthread(one.id, Event::Archive, 12).unwrap();
+        assert!(matches!(
+            stores.ask_subthread(one.id, "x", &asker("c8", 13)).unwrap(),
+            Asked::Archived(_)
+        ));
+        assert_ne!(opened(&stores, "c9", "fix the docs").id, one.id);
+    }
+
+    #[test]
+    fn the_main_chat_writes_only_in_its_own_threads() {
+        let stores = stores();
+        let owned = stores.open_subthread("k", None, Opener::Owner, 1).unwrap();
+        assert!(matches!(
+            stores
+                .ask_subthread(owned.id, "x", &asker("c1", 2))
+                .unwrap(),
+            Asked::OfOwner(_)
+        ));
+        assert!(matches!(
+            stores.stop_asked(owned.id).unwrap(),
+            Asked::OfOwner(_)
+        ));
+        let gone = SubthreadId::new(99).unwrap();
+        assert_eq!(
+            stores.ask_subthread(gone, "x", &asker("c2", 2)).unwrap(),
+            Asked::Unknown
+        );
+        assert_eq!(stores.stop_asked(gone).unwrap(), Asked::Unknown);
+        assert_eq!(stores.turn_of(gone).unwrap(), None);
+    }
+
+    #[test]
+    fn a_thread_keeps_each_mark_of_a_message() {
+        let stores = stores();
+        let clean = opened(&stores, "c1", "one");
+        let marked = Asker {
+            marks: Marks {
+                outside: true,
+                colleague: false,
+            },
+            ..asker("c2", 2)
+        };
+        let outside = |id| stores.turn_of(id).unwrap().unwrap().marks.outside;
+        assert!(!outside(clean.id));
+        stores.ask_subthread(clean.id, "x", &marked).unwrap();
+        assert!(outside(clean.id));
+        stores
+            .ask_subthread(clean.id, "y", &asker("c3", 3))
+            .unwrap();
+        assert!(outside(clean.id), "a clean message takes no mark away");
+        let open = Asker {
+            key: "c4",
+            ..marked
+        };
+        let Asked::Waits(second) = stores.open_asked(None, "two", &open).unwrap() else {
+            panic!("a marked chat opens a marked thread");
+        };
+        assert!(outside(second.id));
+    }
+
+    #[test]
+    fn a_stop_drops_the_messages_and_the_report() {
+        let stores = stores();
+        let id = opened(&stores, "c1", "one").id;
+        stores.stop_asked(id).unwrap();
+        assert_eq!(stores.next_ask(id).unwrap(), None);
+        assert!(
+            !stores.turn_of(id).unwrap().unwrap().stopping,
+            "nothing runs"
+        );
+        stores.begin_turn(id, false, true).unwrap();
+        stores.move_subthread(id, Event::Start, 2).unwrap();
+        let turn = stores.turn_of(id).unwrap().unwrap();
+        assert!(!turn.attended && turn.owes && !turn.stopping);
+        stores.stop_asked(id).unwrap();
+        let turn = stores.turn_of(id).unwrap().unwrap();
+        assert!(!turn.owes && turn.stopping);
+        stores.stopped(id).unwrap();
+        assert!(!stores.turn_of(id).unwrap().unwrap().stopping);
+    }
+
+    #[cfg(feature = "followups")]
+    #[test]
+    fn a_report_takes_no_place_in_the_chain_of_wakes() {
+        let stores = stores();
+        for n in 0..12 {
+            let key = format!("{}1:{n}", crate::wakes::REPORT_KEY);
+            stores.add_due_wake(&key, "done", 1).unwrap();
+        }
+        stores.add_wake("c1", 600_000, "look again", 0).unwrap();
+    }
+}

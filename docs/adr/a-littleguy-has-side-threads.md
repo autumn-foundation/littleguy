@@ -3,7 +3,8 @@
 ## Status
 
 Accepted, 2026-12-26. Mark asked for it and approved the design. This
-record covers step 1 of four. The later steps have their own section below.
+record covers steps 1 and 2 of four. The later steps have their own section
+below.
 
 ## Context
 
@@ -58,10 +59,54 @@ conversation in the same file waits for the first one, whatever `lg` does.
   hook. A thread takes messages, decisions and reads. Anything else goes to
   the main chat. The web page and `lg chat --thread` use the same door.
 
+### The main chat gives the jobs
+
+- **Three tools.** `threads` opens a thread, writes to it, stops it and
+  archives it. `read_thread` lists the threads, or reads the turns or one file
+  of a thread. `take_thread_files` merges the files back. Only the daemon of
+  `lg serve` has them. A side thread does not, so threads never nest.
+- **A message waits on disk.** Each message of the main chat is a row in
+  `subthread_asks` with the key of its tool call. The call returns at once,
+  and the thread runs its messages in order. A restart goes on with them.
+- **A report is a wake.** A turn that the main chat asked for ends with a wake
+  that is due now, so the main chat goes on by itself. The report has no
+  place in the count of chained wakes. A turn that the owner asked for gives
+  no report: the owner reads the answer in the thread. With `[tools] plans`
+  off there is no wake, and the main chat reads the thread itself.
+- **The owner's threads stay with the owner.** The main chat reads a thread
+  that the owner opened, but it never writes there. "Send to main chat" puts a
+  message in the box of the main chat that names the thread, and the owner
+  sends it. `lg threads send 3` does the same.
+- **No thread has more rights than the run that asked.** A turn that a
+  heartbeat asked for has the rules of a heartbeat. The kernel `attended`
+  says so.
+- **The marks travel with the text.** A message brings the marks of the main
+  chat, outside text and colleague, and the thread keeps them. The kernel
+  `joined` proves that no mark gets lost. The Rule of Two reads the flow
+  labels of the engine, so the run gets the label too: at its start, or with a
+  peer message that the engine labels and refuses. A message whose label
+  does not arrive does not run.
+- **A report brings no outside text.** A wake marks no chat. So the report of
+  a thread that holds outside text gives no answer and no file name. The main
+  chat reads it with `read_thread`, which sets the mark.
+- **A merge has a base.** A thread keeps the files that it started with, or
+  those of the last merge, because the engine deletes old snapshots. The
+  merge compares three sides with `swarm::three_way`. A file that both
+  sides changed changes nothing until the main chat names a side for it.
+  The kept files live in the workspace folder of the thread, so they ship to
+  the replica with its other files.
+- **A thread starts with the files of now.** The engine commits the files of
+  a turn at its end. So the call that opens a thread keeps the files of its
+  own turn, and the thread starts with those.
+- **A loop is refused, not a number.** The same brief while its first thread
+  is not archived, and the same message to one thread within an hour, are
+  refused.
+- **A stop ends the turn soon, not at once.** A turn that runs calls no more
+  tools. A turn that waits for the owner ends, with its request. Messages that
+  wait are dropped, and no report comes.
+
 ### The later steps
 
-2. The main chat opens, messages, reads and stops threads. They report to it,
-   and their files merge back.
 3. zerg shows the threads, and passes the messages through.
 4. Each thread gets a git worktree of a project.
 
@@ -74,7 +119,11 @@ conversation in the same file waits for the first one, whatever `lg` does.
   thread that ran 360 turns held the process at 90 to 100 MB of its own pages
   from the 80th turn on. The main chat alone held 60 MB after 60 turns. This
   is a debug build on one machine, with a stub model.
-- The files of a thread do not go back to the main chat until step 2.
+- Each report starts a turn of the main chat, and that turn costs tokens.
+- `read_thread` marks the main chat even when the thread holds no outside
+  text, because the label of a tool is fixed.
+- The files of a thread that the owner opened go back when the owner asks the
+  main chat to take them.
 - Two conversations can write the memory at once. The store keeps one writer,
   so a write waits for the other one, as it does for a reflection.
 - **`run_code` with a project is not held.** The hold is on the project tools

@@ -13,16 +13,17 @@ use littleguy_stores::runtime_reads::RuntimeReads;
 use littleguy_stores::runtime_state::StateReader;
 use serde_json::{Value, json};
 
+use crate::daemon::Conversation;
 use crate::protocol::Turn;
 
 /// The name of the tool.
 pub const READ_MAIN_CHAT: &str = "read_main_chat";
 
 /// The turns that a read gives when the call names no number.
-const DEFAULT_TURNS: usize = 10;
+pub const DEFAULT_TURNS: usize = 10;
 
 /// The most turns of one read.
-const MAX_TURNS: usize = 40;
+pub const MAX_TURNS: usize = 40;
 
 /// The most characters of one turn.
 const TURN_CHARS: usize = 4_000;
@@ -33,14 +34,15 @@ pub struct MainChat {
     /// The runtime database of the main chat.
     pub runtime: Arc<RuntimeReads>,
     /// The reader of its newest state.
-    pub state: Arc<StateReader>,
+    pub state: Arc<StateReader<Conversation>>,
     /// The assistant.
     pub assistant: AgentId,
 }
 
 /// The turns of `turns` that a call shows: those with `find` when it is
 /// set, and the newest `last` of them, oldest first.
-fn shown(turns: &[Turn], find: Option<&str>, last: usize) -> Vec<Value> {
+#[must_use]
+pub fn shown(turns: &[Turn], find: Option<&str>, last: usize) -> Vec<Value> {
     let words = find.map(str::to_lowercase);
     let picked: Vec<&Turn> = turns
         .iter()

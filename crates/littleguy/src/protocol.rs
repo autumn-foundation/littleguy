@@ -424,6 +424,9 @@ pub enum Request {
     /// How many turns that the assistant sent on its own came after the
     /// seen mark. Only the owner may.
     Unread,
+    /// What waits for the owner on each tab of the workspace page, as
+    /// counts. Only the owner may.
+    TabCounts,
     /// Keep `mark` as the point that the owner saw last, and drop the
     /// kept news that the page showed. Only the owner may.
     MarkSeen {
@@ -3138,6 +3141,20 @@ pub enum Response {
         /// How many.
         count: u64,
     },
+    /// What waits on each tab of the workspace page. Each count is the
+    /// count of the listing of its tab, with no regard to the council.
+    TabCounts {
+        /// The proposed goals.
+        goals: u32,
+        /// The skill drafts whose evals do not run.
+        skills: u32,
+        /// The patches that wait, or `None` when patches are off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patches: Option<u32>,
+        /// The script drafts, or `None` when scripts are off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scripts: Option<u32>,
+    },
     /// The seen mark is kept.
     Seen,
     /// The chat thread.
@@ -4232,6 +4249,7 @@ mod tests {
             Request::OverlayRollback,
             Request::History,
             Request::Unread,
+            Request::TabCounts,
             Request::MarkSeen {
                 mark: SeenMark {
                     turns: 4,
@@ -4292,6 +4310,32 @@ mod tests {
         }
         let chat = serde_json::to_value(Request::Pairs).unwrap();
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
+    }
+
+    /// An answer names no count of a tab that is off, and an answer without
+    /// one reads as off.
+    #[test]
+    fn the_tab_counts_round_trip() {
+        assert_eq!(
+            serde_json::to_string(&Request::TabCounts).unwrap(),
+            r#"{"kind":"tab_counts"}"#
+        );
+        for (patches, wire) in [
+            (None, r#"{"kind":"tab_counts","goals":1,"skills":2}"#),
+            (
+                Some(0),
+                r#"{"kind":"tab_counts","goals":1,"skills":2,"patches":0}"#,
+            ),
+        ] {
+            let answer = Response::TabCounts {
+                goals: 1,
+                skills: 2,
+                patches,
+                scripts: None,
+            };
+            assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Response>(wire).unwrap(), answer);
+        }
     }
 
     #[test]

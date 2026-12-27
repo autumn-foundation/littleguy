@@ -107,6 +107,57 @@ pub fn takes(holder: Option<u64>, seat: u64) -> (r: bool)
     // mirror-end takes
 }
 
+#[derive(Clone, Copy)]
+pub struct Marks {
+    pub outside: bool,
+    pub colleague: bool,
+}
+
+pub open spec fn carries_spec(from: Marks, to: Marks) -> bool {
+    (from.outside ==> to.outside) && (from.colleague ==> to.colleague)
+}
+
+// mirror: crates/littleguy-core/src/subthread.rs joined
+pub fn joined(from: Marks, to: Marks) -> (r: Marks)
+    ensures
+        // The thread has each mark of the message and each mark that it had.
+        carries_spec(from, r),
+        carries_spec(to, r),
+        // It gets no other mark.
+        r.outside ==> from.outside || to.outside,
+        r.colleague ==> from.colleague || to.colleague,
+{
+    // mirror-begin joined
+    Marks {
+        outside: from.outside || to.outside,
+        colleague: from.colleague || to.colleague,
+    }
+    // mirror-end joined
+}
+
+// mirror: crates/littleguy-core/src/subthread.rs attended
+pub fn attended(by_main: bool, watched: bool) -> (r: bool)
+    ensures
+        // A turn that the main chat asked for never has more rights than
+        // the run that asked.
+        by_main ==> r == watched,
+        !by_main ==> r,
+{
+    // mirror-begin attended
+    !by_main || watched
+    // mirror-end attended
+}
+
+/// A mark never gets lost over a chain of messages.
+pub proof fn marks_carry_on(one: Marks, two: Marks, three: Marks)
+    requires
+        carries_spec(one, two),
+        carries_spec(two, three),
+    ensures
+        carries_spec(one, three),
+{
+}
+
 /// The phase after each event of `events`, where an event that may not
 /// happen changes nothing.
 pub open spec fn run(phase: Phase, events: Seq<Event>) -> Phase

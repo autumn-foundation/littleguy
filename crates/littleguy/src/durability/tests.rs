@@ -1479,6 +1479,12 @@ async fn the_file_of_a_side_thread_follows_its_tenant() {
             .join("a".repeat(64))
             .join(key)
     };
+    let base = |file: &Path| {
+        let key = format!("{:016x}-{}", 1, "d".repeat(64));
+        crate::tools::workspace_for(file)
+            .join("c".repeat(64))
+            .join(key)
+    };
 
     let fleet = open_owned(&a, &replica, "lg-a", &table).await.unwrap();
     let files = fleet.subthread_files().unwrap();
@@ -1495,6 +1501,11 @@ async fn the_file_of_a_side_thread_follows_its_tenant() {
         drop(open);
         // The drop ships what the last tick did not see.
         drop(shipping);
+        // The main chat takes the files of a thread that rests.
+        let taken = base(&file);
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        std::fs::write(&taken, format!("\"base {value}\"")).unwrap();
+        files.ship_workspace(folder, &file).unwrap();
     }
     fleet.close().await;
 
@@ -1507,6 +1518,8 @@ async fn the_file_of_a_side_thread_follows_its_tenant() {
         assert_eq!(runtime_row(&file), value);
         let saved = std::fs::read_to_string(snapshot(&file)).unwrap();
         assert_eq!(saved, format!("\"{value}\""));
+        let taken = std::fs::read_to_string(base(&file)).unwrap();
+        assert_eq!(taken, format!("\"base {value}\""));
     }
     fleet.close().await;
 }

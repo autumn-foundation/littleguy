@@ -307,6 +307,7 @@ fn a_listing_of_the_daemon_reads_in_the_bridge() {
     assert_eq!(
         read(&Response::Approvals {
             entries: vec![ApprovalEntry {
+                subthread: None,
                 id: 1,
                 tool: String::from("run_code"),
                 text: String::from("x"),

@@ -10,6 +10,9 @@
 use anyhow::{Context as _, Result};
 use autumn_harvest_agent::{AgentOp, Control, WorkspaceMount, WorkspaceRef, sqlite};
 
+#[cfg(feature = "followups")]
+use littleguy_core::SubthreadId;
+
 use super::Daemon;
 
 /// The name of the folder that keeps the other snapshots of generation
@@ -18,9 +21,18 @@ fn aside_name(generation: u64) -> String {
     format!("{}.before-{generation:016x}", crate::tools::WORKSPACE_DIR)
 }
 
-/// What the assistant reads about the loss of `head`.
+/// What the main chat reads about the loss of `head`, the workspace of the
+/// side thread `thread` or its own.
 #[cfg(feature = "followups")]
-fn note(head: &WorkspaceRef) -> String {
+fn note(head: &WorkspaceRef, thread: Option<SubthreadId>) -> String {
+    if let Some(thread) = thread {
+        return format!(
+            "The workspace files of your side thread {thread} were gone from the disk: {} in \
+             all, {} bytes. That thread now has an empty workspace. Your own files are not \
+             part of this loss. Tell the owner.",
+            head.files, head.bytes,
+        );
+    }
     format!(
         "The files of your workspace were gone from the disk when lg started: {}, {} bytes. \
          Your workspace is now empty, and the file tools work again. Tell the owner now that \
@@ -112,8 +124,14 @@ impl Daemon {
         else {
             return;
         };
-        let key = format!("workspace-lost:{}", head.key());
-        if let Err(error) = self.book_due_wake(stores, &key, &note(head)) {
+        #[cfg(feature = "subthreads")]
+        let thread = self.kit.seat.as_ref().map(|seat| seat.id);
+        #[cfg(not(feature = "subthreads"))]
+        let thread = None;
+        // Two threads can lose the same copy.
+        let whose = thread.map_or_else(String::new, |thread| format!(":{thread}"));
+        let key = format!("workspace-lost:{}{whose}", head.key());
+        if let Err(error) = self.book_due_wake(stores, &key, &note(head, thread)) {
             tracing::warn!(error = %format!("{error:#}"), "no wake tells of the lost files");
         }
     }
@@ -125,4 +143,22 @@ impl Daemon {
         reason = "the build with follow-ups reads the daemon"
     )]
     const fn tell_of_loss(&self, _: &WorkspaceRef) {}
+}
+
+#[cfg(all(test, feature = "followups"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_note_names_the_thread_that_lost_its_files() {
+        let head = WorkspaceRef {
+            digest: String::from("d"),
+            bytes: 3,
+            files: 1,
+            generation: 1,
+        };
+        assert!(note(&head, None).starts_with("The files of your workspace"));
+        let thread = SubthreadId::new(3).unwrap();
+        assert!(note(&head, Some(thread)).contains("side thread #3"));
+    }
 }

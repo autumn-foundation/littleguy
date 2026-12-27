@@ -167,31 +167,54 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -
     let Some(owner) = web.owner(&call.owner) else {
         return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
     };
-    let request = match call.request {
+    // A chat of a side thread streams from the loop of that thread, and the
+    // status of each answer is that of the whole assistant (ADR
+    // `a-littleguy-has-side-threads`).
+    #[cfg(feature = "subthreads")]
+    let (speaker, beside, request) = match call.request {
+        Request::InSubthread { thread, request }
+            if crate::daemon::subthreads::streams(&request) =>
+        {
+            match owner.handle.thread(thread).await {
+                Ok(speaker) => (speaker, true, *request),
+                Err(error) => {
+                    let answer = Answer::Error {
+                        message: format!("{error:#}"),
+                    };
+                    let status = owner.handle.status_beside().await;
+                    return with_status(json(&answer), status);
+                }
+            }
+        }
+        request => (owner.handle.clone(), false, request),
+    };
+    #[cfg(not(feature = "subthreads"))]
+    let (speaker, beside, request) = (owner.handle.clone(), false, call.request);
+    let request = match request {
         Request::ChatStream { message_id, text } => {
-            let pieces = owner.handle.chat_live_as(message_id, text);
-            return streamed(pieces, owner.handle.clone());
+            let pieces = speaker.chat_live_as(message_id, text);
+            return streamed(pieces, owner.handle.clone(), beside);
         }
         // An editor chat or decision streams its tool and editor calls
         // too, so a bridge behind a control plane works as on the socket
         // (ADR `the-assistant-in-an-editor`).
         #[cfg(feature = "acp")]
         request @ (Request::EditorChat { .. } | Request::EditorDecide { .. }) => {
-            let pieces = owner.handle.editor_live(request);
-            return streamed(pieces, owner.handle.clone());
+            let pieces = speaker.editor_live(request);
+            return streamed(pieces, owner.handle.clone(), beside);
         }
         // The op waits for this answer and holds the loop, so it never
         // goes through the loop.
         #[cfg(feature = "acp")]
         Request::EditorAnswer { call, answer } => {
-            let answer = owner.handle.editor_answer(&call, answer);
+            let answer = speaker.editor_answer(&call, answer);
             return with_status(json(&answer), owner.handle.side_status());
         }
         // The op holds the loop while it runs, so a stop never goes
         // through the loop.
         #[cfg(feature = "acp")]
         Request::EditorStop { message_id } => {
-            let answer = owner.handle.editor_stop(&message_id);
+            let answer = speaker.editor_stop(&message_id);
             return with_status(json(&answer), owner.handle.side_status());
         }
         request => request,
@@ -245,18 +268,31 @@ fn line(value: &impl Serialize) -> String {
 /// The body has the lines of the socket protocol: a [`Piece`] line for
 /// each piece, then the response line. A [`StatusLine`] ends it. The call
 /// stays open until the answer, so the host stays awake. The message id
-/// of the caller keeps the op idempotent, as with `chat`.
+/// of the caller keeps the op idempotent, as with `chat`. With `beside`,
+/// a side thread answers, and its status never waits for a long turn of
+/// the main chat.
 ///
 /// [`Piece`]: crate::protocol::Piece
 fn streamed(
     pieces: tokio::sync::mpsc::Receiver<crate::daemon::live::Piece>,
     handle: Handle,
+    beside: bool,
 ) -> Response {
-    let lines = stream::unfold(Some((pieces, handle)), |state| async move {
+    let lines = stream::unfold(Some((pieces, handle)), move |state| async move {
         let (mut pieces, handle) = state?;
         let text = match pieces.recv().await {
             Some(Piece::Answer(answer)) => {
-                let status = handle.status().await.unwrap_or_default();
+                #[cfg(feature = "subthreads")]
+                let status = if beside {
+                    handle.status_beside().await
+                } else {
+                    handle.status().await.unwrap_or_default()
+                };
+                #[cfg(not(feature = "subthreads"))]
+                let status = {
+                    let _ = beside;
+                    handle.status().await.unwrap_or_default()
+                };
                 let last = format!("{}{}", line(&answer), line(&StatusLine::from(status)));
                 return Some((Ok::<_, Infallible>(last), None));
             }

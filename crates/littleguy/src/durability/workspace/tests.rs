@@ -336,3 +336,39 @@ async fn a_start_fails_when_the_workspace_does_not_come_back() {
     assert_eq!(files_under(&b.join("workspace")).len(), 1);
     fleet.close().await;
 }
+
+/// The main chat has no files, so the sealed key comes back for the thread
+/// alone.
+#[cfg(all(feature = "subthreads", feature = "sealed-keys"))]
+#[tokio::test]
+async fn the_files_of_a_side_thread_ship_beside_it() {
+    use autumn_harvest::aead_codec::DataKey;
+
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    let ring = DataKey::generate().to_base64().to_string();
+    let env: crate::house_keys::Env =
+        Arc::new(move |name| (name == crate::house_keys::KEY_VAR).then(|| ring.clone()));
+    let thread_file = |home: &Path| home.join("threads/1-10/lg.db");
+    let open = |home: &Path| {
+        let keys = crate::house_keys::HouseKeys::open(&home.join("lg.db"), &env).unwrap();
+        let folder = crate::tools::workspace_for(&thread_file(home));
+        crate::workspace_blobs::store(folder, keys.workspace_codecs())
+    };
+    let of_thread = |home: &Path| {
+        place(&flaky(&replica), home)
+            .of_thread(&format!("{TENANT}/threads/1-10"), &thread_file(home))
+    };
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(thread_file(&b).parent().unwrap()).unwrap();
+    let head = save(&open(&a), 2, "green").await;
+    Shipper::new(of_thread(&a)).upload().unwrap();
+    let main = Shipper::new(place(&flaky(&replica), &a)).upload().unwrap();
+    assert!(main.0.is_empty(), "the main chat ships its own files only");
+
+    place(&flaky(&replica), &b).pull().unwrap();
+    let store = open(&b);
+    of_thread(&b).pull().unwrap();
+    assert_eq!(note(&store, &head).await, "green");
+}

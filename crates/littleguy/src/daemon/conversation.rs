@@ -17,7 +17,7 @@ use crate::unread::kept::Spine;
 /// A committed state of the assistant, and its thread once a read asked
 /// for it. Nothing changes it: a new snapshot makes a new conversation.
 #[derive(Debug)]
-pub(super) struct Conversation {
+pub struct Conversation {
     state: AgentState,
     spine: OnceLock<Arc<Spine>>,
 }

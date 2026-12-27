@@ -1637,6 +1637,11 @@ pub struct Daemon {
     /// Whether the engine must read the profile of the assistant again
     /// before the next op (ADR 0035).
     reload_due: bool,
+    /// The profile of the assistant of a side thread, as this daemon gives
+    /// it to the engine (ADR `a-thread-keeps-the-profile-it-read`). The
+    /// main chat has none here.
+    #[cfg(feature = "subthreads")]
+    thread_profile: Option<subthreads::Profile>,
     /// The config of the profile that the engine read last, when a reload
     /// changed the config after that read.
     profile_read: Option<Box<Config>>,
@@ -1931,6 +1936,8 @@ impl Daemon {
             replies::hold_again(&mut kit, config)?;
         }
         let built = kit.assemble(config, &chats)?;
+        #[cfg(feature = "subthreads")]
+        let thread_profile = subthreads::profile_of(&kit, &built.harness);
         sqlite::register(&mut rt, Arc::new(built.harness));
         if !kit.is_seated() {
             crate::memory::schedule(&mut rt, &config.memory)?;
@@ -1990,6 +1997,8 @@ impl Daemon {
             live,
             // A run from before this start holds an old profile.
             reload_due: true,
+            #[cfg(feature = "subthreads")]
+            thread_profile,
             profile_read: None,
             reloads: 0,
             purged_at: None,

@@ -45,6 +45,7 @@ cargo xtask profile daemon --tool memcheck --messages 3
 cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
 cargo xtask profile daemon --messages 45 --reads 10 # and the reads of the owner
 cargo xtask profile daemon --messages 45 --pages 10 # and the chat page and its polls
+cargo xtask profile daemon --messages 10 --thread 10 # and messages to a side thread
 cargo xtask profile daemon --messages 300 --restart # only the next start
 ```
 
@@ -72,6 +73,12 @@ times, and polls the news and the unread badge after each. An open tab
 polls once a minute. The summary prints the cost of one page and of one
 poll in its handler, without the middleware of autumn-web and without the
 one hash of the assets that the first page takes.
+
+With `--thread N` the owner opens a side thread and sends it N messages.
+The daemon of a thread opens for a message and closes after it (ADR
+`a-littleguy-has-side-threads`). The summary prints the cost of one
+message in the loop of the thread, and of the build of the daemon, the
+profile reload and the close.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of
@@ -250,3 +257,28 @@ One op falls by 1.0% to 1.6%. The window holds 80 messages, so the cost of
 a page is the same after 45 and after 200 messages. What is left of a
 badge poll is mostly SQL: the check of the run, the kept news and the seen
 mark.
+
+### A message to a side thread
+
+The run of 2026-12-27 read the side threads, which no pass before had
+measured. The daemon of a thread opens for a message and closes after it.
+Each open sent a profile reload to the run, one more op of the engine,
+also when the profile was the same. The host now keeps the profile that
+the run read last, and an equal one needs no reload (ADR
+`a-thread-keeps-the-profile-it-read`). The numbers are the mean of
+`--messages 10 --thread N`.
+
+| Path | Before | After |
+|---|---|---|
+| One message in a thread, 10 messages | 50,952,019 | 46,116,323 (-9.5%) |
+| One message in a thread, 40 messages | 65,883,332 | 57,025,697 (-13.4%) |
+| Its profile reload, 40 messages | 10,803,986 | 2,018 |
+
+`strace` counts the whole daemon over 10 messages to the main chat and 40
+to the thread: `fsync` falls from 1,390 to 1,078, and `pwrite64` from
+33,685 to 25,154. The file of the thread is 3.7 MB after them, not 5.9 MB,
+and it holds 41 runs, not 80.
+
+What is left around the op is the open. The build of the daemon takes 19
+million instructions, and 17 million of them are in `SqliteRuntime::open`:
+the engine runs its schema and its migrations each time.

@@ -1742,6 +1742,10 @@ impl Daemon {
         if !self.kit.is_seated() {
             crate::memory::schedule(&mut self.rt, &config.memory)?;
         }
+        #[cfg(feature = "subthreads")]
+        {
+            self.thread_profile = super::subthreads::profile_of(&self.kit, &built.harness);
+        }
         sqlite::register(&mut self.rt, Arc::new(built.harness));
         // New code can block a run in a new place, so the next tick drives.
         // A new assistant makes the kept list name the wrong run. A new

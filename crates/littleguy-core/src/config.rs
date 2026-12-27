@@ -2756,6 +2756,9 @@ pub struct SkillEvalsConfig {
     pub max_steps: u32,
     /// The trials that may start in one day.
     pub daily_trials: u32,
+    /// The cases from real messages of the owner that one run adds (ADR
+    /// `skill-cases-come-from-real-work`). With 0, littleguy finds none.
+    pub session_cases: u32,
 }
 
 impl Default for SkillEvalsConfig {
@@ -2767,6 +2770,7 @@ impl Default for SkillEvalsConfig {
             timeout_secs: 300,
             max_steps: 20,
             daily_trials: 100,
+            session_cases: 3,
         }
     }
 }
@@ -2944,6 +2948,11 @@ struct RawSkillEvals {
     /// cost the model calls of this agent. It is 100 by default.
     #[schemars(range(min = 10, max = 2_000))]
     daily_trials: Option<u32>,
+    /// The test cases from past messages of the owner that one run adds,
+    /// from 0 to 10. A gain must hold on them too. With 0, no past message
+    /// is read. It is 3 by default.
+    #[schemars(range(max = 10))]
+    session_cases: Option<u32>,
 }
 
 /// Checks `[skills.evals]`: each key in its bounds.
@@ -2994,6 +3003,13 @@ fn skill_evals(raw: &RawSkillEvals) -> Result<SkillEvalsConfig, ConfigError> {
             10,
             2_000,
             u64::from(base.daily_trials),
+        )?),
+        session_cases: small(bounded(
+            "session_cases",
+            raw.session_cases.map(u64::from),
+            0,
+            10,
+            u64::from(base.session_cases),
         )?),
     })
 }
@@ -5241,9 +5257,10 @@ mod tests {
         assert!(none.skills.evals.on);
         assert_eq!(none.skills.evals.trials, 5);
         assert_eq!(none.skills.evals.margin(), 200);
+        assert_eq!(none.skills.evals.session_cases, 3);
         let set = Config::parse(
             "owner = \"mark\"\n[skills.evals]\non = false\ntrials = 8\nmargin_percent = 0\n\
-             timeout_secs = 60\nmax_steps = 5\ndaily_trials = 40",
+             timeout_secs = 60\nmax_steps = 5\ndaily_trials = 40\nsession_cases = 0",
         )
         .unwrap();
         assert_eq!(
@@ -5255,6 +5272,7 @@ mod tests {
                 timeout_secs: 60,
                 max_steps: 5,
                 daily_trials: 40,
+                session_cases: 0,
             }
         );
     }
@@ -5340,6 +5358,7 @@ mod tests {
             ("timeout_secs", "9"),
             ("max_steps", "0"),
             ("daily_trials", "2001"),
+            ("session_cases", "11"),
         ] {
             let parsed = Config::parse(&format!("owner = \"mark\"\n[skills.evals]\n{key} = {bad}"));
             assert!(

@@ -145,6 +145,13 @@ pub struct EvalRun {
     pub model: Option<String>,
     /// What the arms of a lesson run carry. Other runs have none.
     pub trial_meta: Option<TrialMeta>,
+    /// The cases from real messages that it runs after its own, as JSON
+    /// (ADR `skill-cases-come-from-real-work`). `None` until it chose them.
+    /// The choice stays, so a run that resumes scores the same cases.
+    pub session_evals: Option<String>,
+    /// Which cases show its gain, `author` or `real`. `None` with no gain
+    /// and for a run from before that ADR.
+    pub evidence: Option<String>,
 }
 
 impl EvalRun {
@@ -297,7 +304,7 @@ pub(crate) const RUN_COLUMNS: &str = "id, subject, draft, name, reason, evals, s
                             WHERE d.id = skill_eval_runs.draft), \
                            (SELECT NULLIF(d.proposed_name, '') FROM skill_drafts d \
                             WHERE d.id = skill_eval_runs.draft AND d.variant_of <> ''), \
-                           model, trial_meta";
+                           model, trial_meta, session_evals, evidence";
 
 /// The id of the newest run of each skill that keeps evals. A skill with
 /// no run of its own counts the run of its accepted draft. One run per
@@ -361,6 +368,8 @@ pub(crate) fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<EvalRun> {
         trial_meta: row
             .get::<_, Option<String>>(17)?
             .and_then(|text| serde_json::from_str(&text).ok()),
+        session_evals: row.get(18)?,
+        evidence: row.get(19)?,
     })
 }
 
@@ -1102,6 +1111,37 @@ impl SqliteStores {
             tx.execute(
                 "UPDATE skill_eval_runs SET model = ?2, text_digest = ?3 WHERE id = ?1",
                 params![id, model, text_digest],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records the cases from real messages, as JSON, that the running run
+    /// `id` scores after its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn set_eval_run_session_evals(&self, id: i64, evals: &str) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE skill_eval_runs SET session_evals = ?2 WHERE id = ?1",
+                params![id, evals],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records which cases show the gain of the run `id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn set_eval_run_evidence(&self, id: i64, evidence: &str) -> Result<(), AgentError> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE skill_eval_runs SET evidence = ?2 WHERE id = ?1",
+                params![id, evidence],
             )?;
             Ok(())
         })

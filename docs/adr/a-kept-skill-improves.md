@@ -76,7 +76,10 @@ way to build an arm and the way to store a winner.
    from them.
 4. **Screen, and try the same cause again.** The edit runs on the train
    cases.
-   - It passes when its train mean is above the base.
+   - It passes when its train mean is above the base. It also passes on
+     the same mean when its text is at most 90% of the length of the kept
+     text, as `prompt_gate::passes_screen` does today. So a shorter text can
+     reach the `trim` verdict.
    - It fails otherwise. The next call gets the edit, its trials and one
      question: does the cause still hold? The answer is a new edit for the
      same cause, or `drop` with a reason.
@@ -85,7 +88,7 @@ way to build an arm and the way to store a winner.
      left or `edits` edits ran.
    - Each edit starts from the kept text, never from a failed edit.
    - An edit stops early when full credit in each trial that is left could
-     not lift it above the base. That is arithmetic, so it changes no
+     not make it pass this rule. That is arithmetic, so it changes no
      result.
 5. **Hold out.** The two edits that passed and the kept text run each
    held-out case `trials` times, with the arms in turn.

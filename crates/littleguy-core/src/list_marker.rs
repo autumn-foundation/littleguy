@@ -147,9 +147,8 @@ fn one_entry<'a>(entries: &'a [String], part: &str) -> Option<&'a String> {
 }
 
 /// Whether [`resolve_old`] can change `old`: `old` has white space at an
-/// end, or a list marker at its start. A store reads the block only then.
-#[must_use]
-pub fn may_resolve(old: &str) -> bool {
+/// end, or a list marker at its start.
+fn may_resolve(old: &str) -> bool {
     old.trim() != old || lead_end(old.as_bytes()) > 0
 }
 

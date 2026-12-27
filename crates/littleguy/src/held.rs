@@ -35,6 +35,7 @@ use littleguy_core::edit_attempt::{self, Outcome};
 use littleguy_core::fact_key;
 use littleguy_core::held::{self, Choice, Edit};
 use littleguy_core::list_marker;
+use littleguy_core::shown_text::{one_line, unescape};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::held::{HeldEdit, HeldEntry, HeldSource, HeldState, NewHeld};
 
@@ -235,19 +236,6 @@ fn between(request: &ChatRequest, open: &str, close: &str) -> Vec<String> {
         }
     }
     found
-}
-
-/// `text` with each line break as a space, as the engine lists an entry.
-fn one_line(text: &str) -> String {
-    text.replace(['\n', '\r', '\u{2028}', '\u{2029}'], " ")
-}
-
-/// `text` with the entities of the engine escape undone.
-fn unescape(text: &str) -> String {
-    text.replace("&quot;", "\"")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
 }
 
 /// The episode ids that a fact of a pass names in its `[episodes: ...]`.

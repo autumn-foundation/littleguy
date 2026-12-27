@@ -52,6 +52,7 @@ pub use slack::SlackHook;
 pub use streams::Streams;
 
 use crate::daemon::Handle;
+use crate::start_steps::{Steps, age_text};
 
 /// The session cookie of the pages.
 pub const COOKIE: &str = "lg.sid";
@@ -98,6 +99,8 @@ pub struct Starting {
     memory: Vec<PathBuf>,
     /// Why the start failed, once it has.
     failed: Mutex<Option<String>>,
+    /// The step that runs (ADR `a-stuck-start-says-so`).
+    steps: Arc<Steps>,
 }
 
 /// The seconds that a 503 of a start asks a caller to wait.
@@ -106,11 +109,23 @@ pub const STARTING_RETRY_SECS: u32 = 15;
 impl Starting {
     /// A start that reports the moves of the memory directories `memory`.
     #[must_use]
-    pub const fn new(memory: Vec<PathBuf>) -> Self {
+    pub fn new(memory: Vec<PathBuf>) -> Self {
         Self {
             memory,
-            failed: Mutex::new(None),
+            ..Self::default()
         }
+    }
+
+    /// The steps of this start.
+    #[must_use]
+    pub fn steps(&self) -> Arc<Steps> {
+        Arc::clone(&self.steps)
+    }
+
+    /// True while a move of a memory directory runs.
+    #[must_use]
+    pub fn moving(&self) -> bool {
+        !moves(&self.memory).is_empty()
     }
 
     /// Records why the start failed.
@@ -118,8 +133,8 @@ impl Starting {
         *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.into());
     }
 
-    /// The body of the answer: the failure, or each move of the memory in
-    /// flight, or that lg starts.
+    /// The body of the answer: the failure, or that lg starts, with the
+    /// step that runs and each move of the memory in flight.
     #[must_use]
     pub fn text(&self) -> String {
         if let Some(why) = self
@@ -131,6 +146,9 @@ impl Starting {
             return format!("lg did not start: {why}\n");
         }
         let mut lines = moves(&self.memory);
+        if let Some((step, age)) = self.steps.now() {
+            lines.insert(0, format!("{step} runs for {}", age_text(age)));
+        }
         lines.insert(0, String::from("lg is starting"));
         lines.join("\n") + "\n"
     }
@@ -138,7 +156,7 @@ impl Starting {
 
 /// A line for each move of the memory in flight among `dirs`.
 #[cfg(feature = "aletheia")]
-fn moves(dirs: &[PathBuf]) -> Vec<String> {
+pub fn moves(dirs: &[PathBuf]) -> Vec<String> {
     use littleguy_core::reembed::Phase;
     dirs.iter()
         .filter(|dir| {
@@ -610,6 +628,22 @@ impl Ready {
     /// The routes serve `web` from now on.
     pub fn serve(&self, web: Web) {
         self.0.insert_extension(web);
+    }
+
+    /// The steps of the start.
+    #[must_use]
+    pub fn steps(&self) -> Arc<Steps> {
+        self.0
+            .extension::<Starting>()
+            .map_or_else(Arc::default, |starting| starting.steps())
+    }
+
+    /// True while a move of the memory runs in the start.
+    #[must_use]
+    pub fn moving(&self) -> bool {
+        self.0
+            .extension::<Starting>()
+            .is_some_and(|starting| starting.moving())
     }
 
     /// The routes answer that the start failed, and why.

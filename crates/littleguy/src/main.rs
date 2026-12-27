@@ -163,6 +163,7 @@ mod sprite_task;
 #[cfg(feature = "stale-notes")]
 mod stale_notes;
 mod stamp;
+mod start_steps;
 #[cfg(feature = "steady-window")]
 mod steady_window;
 #[cfg(feature = "subthreads")]
@@ -2109,7 +2110,22 @@ async fn open_memory(
     {
         return (None, None);
     }
-    let stores = match open_aletheia(config, db, keys, durable).await {
+    // A stuck open must not hold the start for good (ADR
+    // `a-stuck-start-says-so`).
+    let dirs = memory_dirs(config, db);
+    let opened = start_steps::bounded(
+        start_steps::MEMORY_LIMIT,
+        || !web::moves(&dirs).is_empty(),
+        open_aletheia(config, db, keys, durable),
+    )
+    .await
+    .unwrap_or_else(|| {
+        Err(anyhow::anyhow!(
+            "the open did not end in {}. A restart tries again",
+            start_steps::age_text(start_steps::MEMORY_LIMIT)
+        ))
+    });
+    let stores = match opened {
         Ok(stores) => stores,
         Err(error) => {
             let why = format!("{error:#}");
@@ -2606,6 +2622,7 @@ async fn shared_extras(
     keys: &Arc<house_keys::HouseKeys>,
     durable: Option<&HostDurability>,
     mcp_meta: &littleguy_core::mcp_meta::McpMeta,
+    steps: &start_steps::Steps,
 ) -> Result<daemon::Extras> {
     #[cfg(any(
         feature = "auto-approve",
@@ -2621,17 +2638,22 @@ async fn shared_extras(
     let secrets = config.secret_vars();
     // One probe of the host toolchains serves each sandbox runtime and the
     // reload check (issue #268).
+    steps.enter("the check of the sandbox");
     let toolchains = sandbox::ToolchainWatch::start(config.sandbox.as_ref());
     let sandbox = config
         .sandbox
         .as_ref()
         .map(|section| sandbox::runtime(section, &secrets, &toolchains))
         .transpose()?;
+    steps.enter("the connect to the MCP servers");
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup(), mcp_meta).await;
+    #[cfg(feature = "aletheia")]
+    steps.enter("the open of the memory");
     #[cfg(feature = "aletheia")]
     let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
+    steps.enter("the read of the model window");
     let window = model_window(config, args, db, &|var| keys.get(var)).await;
     #[cfg(not(any(
         feature = "auto-approve",
@@ -2780,7 +2802,9 @@ async fn start_owner(
     args: &ServeArgs,
     plan: &web::Plan,
     durable: Option<&HostDurability>,
+    steps: &start_steps::Steps,
 ) -> Result<(Started, web::Owner, HostParts)> {
+    steps.enter("the read of the keys");
     let (tenant, runtime) = tenant_files(durable);
     // The model comes from the config, then the flags.
     let args = &with_model(args, &owner.config.model);
@@ -2810,13 +2834,15 @@ async fn start_owner(
     let uid = crate::system::uid();
     // San Mateo starts first, because the Google tools send through it.
     #[cfg(feature = "oauth")]
+    steps.enter("the start of San Mateo");
+    #[cfg(feature = "oauth")]
     let connections = connections(&config, &db, tenant.as_deref(), &keys).await?;
     // The camel reply routes send to the job loop, so the jobs come first.
     let (handle, jobs) = daemon::jobs(uid);
     // Each step that can fail runs before San Mateo joins the daemon. A
     // failed step stops San Mateo, so it does not write to the tenant
     // while the durable files close.
-    let opened = async {
+    let opened = Box::pin(async {
         let extras = daemon::Extras {
             #[cfg(feature = "google")]
             google: google_api(&config, connections.as_ref()),
@@ -2848,6 +2874,7 @@ async fn start_owner(
                 &keys,
                 durable,
                 &littleguy_core::mcp_meta::McpMeta::default(),
+                steps,
             )
             .await?
         };
@@ -2858,6 +2885,7 @@ async fn start_owner(
         // The hook token is read first, so a missing one fails before the
         // daemon opens its database.
         let tokens = hook_tokens(&config, &keys)?;
+        steps.enter("the open of the daemon");
         let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
         // The daemon holds the lock of the database now. No other
         // `lg serve` writes this file, so a reload reads only this text.
@@ -2893,6 +2921,7 @@ async fn start_owner(
         );
         // The daemon watches its config file, and `lg reload` reads it too.
         let daemon = with_config_file(daemon.with_home(home), file, folder.as_deref(), user);
+        steps.enter("the start of the socket and the routes");
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
@@ -2909,7 +2938,7 @@ async fn start_owner(
             None
         };
         Ok::<_, anyhow::Error>((daemon, listener, camel, tokens))
-    }
+    })
     .await;
     let (daemon, listener, camel, tokens) = match opened {
         Ok(opened) => opened,
@@ -2991,12 +3020,37 @@ fn log_start(args: &ServeArgs, config: &Config, db: &Path, socket: &Path) {
     );
 }
 
-async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
-    let folder = config_folder(args.config.as_deref(), env);
-    let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
-    features::check(&config)?;
-    // The exporters send what waits when `serve` returns.
-    let _telemetry = start_telemetry(&config)?;
+/// A start that runs. The drop ends its last step and frees the Sprite.
+struct Begun {
+    steps: Arc<start_steps::Steps>,
+    _hold: Option<sprite_task::Hold>,
+}
+
+impl Drop for Begun {
+    fn drop(&mut self) {
+        self.steps.end();
+    }
+}
+
+/// Begins the start behind `ready`: holds the Sprite, and watches the steps
+/// (ADR `a-stuck-start-says-so`).
+async fn begin(ready: &web::Ready) -> Begun {
+    let hold = sprite_task::Hold::start("lg-start").await;
+    let steps = ready.steps();
+    steps.enter("the start of the daemon");
+    let (moving, failing) = (ready.clone(), ready.clone());
+    if let Err(error) = start_steps::watch(
+        Arc::clone(&steps),
+        move || moving.moving(),
+        move |why| failing.fail(why),
+    ) {
+        tracing::warn!(%error, "nothing watches the steps of the start");
+    }
+    Begun { steps, _hold: hold }
+}
+
+/// Sets the time of a slow statement from the environment.
+fn set_slow_sql() -> Result<()> {
     let slow = littleguy_stores::sql_profile::slow_of(
         std::env::var(littleguy_stores::sql_profile::SLOW_VAR)
             .ok()
@@ -3004,6 +3058,16 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     )
     .map_err(anyhow::Error::msg)?;
     littleguy_stores::sql_profile::global().set_slow(slow);
+    Ok(())
+}
+
+async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
+    let folder = config_folder(args.config.as_deref(), env);
+    let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
+    features::check(&config)?;
+    // The exporters send what waits when `serve` returns.
+    let _telemetry = start_telemetry(&config)?;
+    set_slow_sql()?;
     let db = match args.db.clone() {
         Some(db) => db,
         None => env.db()?,
@@ -3052,15 +3116,16 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         tokio::spawn(async move {
             // A Sprite pauses when no request comes, and a long start
             // answers none. The task keeps it running until the start ends.
-            let hold = sprite_task::Hold::start("lg-start").await;
+            let begun = begin(&ready).await;
             let started = Box::pin(start_owner(
                 owner,
                 &args,
                 &plan,
                 task_durable.as_ref().as_ref(),
+                &begun.steps,
             ))
             .await;
-            drop(hold);
+            drop(begun);
             let (started, page, host) = match started {
                 Ok(started) => {
                     task_bound.store(true, std::sync::atomic::Ordering::Release);

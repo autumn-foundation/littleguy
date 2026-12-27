@@ -52,6 +52,7 @@ pub(crate) mod graph;
 pub mod health;
 mod index;
 mod log;
+mod loops;
 mod mirror;
 #[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
 mod paths;
@@ -417,6 +418,7 @@ impl AletheiaStores {
         // A killed daemon can leave the folders of its copies.
         #[cfg(feature = "explore-copy")]
         projection::sweep(dir)?;
+        Self::mend(dir).await?;
         reembed::settle(dir, &embedder).await?;
         let path = dir.to_string_lossy().into_owned();
         match Self::start(
@@ -535,6 +537,19 @@ impl AletheiaStores {
             open_millis,
         )
         .await
+    }
+
+    /// Breaks each loop in the version history of the closed directory
+    /// `dir`, and gives the number of loops (ADR
+    /// `a-looped-history-mends-at-open`). [`open`](Self::open) does it
+    /// itself. Call it before a fleet opens the directory, with the lock of
+    /// the home held: an open of a looped history never ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a looped history does not save.
+    pub async fn mend(dir: &Path) -> std::io::Result<usize> {
+        loops::mend_blocking(dir).await
     }
 
     /// Finishes a move to new embeddings that a crash left in `dir`. It
@@ -2127,6 +2142,8 @@ mod history_tests;
 mod import_tests;
 #[cfg(test)]
 mod index_tests;
+#[cfg(test)]
+mod loops_tests;
 /// The snapshots that the tests keep.
 #[cfg(test)]
 const TEST_HISTORY: usize = 64;

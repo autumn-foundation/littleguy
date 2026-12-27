@@ -3381,6 +3381,17 @@ async fn a_hook_before_the_daemons_serve_says_lg_starts() {
     }
 }
 
+#[tokio::test]
+async fn a_hook_during_a_start_names_the_step() {
+    let starting = Starting::default();
+    let steps = starting.steps();
+    let client = starting_client(starting);
+    steps.enter("the open of the memory");
+    let answer = client.post("/hooks/tick").send().await;
+    answer.assert_status(503);
+    answer.assert_body_contains("lg is starting\nthe open of the memory runs for 0 s");
+}
+
 #[cfg(feature = "aletheia")]
 #[tokio::test]
 async fn a_hook_during_a_memory_move_reports_its_progress() {

@@ -630,6 +630,9 @@ async fn open_durable_with(
     let dir = durability.memory_path()?;
     let data = dir.join(crate::durability::DATA_DIR);
     move_into_fleet(&aletheia::path_for(db), &dir, &data, &embedder).await?;
+    // An open of a looped history never ends, and the settle below can open
+    // the directory too.
+    AletheiaStores::mend(&data).await?;
     // A crash between two steps of a move can leave no `data/`, only the
     // checked copy beside it. The settle promotes it, so it runs before the
     // fleet looks for `data/`. With no journal it does nothing.
@@ -720,6 +723,7 @@ async fn move_into_fleet(
     if crate::durability::memory_exists(dir) {
         return Ok(false);
     }
+    littleguy_stores::aletheia::AletheiaStores::mend(old).await?;
     littleguy_stores::aletheia::AletheiaStores::settle(old, embedder).await?;
     if !old.is_dir() {
         return Ok(false);
@@ -1649,6 +1653,56 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// The start of a fleet agent hung on a version that named itself (ADR
+    /// `a-looped-history-mends-at-open`).
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_looped_durable_memory_opens() {
+        use autumn_plugin_aletheiadb::aletheiadb::storage::index_persistence::temporal::{
+            load_temporal_index, save_temporal_index,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        add_fact(&*stores, "Mark drinks tea").await;
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        drop(stores);
+        durability.close_memory().await;
+        // The close saves the indexes.
+        let file = data.join("indexes/indexes/temporal/versions.idx");
+        let mut history = load_temporal_index(&file).unwrap();
+        let mut looped = 0;
+        for version in &mut history.node_versions {
+            if version.prev_version.is_some() {
+                version.prev_version = Some(version.version_id);
+                looped += 1;
+            }
+        }
+        assert!(looped > 0);
+        save_temporal_index(&history, &file).unwrap();
+        let stores = tokio::time::timeout(
+            std::time::Duration::from_mins(1),
+            open_durable_with(&durability, &db, 0, hashing(16)),
+        )
+        .await
+        .expect("the open ends")
+        .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert!(file.with_file_name("versions.idx.looped").exists());
+        drop(stores);
+        durability.close().await;
     }
 
     /// Issue #228: a crash leaves a durable memory with its WAL alone. The

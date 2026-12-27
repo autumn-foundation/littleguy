@@ -25,7 +25,9 @@ directory, and the two would drift apart.
 - **No fallback write.** While the memory is down, the assistant runs
   with no memory store, so nothing goes to `memory.db` in its place.
 - **The directory stays as it is.** lg does not move, repair or replay
-  around it. A restart tries the open again.
+  around it. A restart tries the open again. One exception: lg mends a
+  version history that loops, and keeps a copy (ADR
+  [a looped history mends at open](a-looped-history-mends-at-open.md)).
 - **The memory health says why.** `memory_health` answers an error that
   quotes the open error and says the memory is off, so the zerg Memory
   tab and `lg memory` show it.

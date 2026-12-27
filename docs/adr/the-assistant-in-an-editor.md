@@ -134,7 +134,9 @@ macOS. `lg` built on Unix only then, and runs on Windows since ADR
 `lg-runs-on-windows`. So the bridge is its own small crate, `littleguy-acp`, with no
 engine, store or model in it. It builds on Linux, macOS and Windows. Its
 binary is `lg-acp`, and `lg acp` runs the same code. The release
-adds an `lg-acp` asset for each of the three systems. The local transport
+adds an `lg-acp` asset for each of the three systems. The Linux files
+come first. The others join the release of the same commit, so `edge` can
+lack them for a while. The local transport
 is part of `lg`, so `lg-acp` reaches a Sprite through zerg only.
 
 The bridge keeps its own copy of the few wire kinds that it uses

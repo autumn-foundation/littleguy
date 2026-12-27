@@ -226,8 +226,7 @@ async fn an_archive_keeps_work_that_no_branch_holds() {
         &rig.dir,
         id,
         &holds,
-        &rig.projects.config,
-        &rig.projects.token,
+        Some((&rig.projects.config, &rig.projects.token)),
     )
     .await;
     assert!(third.dir.join("third.txt").is_file());
@@ -236,8 +235,7 @@ async fn an_archive_keeps_work_that_no_branch_holds() {
         &rig.dir,
         id,
         &holds,
-        &rig.projects.config,
-        &rig.projects.token,
+        Some((&rig.projects.config, &rig.projects.token)),
     )
     .await;
     assert!(!third.dir.exists() && main.dir.is_dir());
@@ -262,8 +260,7 @@ async fn an_archive_keeps_a_thread_after_remote_branch_deletion() {
         &rig.dir,
         id,
         &holds,
-        &rig.projects.config,
-        &rig.projects.token,
+        Some((&rig.projects.config, &rig.projects.token)),
     )
     .await;
     assert!(third.dir.join("third.txt").is_file());
@@ -297,14 +294,25 @@ async fn an_unavailable_remote_keeps_side_thread_work() {
         &rig.dir,
         id,
         &holds,
-        &rig.projects.config,
-        &rig.projects.token,
+        Some((&rig.projects.config, &rig.projects.token)),
     )
     .await;
     assert!(third.dir.join("third.txt").is_file());
     let error = main.refused("project_drop", json!({})).await;
     assert!(error.contains("#3"), "{error}");
     assert!(rig.dir.join(".git/app").is_dir());
+}
+
+#[tokio::test]
+async fn an_archive_without_remote_credentials_keeps_committed_work() {
+    let (rig, holds, _main, third) = chats();
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    third.push("two").await.unwrap();
+    let id = SubthreadId::new(3).unwrap();
+    tidy(&rig.dir, id, &holds, None).await;
+    assert!(third.dir.join("third.txt").is_file());
+    assert_eq!(linked(&rig.dir, "app"), [3]);
 }
 
 /// A remote branch can advance and still contain all of a thread's work.
@@ -322,8 +330,7 @@ async fn an_archive_removes_a_thread_when_the_remote_has_its_descendant() {
         &rig.dir,
         id,
         &holds,
-        &rig.projects.config,
-        &rig.projects.token,
+        Some((&rig.projects.config, &rig.projects.token)),
     )
     .await;
     assert!(!third.dir.exists());

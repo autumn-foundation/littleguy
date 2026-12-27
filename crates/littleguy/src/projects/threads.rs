@@ -77,12 +77,18 @@ fn linked(dir: &Path, project: &str) -> Vec<u64> {
     seats
 }
 
+/// An empty checkout whose first sync never reached a commit needs no remote.
+fn empty_unsynced(work_tree: &Path, meta_dir: &Path) -> bool {
+    std::fs::read_to_string(meta_dir.join("HEAD"))
+        .is_ok_and(|head| head.trim_end() == "ref: refs/heads/none")
+        && std::fs::read_dir(work_tree).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 /// Whether a clean checkout's commits are reachable from a current remote
 /// branch. Unknown history or an unavailable remote keeps the checkout.
 async fn spent(git: &Git) -> bool {
     if !git.exists() {
-        // A thread can have a linked but not yet synced, empty checkout.
-        return std::fs::read_dir(&git.work_tree).is_ok_and(|mut entries| entries.next().is_none());
+        return empty_unsynced(&git.work_tree, &git.meta_dir);
     }
     if !git.work_tree.is_dir() {
         return false;
@@ -132,8 +138,7 @@ pub async fn tidy(
     dir: &Path,
     id: SubthreadId,
     holds: &Holds,
-    config: &ProjectsConfig,
-    token: &str,
+    remote: Option<(&ProjectsConfig, &str)>,
 ) {
     let Ok(projects) = std::fs::read_dir(dir.join(".git")) else {
         return;
@@ -145,27 +150,33 @@ pub async fn tidy(
         if !linked(dir, &project).contains(&id.seat()) {
             continue;
         }
-        let Some(configured) = config.project(&project) else {
-            continue;
-        };
         let _refs = holds.refs(&project).await;
         let _writes = holds.checkout(&project, id.seat()).await;
         let (work_tree, meta_dir) = place(dir, &project, id.seat());
-        let git = Git::new(
-            work_tree,
-            meta_dir,
-            format!(
-                "{}/{}/{}.git",
-                config.git_url, configured.integration, configured.repo
-            ),
-            token.to_owned(),
-            "littleguy",
-        );
-        if !spent(&git).await {
+        let safe = if empty_unsynced(&work_tree, &meta_dir) {
+            true
+        } else if let Some((config, token)) = remote
+            && let Some(configured) = config.project(&project)
+        {
+            let git = Git::new(
+                work_tree.clone(),
+                meta_dir.clone(),
+                format!(
+                    "{}/{}/{}.git",
+                    config.git_url, configured.integration, configured.repo
+                ),
+                token.to_owned(),
+                "littleguy",
+            );
+            spent(&git).await
+        } else {
+            false
+        };
+        if !safe {
             tracing::info!(%id, %project, "the checkout has work not verified on the remote, so it stays");
             continue;
         }
-        if let Err(error) = remove(&git.work_tree).and_then(|()| remove(&git.meta_dir)) {
+        if let Err(error) = remove(&work_tree).and_then(|()| remove(&meta_dir)) {
             tracing::warn!(%id, %project, %error, "the checkout of a side thread was not removed");
         }
     }

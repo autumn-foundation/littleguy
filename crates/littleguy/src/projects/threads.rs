@@ -13,12 +13,13 @@
 //! A project with a project Sprite has one work tree, on that Sprite. There
 //! one conversation at a time writes it, and [`Holds`] keeps the turn.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use autumn_harvest_agent::AgentError;
 use littleguy_core::subthread::{MAIN_SEAT, pushes};
-use littleguy_core::{Project, SubthreadId};
+use littleguy_core::{Project, ProjectsConfig, SubthreadId};
 use tokio::sync::OwnedMutexGuard;
 
 use super::git::Git;
@@ -76,29 +77,51 @@ fn linked(dir: &Path, project: &str) -> Vec<u64> {
     seats
 }
 
-/// The git of the checkout of `seat`, for calls that reach no remote.
-fn local(dir: &Path, project: &str, seat: u64) -> Git {
-    let (work_tree, meta_dir) = place(dir, project, seat);
-    Git::new(
-        work_tree,
-        meta_dir,
-        String::from("file:///none"),
-        String::from("no-token"),
-        "littleguy",
-    )
+/// An empty checkout whose first sync never reached a commit needs no remote.
+fn empty_unsynced(work_tree: &Path, meta_dir: &Path) -> bool {
+    std::fs::read_to_string(meta_dir.join("HEAD"))
+        .is_ok_and(|head| head.trim_end() == "ref: refs/heads/none")
+        && std::fs::read_dir(work_tree).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-/// Whether the checkout of `git` holds nothing that a removal would lose:
-/// no change, and no commit that no branch of the remote has. A checkout
-/// that git cannot read is not spent.
+/// Whether a clean checkout's commits are reachable from a current remote
+/// branch. Unknown history or an unavailable remote keeps the checkout.
 async fn spent(git: &Git) -> bool {
-    if !git.exists() || !git.work_tree.is_dir() {
-        return true;
+    if !git.exists() {
+        return empty_unsynced(&git.work_tree, &git.meta_dir);
     }
-    let empty = |out: Result<String, String>| out.is_ok_and(|text| text.trim().is_empty());
+    if !git.work_tree.is_dir() {
+        return false;
+    }
     let status = ["status", "--porcelain=v1", "--untracked-files=all"];
-    let unpushed = ["rev-list", "-n", "1", "HEAD", "--not", "--remotes=origin"];
-    empty(git.ok(&status, false).await) && empty(git.ok(&unpushed, false).await)
+    if !git.bytes(&status).await.is_ok_and(|bytes| bytes.is_empty()) {
+        return false;
+    }
+    // A cached tracking ref can outlive its remote branch. Collect local
+    // tips known to contain HEAD, then require a live branch at one of them.
+    let Ok(tips) = git
+        .bytes(&["for-each-ref", "--contains=HEAD", "--format=%(objectname)"])
+        .await
+    else {
+        return false;
+    };
+    let Ok(tips) = std::str::from_utf8(&tips) else {
+        return false;
+    };
+    let Ok(head) = git.bytes(&["rev-parse", "--verify", "HEAD"]).await else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&head) else {
+        return false;
+    };
+    let known: HashSet<&str> = tips.lines().chain(head.lines()).collect();
+    let Some(remote) = git.remote_heads().await else {
+        return false;
+    };
+    remote
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .any(|(oid, name)| name.starts_with("refs/heads/") && known.contains(oid))
 }
 
 /// Removes the folder `path`, when it is there.
@@ -111,7 +134,12 @@ fn remove(path: &Path) -> std::io::Result<()> {
 
 /// Removes the checkouts of the thread `id` under `dir` that hold nothing
 /// to lose. The others stay, for a thread that comes back.
-pub async fn tidy(dir: &Path, id: SubthreadId, holds: &Holds) {
+pub async fn tidy(
+    dir: &Path,
+    id: SubthreadId,
+    holds: &Holds,
+    remote: Option<(&ProjectsConfig, &str)>,
+) {
     let Ok(projects) = std::fs::read_dir(dir.join(".git")) else {
         return;
     };
@@ -124,12 +152,31 @@ pub async fn tidy(dir: &Path, id: SubthreadId, holds: &Holds) {
         }
         let _refs = holds.refs(&project).await;
         let _writes = holds.checkout(&project, id.seat()).await;
-        let git = local(dir, &project, id.seat());
-        if !spent(&git).await {
-            tracing::info!(%id, %project, "the checkout has work that no branch holds, so it stays");
+        let (work_tree, meta_dir) = place(dir, &project, id.seat());
+        let safe = if empty_unsynced(&work_tree, &meta_dir) {
+            true
+        } else if let Some((config, token)) = remote
+            && let Some(configured) = config.project(&project)
+        {
+            let git = Git::new(
+                work_tree.clone(),
+                meta_dir.clone(),
+                format!(
+                    "{}/{}/{}.git",
+                    config.git_url, configured.integration, configured.repo
+                ),
+                token.to_owned(),
+                "littleguy",
+            );
+            spent(&git).await
+        } else {
+            false
+        };
+        if !safe {
+            tracing::info!(%id, %project, "the checkout has work not verified on the remote, so it stays");
             continue;
         }
-        if let Err(error) = remove(&git.work_tree).and_then(|()| remove(&git.meta_dir)) {
+        if let Err(error) = remove(&work_tree).and_then(|()| remove(&meta_dir)) {
             tracing::warn!(%id, %project, %error, "the checkout of a side thread was not removed");
         }
     }
@@ -258,7 +305,8 @@ impl Projects {
             if let Some(Conversation { holds, .. }) = &self.conversation {
                 writes.push(holds.checkout(&project.name, seat).await);
             }
-            let git = local(&dir, &project.name, seat);
+            let (work_tree, meta_dir) = place(&dir, &project.name, seat);
+            let git = self.git_at(project, work_tree, meta_dir);
             if spent(&git).await {
                 done.push(git);
             } else {
@@ -267,8 +315,8 @@ impl Projects {
         }
         if !busy.is_empty() {
             return Err(refuse(format!(
-                "the checkout of {} stays: the side threads {} have work in it that they did not \
-                 push. Each one pushes it with propose_branch, or drops it with project_drop",
+                "the checkout of {} stays: the side threads {} have work not verified on the remote. \
+                 Each one pushes it with propose_branch, or drops it with project_drop",
                 project.name,
                 busy.join(", ")
             )));

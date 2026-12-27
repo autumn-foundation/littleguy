@@ -578,6 +578,51 @@ async fn an_archive_removes_the_checkouts_of_the_thread() {
     .await;
 }
 
+#[cfg(feature = "projects")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_without_remote_credentials_keeps_unverified_checkouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &config(), &model);
+    daemon.kit.projects_dir.set(projects.clone());
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        for (name, head) in [
+            ("dirty", Some("ref: refs/heads/none")),
+            (
+                "committed",
+                Some("0123456789012345678901234567890123456789"),
+            ),
+            ("unknown", None),
+        ] {
+            let meta = projects.join(".git").join(name).join("worktrees/1");
+            let checkout = projects.join(format!("{name}_1"));
+            std::fs::create_dir_all(&meta).unwrap();
+            std::fs::create_dir_all(&checkout).unwrap();
+            if let Some(head) = head {
+                std::fs::write(meta.join("HEAD"), head).unwrap();
+            }
+            if name == "dirty" {
+                std::fs::write(checkout.join("work.txt"), "work").unwrap();
+            }
+        }
+        ask(&handle, Request::SubthreadArchive { thread: one }).await;
+        assert!(projects.join("dirty_1/work.txt").is_file());
+        for name in ["dirty", "committed", "unknown"] {
+            assert!(projects.join(format!("{name}_1")).is_dir(), "{name}");
+            assert!(
+                projects
+                    .join(".git")
+                    .join(name)
+                    .join("worktrees/1")
+                    .is_dir()
+            );
+        }
+    })
+    .await;
+}
+
 /// The one folder of a thread under `dir`.
 fn dir_of_thread(dir: &Path) -> std::path::PathBuf {
     let mut folders = std::fs::read_dir(dir.join("threads")).unwrap();

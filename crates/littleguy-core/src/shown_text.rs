@@ -89,6 +89,12 @@ pub fn find<'a>(entries: &'a [String], old: &str) -> Option<Found<'a>> {
             shown: false,
         });
     }
+    // More than one stored entry can hold `old`. The engine then asks for more
+    // text. A shown match would edit an entry that `old` does not name.
+    let stored = list_marker::entry_text(old);
+    if entries.iter().any(|entry| entry.contains(stored)) {
+        return None;
+    }
     let lines: Vec<String> = entries.iter().map(|entry| one_line(entry)).collect();
     let old = unescape(&one_line(old));
     let line = list_marker::find_unique(&lines, &old)
@@ -176,6 +182,14 @@ mod tests {
         assert_eq!(find(&held, "x y").map(|found| found.entry), Some("x y"));
         let twins = entries(&["<x>\ny", "<x> y"]);
         assert_eq!(find(&twins, "&lt;x&gt; y"), None);
+    }
+
+    #[test]
+    fn an_old_text_that_stored_entries_share_stays_ambiguous() {
+        let held = entries(&["write &lt; in HTML", "escape &lt; in XML", "run <id>"]);
+        assert_eq!(find(&held, "&lt;"), None);
+        assert_eq!(find(&held, "- &lt;"), None);
+        assert!(find(&held, "run &lt;").is_some());
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use autumn_harvest_agent::{Tool, ToolContext};
 use serde_json::{Value, json};
 
-use super::super::tests::{Rig, rig};
+use super::super::tests::{Rig, rig, sh_git};
 use super::*;
 
 /// The project tools of one conversation.
@@ -222,15 +222,120 @@ async fn an_archive_keeps_work_that_no_branch_holds() {
     main.ok("project_sync", json!({})).await;
     third.ok("project_sync", json!({})).await;
     third.write("third.txt").await;
-    tidy(&rig.dir, id, &holds).await;
+    tidy(
+        &rig.dir,
+        id,
+        &holds,
+        Some((&rig.projects.config, &rig.projects.token)),
+    )
+    .await;
     assert!(third.dir.join("third.txt").is_file());
     third.push("two").await.unwrap();
-    tidy(&rig.dir, id, &holds).await;
+    tidy(
+        &rig.dir,
+        id,
+        &holds,
+        Some((&rig.projects.config, &rig.projects.token)),
+    )
+    .await;
     assert!(!third.dir.exists() && main.dir.is_dir());
     assert_eq!(linked(&rig.dir, "app"), [] as [u64; 0]);
     // A thread that is back starts again.
     third.ok("project_sync", json!({"topic": "two"})).await;
     assert!(third.dir.join("third.txt").is_file());
+}
+
+/// The remote no longer holds the pushed commit, but the tracking ref
+/// still does. Both cleanup paths must leave the checkout in place.
+#[tokio::test]
+async fn an_archive_keeps_a_thread_after_remote_branch_deletion() {
+    let (rig, holds, main, third) = chats();
+    let id = SubthreadId::new(3).unwrap();
+    main.ok("project_sync", json!({})).await;
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    third.push("two").await.unwrap();
+    sh_git(&rig.remote, &["update-ref", "-d", "refs/heads/lg/mark/two"]);
+    tidy(
+        &rig.dir,
+        id,
+        &holds,
+        Some((&rig.projects.config, &rig.projects.token)),
+    )
+    .await;
+    assert!(third.dir.join("third.txt").is_file());
+    assert_eq!(linked(&rig.dir, "app"), [3]);
+}
+
+#[tokio::test]
+async fn a_parent_drop_keeps_a_thread_after_remote_branch_deletion() {
+    let (rig, _holds, main, third) = chats();
+    main.ok("project_sync", json!({})).await;
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    third.push("two").await.unwrap();
+    sh_git(&rig.remote, &["update-ref", "-d", "refs/heads/lg/mark/two"]);
+    let error = main.refused("project_drop", json!({})).await;
+    assert!(error.contains("#3"), "{error}");
+    assert!(third.dir.join("third.txt").is_file());
+    assert!(rig.dir.join(".git/app").is_dir());
+}
+
+#[tokio::test]
+async fn an_unavailable_remote_keeps_side_thread_work() {
+    let (rig, holds, main, third) = chats();
+    main.ok("project_sync", json!({})).await;
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    third.push("two").await.unwrap();
+    std::fs::rename(&rig.remote, rig.remote.with_extension("offline")).unwrap();
+    let id = SubthreadId::new(3).unwrap();
+    tidy(
+        &rig.dir,
+        id,
+        &holds,
+        Some((&rig.projects.config, &rig.projects.token)),
+    )
+    .await;
+    assert!(third.dir.join("third.txt").is_file());
+    let error = main.refused("project_drop", json!({})).await;
+    assert!(error.contains("#3"), "{error}");
+    assert!(rig.dir.join(".git/app").is_dir());
+}
+
+#[tokio::test]
+async fn an_archive_without_remote_credentials_keeps_committed_work() {
+    let (rig, holds, _main, third) = chats();
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    third.push("two").await.unwrap();
+    let id = SubthreadId::new(3).unwrap();
+    tidy(&rig.dir, id, &holds, None).await;
+    assert!(third.dir.join("third.txt").is_file());
+    assert_eq!(linked(&rig.dir, "app"), [3]);
+}
+
+/// A remote branch can advance and still contain all of a thread's work.
+#[tokio::test]
+async fn an_archive_removes_a_thread_when_the_remote_has_its_descendant() {
+    let (rig, holds, main, third) = chats();
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    third.push("two").await.unwrap();
+    main.ok("project_sync", json!({"topic": "two"})).await;
+    main.write("next.txt").await;
+    main.push("two").await.unwrap();
+    let id = SubthreadId::new(3).unwrap();
+    tidy(
+        &rig.dir,
+        id,
+        &holds,
+        Some((&rig.projects.config, &rig.projects.token)),
+    )
+    .await;
+    assert!(!third.dir.exists());
+    assert_eq!(rig.remote_file("lg/mark/two", "third.txt"), "text\n");
+    assert_eq!(rig.remote_file("lg/mark/two", "next.txt"), "text\n");
 }
 
 #[tokio::test]

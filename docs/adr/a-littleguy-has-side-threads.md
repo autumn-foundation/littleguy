@@ -125,6 +125,10 @@ conversation in the same file waits for the first one, whatever `lg` does.
   stays until the owner restores the thread. `project_drop` in the main chat
   refuses, and names the threads, while one has such work.
   A removal waits for a write that is on its way, and then counts it.
+  Before removing a linked checkout, verify that a current remote branch
+  has its commits. Cached tracking refs alone do not establish this. If the
+  remote or its history cannot be verified, keep the checkout. This is a
+  point-in-time check, not a guarantee against a later remote deletion.
 - **A project Sprite keeps one work tree.** A project with `sprite = true` has
   its files on its own Sprite, which has one work tree. There one conversation
   writes at a time: the first write of a turn takes it, `run_code` too, and

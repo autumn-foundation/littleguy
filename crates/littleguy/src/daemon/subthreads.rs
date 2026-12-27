@@ -779,7 +779,21 @@ impl Threads {
         let archived = self.known(id).map(|(seed, thread, _)| (seed, thread.phase));
         if let Ok((seed, Phase::Archived)) = archived {
             let dir = seed.folders.checkouts.get();
-            crate::projects::threads::tidy(&dir, id, &seed.seat.holds).await;
+            let remote = seed.view.config.projects.as_ref().and_then(|config| {
+                (seed.extras)()
+                    .keys
+                    .get(&config.git_token_env)
+                    .map(|token| (config, token))
+            });
+            crate::projects::threads::tidy(
+                &dir,
+                id,
+                &seed.seat.holds,
+                remote
+                    .as_ref()
+                    .map(|(config, token)| (*config, token.as_str())),
+            )
+            .await;
         }
         drop(closed);
     }

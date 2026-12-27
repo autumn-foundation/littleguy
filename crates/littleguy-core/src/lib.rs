@@ -85,6 +85,7 @@ pub mod session_case;
 pub mod shelf;
 pub mod shown_text;
 pub mod skill_chain;
+pub mod skill_edit;
 pub mod skill_gate;
 pub mod skill_overlap;
 pub mod slot_watch;

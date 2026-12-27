@@ -1557,7 +1557,7 @@
       "description": "`[refine.optimize]`: the prompt optimizer (ADR\n`a-prompt-edit-proves-itself`).",
       "properties": {
         "k": {
-          "description": "The candidate overlays that one run writes, one per diagnosed cause,\nfrom 1 to 5. 3 by default.",
+          "description": "The candidate overlays that one run writes, from 1 to 5. A cause\nwhose edit fails gets another one, at most three. 3 by default.",
           "format": "uint32",
           "maximum": 5,
           "minimum": 1,
@@ -2415,6 +2415,42 @@
       },
       "type": "object"
     },
+    "RawSkillImprove": {
+      "additionalProperties": false,
+      "description": "The runs that improve a kept skill (ADR `a-kept-skill-improves`).",
+      "properties": {
+        "edits": {
+          "description": "The most edits that one run tries, from 1 to 12. It is 4 by default.",
+          "format": "uint32",
+          "maximum": 12,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_trials": {
+          "description": "The most trials of one run. The run ends unmeasured at the bound.\nThere is no bound by default.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "tries": {
+          "description": "The most edits for one cause, from 1 to 5. Each edit after the first\none reads why the last one failed. It is 3 by default.",
+          "format": "uint32",
+          "maximum": 5,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "RawSkillMode": {
       "description": "The name of a skill mode.",
       "oneOf": [
@@ -2486,6 +2522,10 @@
         "evals": {
           "$ref": "#/$defs/RawSkillEvals",
           "description": "The evals that a skill draft must pass before the owner sees it as\na gain: each case runs in fresh trials with the skill and without it."
+        },
+        "improve": {
+          "$ref": "#/$defs/RawSkillImprove",
+          "description": "A run that improves a kept skill: it edits one section at a time and\nkeeps an edit only when it wins on cases that it did not read. The\nresult is a draft for the owner. Only the owner starts a run."
         },
         "mode": {
           "anyOf": [

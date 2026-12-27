@@ -6,7 +6,9 @@ use std::fmt::Write as _;
 
 use littleguy_core::skill_gate::Check;
 
-use crate::protocol::{PromptCaseEntry, PromptEstimate, PromptRunEntry, PromptTrialEntry};
+use crate::protocol::{
+    PromptCaseEntry, PromptEstimate, PromptRunEntry, PromptTrialEntry, SkillImproveEntry,
+};
 
 /// The most characters of a task in a listing.
 const TASK_CHARS: usize = 60;
@@ -40,17 +42,8 @@ pub fn render_cases(
         estimate.train,
         estimate.held_out,
         estimate.trials,
-        estimate
-            .mean_trial_usd_micros
-            .map(|micros| format!(
-                ", about ${:.2}",
-                dollars(micros.saturating_mul(estimate.trials))
-            ))
-            .unwrap_or_default(),
-        estimate
-            .max_trials
-            .map(|cap| format!(", capped at {cap}"))
-            .unwrap_or_default(),
+        cost(estimate.mean_trial_usd_micros, estimate.trials),
+        cap(estimate.max_trials),
     );
     if let Some(blocked) = &estimate.blocked {
         let _ = writeln!(text, "it cannot start yet: {blocked}");
@@ -61,6 +54,56 @@ pub fn render_cases(
             "a measure of your own system prompt makes {} trials",
             estimate.measure_trials
         );
+    }
+    if !runs.is_empty() {
+        text.push_str("\nruns, newest first:\n");
+    }
+    for run in runs {
+        let _ = writeln!(text, "{}", run_line(run));
+    }
+    text.trim_end().to_owned()
+}
+
+/// What `trials` trials cost at the mean of a recent one, when it is known.
+fn cost(mean_usd_micros: Option<u64>, trials: u64) -> String {
+    mean_usd_micros
+        .map(|micros| format!(", about ${:.2}", dollars(micros.saturating_mul(trials))))
+        .unwrap_or_default()
+}
+
+fn cap(max_trials: Option<u32>) -> String {
+    max_trials
+        .map(|cap| format!(", capped at {cap}"))
+        .unwrap_or_default()
+}
+
+/// What a run that improves each skill would learn from and cost, and the
+/// newest runs (ADR `a-kept-skill-improves`).
+#[must_use]
+pub fn render_improvements(skills: &[SkillImproveEntry], runs: &[PromptRunEntry]) -> String {
+    let mut text = String::new();
+    if skills.is_empty() {
+        text.push_str("no kept skill\n");
+    }
+    for skill in skills {
+        let _ = writeln!(
+            text,
+            "{}: {} cases from your messages to learn from and {} to judge it, {} corrections \
+             since the last run. A run makes up to {} trials{}{}",
+            skill.name,
+            skill.train,
+            skill.held_out,
+            skill.new_corrections,
+            skill.trials,
+            cost(skill.mean_trial_usd_micros, skill.trials),
+            cap(skill.max_trials),
+        );
+        if let Some(blocked) = &skill.blocked {
+            let _ = writeln!(text, "  it cannot start yet: {blocked}");
+        }
+        for used in &skill.uses {
+            let _ = writeln!(text, "  case {} judged {} runs", used.case, used.runs);
+        }
     }
     if !runs.is_empty() {
         text.push_str("\nruns, newest first:\n");
@@ -84,7 +127,13 @@ pub fn render_draft(task: &str, checks: &[Check]) -> String {
 #[must_use]
 pub fn render_run(run: &PromptRunEntry, report: &str, trials: &[PromptTrialEntry]) -> String {
     let mut text = run_line(run);
-    if let Some(version) = run.version {
+    if let Some(draft) = run.version.filter(|_| run.skill.is_some()) {
+        let _ = write!(
+            text,
+            "\nthe winner waits as skill draft {draft}. The kept skill does not change until you \
+             accept it"
+        );
+    } else if let Some(version) = run.version {
         let _ = write!(
             text,
             "\nthe winner waits as overlay version {version}. Run `lg refine show {version}`, \
@@ -123,28 +172,7 @@ pub fn render_run(run: &PromptRunEntry, report: &str, trials: &[PromptTrialEntry
             );
         }
     }
-    // A check and a measure write no edit and screen none.
-    if let Some(edits) = report["candidates"]
-        .as_array()
-        .filter(|list| run.kind == "optimize" && !list.is_empty())
-    {
-        text.push_str("\n\nedits:");
-        for edit in edits {
-            let mean = edit["train_mean"]
-                .as_u64()
-                .map_or_else(|| String::from("-"), |mean| mean.to_string());
-            let passed = if edit["passed"].as_bool() == Some(true) {
-                "went on"
-            } else {
-                "screened out"
-            };
-            let _ = write!(
-                text,
-                "\n- {}: train mean {mean}, {passed}",
-                edit["arm"].as_str().unwrap_or_default()
-            );
-        }
-    }
+    push_edits(&mut text, run, &report);
     if let Some(judged) = report["held_out"]
         .as_array()
         .filter(|list| !list.is_empty())
@@ -178,14 +206,60 @@ pub fn render_run(run: &PromptRunEntry, report: &str, trials: &[PromptTrialEntry
     text
 }
 
+/// Adds the edits of `run` to `text`, and the causes that got no more of
+/// them.
+fn push_edits(text: &mut String, run: &PromptRunEntry, report: &serde_json::Value) {
+    // A check and a measure write no edit and screen none.
+    if let Some(edits) = report["candidates"]
+        .as_array()
+        .filter(|list| matches!(run.kind.as_str(), "optimize" | "improve") && !list.is_empty())
+    {
+        text.push_str("\n\nedits:");
+        for edit in edits {
+            let mean = edit["train_mean"]
+                .as_u64()
+                .map_or_else(|| String::from("-"), |mean| mean.to_string());
+            let passed = if edit["passed"].as_bool() == Some(true) {
+                "went on"
+            } else {
+                "screened out"
+            };
+            let _ = write!(
+                text,
+                "\n- {}: train mean {mean}, {passed}",
+                edit["arm"].as_str().unwrap_or_default()
+            );
+        }
+    }
+    if let Some(dropped) = report["dropped"].as_array() {
+        for cause in dropped {
+            let label = cause["hypothesis"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| report["hypotheses"][n]["label"].as_str());
+            let _ = write!(
+                text,
+                "\n- no more edits for \"{}\": {}",
+                label.unwrap_or("?"),
+                cause["reason"].as_str().unwrap_or_default()
+            );
+        }
+    }
+}
+
 fn run_line(run: &PromptRunEntry) -> String {
     let note = run
         .note
         .as_deref()
         .map(|note| format!(": {note}"))
         .unwrap_or_default();
+    let skill = run
+        .skill
+        .as_deref()
+        .map(|skill| format!(" {skill}"))
+        .unwrap_or_default();
     format!(
-        "#{} {} {} ({}){note}",
+        "#{} {}{skill} {} ({}){note}",
         run.id, run.kind, run.state, run.reason
     )
 }

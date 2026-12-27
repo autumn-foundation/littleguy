@@ -956,6 +956,15 @@ enum SkillsCommand {
         #[arg(long, value_name = "FILE", requires = "edit")]
         file: Option<PathBuf>,
     },
+    /// Improve a kept skill (ADR `a-kept-skill-improves`): a run edits one
+    /// section at a time and keeps an edit only when it wins on test cases
+    /// from your messages that it never read. The winner waits as a draft.
+    /// With no skill, print what a run of each skill would learn from and
+    /// cost. `lg refine run` follows a run.
+    Improve {
+        /// The skill to improve.
+        name: Option<String>,
+    },
     /// Print the metaskill: the guide that a task skill is written from
     /// (ADR `a-metaskill-writes-the-skill`), with the edits that the agent
     /// proposed. With `--write`, check the text of a file and write it as
@@ -1013,6 +1022,12 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
             ask(socket, &Request::DropSessionCase { id }).await
         }
         SkillsCommand::Cases { name, .. } => ask(socket, &Request::SessionCases { name }).await,
+        SkillsCommand::Improve { name: Some(name) } => {
+            ask(socket, &Request::ImproveSkill { name, key: None }).await
+        }
+        SkillsCommand::Improve { name: None } => {
+            ask(socket, &Request::SkillImprovements { name: None }).await
+        }
         SkillsCommand::Metaskill {
             write: Some(file), ..
         } => {

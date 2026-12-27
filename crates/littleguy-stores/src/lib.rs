@@ -138,7 +138,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 48;
+pub const SCHEMA_VERSION: i64 = 49;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -449,7 +449,8 @@ CREATE TABLE IF NOT EXISTS prompt_runs (
     version     INTEGER,
     created_ms  INTEGER NOT NULL,
     finished_ms INTEGER,
-    key         TEXT
+    key         TEXT,
+    skill       TEXT
 );
 CREATE TABLE IF NOT EXISTS prompt_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -465,7 +466,8 @@ CREATE TABLE IF NOT EXISTS prompt_trials (
     ms         INTEGER NOT NULL,
     started_ms INTEGER NOT NULL,
     answer     TEXT,
-    trajectory TEXT
+    trajectory TEXT,
+    skill_load TEXT
 );
 CREATE TABLE IF NOT EXISTS prompt_trial_usage (
     trial           INTEGER NOT NULL,
@@ -1956,6 +1958,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // The cases from real messages of a run, and which cases show its gain.
     ("skill_eval_runs", "session_evals", "TEXT"),
     ("skill_eval_runs", "evidence", "TEXT"),
+    // Version 49 (ADR `a-kept-skill-improves`): the skill that a run
+    // improves, and whether a trial loaded it. A run on the prompt has none.
+    ("prompt_runs", "skill", "TEXT"),
+    ("prompt_trials", "skill_load", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

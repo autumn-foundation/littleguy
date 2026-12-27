@@ -92,7 +92,22 @@ pub fn entity_state(
     StateReader::default().read(db, workflow_name, workflow_id, snapshot)
 }
 
+/// The side effect whose newest value the engine keeps in the projection
+/// `harvest_entity_state` (`autumn_harvest::entity`).
+const PROJECTED: &str = "harvest.entity.state";
+
+/// Whether `error` says that the file has no projection table yet. A
+/// reader cannot create it.
+fn is_missing_table(error: &rusqlite::Error) -> bool {
+    error.to_string().contains("no such table")
+}
+
 /// Reads the newest state of one entity, and keeps what it read.
+///
+/// The engine keeps the newest snapshot of each entity in one row of
+/// `harvest_entity_state`, so a read takes that row. A state from before
+/// the projection has no row until its next snapshot, and a new run has
+/// none until its first. Then the reader walks the events of the run.
 ///
 /// The owner pages read the state of the assistant often. A long run has
 /// many events, and an event can hold a whole model answer. A walk from
@@ -366,9 +381,56 @@ impl Commits {
 }
 
 impl Seen {
-    /// Reads the events after the last read, and says what it found. The
+    /// Reads what is new since the last read, and says what it found. The
     /// statements are cached, so a read compiles none after the first.
     fn advance(&mut self, conn: &Connection) -> rusqlite::Result<Found> {
+        if self.key.2 == PROJECTED && self.project(conn)? {
+            return Ok(Found::Snapshot);
+        }
+        self.walk(conn)
+    }
+
+    /// Takes the newest snapshot from the projection of the engine.
+    /// Returns `false` when it holds none for a running run. A snapshot
+    /// that the last read took stays, and its text is not read again.
+    ///
+    /// One entity has one writer, so its running run is the newest one.
+    fn project(&mut self, conn: &Connection) -> rusqlite::Result<bool> {
+        let (workflow_name, workflow_id, _) = &self.key;
+        let known = self.value.as_ref().and(self.exec.as_ref());
+        let row: rusqlite::Result<Option<(String, i64, Option<String>)>> = conn
+            .prepare_cached(
+                "SELECT s.exec_id, s.seq, \
+                        CASE WHEN s.exec_id = ?3 AND s.seq = ?4 THEN NULL ELSE s.snapshot END \
+                   FROM harvest_entity_state s \
+                   JOIN harvest_executions x ON x.exec_id = s.exec_id \
+                  WHERE s.workflow_name = ?1 AND s.workflow_id = ?2 \
+                    AND s.deleted = 0 AND s.snapshot <> 'null' AND x.state = 'RUNNING'",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row(
+                        params![workflow_name, workflow_id, known, self.last_seq],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+            });
+        let (exec, seq, snapshot) = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(false),
+            Err(error) if is_missing_table(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if let Some(snapshot) = snapshot {
+            self.value = Some(snapshot);
+        }
+        self.exec = Some(exec);
+        self.last_seq = seq;
+        Ok(true)
+    }
+
+    /// Walks the events after the last read, from the newest one back.
+    fn walk(&mut self, conn: &Connection) -> rusqlite::Result<Found> {
         let (workflow_name, workflow_id, snapshot) = &self.key;
         if let Some(exec) = &self.exec {
             // The run of the last read, by its key.
@@ -555,6 +617,66 @@ mod tests {
         // New events with no snapshot keep the newest one.
         event(&conn, "r1", 54, OTHER);
         assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 2})));
+    }
+
+    /// The snapshot event as the engine records it, which its trigger
+    /// copies into the projection.
+    fn projected(n: u32) -> String {
+        format!(
+            r#"{{"type":"SideEffectRecorded","data":{{"kind":"EntityState","name":"harvest.entity.state","value":{{"n":{n}}}}}}}"#
+        )
+    }
+
+    /// Regression: the first read after each new run walked the events of
+    /// the run for its newest snapshot. On a Sprite with a slow disk that
+    /// walk took 566 ms.
+    #[test]
+    fn a_projected_state_needs_no_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        run(&conn, "r1", "RUNNING", 1, None);
+        event(&conn, "r1", 1, &projected(1));
+        event(&conn, "r1", 2, OTHER);
+        let reader = StateReader::default();
+        let read = || {
+            reader
+                .read(&db, "agent", "", "harvest.entity.state")
+                .unwrap()
+        };
+        let last_seq = || reader.held.lock().unwrap().as_ref().unwrap().seen.last_seq;
+        let n = |n: u32| EntityState::Snapshot(serde_json::json!({ "n": n }));
+        assert_eq!(read(), n(1));
+        assert_eq!(last_seq(), 1, "the read took the row and walked no event");
+        assert_eq!(read(), n(1), "an unchanged row keeps its snapshot");
+        event(&conn, "r1", 3, &projected(2));
+        assert_eq!(read(), n(2));
+        // The next run has no snapshot yet, and the row is of the last run.
+        conn.execute(
+            "UPDATE harvest_executions SET state = 'CONTINUED_AS_NEW' WHERE exec_id = 'r1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read(), EntityState::NoRun);
+        run(&conn, "r2", "RUNNING", 2, None);
+        assert_eq!(read(), EntityState::Unknown);
+        event(&conn, "r2", 3, &projected(3));
+        assert_eq!(read(), n(3), "the same seq of another run is new");
+    }
+
+    #[test]
+    fn a_file_with_no_projection_is_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        run(&conn, "r1", "RUNNING", 1, None);
+        event(&conn, "r1", 1, &projected(4));
+        conn.execute_batch(
+            "DROP TRIGGER harvest_entity_state_projection_trg; DROP TABLE harvest_entity_state;",
+        )
+        .unwrap();
+        assert_eq!(
+            entity_state(&db, "agent", "", "harvest.entity.state").unwrap(),
+            EntityState::Snapshot(serde_json::json!({"n": 4}))
+        );
     }
 
     #[test]

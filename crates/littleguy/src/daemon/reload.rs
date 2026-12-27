@@ -80,10 +80,10 @@ pub(super) struct Kit {
     /// own task skill (ADR `a-metaskill-writes-the-skill`).
     #[cfg(feature = "skills")]
     pub(super) task_always: bool,
-    /// Whether no editor can connect, so the assistant gets no editor
-    /// tools.
+    /// Whether an editor can connect. If not, the assistant gets no
+    /// editor tools.
     #[cfg(feature = "acp")]
-    pub(super) no_editor: bool,
+    pub(super) editor_access: super::EditorAccess,
     /// The task skills of the message op that runs now. The op settles
     /// them when it ends.
     #[cfg(feature = "skills")]
@@ -495,13 +495,12 @@ impl Kit {
         // The files of an editor, in the op of an editor message (ADR
         // `the-assistant-in-an-editor`).
         #[cfg(feature = "acp")]
-        let tools = if self.no_editor {
-            tools
-        } else {
-            tools.with(crate::editor::tools::tools(
+        let tools = match self.editor_access {
+            super::EditorAccess::Closed => tools,
+            super::EditorAccess::Open => tools.with(crate::editor::tools::tools(
                 &self.live,
                 config.editor.is_some_and(|editor| editor.run),
-            ))
+            )),
         };
         #[cfg(feature = "skill-catalog")]
         let tools = {

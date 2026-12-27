@@ -1414,6 +1414,17 @@ pub struct Cursor {
     pub after: String,
 }
 
+/// Whether an editor can connect to the daemon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorAccess {
+    /// An editor can connect, so the assistant gets the editor tools.
+    #[default]
+    Open,
+    /// No editor can connect, as under `lg run`. The assistant gets no
+    /// editor tools: each call would fail.
+    Closed,
+}
+
 /// What [`Daemon::open_with`] adds to a config: the parts that need async
 /// work or a test seam.
 #[derive(Debug, Default)]
@@ -1471,10 +1482,9 @@ pub struct Extras {
     /// `lg run --task-skill`, as an eval trial of the metaskill runs.
     #[cfg(feature = "skills")]
     pub task_always: bool,
-    /// Whether no editor can connect, as under `lg run`. The assistant then
-    /// gets no editor tools: each call would fail.
+    /// Whether an editor can connect.
     #[cfg(feature = "acp")]
-    pub no_editor: bool,
+    pub editor_access: EditorAccess,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1817,7 +1827,7 @@ impl Daemon {
             #[cfg(feature = "skills")]
             task_always: extras.task_always,
             #[cfg(feature = "acp")]
-            no_editor: extras.no_editor,
+            editor_access: extras.editor_access,
             #[cfg(feature = "skills")]
             task_op: None,
             model,
@@ -6260,7 +6270,7 @@ pub fn main_turns(main: &crate::subthreads::lookup::MainChat) -> Result<Vec<Turn
 
 /// The turns of the side thread at `state`.
 #[cfg(feature = "subthreads")]
-fn turns_at(state: Option<&autumn_harvest_agent::AgentState>) -> Vec<Turn> {
+fn turns_at(state: Option<&conversation::Conversation>) -> Vec<Turn> {
     state.map_or_else(Vec::new, |state| turns(&state.transcript))
 }
 

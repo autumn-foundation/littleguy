@@ -297,7 +297,7 @@ const fn trial_of(args: &RunArgs, mcp_meta: McpMeta) -> Trial {
         #[cfg(not(feature = "skills"))]
         task_skill: false,
         mcp_meta,
-        no_editor: true,
+        editor_access: daemon::EditorAccess::Closed,
     }
 }
 
@@ -312,10 +312,9 @@ pub struct Trial {
     /// The `_meta` fields of each MCP call (ADR
     /// `lessons-prove-their-gain`).
     pub mcp_meta: McpMeta,
-    /// Whether no editor can connect, so the task gets no editor tools.
-    /// The assistant of an editor opens through [`open`] too, and keeps
-    /// them.
-    pub no_editor: bool,
+    /// Whether an editor can connect. The assistant of an editor opens
+    /// through [`open`] too, and keeps the editor tools.
+    pub editor_access: daemon::EditorAccess,
 }
 
 /// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
@@ -350,7 +349,7 @@ pub async fn open(
     }
     #[cfg(feature = "acp")]
     {
-        extras.no_editor = trial.no_editor;
+        extras.editor_access = trial.editor_access;
     }
     let daemon = daemon::Daemon::open_with(db, config, model, uid, false, extras)?.finishing_ops();
     let mut daemon = match folder {

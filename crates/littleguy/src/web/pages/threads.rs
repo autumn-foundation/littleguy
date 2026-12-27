@@ -43,6 +43,16 @@ async fn listed(web: &Owner) -> Option<Vec<SubthreadEntry>> {
     }
 }
 
+/// The thread `id`, or `None` when there is no such thread. The daemon
+/// reads one row for it and not the list, which grows for as long as the
+/// owner has threads (ADR `sql-profiling`).
+async fn one(web: &Owner, id: SubthreadId) -> Option<SubthreadEntry> {
+    match ask(web, Request::SubthreadShow { thread: id }).await {
+        Answer::Subthread { entry } => Some(entry),
+        _ => None,
+    }
+}
+
 /// The list beside the chat, with the thread `open` marked. `None` marks
 /// the main chat.
 pub(super) async fn beside(web: &Owner, csrf: &str, open: Option<SubthreadId>) -> Markup {
@@ -256,8 +266,7 @@ pub(super) async fn show(
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let entries = listed(&web).await.unwrap_or_default();
-    let Some(entry) = entries.into_iter().find(|entry| entry.id == id) else {
+    let Some(entry) = one(&web, id).await else {
         let body =
             html! { p.error { "There is no thread " (id) "." } p { a href="/" { "Main chat" } } };
         return alone(&web, &csrf, StatusCode::NOT_FOUND, &body).await;
@@ -370,11 +379,9 @@ pub(super) async fn ended(
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    let works = listed(&web)
+    let works = one(&web, id)
         .await
-        .unwrap_or_default()
-        .iter()
-        .any(|entry| entry.id == id && entry.phase == SubthreadPhase::Working);
+        .is_some_and(|entry| entry.phase == SubthreadPhase::Working);
     if works {
         return StatusCode::NO_CONTENT.into_response();
     }

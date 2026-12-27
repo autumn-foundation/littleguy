@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use smop::prelude::*;
 
 mod pages;
+mod threads;
 
 /// A valgrind tool that the harness can run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -88,6 +89,11 @@ pub struct DaemonArgs {
     /// and of one poll.
     #[arg(long, default_value_t = 0)]
     pub pages: u32,
+    /// How many messages a side thread takes after the messages of the main
+    /// chat. The summary prints the cost of one, and of the open and the
+    /// close of the thread around it.
+    #[arg(long, default_value_t = 0)]
+    pub thread: u32,
     /// Profile a restart. A daemon with no valgrind takes the messages and
     /// stops. Then the tool runs the next start of that daemon, until its
     /// socket opens. The summary prints the cost of the start and of the
@@ -409,6 +415,15 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
         args.messages,
         start.elapsed().as_secs_f64()
     );
+    if args.thread > 0 {
+        ask(&lg, &home, &socket, &["threads", "new", "Trip"])?;
+    }
+    for n in 0..args.thread {
+        let id = format!("cli-thread-{n}");
+        let text = trip_message(n);
+        let to = ["--thread", threads::FIRST, "--message-id", &id];
+        ask(&lg, &home, &socket, &[&["chat", &text][..], &to].concat())?;
+    }
     for _ in 0..args.reads {
         for (command, _) in OWNER_READS {
             ask(&lg, &home, &socket, &[command])?;
@@ -761,6 +776,7 @@ fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
             for line in read_lines(&tree)
                 .into_iter()
                 .chain(pages::lines(&tree, args.pages))
+                .chain(threads::lines(&tree, args.thread))
             {
                 let _ = writeln!(head, "{line}");
             }

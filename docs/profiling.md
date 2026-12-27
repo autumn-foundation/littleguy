@@ -45,6 +45,7 @@ cargo xtask profile daemon --tool memcheck --messages 3
 cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
 cargo xtask profile daemon --messages 45 --reads 10 # and the reads of the owner
 cargo xtask profile daemon --messages 45 --pages 10 # and the chat page and its polls
+cargo xtask profile daemon --messages 10 --thread 10 # and messages to a side thread
 cargo xtask profile daemon --messages 300 --restart # only the next start
 ```
 
@@ -72,6 +73,12 @@ times, and polls the news and the unread badge after each. An open tab
 polls once a minute. The summary prints the cost of one page and of one
 poll in its handler, without the middleware of autumn-web and without the
 one hash of the assets that the first page takes.
+
+With `--thread N` the owner opens a side thread and sends it N messages.
+The daemon of a thread opens for a message and closes after it (ADR
+`a-littleguy-has-side-threads`). The summary prints the cost of one
+message in the loop of the thread, and of the build of the daemon, the
+profile reload and the close.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of

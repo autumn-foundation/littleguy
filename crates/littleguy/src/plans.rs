@@ -1262,6 +1262,41 @@ fn draft_answer(id: i64, distinct: crate::skill_consolidate::Distinct) -> Value 
     }
 }
 
+/// What `propose_skill` tells the model.
+#[cfg(feature = "skills")]
+const PROPOSE_SKILL: &str = "Draft a skill: know-how that you will load on demand later, written as the body \
+     of a SKILL.md. Draft one when you find a way of doing something that you will \
+     need again, and after a task that took many tool rounds, so the next time is \
+     shorter. It does nothing until the owner accepts it on the Skills tab; tell them \
+     you drafted it. Check list_plans first: a draft with the name of a skill or of a \
+     waiting draft revises it, and replaces its whole text. Read a waiting draft with \
+     list_plans and its `draft` id before you revise it. A name close to another one is refused, so \
+     revise that one, or name it in not_a_duplicate_of when yours is a different skill. \
+     In the body, name how this work goes wrong and why, with what to do instead. \
+     Name the exact tools and what they really do, but no value that belongs to one \
+     task. List the actions that do harm here, and say not to take them. \
+     Self-written skills often make an agent worse, so each draft must show its gain: \
+     say in null_hypothesis what you did before and what concretely changes, and give \
+     1 to 5 evals, each a task with checks on its answer. The harness runs each task \
+     at least 5 times with the skill and 5 times without it, read-only, and the owner \
+     sees the draft only when it does at least as well. Write tasks whose answer shows \
+     the difference. At least one eval must test that the skill does no harm: its task \
+     asks for something other than what the skill does by default, such as another \
+     output format, and its `differs` says how. The request wins over a skill, so write \
+     the body as your default and say that a request may change it. Give its `record`: the trigger, the steps with the tools each one \
+     calls, the check and the boundary. A draft whose steps do what a kept skill does \
+     becomes a revision of that skill, and one that does what a waiting draft does is \
+     refused: revise that draft. When list_plans lists `merges_due`, merge those kept \
+     skills into one: give `merge` with every source and, for each heading of your \
+     body, the sources whose sections it replaces. Keep what each source does and its \
+     boundary. The merge is measured on the kept evals of its sources too, and no trial \
+     may fall below a source's own mean; an accept retires the sources that are \
+     your own skills. To use a script, put the line `<!-- lg:script <name> -->` in \
+     the body: littleguy writes the section \
+     of the script after it, with its arguments and exit codes, and keeps it current. \
+     Never write inside that section. Give its `scope`: `invariant` for a rule that \
+     holds for every task, `procedure` for the steps of a kind of task.";
+
 /// `propose_skill`: a draft that the owner accepts or declines.
 #[cfg(feature = "skills")]
 fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool> {
@@ -1269,35 +1304,7 @@ fn propose_skill(stores: &Arc<SqliteStores>, skills: &SkillsDir) -> Arc<dyn Tool
     let shelf = skills.clone();
     FnTool::with_context(
         "propose_skill",
-        "Draft a skill: know-how that you will load on demand later, written as the body \
-         of a SKILL.md. Draft one when you find a way of doing something that you will \
-         need again, and after a task that took many tool rounds, so the next time is \
-         shorter. It does nothing until the owner accepts it on the Skills tab; tell them \
-         you drafted it. Check list_plans first: a draft with the name of a skill or of a \
-         waiting draft revises it, and replaces its whole text. Read a waiting draft with \
-         list_plans and its `draft` id before you revise it. A name close to another one is refused, so \
-         revise that one, or name it in not_a_duplicate_of when yours is a different skill. \
-         Self-written skills often make an agent worse, so each draft must show its gain: \
-         say in null_hypothesis what you did before and what concretely changes, and give \
-         1 to 5 evals, each a task with checks on its answer. The harness runs each task \
-         at least 5 times with the skill and 5 times without it, read-only, and the owner \
-         sees the draft only when it does at least as well. Write tasks whose answer shows \
-         the difference. At least one eval must test that the skill does no harm: its task \
-         asks for something other than what the skill does by default, such as another \
-         output format, and its `differs` says how. The request wins over a skill, so write \
-         the body as your default and say that a request may change it. Give its `record`: the trigger, the steps with the tools each one \
-         calls, the check and the boundary. A draft whose steps do what a kept skill does \
-         becomes a revision of that skill, and one that does what a waiting draft does is \
-         refused: revise that draft. When list_plans lists `merges_due`, merge those kept \
-         skills into one: give `merge` with every source and, for each heading of your \
-         body, the sources whose sections it replaces. Keep what each source does and its \
-         boundary. The merge is measured on the kept evals of its sources too, and no trial \
-         may fall below a source's own mean; an accept retires the sources that are \
-         your own skills. To use a script, put the line `<!-- lg:script <name> -->` in \
-         the body: littleguy writes the section \
-         of the script after it, with its arguments and exit codes, and keeps it current. \
-         Never write inside that section. Give its `scope`: `invariant` for a rule that \
-         holds for every task, `procedure` for the steps of a kind of task.",
+        PROPOSE_SKILL,
         object(
             &json!({
                 "name": {"type": "string", "description": "lowercase-with-dashes, for example triage-inbox."},
@@ -1824,6 +1831,23 @@ mod tests {
         let again = propose.execute(input, &bare("call_7")).await.unwrap();
         assert_eq!(again["skill_draft"], first["skill_draft"]);
         assert_eq!(again["variant_of"], "fix-ci");
+    }
+
+    /// ADR `a-skill-names-what-goes-wrong`: the writer of a skill and the
+    /// editor of the improvement loop read the same three points.
+    #[cfg(feature = "skills")]
+    #[test]
+    fn a_skill_names_what_goes_wrong() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let tool = propose_skill(&stores, &SkillsDir::default());
+        for point in ["goes wrong and why", "exact tools", "actions that do harm"] {
+            assert!(tool.description().contains(point), "{point}");
+            #[cfg(feature = "skill-improve")]
+            assert!(
+                crate::prompt_evals::improve::EDIT_SYSTEM.contains(point),
+                "{point}"
+            );
+        }
     }
 
     /// ADR `a-skill-proves-its-gain`: a draft with no case that tests for

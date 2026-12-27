@@ -6252,12 +6252,6 @@ pub fn main_turns(main: &crate::subthreads::lookup::MainChat) -> Result<Vec<Turn
     }
 }
 
-/// The turns of the side thread at `state`.
-#[cfg(feature = "subthreads")]
-fn turns_at(state: Option<&autumn_harvest_agent::AgentState>) -> Vec<Turn> {
-    state.map_or_else(Vec::new, |state| turns(&state.transcript))
-}
-
 /// The spine of the conversation at `state`.
 fn spine_at(state: Option<&autumn_harvest_agent::AgentState>) -> crate::unread::kept::Spine {
     state.map_or_else(Default::default, |state| spine(&state.transcript))

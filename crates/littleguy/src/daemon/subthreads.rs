@@ -1146,7 +1146,7 @@ impl Threads {
             .view_of(&thread, db, &stores)
             .state()
             .context("the thread cannot be read now. Try again later")??;
-        Ok(super::turns_at(state.as_ref()))
+        Ok(super::conversation::spine_of(state.as_ref()).turns.clone())
     }
 
     /// The answer of the thread `id` to `request`: a read from its file,
@@ -1538,7 +1538,7 @@ impl Daemon {
         use autumn_harvest_agent::agent::{AgentOp, PeerEnvelope};
         use autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT;
         let id: AgentId = self.assistant().clone();
-        let labelled = |state: Option<autumn_harvest_agent::AgentState>| {
+        let labelled = |state: Option<Arc<super::conversation::Conversation>>| {
             state.is_some_and(|state| state.flow_labels.contains(UNTRUSTED_INPUT))
         };
         if labelled(self.op_state(&id).await?) {
@@ -1589,7 +1589,7 @@ impl Copy {
         let outside = marks.outside || state.is_none();
         let mut labels = state
             .flatten()
-            .map(|state| state.workspace_labels)
+            .map(|state| state.workspace_labels.clone())
             .unwrap_or_default();
         if outside {
             let label = autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT;

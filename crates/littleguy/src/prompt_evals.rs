@@ -603,7 +603,7 @@ pub async fn pass(
             note: Some(note),
             version: None,
         };
-        stores.finish_prompt_run(run.id, end, now())?;
+        finish(stores, &run, end, now())?;
         Ok(Pass::Ended)
     };
     let unmeasured = Verdict::Unmeasured.label();
@@ -662,12 +662,23 @@ pub async fn pass(
                 note: note.as_deref(),
                 version,
             };
-            if stores.finish_prompt_run(run.id, end, now())? {
+            if finish(stores, &run, end, now())? {
                 tracing::info!(run = run.id, kind = %run.kind, state, "a prompt run ended");
             }
             Ok(Pass::Ended)
         }
     }
+}
+
+/// Ends `run` as `end` says, and counts the verdict of a run on a skill.
+/// Returns whether it ended.
+fn finish(stores: &SqliteStores, run: &PromptRun, end: RunEnd<'_>, now_ms: i64) -> Result<bool> {
+    let verdict = end.state;
+    let ended = stores.finish_prompt_run(run.id, end, now_ms)?;
+    if let Some(skill) = run.skill.as_deref().filter(|_| ended) {
+        crate::telemetry::metrics::skill_verdict(skill, "improve", verdict);
+    }
+    Ok(ended)
 }
 
 /// Why this lg cannot work on `run`, if it cannot. A run that a build with
@@ -824,7 +835,7 @@ fn note_model(stores: &SqliteStores, settings: &Settings, now_ms: i64) -> Result
                 note: Some("the model changed during the run: start it again"),
                 version: None,
             };
-            stores.finish_prompt_run(open.id, end, now_ms)?;
+            finish(stores, &open, end, now_ms)?;
         }
         if let Some(config) = settings.optimize.filter(|config| config.on) {
             let queued = queue(stores, &config, CHECK, MODEL_CHANGED, None, now_ms)?;

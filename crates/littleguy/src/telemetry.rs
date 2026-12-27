@@ -18,16 +18,19 @@
 //!   the prompt cache missed (ADR `the-cache-is-measured-and-priced`).
 //! - [`SpannedTool`]: one tool call. An MCP call sends the context on in
 //!   its `_meta` (`littleguy_core::trace_context`).
+//!
+//! The metrics cover the four golden signals: latency, traffic, errors and
+//! saturation (ADR `the-four-golden-signals`).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use autumn_harvest_agent::reversibility::{
     Classified, CompensationStatus, Executed, Reconciled, UndoToken,
 };
 use autumn_harvest_agent::{
-    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, StopReason, TokenUsage, Tool,
-    ToolContext,
+    AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ContentPart, LOAD_SKILL_TOOL,
+    StopReason, TokenUsage, Tool, ToolContext,
 };
 use tracing::Instrument as _;
 use tracing::field::Empty;
@@ -44,7 +47,168 @@ pub struct Guard;
 /// the span that sent the job. With no sender span, the job starts a trace.
 #[must_use]
 pub fn job_span(from: &tracing::Span, kind: &'static str) -> tracing::Span {
-    tracing::info_span!(parent: from, "lg.job", otel.name = kind, lg.job = kind)
+    tracing::info_span!(
+        parent: from,
+        "lg.job",
+        otel.name = kind,
+        lg.job = kind,
+        lg.queued_ms = Empty,
+        lg.elapsed_ms = Empty,
+        lg.paused_ms = Empty,
+        lg.active_ms = Empty,
+    )
+}
+
+/// The times of one job of the loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTimes {
+    /// How long it waited for the loop.
+    pub queued: Duration,
+    /// How long it ran, on the clock of the wall.
+    pub elapsed: Duration,
+    /// How much of that time the Sprite stood still.
+    pub paused: Duration,
+}
+
+impl JobTimes {
+    /// The time that code ran: the elapsed time without the pauses. The
+    /// watch counts a pause up to a second too long, so the pauses can
+    /// pass the elapsed time. Then the active time is zero.
+    #[must_use]
+    pub const fn active(&self) -> Duration {
+        self.elapsed.saturating_sub(self.paused)
+    }
+}
+
+/// Ends one job of `kind`, which came at `sent` and started at `started`.
+/// Its `span` and its metrics get its times. The pause watch of the SQL
+/// profile knows the pauses (ADR `sql-profiling`).
+pub fn end_job(span: &tracing::Span, kind: &'static str, sent: Instant, started: Instant) {
+    let watch = littleguy_stores::sql_profile::global();
+    let now = Instant::now();
+    let times = JobTimes {
+        queued: started
+            .saturating_duration_since(sent)
+            .saturating_sub(watch.paused_within(sent, started)),
+        elapsed: now.saturating_duration_since(started),
+        paused: watch.paused_within(started, now),
+    };
+    record_times(span, times);
+    metrics::job(kind, times);
+}
+
+/// Puts `times` on the `span` of a job.
+fn record_times(span: &tracing::Span, times: JobTimes) {
+    let ms = |time: Duration| i64::try_from(time.as_millis()).unwrap_or(i64::MAX);
+    span.record("lg.queued_ms", ms(times.queued));
+    span.record("lg.elapsed_ms", ms(times.elapsed));
+    span.record("lg.paused_ms", ms(times.paused));
+    span.record("lg.active_ms", ms(times.active()));
+}
+
+/// What is known of the price of a model call (zerg roadmap entry
+/// `model-pricing-coverage`). A total of the known prices is an estimate
+/// while a call has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Price {
+    /// A subscription pays, so the call has no price of its own.
+    Plan,
+    /// The price, in millionths of a dollar.
+    Known(u64),
+    /// The model is known to cost nothing.
+    Zero,
+    /// Nothing knows the price.
+    Missing,
+}
+
+impl Price {
+    /// The word of the price, as the span and the metrics show it.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Known(_) => "known",
+            Self::Zero => "zero",
+            Self::Missing => "missing",
+        }
+    }
+
+    /// The price of a call to `model` of `provider` that used `usage`.
+    ///
+    /// A small call to a cheap model rounds to zero. So a zero counts as
+    /// free only when a million tokens cost nothing too.
+    fn of(provider: &str, model: &dyn AgentModel, usage: &TokenUsage) -> Self {
+        const MANY: TokenUsage = TokenUsage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+        };
+        match provider {
+            "chatgpt-plan" => return Self::Plan,
+            "offline" => return Self::Zero,
+            _ => {}
+        }
+        match model.cost_usd_micros(usage) {
+            None => Self::Missing,
+            Some(0) if model.cost_usd_micros(&MANY) == Some(0) => Self::Zero,
+            Some(micros) => Self::Known(micros),
+        }
+    }
+
+    /// The known dollars of the call. A call that costs more than four
+    /// thousand dollars counts as that much.
+    #[must_use]
+    pub fn dollars(self) -> Option<f64> {
+        match self {
+            Self::Known(micros) => {
+                Some(f64::from(u32::try_from(micros).unwrap_or(u32::MAX)) / 1_000_000.0)
+            }
+            Self::Zero => Some(0.0),
+            Self::Plan | Self::Missing => None,
+        }
+    }
+}
+
+/// The skills that `answer` asks to load, in order. The engine runs
+/// `load_skill` itself, so no tool span shows a load.
+fn skills_asked(answer: &ChatResponse) -> Vec<&str> {
+    answer
+        .content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::ToolCall {
+                name, arguments, ..
+            } if name == LOAD_SKILL_TOOL => arguments.get("name")?.as_str(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What one message op did with one skill.
+#[cfg(feature = "gate")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Load {
+    /// Whether the gate named the skill.
+    pub routed: bool,
+    /// Whether the op loaded it.
+    pub loaded: bool,
+}
+
+/// One trial of the evals of a skill.
+#[cfg(feature = "skills")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trial {
+    /// `with` or `without` the skill.
+    pub arm: &'static str,
+    /// The score, from 0 to 1000.
+    pub score: u32,
+    /// Whether the run of the trial ended well.
+    pub ok: bool,
+    /// The time of the trial, in milliseconds.
+    pub ms: u64,
+    /// Whether the trial loaded the skill.
+    pub load: &'static str,
 }
 
 /// A model with a span and metrics for each call.
@@ -83,6 +247,9 @@ impl SpannedModel {
             gen_ai.usage.cache_creation.input_tokens = Empty,
             gen_ai.response.finish_reasons = Empty,
             lg.cache.miss_reason = Empty,
+            lg.usage.price = Empty,
+            lg.usage.cost_usd = Empty,
+            lg.skills.asked = Empty,
             error.type = Empty,
         )
     }
@@ -117,7 +284,20 @@ impl SpannedModel {
                     "gen_ai.response.finish_reasons",
                     finish_reason(response.stop_reason),
                 );
+                let price = Price::of(self.provider, self.inner.as_ref(), &response.usage);
+                span.record("lg.usage.price", price.word());
+                if let Some(dollars) = price.dollars() {
+                    span.record("lg.usage.cost_usd", dollars);
+                }
+                let skills = skills_asked(response);
+                if !skills.is_empty() {
+                    span.record("lg.skills.asked", skills.join(",").as_str());
+                }
+                for skill in skills {
+                    metrics::skill_load(skill);
+                }
                 metrics::model_call(self.provider, model, started, Some(&response.usage), None);
+                metrics::priced(self.provider, model, price, &response.usage);
             }
             Err(error) => {
                 let kind = format!("{:?}", error.kind());
@@ -272,17 +452,30 @@ impl Tool for SpannedTool {
     }
 }
 
-/// The metrics of `lg serve`: one model call, one tool call, one job of
-/// the loop. Without the `otel` feature, each one does nothing.
+/// The metrics of `lg serve`: each model call, tool call, job of the loop
+/// and use of a skill, and the replicas. Without the `otel` feature, each
+/// one does nothing.
 pub mod metrics {
     #[cfg(feature = "otel")]
-    pub use super::otel::{job, model_call, tool_call};
+    pub use super::otel::{job, model_call, priced, tool_call};
+    #[cfg(all(feature = "otel", feature = "durability"))]
+    pub use super::signals::replicas::{Freshness, replica_event, replica_ship, watch_replica};
+    #[cfg(all(feature = "otel", feature = "disk"))]
+    pub use super::signals::saturation::watch_disk;
+    #[cfg(all(feature = "otel", feature = "gate"))]
+    pub use super::signals::skills::skill_op;
+    #[cfg(all(feature = "otel", feature = "skills"))]
+    pub use super::signals::skills::{keep_skills, skill_trial, skill_verdict};
+    #[cfg(feature = "otel")]
+    pub use super::signals::{loop_error, skills::skill_load};
 
     #[cfg(not(feature = "otel"))]
     mod off {
         use std::time::Instant;
 
         use autumn_harvest_agent::TokenUsage;
+
+        use crate::telemetry::{JobTimes, Price};
 
         /// Records one model call. This build has no meter.
         pub const fn model_call(
@@ -298,15 +491,51 @@ pub mod metrics {
         pub const fn tool_call(_: &str, _: Instant, _: Option<&str>) {}
 
         /// Records one job of the loop. This build has no meter.
-        pub const fn job(_: &'static str, _: Instant) {}
+        pub const fn job(_: &'static str, _: JobTimes) {}
+
+        /// Records the price of one model call. This build has no meter.
+        pub const fn priced(_: &'static str, _: &str, _: Price, _: &TokenUsage) {}
+
+        /// Records one pass of the loop that failed. This build has no
+        /// meter.
+        pub const fn loop_error(_: &'static str) {}
+
+        /// Records one `load_skill` call. This build has no meter.
+        pub const fn skill_load(_: &str) {}
+
+        /// Sets the skills of the folder. This build has no meter.
+        #[cfg(feature = "skills")]
+        pub fn keep_skills(_: std::collections::BTreeSet<String>) {}
+
+        /// Records what one op did with a skill. This build has no meter.
+        #[cfg(feature = "gate")]
+        pub const fn skill_op(_: &str, _: crate::telemetry::Load) {}
+
+        /// Records one trial of a skill. This build has no meter.
+        #[cfg(feature = "skills")]
+        pub const fn skill_trial(_: &str, _: crate::telemetry::Trial) {}
+
+        /// Records the end of a run of a skill. This build has no meter.
+        #[cfg(feature = "skills")]
+        pub const fn skill_verdict(_: &str, _: &'static str, _: &str) {}
+
+        /// Records an event of a replica. This build has no meter.
+        #[cfg(feature = "durability")]
+        pub const fn replica_event(_: &'static str, _: &'static str, _: u64) {}
+
+        /// Notes a ship of a replica. This build has no meter.
+        #[cfg(feature = "durability")]
+        pub const fn replica_ship(_: &'static str, _: Option<u64>) {}
     }
 
     #[cfg(not(feature = "otel"))]
-    pub use off::{job, model_call, tool_call};
+    pub use off::*;
 }
 
 #[cfg(feature = "otel")]
 mod otel;
+#[cfg(feature = "otel")]
+mod signals;
 
 #[cfg(test)]
 mod tests;

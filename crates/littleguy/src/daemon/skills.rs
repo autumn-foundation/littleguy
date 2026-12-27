@@ -348,6 +348,13 @@ impl Daemon {
             }
             match skills::load(&dir) {
                 Ok(found) => {
+                    crate::telemetry::metrics::keep_skills(
+                        found
+                            .skills
+                            .iter()
+                            .map(|skill| skill.name.clone())
+                            .collect(),
+                    );
                     for file in &found.invalid {
                         tracing::warn!(path = %file.path.display(), reason = %file.reason, "a skill does not load");
                     }

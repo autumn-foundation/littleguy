@@ -65,7 +65,9 @@ exporter must send each batch soon, and never hold the Sprite awake.
    `lg.tool.errors` for each tool call, and `lg.job.duration` for each job
    of the loop. `lg.model.cache.tokens` holds the cache reads and writes
    of each model call (ADR `the-cache-is-measured-and-priced`). A label is a provider, a model, a tool name or a job kind,
-   never a message or an id.
+   never a message or an id. ADR `the-four-golden-signals` adds the skills,
+   the prices, the replicas and the saturation, and the name of a kept
+   skill as a label.
 7. **Logs.** Each `tracing` event at the `LG_LOG` level goes out as an OTLP
    log record, with the trace and span ids of its span. The lines of the
    exporter crates stay home, so an export never feeds itself.

@@ -281,6 +281,12 @@ bearer_env = "ZERG_MCP_TOKEN"
 A hook that carries a `traceparent` continues its trace through the
 daemon, each run, each model call and each tool call. An MCP call sends
 the context on in its `_meta`.
+
+The metrics cover the four golden signals: latency without the pauses of a
+Sprite, traffic, errors and saturation. They also show how each skill loads
+and scores, how many model calls have a known price, and how current each
+replica is. [ADR: the-four-golden-signals](docs/adr/the-four-golden-signals.md)
+lists them.
 [ADR: opentelemetry](docs/adr/opentelemetry.md) explains the design.
 
 ## Camel routes

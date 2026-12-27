@@ -3130,6 +3130,8 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     };
     let file = config_file(args.config.as_deref(), env, &db);
     log_start(&args, &config, &db, &socket);
+    #[cfg(all(feature = "otel", feature = "disk"))]
+    telemetry::metrics::watch_disk(db.parent().unwrap_or_else(|| Path::new(".")).to_path_buf());
     #[cfg(feature = "durability")]
     check_not_handed_off(&config, &db)?;
     // The app serves before the daemon starts, so a long start, as a move

@@ -101,6 +101,92 @@ fn a_spanned_tool_keeps_its_name_and_its_error() {
     assert_eq!(error.kind(), ErrorKind::Provider);
 }
 
+/// A model that answers with `content`, and costs `rate` micros for each
+/// million tokens when it knows its price.
+#[derive(Debug)]
+struct Priced {
+    rate: Option<u64>,
+    content: Vec<ContentPart>,
+}
+
+impl AgentModel for Priced {
+    fn chat<'a>(&'a self, _: &'a ChatRequest) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        Box::pin(async {
+            Ok(ChatResponse {
+                content: self.content.clone(),
+                stop_reason: StopReason::ToolUse,
+                usage: SMALL,
+            })
+        })
+    }
+
+    fn model_id(&self) -> Option<&str> {
+        Some("priced-1")
+    }
+
+    fn cost_usd_micros(&self, usage: &TokenUsage) -> Option<u64> {
+        let tokens = u64::from(usage.input_tokens) + u64::from(usage.output_tokens);
+        self.rate.map(|rate| tokens * rate / 1_000_000)
+    }
+}
+
+const SMALL: TokenUsage = TokenUsage {
+    input_tokens: 90,
+    output_tokens: 10,
+    cache_read_tokens: 0,
+    cache_write_tokens: 0,
+};
+
+fn priced(rate: Option<u64>) -> Priced {
+    Priced {
+        rate,
+        content: Vec::new(),
+    }
+}
+
+#[test]
+fn a_price_is_a_plan_known_zero_or_missing() {
+    let of = |provider, rate| Price::of(provider, &priced(rate), &SMALL);
+    assert_eq!(of("openrouter", Some(2_000_000)), Price::Known(200));
+    // A cheap call rounds to zero, and still has a price.
+    assert_eq!(of("openrouter", Some(50)), Price::Known(0));
+    assert_eq!(of("openrouter", Some(0)), Price::Zero);
+    assert_eq!(of("openrouter", None), Price::Missing);
+    // A plan pays, whatever the model says.
+    assert_eq!(of("chatgpt-plan", Some(9)), Price::Plan);
+    assert_eq!(of("offline", None), Price::Zero);
+}
+
+#[test]
+fn only_a_known_price_adds_dollars() {
+    assert_eq!(Price::Known(1_500_000).dollars(), Some(1.5));
+    assert_eq!(Price::Zero.dollars(), Some(0.0));
+    assert_eq!(Price::Missing.dollars(), None);
+    assert_eq!(Price::Plan.dollars(), None);
+}
+
+#[test]
+fn the_active_time_is_never_below_zero() {
+    let times = |elapsed, paused| JobTimes {
+        queued: Duration::ZERO,
+        elapsed: Duration::from_secs(elapsed),
+        paused: Duration::from_secs(paused),
+    };
+    // A Sprite that slept in the middle of a job.
+    assert_eq!(times(600, 590).active(), Duration::from_secs(10));
+    // A slow job that ran throughout.
+    assert_eq!(times(600, 0).active(), Duration::from_secs(600));
+    assert_eq!(times(5, 6).active(), Duration::ZERO);
+}
+
+fn load_call(arguments: serde_json::Value) -> ContentPart {
+    ContentPart::ToolCall {
+        id: String::from("c-1"),
+        name: String::from(LOAD_SKILL_TOOL),
+        arguments,
+    }
+}
+
 #[cfg(feature = "otel")]
 mod otel {
     use opentelemetry::Value;
@@ -175,6 +261,83 @@ mod otel {
             attribute(call, "gen_ai.response.finish_reasons"),
             Some(Value::from("tool_use"))
         );
+    }
+
+    #[test]
+    fn a_model_call_records_its_price_and_the_skills_it_asks_for() {
+        let spans = spans_of(|| {
+            let model = SpannedModel::wrap(
+                Arc::new(Priced {
+                    rate: Some(2_000_000),
+                    content: vec![
+                        load_call(serde_json::json!({"name": "release"})),
+                        load_call(serde_json::json!({"wrong": 1})),
+                        load_call(serde_json::json!({"name": "triage"})),
+                    ],
+                }),
+                "openrouter",
+            );
+            block_on(model.chat(&request())).unwrap();
+            let model = SpannedModel::wrap(Arc::new(Fixed), "openrouter");
+            block_on(model.chat(&request())).unwrap();
+        });
+        let call = named(&spans, "chat priced-1");
+        assert_eq!(
+            attribute(call, "lg.usage.price"),
+            Some(Value::from("known"))
+        );
+        assert_eq!(
+            attribute(call, "lg.usage.cost_usd"),
+            Some(Value::F64(0.0002))
+        );
+        assert_eq!(
+            attribute(call, "lg.skills.asked"),
+            Some(Value::from("release,triage"))
+        );
+        // A missing price is a word, never a zero.
+        let call = named(&spans, "chat fixed-1");
+        assert_eq!(
+            attribute(call, "lg.usage.price"),
+            Some(Value::from("missing"))
+        );
+        assert_eq!(attribute(call, "lg.usage.cost_usd"), None);
+        assert_eq!(attribute(call, "lg.skills.asked"), None);
+    }
+
+    #[test]
+    fn a_job_shows_its_elapsed_paused_and_active_time_side_by_side() {
+        let spans = spans_of(|| {
+            let span = job_span(&tracing::Span::none(), "tick");
+            record_times(
+                &span,
+                JobTimes {
+                    queued: Duration::from_millis(40),
+                    elapsed: Duration::from_secs(600),
+                    paused: Duration::from_secs(590),
+                },
+            );
+        });
+        let job = named(&spans, "tick");
+        for (key, ms) in [
+            ("lg.queued_ms", 40),
+            ("lg.elapsed_ms", 600_000),
+            ("lg.paused_ms", 590_000),
+            ("lg.active_ms", 10_000),
+        ] {
+            assert_eq!(attribute(job, key), Some(Value::I64(ms)), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_job_records_its_times() {
+        let spans = spans_of(|| {
+            let sent = Instant::now();
+            let span = job_span(&tracing::Span::none(), "chat");
+            end_job(&span, "chat", sent, Instant::now());
+        });
+        let job = named(&spans, "chat");
+        assert_eq!(attribute(job, "lg.paused_ms"), Some(Value::I64(0)));
+        assert!(attribute(job, "lg.active_ms").is_some());
     }
 
     /// A model that read and wrote the cache, and says why it missed, as

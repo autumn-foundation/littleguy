@@ -139,6 +139,8 @@ impl MemoryFleet {
         let shipper = replication
             .spawn_loop()
             .context("starting the replication of the memory")?;
+        #[cfg(feature = "otel")]
+        super::freshness::watch(super::MEMORY, &replication);
         Ok(Self {
             fleet,
             replication,

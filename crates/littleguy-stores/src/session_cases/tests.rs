@@ -216,7 +216,7 @@ fn an_edit_keeps_the_side_and_never_shares_a_check_with_the_other_side() {
     };
     assert_eq!(edit(id, "two"), Edited::OtherSide);
     assert_eq!(edit(id, "three"), Edited::Done);
-    assert_eq!(edit(999, "three"), Edited::Unknown);
+    assert_eq!(edit(SessionCaseId::new(999), "three"), Edited::Unknown);
     let found = &stores.session_cases(NOTE).unwrap()[1];
     assert_eq!(
         (found.side, found.case.task.as_str()),

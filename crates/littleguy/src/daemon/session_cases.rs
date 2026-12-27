@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, BoxFuture, ChatRole};
-use littleguy_core::MessageId;
 use littleguy_core::catalog::{DISCOVER_SKILLS, EXECUTE_TOOL, META_TOOLS};
 use littleguy_core::skill_gate::{self, EvalCase};
+use littleguy_core::{MessageId, SessionCaseId};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::conversations::{self, Agent, PastOp};
 use littleguy_stores::runtime_reads::RuntimeReads;
@@ -179,7 +179,7 @@ fn entry(found: OwnedCase) -> SessionCaseEntry {
 /// Does the change of `request`. Returns why not, or `None` when it is
 /// done.
 fn change(stores: &SqliteStores, request: &Request) -> Result<Option<String>> {
-    let unknown = |id: &i64| Some(format!("no test case has the number {id}"));
+    let unknown = |id: &SessionCaseId| Some(format!("no test case has the number {}", id.get()));
     Ok(match request {
         Request::EditSessionCase { id, task, checks } => {
             let case = EvalCase::new(task.trim().to_owned(), checks.clone());

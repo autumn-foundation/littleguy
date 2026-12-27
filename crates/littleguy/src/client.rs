@@ -1011,7 +1011,7 @@ fn render_session_cases(cases: &[crate::protocol::SessionCaseEntry]) -> String {
         }
         let _ = writeln!(
             out,
-            "  #{} {}, {}: {}",
+            "  {} {}, {}: {}",
             case.id,
             case.kind,
             case.side.replace('_', "-"),
@@ -2293,7 +2293,7 @@ mod tests {
     fn the_cases_from_past_messages_render_under_their_skill() {
         use littleguy_core::skill_gate::Check;
         let case = |id, skill: &str, draft| crate::protocol::SessionCaseEntry {
-            id,
+            id: littleguy_core::SessionCaseId::new(id),
             skill: skill.to_owned(),
             draft,
             kind: String::from("correction"),

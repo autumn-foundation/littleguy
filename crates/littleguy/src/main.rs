@@ -946,10 +946,10 @@ enum SkillsCommand {
         /// Drop the case with this number. Its message gives that skill no
         /// other case.
         #[arg(long, value_name = "CASE", conflicts_with = "name")]
-        drop: Option<i64>,
+        drop: Option<littleguy_core::SessionCaseId>,
         /// Change the case with this number to the one in `--file`.
         #[arg(long, value_name = "CASE", requires = "file", conflicts_with_all = ["name", "drop"])]
-        edit: Option<i64>,
+        edit: Option<littleguy_core::SessionCaseId>,
         /// The changed case as JSON: `{"task": "...", "checks":
         /// [{"contains": "..."}, {"absent": "..."}]}`.
         #[arg(long, value_name = "FILE", requires = "edit")]

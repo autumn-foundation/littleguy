@@ -127,7 +127,9 @@ pub use config::{
 /// The shared integration table of the San Mateo crate.
 pub use san_mateo::settings::IntegrationSettings;
 
-pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, SubthreadId, call_key};
+pub use ids::{
+    ChannelId, IdError, MessageId, OwnerName, SenderId, SessionCaseId, SubthreadId, call_key,
+};
 pub use pairing::{PairingCode, Pending, PendingPairings};
 pub use route::{ChannelRule, Decision, Inbound, Route, Routing, decide, route};
 

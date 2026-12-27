@@ -13,10 +13,10 @@
 //! same message never gives that skill another case.
 
 use autumn_harvest_agent::AgentError;
-use littleguy_core::MessageId;
 use littleguy_core::prompt_gate::Side;
 use littleguy_core::session_case::{Kind, MAX_KEPT, keeps_side, side};
 use littleguy_core::skill_gate::Check;
+use littleguy_core::{MessageId, SessionCaseId};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
 use super::{Failure, SqliteStores};
@@ -61,7 +61,7 @@ pub struct NewSessionCase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionCase {
     /// Its number.
-    pub id: i64,
+    pub id: SessionCaseId,
     /// The case.
     pub case: NewSessionCase,
     /// Its side. It never changes.
@@ -111,7 +111,7 @@ fn case_of(row: &Row<'_>) -> Result<Option<SessionCase>, Failure> {
         return Ok(None);
     };
     Ok(Some(SessionCase {
-        id: row.get(0)?,
+        id: SessionCaseId::new(row.get(0)?),
         case: NewSessionCase {
             message,
             next,
@@ -174,7 +174,10 @@ fn move_cases(tx: &Transaction<'_>, from: CaseOf<'_>, to: CaseOf<'_>) -> Result<
         if keeps_side(case.side, &case.case.checks, &kept) {
             kept.push((case.side, case.case.checks));
         } else {
-            tx.execute("DELETE FROM session_cases WHERE id = ?1", params![case.id])?;
+            tx.execute(
+                "DELETE FROM session_cases WHERE id = ?1",
+                params![case.id.get()],
+            )?;
         }
     }
     tx.execute(
@@ -374,7 +377,7 @@ impl SqliteStores {
     /// Returns an error when the store fails.
     pub fn edit_session_case(
         &self,
-        id: i64,
+        id: SessionCaseId,
         task: &str,
         checks: &[Check],
     ) -> Result<Edited, AgentError> {
@@ -382,7 +385,7 @@ impl SqliteStores {
             let owner: Option<(String, i64)> = tx
                 .query_row(
                     "SELECT skill, draft FROM session_cases WHERE id = ?1 AND dropped = 0",
-                    params![id],
+                    params![id.get()],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()?;
@@ -405,7 +408,7 @@ impl SqliteStores {
             let checks = serde_json::to_string(checks).map_err(Failure::Json)?;
             tx.execute(
                 "UPDATE session_cases SET task = ?2, checks = ?3 WHERE id = ?1",
-                params![id, task, checks],
+                params![id.get(), task, checks],
             )?;
             Ok(Edited::Done)
         })
@@ -418,12 +421,12 @@ impl SqliteStores {
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn drop_session_case(&self, id: i64) -> Result<bool, AgentError> {
+    pub fn drop_session_case(&self, id: SessionCaseId) -> Result<bool, AgentError> {
         self.write(|tx| {
             Ok(tx.execute(
                 "UPDATE session_cases SET dropped = 1, task = '', checks = '[]', quote = NULL \
                  WHERE id = ?1 AND dropped = 0",
-                params![id],
+                params![id.get()],
             )? == 1)
         })
     }

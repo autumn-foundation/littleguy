@@ -259,8 +259,13 @@ async fn the_owner_lists_changes_and_drops_the_cases() {
     assert_eq!(after[1].side, note[0].side);
     for (why, request) in [
         ("a case with no check", edit(id, Vec::new())),
-        ("an unknown case", edit(999, good)),
-        ("an unknown drop", Request::DropSessionCase { id: 999 }),
+        ("an unknown case", edit(SessionCaseId::new(999), good)),
+        (
+            "an unknown drop",
+            Request::DropSessionCase {
+                id: SessionCaseId::new(999),
+            },
+        ),
     ] {
         let answer = daemon.handle_request(UID, request).await;
         assert!(matches!(answer, Response::Error { .. }), "{why}");

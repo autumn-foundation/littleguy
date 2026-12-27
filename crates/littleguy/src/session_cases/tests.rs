@@ -238,7 +238,7 @@ fn a_case_with_a_check_that_does_not_read_is_no_case() {
 #[test]
 fn a_run_takes_held_out_cases_and_corrections_first() {
     let case = |id, side, kind| SessionCase {
-        id,
+        id: littleguy_core::SessionCaseId::new(id),
         side,
         case: NewSessionCase {
             message: id_of(&format!("cli-{id}")),

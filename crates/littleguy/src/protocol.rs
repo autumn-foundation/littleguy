@@ -853,7 +853,7 @@ pub enum Request {
     /// runs take them. Answers with every session case. Only the owner may.
     EditSessionCase {
         /// The case.
-        id: i64,
+        id: littleguy_core::SessionCaseId,
         /// One message to the agent.
         task: String,
         /// The checks of the answer.
@@ -863,7 +863,7 @@ pub enum Request {
     /// another case. Answers with every session case. Only the owner may.
     DropSessionCase {
         /// The case.
-        id: i64,
+        id: littleguy_core::SessionCaseId,
     },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
@@ -1333,7 +1333,7 @@ pub struct EvalRunEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCaseEntry {
     /// Its number.
-    pub id: i64,
+    pub id: littleguy_core::SessionCaseId,
     /// The skill that it tests.
     pub skill: String,
     /// The draft, for a case of a skill that waits.
@@ -4025,7 +4025,7 @@ mod tests {
             ),
             (
                 Request::EditSessionCase {
-                    id: 3,
+                    id: littleguy_core::SessionCaseId::new(3),
                     task: String::from("t"),
                     checks: checks.clone(),
                 },
@@ -4035,7 +4035,9 @@ mod tests {
                 }),
             ),
             (
-                Request::DropSessionCase { id: 3 },
+                Request::DropSessionCase {
+                    id: littleguy_core::SessionCaseId::new(3),
+                },
                 serde_json::json!({"kind": "drop_session_case", "id": 3}),
             ),
         ] {
@@ -4044,7 +4046,7 @@ mod tests {
         }
         let answer = Response::SessionCases {
             cases: vec![SessionCaseEntry {
-                id: 3,
+                id: littleguy_core::SessionCaseId::new(3),
                 skill: String::from("note"),
                 draft: None,
                 kind: String::from("correction"),

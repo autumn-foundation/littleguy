@@ -285,6 +285,19 @@ version one time (AletheiaDB#4072).
   The open then says that another process holds the directory. It does not
   take that error for a change of the temporal index settings.
 
+### AletheiaDB 0.6 (amended 2026-12-27)
+
+`autumn-plugin-aletheiadb` 0.7.0 brings AletheiaDB 0.6.0.
+
+- **There is a way back to 0.5.** 0.6.0 opens a directory of 0.5.0 in place,
+  and 0.5.0 opens it again, as long as it is below the size limits of 0.5.0.
+- **The engine breaks a looped history itself**, so the module of littleguy
+  that did it is gone (ADR
+  [a looped history mends at open](a-looped-history-mends-at-open.md)).
+- **A property index stays on disk.** A backup does not hold it, so each open
+  still enables the indexes of the entity graph. An index that is there
+  already costs nothing.
+
 ### A recall with no time (amended 2026-12-08)
 
 Issue 128: a recall with no `as_of` kept only the current facts. The tool

@@ -48,14 +48,14 @@ impl Daemon {
         routed
     }
 
-    /// Records which pieces the gate named and which ones the op of
-    /// `asked` loaded, in `gate_log`. It logs a new routing fingerprint.
+    /// Records which pieces the gate named and which ones the op of `asked`,
+    /// the id and the words of a message, loaded, in `gate_log`. It logs a new routing fingerprint.
     /// A failed write goes to the log only.
     pub(super) fn record_loads(
         &mut self,
         routed: &Routed,
         state: Option<&AgentState>,
-        asked: &str,
+        (message, asked): (&str, &str),
     ) {
         if routed.fingerprint != gate::NO_GATE
             && self.kit.gate_print.as_deref() != Some(routed.fingerprint.as_str())
@@ -88,7 +88,7 @@ impl Daemon {
             .map(|(name, _)| name.clone())
             .collect();
         let loaded = gate::loaded(gate::op_messages(&state.transcript, asked), &catalog);
-        let rows = gate::loads(routed, &loaded, (self.clock)().as_millisecond());
+        let rows = gate::loads(routed, &loaded, (self.clock)().as_millisecond(), message);
         if let Err(error) = stores.record_loads(&rows) {
             tracing::warn!(%error, "the load log cannot write");
         }

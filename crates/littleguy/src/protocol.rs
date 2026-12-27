@@ -841,6 +841,30 @@ pub enum Request {
         /// zerg's key of the lesson draft.
         lesson: String,
     },
+    /// The test cases that littleguy made from past messages of the owner
+    /// (ADR `skill-cases-come-from-real-work`). It changes nothing. Answers
+    /// with [`Response::SessionCases`]. Only the owner may.
+    SessionCases {
+        /// The skill, or every skill and draft.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Give the session case `id` another task and other checks. Its next
+    /// runs take them. Answers with every session case. Only the owner may.
+    EditSessionCase {
+        /// The case.
+        id: i64,
+        /// One message to the agent.
+        task: String,
+        /// The checks of the answer.
+        checks: Vec<littleguy_core::skill_gate::Check>,
+    },
+    /// Drop the session case `id`. Its message never gives that skill
+    /// another case. Answers with every session case. Only the owner may.
+    DropSessionCase {
+        /// The case.
+        id: i64,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -1289,9 +1313,47 @@ pub struct EvalRunEntry {
     /// it apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeps_apart_as: Option<String>,
-    /// The trials of each case, in the order of `evals`.
+    /// The cases from past messages of the owner that it ran after `evals`
+    /// (ADR `skill-cases-come-from-real-work`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_evals: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// For a gain, which cases show it: `real` when the cases from past
+    /// messages do too, and `author` when only the author of the skill
+    /// tested it. An older run and an older daemon send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// The trials of each case, in the order of `evals` and then of
+    /// `session_evals`.
     #[serde(default)]
     pub cases: Vec<CaseTrials>,
+}
+
+/// One test case from a past message of the owner (ADR
+/// `skill-cases-come-from-real-work`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCaseEntry {
+    /// Its number.
+    pub id: i64,
+    /// The skill that it tests.
+    pub skill: String,
+    /// The draft, for a case of a skill that waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<i64>,
+    /// `correction` when the owner corrected the reply, and `accepted` when
+    /// they went on.
+    pub kind: String,
+    /// `train` or `held_out`. An edit of the skill never sees a held-out
+    /// case.
+    pub side: String,
+    /// One message to the agent.
+    pub task: String,
+    /// The checks of the answer.
+    pub checks: Vec<littleguy_core::skill_gate::Check>,
+    /// The words that corrected the reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// When it joined, in epoch milliseconds.
+    pub created_ms: i64,
 }
 
 /// How the gate stands (ADR `a-skill-proves-its-gain`).
@@ -3386,6 +3448,11 @@ pub enum Response {
         /// The runs, superseded ones too.
         runs: Vec<EvalRunEntry>,
     },
+    /// The test cases from past messages of the owner, by skill.
+    SessionCases {
+        /// The cases, newest first for each skill.
+        cases: Vec<SessionCaseEntry>,
+    },
     /// The metaskill of the agent.
     Metaskill {
         /// The text, and whether it is the one that lg ships.
@@ -3928,6 +3995,8 @@ mod tests {
                 evals: Vec::new(),
                 draft_status: None,
                 keeps_apart_as: None,
+                session_evals: Vec::new(),
+                evidence: None,
                 cases: Vec::new(),
             }],
         };
@@ -3935,6 +4004,66 @@ mod tests {
         assert_eq!(wire["kind"], "lesson_evals");
         assert_eq!(wire["runs"][0]["subject"], "lesson");
         assert_eq!(wire["runs"][0]["name"], "lesson:l");
+        assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
+    }
+
+    /// ADR `skill-cases-come-from-real-work`: zerg mirrors these shapes.
+    #[test]
+    fn the_session_case_requests_and_answer_have_their_shape() {
+        use littleguy_core::skill_gate::Check;
+        let checks = vec![Check::Contains(String::from("what changed"))];
+        for (request, shape) in [
+            (
+                Request::SessionCases { name: None },
+                serde_json::json!({"kind": "session_cases"}),
+            ),
+            (
+                Request::SessionCases {
+                    name: Some(String::from("note")),
+                },
+                serde_json::json!({"kind": "session_cases", "name": "note"}),
+            ),
+            (
+                Request::EditSessionCase {
+                    id: 3,
+                    task: String::from("t"),
+                    checks: checks.clone(),
+                },
+                serde_json::json!({
+                    "kind": "edit_session_case", "id": 3, "task": "t",
+                    "checks": [{"contains": "what changed"}],
+                }),
+            ),
+            (
+                Request::DropSessionCase { id: 3 },
+                serde_json::json!({"kind": "drop_session_case", "id": 3}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), shape);
+            assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
+        }
+        let answer = Response::SessionCases {
+            cases: vec![SessionCaseEntry {
+                id: 3,
+                skill: String::from("note"),
+                draft: None,
+                kind: String::from("correction"),
+                side: String::from("held_out"),
+                task: String::from("t"),
+                checks,
+                quote: Some(String::from("start with what changed")),
+                created_ms: 1,
+            }],
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"kind": "session_cases", "cases": [{
+                "id": 3, "skill": "note", "kind": "correction", "side": "held_out",
+                "task": "t", "checks": [{"contains": "what changed"}],
+                "quote": "start with what changed", "created_ms": 1,
+            }]})
+        );
         assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
     }
 

@@ -274,7 +274,7 @@ pub fn op_messages<'a>(transcript: &'a [ChatMessage], asked: &str) -> &'a [ChatM
 /// The rows of one op: each piece that the line named or that the op
 /// loaded.
 #[must_use]
-pub fn loads(routed: &Routed, loaded: &[(Kind, String)], at_ms: i64) -> Vec<Load> {
+pub fn loads(routed: &Routed, loaded: &[(Kind, String)], at_ms: i64, message: &str) -> Vec<Load> {
     let mut rows: Vec<Load> = routed
         .named
         .iter()
@@ -287,6 +287,7 @@ pub fn loads(routed: &Routed, loaded: &[(Kind, String)], at_ms: i64) -> Vec<Load
             p: Some(*p),
             routed: true,
             loaded: loaded.contains(&(piece.kind, piece.name.clone())),
+            message: Some(message.to_owned()),
         })
         .collect();
     for (kind, name) in loaded {
@@ -309,6 +310,7 @@ pub fn loads(routed: &Routed, loaded: &[(Kind, String)], at_ms: i64) -> Vec<Load
             p,
             routed: false,
             loaded: true,
+            message: Some(message.to_owned()),
         });
     }
     rows

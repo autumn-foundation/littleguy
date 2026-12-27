@@ -147,6 +147,8 @@ mod sandbox;
 mod script_docs;
 #[cfg(feature = "scripts")]
 mod scripts;
+#[cfg(feature = "session-cases")]
+mod session_cases;
 #[cfg(feature = "skill-catalog")]
 mod skill_catalog;
 #[cfg(feature = "skills")]
@@ -934,6 +936,25 @@ enum SkillsCommand {
         #[arg(long, required = true)]
         dry_run: bool,
     },
+    /// Print the test cases that littleguy made from your past messages
+    /// (ADR `skill-cases-come-from-real-work`): each task, the words that
+    /// corrected the reply, and the checks of the answer. A skill must not
+    /// do worse on them than no skill.
+    Cases {
+        /// The skill, or every skill and draft.
+        name: Option<String>,
+        /// Drop the case with this number. Its message gives that skill no
+        /// other case.
+        #[arg(long, value_name = "CASE", conflicts_with = "name")]
+        drop: Option<i64>,
+        /// Change the case with this number to the one in `--file`.
+        #[arg(long, value_name = "CASE", requires = "file", conflicts_with_all = ["name", "drop"])]
+        edit: Option<i64>,
+        /// The changed case as JSON: `{"task": "...", "checks":
+        /// [{"contains": "..."}, {"absent": "..."}]}`.
+        #[arg(long, value_name = "FILE", requires = "edit")]
+        file: Option<PathBuf>,
+    },
     /// Print the metaskill: the guide that a task skill is written from
     /// (ADR `a-metaskill-writes-the-skill`), with the edits that the agent
     /// proposed. With `--write`, check the text of a file and write it as
@@ -971,6 +992,26 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
         SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
         SkillsCommand::Shelf { days } => ask(socket, &Request::Shelf { days: Some(days) }).await,
         SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
+        SkillsCommand::Cases {
+            edit: Some(id),
+            file: Some(file),
+            ..
+        } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let case: littleguy_core::skill_gate::EvalCase = serde_json::from_str(&text)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let request = Request::EditSessionCase {
+                id,
+                task: case.task,
+                checks: case.checks,
+            };
+            ask(socket, &request).await
+        }
+        SkillsCommand::Cases { drop: Some(id), .. } => {
+            ask(socket, &Request::DropSessionCase { id }).await
+        }
+        SkillsCommand::Cases { name, .. } => ask(socket, &Request::SessionCases { name }).await,
         SkillsCommand::Metaskill {
             write: Some(file), ..
         } => {

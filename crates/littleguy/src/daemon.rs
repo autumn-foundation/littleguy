@@ -1890,6 +1890,8 @@ impl Daemon {
             pending_pass: Arc::default(),
             #[cfg(feature = "skills")]
             skills_dir: crate::plans::SkillsDir::default(),
+            #[cfg(feature = "session-cases")]
+            read_tools: std::collections::BTreeSet::new(),
             #[cfg(feature = "gate")]
             gate: None,
             #[cfg(feature = "gate")]
@@ -2551,6 +2553,16 @@ impl Daemon {
             | Request::CancelLessonEvals { .. } => Ok(Response::Error {
                 message: crate::features::missing("lesson evals", "skills"),
             }),
+            #[cfg(feature = "session-cases")]
+            request @ (Request::SessionCases { .. }
+            | Request::EditSessionCase { .. }
+            | Request::DropSessionCase { .. }) => self.session_cases_request(&request),
+            #[cfg(not(feature = "session-cases"))]
+            Request::SessionCases { .. }
+            | Request::EditSessionCase { .. }
+            | Request::DropSessionCase { .. } => Ok(Response::Error {
+                message: crate::features::missing("test cases from past messages", "session-cases"),
+            }),
             request @ (Request::MutantRuns { .. } | Request::OpenMutantBranch { .. }) => {
                 #[cfg(feature = "mutants")]
                 let response = self.mutants_request(request).await;
@@ -2965,7 +2977,8 @@ impl Daemon {
             // The op ends after the decision, so `resume` records its loads.
             #[cfg(feature = "gate")]
             {
-                self.kit.gate_waiting = Some((routed, inbound.text.clone()));
+                self.kit.gate_waiting =
+                    Some((routed, inbound.message_id.clone(), inbound.text.clone()));
             }
             return Ok(self.waiting_response(approval));
         }
@@ -2974,7 +2987,7 @@ impl Daemon {
         self.record_loads(
             &routed,
             state.as_deref().map(Conversation::state),
-            &inbound.text,
+            (inbound.message_id.as_str(), &inbound.text),
         );
         // The proposals of this op get their marks before any answer.
         #[cfg(feature = "council")]
@@ -3583,6 +3596,10 @@ impl Daemon {
             #[cfg(feature = "reflection")]
             if kind == crate::wake::Kind::Reflection {
                 self.kit.pending_pass.take();
+                // The Sprite is awake now, so the look for real cases adds
+                // no wake.
+                #[cfg(feature = "session-cases")]
+                crate::session_cases::ask_for_look(stores)?;
             }
             // A tick ends the booked wakes only when its arm held one. A
             // reload can change `[tools] plans` while the tick runs, so the
@@ -6198,6 +6215,8 @@ mod review;
 mod rhythm;
 mod runs;
 mod scripts;
+#[cfg(feature = "session-cases")]
+mod session_cases;
 #[cfg(feature = "shelf")]
 mod shelf;
 #[cfg(feature = "skills")]
@@ -11061,6 +11080,21 @@ mod tests {
             daemon.tick().await.unwrap();
         }
         assert_eq!(model.calls.load(Ordering::SeqCst), after);
+        // The eval task looks for real cases now, while the Sprite is awake.
+        #[cfg(all(
+            feature = "session-cases",
+            any(feature = "followups", feature = "self-debug")
+        ))]
+        assert_eq!(
+            daemon
+                .kit
+                .stores()
+                .unwrap()
+                .skill_evals_meta(crate::session_cases::DUE_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("due")
+        );
         let booked = sqlite::state(&daemon.rt, daemon.assistant())
             .await
             .unwrap()
@@ -13550,13 +13584,8 @@ mod tests {
         );
         assert!(gate_line.contains("`triage-inbox`"), "{sent}");
         assert!(!gate_line.contains("weekly-report"), "{sent}");
-        let counts = daemon
-            .kit
-            .stores
-            .as_ref()
-            .unwrap()
-            .load_stats(0, 10)
-            .unwrap();
+        let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+        let counts = stores.load_stats(0, 10).unwrap();
         assert_eq!(counts.len(), 1);
         assert_eq!(counts[0].name, "triage-inbox");
         assert!(counts[0].fingerprint.starts_with("words/words/"));
@@ -13568,16 +13597,12 @@ mod tests {
             ),
             (1, 1, 1)
         );
+        let messages = stores.skill_load_messages("triage-inbox", 0).unwrap();
+        assert_eq!(messages, ["g-1"], "the log names the message of the op");
 
         // A message that fits no skill adds no row.
         daemon.handle_request(UID, request("g-2", "hello")).await;
-        let counts = daemon
-            .kit
-            .stores
-            .as_ref()
-            .unwrap()
-            .load_stats(0, 10)
-            .unwrap();
+        let counts = stores.load_stats(0, 10).unwrap();
         assert_eq!(counts.len(), 1);
     }
 

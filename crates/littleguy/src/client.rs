@@ -675,6 +675,7 @@ pub fn render(response: &Response) -> (String, bool) {
             (lines.join("\n"), true)
         }
         Response::Metaskill { metaskill } => (render_metaskill(metaskill), true),
+        Response::SessionCases { cases } => (render_session_cases(cases), true),
         Response::KeptVets { vets, unread } => (render_kept_vets(vets, unread), true),
         Response::LessonEvals { runs } => (render_lesson_runs(runs), true),
         Response::SkillConsolidation { consolidation } => {
@@ -986,6 +987,48 @@ fn render_lesson_runs(runs: &[crate::protocol::EvalRunEntry]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Each test case from a past message, under its skill, with its number for
+/// a change or a drop (ADR `skill-cases-come-from-real-work`).
+fn render_session_cases(cases: &[crate::protocol::SessionCaseEntry]) -> String {
+    use littleguy_core::skill_gate::Check;
+    use std::fmt::Write as _;
+    if cases.is_empty() {
+        return String::from("no test case comes from a past message yet");
+    }
+    let mut out = String::new();
+    let mut last: Option<(&str, Option<i64>)> = None;
+    for case in cases {
+        let owner = (case.skill.as_str(), case.draft);
+        if last != Some(owner) {
+            let draft = case
+                .draft
+                .map(|id| format!(" (draft {id})"))
+                .unwrap_or_default();
+            let _ = writeln!(out, "{}{draft}", case.skill);
+            last = Some(owner);
+        }
+        let _ = writeln!(
+            out,
+            "  #{} {}, {}: {}",
+            case.id,
+            case.kind,
+            case.side.replace('_', "-"),
+            case.task
+        );
+        if let Some(quote) = &case.quote {
+            let _ = writeln!(out, "    you said: {quote}");
+        }
+        for check in &case.checks {
+            let _ = match check {
+                Check::Contains(text) => writeln!(out, "    contains: {text}"),
+                Check::Absent(text) => writeln!(out, "    absent: {text}"),
+            };
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
 }
 
 /// The dry-run vet of each kept item, with each operation and the answer
@@ -2247,6 +2290,44 @@ mod tests {
     }
 
     #[test]
+    fn the_cases_from_past_messages_render_under_their_skill() {
+        use littleguy_core::skill_gate::Check;
+        let case = |id, skill: &str, draft| crate::protocol::SessionCaseEntry {
+            id,
+            skill: skill.to_owned(),
+            draft,
+            kind: String::from("correction"),
+            side: String::from("held_out"),
+            task: String::from("Write the note."),
+            checks: vec![
+                Check::Contains(String::from("what changed")),
+                Check::Absent(String::from("exciting")),
+            ],
+            quote: (id == 1).then(|| String::from("too long")),
+            created_ms: 1,
+        };
+        let (text, ok) = render(&Response::SessionCases {
+            cases: vec![
+                case(1, "note", None),
+                case(2, "note", None),
+                case(3, "note", Some(9)),
+            ],
+        });
+        assert!(ok);
+        let checks = "    contains: what changed\n    absent: exciting";
+        assert_eq!(
+            text,
+            format!(
+                "note\n  #1 correction, held-out: Write the note.\n    you said: too long\n{checks}\n  \
+                 #2 correction, held-out: Write the note.\n{checks}\nnote (draft 9)\n  \
+                 #3 correction, held-out: Write the note.\n{checks}"
+            )
+        );
+        let (none, _) = render(&Response::SessionCases { cases: Vec::new() });
+        assert!(none.contains("no test case"), "{none}");
+    }
+
+    #[test]
     fn the_runs_of_a_lesson_render_one_per_line() {
         let run = |id, state: &str, with_mean, note: Option<&str>| crate::protocol::EvalRunEntry {
             id,
@@ -2265,6 +2346,8 @@ mod tests {
             evals: Vec::new(),
             draft_status: None,
             keeps_apart_as: None,
+            session_evals: Vec::new(),
+            evidence: None,
             cases: Vec::new(),
         };
         let (text, ok) = render(&Response::LessonEvals {

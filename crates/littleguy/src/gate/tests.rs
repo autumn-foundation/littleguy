@@ -301,7 +301,7 @@ async fn each_named_or_loaded_piece_is_one_row() {
         (Kind::Skill, String::from("surrogate")),
         (Kind::Skill, String::from("triage-inbox")),
     ];
-    let rows = loads(&routed, &loaded, 7);
+    let rows = loads(&routed, &loaded, 7, "lg-1");
     let view: Vec<(&str, bool, bool, Option<u16>)> = rows
         .iter()
         .map(|row| (row.name.as_str(), row.routed, row.loaded, row.p))
@@ -314,9 +314,12 @@ async fn each_named_or_loaded_piece_is_one_row() {
             ("triage-inbox", false, true, Some(100)),
         ]
     );
-    assert!(rows.iter().all(|row| row.at_ms == 7));
+    assert!(
+        rows.iter()
+            .all(|row| row.at_ms == 7 && row.message.as_deref() == Some("lg-1"))
+    );
     // With no gate, a load is still a row.
-    let none = loads(&Routed::none(), &loaded[..1], 1);
+    let none = loads(&Routed::none(), &loaded[..1], 1, "lg-2");
     assert_eq!(none.len(), 1);
     assert_eq!((none[0].fingerprint.as_str(), none[0].p), (NO_GATE, None));
 }

@@ -148,13 +148,73 @@ pub(super) fn find(db: &RuntimeReads, assistant: &AgentId, words: &str) -> Resul
 }
 
 /// The prefix of the op keys of a chat from zerg. The history leaves those
-/// turns out (ADR `a-named-message-is-a-turn`), and the coach reads them.
-#[cfg(feature = "coach")]
+/// turns out (ADR `a-named-message-is-a-turn`). The coach and the look for
+/// real cases read them.
+#[cfg(any(feature = "coach", feature = "session-cases"))]
 const ZERG_PREFIX: &str = "zerg-";
 
-/// The last messages that the owner wrote on the web, in the CLI and in
-/// zerg, oldest first, as the coach reads them. A message of a colleague
-/// comes through the same door, and its frame keeps it out.
+/// Whether the owner wrote the message with the id `key`: on the web, in
+/// the CLI or in zerg.
+#[cfg(feature = "session-cases")]
+pub(super) fn is_owner_key(key: &str) -> bool {
+    [crate::client::MESSAGE_ID_PREFIX, ZERG_PREFIX]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+/// The words of the owner in the message `text`, without the clock line.
+/// `None` for an empty message and for one of a colleague, which comes
+/// through the same door in a frame.
+#[cfg(any(feature = "coach", feature = "session-cases"))]
+pub(super) fn owner_text(text: &str) -> Option<String> {
+    let text = crate::clock::unstamped(text).trim();
+    (!text.is_empty() && !littleguy_core::colleague::is_framed(text)).then(|| text.to_owned())
+}
+
+/// One message of the owner in the runtime database.
+#[cfg(any(feature = "coach", feature = "session-cases"))]
+pub(super) struct OwnerTurn {
+    /// The place of its op.
+    pub(super) seq: i64,
+    /// When it came, in Unix milliseconds.
+    #[cfg(feature = "coach")]
+    pub(super) at_ms: i64,
+    /// Its text, without the clock line.
+    pub(super) text: String,
+}
+
+/// The last `most` messages that the owner wrote on the web, in the CLI
+/// and in zerg, oldest first.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read.
+#[cfg(any(feature = "coach", feature = "session-cases"))]
+pub(super) fn owner_turns(
+    db: &RuntimeReads,
+    assistant: &AgentId,
+    most: usize,
+) -> Result<Vec<OwnerTurn>> {
+    let mut said = Vec::new();
+    for key_prefix in [crate::client::MESSAGE_ID_PREFIX, ZERG_PREFIX] {
+        let turns = Agent {
+            key_prefix,
+            ..agent(assistant)
+        };
+        let found = conversations::find::find(db, turns, "", most, owner_text)?;
+        said.extend(found.hits.into_iter().map(|(place, text)| OwnerTurn {
+            seq: place.seq,
+            #[cfg(feature = "coach")]
+            at_ms: place.at_ms,
+            text,
+        }));
+    }
+    said.sort_unstable_by_key(|turn| turn.seq);
+    let old = said.len().saturating_sub(most);
+    Ok(said.split_off(old))
+}
+
+/// The last messages of the owner, oldest first, as the coach reads them.
 ///
 /// # Errors
 ///
@@ -165,30 +225,12 @@ pub(super) fn said(
     assistant: &AgentId,
 ) -> Result<Vec<littleguy_core::coach::repeats::Message>> {
     use littleguy_core::coach::repeats::{MAX_READ, Message, clipped};
-    let mut said = Vec::new();
-    for key_prefix in [crate::client::MESSAGE_ID_PREFIX, ZERG_PREFIX] {
-        let turns = Agent {
-            key_prefix,
-            ..agent(assistant)
-        };
-        let found = conversations::find::find(db, turns, "", MAX_READ, |text| {
-            let text = crate::clock::unstamped(text);
-            let text = clipped(text);
-            (!text.is_empty() && !littleguy_core::colleague::is_framed(&text)).then_some(text)
-        })?;
-        said.extend(
-            found
-                .hits
-                .into_iter()
-                .map(|(place, text)| (place.seq, place.at_ms, text)),
-        );
-    }
-    said.sort_unstable_by_key(|(seq, ..)| *seq);
-    let old = said.len().saturating_sub(MAX_READ);
-    Ok(said
+    Ok(owner_turns(db, assistant, MAX_READ)?
         .into_iter()
-        .skip(old)
-        .map(|(_, at_ms, text)| Message { at_ms, text })
+        .map(|turn| Message {
+            at_ms: turn.at_ms,
+            text: clipped(&turn.text),
+        })
         .collect())
 }
 

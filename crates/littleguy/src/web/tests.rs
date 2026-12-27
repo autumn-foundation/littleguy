@@ -3472,6 +3472,36 @@ fn an_unmeasured_draft_offers_its_evals_again() {
     assert!(!gained.contains(rerun));
 }
 
+/// ADR `skill-cases-come-from-real-work`: the evals name the cases from past
+/// messages, and say whether the gain holds on them.
+#[cfg(feature = "skills")]
+#[test]
+fn the_evals_of_a_draft_name_the_cases_from_past_messages() {
+    let page = |evidence: Option<&str>| {
+        let draft = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+            "id": 7, "name": "note", "description": "Write the note.", "body": "1. Read.",
+            "created_ms": 1, "revises": false,
+            "evals": {
+                "id": 3, "subject": "draft", "draft": 7, "name": "note", "reason": "drafted",
+                "state": "running", "trials": 5, "margin": 200, "created_ms": 1,
+                "evals": [{"task": "by the author", "checks": [{"contains": "x"}]}],
+                "session_evals": [{"task": "by the owner", "checks": [{"contains": "y"}]}],
+                "evidence": evidence,
+            }
+        }))
+        .unwrap();
+        super::pages::draft_doc(&draft).into_string()
+    };
+    let real = page(Some("real"));
+    assert_eq!(real.matches("From one of your past messages").count(), 1);
+    assert!(real.find("by the author") < real.find("From one of your past messages"));
+    assert!(real.contains("0 of 20 trials"), "{real}");
+    assert!(real.contains("holds on your past messages"), "{real}");
+    assert!(page(Some("author")).contains("tested by its author only"));
+    let old = page(None);
+    assert!(!old.contains("holds on") && !old.contains("by its author only"));
+}
+
 /// ADR `a-skill-is-vetted-for-its-use`: a flagged draft shows each
 /// operation with the answer of the vet, and its only accept is a tap that
 /// names each flag.

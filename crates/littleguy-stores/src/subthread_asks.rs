@@ -593,6 +593,7 @@ mod tests {
         assert!(!stores.turn_of(id).unwrap().unwrap().stopping);
     }
 
+    #[cfg(feature = "followups")]
     #[test]
     fn a_report_takes_no_place_in_the_chain_of_wakes() {
         let stores = stores();

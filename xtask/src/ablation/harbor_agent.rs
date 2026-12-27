@@ -36,6 +36,8 @@ from harbor.agents.base import BaseAgent
 HOME = "/installed-agent"
 LOGS = "/logs/agent"
 COULD_NOT_START = 2
+# The names of `lg --model` that differ from the names of Harbor.
+PROVIDERS = {"anthropic": "claude"}
 
 
 class Littleguy(BaseAgent):
@@ -76,13 +78,15 @@ class Littleguy(BaseAgent):
             task.chmod(0o644)
             await environment.upload_file(task, f"{HOME}/task.md")
         provider, _, model = (self.model_name or "").partition("/")
-        command = [f"{HOME}/lg", "run", "--model", provider, "--model-name", model,
+        command = [f"{HOME}/lg", "run", "--model", PROVIDERS.get(provider, provider), "--model-name", model,
                    "--trajectory", f"{LOGS}/trajectory.json"]
         for flag, value in (("--reasoning", self.effort), ("--base-url", self.api_base),
                             ("--timeout", self.timeout_sec)):
             if value:
                 command += [flag, str(value)]
         line = f"{shlex.join(command)} - < {HOME}/task.md > {LOGS}/answer.md 2> {LOGS}/lg.log"
+        # Harbor adds the variables of `--ae`, such as the model key, to each
+        # `exec` of the agent.
         done = await environment.exec(line, env={"LG_CONFIG_TOML": os.environ["LG_CONFIG_TOML"]})
         if done.return_code == COULD_NOT_START:
             log = await environment.exec(f"tail -c 2000 {LOGS}/lg.log")

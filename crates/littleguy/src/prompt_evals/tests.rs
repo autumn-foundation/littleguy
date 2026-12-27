@@ -468,6 +468,47 @@ async fn a_config_change_ends_the_run_at_the_next_pass() {
     assert!(run.note.unwrap().contains("changed during the run"));
 }
 
+/// A build with `skill-improve` pinned the run, and a build without it
+/// starts next. The run ends, and no trial reads its skill as a prompt.
+#[cfg(not(feature = "skill-improve"))]
+#[tokio::test]
+async fn a_pinned_improve_run_ends_in_a_build_without_the_feature() {
+    let stores = SqliteStores::open_in_memory().unwrap();
+    add_cases(&stores, 3, 3);
+    let report = Report {
+        cases: vec![RunCase {
+            id: String::from("c0"),
+            side: Side::Train,
+            task: String::from("Say it."),
+            checks: vec![Check::Contains(String::from("good"))],
+            quote: None,
+            no_harm: false,
+        }],
+        ..Report::default()
+    };
+    let new = littleguy_stores::prompt_evals::NewRun {
+        kind: IMPROVE,
+        skill: Some("digest"),
+        reason: OWNER,
+        trials: 5,
+        margin: 200,
+        k: 4,
+        key: None,
+        report: &serde_json::to_string(&report).unwrap(),
+    };
+    let id = stores.queue_prompt_run(&new, 1).unwrap().unwrap();
+    let mind = Mind::new("{}", RULE, &[]);
+    let fresh = settings;
+    let trials = Fake::new("good");
+    pass(&stores, &settings(), &fresh, Some(&mind), &trials, now)
+        .await
+        .unwrap();
+    let run = stores.prompt_run(id).unwrap().unwrap();
+    assert_eq!(run.state, "unmeasured");
+    assert!(run.note.unwrap().contains("`skill-improve`"));
+    assert_eq!(stores.prompt_trials(id).unwrap(), Vec::new());
+}
+
 /// A settings change during the last held-out trial passes the check
 /// before that trial. The run must not judge or store a winner then.
 #[tokio::test]

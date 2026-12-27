@@ -610,12 +610,7 @@ pub async fn pass(
     let Some(brain) = brain else {
         return end(unmeasured, "the refine loop is off: add a [refine] section");
     };
-    if !settings.limits(&run).on {
-        let note = if run.kind == IMPROVE {
-            "the skill evals are off"
-        } else {
-            "the prompt optimizer is off"
-        };
+    if let Some(note) = off(settings, &run) {
         return end(unmeasured, note);
     }
     let mut report: Report = serde_json::from_str(&run.report).unwrap_or_default();
@@ -675,6 +670,23 @@ pub async fn pass(
     }
 }
 
+/// Why this lg cannot work on `run`, if it cannot. A run that a build with
+/// `skill-improve` started ends here in a build without it, whether or not
+/// it has cases already.
+fn off(settings: &Settings, run: &PromptRun) -> Option<&'static str> {
+    if run.kind == IMPROVE && !cfg!(feature = "skill-improve") {
+        return Some("this lg is built without the `skill-improve` feature");
+    }
+    if settings.limits(run).on {
+        return None;
+    }
+    Some(if run.kind == IMPROVE {
+        "the skill evals are off"
+    } else {
+        "the prompt optimizer is off"
+    })
+}
+
 /// What `run` edits.
 #[cfg_attr(
     not(feature = "skill-improve"),
@@ -706,35 +718,6 @@ fn subject_of<'a>(
     }))
 }
 
-/// The cases and the text of the improve run `run` in `report`, or the
-/// note of an unmeasured run.
-#[cfg(feature = "skill-improve")]
-fn pin_skill(
-    stores: &SqliteStores,
-    settings: &Settings,
-    run: &PromptRun,
-    report: Report,
-) -> Result<Result<Report, String>> {
-    improve::pin(stores, settings, run, report)
-}
-
-/// A build without the feature runs no improve run of another build.
-#[cfg(not(feature = "skill-improve"))]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the build with the feature reads the store"
-)]
-fn pin_skill(
-    _stores: &SqliteStores,
-    _settings: &Settings,
-    _run: &PromptRun,
-    _report: Report,
-) -> Result<Result<Report, String>> {
-    Ok(Err(String::from(
-        "this lg is built without the `skill-improve` feature",
-    )))
-}
-
 /// The digest of the skills that the trials of `settings` read now. A
 /// folder that does not read has a digest of its own, so a run never
 /// measures it as unchanged.
@@ -759,8 +742,9 @@ async fn pin(
         skills: skills_now(settings),
         ..Report::default()
     };
+    #[cfg(feature = "skill-improve")]
     if run.kind == IMPROVE {
-        return pin_skill(stores, settings, run, report);
+        return improve::pin(stores, settings, run, report);
     }
     for case in cases(stores)? {
         let Ok(checks) = serde_json::from_str::<Vec<Check>>(&case.checks) else {

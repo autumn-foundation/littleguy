@@ -231,12 +231,26 @@
       running.delete(call);
     }
   };
+  // A running call always stays. So a batch of parallel calls can pass the
+  // limit, and the list shrinks as they end.
+  const trimSteps = () => {
+    while (steps.children.length > SHOWN_STEPS) {
+      const old = steps.querySelector(":scope > li:not(.running)");
+      if (!old) {
+        break;
+      }
+      old.remove();
+      gone += 1;
+      earlier.textContent = gone === 1 ? "1 earlier step" : `${gone} earlier steps`;
+    }
+  };
   // The stream can lose the end of a call. The next model call starts only
   // after each call ended.
   const endSteps = () => {
     for (const call of [...running.keys()]) {
       endStep(call, "done");
     }
+    trimSteps();
     show();
   };
   const clearSteps = () => {
@@ -265,18 +279,10 @@
       steps.append(line);
       running.set(piece.call, line);
       stopWriting();
-      while (steps.children.length > SHOWN_STEPS) {
-        const old = steps.querySelector(":scope > li:not(.running)");
-        if (!old) {
-          break;
-        }
-        old.remove();
-        gone += 1;
-        earlier.textContent = gone === 1 ? "1 earlier step" : `${gone} earlier steps`;
-      }
     } else {
       endStep(piece.call, piece.phase);
     }
+    trimSteps();
     show();
     keepUp();
   };

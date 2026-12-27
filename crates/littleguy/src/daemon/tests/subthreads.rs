@@ -245,6 +245,12 @@ async fn the_owner_opens_names_archives_and_restores_a_thread() {
         say(&handle, one, "c-1", "fix the docs\nall of them").await;
         say(&handle, one, "c-2", "and the site").await;
         assert_eq!(listed(&handle).await[0].name(), "fix the docs");
+        // A read of one thread gives its entry of the list.
+        let entry = listed(&handle).await.remove(0);
+        assert_eq!(
+            ask(&handle, Request::SubthreadShow { thread: one }).await,
+            Response::Subthread { entry }
+        );
         let named = Request::SubthreadRename {
             thread: one,
             title: String::from("Docs"),
@@ -301,8 +307,15 @@ async fn a_thread_takes_only_messages_decisions_and_reads() {
                 "{answer:?}"
             );
         }
+        let answer = ask(&handle, Request::SubthreadShow { thread: gone }).await;
+        assert!(
+            matches!(&answer, Response::Error { message } if message.contains("#99")),
+            "{answer:?}"
+        );
         // A stranger reaches no thread, on either path.
         assert_eq!(reads.answer(UID + 1, &Request::Subthreads).await, None);
+        let show = Request::SubthreadShow { thread: one };
+        assert_eq!(reads.answer(UID + 1, &show).await, None);
         let stranger = Handle {
             uid: UID + 1,
             ..handle.clone()

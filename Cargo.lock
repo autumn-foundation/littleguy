@@ -107,9 +107,9 @@ dependencies = [
 
 [[package]]
 name = "aletheiadb"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e27b9d657820ea5098b05ce5125d1e3959341cdef516aa915e758b25b176139"
+checksum = "502ec92d5b0e1fabe8cbc213cf68e14b592ae583ab14594262200a2142e1de9b"
 dependencies = [
  "aes-gcm 0.10.3",
  "arc-swap",
@@ -122,7 +122,6 @@ dependencies = [
  "clap_complete",
  "comfy-table 7.2.2",
  "crc32fast",
- "crossbeam-channel",
  "crossterm",
  "dashmap",
  "getrandom 0.2.17",
@@ -792,9 +791,9 @@ dependencies = [
 
 [[package]]
 name = "autumn-plugin-aletheiadb"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9476bb46d40c6ed34066f1ff470a182996c445621190214712b00145bd3ba54d"
+checksum = "27908d73941e518833ecc930616aba25d28a37fd0d1323dee50ccc27cecaa3a0"
 dependencies = [
  "aletheiadb",
  "autumn-web",

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-27. Mark asked for it with ADR
+Accepted, 2026-12-27. Mark asked for it with ADR
 `skill-cases-come-from-real-work`, which gives it its cases. It takes the
 loop of ADR `a-prompt-edit-proves-itself` and points it at a kept skill.
 zerg shows it (zerg ADR `skills-improve-from-real-work`).
@@ -66,8 +66,8 @@ way to build an arm and the way to store a winner.
    causes. The kinds are `rule`, `format`, `tool`, `knowledge` and a new
    one, `routing`.
    - `knowledge` goes to the owner as a memory fact, as today.
-   - Code sets `routing` when most of the failed trials have the word
-     `not_seen`. The model never asked for the skill, so its description is
+   - Code sets `routing` for a cause when most of its failed trials have the
+     word `not_seen`. The model never asked for the skill, so its description is
      at fault. That edit may change the description only.
 3. **Edit one section.** An edit replaces, adds or removes one heading
    section. It never changes the name or a section that littleguy writes
@@ -97,8 +97,11 @@ way to build an arm and the way to store a winner.
    `no_gain`, whatever the other cases say.
 6. **Draft.** A winner becomes a draft that revises the skill, with the run
    as its evidence. It goes through the vet. It needs no second eval run
-   while the skills folder and the config are the ones of the run. After a
-   change, the normal evals run.
+   while its text, the skills folder, the config and the model are the ones
+   of the run. After a change, the normal evals run. A draft of the skill
+   that waits already stops a run at its start, because one name waits once.
+   When such a draft comes during the run, the run keeps its winner in its
+   report and stores no draft.
 
 **The owner accepts, or the council does, as for each draft.** The loop
 never writes a kept skill.

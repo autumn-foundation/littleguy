@@ -19,16 +19,21 @@ use super::{SqlArgs, ask, phase, rows, scripts, seed_plans, seed_skills, serve, 
 /// The bind of the pages in the config of the profiled daemon.
 const ANY_PORT: &str = "127.0.0.1:0";
 
-/// The config of the run: the skills with no evals, and the scripts with
-/// the sandbox that they need. The pages bind a port that is free now, since
-/// a sign-in link names the port of the config.
-fn config() -> Result<String> {
+/// The config of a daemon whose pages the run gets. They bind a port that
+/// is free now, since a sign-in link names the port of the config.
+pub(super) fn paged_config() -> Result<String> {
     let free = TcpListener::bind(ANY_PORT)
         .and_then(|listener| listener.local_addr())
         .context("finding a free port")?;
+    Ok(crate::profile::DAEMON_CONFIG.replace(ANY_PORT, &free.to_string()))
+}
+
+/// The config of the run: the skills with no evals, and the scripts with
+/// the sandbox that they need.
+fn config() -> Result<String> {
     Ok(format!(
         "{}{}{}",
-        crate::profile::DAEMON_CONFIG.replace(ANY_PORT, &free.to_string()),
+        paged_config()?,
         super::SKILLS_CONFIG,
         scripts::CONFIG
     ))
@@ -57,7 +62,7 @@ fn split(link: &str) -> Result<(&str, &str)> {
 
 /// The head and the body of the answer to `GET path`. The request is
 /// HTTP/1.0, so the body comes whole and with no chunks.
-fn get(address: &str, path: &str, cookie: Option<&str>) -> Result<(String, String)> {
+pub(super) fn get(address: &str, path: &str, cookie: Option<&str>) -> Result<(String, String)> {
     let mut stream = TcpStream::connect(address).context("connecting to the pages")?;
     let mut request = format!("GET {path} HTTP/1.0\r\nHost: {address}\r\n");
     if let Some(cookie) = cookie {
@@ -86,7 +91,7 @@ fn cookies(head: &str) -> String {
 
 /// Signs in with a link of the owner. Returns the address of the pages and
 /// the cookie of the session.
-fn sign_in(socket: &Path) -> Result<(String, String)> {
+pub(super) fn sign_in(socket: &Path) -> Result<(String, String)> {
     let answer = ask(socket, &serde_json::json!({"kind": "ui_link"}))?;
     let link = answer["link"]
         .as_str()

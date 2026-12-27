@@ -194,6 +194,13 @@ pub enum Request {
     /// List the side threads, the newest change first (ADR
     /// `a-littleguy-has-side-threads`). Only the owner may.
     Subthreads,
+    /// Read one side thread: its name and where it stands. A page asks this
+    /// each few seconds, so the read takes one row and not the list. Only
+    /// the owner may.
+    SubthreadShow {
+        /// The thread.
+        thread: SubthreadId,
+    },
     /// Open a side thread: another conversation with the same assistant,
     /// beside this one. It runs nothing until its first message. Only the
     /// owner may.
@@ -865,6 +872,24 @@ pub enum Request {
         /// The case.
         id: littleguy_core::SessionCaseId,
     },
+    /// What a run that improves each kept skill would learn from and cost,
+    /// and the newest runs (ADR `a-kept-skill-improves`). It changes
+    /// nothing. Only the owner may.
+    SkillImprovements {
+        /// The skill, or every kept skill.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Start a run that improves the kept skill `name`. Its winner waits as
+    /// a draft. Answers with [`Response::PromptRunQueued`], and
+    /// [`Request::PromptRun`] shows the run. Only the owner may.
+    ImproveSkill {
+        /// The skill.
+        name: String,
+        /// The key of the request, as in [`Request::PromptOptimize`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<MessageId>,
+    },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
     /// Open the waiting patch `id` as a draft PR, when its digest is
@@ -1194,8 +1219,11 @@ pub struct PromptCaseEntry {
 pub struct PromptRunEntry {
     /// Its number.
     pub id: i64,
-    /// `optimize`, `check` or `measure`.
+    /// `optimize`, `check`, `measure` or `improve`.
     pub kind: String,
+    /// The skill that an `improve` run edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
     /// Why it ran, such as `owner` or `model changed`.
     pub reason: String,
     /// `queued`, `running`, `gain`, `trim`, `no_gain` or `unmeasured`.
@@ -1210,7 +1238,8 @@ pub struct PromptRunEntry {
     /// Why it ended as it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    /// The overlay version that it stored for the owner, if any.
+    /// The overlay version that it stored for the owner, or the draft of an
+    /// `improve` run, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u64>,
     /// When it was queued, in ms.
@@ -1354,6 +1383,44 @@ pub struct SessionCaseEntry {
     pub quote: Option<String>,
     /// When it joined, in epoch milliseconds.
     pub created_ms: i64,
+}
+
+/// What a run that improves one kept skill would learn from and cost (ADR
+/// `a-kept-skill-improves`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillImproveEntry {
+    /// The skill.
+    pub name: String,
+    /// The cases from past messages that a run learns from.
+    pub train: u32,
+    /// The cases from past messages that judge it.
+    pub held_out: u32,
+    /// The corrections of the owner since the last run. They say when a run
+    /// is worth its cost.
+    pub new_corrections: u32,
+    /// The most trials of a run.
+    pub trials: u64,
+    /// The bound of `[skills.improve] max_trials`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_trials: Option<u32>,
+    /// The mean cost of a recent trial, in micro dollars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_trial_usd_micros: Option<u64>,
+    /// Why a run cannot start now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    /// How many of the newest runs each held-out case judged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uses: Vec<CaseUse>,
+}
+
+/// How often one case from a past message judged a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseUse {
+    /// The case.
+    pub case: littleguy_core::SessionCaseId,
+    /// The runs.
+    pub runs: u32,
 }
 
 /// How the gate stands (ADR `a-skill-proves-its-gain`).
@@ -2883,7 +2950,7 @@ pub enum Response {
         /// One entry a thread.
         entries: Vec<SubthreadEntry>,
     },
-    /// One side thread, after it opened or changed.
+    /// One side thread, at a read or after it opened or changed.
     Subthread {
         /// The thread.
         entry: SubthreadEntry,
@@ -3452,6 +3519,13 @@ pub enum Response {
     SessionCases {
         /// The cases, newest first for each skill.
         cases: Vec<SessionCaseEntry>,
+    },
+    /// The runs that improve a kept skill.
+    SkillImprovements {
+        /// The kept skills, by name.
+        skills: Vec<SkillImproveEntry>,
+        /// The newest runs, newest first.
+        runs: Vec<PromptRunEntry>,
     },
     /// The metaskill of the agent.
     Metaskill {
@@ -4069,6 +4143,54 @@ mod tests {
         assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
     }
 
+    /// ADR `a-kept-skill-improves`: zerg mirrors these shapes.
+    #[test]
+    fn the_improve_requests_and_answer_have_their_shape() {
+        for (request, shape) in [
+            (
+                Request::SkillImprovements { name: None },
+                serde_json::json!({"kind": "skill_improvements"}),
+            ),
+            (
+                Request::ImproveSkill {
+                    name: String::from("note"),
+                    key: None,
+                },
+                serde_json::json!({"kind": "improve_skill", "name": "note"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), shape);
+            assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
+        }
+        let answer = Response::SkillImprovements {
+            skills: vec![SkillImproveEntry {
+                name: String::from("note"),
+                train: 4,
+                held_out: 3,
+                new_corrections: 2,
+                trials: 195,
+                max_trials: None,
+                mean_trial_usd_micros: Some(900),
+                blocked: None,
+                uses: vec![CaseUse {
+                    case: littleguy_core::SessionCaseId::new(3),
+                    runs: 1,
+                }],
+            }],
+            runs: Vec::new(),
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"kind": "skill_improvements", "runs": [], "skills": [{
+                "name": "note", "train": 4, "held_out": 3, "new_corrections": 2,
+                "trials": 195, "mean_trial_usd_micros": 900,
+                "uses": [{"case": 3, "runs": 1}],
+            }]})
+        );
+        assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
+    }
+
     #[test]
     fn the_held_memory_requests_round_trip() {
         for request in [
@@ -4597,6 +4719,9 @@ mod tests {
     fn the_requests_of_the_side_threads_round_trip() {
         for request in [
             Request::Subthreads,
+            Request::SubthreadShow {
+                thread: SubthreadId::new(3).unwrap(),
+            },
             Request::SubthreadOpen {
                 key: String::from("k-1"),
                 title: None,

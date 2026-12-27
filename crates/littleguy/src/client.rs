@@ -676,6 +676,10 @@ pub fn render(response: &Response) -> (String, bool) {
         }
         Response::Metaskill { metaskill } => (render_metaskill(metaskill), true),
         Response::SessionCases { cases } => (render_session_cases(cases), true),
+        Response::SkillImprovements { skills, runs } => (
+            crate::client_prompts::render_improvements(skills, runs),
+            true,
+        ),
         Response::KeptVets { vets, unread } => (render_kept_vets(vets, unread), true),
         Response::LessonEvals { runs } => (render_lesson_runs(runs), true),
         Response::SkillConsolidation { consolidation } => {

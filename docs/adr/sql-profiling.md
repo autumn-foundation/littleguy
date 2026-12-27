@@ -156,6 +156,13 @@ schema version. Four reads change:
   statement again at each call, and that longer text cost more time than
   it saved. `cargo xtask profile sql --ticks 365` measures one heartbeat,
   and `docs/sql-profiles/tick-log-trim/` keeps the counters.
+- **The look at one side thread.** The page of a thread whose turn works
+  asks each 2 seconds whether the turn ended. Each look read the list of
+  every thread, and the page did too, for one entry. An owner archives a
+  thread and never deletes one, so the list only grows. Now both ask
+  `subthread_show`, which reads one row by its key. `cargo xtask profile
+  sql --threads 365` measures one minute of the page, and
+  `docs/sql-profiles/thread-looks/` keeps the counters.
 
 ## Consequences
 

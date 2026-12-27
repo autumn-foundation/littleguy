@@ -6,13 +6,17 @@
 //! saves the drafts that lg makes from replies that the owner marked
 //! wrong.
 //!
-//! A run is `optimize`, `check` or `measure`. An optimize run measures the base on
+//! A run is `optimize`, `check`, `measure` or `improve`. An optimize run measures the base on
 //! the train cases, diagnoses the worst trials, writes candidate overlays,
 //! screens them on train and judges the survivors on the held-out cases.
 //! A check run measures the active overlay against a control on the
 //! held-out cases, after a change of the model. A measure run compares a
 //! system prompt that the owner wrote with the one that runs. Each trial is recorded
 //! here, so a run that a restart stopped goes on where it stopped.
+//!
+//! An improve run does for one kept skill what an optimize run does for the
+//! prompt (ADR `a-kept-skill-improves`). It names its skill, and no list of
+//! the prompt shows it.
 //!
 //! The run states are `queued`, `running`, `gain`, `trim`, `no_gain`,
 //! `unmeasured`, `failed` and `superseded`.
@@ -30,6 +34,9 @@ pub const CHECK: &str = "check";
 
 /// A measure of a system prompt that the owner wrote and has not saved.
 pub const MEASURE: &str = "measure";
+
+/// A run that improves one kept skill.
+pub const IMPROVE: &str = "improve";
 
 /// The most finished runs that the log keeps. An older one goes, with its
 /// trials, when a run ends.
@@ -57,8 +64,10 @@ pub struct PromptCase {
 pub struct PromptRun {
     /// Its number.
     pub id: i64,
-    /// [`OPTIMIZE`], [`CHECK`] or [`MEASURE`].
+    /// [`OPTIMIZE`], [`CHECK`], [`MEASURE`] or [`IMPROVE`].
     pub kind: String,
+    /// The skill that an improve run edits.
+    pub skill: Option<String>,
     /// Why it ran, such as `owner` or `model changed`.
     pub reason: String,
     /// The state.
@@ -73,7 +82,8 @@ pub struct PromptRun {
     pub note: Option<String>,
     /// The report of the run so far, as JSON.
     pub report: String,
-    /// The overlay version that the run stored, if any.
+    /// The overlay version that the run stored, or the draft of an improve
+    /// run, if any.
     pub version: Option<u64>,
     /// When it was queued, in epoch milliseconds.
     pub created_ms: i64,
@@ -92,8 +102,10 @@ impl PromptRun {
 /// A run to queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewRun<'a> {
-    /// [`OPTIMIZE`], [`CHECK`] or [`MEASURE`].
+    /// [`OPTIMIZE`], [`CHECK`], [`MEASURE`] or [`IMPROVE`].
     pub kind: &'a str,
+    /// The skill that an improve run edits.
+    pub skill: Option<&'a str>,
     /// Why it runs.
     pub reason: &'a str,
     /// The trials per arm per case.
@@ -136,6 +148,9 @@ pub struct PromptTrial {
     pub answer: Option<String>,
     /// The trajectory of the trial, kept while the run is open.
     pub trajectory: Option<String>,
+    /// Whether a trial of an improve run loaded the skill: the label of a
+    /// `LoadObservation`. `None` is unknown.
+    pub skill_load: Option<String>,
 }
 
 pub use crate::off_ledger::TrialUsage;
@@ -147,12 +162,13 @@ pub struct RunEnd<'a> {
     pub state: &'a str,
     /// Why, for the owner, or `None`.
     pub note: Option<&'a str>,
-    /// The overlay version that the run stored, if any.
+    /// The overlay version that the run stored, or the draft of an improve
+    /// run, if any.
     pub version: Option<u64>,
 }
 
 const RUN_COLUMNS: &str = "id, kind, reason, state, trials, margin, k, note, report, version, \
-                           created_ms, finished_ms";
+                           created_ms, finished_ms, skill";
 
 fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<PromptRun> {
     let version: Option<i64> = row.get(9)?;
@@ -169,6 +185,7 @@ fn run_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<PromptRun> {
         version: version.and_then(|v| u64::try_from(v).ok()),
         created_ms: row.get(10)?,
         finished_ms: row.get(11)?,
+        skill: row.get(12)?,
     })
 }
 
@@ -209,6 +226,7 @@ fn trial_of(row: &rusqlite::Row<'_>) -> rusqlite::Result<PromptTrial> {
         started_ms: row.get(8)?,
         answer: row.get(10)?,
         trajectory: row.get(11)?,
+        skill_load: row.get(12)?,
     })
 }
 
@@ -270,7 +288,8 @@ impl SqliteStores {
     /// Queues a run and returns its id. If an earlier run has the key of
     /// `run`, it queues no run and returns the id of that run, also after
     /// that run ends. The key lookup ignores the kind. Otherwise, if a run
-    /// is open, it returns `None`.
+    /// of the same skill is open, it returns `None`. The runs on the prompt
+    /// have no skill, so one of them at most is open.
     ///
     /// # Errors
     ///
@@ -282,6 +301,7 @@ impl SqliteStores {
     ) -> Result<Option<i64>, AgentError> {
         let NewRun {
             kind,
+            skill,
             reason,
             trials,
             margin,
@@ -295,8 +315,9 @@ impl SqliteStores {
             }
             let open: Option<i64> = tx
                 .query_row(
-                    "SELECT id FROM prompt_runs WHERE state IN ('queued', 'running') LIMIT 1",
-                    [],
+                    "SELECT id FROM prompt_runs WHERE state IN ('queued', 'running') \
+                     AND skill IS ?1 LIMIT 1",
+                    params![skill],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -304,9 +325,9 @@ impl SqliteStores {
                 return Ok(None);
             }
             tx.execute(
-                "INSERT INTO prompt_runs (kind, reason, trials, margin, k, created_ms, key, report) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![kind, reason, trials, margin, k, now_ms, key, report],
+                "INSERT INTO prompt_runs (kind, reason, trials, margin, k, created_ms, key, report, \
+                 skill) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![kind, reason, trials, margin, k, now_ms, key, report, skill],
             )?;
             Ok(Some(tx.last_insert_rowid()))
         })
@@ -342,6 +363,49 @@ impl SqliteStores {
         })
     }
 
+    /// The open run on the prompt, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn open_prompt_run(&self) -> Result<Option<PromptRun>, AgentError> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    &format!(
+                        "SELECT {RUN_COLUMNS} FROM prompt_runs \
+                         WHERE state IN ('queued', 'running') AND skill IS NULL \
+                         ORDER BY id LIMIT 1"
+                    ),
+                    [],
+                    run_of,
+                )
+                .optional()?)
+        })
+    }
+
+    /// The runs that improve the skill `skill`, or every skill, newest
+    /// first and at most `limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn improve_runs(
+        &self,
+        skill: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<PromptRun>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {RUN_COLUMNS} FROM prompt_runs WHERE skill IS NOT NULL \
+                 AND (?1 IS NULL OR skill = ?1) ORDER BY id DESC LIMIT ?2 \
+                 /* scan: the newest runs, at most the pruned log */"
+            ))?;
+            let rows = statement.query_map(params![skill, limit], run_of)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
     /// The run `id`.
     ///
     /// # Errors
@@ -359,7 +423,8 @@ impl SqliteStores {
         })
     }
 
-    /// The newest `limit` runs that are not superseded, newest first.
+    /// The newest `limit` runs on the prompt that are not superseded, newest
+    /// first.
     ///
     /// # Errors
     ///
@@ -368,7 +433,7 @@ impl SqliteStores {
         self.read(|conn| {
             let mut statement = conn.prepare(&format!(
                 "SELECT {RUN_COLUMNS} FROM prompt_runs WHERE state <> 'superseded' \
-                 ORDER BY id DESC LIMIT ?1 /* scan: the newest runs, at most the pruned log */"
+                 AND skill IS NULL ORDER BY id DESC LIMIT ?1 /* scan: the newest runs, at most the pruned log */"
             ))?;
             let rows = statement.query_map(params![limit], run_of)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -416,8 +481,8 @@ impl SqliteStores {
             }
             tx.execute(
                 "INSERT INTO prompt_trials (run, case_id, arm, side, round, score, status, \
-                 rounds, tokens, ms, started_ms, answer, trajectory) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 rounds, tokens, ms, started_ms, answer, trajectory, skill_load) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![
                     run,
                     trial.case_id,
@@ -432,6 +497,7 @@ impl SqliteStores {
                     trial.started_ms,
                     trial.answer,
                     trial.trajectory,
+                    trial.skill_load,
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -465,7 +531,7 @@ impl SqliteStores {
         self.read(|conn| {
             let mut statement = conn.prepare(
                 "SELECT case_id, arm, side, round, score, status, rounds, tokens, started_ms, \
-                 ms, answer, trajectory FROM prompt_trials WHERE run = ?1 ORDER BY run, id",
+                 ms, answer, trajectory, skill_load FROM prompt_trials WHERE run = ?1 ORDER BY run, id",
             )?;
             let rows = statement.query_map(params![run], trial_of)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

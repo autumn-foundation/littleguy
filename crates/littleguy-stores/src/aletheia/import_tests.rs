@@ -181,21 +181,47 @@ async fn a_large_memory_db_moves_in_one_commit() {
     MemoryStore::clear(&store, &scope()).await.unwrap();
 }
 
+/// The most operations that the engine takes in one transaction.
+const TRANSACTION: usize = 50_000;
+
 /// Issue 493: a move that fails names its step and its counts, and no value
 /// of the owner. It writes nothing, so the next start tries again.
 #[tokio::test]
 async fn a_move_that_fails_names_its_step() {
     let store = store().await;
-    let error = store.import(large_rows(LOG_ENTRIES)).await.unwrap_err();
+    let error = store.import(large_rows(TRANSACTION)).await.unwrap_err();
     let text = error.to_string();
-    assert!(text.contains("the move stopped at the commit"), "{text}");
-    assert!(text.contains("16384 edit keys, 1 scopes"), "{text}");
+    assert!(
+        text.contains("the move stopped at the facts of scope 1"),
+        "{text}"
+    );
+    assert!(text.contains("50000 edit keys, 1 scopes"), "{text}");
     assert!(
         !text.contains("green tea") && !text.contains("mark"),
         "{text}"
     );
     assert!(!store.imported().await.unwrap());
     assert!(store.import(rows_with(&["a fact"])).await.unwrap());
+}
+
+/// AletheiaDB 0.6 takes a commit that is larger than the stripe of the log,
+/// and a reopen reads it back.
+#[tokio::test]
+async fn a_move_larger_than_the_log_stripe_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    {
+        let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
+        assert!(store.import(large_rows(LOG_ENTRIES)).await.unwrap());
+    }
+    let store = AletheiaStores::open(&path, embedder(), 0).await.unwrap();
+    assert!(store.imported().await.unwrap());
+    let keys = store
+        .db
+        .read(|tx| Ok(find_all(tx, EDIT_KEY, "kind", EDIT_KEY)?.len()))
+        .await
+        .unwrap();
+    assert_eq!(keys, LOG_ENTRIES);
 }
 
 #[test]

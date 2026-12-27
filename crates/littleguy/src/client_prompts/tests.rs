@@ -2,6 +2,7 @@ use super::*;
 
 fn run(state: &str, version: Option<u64>) -> PromptRunEntry {
     PromptRunEntry {
+        skill: None,
         id: 7,
         kind: String::from("optimize"),
         reason: String::from("owner"),
@@ -104,4 +105,56 @@ fn a_draft_is_not_saved() {
     let text = render_draft("Hi", &[Check::Absent(String::from("bye"))]);
     assert!(text.contains("Nothing is saved"));
     assert!(text.contains("lacks \"bye\""));
+}
+
+/// ADR `a-kept-skill-improves`.
+#[test]
+fn an_improve_run_names_its_skill_its_draft_and_what_it_dropped() {
+    let run = PromptRunEntry {
+        kind: String::from("improve"),
+        skill: Some(String::from("note")),
+        ..run("gain", Some(4))
+    };
+    let report = r#"{"hypotheses": [{"label": "too long", "cause": "c", "kind": "rule"}],
+        "candidates": [{"arm": "c0", "train_mean": 900, "passed": true}],
+        "dropped": [{"hypothesis": 0, "reason": "it does not hold"}]}"#;
+    let text = render_run(&run, report, &[]);
+    assert!(text.contains("#7 improve note gain (owner)"), "{text}");
+    assert!(text.contains("waits as skill draft 4"), "{text}");
+    assert!(!text.contains("overlay"), "{text}");
+    assert!(text.contains("c0: train mean 900, went on"), "{text}");
+    assert!(
+        text.contains("no more edits for \"too long\": it does not hold"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_skills_to_improve_say_their_cost_and_what_blocks_them() {
+    let skill = SkillImproveEntry {
+        name: String::from("note"),
+        train: 4,
+        held_out: 3,
+        new_corrections: 2,
+        trials: 195,
+        max_trials: Some(100),
+        mean_trial_usd_micros: Some(10_000),
+        blocked: Some(String::from("a draft waits")),
+        uses: vec![crate::protocol::CaseUse {
+            case: littleguy_core::SessionCaseId::new(3),
+            runs: 2,
+        }],
+    };
+    let text = render_improvements(&[skill], &[run("no_gain", None)]);
+    for wanted in [
+        "note: 4 cases from your messages to learn from and 3 to judge it",
+        "2 corrections since the last run",
+        "up to 195 trials, about $1.95, capped at 100",
+        "it cannot start yet: a draft waits",
+        "case #3 judged 2 runs",
+        "#7 optimize no_gain (owner)",
+    ] {
+        assert!(text.contains(wanted), "{wanted}: {text}");
+    }
+    assert_eq!(render_improvements(&[], &[]), "no kept skill");
 }

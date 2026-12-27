@@ -1,5 +1,5 @@
 ---
-status: planned
+status: done
 ---
 
 A kept skill improves: `lg skills improve` finds why a skill fails on its

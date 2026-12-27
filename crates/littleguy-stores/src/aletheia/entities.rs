@@ -86,8 +86,9 @@ fn refuse(message: impl Into<String>) -> AgentError {
     AgentError::new(ErrorKind::Tool, message)
 }
 
-/// The property lookups of the entity graph that the engine indexes. The
-/// engine keeps no index on disk, so each open enables them again.
+/// The property lookups of the entity graph that the engine indexes. A
+/// directory of an engine before 0.6, and one that comes back from a backup,
+/// has no index on disk. So each open enables them.
 const INDEXED: [(&str, &str); 3] = [(ENTITY, "eid"), (ENTITY, "scope"), (EPISODE, "scope")];
 
 /// Enables the property indexes of [`INDEXED`], so a write finds an entity,
@@ -95,15 +96,12 @@ const INDEXED: [(&str, &str); 3] = [(ENTITY, "eid"), (ENTITY, "scope"), (EPISODE
 ///
 /// # Errors
 ///
-/// Returns an error when the engine refuses an index for another reason
-/// than that it has it already.
+/// Returns an error when the engine refuses an index. An index that it has
+/// already is no error.
 pub(super) async fn index(db: &super::health::Db) -> Result<(), AletheiaDbError> {
     db.with_engine("entity_index", |engine| {
         for (label, property) in INDEXED {
-            match engine.property_index(label, property).enable() {
-                Err(aletheiadb::Error::FailedPrecondition(_)) | Ok(()) => {}
-                Err(error) => return Err(error),
-            }
+            engine.property_index(label, property).enable()?;
         }
         Ok::<_, aletheiadb::Error>(())
     })

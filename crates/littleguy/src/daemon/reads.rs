@@ -1269,6 +1269,7 @@ mod tests {
         use littleguy_stores::prompt_evals::{NewRun, OPTIMIZE, PromptTrial};
         let run = NewRun {
             kind: OPTIMIZE,
+            skill: None,
             reason: "owner",
             trials: 5,
             margin: 100,
@@ -1281,6 +1282,7 @@ mod tests {
             .context("the run is queued")?;
         let trial = PromptTrial {
             case_id: String::from("a"),
+            skill_load: None,
             arm: String::from("base"),
             side: String::from("train"),
             round: 0,

@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 80] = [
+pub const ALL: [Feature; 81] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -103,6 +103,10 @@ pub const ALL: [Feature; 80] = [
     Feature {
         name: "session-cases",
         on: cfg!(feature = "session-cases"),
+    },
+    Feature {
+        name: "skill-improve",
+        on: cfg!(feature = "skill-improve"),
     },
     Feature {
         name: "shelf",
@@ -412,6 +416,23 @@ pub fn check(config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The parts of `[skills]` that need a feature, as in [`needs`].
+const fn skill_needs(config: &Config) -> [(bool, &'static str, &'static str); 3] {
+    [
+        (config.skills.dir.is_some(), "[skills]", "skills"),
+        (
+            config.skills.improve.set,
+            "[skills.improve]",
+            "skill-improve",
+        ),
+        (
+            config.skills.evals.session_cases_set,
+            "[skills.evals] session_cases",
+            "session-cases",
+        ),
+    ]
+}
+
 /// Each part of `config` that needs a feature: whether `config` uses it,
 /// its name in the config, and the feature.
 fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
@@ -485,12 +506,6 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
             "tick-model",
         ),
         (config.refine.is_some(), "[refine]", "refine"),
-        (config.skills.dir.is_some(), "[skills]", "skills"),
-        (
-            config.skills.evals.session_cases_set,
-            "[skills.evals] session_cases",
-            "session-cases",
-        ),
         (config.council.is_some(), "[council]", "council"),
         (
             config.compaction.is_some_and(|section| section.enabled),
@@ -510,6 +525,7 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         ),
     ]
     .into_iter()
+    .chain(skill_needs(config))
     .chain(heartbeat_needs(config))
     .chain(context_needs(config))
     .collect()
@@ -842,6 +858,11 @@ mod tests {
             "owner = \"mark\"\n[skills]\ncatalog_keep = [\"triage-inbox\"]",
             "[skills] catalog_keep",
             "skill-catalog",
+        ),
+        (
+            "owner = \"mark\"\n[skills.improve]\nedits = 2",
+            "[skills.improve]",
+            "skill-improve",
         ),
         (
             "owner = \"mark\"\n[gate]\nbackend = \"words\"",

@@ -614,6 +614,16 @@ pub enum ConfigError {
         /// The highest value.
         high: u64,
     },
+    /// A key of `[skills.improve]` is out of its bounds.
+    #[error("skills.improve.{key} must be from {low} to {high}")]
+    SkillImproveBound {
+        /// The key.
+        key: &'static str,
+        /// The lowest value.
+        low: u32,
+        /// The highest value.
+        high: u32,
+    },
     /// A cap in `[permissions.caps]` is out of range.
     #[error("permissions.caps.{0} must be from 1 to {max}", max = crate::tick_calls::MAX_TICK_CALLS)]
     TickCallCap(String),
@@ -1290,8 +1300,8 @@ struct RawOptimize {
     /// Trials per arm per case, from 5 to 20. 5 by default.
     #[schemars(range(min = crate::skill_gate::MIN_TRIALS, max = crate::skill_gate::MAX_TRIALS))]
     trials: Option<u32>,
-    /// The candidate overlays that one run writes, one per diagnosed cause,
-    /// from 1 to 5. 3 by default.
+    /// The candidate overlays that one run writes, from 1 to 5. A cause
+    /// whose edit fails gets another one, at most three. 3 by default.
     #[schemars(range(min = 1, max = 5))]
     k: Option<u32>,
     /// How far a case mean must move to count as fixed or broken, in
@@ -2658,6 +2668,8 @@ pub struct SkillsConfig {
     pub catalog_keep: Vec<String>,
     /// The evals that a draft must pass (ADR `a-skill-proves-its-gain`).
     pub evals: SkillEvalsConfig,
+    /// The runs that improve a kept skill (ADR `a-kept-skill-improves`).
+    pub improve: SkillImproveConfig,
     /// The gates that keep a library from variants (ADR
     /// `skills-consolidate-before-accept`).
     pub consolidate: SkillConsolidateConfig,
@@ -2787,6 +2799,32 @@ impl SkillEvalsConfig {
     }
 }
 
+/// A run that improves a kept skill (ADR `a-kept-skill-improves`). Its
+/// trials follow [`SkillEvalsConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillImproveConfig {
+    /// The edits of one run, from 1 to 12.
+    pub edits: u32,
+    /// The edits of one cause, from 1 to 5.
+    pub tries: u32,
+    /// The trials of one run, or no bound.
+    pub max_trials: Option<u32>,
+    /// Whether the owner wrote a key of the section. A build without the
+    /// runs refuses such a config at start.
+    pub set: bool,
+}
+
+impl Default for SkillImproveConfig {
+    fn default() -> Self {
+        Self {
+            edits: 4,
+            tries: 3,
+            max_trials: None,
+            set: false,
+        }
+    }
+}
+
 impl SkillsConfig {
     /// Whether the skill catalog is on. It is on by default.
     #[must_use]
@@ -2814,6 +2852,11 @@ struct RawSkills {
     /// a gain: each case runs in fresh trials with the skill and without it.
     #[serde(default)]
     evals: RawSkillEvals,
+    /// A run that improves a kept skill: it edits one section at a time and
+    /// keeps an edit only when it wins on cases that it did not read. The
+    /// result is a draft for the owner. Only the owner starts a run.
+    #[serde(default)]
+    improve: RawSkillImprove,
     /// The gates that keep the library of skills free of variants: a draft
     /// that does what a kept skill does becomes a revision of it.
     #[serde(default)]
@@ -2883,6 +2926,7 @@ fn skills_section(raw: RawSkills) -> Result<SkillsConfig, ConfigError> {
         catalog_keep: skill_keep(raw.catalog_keep.as_ref())?,
         catalog: raw.catalog,
         evals: skill_evals(&raw.evals)?,
+        improve: skill_improve(&raw.improve)?,
         consolidate: skill_consolidate(&raw.consolidate)?,
         vet: SkillVetConfig {
             on: raw.vet.on.unwrap_or(true),
@@ -2957,6 +3001,44 @@ struct RawSkillEvals {
     /// is read. It is 3 by default.
     #[schemars(range(max = 10))]
     session_cases: Option<u32>,
+}
+
+/// The runs that improve a kept skill (ADR `a-kept-skill-improves`).
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RawSkillImprove {
+    /// The most edits that one run tries, from 1 to 12. It is 4 by default.
+    #[schemars(range(min = 1, max = 12))]
+    edits: Option<u32>,
+    /// The most edits for one cause, from 1 to 5. Each edit after the first
+    /// one reads why the last one failed. It is 3 by default.
+    #[schemars(range(min = 1, max = 5))]
+    tries: Option<u32>,
+    /// The most trials of one run. The run ends unmeasured at the bound.
+    /// There is no bound by default.
+    #[schemars(range(min = 1))]
+    max_trials: Option<u32>,
+}
+
+/// Checks `[skills.improve]`: each key in its bounds.
+fn skill_improve(raw: &RawSkillImprove) -> Result<SkillImproveConfig, ConfigError> {
+    let base = SkillImproveConfig::default();
+    let bounded = |key: &'static str, value: u32, low: u32, high: u32| {
+        if (low..=high).contains(&value) {
+            Ok(value)
+        } else {
+            Err(ConfigError::SkillImproveBound { key, low, high })
+        }
+    };
+    Ok(SkillImproveConfig {
+        edits: bounded("edits", raw.edits.unwrap_or(base.edits), 1, 12)?,
+        tries: bounded("tries", raw.tries.unwrap_or(base.tries), 1, 5)?,
+        max_trials: raw
+            .max_trials
+            .map(|most| bounded("max_trials", most, 1, u32::MAX))
+            .transpose()?,
+        set: raw.edits.is_some() || raw.tries.is_some() || raw.max_trials.is_some(),
+    })
 }
 
 /// Checks `[skills.evals]`: each key in its bounds.
@@ -5384,6 +5466,31 @@ mod tests {
             assert!(
                 matches!(parsed, Err(ConfigError::SkillKeepName(_))),
                 "{bad}: {parsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_that_improves_a_skill_has_bounds() {
+        let parse = |keys: &str| Config::parse(&format!("owner = \"mark\"\n{keys}"));
+        let improve = parse("").unwrap().skills.improve;
+        assert_eq!(improve, SkillImproveConfig::default());
+        assert_eq!((improve.edits, improve.tries), (4, 3));
+        let set = parse("[skills.improve]\nedits = 12\ntries = 1\nmax_trials = 90").unwrap();
+        let improve = set.skills.improve;
+        assert_eq!((improve.edits, improve.tries), (12, 1));
+        assert_eq!(improve.max_trials, Some(90));
+        for (key, bad) in [
+            ("edits", 0),
+            ("edits", 13),
+            ("tries", 0),
+            ("tries", 6),
+            ("max_trials", 0),
+        ] {
+            let parsed = parse(&format!("[skills.improve]\n{key} = {bad}"));
+            assert!(
+                matches!(parsed, Err(ConfigError::SkillImproveBound { key: k, .. }) if k == key),
+                "{key} = {bad}"
             );
         }
     }

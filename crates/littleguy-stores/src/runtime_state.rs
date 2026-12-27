@@ -423,6 +423,7 @@ impl Seen {
         };
         if let Some(snapshot) = snapshot {
             self.value = Some(snapshot);
+            self.texts += 1;
         }
         self.exec = Some(exec);
         self.last_seq = seq;
@@ -661,6 +662,34 @@ mod tests {
         assert_eq!(read(), EntityState::Unknown);
         event(&conn, "r2", 3, &projected(3));
         assert_eq!(read(), n(3), "the same seq of another run is new");
+    }
+
+    /// Regression: a new row of the projection did not count as a new text.
+    /// So the kept state of a conversation never changed after its first op.
+    #[test]
+    fn a_new_projected_state_drops_the_kept_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        run(&conn, "r1", "RUNNING", 1, None);
+        let reader = StateReader::<String>::default();
+        let read = || {
+            reader
+                .read_kept(&db, "agent", "", "harvest.entity.state", |text| {
+                    Ok::<_, AgentError>(Some(text.to_owned()))
+                })
+                .unwrap()
+        };
+        for n in 1..=3 {
+            event(&conn, "r1", i64::from(n), &projected(n));
+            let EntityState::Snapshot(first) = read() else {
+                panic!("the run has a snapshot");
+            };
+            assert_eq!(*first, format!(r#"{{"n":{n}}}"#));
+            let EntityState::Snapshot(again) = read() else {
+                panic!("the run has a snapshot");
+            };
+            assert!(Arc::ptr_eq(&first, &again), "no new text, no new decode");
+        }
     }
 
     #[test]

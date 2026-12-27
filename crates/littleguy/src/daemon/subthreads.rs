@@ -26,6 +26,7 @@ use littleguy_stores::runtime_state::StateReader;
 use littleguy_stores::subthreads::{Moved, Opener, Subthread};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
+use super::conversation::spine_of;
 use super::reads::View;
 use super::{Daemon, Extras, Handle, Job, Sent, busy, live};
 use crate::protocol::{
@@ -1157,7 +1158,7 @@ impl Threads {
         if matches!(request, Request::Thread) {
             return view
                 .state()
-                .map(|state| Ok(super::thread_of(state?.as_ref(), &[])))
+                .map(|state| Ok(super::thread_of(&spine_of(state?.as_ref()), &[])))
                 .transpose();
         }
         view.answer(request).await.transpose()

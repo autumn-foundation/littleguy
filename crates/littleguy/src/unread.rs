@@ -36,25 +36,41 @@ pub fn mark_of(turns: &[Turn]) -> SeenMark {
 /// new.
 #[must_use]
 pub fn resume(turns: &[Turn], mark: Option<&SeenMark>) -> usize {
+    // With no mark, no print counts.
+    if mark.is_none() {
+        return 0;
+    }
+    let prints: Vec<u64> = turns.iter().map(print).collect();
+    resume_in(&prints, mark)
+}
+
+/// The index of the first turn after `mark`, over the prints of the turns.
+fn resume_in(prints: &[u64], mark: Option<&SeenMark>) -> usize {
     let Some(mark) = mark else {
         return 0;
     };
-    let prints: Vec<u64> = turns.iter().map(print).collect();
     // A count past `usize` names no turn. The kernel takes the end then.
     let seen = usize::try_from(mark.turns).unwrap_or(usize::MAX);
     // A mark from outside can be long. Only the last prints count.
     let tail = &mark.tail[mark.tail.len().saturating_sub(TAIL)..];
-    resume_at(&prints, seen, tail)
+    resume_at(prints, seen, tail)
 }
 
 /// How many turns that the assistant sent on its own come after `mark`.
-#[must_use]
+/// It hashes each turn, and the tests hold [`kept::count`] to it.
+#[cfg(test)]
 pub fn count(turns: &[Turn], mark: Option<&SeenMark>) -> u64 {
+    news_from(turns, resume(turns, mark))
+}
+
+/// How many turns of `turns` from the index `from` on the assistant sent
+/// on its own.
+fn news_from(turns: &[Turn], from: usize) -> u64 {
     let news: Vec<bool> = turns
         .iter()
         .map(|turn| turn.from == Speaker::Unprompted)
         .collect();
-    let count = count_from(&news, resume(turns, mark));
+    let count = count_from(&news, from);
     u64::try_from(count).unwrap_or(u64::MAX)
 }
 

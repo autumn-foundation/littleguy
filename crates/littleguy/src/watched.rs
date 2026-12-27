@@ -1,9 +1,10 @@
 //! The tool calls of an op, live, for an editor (ADR
-//! `the-assistant-in-an-editor`).
+//! `the-assistant-in-an-editor`) and for a chat page (ADR
+//! `the-chat-says-what-it-does`).
 //!
-//! The engine streams model text only. An editor also shows each tool call
-//! as it starts and ends. So a wrapper around each tool sends a
-//! [`ToolPiece`] to the live taps before and after the call. The taps give
+//! The engine streams model text only. An editor and a chat page also show
+//! each tool call as it starts and ends. So a wrapper around each tool sends
+//! a [`ToolPiece`] to the live taps before and after the call. The taps give
 //! it only to a reader that asked for tool pieces, and only for the op of
 //! the message that it watches. Nothing here is durable.
 //!
@@ -16,8 +17,9 @@ use autumn_harvest_agent::reversibility::{
     Classified, CompensationStatus, Executed, Reconciled, UndoToken,
 };
 use autumn_harvest_agent::{AgentError, BoxFuture, ErrorKind, Tool, ToolContext, ToolEffect};
+use littleguy_core::activity::activity;
 
-use crate::daemon::live::{Live, STOPPED};
+use crate::daemon::live::Live;
 use crate::protocol::{MAX_TOOL_PIECE_CHARS, ToolPhase, ToolPiece};
 
 /// `text`, cut to [`MAX_TOOL_PIECE_CHARS`] characters, with a mark when it
@@ -38,6 +40,7 @@ pub fn piece(call: &str, tool: &str, effect: ToolEffect, phase: ToolPhase) -> To
         tool: tool.to_owned(),
         effect: effect.as_str().to_owned(),
         phase,
+        about: None,
         input: None,
         output: None,
     }
@@ -70,16 +73,32 @@ impl Watched {
     }
 }
 
+/// What a call asks for, as its start piece says it.
+struct Asked {
+    /// One short line for a person.
+    about: String,
+    /// The arguments as compact JSON.
+    input: String,
+}
+
 impl Watched {
+    /// What a call with `input` asks for.
+    fn asked(&self, input: &serde_json::Value) -> Asked {
+        Asked {
+            about: activity(self.inner.name(), input),
+            input: cut(&input.to_string()),
+        }
+    }
+
     /// `run`, with a piece sent to the live taps when it starts and ends.
     ///
-    /// `input` is the text of the start piece, and `shown` gives the text of
+    /// The start piece says what the call `asked`, and `shown` gives the text of
     /// the end piece. A `stoppable` call fails without running once the
     /// owner stops the op. An undo is not stoppable: the owner asks for it.
     fn watch<'a, T: Send + 'a>(
         &'a self,
         ctx: &'a ToolContext,
-        input: Option<String>,
+        asked: Option<Asked>,
         stoppable: bool,
         shown: fn(&T) -> String,
         run: impl FnOnce() -> BoxFuture<'a, Result<T, AgentError>> + Send + 'a,
@@ -91,13 +110,15 @@ impl Watched {
             // run and the round, so an editor shows each call apart.
             let call = littleguy_core::call_key(ctx);
             let mut start = piece(&call, name, effect, ToolPhase::Start);
-            start.input = input.as_deref().map(cut);
+            if let Some(asked) = asked {
+                start.about = Some(asked.about);
+                start.input = Some(asked.input);
+            }
             self.live.tool(run_id, start);
             // A stopped op runs no more tools. The model reads why.
-            let result = if stoppable && self.live.stopped(run_id) {
-                Err(AgentError::new(ErrorKind::Tool, STOPPED))
-            } else {
-                run().await
+            let result = match self.live.refusal(run_id) {
+                Some(why) if stoppable => Err(AgentError::new(ErrorKind::Tool, why)),
+                _ => run().await,
             };
             let (phase, output) = match &result {
                 Ok(value) => (ToolPhase::Done, shown(value)),
@@ -128,8 +149,8 @@ impl Tool for Watched {
         input: serde_json::Value,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<serde_json::Value, AgentError>> {
-        let text = input.to_string();
-        self.watch(ctx, Some(text), true, shown, move || {
+        let asked = self.asked(&input);
+        self.watch(ctx, Some(asked), true, shown, move || {
             self.inner.execute(input, ctx)
         })
     }
@@ -139,10 +160,10 @@ impl Tool for Watched {
         input: serde_json::Value,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Executed, AgentError>> {
-        let text = input.to_string();
+        let asked = self.asked(&input);
         self.watch(
             ctx,
-            Some(text),
+            Some(asked),
             true,
             |done: &Executed| shown(&done.output),
             move || self.inner.execute_effect(input, ctx),
@@ -155,8 +176,8 @@ impl Tool for Watched {
         capture: Option<&'a Classified>,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Reconciled, AgentError>> {
-        let text = input.to_string();
-        self.watch(ctx, Some(text), true, shown_reconciled, move || {
+        let asked = self.asked(&input);
+        self.watch(ctx, Some(asked), true, shown_reconciled, move || {
             self.inner.reconcile(input, capture, ctx)
         })
     }
@@ -176,5 +197,5 @@ impl Tool for Watched {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "acp"))]
 mod tests;

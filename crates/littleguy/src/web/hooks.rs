@@ -207,8 +207,12 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, call: Call) ->
     #[cfg(not(feature = "subthreads"))]
     let (speaker, beside, request) = (owner.handle.clone(), false, call.request);
     let request = match request {
-        Request::ChatStream { message_id, text } => {
-            let pieces = speaker.chat_live_as(message_id, text);
+        Request::ChatStream {
+            message_id,
+            text,
+            tools,
+        } => {
+            let pieces = speaker.chat_live_as(message_id, text, tools);
             return streamed(pieces, owner.handle.clone(), beside);
         }
         // An editor chat or decision streams its tool and editor calls

@@ -281,6 +281,7 @@ fn each_line_of_the_daemon_reads_in_the_bridge() {
         tool: String::from("now"),
         effect: String::from("read_only"),
         phase: ToolPhase::Failed,
+        about: None,
         input: None,
         output: Some(String::from("boom")),
     });

@@ -415,9 +415,8 @@ impl Tools {
         self
     }
 
-    /// Each tool, with each call sent to the live taps for an editor (ADR
-    /// `the-assistant-in-an-editor`).
-    #[cfg(feature = "acp")]
+    /// Each tool, with each call sent to the live taps for an editor or a
+    /// chat page (ADR `the-chat-says-what-it-does`).
     #[must_use]
     pub fn watched(mut self, live: &Arc<crate::daemon::live::Live>) -> Self {
         self.list = self

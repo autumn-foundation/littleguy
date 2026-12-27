@@ -181,13 +181,113 @@
     box.style.height = `${box.scrollHeight}px`;
   };
 
-  // From the send until the answer settles, the chat is busy. The dots
-  // show until the first text of the answer.
+  // What the agent does until its answer (ADR the-chat-says-what-it-does).
+  // It thinks while a model call runs, and works while a tool call runs.
+  // Each tool call is a step, and the last few steps show. zerg and
+  // littleguy have the same copy of this part. Change both together.
+  const SHOWN_STEPS = 4;
+  const QUIET_MS = 2000;
+  const label = thinking.querySelector(".label");
+  const earlier = thinking.querySelector(".earlier");
+  const steps = thinking.querySelector(".steps");
+  const running = new Map();
+  let gone = 0;
+  let written = "";
+  let writing = false;
+  let quiet = null;
+  const stopWriting = () => {
+    clearTimeout(quiet);
+    writing = false;
+  };
+  // Text that grows hides the status. Text that stops shows it again, so a
+  // long call after a first sentence never looks like the end.
+  const show = () => {
+    const live = thread.querySelector('[data-markstream-state="streaming"]');
+    const text = live ? live.textContent.trim() : "";
+    if (text !== written) {
+      written = text;
+      stopWriting();
+      if (text !== "") {
+        writing = true;
+        quiet = setTimeout(() => {
+          writing = false;
+          show();
+          keepUp();
+        }, QUIET_MS);
+      }
+    }
+    thinking.classList.toggle("on", busy && !(writing && running.size === 0));
+    const now = running.size > 0 ? thinking.dataset.working : thinking.dataset.thinking;
+    // An observer calls this on each change of the thread. So a label that
+    // is right already must not change.
+    if (label.textContent !== now) {
+      label.textContent = now;
+    }
+  };
+  const endStep = (call, phase) => {
+    const line = running.get(call);
+    if (line) {
+      line.className = phase;
+      running.delete(call);
+    }
+  };
+  // The stream can lose the end of a call. The next model call starts only
+  // after each call ended.
+  const endSteps = () => {
+    for (const call of [...running.keys()]) {
+      endStep(call, "done");
+    }
+    show();
+  };
+  const clearSteps = () => {
+    running.clear();
+    steps.replaceChildren();
+    earlier.textContent = "";
+    gone = 0;
+    written = "";
+    stopWriting();
+  };
+  const step = (data) => {
+    let piece = null;
+    try {
+      piece = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (!piece) {
+      return;
+    }
+    if (piece.phase === "start") {
+      endStep(piece.call, "done");
+      const line = document.createElement("li");
+      line.className = "running";
+      line.textContent = piece.about;
+      steps.append(line);
+      running.set(piece.call, line);
+      stopWriting();
+      while (steps.children.length > SHOWN_STEPS) {
+        const old = steps.querySelector(":scope > li:not(.running)");
+        if (!old) {
+          break;
+        }
+        old.remove();
+        gone += 1;
+        earlier.textContent = gone === 1 ? "1 earlier step" : `${gone} earlier steps`;
+      }
+    } else {
+      endStep(piece.call, piece.phase);
+    }
+    show();
+    keepUp();
+  };
+
+  // From the send until the answer settles, the chat is busy.
   let busy = false;
   const setBusy = (on) => {
     busy = on;
     send.disabled = on;
-    thinking.classList.toggle("on", on);
+    clearSteps();
+    show();
   };
 
   box.addEventListener("input", fit);
@@ -379,12 +479,15 @@
         end(true);
       } else {
         handle.replace(text);
+        endSteps();
       }
     });
     events.addEventListener("step", () => {
       close(false);
       open();
+      endSteps();
     });
+    events.addEventListener("tool", (e) => step(e.data));
     events.addEventListener("done", () => end(false));
     // It also fires when the connection fails or closes early.
     events.addEventListener("error", () => end(true));
@@ -416,14 +519,11 @@
     more();
   }).observe(thread);
 
-  // Each piece of text changes the thread. Text hides the dots. A model
-  // call that starts again, after a tool, clears the text, so the dots
-  // show again.
+  // Each piece of text changes the thread. Text hides the status. A model
+  // call that starts again, after a tool, clears the text, so the
+  // status shows again.
   new MutationObserver(() => {
-    const live = thread.querySelector('[data-markstream-state="streaming"]');
-    if (live) {
-      thinking.classList.toggle("on", busy && live.textContent.trim() === "");
-    }
+    show();
     keepUp();
   }).observe(scroller, { childList: true, subtree: true, characterData: true });
 

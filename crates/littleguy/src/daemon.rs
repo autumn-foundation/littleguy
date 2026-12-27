@@ -14192,6 +14192,8 @@ mod tests {
     #[cfg(feature = "skills")]
     mod skill_evals;
     mod stack;
+    #[cfg(feature = "slack")]
+    mod stranger_replies;
     #[cfg(feature = "subthreads")]
     mod subthreads;
     #[cfg(all(

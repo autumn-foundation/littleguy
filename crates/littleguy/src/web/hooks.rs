@@ -5,7 +5,8 @@
 //! request open until the work it starts is done.
 //!
 //! Each hook needs the bearer token from the variable that `[hooks]`
-//! names. The token is compared in constant time and never logged.
+//! names. The token is compared in constant time and never logged. A hook
+//! reads its body only after that check, so a stranger fills no memory.
 //!
 //! The owner request hook (M5.6, ADR 0051) takes one owner [`Request`] and
 //! answers with its [`Answer`] as JSON. The zerg control plane forwards its
@@ -29,6 +30,7 @@
 
 use autumn_web::AppState;
 use autumn_web::prelude::*;
+use autumn_web::reexports::axum::extract::{FromRequest as _, Request as Call};
 use autumn_web::reexports::axum::http::{HeaderMap, StatusCode, header};
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use std::convert::Infallible;
@@ -140,11 +142,21 @@ pub struct OwnerCall {
     pub request: Request,
 }
 
+/// The body of `call`, or the answer that refuses it.
+///
+/// An extractor of a route runs before its token check, so a hook calls
+/// this after the check.
+pub(super) async fn body_of(call: Call) -> Result<Bytes, Box<Response>> {
+    Bytes::from_request(call, &())
+        .await
+        .map_err(|refused| Box::new(refused.into_response()))
+}
+
 /// Sends one owner request to the daemon of its owner, and answers with
 /// the response as JSON. The request holds the hook open until the daemon
 /// answers, so the host stays awake while it works.
 #[post("/hooks/owner")]
-async fn owner(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn owner(State(state): State<AppState>, headers: HeaderMap, call: Call) -> Response {
     let Some(web) = state.extension::<Web>() else {
         return super::starting(&state);
     };
@@ -154,6 +166,10 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
+    let body = match body_of(call).await {
+        Ok(body) => body,
+        Err(refused) => return *refused,
+    };
     let call: OwnerCall = match serde_json::from_slice(&body) {
         Ok(call) => call,
         Err(error) => {
@@ -368,7 +384,7 @@ fn is_wake_id(id: &str) -> bool {
 /// Books a wake of the control plane as due now, ticks, and answers with
 /// the next wake (M5.7).
 #[post("/hooks/wake")]
-async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, call: Call) -> Response {
     let Some(web) = state.extension::<Web>() else {
         return super::starting(&state);
     };
@@ -378,6 +394,10 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Byt
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
+    let body = match body_of(call).await {
+        Ok(body) => body,
+        Err(refused) => return *refused,
+    };
     let call = match serde_json::from_slice::<FleetWakeCall>(&body) {
         Ok(call) if is_wake_id(&call.wake) => call,
         Ok(_) => {
@@ -414,7 +434,7 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Byt
 /// Stops this host for a move: it marks the home, then stops `lg serve`,
 /// which ships and releases (M5.9).
 #[post("/hooks/handoff")]
-async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn handoff(State(state): State<AppState>, headers: HeaderMap, call: Call) -> Response {
     let Some(web) = state.extension::<Web>() else {
         return super::starting(&state);
     };
@@ -424,6 +444,10 @@ async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
+    let body = match body_of(call).await {
+        Ok(body) => body,
+        Err(refused) => return *refused,
+    };
     let call = match serde_json::from_slice::<HandoffCall>(&body) {
         Ok(call) => call,
         Err(error) => {

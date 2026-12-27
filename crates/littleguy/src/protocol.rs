@@ -194,6 +194,13 @@ pub enum Request {
     /// List the side threads, the newest change first (ADR
     /// `a-littleguy-has-side-threads`). Only the owner may.
     Subthreads,
+    /// Read one side thread: its name and where it stands. A page asks this
+    /// each few seconds, so the read takes one row and not the list. Only
+    /// the owner may.
+    SubthreadShow {
+        /// The thread.
+        thread: SubthreadId,
+    },
     /// Open a side thread: another conversation with the same assistant,
     /// beside this one. It runs nothing until its first message. Only the
     /// owner may.
@@ -2883,7 +2890,7 @@ pub enum Response {
         /// One entry a thread.
         entries: Vec<SubthreadEntry>,
     },
-    /// One side thread, after it opened or changed.
+    /// One side thread, at a read or after it opened or changed.
     Subthread {
         /// The thread.
         entry: SubthreadEntry,
@@ -4597,6 +4604,9 @@ mod tests {
     fn the_requests_of_the_side_threads_round_trip() {
         for request in [
             Request::Subthreads,
+            Request::SubthreadShow {
+                thread: SubthreadId::new(3).unwrap(),
+            },
             Request::SubthreadOpen {
                 key: String::from("k-1"),
                 title: None,

@@ -439,6 +439,7 @@ const fn needs_threads(request: &Request) -> bool {
     matches!(
         request,
         Request::Subthreads
+            | Request::SubthreadShow { .. }
             | Request::SubthreadOpen { .. }
             | Request::SubthreadRename { .. }
             | Request::SubthreadArchive { .. }
@@ -1057,6 +1058,7 @@ impl Threads {
     ) -> Option<Response> {
         let answer = match request {
             Request::Subthreads => self.listing(),
+            Request::SubthreadShow { thread } => self.show(*thread),
             Request::SubthreadOpen { key, title } => self.open_new(key, title.as_deref()),
             Request::SubthreadRename { thread, title } => self.rename(*thread, title),
             Request::SubthreadArchive { thread } => {
@@ -1106,6 +1108,20 @@ impl Threads {
         })
     }
 
+    /// The thread `id` alone, by its number.
+    fn show(&self, id: SubthreadId) -> Result<Response> {
+        let found = match self.seed()?.stores(false)? {
+            Some(stores) => stores.subthread(id)?,
+            None => None,
+        };
+        Ok(found.map_or_else(
+            || unknown(id),
+            |thread| Response::Subthread {
+                entry: entry_of(&thread),
+            },
+        ))
+    }
+
     /// Opens a thread of the owner.
     fn open_new(&self, key: &str, title: Option<&str>) -> Result<Response> {
         let stores = self
@@ -1128,12 +1144,7 @@ impl Threads {
             return Ok(unknown(id));
         };
         stores.name_subthread(id, &title, false)?;
-        Ok(stores.subthread(id)?.map_or_else(
-            || unknown(id),
-            |thread| Response::Subthread {
-                entry: entry_of(&thread),
-            },
-        ))
+        self.show(id)
     }
 
     /// Archives or restores the thread `id`.

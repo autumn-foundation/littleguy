@@ -40,6 +40,9 @@
 //! With `--ticks`, the run profiles one heartbeat alone, on the tick log of
 //! that many days (`sql/ticks.rs`).
 //!
+//! With `--threads`, the run profiles one minute of an open side thread
+//! page over HTTP, beside that many side threads (`sql/threads.rs`).
+//!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
 //! per statement: runs, VM steps, full-scan steps, sorts and rows of an
@@ -62,6 +65,7 @@ use smop::prelude::*;
 use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
 mod scripts;
+mod threads;
 mod ticks;
 mod times;
 mod workspace;
@@ -98,6 +102,10 @@ pub struct SqlArgs {
     /// no history. It waits up to two minutes for the tick.
     #[arg(long, conflicts_with = "turns")]
     pub ticks: Option<u32>,
+    /// Profile one minute of an open side thread page, beside this many
+    /// side threads and no history.
+    #[arg(long, conflicts_with_all = ["turns", "skills", "scripts", "workspace", "ticks"])]
+    pub threads: Option<u32>,
 }
 
 /// The lengths of the conversations, in turns, in a fixed cycle. Most
@@ -780,6 +788,9 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     }
     if let Some(days) = args.ticks {
         return ticks::run(root, &lg_bin, &home, &log, days, args);
+    }
+    if let Some(threads) = args.threads {
+        return threads::run(root, &lg_bin, &home, &log, threads, args);
     }
     seed_plans(root, &home, args.turns)?;
     seed_news(root, &home, args.turns)?;

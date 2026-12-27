@@ -2533,6 +2533,7 @@ impl Daemon {
                 Ok(self.merge_request(request).await)
             }
             request @ (Request::Subthreads
+            | Request::SubthreadShow { .. }
             | Request::SubthreadOpen { .. }
             | Request::SubthreadRename { .. }
             | Request::SubthreadArchive { .. }

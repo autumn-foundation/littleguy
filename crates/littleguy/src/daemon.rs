@@ -1791,10 +1791,17 @@ impl Daemon {
         #[cfg(not(feature = "tick-model"))]
         let batching = crate::batch::Batching::new(extras.batch);
         let services = chat_services(discord, extras.slack);
-        let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
         #[cfg(feature = "subthreads")]
         let seat = extras.seat;
+        // A side thread asks through the chat clients of the main chat.
+        #[cfg(feature = "thread-notices")]
+        let chats = seat
+            .as_ref()
+            .map(|seat| Arc::clone(&seat.chats))
+            .unwrap_or_default();
+        #[cfg(not(feature = "thread-notices"))]
+        let chats = Arc::new(Chats::default());
         let mut kit = reload::Kit {
             #[cfg(all(feature = "catalog", feature = "aletheia"))]
             tool_mirror: crate::mirror::ToolMirror::default(),
@@ -5255,15 +5262,7 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
         }
         Job::Press { press, reply } => {
             // The answer goes first: the chat waits three seconds for it.
-            let (answer, decided) = match chat_sender(press.service, &press.user_id) {
-                Ok(user) => daemon.press(&user, &press.custom_id),
-                Err(_) => (
-                    gate::PressAnswer::Private(String::from(
-                        "Only the approver can decide this request.",
-                    )),
-                    None,
-                ),
-            };
+            let (answer, decided) = daemon.take_press(&press);
             let _ = reply.send(answer);
             if let Some(record) = decided {
                 daemon
@@ -5288,6 +5287,40 @@ async fn run_job(daemon: &mut Daemon, job: Job) {
             };
             let _ = reply.send(answer);
         }
+    }
+}
+
+impl Daemon {
+    /// The [`queue`] of the loop of this daemon.
+    #[cfg_attr(
+        not(any(feature = "batch", feature = "thread-notices")),
+        expect(
+            clippy::unused_self,
+            reason = "only the batch pace and the side threads come from the daemon"
+        )
+    )]
+    fn queue(
+        &self,
+        rx: mpsc::Receiver<Sent>,
+    ) -> (tokio::task::JoinHandle<()>, mpsc::Receiver<Queued>) {
+        queue(
+            rx,
+            #[cfg(feature = "thread-notices")]
+            self.reads(),
+            #[cfg(feature = "batch")]
+            Arc::clone(&self.kit.batching.pace),
+        )
+    }
+
+    /// The answer to `press`, and the record to drive on after it.
+    fn take_press(
+        &mut self,
+        press: &Press,
+    ) -> (gate::PressAnswer, Option<littleguy_stores::ApprovalRecord>) {
+        let Ok(user) = chat_sender(press.service, &press.user_id) else {
+            return (gate::not_the_approver(), None);
+        };
+        self.press(&user, &press.custom_id)
     }
 }
 
@@ -5427,13 +5460,22 @@ const fn job_of_person(job: &Job) -> bool {
 /// The queue between the senders of jobs and the loop. It raises `pace` as
 /// soon as the job of a person comes, while the loop may still run a tick.
 /// It ends when every sender is gone, or the loop stops.
+///
+/// A press on the request of a side thread goes to that thread, so a long
+/// turn of the main chat never holds it up (ADR
+/// `a-side-thread-asks-in-the-chat`).
 fn queue(
     mut from: mpsc::Receiver<Sent>,
+    #[cfg(feature = "thread-notices")] reads: Arc<Reads>,
     #[cfg(feature = "batch")] pace: Arc<littleguy_models::Pace>,
 ) -> (tokio::task::JoinHandle<()>, mpsc::Receiver<Queued>) {
     let (tx, rx) = mpsc::channel::<Queued>(64);
     let task = tokio::spawn(async move {
         while let Some(sent) = from.recv().await {
+            #[cfg(feature = "thread-notices")]
+            let Some(sent) = subthreads::press_beside(&reads, sent) else {
+                continue;
+            };
             #[cfg(feature = "batch")]
             let held = job_of_person(&sent.job).then(|| pace.hold());
             #[cfg(not(feature = "batch"))]
@@ -5500,16 +5542,14 @@ async fn serve(
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
     let Jobs { tx, rx } = jobs;
-    // Each job passes a queue that marks the jobs of a person, so a tick
-    // that waits for a batch goes live (ADR `unhurried-turns-go-by-batch`).
-    #[cfg(feature = "batch")]
-    let (queue, mut rx) = queue(rx, Arc::clone(&daemon.kit.batching.pace));
-    #[cfg(not(feature = "batch"))]
-    let (queue, mut rx) = queue(rx);
     daemon.publish();
     // The side threads answer from the first connection on.
     #[cfg(feature = "subthreads")]
     let threads = daemon.start_threads();
+    // Each job passes a queue that marks the jobs of a person, so a tick
+    // that waits for a batch goes live (ADR `unhurried-turns-go-by-batch`).
+    // It starts after the side threads, so it finds the asker of each press.
+    let (queue, mut rx) = daemon.queue(rx);
     let mut tasks = vec![
         queue,
         tokio::spawn(accept_loop(
@@ -5519,6 +5559,8 @@ async fn serve(
             daemon.reads(),
         )),
     ];
+    #[cfg(feature = "subthreads")]
+    tasks.push(tokio::spawn(Arc::clone(&threads).wake_forever()));
     start_chats(&daemon, links, &tx, &mut tasks);
     start_upkeep(&mut daemon, &mut tasks);
     #[cfg(any(feature = "skills", feature = "prompt-optimizer", feature = "mutants"))]
@@ -5588,8 +5630,6 @@ async fn serve(
                 if let Err(error) = crate::sprite_task::while_busy(Box::pin(daemon.tick())).await {
                     tracing::warn!(error = %format!("{error:#}"), "a tick failed");
                 }
-                #[cfg(feature = "subthreads")]
-                threads.wake_due(jiff::Timestamp::now().as_millisecond());
             }
             () = &mut stop => break,
         }

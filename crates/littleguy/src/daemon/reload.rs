@@ -1290,7 +1290,10 @@ impl Kit {
             .is_some()
             .then(|| self.guard(config, flow, runtime, always));
         let approver = config.approvals.approver.clone();
-        warn_unreachable(config, &self.services);
+        // The main chat warns once for the threads too.
+        if !self.is_seated() {
+            warn_unreachable(config, &self.services);
+        }
         refuse_left_out(config)?;
         #[cfg(any(feature = "heartbeat", feature = "reflection"))]
         let precheck = self.precheck(config, stores.as_ref());

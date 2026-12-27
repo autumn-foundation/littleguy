@@ -47,12 +47,40 @@ pub(super) fn start(
         events_tx,
     )));
     let chats = Arc::clone(&daemon.chats);
+    let (others_tx, others) = mpsc::unbounded_channel();
+    tasks.push(tokio::spawn(press_loop(
+        link.rest.clone(),
+        events,
+        others_tx,
+        jobs.clone(),
+    )));
     tasks.push(tokio::spawn(discord_loop(
         link.rest,
         chats,
-        events,
+        others,
         jobs.clone(),
     )));
+}
+
+/// Answers each button press in a task of its own, and gives each other
+/// event to `others`. Discord waits three seconds for the answer to a press,
+/// and a message can hold the next loop for a whole turn.
+async fn press_loop(
+    rest: DiscordRest,
+    mut events: mpsc::UnboundedReceiver<GatewayEvent>,
+    others: mpsc::UnboundedSender<GatewayEvent>,
+    jobs: mpsc::Sender<Sent>,
+) {
+    while let Some(event) = events.recv().await {
+        if let GatewayEvent::Press(press) = event {
+            let (rest, jobs) = (rest.clone(), jobs.clone());
+            crate::sprite_task::spawn(async move {
+                answer_discord_press(&rest, &jobs, press).await;
+            });
+        } else if others.send(event).is_err() {
+            return;
+        }
+    }
 }
 
 /// Turns gateway events into jobs, and sends each reply.
@@ -68,6 +96,7 @@ async fn discord_loop(
         let _busy = littleguy_core::sprite_hold::busy_soon();
         match event {
             GatewayEvent::Message(message) => deliver(&chats, &jobs, service, message).await,
+            // `press_loop` keeps each press.
             GatewayEvent::Press(press) => answer_discord_press(&rest, &jobs, press).await,
             GatewayEvent::Ready => {
                 let Some(cursors) = cursors(&jobs, service).await else {

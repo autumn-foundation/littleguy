@@ -2759,6 +2759,9 @@ pub struct SkillEvalsConfig {
     /// The cases from real messages of the owner that one run adds (ADR
     /// `skill-cases-come-from-real-work`). With 0, littleguy finds none.
     pub session_cases: u32,
+    /// Whether the owner wrote a `session_cases` above 0. A build without
+    /// the search refuses such a config at start.
+    pub session_cases_set: bool,
 }
 
 impl Default for SkillEvalsConfig {
@@ -2771,6 +2774,7 @@ impl Default for SkillEvalsConfig {
             max_steps: 20,
             daily_trials: 100,
             session_cases: 3,
+            session_cases_set: false,
         }
     }
 }
@@ -3011,6 +3015,7 @@ fn skill_evals(raw: &RawSkillEvals) -> Result<SkillEvalsConfig, ConfigError> {
             10,
             u64::from(base.session_cases),
         )?),
+        session_cases_set: raw.session_cases.is_some_and(|most| most > 0),
     })
 }
 
@@ -5273,6 +5278,7 @@ mod tests {
                 max_steps: 5,
                 daily_trials: 40,
                 session_cases: 0,
+                session_cases_set: false,
             }
         );
     }

@@ -482,6 +482,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         ),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
+        (
+            config.skills.evals.session_cases_set,
+            "[skills.evals] session_cases",
+            "session-cases",
+        ),
         (config.council.is_some(), "[council]", "council"),
         (
             config.compaction.is_some_and(|section| section.enabled),
@@ -858,6 +863,23 @@ mod tests {
                 assert!(error.contains(&format!("`{feature}`")), "{error}");
                 assert!(error.contains(" --features "), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn a_written_number_of_session_cases_needs_its_feature() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n{text}")).unwrap();
+        // The default and 0 fit every build. A written number is a wish of
+        // the owner.
+        check(&parse("")).unwrap();
+        check(&parse("[skills.evals]\nsession_cases = 0")).unwrap();
+        let checked = check(&parse("[skills.evals]\nsession_cases = 10"));
+        if has("session-cases") {
+            checked.unwrap();
+        } else {
+            let error = checked.unwrap_err().to_string();
+            assert!(error.contains("[skills.evals] session_cases"), "{error}");
+            assert!(error.contains("`session-cases`"), "{error}");
         }
     }
 

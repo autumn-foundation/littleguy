@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 78] = [
+pub const ALL: [Feature; 79] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -99,6 +99,10 @@ pub const ALL: [Feature; 78] = [
     Feature {
         name: "brief-wait",
         on: cfg!(feature = "brief-wait"),
+    },
+    Feature {
+        name: "session-cases",
+        on: cfg!(feature = "session-cases"),
     },
     Feature {
         name: "shelf",
@@ -616,6 +620,11 @@ fn log_switched_off(config: &Config) {
     if !has("memory-cleanup") && config.memory.enabled && config.memory.cleanup {
         tracing::info!(
             "the clean-up of a full memory block is off: this lg is built without the `memory-cleanup` feature"
+        );
+    }
+    if has("skills") && !has("session-cases") && config.skills.evals.session_cases > 0 {
+        tracing::info!(
+            "the test cases from past messages are off: this lg is built without the `session-cases` feature"
         );
     }
     if !has("self-debug") && config.tools.runs {

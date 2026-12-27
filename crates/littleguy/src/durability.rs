@@ -36,6 +36,7 @@
 //! `<root>/memory`, and ships as generations under `<tenant key>/memory`
 //! (ADR `aletheiadb-memory-is-durable`).
 
+mod freshness;
 #[cfg(feature = "aletheia")]
 mod memory;
 mod ownership;
@@ -105,6 +106,14 @@ const LAG_ALERT: Duration = Duration::from_secs(300);
 /// The engine name of the runtime under its tenant key, as the plugin of
 /// autumn-harvest names it.
 const RUNTIME_ENGINE: &str = "harvest";
+
+/// The names of the replicas in the metrics.
+const RUNTIME: &str = "runtime";
+const TENANT: &str = "tenant";
+#[cfg(all(feature = "aletheia", feature = "otel"))]
+const MEMORY: &str = "memory";
+#[cfg(feature = "subthreads")]
+const THREAD: &str = "thread";
 
 /// How often the fence watch reads the epoch of the tenant.
 const FENCE_POLL: Duration = Duration::from_secs(5);
@@ -447,6 +456,8 @@ impl Durability {
         let shipper = replication
             .spawn_loop()
             .context("starting the replication")?;
+        #[cfg(feature = "otel")]
+        freshness::watch(TENANT, &replication);
         let mut opened = Self {
             databases: fleet,
             replication,
@@ -527,7 +538,7 @@ impl Durability {
             &self.fence,
             &tenant.owner,
             self.workspace_place(&tenant.key),
-            &format!("lg-runtime-{}", tenant.owner),
+            RUNTIME,
         )?;
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(shipper);
         Ok(())
@@ -900,6 +911,7 @@ async fn watch_epoch(
                     None => {
                         tracing::warn!(tenant = %key, "the local lease of the tenant ran out; the host renews it now");
                         lapse = Some(LapseHold::start(Instant::now()));
+                        crate::telemetry::metrics::replica_event(TENANT, "lapsed", 1);
                     }
                     Some(renewing) => {
                         if renewing.poll(Instant::now()) {
@@ -938,6 +950,7 @@ async fn reopen_closed(fleet: &DatabaseFleet, key: &FleetDbKey, open: &Mutex<Ope
         Ok(database) => {
             *open.lock().unwrap_or_else(PoisonError::into_inner) = OpenTenant::of(database);
             tracing::info!(tenant = %key, "the tenant database is open again and ships");
+            crate::telemetry::metrics::replica_event(TENANT, "reopened", 1);
             true
         }
         Err(error) => {
@@ -1003,9 +1016,9 @@ fn note_ship(owner: &OwnerName, report: &TickReport, took: Duration) {
     }
 }
 
-/// Starts the thread `name`, which ships the runtime file of `settings`
-/// and the files of `workspace` for `owner` under `epoch` until its stop is
-/// set.
+/// Starts a thread that ships the runtime file of `settings` and the files
+/// of `workspace` for `owner` under `epoch` until its stop is set. Its
+/// metrics carry the name `replica`.
 fn start_shipper(
     settings: ReplicationSettings,
     destination: &Arc<dyn ReplicaDestination>,
@@ -1013,7 +1026,7 @@ fn start_shipper(
     fence: &Fence,
     owner: &OwnerName,
     workspace: workspace::Place,
-    name: &str,
+    replica: &'static str,
 ) -> Result<RuntimeShipper> {
     let interval = settings.sync_interval;
     let status = Arc::new(ReplicationStatus::new(destination.describe()));
@@ -1025,9 +1038,11 @@ fn start_shipper(
         let owner = owner.clone();
         let workspace = workspace::Shipper::new(workspace);
         std::thread::Builder::new()
-            .name(name.to_owned())
+            .name(format!("lg-{replica}-{owner}"))
             .spawn(move || {
-                ship_runtime_loop(replicator, workspace, &stop, interval, &fence, &owner);
+                ship_runtime_loop(
+                    replicator, workspace, &stop, interval, &fence, &owner, replica,
+                );
             })
             .context("starting the runtime shipper")?
     };
@@ -1051,11 +1066,12 @@ fn ship_runtime_loop(
     interval: Duration,
     fence: &Fence,
     owner: &OwnerName,
+    replica: &'static str,
 ) {
     while !stop.load(Ordering::Acquire) {
         // A pause in the middle of a ship cuts its upload (issue #289).
         let shipping = littleguy_core::sprite_hold::busy_soon();
-        ship_pass(&mut replicator, &mut workspace, owner);
+        ship_pass(&mut replicator, &mut workspace, owner, replica);
         drop(shipping);
         if let Some(newest) = replicator.fenced_by() {
             fence.raise(format!(
@@ -1073,7 +1089,7 @@ fn ship_runtime_loop(
     let deadline = std::time::Instant::now() + FINAL_FLUSH;
     let _shipping = littleguy_core::sprite_hold::busy_soon();
     loop {
-        if ship_pass(&mut replicator, &mut workspace, owner) {
+        if ship_pass(&mut replicator, &mut workspace, owner, replica) {
             return;
         }
         if replicator.fenced_by().is_some() || std::time::Instant::now() >= deadline {
@@ -1089,6 +1105,7 @@ fn ship_pass(
     replicator: &mut Replicator,
     workspace: &mut workspace::Shipper,
     owner: &OwnerName,
+    replica: &'static str,
 ) -> bool {
     let before = upload_workspace(workspace, owner);
     let started = Instant::now();
@@ -1096,10 +1113,12 @@ fn ship_pass(
         Ok(report) => report,
         Err(error) => {
             tracing::warn!(%owner, %error, "the runtime did not ship");
+            freshness::failed(replica);
             return false;
         }
     };
     note_ship(owner, &report, started.elapsed());
+    freshness::shipped(replica, &report);
     if replicator.fenced_by().is_some() {
         return false;
     }

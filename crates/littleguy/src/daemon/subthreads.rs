@@ -232,7 +232,7 @@ impl Seed {
 /// What the loop of a thread does next.
 enum Next {
     /// Runs a job.
-    Job(Sent),
+    Job(Box<Sent>),
     /// Drives the run: its deadline passed, or the main chat has work.
     Drive,
     /// Closes the daemon.
@@ -710,21 +710,24 @@ impl Threads {
                 // A message of the main chat can come while the last handle
                 // goes, so the loop looks for one before it ends.
                 () = nudge.notified() => Next::Drive,
-                sent = jobs.recv() => sent.map_or(Next::End, Next::Job),
+                sent = jobs.recv() => sent.map_or(Next::End, |sent| Next::Job(Box::new(sent))),
                 () = passed(deadline) => Next::Drive,
             };
-            let Sent { job, from } = match next {
-                Next::Job(sent) => sent,
+            let Sent { job, from, at } = match next {
+                Next::Job(sent) => *sent,
                 Next::Drive => {
                     self.settle(&mut daemon, &stores, id).await;
                     continue;
                 }
                 Next::End => break,
             };
-            let span = crate::telemetry::job_span(&from, job.kind());
+            let kind = job.kind();
+            let span = crate::telemetry::job_span(&from, kind);
+            let started = std::time::Instant::now();
             self.follow_config(&mut daemon, id);
             let turn = Box::pin(self.job(&mut daemon, &stores, id, job));
-            tracing::Instrument::instrument(turn, span).await;
+            tracing::Instrument::instrument(turn, span.clone()).await;
+            crate::telemetry::end_job(&span, kind, at, started);
         }
         self.keep_wake(&daemon, id);
         if let Some(profile) = daemon.read_profile() {

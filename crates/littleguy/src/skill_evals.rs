@@ -666,7 +666,7 @@ pub async fn pass(
             without_mean: None,
             note: Some(note),
         };
-        stores.finish_eval_run(run.id, ending, now())?;
+        finish(stores, &run, ending, now())?;
         Ok(Pass::Ended)
     };
     let mut cases: Vec<EvalCase> = serde_json::from_str(&run.evals).unwrap_or_default();
@@ -728,6 +728,7 @@ pub async fn pass(
                 if !stores.record_skill_trial(run.id, &trial, &result.usage)? {
                     return Ok(Pass::Superseded);
                 }
+                count_trial(&run.name, &trial);
                 done.push(trial);
             }
         }
@@ -748,10 +749,34 @@ pub async fn pass(
         without_mean: ended.without_mean,
         note: ended.note.as_deref(),
     };
-    if stores.finish_eval_run(run.id, ending, now())? {
-        tracing::info!(run = run.id, skill = %run.name, verdict = ended.verdict.label(), "an eval run ended");
-    }
+    finish(stores, &run, ending, now())?;
     Ok(Pass::Ended)
+}
+
+/// Counts one `trial` of the skill `name`, with its score and its time.
+fn count_trial(name: &str, trial: &Trial) {
+    crate::telemetry::metrics::skill_trial(
+        name,
+        crate::telemetry::Trial {
+            arm: trial.arm.label(),
+            score: trial.score,
+            ok: trial.status == 0,
+            ms: trial.ms,
+            load: trial.skill_load.map_or("unknown", LoadObservation::label),
+        },
+    );
+}
+
+/// Ends `run` as `ending` says, and counts its verdict. A run that a newer
+/// one replaced has ended already, and counts nothing.
+fn finish(stores: &SqliteStores, run: &EvalRun, ending: Ending<'_>, now_ms: i64) -> Result<()> {
+    let verdict = ending.state;
+    let ended = stores.finish_eval_run(run.id, ending, now_ms)?;
+    if ended {
+        tracing::info!(run = run.id, skill = %run.name, verdict, "an eval run ended");
+        crate::telemetry::metrics::skill_verdict(&run.name, "eval", verdict);
+    }
+    Ok(())
 }
 
 /// Ends the first run of a draft that an improve run proved, with no trial
@@ -792,7 +817,7 @@ fn end_proved(
         without_mean: proof.without_mean,
         note: Some(&note),
     };
-    stores.finish_eval_run(run.id, ending, now())?;
+    finish(stores, run, ending, now())?;
     Ok(true)
 }
 
@@ -1040,7 +1065,7 @@ async fn vet_draft(
         without_mean: None,
         note: Some(&note),
     };
-    stores.finish_eval_run(run.id, ending, now())?;
+    finish(stores, run, ending, now())?;
     Ok(Some(Pass::Ended))
 }
 

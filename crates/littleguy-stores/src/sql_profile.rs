@@ -722,6 +722,7 @@ impl Profiler {
                 target: "littleguy::sql",
                 db = db.as_str(),
                 ms = ran.as_millis(),
+                elapsed_ms = took.as_millis(),
                 paused_ms = paused.as_millis(),
                 disk_ms = stall.io.as_millis(),
                 cpu_ms = stall.cpu.as_millis(),
@@ -827,6 +828,7 @@ impl Profiler {
                     target: "littleguy::sql",
                     db = db.as_str(),
                     ms = ran.as_millis(),
+                    elapsed_ms = took.as_millis(),
                     paused_ms = paused.as_millis(),
                     disk_ms = stall.io.as_millis(),
                     cpu_ms = stall.cpu.as_millis(),
@@ -916,6 +918,17 @@ impl Profiler {
                 stat.flags = flags;
             }
         }
+    }
+
+    /// The totals of the connection of each database, without the
+    /// statements. The metrics read it at each export, so it copies little.
+    #[must_use]
+    pub fn dbs(&self) -> Vec<(DbName, DbStat)> {
+        let book = self.book();
+        DbName::ALL
+            .into_iter()
+            .filter_map(|db| book.dbs.get(&db).map(|stat| (db, stat.clone())))
+            .collect()
     }
 
     /// A copy of the totals.

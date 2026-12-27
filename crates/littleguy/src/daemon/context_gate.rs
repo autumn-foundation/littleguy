@@ -90,6 +90,18 @@ impl Daemon {
             .collect();
         let loaded = gate::loaded(gate::op_messages(&state.transcript, asked), &catalog);
         let rows = gate::loads(routed, &loaded, (self.clock)().as_millisecond(), message);
+        for row in rows
+            .iter()
+            .filter(|row| row.kind == littleguy_core::gate::Kind::Skill.word())
+        {
+            crate::telemetry::metrics::skill_op(
+                &row.name,
+                crate::telemetry::Load {
+                    routed: row.routed,
+                    loaded: row.loaded,
+                },
+            );
+        }
         if let Err(error) = stores.record_loads(&rows) {
             tracing::warn!(%error, "the load log cannot write");
         }

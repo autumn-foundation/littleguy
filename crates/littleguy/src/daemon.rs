@@ -4772,6 +4772,8 @@ impl Job {
 struct Sent {
     job: Job,
     from: tracing::Span,
+    /// When the job came, for its wait (ADR `the-four-golden-signals`).
+    at: std::time::Instant,
 }
 
 impl From<Job> for Sent {
@@ -4779,8 +4781,15 @@ impl From<Job> for Sent {
         Self {
             job,
             from: tracing::Span::current(),
+            at: std::time::Instant::now(),
         }
     }
+}
+
+/// Logs and counts a tick of the loop that failed.
+fn tick_failed(error: &anyhow::Error) {
+    tracing::warn!(error = %format!("{error:#}"), "a tick failed");
+    crate::telemetry::metrics::loop_error("clock");
 }
 
 /// The earlier of two times. A missing time does not count.
@@ -5598,7 +5607,7 @@ async fn serve(
             queued = rx.recv() => {
                 let Some(queued) = queued else { break };
                 // A held pace stays raised while the job of a person runs.
-                let Queued { sent: Sent { job, from }, .. } = queued;
+                let Queued { sent: Sent { job, from, at }, .. } = queued;
                 // The job runs in a child of the span that sent it, so a
                 // hook and its runs are one trace (ADR `opentelemetry`).
                 let kind = job.kind();
@@ -5616,23 +5625,23 @@ async fn serve(
                             &weak,
                             uid,
                         )))
-                        .instrument(span)
+                        .instrument(span.clone())
                         .await;
                         let _ = reply.send(answer);
                     }
                     job => {
                         crate::sprite_task::while_busy(Box::pin(run_job(&mut daemon, job)))
-                            .instrument(span)
+                            .instrument(span.clone())
                             .await;
                     }
                 }
-                crate::telemetry::metrics::job(kind, started);
+                crate::telemetry::end_job(&span, kind, at, started);
             }
             _ = ticker.tick() => {
                 // A tick with nothing due ends at once and holds nothing.
                 // A tick that runs an op holds the Sprite until it ends.
                 if let Err(error) = crate::sprite_task::while_busy(Box::pin(daemon.tick())).await {
-                    tracing::warn!(error = %format!("{error:#}"), "a tick failed");
+                    tick_failed(&error);
                 }
                 #[cfg(feature = "subthreads")]
                 threads.wake_due(jiff::Timestamp::now().as_millisecond());

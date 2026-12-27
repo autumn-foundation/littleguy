@@ -102,7 +102,7 @@ impl Files for ThreadFiles {
             &self.fence,
             &self.owner,
             self.workspace(folder, file),
-            "lg-thread-ship",
+            super::THREAD,
         )?;
         Ok(Box::new(Shipping(Some(shipper))))
     }

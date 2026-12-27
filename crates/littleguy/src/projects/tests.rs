@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
 use super::{MAX_LISTED_FILES, cut};
 use super::{
-    MAX_NAME_CHARS, MAX_WHY_CHARS, Projects, agent_of_token, default_branch, github_why, is_topic,
-    shown_name, tools,
+    MAX_NAME_CHARS, MAX_WHY_CHARS, Projects, agent_of_token, default_branch, is_topic,
+    refusal_text, shown_name, tools,
 };
 use crate::patches::scannable;
 
@@ -418,7 +418,10 @@ async fn a_refused_pr_says_the_reason_of_github() {
             "errors": [{
                 "resource": "PullRequest",
                 "code": "custom",
-                "message": format!("A pull request already exists for acme:lg/mark/again. {SECRET}"),
+                "message": format!(
+                    "A pull request already exists for acme:lg/mark/again. {}{SECRET}",
+                    "x".repeat(MAX_WHY_CHARS - 80)
+                ),
             }],
         }))
         .unwrap(),
@@ -431,32 +434,25 @@ async fn a_refused_pr_says_the_reason_of_github() {
         .await;
     assert!(why.contains("status 422: Validation Failed"), "{why}");
     assert!(why.contains("A pull request already exists"), "{why}");
-    assert!(!why.contains(SECRET), "{why}");
+    // The key straddles the cut, and no part of it is left.
+    assert!(why.contains("xxx") && !why.contains("sk-"), "{why}");
 }
 
 #[test]
 fn a_refusal_of_github_names_each_error() {
-    let why = |body: &Value| github_why(422, &serde_json::to_vec(body).unwrap());
+    let why = |body: &Value| refusal_text(&serde_json::to_vec(body).unwrap());
     // An error with no message names its field and its code.
     assert_eq!(
         why(&json!({
             "message": "Validation Failed",
             "errors": [{"resource": "PullRequest", "field": "head", "code": "invalid"}, "plain"],
         })),
-        "status 422: Validation Failed: PullRequest head invalid; plain"
+        "Validation Failed: PullRequest head invalid; plain"
     );
-    assert_eq!(
-        why(&json!({"message": "Not Found"})),
-        "status 422: Not Found"
-    );
+    assert_eq!(why(&json!({"message": "Not Found"})), "Not Found");
     // An empty entry adds nothing, and a body with no JSON shows as it is.
-    assert_eq!(
-        why(&json!({"message": "No", "errors": [{}]})),
-        "status 422: No"
-    );
-    assert_eq!(github_why(502, b"bad gateway"), "status 502: bad gateway");
-    let long = github_why(422, "x".repeat(5_000).as_bytes());
-    assert_eq!(long.len(), "status 422: ".len() + MAX_WHY_CHARS);
+    assert_eq!(why(&json!({"message": "No", "errors": [{}]})), "No");
+    assert_eq!(refusal_text(b"bad gateway"), "bad gateway");
 }
 
 /// Renames the branch `main` of the remote to `name`. The HEAD of the

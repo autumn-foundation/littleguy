@@ -1604,10 +1604,19 @@ const MAX_WHY_CHARS: usize = 600;
 
 /// Why GitHub refused a call: the status, the message and each entry of
 /// `errors`. A 422 says only `Validation Failed` in its message. The
-/// reason, such as a pull request that exists already, is in `errors`.
-fn github_why(status: u16, body: &[u8]) -> String {
+/// reason, such as a pull request that exists already, is in `errors`. It
+/// takes the house keys out before the cut, because a key that straddles
+/// the cut would leave a part.
+fn github_why(projects: &Projects, status: u16, body: &[u8]) -> String {
+    let why = cut(&redact(projects, &refusal_text(body)), MAX_WHY_CHARS);
+    format!("status {status}: {why}")
+}
+
+/// The message and the errors in the `body` of a refusal of GitHub. A body
+/// with no message shows as it is.
+fn refusal_text(body: &[u8]) -> String {
     let doc: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let mut why = doc["message"]
+    let message = doc["message"]
         .as_str()
         .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
     let details: Vec<String> = doc["errors"]
@@ -1616,11 +1625,11 @@ fn github_why(status: u16, body: &[u8]) -> String {
         .flatten()
         .filter_map(error_detail)
         .collect();
-    if !details.is_empty() {
-        why = format!("{why}: {}", details.join("; "));
+    if details.is_empty() {
+        message
+    } else {
+        format!("{message}: {}", details.join("; "))
     }
-    let why: String = why.chars().take(MAX_WHY_CHARS).collect();
-    format!("status {status}: {why}")
 }
 
 /// One entry of `errors`: its message, or its field and code. GitHub also
@@ -1674,12 +1683,9 @@ async fn post_pr(
         .await?;
     let doc: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !(200..300).contains(&answer.status) {
-        return Err(refuse(redact(
-            projects,
-            &format!(
-                "the draft PR was not opened ({})",
-                github_why(answer.status, &answer.body)
-            ),
+        return Err(refuse(format!(
+            "the draft PR was not opened ({})",
+            github_why(projects, answer.status, &answer.body)
         )));
     }
     Ok(json!({
@@ -1928,7 +1934,7 @@ async fn check_runs(
         if !(200..300).contains(&status) {
             return Err(refuse(format!(
                 "the checks of {branch} were not read ({})",
-                github_why(status, &body)
+                github_why(projects, status, &body)
             )));
         }
         let listed = doc["check_runs"].as_array().cloned().unwrap_or_default();

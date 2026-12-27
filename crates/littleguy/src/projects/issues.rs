@@ -216,7 +216,7 @@ async fn get_json(
     if !(200..300).contains(&status) {
         return Err(refuse(format!(
             "GitHub did not answer the read ({})",
-            github_why(status, &body)
+            github_why(projects, status, &body)
         )));
     }
     serde_json::from_slice(&body).map_err(|e| refuse(format!("GitHub sent no JSON: {e}")))
@@ -253,7 +253,7 @@ async fn write_json(
     if !(200..300).contains(&answer.status) {
         return Err(refuse(format!(
             "GitHub refused the write ({})",
-            github_why(answer.status, &answer.body)
+            github_why(projects, answer.status, &answer.body)
         )));
     }
     Ok(serde_json::from_slice(&answer.body).unwrap_or(Value::Null))

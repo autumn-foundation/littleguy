@@ -330,6 +330,7 @@ mod tests {
         let now = at("2026-12-10T12:00:00Z");
         let run = NewRun {
             kind: OPTIMIZE,
+            skill: None,
             reason: "owner",
             trials: 5,
             margin: 100,
@@ -340,6 +341,7 @@ mod tests {
         let id = stores.queue_prompt_run(&run, 10).unwrap().unwrap();
         let trial = PromptTrial {
             case_id: String::from("a"),
+            skill_load: None,
             arm: String::from("base"),
             side: String::from("train"),
             round: 0,

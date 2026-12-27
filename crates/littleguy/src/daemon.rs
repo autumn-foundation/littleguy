@@ -2578,6 +2578,18 @@ impl Daemon {
             | Request::DropSessionCase { .. } => Ok(Response::Error {
                 message: crate::features::missing("test cases from past messages", "session-cases"),
             }),
+            #[cfg(feature = "skill-improve")]
+            request @ (Request::SkillImprovements { .. } | Request::ImproveSkill { .. }) => {
+                self.improve_request(request)
+            }
+            #[cfg(not(feature = "skill-improve"))]
+            Request::SkillImprovements { .. } => Ok(Response::Off {
+                message: crate::features::missing("a run that improves a skill", "skill-improve"),
+            }),
+            #[cfg(not(feature = "skill-improve"))]
+            Request::ImproveSkill { .. } => Ok(Response::Error {
+                message: crate::features::missing("a run that improves a skill", "skill-improve"),
+            }),
             request @ (Request::MutantRuns { .. } | Request::OpenMutantBranch { .. }) => {
                 #[cfg(feature = "mutants")]
                 let response = self.mutants_request(request).await;
@@ -6234,6 +6246,8 @@ mod scripts;
 mod session_cases;
 #[cfg(feature = "shelf")]
 mod shelf;
+#[cfg(feature = "skill-improve")]
+mod skill_improve;
 #[cfg(feature = "skills")]
 mod skills;
 #[cfg(feature = "sources")]

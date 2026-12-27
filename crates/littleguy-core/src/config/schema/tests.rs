@@ -530,6 +530,8 @@ backend = "process"
 
 [skills.evals]
 
+[skills.improve]
+
 [refine.optimize]
 
 [permissions]

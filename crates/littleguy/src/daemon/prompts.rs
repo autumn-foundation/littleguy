@@ -23,7 +23,7 @@ use crate::protocol::{
 const LISTED_RUNS: u32 = 20;
 
 /// The recent trials whose mean cost the estimate shows.
-const COSTED_TRIALS: u32 = 50;
+pub(super) const COSTED_TRIALS: u32 = 50;
 
 /// The id prefix of the read-only cases of skills.
 const SKILL_PREFIX: &str = "skill:";
@@ -373,10 +373,11 @@ fn drafted_checks(answer: &str) -> Vec<Check> {
         .collect()
 }
 
-fn entry(run: PromptRun) -> PromptRunEntry {
+pub(super) fn entry(run: PromptRun) -> PromptRunEntry {
     PromptRunEntry {
         id: run.id,
         kind: run.kind,
+        skill: run.skill,
         reason: run.reason,
         state: run.state,
         trials: run.trials,

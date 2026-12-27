@@ -44,6 +44,13 @@ changes the prompt, the answer or the price of a token.
 - **OpenAI gets `prompt_cache_key` at the URL of OpenAI only.** A server
   that copies the API, such as a local one, may refuse a field it does
   not know. So a request to any other base URL gets no field.
+- **The ChatGPT plan gets a `session-id` header and `prompt_cache_key`**
+  (added 2026-12-27). Both hold the same key. The Codex client of OpenAI
+  says that ChatGPT takes cache affinity from the `session-id` header, and
+  other clients of the plan report few hits with the body field alone. The
+  preview limits of the plan do not list `prompt_cache_key` as an
+  unsupported field. A relay must pass the header on (zerg ADR
+  `model-keys-sealed-in-san-mateo`).
 - **Live calls only.** `OpenAiModel::chat` and `chat_stream` add the
   field. The shared `OpenAiModel::body` stays as it was, because the batch
   model reuses it. A batch runs where the provider likes, and the batch
@@ -69,6 +76,9 @@ changes the prompt, the answer or the price of a token.
 - The field routes. It does not promise a hit. A request that goes to
   another machine all the same writes the cache again, as before this
   change.
+- In one night of fleet telemetry before the plan got its key, `autumn-coder`
+  read 6% of 9.0 million input tokens from the cache on the plan. An agent
+  on OpenRouter, which had its key, read 91%.
 - The reviewer brief of a new call now shares the owner's words with the
   brief before it. A provider that caches by itself reads them from the
   cache when the words are long enough to cache.

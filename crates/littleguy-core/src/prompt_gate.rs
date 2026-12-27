@@ -8,6 +8,8 @@
 //!
 //! - `Unmeasured` when a case has fewer scores than the trials asked, or
 //!   the trials asked are under [`MIN_TRIALS`](crate::skill_gate::MIN_TRIALS).
+//! - `NoGain` when a do-no-harm case is broken, whatever the other cases
+//!   say (ADR `a-kept-skill-improves`).
 //! - `Gain` when at least one case is fixed and the fixed cases are more
 //!   than twice the broken ones. A case is fixed when its candidate mean is
 //!   above its base mean by more than the margin. It is broken when it is
@@ -28,7 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::skill_gate::{MIN_TRIALS, sum_from};
+use crate::skill_gate::{FULL, MIN_TRIALS, sum_from};
 
 /// What the gate says of a prompt edit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,13 +122,22 @@ pub const fn passes_screen(c_sum: u64, c_n: u64, b_sum: u64, b_n: u64, shorter: 
     // mirror-end passes_screen
 }
 
-/// The verdict from its facts: whether every case was measured, the count
-/// of fixed and of broken cases, and whether the candidate is `shorter`.
+/// The verdict from its facts: whether every case was measured, whether a
+/// do-no-harm case is broken, the count of fixed and of broken cases, and
+/// whether the candidate is `shorter`.
 #[must_use]
-pub const fn verdict(measured: bool, fixed: u32, broken: u32, shorter: bool) -> Verdict {
+pub const fn verdict(
+    measured: bool,
+    harmed: bool,
+    fixed: u32,
+    broken: u32,
+    shorter: bool,
+) -> Verdict {
     // mirror-begin verdict
     if !measured {
         Verdict::Unmeasured
+    } else if harmed {
+        Verdict::NoGain
     } else if fixed > 0 && (fixed as u64) > 2 * (broken as u64) {
         Verdict::Gain
     } else if broken == 0 && shorter {
@@ -144,6 +155,9 @@ pub struct CaseScores {
     pub candidate: Vec<u32>,
     /// The trials under the base overlay.
     pub base: Vec<u32>,
+    /// Whether the case tests that a skill does no harm. The candidate may
+    /// never break it.
+    pub no_harm: bool,
 }
 
 /// The verdict of a candidate, with its counts and means.
@@ -155,6 +169,8 @@ pub struct Judgement {
     pub fixed: u32,
     /// The cases that the candidate broke.
     pub broken: u32,
+    /// Whether one of the broken cases is a do-no-harm case.
+    pub harmed: bool,
     /// The mean of every candidate trial, or `None` with none.
     pub candidate_mean: Option<u32>,
     /// The mean of every base trial, or `None` with none.
@@ -200,7 +216,7 @@ pub fn judge(
         && cases
             .iter()
             .all(|case| case.candidate.len() >= want && case.base.len() >= want);
-    let (mut fixed_n, mut broken_n) = (0_u32, 0_u32);
+    let (mut fixed_n, mut broken_n, mut harmed) = (0_u32, 0_u32, false);
     let (mut c_all, mut c_all_n, mut b_all, mut b_all_n) = (0_u64, 0_u64, 0_u64, 0_u64);
     for case in cases {
         let (c_sum, c_n) = (sum_from(&case.candidate, 0), count32(case.candidate.len()));
@@ -210,6 +226,7 @@ pub fn judge(
         }
         if broken(c_sum, c_n, b_sum, b_n, margin) {
             broken_n = broken_n.saturating_add(1);
+            harmed = harmed || case.no_harm;
         }
         c_all = c_all.saturating_add(c_sum);
         c_all_n = c_all_n.saturating_add(u64::from(c_n));
@@ -219,12 +236,14 @@ pub fn judge(
     Judgement {
         verdict: verdict(
             measured,
+            harmed,
             fixed_n,
             broken_n,
             shorter(candidate_chars, base_chars),
         ),
         fixed: fixed_n,
         broken: broken_n,
+        harmed,
         candidate_mean: mean(c_all, c_all_n),
         base_mean: mean(b_all, b_all_n),
     }
@@ -237,6 +256,30 @@ pub fn screen(candidate: &[u32], base: &[u32], candidate_chars: u64, base_chars:
     passes_screen(
         sum_from(candidate, 0),
         count(candidate.len()),
+        sum_from(base, 0),
+        count(base.len()),
+        shorter(candidate_chars, base_chars),
+    )
+}
+
+/// Whether a candidate can still pass the screen: with full credit in each
+/// of the `left` trials after its train scores `candidate`, it would pass
+/// against the base train scores `base`.
+///
+/// The proof `lemma_screen_keeps_a_higher_sum` says that a higher sum never
+/// loses a pass. So a `false` here never stops a candidate that could pass.
+#[must_use]
+pub fn can_pass(
+    candidate: &[u32],
+    left: usize,
+    base: &[u32],
+    candidate_chars: u64,
+    base_chars: u64,
+) -> bool {
+    let full = count(left).saturating_mul(u64::from(FULL));
+    passes_screen(
+        sum_from(candidate, 0).saturating_add(full),
+        count(candidate.len()).saturating_add(count(left)),
         sum_from(base, 0),
         count(base.len()),
         shorter(candidate_chars, base_chars),

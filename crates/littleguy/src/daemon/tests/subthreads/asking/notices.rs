@@ -21,6 +21,32 @@ fn links(fake: &FakeDiscord) -> Links {
     }
 }
 
+/// A [`MemoryModel`] that waits for a permit before it calls for code.
+#[derive(Debug)]
+struct SlowToRun {
+    inner: MemoryModel,
+    asked: Semaphore,
+    gate: Semaphore,
+}
+
+impl AgentModel for SlowToRun {
+    fn chat<'a>(
+        &'a self,
+        request: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, AgentError>> {
+        let runs = littleguy_core::op_plan::before_tail(&request.messages)
+            .last()
+            .is_some_and(|message| MemoryModel::text(message).starts_with("run "));
+        Box::pin(async move {
+            if runs {
+                self.asked.add_permits(1);
+                self.gate.acquire().await.unwrap().forget();
+            }
+            self.inner.chat(request).await
+        })
+    }
+}
+
 /// Waits until the bot listens. A press before that is lost.
 async fn online(fake: &FakeDiscord) {
     assert!(fake.wait_for(SOON, |f| !f.identifies().is_empty()).await);
@@ -246,6 +272,44 @@ async fn a_notice_goes_out_again_to_the_approver_of_now() {
         assert_eq!(asked_in(&fake, 1), id);
         assert_eq!(fake.sent()[0].channel_id, "dm44");
         drop(held);
+    })
+    .await;
+}
+
+/// The reload comes while the model works, so no step of the loop of the
+/// thread sees it before the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_in_the_middle_of_a_turn_moves_its_request() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, approver_file("42")).unwrap();
+    let config = Config::load(&file).unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let model = Arc::new(SlowToRun {
+        inner: MemoryModel::default(),
+        asked: Semaphore::new(0),
+        gate: Semaphore::new(0),
+    });
+    let daemon = open_with(dir.path(), &config, &backend, Arc::clone(&model) as _)
+        .with_config_file(file.clone(), None);
+    let chat = fake.clone();
+    serving_with(dir.path(), daemon, links(&fake), |handle| async move {
+        let fake = chat;
+        online(&fake).await;
+        let turn = tokio::spawn({
+            let handle = handle.clone();
+            async move { ask_for_code(&handle, "k-1").await }
+        });
+        model.asked.acquire().await.unwrap().forget();
+        std::fs::write(&file, approver_file("44")).unwrap();
+        let answer = ask(&handle, Request::Reload).await;
+        assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+        model.gate.add_permits(1);
+        let (_, id) = turn.await.unwrap();
+        assert!(fake.wait_for(SOON, |f| !f.sent().is_empty()).await);
+        assert_eq!(asked_in(&fake, 1), id);
+        assert_eq!(fake.sent()[0].channel_id, "dm44");
     })
     .await;
 }

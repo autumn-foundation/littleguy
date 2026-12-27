@@ -103,6 +103,8 @@ pub(super) struct SeatParts {
     pub(super) mutants: crate::mutants::Bell,
     #[cfg(feature = "thread-notices")]
     pub(super) chats: Arc<crate::chats::Chats>,
+    #[cfg(feature = "thread-notices")]
+    pub(super) approver: crate::chats::Approver,
 }
 
 /// The folders of the main daemon.
@@ -187,6 +189,8 @@ impl Seed {
             mutants: self.seat.mutants.clone(),
             #[cfg(feature = "thread-notices")]
             chats: Arc::clone(&self.seat.chats),
+            #[cfg(feature = "thread-notices")]
+            approver: self.seat.approver.clone(),
         };
         let extras = Extras {
             // A file that ships opens with its checkpoint off.
@@ -749,9 +753,6 @@ impl Threads {
             let Sent { job, from } = match next {
                 Next::Job(sent) => sent,
                 Next::Drive => {
-                    // A reload can come during the wait. A notice that goes
-                    // out again needs the approver of now.
-                    self.follow_config(&mut daemon, id);
                     self.settle(&mut daemon, &stores, id).await;
                     continue;
                 }
@@ -790,8 +791,6 @@ impl Threads {
         let Ok(seed) = self.seed() else {
             return;
         };
-        #[cfg(feature = "thread-notices")]
-        daemon.follow_approver(&seed.view.config);
         if daemon.waiting.is_some() {
             return;
         }
@@ -1544,6 +1543,8 @@ impl Daemon {
                 mutants: kit.mutants.bell(),
                 #[cfg(feature = "thread-notices")]
                 chats: Arc::clone(&self.chats),
+                #[cfg(feature = "thread-notices")]
+                approver: self.approver.clone(),
             },
             folders: Folders {
                 home: kit.home.clone(),

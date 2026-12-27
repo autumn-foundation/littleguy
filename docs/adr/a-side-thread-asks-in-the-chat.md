@@ -26,9 +26,10 @@ and the owner learns of it afterwards.
   Discord takes an answer within three seconds. So each bot takes its presses
   off the event stream before the loop that runs the messages.
 - **The approver of now decides.** A thread that waits keeps the config that
-  it asked under. The approver is the exception: the thread takes the one of
-  the main chat before each press and each notice. So a person who is no
-  longer the approver decides nothing.
+  it asked under. The approver is the exception: the main chat and its
+  threads share one value, read at each press and each notice. A reload in
+  the middle of a turn counts too. So a person who is no longer the approver
+  sees no new request and decides nothing.
 - **An old button opens nothing.** A press on a request that is decided or
   closed gets its answer from the store. The daemon of the thread stays shut.
 - **A lost notice goes out again.** A thread at rest has no loop that would

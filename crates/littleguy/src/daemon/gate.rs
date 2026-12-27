@@ -426,7 +426,7 @@ impl Daemon {
                 #[cfg(not(feature = "thread-notices"))]
                 let asker: Option<String> = None;
                 let extras = self.extras(&stores, &record);
-                let approver = self.approver.clone();
+                let approver = self.approver.now();
                 let chats = Arc::clone(&self.chats);
                 let (link, asker) = (link.as_deref(), asker.as_deref());
                 if notify(approver, &chats, &record, link, &extras, asker).await {
@@ -708,7 +708,7 @@ impl Daemon {
                 // a press.
                 Ok(Response::Reply { text, .. } | Response::NoAnswer { reason: text }) => {
                     if let Some(stores) = self.approvals.clone() {
-                        let approver = self.approver.clone();
+                        let approver = self.approver.now();
                         let chats = Arc::clone(&self.chats);
                         let now_ms = (self.clock)().as_millisecond();
                         tell_approver(approver, &stores, &chats, &record, &text, now_ms).await;
@@ -1004,7 +1004,7 @@ impl Daemon {
                 None,
             );
         };
-        if self.approver.as_ref() != Some(user) {
+        if !self.approver.is(user) {
             tracing::warn!(%user, approval = press.id(), "a stranger pressed an approval button");
             return (not_the_approver(), None);
         }

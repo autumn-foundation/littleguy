@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError};
 
 use anyhow::Result;
 use littleguy_core::subthread::Event;
-use littleguy_core::{Config, SubthreadId, answer_retry};
+use littleguy_core::{SubthreadId, answer_retry};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::subthreads::Subthread;
 use tracing::Instrument as _;
@@ -261,12 +261,6 @@ impl Threads {
 }
 
 impl Daemon {
-    /// Takes the approver of `main`, the config of the main chat now. A
-    /// thread that waits keeps the rest of the config that it asked under.
-    pub(super) fn follow_approver(&mut self, main: &Config) {
-        self.approver.clone_from(&main.approvals.approver);
-    }
-
     /// What a message to the approver calls this conversation. `None` for
     /// the main chat.
     pub(in crate::daemon) fn asker(&self) -> Option<String> {

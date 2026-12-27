@@ -1793,7 +1793,11 @@ impl Daemon {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.approvals = built.approvals;
-        self.approver = built.approver;
+        // A side thread reads the approver of the main chat, which only the
+        // main chat sets.
+        if !(cfg!(feature = "thread-notices") && self.kit.is_seated()) {
+            self.approver.set(built.approver);
+        }
         #[cfg(feature = "refine")]
         {
             self.refine = built.refine;

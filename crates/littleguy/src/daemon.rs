@@ -45,7 +45,7 @@ use tracing::Instrument as _;
 
 use crate::approvals::Requester;
 use crate::camel::Camel;
-use crate::chats::Chats;
+use crate::chats::{Approver, Chats};
 use crate::local;
 #[cfg(feature = "oauth")]
 use crate::oauth::Connections;
@@ -1606,7 +1606,7 @@ pub struct Daemon {
     /// The store of the calls that wait, when a call can wait.
     approvals: Option<Arc<SqliteStores>>,
     /// The chat user who decides, such as `slack:U1`.
-    approver: Option<SenderId>,
+    approver: Approver,
     /// The request that the assistant waits on.
     waiting: Option<i64>,
     /// Where the assistant stood before the op of the last request that
@@ -1805,8 +1805,10 @@ impl Daemon {
             .as_ref()
             .map(|seat| Arc::clone(&seat.chats))
             .unwrap_or_default();
+        #[cfg(feature = "thread-notices")]
+        let shared = seat.as_ref().map(|seat| seat.approver.clone());
         #[cfg(not(feature = "thread-notices"))]
-        let chats = Arc::new(Chats::default());
+        let (chats, shared) = (Arc::new(Chats::default()), None);
         let mut kit = reload::Kit {
             #[cfg(all(feature = "catalog", feature = "aletheia"))]
             tool_mirror: crate::mirror::ToolMirror::default(),
@@ -1989,7 +1991,7 @@ impl Daemon {
             chats,
             clock: Arc::new(Timestamp::now),
             approvals: built.approvals,
-            approver: built.approver,
+            approver: shared.unwrap_or_else(|| Approver::new(built.approver)),
             waiting,
             op_words: None,
             op_stop: None,
@@ -3527,7 +3529,7 @@ impl Daemon {
             .peekable();
         known.peek().is_none()
             || known.any(|entry| {
-                self.approver.as_ref() == Some(&entry.sender)
+                self.approver.is(&entry.sender)
                     || self
                         .routing
                         .allowed(&entry.channel)

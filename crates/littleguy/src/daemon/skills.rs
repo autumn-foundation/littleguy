@@ -243,7 +243,7 @@ impl Daemon {
     }
 
     /// Sends the eval task the settings of the config that runs now.
-    pub(super) fn send_eval_settings(&mut self) {
+    pub(super) fn send_eval_settings(&self) {
         #[cfg(feature = "prompt-optimizer")]
         if let Some(link) = &self.skill_evals {
             link.set_brain(
@@ -253,11 +253,8 @@ impl Daemon {
             );
         }
         #[cfg(feature = "session-cases")]
-        {
-            let work = self.past_work();
-            if let Some(link) = &mut self.skill_evals {
-                link.set_work(work);
-            }
+        if let Some(link) = &self.skill_evals {
+            link.set_work(self.past_work());
         }
         if let Some(link) = &self.skill_evals {
             link.update(

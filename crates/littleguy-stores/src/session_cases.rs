@@ -13,6 +13,7 @@
 //! same message never gives that skill another case.
 
 use autumn_harvest_agent::AgentError;
+use littleguy_core::MessageId;
 use littleguy_core::prompt_gate::Side;
 use littleguy_core::session_case::{Kind, MAX_KEPT, keeps_side, side};
 use littleguy_core::skill_gate::Check;
@@ -43,9 +44,9 @@ impl<'a> CaseOf<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewSessionCase {
     /// The id of the message that gave the task.
-    pub message: String,
+    pub message: MessageId,
     /// The id of the next message of the owner.
-    pub next: String,
+    pub next: MessageId,
     /// What the owner said of the reply.
     pub kind: Kind,
     /// One message to the agent.
@@ -96,8 +97,8 @@ pub enum Edited {
 const LIVE: &str = "SELECT id, message, next, kind, task, checks, quote, side, created_ms \
      FROM session_cases WHERE skill = ?1 AND draft = ?2 AND dropped = 0 ORDER BY id DESC";
 
-/// The case of `row`, or `None` for a kind or a side that this build does
-/// not know.
+/// The case of `row`, or `None` for a message id that does not read, and
+/// for a kind or a side that this build does not know.
 fn case_of(row: &Row<'_>) -> Result<Option<SessionCase>, Failure> {
     let (kind, side): (String, String) = (row.get(3)?, row.get(7)?);
     let checks: String = row.get(5)?;
@@ -105,11 +106,15 @@ fn case_of(row: &Row<'_>) -> Result<Option<SessionCase>, Failure> {
     let (Some(kind), Some(side)) = (Kind::from_label(&kind), Side::from_label(&side)) else {
         return Ok(None);
     };
+    let (message, next): (String, String) = (row.get(1)?, row.get(2)?);
+    let (Ok(message), Ok(next)) = (MessageId::new(message), MessageId::new(next)) else {
+        return Ok(None);
+    };
     Ok(Some(SessionCase {
         id: row.get(0)?,
         case: NewSessionCase {
-            message: row.get(1)?,
-            next: row.get(2)?,
+            message,
+            next,
             kind,
             task: row.get(4)?,
             checks,
@@ -237,7 +242,8 @@ impl SqliteStores {
     ) -> Result<Option<Side>, AgentError> {
         self.write(|tx| {
             sweep(tx)?;
-            let Some(side) = side(&case.message, &case.checks, &sides(&live(tx, of)?)) else {
+            let Some(side) = side(case.message.as_str(), &case.checks, &sides(&live(tx, of)?))
+            else {
                 return Ok(None);
             };
             let (skill, draft) = of.columns();
@@ -250,8 +256,8 @@ impl SqliteStores {
                 params![
                     skill,
                     draft,
-                    case.message,
-                    case.next,
+                    case.message.as_str(),
+                    case.next.as_str(),
                     case.kind.label(),
                     case.task,
                     checks,
@@ -279,14 +285,18 @@ impl SqliteStores {
     /// # Errors
     ///
     /// Returns an error when the store fails.
-    pub fn session_case_messages(&self, of: CaseOf<'_>) -> Result<Vec<String>, AgentError> {
+    pub fn session_case_messages(&self, of: CaseOf<'_>) -> Result<Vec<MessageId>, AgentError> {
         let (skill, draft) = of.columns();
         self.read(|conn| {
             let mut statement = conn.prepare(
                 "SELECT message FROM session_cases WHERE skill = ?1 AND draft = ?2 ORDER BY id",
             )?;
             let rows = statement.query_map(params![skill, draft], |row| row.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let ids = rows.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids
+                .into_iter()
+                .filter_map(|id| MessageId::new(id).ok())
+                .collect())
         })
     }
 

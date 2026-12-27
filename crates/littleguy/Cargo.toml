@@ -185,8 +185,9 @@ skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
 # only when its checks agree with what the owner said of the reply (ADR
 # `skill-cases-come-from-real-work`). `trajectory` reads the past ops,
 # `history-find` finds the messages, and `sealed-keys` lists the secrets
-# that no case may hold.
-session-cases = ["skills", "trajectory", "history-find", "sealed-keys", "littleguy-stores/session-cases"]
+# that no case may hold. `gate` records which message loaded which skill,
+# also with no gate in the config.
+session-cases = ["skills", "gate", "trajectory", "history-find", "sealed-keys", "littleguy-stores/session-cases"]
 # Side threads: more conversations of the same assistant beside the main
 # chat, with its memory, config, skills and tools. A thread runs only while
 # its turn runs, in the same process, with its own runtime file. `lg

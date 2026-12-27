@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart};
+use littleguy_core::MessageId;
 use littleguy_core::config::{GateBackend, GateConfig};
 use littleguy_core::gate::{self, Gate, Kind, Limits, Question};
 use littleguy_stores::gate_log::Load;
@@ -274,7 +275,12 @@ pub fn op_messages<'a>(transcript: &'a [ChatMessage], asked: &str) -> &'a [ChatM
 /// The rows of one op: each piece that the line named or that the op
 /// loaded.
 #[must_use]
-pub fn loads(routed: &Routed, loaded: &[(Kind, String)], at_ms: i64, message: &str) -> Vec<Load> {
+pub fn loads(
+    routed: &Routed,
+    loaded: &[(Kind, String)],
+    at_ms: i64,
+    message: &MessageId,
+) -> Vec<Load> {
     let mut rows: Vec<Load> = routed
         .named
         .iter()
@@ -287,7 +293,7 @@ pub fn loads(routed: &Routed, loaded: &[(Kind, String)], at_ms: i64, message: &s
             p: Some(*p),
             routed: true,
             loaded: loaded.contains(&(piece.kind, piece.name.clone())),
-            message: Some(message.to_owned()),
+            message: Some(message.clone()),
         })
         .collect();
     for (kind, name) in loaded {
@@ -310,7 +316,7 @@ pub fn loads(routed: &Routed, loaded: &[(Kind, String)], at_ms: i64, message: &s
             p,
             routed: false,
             loaded: true,
-            message: Some(message.to_owned()),
+            message: Some(message.clone()),
         });
     }
     rows

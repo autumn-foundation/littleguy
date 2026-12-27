@@ -2992,7 +2992,7 @@ impl Daemon {
         self.record_loads(
             &routed,
             state.as_deref().map(Conversation::state),
-            (inbound.message_id.as_str(), &inbound.text),
+            (&inbound.message_id, &inbound.text),
         );
         // The proposals of this op get their marks before any answer.
         #[cfg(feature = "council")]
@@ -13603,7 +13603,11 @@ mod tests {
             (1, 1, 1)
         );
         let messages = stores.skill_load_messages("triage-inbox", 0).unwrap();
-        assert_eq!(messages, ["g-1"], "the log names the message of the op");
+        assert_eq!(
+            messages,
+            [MessageId::new("g-1").unwrap()],
+            "the log names the message of the op"
+        );
 
         // A message that fits no skill adds no row.
         daemon.handle_request(UID, request("g-2", "hello")).await;

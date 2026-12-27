@@ -485,8 +485,8 @@ fn a_merge_that_takes_the_name_of_a_source_keeps_every_session_case() {
     for name in ["fix-ci", "heal-ci"] {
         crate::skills::write(dir.path(), name, "Fix CI.", "1. Fix.", "mark").unwrap();
         let case = NewSessionCase {
-            message: format!("lg-{name}"),
-            next: String::from("lg-next"),
+            message: littleguy_core::MessageId::new(format!("lg-{name}")).unwrap(),
+            next: littleguy_core::MessageId::new("lg-next").unwrap(),
             kind: littleguy_core::session_case::Kind::Accepted,
             task: String::from("Fix the build."),
             checks: vec![littleguy_core::skill_gate::Check::Contains(name.to_owned())],

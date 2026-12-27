@@ -409,9 +409,6 @@ pub struct Link {
     /// Whether the prompt optimizer started.
     #[cfg(feature = "prompt-optimizer")]
     prompts_started: bool,
-    /// The past work that the next settings carry.
-    #[cfg(feature = "session-cases")]
-    work: crate::session_cases::Source,
 }
 
 impl std::fmt::Debug for Link {
@@ -448,15 +445,18 @@ impl Link {
             brain: Arc::default(),
             #[cfg(feature = "prompt-optimizer")]
             prompts_started: false,
-            #[cfg(feature = "session-cases")]
-            work: crate::session_cases::Source::default(),
         }
     }
 
-    /// Gives the next [`Self::update`] the past work of the assistant.
+    /// Sends the past work of the assistant. Each later
+    /// [`Self::update`] keeps it.
     #[cfg(feature = "session-cases")]
-    pub fn set_work(&mut self, work: crate::session_cases::Source) {
-        self.work = work;
+    pub fn set_work(&self, work: crate::session_cases::Source) {
+        self.tx.send_if_modified(|current| {
+            let changed = current.work != work;
+            current.work = work;
+            changed
+        });
     }
 
     /// The link with the copy of the config that its trials read.
@@ -496,7 +496,7 @@ impl Link {
                 model: vet,
             },
             #[cfg(feature = "session-cases")]
-            work: self.work.clone(),
+            work: self.tx.borrow().work.clone(),
         };
         #[cfg(feature = "prompt-optimizer")]
         {

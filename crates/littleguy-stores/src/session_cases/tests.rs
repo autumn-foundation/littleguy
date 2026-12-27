@@ -9,10 +9,14 @@ fn stores() -> SqliteStores {
     SqliteStores::open_in_memory().unwrap()
 }
 
+fn id_of(id: &str) -> MessageId {
+    MessageId::new(id).unwrap()
+}
+
 fn case(message: &str, check: &str) -> NewSessionCase {
     NewSessionCase {
-        message: message.to_owned(),
-        next: format!("{message}-next"),
+        message: id_of(message),
+        next: id_of(&format!("{message}-next")),
         kind: Kind::Correction,
         task: String::from("Write the note."),
         checks: vec![Check::Contains(check.to_owned())],
@@ -43,7 +47,7 @@ fn messages(stores: &SqliteStores, of: CaseOf<'_>) -> Vec<String> {
         .session_cases(of)
         .unwrap()
         .into_iter()
-        .map(|found| found.case.message)
+        .map(|found| found.case.message.to_string())
         .collect()
 }
 
@@ -76,7 +80,7 @@ fn one_message_gives_a_skill_one_case_and_a_dropped_one_stays_away() {
     assert!(!stores.drop_session_case(id).unwrap());
     assert_eq!(stores.session_cases(NOTE).unwrap(), Vec::new());
     assert_eq!(stores.join_session_case(NOTE, &new, NOW).unwrap(), None);
-    assert_eq!(stores.session_case_messages(NOTE).unwrap(), ["lg-1"]);
+    assert_eq!(stores.session_case_messages(NOTE).unwrap(), [id_of("lg-1")]);
     // The words of the owner are gone.
     let words: (String, String, Option<String>) = stores
         .read(|conn| {
@@ -153,7 +157,7 @@ fn a_declined_draft_leaves_no_case() {
     assert!(stores.close_skill_draft(id, false).unwrap());
     assert_eq!(
         stores.session_case_messages(CaseOf::Draft(id)).unwrap(),
-        Vec::<String>::new()
+        Vec::<MessageId>::new()
     );
 }
 
@@ -191,7 +195,7 @@ fn a_retire_deletes_the_cases() {
     assert_eq!(stores.session_look(NOTE).unwrap(), None);
     assert_eq!(
         stores.session_case_messages(NOTE).unwrap(),
-        Vec::<String>::new()
+        Vec::<MessageId>::new()
     );
 }
 

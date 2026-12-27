@@ -42,6 +42,10 @@ impl AgentModel for Script {
     }
 }
 
+fn id_of(id: &str) -> MessageId {
+    MessageId::new(id).unwrap()
+}
+
 fn open(dir: &Path, refine: bool, replies: &[&str]) -> Daemon {
     let mut config = Config::for_owner(OwnerName::new("mark").unwrap());
     config.refine = refine.then(RefineConfig::default);
@@ -100,15 +104,15 @@ async fn the_past_work_is_what_the_owner_said_and_got() {
     assert_eq!(ids, ["cli-1", "zerg-2", "cli-3", "cli-4", "cli-6"]);
     assert_eq!(said[0].text, "Write the release note.");
 
-    let first = work.exchange("cli-1").unwrap().unwrap();
+    let first = work.exchange(&id_of("cli-1")).unwrap().unwrap();
     assert_eq!(first.earlier, Vec::<String>::new());
     assert_eq!(first.message, "Write the release note.");
     assert_eq!(first.reply, "Many exciting things.");
-    assert_eq!(first.next_id, "zerg-2");
+    assert_eq!(first.next_id.as_str(), "zerg-2");
     assert_eq!(first.next, "Too long. Start with what changed.");
 
     // An op that only read gives its last text, with what came before it.
-    let third = work.exchange("cli-3").unwrap().unwrap();
+    let third = work.exchange(&id_of("cli-3")).unwrap().unwrap();
     assert_eq!(third.reply, "You have no plans.");
     assert_eq!(
         third.earlier,
@@ -122,7 +126,7 @@ async fn the_past_work_is_what_the_owner_said_and_got() {
     // Another call, a message of a colleague and the last message give no
     // case.
     for id in ["cli-4", "zerg-5", "cli-6", "slack:1"] {
-        assert_eq!(work.exchange(id).unwrap(), None, "{id}");
+        assert_eq!(work.exchange(&id_of(id)).unwrap(), None, "{id}");
     }
 }
 
@@ -138,7 +142,10 @@ async fn a_message_before_one_of_a_colleague_gives_no_case() {
     };
     daemon.handle_request(UID, colleague).await;
     let source = daemon.past_work();
-    assert_eq!(source.get().unwrap().exchange("cli-1").unwrap(), None);
+    assert_eq!(
+        source.get().unwrap().exchange(&id_of("cli-1")).unwrap(),
+        None
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -174,10 +181,38 @@ async fn a_catalog_call_reads_when_the_tool_that_it_names_does() {
     assert!(!reads(EXECUTE_TOOL, "{}"));
 }
 
+/// The window drops the start of a long op. Its first calls are then
+/// gone, and one of them can have written.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_that_lost_its_start_gives_no_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = open(dir.path(), true, &["Here it is.", "ok"]);
+    say(&mut daemon, "cli-1", "Write it.").await;
+    say(&mut daemon, "cli-2", "Thanks.").await;
+    let work = PastWork {
+        runtime: Arc::clone(&daemon.owner_reads),
+        assistant: daemon.assistant().clone(),
+        refine: daemon.refine.clone().unwrap(),
+        secrets: Vec::new(),
+        reads: BTreeSet::new(),
+    };
+    let agent = history::agent(&work.assistant);
+    let found = conversations::exchange(work.runtime.as_ref(), agent, "cli-1").unwrap();
+    let mut op = found.unwrap().op;
+    assert_eq!(work.answer(&op).unwrap().as_deref(), Some("Here it is."));
+    let mut state: AgentState = serde_json::from_str(op.after.as_deref().unwrap()).unwrap();
+    state
+        .transcript
+        .retain(|message| message.role != ChatRole::User);
+    assert_eq!(state.last_answer.as_deref(), Some("Here it is."));
+    op.after = Some(serde_json::to_string(&state).unwrap());
+    assert_eq!(work.answer(&op).unwrap(), None);
+}
+
 fn case(message: &str, check: &str) -> NewSessionCase {
     NewSessionCase {
-        message: message.to_owned(),
-        next: String::from("cli-9"),
+        message: id_of(message),
+        next: id_of("cli-9"),
         kind: Kind::Correction,
         task: String::from("Write the note."),
         checks: vec![Check::Contains(check.to_owned())],

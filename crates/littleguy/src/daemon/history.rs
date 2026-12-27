@@ -234,8 +234,14 @@ pub(super) fn said(
         .collect())
 }
 
-/// The turns of one op.
+/// The turns of one op, for a reader.
 pub(super) fn op_turns(op: &PastOp) -> Result<Vec<PastTurn>> {
+    Ok(op_history(op)?.0)
+}
+
+/// The turns of one op, and whether they hold each tool call of it. The
+/// window of the transcript can drop the start of a long op.
+pub(super) fn op_history(op: &PastOp) -> Result<(Vec<PastTurn>, bool)> {
     // The person wrote the text, not the clock line (ADR 0065).
     let said = crate::clock::unstamped(&op.text).trim();
     let mut turns = vec![PastTurn {
@@ -245,7 +251,7 @@ pub(super) fn op_turns(op: &PastOp) -> Result<Vec<PastTurn>> {
         failed: false,
     }];
     let Some(after) = op.after.as_deref() else {
-        return Ok(turns);
+        return Ok((turns, false));
     };
     let state: AgentState = serde_json::from_str(after).context("decoding a state snapshot")?;
     // A failed op keeps the state before it, so its message is not in the
@@ -262,7 +268,7 @@ pub(super) fn op_turns(op: &PastOp) -> Result<Vec<PastTurn>> {
             calls: Vec::new(),
             failed: true,
         });
-        return Ok(turns);
+        return Ok((turns, false));
     }
     let start = state.transcript.iter().rposition(|message| {
         message.role == ChatRole::User && super::message_text(message) == said
@@ -277,7 +283,7 @@ pub(super) fn op_turns(op: &PastOp) -> Result<Vec<PastTurn>> {
             failed: false,
         })),
     }
-    Ok(turns)
+    Ok((turns, start.is_some()))
 }
 
 /// The turns of the assistant in `messages`: its text and its tool calls,

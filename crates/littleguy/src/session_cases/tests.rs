@@ -24,8 +24,8 @@ impl Work for Past {
         Ok(self.said.clone())
     }
 
-    fn exchange(&self, id: &str) -> Result<Option<Exchange>> {
-        Ok(self.exchanges.get(id).cloned())
+    fn exchange(&self, id: &MessageId) -> Result<Option<Exchange>> {
+        Ok(self.exchanges.get(id.as_str()).cloned())
     }
 
     fn secrets(&self) -> &[String] {
@@ -45,13 +45,17 @@ impl Work for Past {
     }
 }
 
+fn id_of(id: &str) -> MessageId {
+    MessageId::new(id).unwrap()
+}
+
 /// Past work where the owner corrected the reply to each of `ids`.
 fn past(ids: &[&str], answers: &[&str]) -> Past {
     Past {
         said: ids
             .iter()
             .map(|id| Said {
-                id: (*id).to_owned(),
+                id: id_of(id),
                 text: format!("{TASK} {id}"),
             })
             .collect(),
@@ -62,7 +66,7 @@ fn past(ids: &[&str], answers: &[&str]) -> Past {
                     earlier: vec![String::from("We ship on Friday.")],
                     message: TASK.to_owned(),
                     reply: String::from("Many exciting things."),
-                    next_id: format!("{id}-next"),
+                    next_id: id_of(&format!("{id}-next")),
                     next: String::from("Too long, start with what changed."),
                 };
                 ((*id).to_owned(), exchange)
@@ -96,7 +100,10 @@ const fn subject() -> Subject<'static> {
 
 fn messages(stores: &SqliteStores, of: CaseOf<'_>) -> Vec<String> {
     let cases = stores.session_cases(of).unwrap();
-    cases.into_iter().map(|found| found.case.message).collect()
+    cases
+        .into_iter()
+        .map(|found| found.case.message.to_string())
+        .collect()
 }
 
 #[tokio::test]
@@ -117,7 +124,7 @@ async fn a_look_picks_messages_and_keeps_the_cases_that_hold() {
     assert_eq!(joined, 1);
     assert_eq!(messages(&stores, NOTE), ["cli-1"]);
     let found = &stores.session_cases(NOTE).unwrap()[0].case;
-    assert_eq!(found.next, "cli-1-next");
+    assert_eq!(found.next.as_str(), "cli-1-next");
     assert_eq!(found.task, "Write a release note.");
     assert_eq!(found.quote.as_deref(), Some("start with what changed"));
     assert_eq!(stores.session_look(NOTE).unwrap(), Some(7));
@@ -135,7 +142,7 @@ async fn a_look_picks_messages_and_keeps_the_cases_that_hold() {
 async fn a_message_that_gave_a_case_is_not_read_again() {
     let stores = stores();
     let work = past(&["cli-1"], &[r#"{"ids": [1]}"#, HOLDS, r#"{"ids": [1]}"#]);
-    let loaded = [String::from("cli-1")];
+    let loaded = [id_of("cli-1")];
     assert_eq!(look(&stores, &work, &subject(), &[], 7).await.unwrap(), 1);
     // Neither the pick nor a load brings it back, also after a drop.
     let id = stores.session_cases(NOTE).unwrap()[0].id;
@@ -148,8 +155,8 @@ async fn a_message_that_gave_a_case_is_not_read_again() {
 #[tokio::test]
 async fn the_ops_that_loaded_the_skill_come_before_the_pick() {
     let stores = stores();
-    let ids: Vec<String> = (0..12).map(|n| format!("cli-{n}")).collect();
-    let names: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let ids: Vec<MessageId> = (0..12).map(|n| id_of(&format!("cli-{n}"))).collect();
+    let names: Vec<&str> = ids.iter().map(MessageId::as_str).collect();
     let work = past(&names, &[r#"{"drop": "no"}"#; MAX_DRAFTED]);
     look(&stores, &work, &subject(), &ids, 7).await.unwrap();
     let asked = work.asked.lock().unwrap().clone();
@@ -183,7 +190,7 @@ fn load(name: &str, id: &str, at_ms: i64) -> Load {
         p: None,
         routed: false,
         loaded: true,
-        message: Some(id.to_owned()),
+        message: Some(id_of(id)),
     }
 }
 
@@ -234,8 +241,8 @@ fn a_run_takes_held_out_cases_and_corrections_first() {
         id,
         side,
         case: NewSessionCase {
-            message: format!("cli-{id}"),
-            next: String::new(),
+            message: id_of(&format!("cli-{id}")),
+            next: id_of("cli-next"),
             kind,
             task: id.to_string(),
             checks: Vec::new(),

@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use autumn_harvest_agent::BoxFuture;
+use littleguy_core::MessageId;
 use littleguy_core::prompt_gate::Side;
 use littleguy_core::session_case::{self, Drafted, Kind, Recorded};
 use littleguy_core::skill_gate::{Check, EvalCase};
@@ -83,7 +84,7 @@ const DRAFT_SYSTEM: &str = "You turn one message of an owner to an assistant int
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
     /// Its message id.
-    pub id: String,
+    pub id: MessageId,
     /// Its text, cut to [`MAX_PICK_CHARS`].
     pub text: String,
 }
@@ -99,7 +100,7 @@ pub struct Exchange {
     /// The answer.
     pub reply: String,
     /// The message id of the next message of the owner.
-    pub next_id: String,
+    pub next_id: MessageId,
     /// The next message of the owner.
     pub next: String,
 }
@@ -120,7 +121,7 @@ pub trait Work: Send + Sync {
     /// # Errors
     ///
     /// Returns an error when the runtime database cannot be read.
-    fn exchange(&self, id: &str) -> Result<Option<Exchange>>;
+    fn exchange(&self, id: &MessageId) -> Result<Option<Exchange>>;
     /// The secrets that no case may hold.
     fn secrets(&self) -> &[String];
     /// The answer of the model to `brief` under `system`.
@@ -243,11 +244,11 @@ pub async fn look(
     stores: &SqliteStores,
     work: &dyn Work,
     subject: &Subject<'_>,
-    loaded: &[String],
+    loaded: &[MessageId],
     now_ms: i64,
 ) -> Result<usize> {
     let known = stores.session_case_messages(subject.of)?;
-    let mut picked: Vec<String> = loaded
+    let mut picked: Vec<MessageId> = loaded
         .iter()
         .filter(|id| !known.contains(id))
         .take(MAX_DRAFTED)
@@ -315,7 +316,7 @@ pub async fn look(
 }
 
 /// The messages that the model names for `subject`, newest first.
-async fn pick(work: &dyn Work, subject: &Subject<'_>) -> Result<Vec<String>> {
+async fn pick(work: &dyn Work, subject: &Subject<'_>) -> Result<Vec<MessageId>> {
     let said = work.said()?;
     if said.is_empty() {
         return Ok(Vec::new());

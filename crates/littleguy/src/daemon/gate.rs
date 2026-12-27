@@ -942,7 +942,7 @@ impl Daemon {
         #[cfg(feature = "gate")]
         if let Some((routed, message, asked)) = self.kit.gate_waiting.take() {
             let state = sqlite::state(&self.rt, &id).await?;
-            self.record_loads(&routed, state.as_ref(), (message.as_str(), &asked));
+            self.record_loads(&routed, state.as_ref(), (&message, &asked));
         }
         if requester != Some(Requester::Cli) {
             return Ok(Response::Decided {

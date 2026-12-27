@@ -2,6 +2,7 @@
 //! (ADR `a-gate-picks-the-context`).
 
 use autumn_harvest_agent::AgentState;
+use littleguy_core::MessageId;
 
 use super::{Daemon, Inbound};
 use crate::gate::{self, Routed};
@@ -55,7 +56,7 @@ impl Daemon {
         &mut self,
         routed: &Routed,
         state: Option<&AgentState>,
-        (message, asked): (&str, &str),
+        (message, asked): (&MessageId, &str),
     ) {
         if routed.fingerprint != gate::NO_GATE
             && self.kit.gate_print.as_deref() != Some(routed.fingerprint.as_str())

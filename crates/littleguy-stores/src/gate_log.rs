@@ -11,6 +11,7 @@
 //! A row holds no message text.
 
 use autumn_harvest_agent::AgentError;
+use littleguy_core::MessageId;
 use rusqlite::params;
 
 use super::SqliteStores;
@@ -37,7 +38,7 @@ pub struct Load {
     pub loaded: bool,
     /// The id of the message of the op. `None` in a row from before version
     /// 48, and for a piece that no message op asked about.
-    pub message: Option<String>,
+    pub message: Option<MessageId>,
 }
 
 /// The counts of one piece under one fingerprint.
@@ -80,7 +81,7 @@ impl SqliteStores {
                         load.p,
                         load.routed,
                         load.loaded,
-                        load.message
+                        load.message.as_ref().map(MessageId::as_str)
                     ],
                 )?;
             }
@@ -156,7 +157,7 @@ impl SqliteStores {
         &self,
         name: &str,
         after_ms: i64,
-    ) -> Result<Vec<String>, AgentError> {
+    ) -> Result<Vec<MessageId>, AgentError> {
         self.read(|conn| {
             let mut statement = conn.prepare(
                 "SELECT message FROM gate_log WHERE at_ms > ?2 AND kind = 'skill' \
@@ -164,7 +165,11 @@ impl SqliteStores {
                  GROUP BY message ORDER BY max(id) DESC",
             )?;
             let rows = statement.query_map(params![name, after_ms], |row| row.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let ids = rows.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids
+                .into_iter()
+                .filter_map(|id| MessageId::new(id).ok())
+                .collect())
         })
     }
 
@@ -240,7 +245,7 @@ mod tests {
             p: routed.then_some(900),
             routed,
             loaded,
-            message: loaded.then(|| format!("m{at_ms}")),
+            message: loaded.then(|| MessageId::new(format!("m{at_ms}")).unwrap()),
         }
     }
 
@@ -264,7 +269,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             stores.skill_load_messages("triage", 5).unwrap(),
-            ["m9", "m7"]
+            ["m9", "m7"].map(|id| MessageId::new(id).unwrap())
         );
     }
 

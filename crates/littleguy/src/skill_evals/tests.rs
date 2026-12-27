@@ -1837,8 +1837,8 @@ mod real_work {
     fn join(stores: &SqliteStores, of: CaseOf<'_>, n: usize) {
         for at in 0..n {
             let case = NewSessionCase {
-                message: format!("cli-{at}"),
-                next: format!("cli-{at}-next"),
+                message: littleguy_core::MessageId::new(format!("cli-{at}")).unwrap(),
+                next: littleguy_core::MessageId::new(format!("cli-{at}-next")).unwrap(),
                 kind: Kind::Accepted,
                 task: format!("real {at}"),
                 checks: vec![Check::Contains(String::from("done"))],
@@ -1957,17 +1957,17 @@ mod real_work {
     impl Work for Past {
         fn said(&self) -> Result<Vec<Said>> {
             Ok(vec![Said {
-                id: String::from("cli-1"),
+                id: littleguy_core::MessageId::new("cli-1").unwrap(),
                 text: String::from("Ship it."),
             }])
         }
 
-        fn exchange(&self, _: &str) -> Result<Option<Exchange>> {
+        fn exchange(&self, _: &littleguy_core::MessageId) -> Result<Option<Exchange>> {
             Ok(Some(Exchange {
                 earlier: Vec::new(),
                 message: String::from("Ship the site."),
                 reply: String::from("I would rather not."),
-                next_id: String::from("cli-2"),
+                next_id: littleguy_core::MessageId::new("cli-2").unwrap(),
                 next: String::from("Say done when it is up."),
             }))
         }

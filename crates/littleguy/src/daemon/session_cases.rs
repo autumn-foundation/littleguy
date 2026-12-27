@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use autumn_harvest_agent::{AgentId, AgentState, BoxFuture, ChatRole};
+use littleguy_core::MessageId;
 use littleguy_core::catalog::{DISCOVER_SKILLS, EXECUTE_TOOL, META_TOOLS};
 use littleguy_core::skill_gate::{self, EvalCase};
 use littleguy_stores::SqliteStores;
@@ -45,10 +46,14 @@ impl PastWork {
             || (META_TOOLS.contains(&name) && name != EXECUTE_TOOL)
     }
 
-    /// The answer of `op`, when it ended with one and each call of it only
-    /// read.
+    /// The answer of `op`, when it ended with one, its state holds the whole
+    /// op and each call of it only read.
     fn answer(&self, op: &PastOp) -> Result<Option<String>> {
-        let turns = history::op_turns(op)?;
+        let (turns, whole) = history::op_history(op)?;
+        // The calls that the window dropped can have written.
+        if !whole {
+            return Ok(None);
+        }
         let mut answer = None;
         for turn in turns
             .into_iter()
@@ -96,24 +101,24 @@ impl Work for PastWork {
             .into_iter()
             .filter_map(|turn| {
                 Some(Said {
-                    id: ids.remove(&turn.seq)?,
+                    id: MessageId::new(ids.remove(&turn.seq)?).ok()?,
                     text: turn.text.chars().take(MAX_PICK_CHARS).collect(),
                 })
             })
             .collect())
     }
 
-    fn exchange(&self, id: &str) -> Result<Option<Exchange>> {
+    fn exchange(&self, id: &MessageId) -> Result<Option<Exchange>> {
         // Each sender counts, so a message of another one ends the look: the
         // reply to it stands between.
         let any = Agent {
             key_prefix: "",
             ..history::agent(&self.assistant)
         };
-        if !history::is_owner_key(id) {
+        if !history::is_owner_key(id.as_str()) {
             return Ok(None);
         }
-        let Some(found) = conversations::exchange(self.runtime.as_ref(), any, id)? else {
+        let Some(found) = conversations::exchange(self.runtime.as_ref(), any, id.as_str())? else {
             return Ok(None);
         };
         let (next_id, next) = found.next;
@@ -121,6 +126,9 @@ impl Work for PastWork {
             .then(|| history::owner_text(&next))
             .flatten()
         else {
+            return Ok(None);
+        };
+        let Ok(next_id) = MessageId::new(next_id) else {
             return Ok(None);
         };
         let Some(message) = history::owner_text(&found.op.text) else {

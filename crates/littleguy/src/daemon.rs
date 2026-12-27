@@ -662,15 +662,15 @@ pub fn harness(
                 .with_preapproved(holds.preapproved),
         );
     }
-    let mut outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held)
-        .noting(holds.runs.watched, holds.runs.goals);
-    if let Some(colleague) = refusing {
-        outer = outer.refusing_after(colleague);
-    }
+    let outer = crate::guard::ReadOnlyRuns::new(policy, holds.runs.held)
+        .noting(holds.runs.watched, holds.runs.goals)
+        .in_turn(holds.runs.turn, writes)
+        .refusing_after(refusing);
     // Each call that brings outside text marks the op before it runs, gate
     // or no gate. A memory write later in the op then waits.
-    outer = outer.marking_if(held.is_some(), &holds.mark);
-    harness = harness.policy(Arc::new(outer));
+    // A side thread takes the mark of the chat that opens it.
+    let marks = held.is_some() || cfg!(feature = "subthreads");
+    harness = harness.policy(Arc::new(outer.marking_if(marks, &holds.mark)));
     if let Some((stores, db)) = memory {
         harness = crate::memory::harness(harness, stores, db, held, &config.memory.timezone);
         profile = crate::memory::profile(profile, &config.memory, unattended);
@@ -1505,6 +1505,10 @@ pub struct Extras {
     /// The durable copies of the runtime files of the side threads.
     #[cfg(feature = "subthreads")]
     pub thread_files: Option<Arc<dyn crate::subthreads::Files>>,
+    /// Whether this daemon runs side threads for its main chat. Then the
+    /// main chat gets the tools that open and follow them.
+    #[cfg(feature = "subthreads")]
+    pub hosts_threads: bool,
 }
 
 /// The marker that a runtime leaves at `db` when it moves into the
@@ -1904,6 +1908,8 @@ impl Daemon {
             #[cfg(feature = "subthreads")]
             thread_files: extras.thread_files,
             #[cfg(feature = "subthreads")]
+            thread_host: extras.hosts_threads.then(Default::default),
+            #[cfg(feature = "subthreads")]
             seat,
             #[cfg(test)]
             tools: Vec::new(),
@@ -2267,20 +2273,33 @@ impl Daemon {
     pub(crate) async fn drive_op(&mut self, id: &AgentId) -> Result<Option<RunState>> {
         let run = busy::drive(&mut self.rt, &self.kit.runtime, id).await?;
         #[cfg(feature = "acp")]
-        if self.live.take_stop()
-            && let Some(exec) = sqlite::current_run(&self.rt, id)?
-        {
-            let interrupt = serde_json::to_value(autumn_harvest_agent::Interrupt::default())?;
-            let key = format!("{}:stop:{exec}", autumn_harvest_agent::INTERRUPT_SIGNAL);
-            self.rt.send_signal_idempotent(
-                exec,
-                autumn_harvest_agent::INTERRUPT_SIGNAL,
-                interrupt,
-                Some(&key),
-            )?;
+        if self.live.take_stop() && self.interrupt(id)? {
             return Ok(busy::drive(&mut self.rt, &self.kit.runtime, id).await?);
         }
         Ok(run)
+    }
+
+    /// Sends an interrupt to the assistant run `id`. A wait for a decision
+    /// ends at the next drive, and the op with it. Returns whether there is
+    /// a run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the runtime fails.
+    #[cfg(any(feature = "acp", feature = "subthreads"))]
+    fn interrupt(&mut self, id: &AgentId) -> Result<bool> {
+        let Some(exec) = sqlite::current_run(&self.rt, id)? else {
+            return Ok(false);
+        };
+        let interrupt = serde_json::to_value(autumn_harvest_agent::Interrupt::default())?;
+        let key = format!("{}:stop:{exec}", autumn_harvest_agent::INTERRUPT_SIGNAL);
+        self.rt.send_signal_idempotent(
+            exec,
+            autumn_harvest_agent::INTERRUPT_SIGNAL,
+            interrupt,
+            Some(&key),
+        )?;
+        Ok(true)
     }
 
     /// Handles a chat from the local socket. The pieces of its op go to the
@@ -2678,6 +2697,12 @@ impl Daemon {
             return;
         }
         let attended = &self.kit.presence.attended;
+        // A heartbeat of the main chat asked for this turn, so no person
+        // watches it.
+        if self.kit.presence.turn.unattended() {
+            attended.first(false);
+            return;
+        }
         match attendance {
             crate::ticks::Attendance::First => attended.first(true),
             crate::ticks::Attendance::Run(run) => attended.name(&run),
@@ -6220,6 +6245,12 @@ pub fn main_turns(main: &crate::subthreads::lookup::MainChat) -> Result<Vec<Turn
     }
 }
 
+/// The turns of the side thread at `state`.
+#[cfg(feature = "subthreads")]
+fn turns_at(state: Option<&autumn_harvest_agent::AgentState>) -> Vec<Turn> {
+    state.map_or_else(Vec::new, |state| turns(&state.transcript))
+}
+
 /// The spine of the conversation at `state`.
 fn spine_of(state: Option<&autumn_harvest_agent::AgentState>) -> crate::unread::kept::Spine {
     state.map_or_else(Default::default, |state| spine(&state.transcript))
@@ -9618,6 +9649,9 @@ mod tests {
                 "jobs",
                 "task_skill",
                 "recorded",
+                "thread",
+                "threads",
+                "merged",
                 // The meta tools of the catalog.
                 "tools",
                 "input_schema",

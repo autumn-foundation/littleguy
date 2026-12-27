@@ -119,6 +119,12 @@ async fn the_owner_renames_archives_and_restores_a_thread() {
         .assert_status(303);
     let page = rig.client.get(&path).send().await;
     page.assert_selector_count("#composer", 1);
+    // The thread goes to the main chat as a message that the owner sends.
+    page.assert_selector_count("a#to-main[href='/?from=1']", 1);
+    let home = rig.client.get("/?from=1").send().await;
+    home.assert_text_contains("#composer textarea", "Read side thread #1");
+    let home = rig.client.get("/").send().await;
+    home.assert_text("#composer textarea", "");
     let unknown = rig.client.get("/threads/9").send().await;
     unknown.assert_status(404);
     unknown.assert_body_contains("There is no thread #9.");

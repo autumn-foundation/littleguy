@@ -174,7 +174,7 @@ impl Watched {
 
     /// Whether a person watches `run_id`. A run with no note of its own
     /// takes the note of the nearest run that started it.
-    #[cfg(any(feature = "api", feature = "google", test))]
+    #[cfg(any(feature = "api", feature = "google", feature = "subthreads", test))]
     #[must_use]
     pub fn holds(&self, run_id: &str) -> bool {
         self.runs
@@ -226,6 +226,8 @@ pub struct Presence {
     pub watched: Arc<Watched>,
     /// The goal of each run that called a tool.
     pub goals: Arc<crate::purpose::Goals>,
+    /// The turn of a side thread.
+    pub turn: Arc<crate::guard::Turn>,
 }
 
 /// Whether `named` is `run_id`, or a run that started it. The engine names

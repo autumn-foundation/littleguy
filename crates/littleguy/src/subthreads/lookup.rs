@@ -19,10 +19,10 @@ use crate::protocol::Turn;
 pub const READ_MAIN_CHAT: &str = "read_main_chat";
 
 /// The turns that a read gives when the call names no number.
-const DEFAULT_TURNS: usize = 10;
+pub const DEFAULT_TURNS: usize = 10;
 
 /// The most turns of one read.
-const MAX_TURNS: usize = 40;
+pub const MAX_TURNS: usize = 40;
 
 /// The most characters of one turn.
 const TURN_CHARS: usize = 4_000;
@@ -40,7 +40,8 @@ pub struct MainChat {
 
 /// The turns of `turns` that a call shows: those with `find` when it is
 /// set, and the newest `last` of them, oldest first.
-fn shown(turns: &[Turn], find: Option<&str>, last: usize) -> Vec<Value> {
+#[must_use]
+pub fn shown(turns: &[Turn], find: Option<&str>, last: usize) -> Vec<Value> {
     let words = find.map(str::to_lowercase);
     let picked: Vec<&Turn> = turns
         .iter()

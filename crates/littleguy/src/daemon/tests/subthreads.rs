@@ -4,11 +4,14 @@
 use std::future::Future;
 use std::time::Duration;
 
-use autumn_harvest_agent::{AgentError, BoxFuture, ChatRequest, ChatResponse};
+use autumn_harvest_agent::{
+    AgentError, BoxFuture, ChatRequest, ChatResponse, ContentPart, StopReason, TokenUsage,
+};
 use littleguy_core::SubthreadId;
 use littleguy_core::subthread::Event;
 use littleguy_stores::SqliteStores;
 use littleguy_stores::subthreads::Opener;
+use serde_json::json;
 use tokio::sync::Semaphore;
 
 use super::*;
@@ -23,6 +26,9 @@ const LONG: Duration = Duration::from_secs(60);
 struct Gated {
     inner: MemoryModel,
     gate: Semaphore,
+    /// The tool calls of the next turn of the main chat, one for each answer
+    /// of the model. A `hold` waits for a permit and calls nothing.
+    script: std::sync::Mutex<std::collections::VecDeque<(&'static str, serde_json::Value)>>,
 }
 
 impl Default for Gated {
@@ -30,6 +36,7 @@ impl Default for Gated {
         Self {
             inner: MemoryModel::default(),
             gate: Semaphore::new(0),
+            script: std::sync::Mutex::default(),
         }
     }
 }
@@ -46,6 +53,24 @@ impl AgentModel for Gated {
             if held {
                 self.gate.acquire().await.unwrap().forget();
             }
+            let system = request.messages.first().map(MemoryModel::text);
+            let of_thread = system.is_some_and(|text| text.contains("side thread #"));
+            let next = (!of_thread)
+                .then(|| self.script.lock().unwrap().pop_front())
+                .flatten();
+            if let Some(("hold", _)) = next {
+                self.gate.acquire().await.unwrap().forget();
+            } else if let Some((name, arguments)) = next {
+                return Ok(ChatResponse {
+                    content: vec![ContentPart::ToolCall {
+                        id: format!("scripted-{name}"),
+                        name: name.to_owned(),
+                        arguments,
+                    }],
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::new(1, 1),
+                });
+            }
             self.inner.chat(request).await
         })
     }
@@ -54,7 +79,11 @@ impl AgentModel for Gated {
 /// Opens the daemon of the main chat in `dir`.
 fn open_main(dir: &Path, config: &Config, model: &Arc<Gated>) -> Daemon {
     let model: Arc<dyn AgentModel> = Arc::clone(model) as _;
-    Daemon::open(&dir.join("lg.db"), config, model, UID, false).unwrap()
+    let extras = Extras {
+        hosts_threads: true,
+        ..Extras::default()
+    };
+    Daemon::open_with(&dir.join("lg.db"), config, model, UID, false, extras).unwrap()
 }
 
 /// Runs `daemon` on its loop while `script` talks to it. The script has a
@@ -418,6 +447,33 @@ async fn a_thread_reads_the_main_chat_and_knows_what_it_is() {
     .await;
 }
 
+/// Issue #718: a caller can keep one handle of a thread over many chats.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_with_a_held_handle_follows_a_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let text = |system: &str| format!("owner = \"mark\"\nsystem = \"{system}\"");
+    std::fs::write(&file, text("Speak like a heron.")).unwrap();
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &config, &model).with_config_file(file.clone(), None);
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        let held = handle.thread(one).await.unwrap();
+        ask(&held, request("c-1", "one")).await;
+        std::fs::write(&file, text("Speak like an otter.")).unwrap();
+        let answer = ask(&handle, Request::Reload).await;
+        assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+        model.inner.seen.lock().unwrap().clear();
+        ask(&held, request("c-2", "two")).await;
+        let seen = model.inner.seen.lock().unwrap().clone();
+        assert!(seen.contains("otter") && !seen.contains("heron"), "{seen}");
+        // It is still a side thread.
+        assert!(seen.contains("side thread #1"), "{seen}");
+    })
+    .await;
+}
+
 /// The one folder of a thread under `dir`.
 fn dir_of_thread(dir: &Path) -> std::path::PathBuf {
     let mut folders = std::fs::read_dir(dir.join("threads")).unwrap();
@@ -561,6 +617,273 @@ async fn the_spend_counts_the_threads() {
     .await;
 }
 
+/// A config whose tools each stand in the request, so the model calls them.
+fn open_tools() -> Config {
+    let mut config = config();
+    config.tools.catalog = Some(false);
+    config
+}
+
+/// Sends the main chat a message that makes it call `tool` with `input`,
+/// and gives the answer.
+async fn call(handle: &Handle, id: &str, tool: &str, input: &serde_json::Value) -> String {
+    reply(ask(handle, request(id, &format!("use {tool} {input}"))).await)
+}
+
+/// Whether the run of `thread` has the flow label of outside text.
+fn labelled(dir: &Path, thread: &littleguy_stores::subthreads::Subthread) -> bool {
+    let db = dir.join("threads").join(thread.folder()).join("lg.db");
+    let id = AgentId::new("assistant", "mark").unwrap();
+    let reader = littleguy_stores::runtime_state::StateReader::default();
+    let reads::Committed::State(state) = reads::committed_state(&reader, &db, &id).unwrap() else {
+        panic!("the thread has a state");
+    };
+    let label = autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT;
+    state.flow_labels.contains(label)
+}
+
+/// The store of the main chat in `dir`.
+fn stores_of(dir: &Path) -> SqliteStores {
+    SqliteStores::open(crate::memory::path_for(&dir.join("lg.db"))).unwrap()
+}
+
+/// The thread that the assistant opened.
+#[cfg(feature = "followups")]
+fn own_thread(stores: &SqliteStores) -> littleguy_stores::subthreads::Subthread {
+    let mut threads = stores.subthreads().unwrap().into_iter();
+    threads
+        .find(|thread| thread.opener == Opener::Assistant)
+        .unwrap()
+}
+
+/// Waits until the turn number `turn` of the thread that the assistant
+/// opened gave its report.
+#[cfg(feature = "followups")]
+async fn reported(stores: &SqliteStores, turn: u64) {
+    let folder = own_thread(stores).folder();
+    let key = format!("thread:{folder}:{turn}");
+    let wait = async {
+        while stores.wake_by_key(&key).unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(LONG, wait)
+        .await
+        .unwrap_or_else(|_| panic!("no report {key}"));
+}
+
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_main_chat_gives_a_thread_a_job_and_takes_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    let stores = stores_of(dir.path());
+    let main = dir.path().to_owned();
+    serving(dir.path(), daemon, |handle| async move {
+        ask(&handle, request("c-1", "save plan.md first")).await;
+        ask(&handle, request("c-2", "save own.md first")).await;
+        let open = json!({"action": "open", "name": "Docs", "message": "save plan.md better"});
+        let opened = call(&handle, "c-3", "threads", &open).await;
+        assert!(opened.contains(r#""name":"Docs""#), "{opened}");
+        reported(&stores, 1).await;
+        // The same brief again is a loop.
+        let again = call(&handle, "c-4", "threads", &open).await;
+        assert!(again.contains("same message already"), "{again}");
+        // An owner thread stands in the list too.
+        new_thread(&handle, "k-1").await;
+        let list = call(&handle, "c-5", "read_thread", &json!({})).await;
+        assert!(list.contains(r#""opened_by":"you""#), "{list}");
+        assert!(list.contains(r#""opened_by":"owner""#), "{list}");
+        let read = call(&handle, "c-6", "read_thread", &json!({"thread": 1})).await;
+        assert!(read.contains("save plan.md better"), "{read}");
+        assert!(read.contains(r#""changed_files":["plan.md"]"#), "{read}");
+        // The change of the main chat stays beside that of the thread.
+        ask(&handle, request("c-7", "save own.md second")).await;
+        let took = call(&handle, "c-8", "take_thread_files", &json!({"thread": 1})).await;
+        assert!(took.contains(r#""changed":["plan.md"]"#), "{took}");
+        for (id, file, text) in [("c-9", "plan.md", "better"), ("c-10", "own.md", "second")] {
+            let shown = ask(&handle, request(id, &format!("show {file}"))).await;
+            assert_eq!(reply(shown), text);
+        }
+        // Both sides change one file now.
+        ask(&handle, request("c-11", "save plan.md mine")).await;
+        let more = json!({"action": "message", "thread": 1, "message": "save plan.md theirs"});
+        call(&handle, "c-12", "threads", &more).await;
+        reported(&stores, 2).await;
+        let clash = call(&handle, "c-13", "take_thread_files", &json!({"thread": 1})).await;
+        assert!(clash.contains(r#""conflicts":["plan.md"]"#), "{clash}");
+        let shown = ask(&handle, request("c-14", "show plan.md")).await;
+        assert_eq!(reply(shown), "mine");
+        let theirs = json!({"thread": 1, "file": "plan.md"});
+        assert_eq!(
+            call(&handle, "c-15", "read_thread", &theirs).await,
+            "theirs"
+        );
+        let choice = json!({"thread": 1, "take_theirs": ["plan.md"]});
+        let took = call(&handle, "c-16", "take_thread_files", &choice).await;
+        assert!(took.contains(r#""merged":true"#), "{took}");
+        let shown = ask(&handle, request("c-17", "show plan.md")).await;
+        assert_eq!(reply(shown), "theirs");
+        // The main chat read the thread, so it holds text from outside. Its
+        // message brought that mark to the thread.
+        let thread = own_thread(&stores);
+        assert!(stores.turn_of(thread.id).unwrap().unwrap().marks.outside);
+        assert!(labelled(&main, &thread));
+        let away = json!({"action": "archive", "thread": 1});
+        let away = call(&handle, "c-18", "threads", &away).await;
+        assert!(away.contains("archived"), "{away}");
+    })
+    .await;
+}
+
+/// The main chat writes a file and opens a thread in one turn. The engine
+/// did not commit that file yet, and the thread starts with it.
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_starts_with_the_files_of_the_turn_that_opens_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &open_tools(), &model);
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        ask(&handle, request("c-1", "save plan.md old")).await;
+        model.script.lock().unwrap().extend([
+            ("write_file", json!({"path": "plan.md", "text": "new"})),
+            (
+                "threads",
+                json!({"action": "open", "message": "save own.md x"}),
+            ),
+            ("hold", json!({})),
+        ]);
+        let turn = {
+            let handle = handle.clone();
+            tokio::spawn(async move { ask(&handle, request("c-2", "go")).await })
+        };
+        // The thread ends its turn while that of the main chat still runs.
+        while stores.subthreads().unwrap().is_empty() {
+            assert!(!turn.is_finished());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        reported(&stores, 1).await;
+        assert!(!turn.is_finished());
+        model.gate.add_permits(1);
+        turn.await.unwrap();
+        let plan = json!({"thread": 1, "file": "plan.md"});
+        assert_eq!(call(&handle, "c-3", "read_thread", &plan).await, "new");
+        // The base of the merge is the same copy.
+        let read = call(&handle, "c-4", "read_thread", &json!({"thread": 1})).await;
+        assert!(read.contains(r#""changed_files":["own.md"]"#), "{read}");
+    })
+    .await;
+}
+
+/// The owner reads the answer in the thread, so only a turn that the main
+/// chat asked for gives a report.
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_of_the_owner_gives_no_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &open_tools(), &Arc::default());
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        let owned = new_thread(&handle, "k-1").await;
+        say(&handle, owned, "c-1", "hello").await;
+        let write = json!({"action": "message", "thread": 1, "message": "more"});
+        let refused = call(&handle, "c-2", "threads", &write).await;
+        assert!(refused.contains("only the owner writes"), "{refused}");
+        let folder = stores.subthreads().unwrap()[0].folder();
+        assert_eq!(
+            stores.wake_by_key(&format!("thread:{folder}:1")).unwrap(),
+            None
+        );
+    })
+    .await;
+}
+
+/// A message that waits on disk runs at the next start. A turn that a
+/// heartbeat asked for has the rules of a heartbeat, so it writes no file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_has_the_rights_of_the_run_that_asked() {
+    use littleguy_core::subthread::Marks;
+    use littleguy_stores::subthread_asks::{Asked, Asker};
+    let dir = tempfile::tempdir().unwrap();
+    let stores = stores_of(dir.path());
+    let open = |key, brief, attended, outside| {
+        let asker = Asker {
+            key,
+            attended,
+            marks: Marks {
+                outside,
+                colleague: false,
+            },
+            now_ms: 1,
+        };
+        match stores.open_asked(None, brief, &asker).unwrap() {
+            Asked::Waits(thread) => thread,
+            other => panic!("a new thread opens: {other:?}"),
+        }
+    };
+    let watched = open("k-1", "save a.md one", true, false);
+    let alone = open("k-2", "save a.md two", false, true);
+    let daemon = open_main(dir.path(), &config(), &Arc::default());
+    let ids = [watched.id, alone.id];
+    serving(dir.path(), daemon, move |handle| async move {
+        let mut files = Vec::new();
+        for id in ids {
+            let wait = async {
+                while !matches!(
+                    ask(&handle, beside(id, Request::Thread)).await,
+                    Response::Thread { turns, .. } if turns.len() == 2
+                ) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(LONG, wait).await.unwrap();
+            let answer = ask(&handle, beside(id, Request::Workspace)).await;
+            let Response::Workspace { files: found } = answer else {
+                panic!("the files come back: {answer:?}");
+            };
+            files.push(found.len());
+        }
+        assert_eq!(files, [1, 0]);
+        // The owner writes in the thread, so the owner watches it.
+        say(&handle, ids[1], "c-1", "save a.md three").await;
+        let shown = say(&handle, ids[1], "c-2", "show a.md").await;
+        assert_eq!(shown, "three");
+    })
+    .await;
+    assert!(!labelled(dir.path(), &watched));
+    assert!(labelled(dir.path(), &alone));
+}
+
+/// The main chat stops a turn between two model calls. No later tool runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_main_chat_stops_a_turn_that_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &open_tools(), &model);
+    serving(dir.path(), daemon, |handle| async move {
+        let open = json!({"action": "open", "message": "hold the thread"});
+        call(&handle, "c-1", "threads", &open).await;
+        let one = listed(&handle).await[0].id;
+        until(&handle, one, SubthreadPhase::Working).await;
+        let more = json!({"action": "message", "thread": 1, "message": "then this"});
+        call(&handle, "c-2", "threads", &more).await;
+        let stop = json!({"action": "stop", "thread": 1});
+        let stopped = call(&handle, "c-3", "threads", &stop).await;
+        assert!(stopped.contains(r#""stopped":true"#), "{stopped}");
+        model.gate.add_permits(1);
+        until(&handle, one, SubthreadPhase::Idle).await;
+        // The message that waited is gone with the stop.
+        assert!(matches!(
+            ask(&handle, beside(one, Request::Thread)).await,
+            Response::Thread { turns, .. } if turns.len() == 2
+        ));
+        assert_eq!(say(&handle, one, "c-4", "save a.md x").await, "noted");
+    })
+    .await;
+}
+
 /// A durable store that is the folder `from`, or one that never answers.
 #[cfg(feature = "self-debug")]
 #[derive(Debug)]
@@ -581,6 +904,10 @@ impl crate::subthreads::Files for Shelf {
 
     fn ship(&self, _: &str, _: &Path) -> anyhow::Result<Box<dyn Send>> {
         Ok(Box::new(()))
+    }
+
+    fn ship_workspace(&self, _: &str, _: &Path) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 
@@ -658,6 +985,7 @@ mod asking {
             crate::sandbox::runtime_on(backend, config.sandbox.as_ref().unwrap()).unwrap();
         let extras = Extras {
             sandbox: Some(runtime),
+            hosts_threads: true,
             ..Extras::default()
         };
         Daemon::open_with(&dir.join("lg.db"), config, model, UID, false, extras).unwrap()
@@ -880,6 +1208,29 @@ mod asking {
             until(&handle, one, SubthreadPhase::Idle).await;
             assert_eq!(waiting(&handle).await, []);
             assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_main_chat_stops_a_thread_that_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(CountingBackend::default());
+        let mut config = sandbox_config(None, 3600);
+        config.tools.catalog = Some(false);
+        let daemon = open_asking(dir.path(), &config, &backend);
+        serving(dir.path(), daemon, |handle| async move {
+            let open = json!({"action": "open", "message": "run echo hi"});
+            call(&handle, "c-1", "threads", &open).await;
+            let one = listed(&handle).await[0].id;
+            until(&handle, one, SubthreadPhase::Waiting).await;
+            assert_eq!(waiting(&handle).await.len(), 1);
+            let stop = json!({"action": "stop", "thread": 1});
+            call(&handle, "c-2", "threads", &stop).await;
+            until(&handle, one, SubthreadPhase::Idle).await;
+            assert_eq!(waiting(&handle).await, []);
+            assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+            assert_eq!(say(&handle, one, "c-3", "hello").await, "ok: hello");
         })
         .await;
     }

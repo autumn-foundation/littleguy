@@ -2835,6 +2835,8 @@ async fn start_owner(
             slack: relayed(&links),
             tenant,
             runtime: runtime.clone(),
+            #[cfg(feature = "subthreads")]
+            hosts_threads: true,
             #[cfg(all(feature = "subthreads", feature = "durability"))]
             thread_files: durable
                 .map(|host| host.durability.subthread_files())
@@ -4571,6 +4573,14 @@ mod tests {
             Request::SubthreadArchive { thread: third }
         );
         assert!(Cli::try_parse_from(["lg", "threads", "archive", "0"]).is_err());
+        let cli = Cli::try_parse_from(["lg", "threads", "send", "3", "ship", "it"]).unwrap();
+        let Command::Threads { command } = cli.command else {
+            panic!("not threads");
+        };
+        assert!(matches!(
+            threads_command::ThreadsCommand::request(command),
+            Request::Chat { text, .. } if text.contains("#3") && text.ends_with(" ship it")
+        ));
         let cli = Cli::try_parse_from(["lg", "chat", "hi", "--thread", "3"]).unwrap();
         assert!(
             matches!(cli.command, Command::Chat(ChatArgs { thread: Some(id), .. }) if id == third)

@@ -86,10 +86,16 @@ fn pending_count(tx: &Transaction<'_>) -> rusqlite::Result<i64> {
     )
 }
 
-/// How many wakes of the chain since `mark` count.
+/// The start of the key of a report from a side thread.
+#[cfg(feature = "subthreads")]
+pub const REPORT_KEY: &str = "thread:";
+
+/// How many wakes of the chain since `mark` count. The report of a side
+/// thread is not a wake that the assistant booked, so it takes no place.
 fn chained_count(tx: &Transaction<'_>, mark: i64) -> rusqlite::Result<i64> {
     tx.query_row(
-        "SELECT COUNT(*) FROM wakes WHERE id > ?1 AND status != 'cancelled'",
+        "SELECT COUNT(*) FROM wakes WHERE id > ?1 AND status != 'cancelled' \
+         AND (key IS NULL OR key NOT LIKE 'thread:%')",
         params![mark],
         |row| row.get(0),
     )

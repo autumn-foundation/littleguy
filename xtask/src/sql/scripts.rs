@@ -18,7 +18,7 @@ use super::{SqlArgs, ask, phase, serve, snapshot};
 
 /// The config lines of the run: the scripts and the sandbox that they need.
 /// No script runs, so the backend only has to start.
-const CONFIG: &str = "\n[sandbox]\nbackend = \"process\"\n\n[scripts]\n";
+pub(super) const CONFIG: &str = "\n[sandbox]\nbackend = \"process\"\n\n[scripts]\n";
 
 /// The requests of one view of a tab, in the order of `Counts::of` in
 /// `crates/littleguy/src/web/pages.rs`.
@@ -26,7 +26,7 @@ const VIEW: [&str; 4] = ["plans", "skills", "patches", "scripts"];
 
 /// Fills `memory.db` and the scripts folder of `home` with `scripts` kept
 /// scripts, through the public calls of the store.
-fn seed(root: &Path, home: &Path, scripts: u32) -> Result<()> {
+pub(super) fn seed(root: &Path, home: &Path, scripts: u32) -> Result<()> {
     sh::cargo()
         .args([
             "run",
@@ -53,7 +53,7 @@ fn seed(root: &Path, home: &Path, scripts: u32) -> Result<()> {
 
 /// Waits until the daemon vetted each draft and each add of the fixture, so
 /// no vet runs beside a measured read, and each script and draft shows one.
-fn vetted(socket: &Path) -> Result<()> {
+pub(super) fn vetted(socket: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let answer = ask(socket, &serde_json::json!({"kind": "scripts"}))?;

@@ -114,6 +114,8 @@ mod skill_listing;
 pub mod skill_vets;
 pub mod sql_profile;
 #[cfg(feature = "subthreads")]
+pub mod subthread_asks;
+#[cfg(feature = "subthreads")]
 pub mod subthreads;
 #[cfg(feature = "skills")]
 pub mod task_skills;
@@ -132,7 +134,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 46;
+pub const SCHEMA_VERSION: i64 = 47;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -193,7 +195,22 @@ CREATE TABLE IF NOT EXISTS subthreads (
     opener     TEXT NOT NULL,
     phase      TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
-    active_ms  INTEGER NOT NULL
+    active_ms  INTEGER NOT NULL,
+    outside    INTEGER NOT NULL DEFAULT 0,
+    colleague  INTEGER NOT NULL DEFAULT 0,
+    attended   INTEGER NOT NULL DEFAULT 1,
+    owes       INTEGER NOT NULL DEFAULT 0,
+    stopping   INTEGER NOT NULL DEFAULT 0,
+    base       TEXT
+);
+CREATE TABLE IF NOT EXISTS subthread_asks (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    key      TEXT NOT NULL UNIQUE,
+    thread   INTEGER NOT NULL,
+    text     TEXT NOT NULL,
+    attended INTEGER NOT NULL,
+    at_ms    INTEGER NOT NULL,
+    state    TEXT NOT NULL DEFAULT 'waits'
 );
 CREATE TABLE IF NOT EXISTS kept_answers (
     approval INTEGER PRIMARY KEY,
@@ -726,6 +743,8 @@ CREATE TABLE IF NOT EXISTS fact_ends (
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE UNIQUE INDEX IF NOT EXISTS approvals_notice ON approvals (notice);
 CREATE INDEX IF NOT EXISTS subthreads_active ON subthreads (active_ms, id);
+CREATE INDEX IF NOT EXISTS subthread_asks_thread ON subthread_asks (thread, state, id);
+CREATE INDEX IF NOT EXISTS subthread_asks_state ON subthread_asks (state, thread);
 CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
 CREATE INDEX IF NOT EXISTS goals_status ON goals (status, next_check_ms);
@@ -825,6 +844,7 @@ const TABLES: &[&str] = &[
     "episode_clears",
     "approvals",
     "subthreads",
+    "subthread_asks",
     "ideas",
     "idea_notes",
     "goals",
@@ -1853,6 +1873,15 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 46 (ADR `a-littleguy-has-side-threads`): the side thread that
     // asks. None is the main chat, so each old row is one of the main chat.
     ("approvals", "subthread", "INTEGER"),
+    // Version 47 (ADR `a-littleguy-has-side-threads`): the marks that a
+    // thread started with, who watches its turn, whether the turn owes the
+    // main chat a report, whether it stops, and the files of the last merge.
+    ("subthreads", "outside", "INTEGER NOT NULL DEFAULT 0"),
+    ("subthreads", "colleague", "INTEGER NOT NULL DEFAULT 0"),
+    ("subthreads", "attended", "INTEGER NOT NULL DEFAULT 1"),
+    ("subthreads", "owes", "INTEGER NOT NULL DEFAULT 0"),
+    ("subthreads", "stopping", "INTEGER NOT NULL DEFAULT 0"),
+    ("subthreads", "base", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

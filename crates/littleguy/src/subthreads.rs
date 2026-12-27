@@ -74,6 +74,14 @@ pub trait Files: std::fmt::Debug + Send + Sync {
     ///
     /// Returns an error when the ship cannot start.
     fn ship(&self, folder: &str, file: &Path) -> anyhow::Result<Box<dyn Send>>;
+
+    /// Ships the workspace files beside `file` once, for a change that no
+    /// turn makes. It blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store refuses a file.
+    fn ship_workspace(&self, folder: &str, file: &Path) -> anyhow::Result<()>;
 }
 
 /// The longest name that a thread takes from its first message, in
@@ -103,7 +111,8 @@ pub fn system_tail(id: SubthreadId) -> String {
          the owner goes on beside it, and other threads can run too. You share your memory, \
          skills and tools with them, not the conversation: `read_main_chat` reads the main \
          chat. Your workspace files are a copy from the start of this thread. Stay on the job \
-         of this thread. Your wakes and heartbeats run in the main chat."
+         of this thread. When your main chat gave you the job, your last message is your \
+         report to it, so say there what you did and what is open. Your wakes and heartbeats run in the main chat."
     )
 }
 

@@ -292,7 +292,11 @@ pub(super) async fn show(
                     @if entry.phase == SubthreadPhase::Working { (running(id, turns)) }
                 },
                 send: (entry.phase != SubthreadPhase::Archived).then(|| format!("{base}/chat")).as_deref(),
-                hints: &html! {},
+                draft: "",
+                hints: &html! {
+                    " · "
+                    a #to-main href=(format!("/?from={}", id.get())) { "Send to main chat" }
+                },
             }))
         }
     };

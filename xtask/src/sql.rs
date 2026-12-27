@@ -34,6 +34,9 @@
 //! With `--scripts`, the run profiles the scripts listing alone, on a
 //! library of that many kept scripts (`sql/scripts.rs`).
 //!
+//! With `--workspace`, the run profiles one view of each tab of the
+//! workspace page over HTTP (`sql/workspace.rs`).
+//!
 //! With `--ticks`, the run profiles one heartbeat alone, on the tick log of
 //! that many days (`sql/ticks.rs`).
 //!
@@ -61,6 +64,7 @@ use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 mod scripts;
 mod ticks;
 mod times;
+mod workspace;
 
 /// Arguments of `cargo xtask profile sql`.
 #[derive(Debug, Args)]
@@ -85,6 +89,11 @@ pub struct SqlArgs {
     /// no history.
     #[arg(long, conflicts_with_all = ["turns", "ticks"])]
     pub scripts: Option<u32>,
+    /// Profile one view of each tab of the workspace page, with this many
+    /// kept skills, this many kept scripts and no history. The engine takes
+    /// at most 32 skills.
+    #[arg(long, conflicts_with_all = ["turns", "skills", "scripts", "ticks"])]
+    pub workspace: Option<u32>,
     /// Profile one heartbeat alone, on the tick log of this many days and
     /// no history. It waits up to two minutes for the tick.
     #[arg(long, conflicts_with = "turns")]
@@ -765,6 +774,9 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     }
     if let Some(scripts) = args.scripts {
         return scripts::run(root, &lg_bin, &home, &log, scripts, args);
+    }
+    if let Some(size) = args.workspace {
+        return workspace::run(root, &lg_bin, &home, &log, size, args);
     }
     if let Some(days) = args.ticks {
         return ticks::run(root, &lg_bin, &home, &log, days, args);

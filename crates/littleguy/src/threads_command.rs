@@ -22,6 +22,14 @@ pub enum ThreadsCommand {
         /// The number of the thread, from `lg threads`.
         thread: SubthreadId,
     },
+    /// Send a side thread to the main chat, which reads it and goes on from
+    /// there.
+    Send {
+        /// The number of the thread.
+        thread: SubthreadId,
+        /// What the main chat should do with it.
+        note: Vec<String>,
+    },
     /// Give a side thread another name.
     Rename {
         /// The number of the thread.
@@ -53,6 +61,10 @@ impl ThreadsCommand {
                 title: name,
             },
             Some(Self::Show { thread }) => beside(Some(thread), Request::History),
+            Some(Self::Send { thread, note }) => Request::Chat {
+                message_id: client::fresh_message_id(),
+                text: to_main(thread, &note.join(" ")),
+            },
             Some(Self::Rename { thread, name }) => Request::SubthreadRename {
                 thread,
                 title: name,
@@ -73,5 +85,33 @@ pub fn beside(thread: Option<SubthreadId>, request: Request) -> Request {
             request: Box::new(request),
         },
         None => request,
+    }
+}
+
+/// The message that sends the owner's side thread `id` to the main chat, with
+/// the words `note` of the owner after it.
+///
+/// The main chat reads the thread itself, so the message carries no text of
+/// the thread as words of the owner.
+#[must_use]
+pub fn to_main(id: SubthreadId, note: &str) -> String {
+    let note = note.trim();
+    let gap = if note.is_empty() { "" } else { " " };
+    format!("Read side thread {id} with read_thread, and go on from there.{gap}{note}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_goes_to_the_main_chat_with_the_words_of_the_owner() {
+        let id = SubthreadId::new(3).unwrap();
+        let plain = to_main(id, "  ");
+        assert_eq!(
+            plain,
+            "Read side thread #3 with read_thread, and go on from there."
+        );
+        assert_eq!(to_main(id, " Ship it. "), format!("{plain} Ship it."));
     }
 }

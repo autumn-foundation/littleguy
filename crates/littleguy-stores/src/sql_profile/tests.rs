@@ -428,12 +428,12 @@ mod pauses {
         let mut watch = Watch::new(t0);
         // The process stops after the note at t0 and runs again at 600 s.
         watch.note(t0 + secs(600));
-        // A call from 0.5 s to 600.2 s spent all but about a second paused.
+        // A call from 0.5 s to 600.2 s ran for 0.2 s.
         let start = t0 + Duration::from_millis(500);
         let end = t0 + Duration::from_millis(600_200);
         assert_eq!(
             watch.paused_within(start, end),
-            secs(600).saturating_sub(TICK)
+            Duration::from_millis(599_500)
         );
         // A call after the resume saw no pause.
         assert_eq!(
@@ -448,7 +448,7 @@ mod pauses {
         let watch = Watch::new(t0);
         // No note since t0, and the call ends 1,800 s later.
         let paused = watch.paused_within(t0, t0 + secs(1_800));
-        assert_eq!(paused, secs(1_800).saturating_sub(TICK));
+        assert_eq!(paused, secs(1_800));
     }
 
     #[test]
@@ -460,27 +460,65 @@ mod pauses {
     }
 }
 
+/// A profiler whose process stood still from 700 s to `awake` before now.
+fn paused_until(awake: Duration) -> Arc<Profiler> {
+    let (profiler, _conn) = profiled(Duration::from_millis(50));
+    let now = Instant::now();
+    let mut watch = pause::Watch::new(now.checked_sub(Duration::from_secs(700)).unwrap());
+    watch.note(now.checked_sub(awake).unwrap());
+    profiler.set_watch(watch);
+    profiler
+}
+
 #[test]
 fn a_slow_call_says_how_much_of_it_was_a_pause() {
-    let (profiler, _conn) = profiled(Duration::from_millis(50));
-    // The watch last noted the time 700 s ago, so the process stood still.
-    profiler.set_watch(pause::Watch::new(
-        Instant::now()
-            .checked_sub(Duration::from_secs(700))
-            .unwrap(),
-    ));
+    let profiler = paused_until(Duration::from_secs(2));
     profiler.call(
         DbName::OAuth,
         here(),
         Duration::ZERO,
         Duration::from_secs(650),
     );
-    let slow = profiler.snapshot().slow_list;
-    let call = slow
+    let snapshot = profiler.snapshot();
+    let call = snapshot
+        .slow_list
         .iter()
         .find(|slow| slow.kind == SlowKind::Call)
         .unwrap();
     assert!(call.paused > Duration::from_secs(640), "{call:?}");
+    // The totals hold the time that code ran, not the pause.
+    let site = &snapshot.sites[0];
+    assert!(site.max_held < Duration::from_secs(3), "{site:?}");
+}
+
+/// The fleet logs showed waits of 600 s that were all pause.
+#[test]
+fn a_call_that_only_paused_is_not_slow() {
+    let profiler = paused_until(Duration::from_millis(1));
+    let long = Duration::from_secs(600);
+    profiler.call(DbName::OAuth, here(), long, Duration::ZERO);
+    profiler.call(DbName::OAuth, here(), Duration::ZERO, long);
+    profiler.statement(DbName::OAuth, "SELECT 1", long, Counters::default());
+    let slow = profiler.snapshot().slow_list;
+    assert!(slow.is_empty(), "{slow:?}");
+}
+
+/// SQLite takes the time of a statement from the wall clock. The clock
+/// jumps at a wake, so a statement once took 666 s in a call of 601 s.
+#[test]
+fn a_statement_never_outlasts_its_call() {
+    let (profiler, mut conn) = profiled(Duration::from_millis(50));
+    let inner = Arc::clone(&profiler);
+    profiler.run(DbName::OAuth, here(), Duration::ZERO, &mut conn, |_| {
+        inner.statement(
+            DbName::OAuth,
+            "SELECT 1",
+            Duration::from_secs(66),
+            Counters::default(),
+        );
+    });
+    let slow = profiler.snapshot().slow_list;
+    assert!(slow.is_empty(), "{slow:?}");
 }
 
 #[test]

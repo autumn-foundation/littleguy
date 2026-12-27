@@ -518,10 +518,7 @@ impl Durability {
         let settings = ReplicationSettings {
             database_path: tenant.runtime.clone(),
             root: runtime_root(&self.prefix, &tenant.key),
-            // A verification restores the whole file. An operator starts
-            // it. No timer starts it.
-            verify_interval: None,
-            ..self.settings.clone()
+            ..runtime_settings(&self.settings)
         };
         let shipper = start_shipper(
             settings,
@@ -1566,6 +1563,29 @@ fn replication_settings(config: &DurabilityConfig, root: &Path) -> ReplicationSe
         max_wal_bytes: defaults.max_wal_bytes,
         retention: Duration::from_secs(defaults.retention_hours.max(1).saturating_mul(3600)),
         verify_interval: defaults.verify_interval(),
+    }
+}
+
+/// How often a runtime file ships a new base snapshot.
+///
+/// A snapshot reads the whole file, compresses it onto the same disk and
+/// uploads it. The runtime file holds each run of `[runs] keep_days`, so it
+/// reaches gigabytes. With the hourly default of autumn-web, one agent
+/// spent 18 minutes of each hour on a file of 2.6 GB, and each query beside
+/// it was slow. The WAL ships every few seconds either way, so a longer
+/// interval loses no write. A restore replays up to a day of WAL (ADR
+/// `the-runtime-ships-a-daily-snapshot`).
+const RUNTIME_SNAPSHOT_EVERY: Duration = Duration::from_hours(24);
+
+/// The settings of the replication of a runtime file, from those of the
+/// tenant. The caller sets its path and its root.
+fn runtime_settings(tenant: &ReplicationSettings) -> ReplicationSettings {
+    ReplicationSettings {
+        snapshot_interval: RUNTIME_SNAPSHOT_EVERY,
+        // A verification restores the whole file. An operator starts it. No
+        // timer starts it.
+        verify_interval: None,
+        ..tenant.clone()
     }
 }
 

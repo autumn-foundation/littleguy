@@ -2,7 +2,10 @@
 
 ## Status
 
-Proposed, 2026-12-27. Mark sent SkillLens beside the two designs on skills.
+Accepted in part, 2026-12-27: `propose_skill` and the editor of the
+improvement loop have the text. The starting metaskill keeps its text until
+a measured run of both texts, which needs a model key and an agent with kept
+cases. Mark sent SkillLens beside the two designs on skills.
 It amends the text of `propose_skill` (ADR 0024) and the starting metaskill
 (ADR `a-metaskill-writes-the-skill`).
 

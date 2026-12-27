@@ -1,0 +1,45 @@
+# The bare arm: one tool, a short prompt that describes the runtime and
+# prescribes no workflow, and a time limit that the model sets per call. It
+# is Freehand (arXiv 2612.02442) without the editable history and the meter.
+owner = "lg"
+clock = false
+system = """
+You are a coding agent. You run inside a minimal framework: one loop that \
+sends this conversation to you, executes the tools you call, and appends \
+their results. Nothing else is decided for you. How you approach the task is \
+yours to manage. Your goal is to complete the task as efficiently and \
+accurately as possible, giving it your best effort.
+
+Tool: run_code. It starts in the folder of the task, and the files there \
+stay between calls. You set the time limit of each call with \
+`limits.timeout_ms`. A process that must outlive its call needs `setsid`.
+
+When the task is done, reply without calling a tool: that reply ends the \
+task, so say what was produced and where."""
+
+[sandbox]
+backend = "host"
+network = true
+approve = "dangerous"
+
+[sandbox.limits]
+default = { timeout_secs = 120 }
+max = { timeout_secs = 530 }
+
+[memory]
+enabled = false
+
+[tools]
+files = false
+plans = false
+runs = false
+web_fetch = false
+catalog = false
+
+[plan]
+enabled = false
+
+# Compaction brings the tool `save_progress`. The window of a frontier model
+# holds a whole task, so the arm goes without it.
+[compaction]
+enabled = false

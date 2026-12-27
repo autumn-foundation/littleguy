@@ -1,0 +1,9 @@
+# The rival arm: Freehand itself (https://github.com/microsoft/FreeHand),
+# with its editable history and its meter. It needs the package `freehand-ai`
+# beside Harbor. The model and the effort come from the shared arguments.
+args = [
+    "--agent", "freehand.integrations.harbor:FreehandAgent",
+    "--ak", "provider=openai-chat",
+    "--ak", "api_base=https://openrouter.ai/api/v1",
+    "--ak", "api_key_env=OPENROUTER_API_KEY",
+]

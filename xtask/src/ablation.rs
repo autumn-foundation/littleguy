@@ -10,11 +10,16 @@
 //! - It runs each config on the same Harbor tasks with `harbor run`. The
 //!   config goes to `lg run` as the text of `LG_CONFIG_TOML`, so the agent
 //!   of the Harbor arguments must pass that variable through.
-//! - It reads the reward and the trajectory of each trial, pairs the
-//!   trials by task, and runs an exact `McNemar` test on each pair of
-//!   configs. Benjamini-Hochberg adjusts the p-values over the keys of the
-//!   run.
-//! - It writes one table per key to `docs/harness-ablations/`.
+//! - `--variant` adds a whole config, for a change that needs many keys at
+//!   once. `--rival` adds another harness, so littleguy meets it on the
+//!   same tasks (ADR `a-harness-that-decides-less`).
+//! - With `--lg`, it brings its own Harbor agent ([`harbor_agent`]).
+//! - It reads the reward, the tokens and the cost of each trial, and pairs
+//!   the arms by task. The passes get an exact sign-flip test, which is the
+//!   exact `McNemar` test with one run per task. The costs get an exact
+//!   signed-rank test. Benjamini-Hochberg adjusts both over the
+//!   comparisons of the run.
+//! - It writes one table per comparison to `docs/harness-ablations/`.
 //!
 //! The owner runs it and pays for it. CI never runs it. It refuses to start
 //! with no model key in the environment, and it prints the cost estimate
@@ -23,11 +28,20 @@
 //! config, so the order and the count of the `--set` arguments are free. It
 //! refuses a `--set` with no saved job.
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use smop::prelude::*;
+
+mod arms;
+mod harbor_agent;
+mod stats;
+
+use arms::{Arm, BASE, check_job_is_free, config_file, file_part, job_name, match_jobs};
+use stats::{benjamini_hochberg, sign_flip, signed_rank};
 
 /// The environment variables of a model key. One of them must be set.
 const MODEL_KEYS: [&str; 3] = ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
@@ -37,9 +51,6 @@ const CONFIG_TEXT_VAR: &str = "LG_CONFIG_TOML";
 
 /// The folder of the tables, from the root of the repository.
 const TABLES: &str = "docs/harness-ablations";
-
-/// The name of the base config in the jobs folder.
-const BASE: &str = "base";
 
 /// Arguments of `cargo xtask harness-ablation`.
 #[derive(Debug, Args)]
@@ -52,8 +63,27 @@ pub struct AblationArgs {
     pub config: PathBuf,
     /// One variant: a dotted key and a TOML value, such as
     /// `plan.enabled=false`. Give it once per key.
-    #[arg(long = "set", required = true)]
+    #[arg(long = "set", required_unless_present_any = ["variants", "rivals"])]
     pub sets: Vec<String>,
+    /// One variant with a config of its own: `NAME=FILE`, such as
+    /// `bare=bare.toml`.
+    #[arg(long = "variant")]
+    pub variants: Vec<String>,
+    /// Another harness on the same tasks: `NAME=FILE`. The TOML file holds
+    /// `args`, its own arguments of `harbor run`, such as its `--agent`.
+    #[arg(long = "rival")]
+    pub rivals: Vec<String>,
+    /// The Linux `lg` that runs in each task container. The command then
+    /// brings its own Harbor agent. Without it, name an agent after `--`.
+    #[arg(long)]
+    pub lg: Option<PathBuf>,
+    /// One task of the set, by name. Repeat it for more. Without it, each
+    /// task of the folder runs, up to `--limit`.
+    #[arg(long = "task")]
+    pub only: Vec<String>,
+    /// The runs of each task under each arm.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+    pub samples: u32,
     /// The model, as the table names it, such as `nemotron-3-30b`.
     #[arg(long)]
     pub model: String,
@@ -67,9 +97,19 @@ pub struct AblationArgs {
     /// The output price of the model, in USD per million tokens.
     #[arg(long)]
     pub price_out: f64,
+    /// The price of a cached input token, in USD per million. With it, each
+    /// cost comes from the tokens of the trial and these prices, so two
+    /// harnesses meet on one price list. Without it, a cost is what the
+    /// harness reported.
+    #[arg(long)]
+    pub price_cached: Option<f64>,
     /// The input tokens of one task, for the estimate.
     #[arg(long, default_value_t = 500_000)]
     pub input_tokens: u64,
+    /// The part of the input tokens that the cache holds, for the estimate.
+    /// It counts only with `--price-cached`.
+    #[arg(long, default_value_t = 0.8)]
+    pub cached_share: f64,
     /// The output tokens of one task, for the estimate.
     #[arg(long, default_value_t = 20_000)]
     pub output_tokens: u64,
@@ -90,83 +130,43 @@ fn float(n: impl TryInto<u32>) -> f64 {
     f64::from(n.try_into().unwrap_or(u32::MAX))
 }
 
-/// One variant: a key and its value.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Variant {
-    /// The dotted key.
-    pub key: String,
-    /// The value.
-    pub value: toml::Value,
-}
-
-/// The variant of `text`: `key=value`, where the value is TOML.
-///
-/// # Errors
-///
-/// Fails when the text has no `=`, an empty key, or a value that is not TOML.
-pub fn variant(text: &str) -> Result<Variant> {
-    let (key, value) = text
-        .split_once('=')
-        .with_context(|| format!("`{text}` is not key=value"))?;
-    let key = key.trim();
-    if key.is_empty() || key.split('.').any(str::is_empty) {
-        bail!("`{key}` is not a dotted key");
-    }
-    let parsed: toml::Table = toml::from_str(&format!("v = {}", value.trim()))
-        .with_context(|| format!("`{value}` is not a TOML value"))?;
-    let value = parsed.get("v").cloned().context("no value")?;
-    Ok(Variant {
-        key: key.to_owned(),
-        value,
-    })
-}
-
-/// `base` with `variant` set.
-///
-/// # Errors
-///
-/// Fails when a part of the key is a value that is not a table, or the
-/// variant changes nothing.
-pub fn with_variant(base: &toml::Table, variant: &Variant) -> Result<toml::Table> {
-    let mut out = base.clone();
-    let parts: Vec<&str> = variant.key.split('.').collect();
-    let (last, heads) = parts.split_last().context("an empty key")?;
-    let mut table = &mut out;
-    for head in heads {
-        table = table
-            .entry((*head).to_owned())
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .with_context(|| format!("`{head}` of `{}` is not a table", variant.key))?;
-    }
-    table.insert((*last).to_owned(), variant.value.clone());
-    if &out == base {
-        bail!(
-            "`{}` already is `{}` in the base config",
-            variant.key,
-            variant.value
-        );
-    }
-    Ok(out)
-}
-
 /// The cost estimate of a run, in USD.
 #[must_use]
-pub fn estimate(args: &AblationArgs, configs: usize, tasks: usize) -> f64 {
-    let per_task = float(args.input_tokens)
-        .mul_add(args.price_in, float(args.output_tokens) * args.price_out)
-        / 1_000_000.0;
-    per_task * float(configs) * float(tasks)
+pub fn estimate(args: &AblationArgs, arms: usize, tasks: usize) -> f64 {
+    let input = float(args.input_tokens);
+    let cached = args.price_cached.map_or(0.0, |_| input * args.cached_share);
+    let per_task = (input - cached).mul_add(
+        args.price_in,
+        cached.mul_add(
+            args.price_cached.unwrap_or(0.0),
+            float(args.output_tokens) * args.price_out,
+        ),
+    ) / 1_000_000.0;
+    per_task * float(arms) * float(tasks) * float(args.samples)
 }
 
-/// One trial: the outcome of one task under one config.
+/// The prices of a million tokens, in USD.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Prices {
+    /// An input token that the cache does not hold.
+    pub input: f64,
+    /// An input token from the cache.
+    pub cached: f64,
+    /// An output token.
+    pub output: f64,
+}
+
+/// One trial: one run of one task under one arm.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trial {
     /// Whether the verifier passed the task.
     pub passed: bool,
-    /// The cost of the trial, when the trajectory says it.
+    /// Whether the trial broke outside the task: Harbor recorded an
+    /// exception, or no verifier ran.
+    pub broken: bool,
+    /// The cost of the trial, when it is known.
     pub cost: Option<f64>,
-    /// The agent steps of the trial, when the trajectory holds them.
+    /// The model calls of the trial, when the harness counts them.
     pub turns: Option<u64>,
 }
 
@@ -175,17 +175,20 @@ fn task_of(folder: &str) -> &str {
     folder.split_once("__").map_or(folder, |(task, _)| task)
 }
 
+/// The JSON of the file at `path`, when it reads.
+fn json_of(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
 /// The reward of a trial folder: `verifier/reward.txt`, or the reward of
 /// the verifier in `result.json`.
-fn reward(trial: &Path) -> Option<f64> {
+fn reward(trial: &Path, result: Option<&Value>) -> Option<f64> {
     if let Ok(text) = std::fs::read_to_string(trial.join("verifier").join("reward.txt"))
         && let Ok(reward) = text.trim().parse::<f64>()
     {
         return Some(reward);
     }
-    let text = std::fs::read_to_string(trial.join("result.json")).ok()?;
-    let result: Value = serde_json::from_str(&text).ok()?;
-    result
+    result?
         .pointer("/verifier_result/rewards/reward")
         .and_then(Value::as_f64)
 }
@@ -208,120 +211,149 @@ pub fn metrics(trajectory: &Value) -> (Option<f64>, Option<u64>) {
     (cost, turns)
 }
 
-/// The trials of a Harbor job folder, by task, in task order. A trial
-/// with no reward counts as failed: the agent or the verifier broke.
+/// The cost of the tokens that `result` counts, at `prices`. Harbor counts
+/// the cached tokens inside the input tokens.
+fn priced(result: &Value, prices: Prices) -> Option<f64> {
+    let count = |name: &str| {
+        result
+            .pointer(&format!("/agent_result/{name}"))
+            .and_then(Value::as_u64)
+    };
+    let input = float(count("n_input_tokens")?);
+    let cached = float(count("n_cache_tokens").unwrap_or(0)).min(input);
+    let output = float(count("n_output_tokens")?);
+    let usd = (input - cached).mul_add(
+        prices.input,
+        cached.mul_add(prices.cached, output * prices.output),
+    );
+    Some(usd / 1_000_000.0)
+}
+
+/// The trial in the folder `path`.
+fn trial(path: &Path, prices: Option<Prices>) -> Trial {
+    let result = json_of(&path.join("result.json"));
+    let trajectory = json_of(&path.join("agent").join("trajectory.json"));
+    let (reported, steps) = trajectory.as_ref().map_or((None, None), metrics);
+    let agent = |name: &str| result.as_ref()?.pointer(&format!("/agent_result/{name}"));
+    let reward = reward(path, result.as_ref());
+    let raised = result
+        .as_ref()
+        .and_then(|result| result.get("exception_info"))
+        .is_some_and(|info| !info.is_null());
+    Trial {
+        passed: reward.is_some_and(|reward| reward >= 1.0),
+        broken: raised || reward.is_none(),
+        // One price list for each arm. A trial with no count of its
+        // tokens has no cost then, never one from another list.
+        cost: prices.map_or_else(
+            || reported.or_else(|| agent("cost_usd").and_then(Value::as_f64)),
+            |prices| result.as_ref().and_then(|result| priced(result, prices)),
+        ),
+        turns: agent("metadata/turn").and_then(Value::as_u64).or(steps),
+    }
+}
+
+/// The trials of a Harbor job folder by task, in task order. A trial with
+/// no reward counts as failed: the agent or the verifier broke.
 ///
 /// # Errors
 ///
 /// Fails when the folder does not read.
-pub fn trials(job: &Path) -> Result<Vec<(String, Trial)>> {
-    let mut out = Vec::new();
+pub fn trials(job: &Path, prices: Option<Prices>) -> Result<BTreeMap<String, Vec<Trial>>> {
+    let mut out: BTreeMap<String, Vec<Trial>> = BTreeMap::new();
     for entry in std::fs::read_dir(job).with_context(|| format!("reading {}", job.display()))? {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        let path = entry.path();
-        let trajectory = std::fs::read_to_string(path.join("agent").join("trajectory.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-        let (cost, turns) = trajectory.as_ref().map_or((None, None), metrics);
-        out.push((
-            task_of(&name).to_owned(),
-            Trial {
-                passed: reward(&path).is_some_and(|reward| reward >= 1.0),
-                cost,
-                turns,
-            },
-        ));
+        out.entry(task_of(&name).to_owned())
+            .or_default()
+            .push(trial(&entry.path(), prices));
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out.dedup_by(|a, b| a.0 == b.0);
     Ok(out)
 }
 
-/// The exact two-sided `McNemar` p-value of `only_a` pairs that pass only
-/// under A and `only_b` pairs that pass only under B: a binomial test of
-/// the discordant pairs at one half.
-#[must_use]
-pub fn mcnemar(only_a: u64, only_b: u64) -> f64 {
-    let n = only_a + only_b;
-    if n == 0 {
-        return 1.0;
-    }
-    let k = only_a.min(only_b);
-    // The sum of C(n, i) / 2^n for i in 0..=k. Each term is built in log
-    // space: 2^-n underflows to zero for n over 1074, and C(n, i)
-    // overflows. The terms rise up to i = n / 2, so the last term is the
-    // largest, and the sum factors it out before it leaves log space.
-    let mut logs = Vec::with_capacity(usize::try_from(k).unwrap_or(0) + 1);
-    let mut log = float(n) * 0.5_f64.ln();
-    logs.push(log);
-    for i in 0..k {
-        log += (float(n - i) / float(i + 1)).ln();
-        logs.push(log);
-    }
-    let top = log;
-    let sum: f64 = logs.iter().map(|term| (term - top).exp()).sum();
-    (2.0_f64.ln() + top + sum.ln()).exp().min(1.0)
+/// The runs of one task under one arm, summed up.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Outcome {
+    /// The runs that passed.
+    pub passes: u32,
+    /// The runs.
+    pub runs: u32,
+    /// The runs that broke outside the task.
+    pub broken: u32,
+    /// The mean cost of the runs with a known cost.
+    pub cost: Option<f64>,
+    /// The mean turns of the runs that count them.
+    pub turns: Option<f64>,
 }
 
-/// The Benjamini-Hochberg adjusted values of `p`, in the order of `p`.
-#[must_use]
-pub fn benjamini_hochberg(p: &[f64]) -> Vec<f64> {
-    let m = p.len();
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_by(|&a, &b| p[a].total_cmp(&p[b]));
-    let mut q = vec![0.0; m];
-    let mut running = 1.0_f64;
-    for (rank, &at) in order.iter().enumerate().rev() {
-        let adjusted = (p[at] * float(m) / float(rank + 1)).min(1.0);
-        running = running.min(adjusted);
-        q[at] = running;
+impl Outcome {
+    /// The outcome of `trials`.
+    #[must_use]
+    pub fn of(trials: &[Trial]) -> Self {
+        let count = |keep: fn(&Trial) -> bool| {
+            u32::try_from(trials.iter().filter(|trial| keep(trial)).count()).unwrap_or(u32::MAX)
+        };
+        Self {
+            passes: count(|trial| trial.passed),
+            runs: count(|_| true),
+            broken: count(|trial| trial.broken),
+            cost: mean(trials.iter().map(|trial| trial.cost)),
+            turns: mean(trials.iter().map(|trial| trial.turns.map(float))),
+        }
     }
-    q
 }
 
-/// One paired comparison of the base and a variant.
+/// One paired comparison of two arms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Comparison {
-    /// The tasks with a trial under both configs, with each trial.
-    pub pairs: Vec<(String, Trial, Trial)>,
-    /// The tasks that passed only under the base.
-    pub only_base: u64,
-    /// The tasks that passed only under the variant.
-    pub only_variant: u64,
-    /// The exact `McNemar` p-value.
+    /// The tasks with a trial under both arms, with each outcome.
+    pub pairs: Vec<(String, Outcome, Outcome)>,
+    /// The tasks that passed more often under the first arm.
+    pub better_a: usize,
+    /// The tasks that passed more often under the second arm.
+    pub better_b: usize,
+    /// The exact p-value of the passes.
     pub p: f64,
+    /// The cost of the second arm as a part of the first: the geometric
+    /// mean over the tasks, so no single task decides it.
+    pub cost_ratio: Option<f64>,
+    /// The exact p-value of the costs.
+    pub cost_p: f64,
 }
 
-/// The comparison of the trials `base` and `variant`, paired by task. A
-/// task with a trial under only one config is left out.
+/// The comparison of the arms `a` and `b`, paired by task. A task with a
+/// trial under only one arm is left out.
 #[must_use]
-pub fn compare(base: &[(String, Trial)], variant: &[(String, Trial)]) -> Comparison {
-    let pairs: Vec<(String, Trial, Trial)> = base
+pub fn compare(a: &BTreeMap<String, Vec<Trial>>, b: &BTreeMap<String, Vec<Trial>>) -> Comparison {
+    let pairs: Vec<(String, Outcome, Outcome)> = a
         .iter()
-        .filter_map(|(task, a)| {
-            variant
-                .iter()
-                .find(|(other, _)| other == task)
-                .map(|(_, b)| (task.clone(), a.clone(), b.clone()))
+        .filter_map(|(task, trials)| {
+            b.get(task)
+                .map(|other| (task.clone(), Outcome::of(trials), Outcome::of(other)))
         })
         .collect();
-    let only_base = pairs
+    // Cross products, so a task with a lost run still compares two rates.
+    let passes: Vec<i64> = pairs
         .iter()
-        .filter(|(_, a, b)| a.passed && !b.passed)
-        .count() as u64;
-    let only_variant = pairs
+        .map(|(_, a, b)| {
+            i64::from(b.passes) * i64::from(a.runs) - i64::from(a.passes) * i64::from(b.runs)
+        })
+        .collect();
+    let costs: Vec<f64> = pairs
         .iter()
-        .filter(|(_, a, b)| !a.passed && b.passed)
-        .count() as u64;
+        .filter_map(|(_, a, b)| Some((b.cost? / a.cost?).ln()))
+        .filter(|log| log.is_finite())
+        .collect();
     Comparison {
-        p: mcnemar(only_base, only_variant),
+        better_a: passes.iter().filter(|d| **d < 0).count(),
+        better_b: passes.iter().filter(|d| **d > 0).count(),
+        p: sign_flip(&passes),
+        cost_ratio: mean(costs.iter().copied().map(Some)).map(f64::exp),
+        cost_p: signed_rank(&costs),
         pairs,
-        only_base,
-        only_variant,
     }
 }
 
@@ -345,228 +377,175 @@ pub struct Header<'a> {
     pub tasks: &'a str,
     /// The version of `lg`.
     pub lg: &'a str,
+    /// The price list of the costs, or `None` for the reported costs.
+    pub prices: Option<Prices>,
 }
 
-/// The table of one key, as Markdown.
+/// The adjusted p-values of one comparison.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Adjusted {
+    /// The passes.
+    pub passes: f64,
+    /// The costs.
+    pub cost: f64,
+}
+
+/// One row of the summary: an arm over each task.
+fn summary_row(label: &str, outcomes: &[&Outcome]) -> String {
+    let sum = |field: fn(&Outcome) -> u32| outcomes.iter().map(|o| field(o)).sum::<u32>();
+    format!(
+        "| {label} | {}/{} | {} | {} | {} |",
+        sum(|o| o.passes),
+        sum(|o| o.runs),
+        cell(mean(outcomes.iter().map(|o| o.cost)), 4),
+        cell(mean(outcomes.iter().map(|o| o.turns)), 1),
+        sum(|o| o.broken),
+    )
+}
+
+/// The table of the arms named `a` and `b`, as Markdown.
 #[must_use]
-pub fn table(header: &Header<'_>, variant: &Variant, comparison: &Comparison, q: f64) -> String {
+pub fn table(
+    header: &Header<'_>,
+    (a, b): (&str, &str),
+    comparison: &Comparison,
+    q: Adjusted,
+) -> String {
     let n = comparison.pairs.len();
-    let side = |pick: fn(&(String, Trial, Trial)) -> &Trial| {
-        let passed = comparison
-            .pairs
-            .iter()
-            .filter(|pair| pick(pair).passed)
-            .count();
-        let cost = mean(comparison.pairs.iter().map(|pair| pick(pair).cost));
-        let turns = mean(
-            comparison
-                .pairs
-                .iter()
-                .map(|pair| pick(pair).turns.map(float)),
-        );
-        (passed, cost, turns)
-    };
-    let (a_pass, a_cost, a_turns) = side(|pair| &pair.1);
-    let (b_pass, b_cost, b_turns) = side(|pair| &pair.2);
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "# Harness ablation: `{}` on {}\n",
-        variant.key, header.model
+        "# Harness ablation: {b} against {a} on {}\n",
+        header.model
     );
     let _ = writeln!(
         out,
-        "Model `{}`, task set `{}`, `lg` {}. Base against `{} = {}`, paired over {n} tasks. \
-         One run per task, as in arXiv 2609.20804, so a small gap can be noise.\n",
-        header.model, header.tasks, header.lg, variant.key, variant.value
-    );
-    let _ = writeln!(out, "| Config | Passed | Mean cost (USD) | Mean turns |");
-    let _ = writeln!(out, "| --- | --- | --- | --- |");
-    let _ = writeln!(
-        out,
-        "| base | {a_pass}/{n} | {} | {} |",
-        cell(a_cost, 4),
-        cell(a_turns, 1)
-    );
-    let _ = writeln!(
-        out,
-        "| `{} = {}` | {b_pass}/{n} | {} | {} |\n",
-        variant.key,
-        variant.value,
-        cell(b_cost, 4),
-        cell(b_turns, 1)
+        "Model `{}`, task set `{}`, `lg` {}. {a} against {b}, paired over {n} tasks. {}\n",
+        header.model,
+        header.tasks,
+        header.lg,
+        header.prices.map_or_else(
+            || String::from("Each cost is what the harness reported."),
+            |p| format!(
+                "Each cost is the tokens of the trial at {}/{}/{} USD per million input, \
+                 cached and output tokens.",
+                p.input, p.cached, p.output
+            )
+        )
     );
     let _ = writeln!(
         out,
-        "Exact McNemar: {} tasks pass only under the base, {} only under the variant, \
-         p = {:.4}. Benjamini-Hochberg over the keys of this run: q = {q:.4}.\n",
-        comparison.only_base, comparison.only_variant, comparison.p
+        "| Arm | Runs passed | Mean cost (USD) | Mean turns | Broken runs |"
+    );
+    let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
+    let first: Vec<&Outcome> = comparison.pairs.iter().map(|pair| &pair.1).collect();
+    let second: Vec<&Outcome> = comparison.pairs.iter().map(|pair| &pair.2).collect();
+    let _ = writeln!(out, "{}", summary_row(a, &first));
+    let _ = writeln!(out, "{}\n", summary_row(b, &second));
+    let _ = writeln!(
+        out,
+        "Passes: {} tasks pass more often under {a}, {} under {b}. Exact paired p = {:.4}, \
+         Benjamini-Hochberg q = {:.4}.\n",
+        comparison.better_a, comparison.better_b, comparison.p, q.passes
     );
     let _ = writeln!(
         out,
-        "| Task | Base | Variant | Base cost | Variant cost | Base turns | Variant turns |"
+        "Cost: the typical task costs {} times as much under {b} as under {a}. Exact \
+         signed-rank p = {:.4}, q = {:.4}.\n",
+        cell(comparison.cost_ratio, 2),
+        comparison.cost_p,
+        q.cost
+    );
+    let _ = writeln!(
+        out,
+        "A broken run counts as failed. A small gap can be noise: only a large gap shows on \
+         a small task set.\n"
+    );
+    let _ = writeln!(
+        out,
+        "| Task | {a} passed | {b} passed | {a} cost | {b} cost | {a} turns | {b} turns |"
     );
     let _ = writeln!(out, "| --- | --- | --- | --- | --- | --- | --- |");
-    let mark = |passed: bool| if passed { "pass" } else { "fail" };
     for (task, a, b) in &comparison.pairs {
         let _ = writeln!(
             out,
-            "| {task} | {} | {} | {} | {} | {} | {} |",
-            mark(a.passed),
-            mark(b.passed),
+            "| {task} | {}/{} | {}/{} | {} | {} | {} | {} |",
+            a.passes,
+            a.runs,
+            b.passes,
+            b.runs,
             cell(a.cost, 4),
             cell(b.cost, 4),
-            a.turns.map_or_else(|| String::from("-"), |t| t.to_string()),
-            b.turns.map_or_else(|| String::from("-"), |t| t.to_string()),
+            cell(a.turns, 1),
+            cell(b.turns, 1),
         );
     }
     out
 }
 
-/// The file name of `text`: each character that is not a letter, a digit,
-/// `.` or `-` becomes `-`.
-fn file_part(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect()
-}
-
-/// The name of the job of variant `index`.
-fn job_name(index: usize) -> String {
-    format!("variant-{index}")
-}
-
-/// The file of the config that the job `job` of `jobs` ran on.
-fn config_file(jobs: &Path, job: &str) -> PathBuf {
-    jobs.join(format!("{job}.toml"))
-}
-
-/// The config that the job `job` of `jobs` ran on, or `None` when the run
-/// saved none.
-fn saved_config(jobs: &Path, job: &str) -> Result<Option<toml::Table>> {
-    let path = config_file(jobs, job);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    toml::from_str(&text)
-        .map(Some)
-        .with_context(|| format!("{} is not TOML", path.display()))
-}
-
-/// Refuses a job folder that holds the trials of another config.
-///
-/// The config goes to Harbor in the environment, so Harbor cannot see that
-/// it changed. The saved config must name the config of the trials, or a
-/// later `--from` puts them under the wrong label.
+/// The count of the tasks that run: each `--task`, or the task folders up
+/// to the limit.
 ///
 /// # Errors
 ///
-/// Fails when the job exists and its saved config is not `config`.
-fn check_job_is_free(jobs: &Path, job: &str, config: &toml::Table) -> Result<()> {
-    if jobs.join(job).exists() && saved_config(jobs, job)?.as_ref() != Some(config) {
-        bail!(
-            "{} holds the trials of another config: move {} away, or read it with --from",
-            jobs.join(job).display(),
-            jobs.display()
-        );
+/// Fails when the folder does not read, or a `--task` is not in it.
+fn task_count(args: &AblationArgs) -> Result<usize> {
+    let tasks = &args.tasks;
+    if let Some(missing) = args.only.iter().find(|task| !tasks.join(task).is_dir()) {
+        bail!("{} has no task `{missing}`", tasks.display());
     }
-    Ok(())
-}
-
-/// The jobs of `jobs` that ran on `configs`, in the order of `configs`.
-///
-/// A job matches by its saved config. Its index is only the place of its
-/// `--set` in the run that made it, and says nothing about this command.
-///
-/// # Errors
-///
-/// Fails when the saved base config is not `base`, or a variant has no
-/// saved job. A run from before the base config was saved has no
-/// `base.toml`: its variants still hold every other key of the base.
-fn match_jobs(
-    jobs: &Path,
-    base: &toml::Table,
-    variants: &[Variant],
-    configs: &[toml::Table],
-) -> Result<Vec<String>> {
-    if saved_config(jobs, BASE)?.is_some_and(|saved| &saved != base) {
-        bail!(
-            "the base config is not the one of the run: see {}",
-            config_file(jobs, BASE).display()
-        );
+    if !args.only.is_empty() {
+        return Ok(args.only.len());
     }
-    let mut indexes = Vec::new();
-    for entry in std::fs::read_dir(jobs).with_context(|| format!("reading {}", jobs.display()))? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        let index = name
-            .strip_prefix("variant-")
-            .and_then(|rest| rest.strip_suffix(".toml"))
-            .and_then(|index| index.parse::<usize>().ok());
-        indexes.extend(index);
-    }
-    indexes.sort_unstable();
-    let mut saved = Vec::new();
-    for job in indexes.into_iter().map(job_name) {
-        // A run that stopped early leaves a config with no job.
-        if jobs.join(&job).is_dir()
-            && let Some(config) = saved_config(jobs, &job)?
-        {
-            saved.push((job, config));
-        }
-    }
-    variants
-        .iter()
-        .zip(configs)
-        .map(|(variant, config)| {
-            saved
-                .iter()
-                .find(|(_, saved)| saved == config)
-                .map(|(job, _)| job.clone())
-                .with_context(|| {
-                    format!(
-                        "no saved job of {} ran the base config with `{} = {}`",
-                        jobs.display(),
-                        variant.key,
-                        variant.value
-                    )
-                })
-        })
-        .collect()
-}
-
-/// The count of task folders of `tasks`, up to `limit`.
-fn task_count(tasks: &Path, limit: u32) -> Result<usize> {
     let mut count = 0usize;
     for entry in std::fs::read_dir(tasks).with_context(|| format!("reading {}", tasks.display()))? {
         if entry?.file_type()?.is_dir() {
             count += 1;
         }
     }
-    Ok(count.min(limit as usize))
+    Ok(count.min(args.limit as usize))
 }
 
-/// Runs `harbor run` on the config text `config`, into the job `job` of
-/// `jobs`.
-fn run_harbor(args: &AblationArgs, jobs: &Path, job: &str, config: &str) -> Result<()> {
-    sh::cmd("harbor")
-        .arg("run")
-        .arg("-p")
-        .arg(&args.tasks)
-        .arg("-o")
-        .arg(jobs)
-        .args(["--job-name", job, "-l", &args.limit.to_string()])
-        .args(&args.harbor)
-        .env(CONFIG_TEXT_VAR, config)
-        .echo()
-        .run()
+/// The arguments of `harbor run` for `arm`, into the job `job` of `jobs`.
+fn harbor_args(args: &AblationArgs, jobs: &Path, job: &str, arm: &Arm) -> Vec<OsString> {
+    let mut out: Vec<OsString> = vec!["run".into(), "-p".into(), args.tasks.clone().into()];
+    out.extend(["-o".into(), jobs.into(), "--job-name".into(), job.into()]);
+    out.extend(["-k".into(), args.samples.to_string().into()]);
+    if args.only.is_empty() {
+        out.extend(["-l".into(), args.limit.to_string().into()]);
+    }
+    for task in &args.only {
+        out.extend(["-i".into(), task.into()]);
+    }
+    match (&arm.rival, &args.lg) {
+        (Some(rival), _) => out.extend(rival.iter().map(OsString::from)),
+        (None, Some(lg)) => {
+            let mut binary = OsString::from("binary=");
+            binary.push(lg);
+            out.extend(["--agent".into(), harbor_agent::IMPORT_PATH.into()]);
+            out.extend(["--ak".into(), binary]);
+        }
+        (None, None) => {}
+    }
+    out.extend(args.harbor.iter().map(OsString::from));
+    out
+}
+
+/// Runs `harbor run` on `arm`, into the job `job` of `jobs`.
+fn run_harbor(args: &AblationArgs, jobs: &Path, job: &str, arm: &Arm) -> Result<()> {
+    let command = sh::cmd("harbor").args(harbor_args(args, jobs, job, arm));
+    let command = if arm.rival.is_some() {
+        command
+    } else {
+        let config = toml::to_string(&arm.saved).context("writing a config")?;
+        command.env(CONFIG_TEXT_VAR, config)
+    };
+    let command = if arm.rival.is_none() && args.lg.is_some() {
+        command.env("PYTHONPATH", harbor_agent::write(jobs)?)
+    } else {
+        command
+    };
+    command.echo().run()
 }
 
 /// The version of the workspace, which is the version of `lg`.
@@ -574,76 +553,131 @@ fn lg_version() -> String {
     String::from(env!("CARGO_PKG_VERSION"))
 }
 
+/// The arms of `args` after the base, in the order of the arguments.
+fn arms_of(args: &AblationArgs, base: &toml::Table) -> Result<Vec<Arm>> {
+    let arms: Vec<Arm> = args
+        .sets
+        .iter()
+        .map(|text| Arm::set(base, text))
+        .chain(args.variants.iter().map(|text| Arm::variant(base, text)))
+        .chain(args.rivals.iter().map(|text| Arm::rival(text)))
+        .collect::<Result<_>>()?;
+    let named: Vec<&str> = arms
+        .iter()
+        .filter(|arm| arm.named)
+        .map(|arm| arm.slug.as_str())
+        .collect();
+    if let Some(twice) = named
+        .iter()
+        .enumerate()
+        .find_map(|(at, name)| named[..at].contains(name).then_some(name))
+    {
+        bail!("two arms have the name `{twice}`");
+    }
+    Ok(arms)
+}
+
+/// The pairs of `arms` to compare, by index: the base (0) with each other
+/// arm, and the named arms with each other.
+fn pairs_of(arms: &[Arm]) -> Vec<(usize, usize)> {
+    (0..arms.len())
+        .flat_map(|a| (a + 1..arms.len()).map(move |b| (a, b)))
+        .filter(|&(a, b)| a == 0 || (arms[a].named && arms[b].named))
+        .collect()
+}
+
+/// Runs each arm of `arms` that is not free of another config, after the
+/// estimate. Returns whether it ran.
+fn run_arms(args: &AblationArgs, jobs: &Path, arms: &[Arm]) -> Result<bool> {
+    if !MODEL_KEYS
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
+    {
+        bail!(
+            "no model key in the environment: set one of {}",
+            MODEL_KEYS.join(", ")
+        );
+    }
+    if let Some(lg) = &args.lg
+        && !lg.is_file()
+    {
+        bail!("{} is not a file", lg.display());
+    }
+    let named = |index: usize| {
+        index
+            .checked_sub(1)
+            .map_or_else(|| String::from(BASE), job_name)
+    };
+    for (index, arm) in arms.iter().enumerate() {
+        check_job_is_free(jobs, &named(index), &arm.saved)?;
+    }
+    let tasks = task_count(args)?;
+    println!(
+        "{} arms x {tasks} tasks x {} runs x ({} input + {} output tokens) at {}/{} USD per \
+         million: about {:.2} USD.",
+        arms.len(),
+        args.samples,
+        args.input_tokens,
+        args.output_tokens,
+        args.price_in,
+        args.price_out,
+        estimate(args, arms.len(), tasks)
+    );
+    if !args.yes {
+        println!("Nothing ran. Pass --yes to run it.");
+        return Ok(false);
+    }
+    fs::create_dir_all(jobs)?;
+    for (index, arm) in arms.iter().enumerate() {
+        let job = named(index);
+        let text = toml::to_string(&arm.saved).context("writing the config of an arm")?;
+        fs::write_string(config_file(jobs, &job), &text)?;
+        run_harbor(args, jobs, &job, arm)?;
+    }
+    Ok(true)
+}
+
 /// Runs the command.
 ///
 /// # Errors
 ///
-/// Fails on a bad variant, a missing key, a failed Harbor run or a job
-/// folder that does not read.
+/// Fails on a bad arm, a missing key, a failed Harbor run or a job folder
+/// that does not read.
 pub fn run(args: &AblationArgs) -> Result<()> {
     let base_text = std::fs::read_to_string(&args.config)
         .with_context(|| format!("reading {}", args.config.display()))?;
     let base: toml::Table = toml::from_str(&base_text).context("the base config is not TOML")?;
-    let variants: Vec<Variant> = args
-        .sets
-        .iter()
-        .map(|text| variant(text))
-        .collect::<Result<_>>()?;
-    let configs: Vec<toml::Table> = variants
-        .iter()
-        .map(|variant| with_variant(&base, variant))
-        .collect::<Result<_>>()?;
+    let mut arms = vec![Arm::base(base.clone())];
+    arms.extend(arms_of(args, &base)?);
     let root = crate::repo_root();
     let jobs = args.from.clone().unwrap_or_else(|| {
         root.join("target")
             .join("harness-ablation")
             .join(file_part(&args.model))
     });
-    if args.from.is_none() {
-        if !MODEL_KEYS
-            .iter()
-            .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()))
-        {
-            bail!(
-                "no model key in the environment: set one of {}",
-                MODEL_KEYS.join(", ")
-            );
-        }
-        check_job_is_free(&jobs, BASE, &base)?;
-        for (index, config) in configs.iter().enumerate() {
-            check_job_is_free(&jobs, &job_name(index), config)?;
-        }
-        let tasks = task_count(&args.tasks, args.limit)?;
-        let usd = estimate(args, configs.len() + 1, tasks);
-        println!(
-            "{} configs x {tasks} tasks x ({} input + {} output tokens) at {}/{} USD per \
-             million: about {usd:.2} USD.",
-            configs.len() + 1,
-            args.input_tokens,
-            args.output_tokens,
-            args.price_in,
-            args.price_out
-        );
-        if !args.yes {
-            println!("Nothing ran. Pass --yes to run it.");
-            return Ok(());
-        }
-        fs::create_dir_all(&jobs)?;
-        fs::write_string(config_file(&jobs, BASE), &base_text)?;
-        run_harbor(args, &jobs, BASE, &base_text)?;
-        for (index, config) in configs.iter().enumerate() {
-            let text = toml::to_string(config).context("writing a variant config")?;
-            fs::write_string(config_file(&jobs, &job_name(index)), &text)?;
-            run_harbor(args, &jobs, &job_name(index), &text)?;
-        }
+    if args.from.is_none() && !run_arms(args, &jobs, &arms)? {
+        return Ok(());
     }
-    let matched = match_jobs(&jobs, &base, &variants, &configs)?;
-    let base_trials = trials(&jobs.join(BASE))?;
-    let comparisons: Vec<Comparison> = matched
+    let prices = args.price_cached.map(|cached| Prices {
+        input: args.price_in,
+        cached,
+        output: args.price_out,
+    });
+    let mut names = vec![String::from(BASE)];
+    names.extend(match_jobs(&jobs, &base, &arms[1..])?);
+    let outcomes: Vec<BTreeMap<String, Vec<Trial>>> = names
         .iter()
-        .map(|job| trials(&jobs.join(job)).map(|t| compare(&base_trials, &t)))
+        .map(|job| trials(&jobs.join(job), prices))
         .collect::<Result<_>>()?;
-    let q = benjamini_hochberg(&comparisons.iter().map(|c| c.p).collect::<Vec<_>>());
+    let pairs = pairs_of(&arms);
+    let comparisons: Vec<Comparison> = pairs
+        .iter()
+        .map(|&(a, b)| compare(&outcomes[a], &outcomes[b]))
+        .collect();
+    let adjust = |p: fn(&Comparison) -> f64| {
+        benjamini_hochberg(&comparisons.iter().map(p).collect::<Vec<_>>())
+    };
+    let (passes, costs) = (adjust(|c| c.p), adjust(|c| c.cost_p));
     let tasks_name = args.tasks.file_name().map_or_else(
         || args.tasks.display().to_string(),
         |name| name.to_string_lossy().into_owned(),
@@ -653,319 +687,28 @@ pub fn run(args: &AblationArgs) -> Result<()> {
         model: &args.model,
         tasks: &tasks_name,
         lg: &lg,
+        prices,
     };
     let out = root.join(TABLES);
     fs::create_dir_all(&out)?;
-    for ((variant, comparison), q) in variants.iter().zip(&comparisons).zip(q) {
-        let path = out.join(format!(
-            "{}-{}.md",
-            file_part(&args.model),
-            file_part(&variant.key)
-        ));
-        fs::write_string(&path, table(&header, variant, comparison, q))?;
+    for (at, (&(a, b), comparison)) in pairs.iter().zip(&comparisons).enumerate() {
+        let (a, b) = (&arms[a], &arms[b]);
+        // The table of a variant against the base keeps its short name.
+        let against = if a.slug == BASE {
+            String::new()
+        } else {
+            format!("-against-{}", a.slug)
+        };
+        let path = out.join(format!("{}-{}{against}.md", file_part(&args.model), b.slug));
+        let q = Adjusted {
+            passes: passes[at],
+            cost: costs[at],
+        };
+        fs::write_string(&path, table(&header, (&a.label, &b.label), comparison, q))?;
         println!("wrote {}", path.display());
     }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::*;
-
-    fn trial(passed: bool) -> Trial {
-        Trial {
-            passed,
-            cost: Some(0.5),
-            turns: Some(3),
-        }
-    }
-
-    #[test]
-    fn a_variant_reads_a_dotted_key_and_a_toml_value() {
-        let set = variant("plan.enabled=false").unwrap();
-        assert_eq!(set.key, "plan.enabled");
-        assert_eq!(set.value, toml::Value::Boolean(false));
-        let text = variant("projects.tools = \"shell\"").unwrap();
-        assert_eq!(text.value, toml::Value::String(String::from("shell")));
-        assert!(variant("plan.enabled").is_err());
-        assert!(variant("plan..enabled=true").is_err());
-        assert!(variant("plan.enabled=not toml").is_err());
-    }
-
-    #[test]
-    fn a_variant_changes_one_key_of_the_base() {
-        let base: toml::Table = toml::from_str("owner = \"lg\"\n[plan]\nops = \"all\"\n").unwrap();
-        let off = with_variant(&base, &variant("plan.enabled=false").unwrap()).unwrap();
-        assert_eq!(off["plan"]["enabled"], toml::Value::Boolean(false));
-        assert_eq!(off["plan"]["ops"], base["plan"]["ops"]);
-        assert_eq!(off["owner"], base["owner"]);
-        // A missing table is made.
-        let window = with_variant(&base, &variant("model.window=32000").unwrap()).unwrap();
-        assert_eq!(window["model"]["window"], toml::Value::Integer(32_000));
-        // A variant that changes nothing is refused: it would test nothing.
-        assert!(with_variant(&base, &variant("plan.ops=\"all\"").unwrap()).is_err());
-        // A key through a value that is not a table is refused.
-        assert!(with_variant(&base, &variant("owner.name=1").unwrap()).is_err());
-    }
-
-    #[test]
-    fn mcnemar_is_the_exact_binomial_test_of_the_discordant_pairs() {
-        assert!((mcnemar(0, 0) - 1.0).abs() < 1e-12);
-        // Two discordant pairs both one way: 2 * (1/4) = 0.5.
-        assert!((mcnemar(2, 0) - 0.5).abs() < 1e-12);
-        // Ten one way and none the other: 2 / 1024.
-        assert!((mcnemar(0, 10) - 2.0 / 1024.0).abs() < 1e-12);
-        // 1 against 9 of 10: 2 * (1 + 10) / 1024.
-        assert!((mcnemar(1, 9) - 22.0 / 1024.0).abs() < 1e-12);
-        // A balanced split is capped at 1.
-        assert!((mcnemar(5, 5) - 1.0).abs() < 1e-12);
-        assert_eq!(mcnemar(3, 7), mcnemar(7, 3));
-        // A large count stays finite.
-        assert!(mcnemar(400, 600).is_finite());
-        // A balanced split past the range of 2^-n is still 1, not 0.
-        assert!((mcnemar(600, 600) - 1.0).abs() < 1e-12);
-        assert!((mcnemar(5_000, 5_000) - 1.0).abs() < 1e-12);
-        // A split one step off balance stays near 1.
-        assert!(mcnemar(600, 601) > 0.9);
-        // A lopsided large split is tiny but not zero by underflow alone.
-        let lopsided = mcnemar(700, 500);
-        assert!(lopsided > 0.0 && lopsided < 1e-6);
-    }
-
-    #[test]
-    fn benjamini_hochberg_adjusts_in_the_input_order() {
-        let q = benjamini_hochberg(&[0.04, 0.01, 0.03]);
-        // Sorted: 0.01 * 3/1, 0.03 * 3/2, 0.04 * 3/3, made monotone.
-        let want = [0.04, 0.03, 0.04];
-        for (got, want) in q.iter().zip(want) {
-            assert!((got - want).abs() < 1e-12, "{q:?}");
-        }
-        assert_eq!(benjamini_hochberg(&[]), Vec::<f64>::new());
-        assert!((benjamini_hochberg(&[0.9])[0] - 0.9).abs() < 1e-12);
-    }
-
-    #[test]
-    fn the_metrics_count_the_agent_steps_and_read_the_cost() {
-        let trajectory = json!({
-            "steps": [
-                {"source": "system"},
-                {"source": "user"},
-                {"source": "agent"},
-                {"source": "agent"},
-            ],
-            "final_metrics": {"total_cost_usd": 0.25},
-        });
-        assert_eq!(metrics(&trajectory), (Some(0.25), Some(2)));
-        assert_eq!(metrics(&json!({})), (None, None));
-    }
-
-    #[test]
-    fn the_trials_of_a_job_pair_by_task() {
-        let job = tempfile_dir();
-        let write = |trial: &str, reward: Option<&str>, result: Option<Value>| {
-            let dir = job.join(trial);
-            std::fs::create_dir_all(dir.join("verifier")).unwrap();
-            std::fs::create_dir_all(dir.join("agent")).unwrap();
-            if let Some(reward) = reward {
-                std::fs::write(dir.join("verifier").join("reward.txt"), reward).unwrap();
-            }
-            if let Some(result) = result {
-                std::fs::write(dir.join("result.json"), result.to_string()).unwrap();
-            }
-            std::fs::write(
-                dir.join("agent").join("trajectory.json"),
-                json!({"steps": [{"source": "agent"}], "final_metrics": {"total_cost_usd": 0.1}})
-                    .to_string(),
-            )
-            .unwrap();
-        };
-        write("fix-parser__abc", Some("1\n"), None);
-        write("add-cli__def", Some("0"), None);
-        write(
-            "lint__ghi",
-            None,
-            Some(json!({"verifier_result": {"rewards": {"reward": 1.0}}})),
-        );
-        write("broken__jkl", None, None);
-        let found = trials(&job).unwrap();
-        let names: Vec<&str> = found.iter().map(|(task, _)| task.as_str()).collect();
-        assert_eq!(names, ["add-cli", "broken", "fix-parser", "lint"]);
-        let passed: Vec<bool> = found.iter().map(|(_, trial)| trial.passed).collect();
-        assert_eq!(passed, [false, false, true, true]);
-        assert_eq!(found[2].1.cost, Some(0.1));
-        assert_eq!(found[2].1.turns, Some(1));
-        std::fs::remove_dir_all(&job).unwrap();
-    }
-
-    fn tempfile_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "xtask-ablation-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    const BASE_TEXT: &str = "owner = \"lg\"\n[plan]\nenabled = true\n";
-
-    /// The jobs folder of a run of `sets` on `BASE_TEXT`.
-    fn saved_run(sets: &[&str]) -> PathBuf {
-        let jobs = tempfile_dir();
-        std::fs::create_dir_all(jobs.join(BASE)).unwrap();
-        std::fs::write(config_file(&jobs, BASE), BASE_TEXT).unwrap();
-        for (index, set) in sets.iter().enumerate() {
-            let config = with_variant(&toml::from_str(BASE_TEXT).unwrap(), &variant(set).unwrap());
-            let text = toml::to_string(&config.unwrap()).unwrap();
-            std::fs::create_dir_all(jobs.join(job_name(index))).unwrap();
-            std::fs::write(config_file(&jobs, &job_name(index)), text).unwrap();
-        }
-        jobs
-    }
-
-    /// The jobs of `sets` on the base config `base`.
-    fn matched(jobs: &Path, base: &str, sets: &[&str]) -> Result<Vec<String>> {
-        let base: toml::Table = toml::from_str(base)?;
-        let variants: Vec<Variant> = sets.iter().map(|set| variant(set)).collect::<Result<_>>()?;
-        let configs: Vec<toml::Table> = variants
-            .iter()
-            .map(|variant| with_variant(&base, variant))
-            .collect::<Result<_>>()?;
-        match_jobs(jobs, &base, &variants, &configs)
-    }
-
-    #[test]
-    fn a_saved_job_matches_its_config_and_not_its_index() {
-        let (plan, window, tools) = (
-            "plan.enabled=false",
-            "model.window=32000",
-            "projects.tools=\"shell\"",
-        );
-        let jobs = saved_run(&[plan, window, tools]);
-        assert_eq!(
-            matched(&jobs, BASE_TEXT, &[plan, window, tools]).unwrap(),
-            ["variant-0", "variant-1", "variant-2"]
-        );
-        // Another order.
-        assert_eq!(
-            matched(&jobs, BASE_TEXT, &[tools, plan, window]).unwrap(),
-            ["variant-2", "variant-0", "variant-1"]
-        );
-        // Only a later variant.
-        assert_eq!(matched(&jobs, BASE_TEXT, &[window]).unwrap(), ["variant-1"]);
-        std::fs::remove_dir_all(&jobs).unwrap();
-    }
-
-    #[test]
-    fn a_variant_with_no_saved_job_is_refused() {
-        let jobs = saved_run(&["plan.enabled=false", "model.window=32000"]);
-        // The same key with another value is another variant.
-        let error = matched(&jobs, BASE_TEXT, &["model.window=64000"]).unwrap_err();
-        assert!(
-            error.to_string().contains("`model.window = 64000`"),
-            "{error}"
-        );
-        // A run that stopped early saved the config and no job.
-        std::fs::remove_dir_all(jobs.join("variant-1")).unwrap();
-        assert!(matched(&jobs, BASE_TEXT, &["model.window=32000"]).is_err());
-        std::fs::remove_dir_all(&jobs).unwrap();
-    }
-
-    #[test]
-    fn a_changed_base_config_is_refused() {
-        let jobs = saved_run(&["plan.enabled=false"]);
-        // The variant config is the same, so only the saved base can tell.
-        let changed = "owner = \"lg\"\n[plan]\n";
-        let error = matched(&jobs, changed, &["plan.enabled=false"]).unwrap_err();
-        assert!(error.to_string().contains("base config"), "{error}");
-        // A run from before the base config was saved still reads.
-        std::fs::remove_file(config_file(&jobs, BASE)).unwrap();
-        assert!(matched(&jobs, BASE_TEXT, &["plan.enabled=false"]).is_ok());
-        std::fs::remove_dir_all(&jobs).unwrap();
-    }
-
-    #[test]
-    fn a_run_does_not_reuse_the_job_of_another_config() {
-        let jobs = saved_run(&["plan.enabled=false"]);
-        let base: toml::Table = toml::from_str(BASE_TEXT).unwrap();
-        let same = with_variant(&base, &variant("plan.enabled=false").unwrap()).unwrap();
-        let other = with_variant(&base, &variant("model.window=32000").unwrap()).unwrap();
-        assert!(check_job_is_free(&jobs, BASE, &base).is_ok());
-        assert!(check_job_is_free(&jobs, "variant-0", &same).is_ok());
-        assert!(check_job_is_free(&jobs, "variant-0", &other).is_err());
-        assert!(check_job_is_free(&jobs, "variant-1", &other).is_ok());
-        std::fs::remove_dir_all(&jobs).unwrap();
-    }
-
-    #[test]
-    fn a_comparison_pairs_only_tasks_of_both_configs() {
-        let base = vec![
-            (String::from("a"), trial(true)),
-            (String::from("b"), trial(true)),
-            (String::from("c"), trial(false)),
-            (String::from("only-base"), trial(true)),
-        ];
-        let variant = vec![
-            (String::from("a"), trial(true)),
-            (String::from("b"), trial(false)),
-            (String::from("c"), trial(true)),
-            (String::from("only-variant"), trial(true)),
-        ];
-        let compared = compare(&base, &variant);
-        assert_eq!(compared.pairs.len(), 3);
-        assert_eq!((compared.only_base, compared.only_variant), (1, 1));
-        assert!((compared.p - 1.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn the_table_names_its_model_task_set_and_version() {
-        let compared = compare(
-            &[(String::from("a"), trial(true))],
-            &[(String::from("a"), trial(false))],
-        );
-        let header = Header {
-            model: "nemotron-3-30b",
-            tasks: "light-20",
-            lg: "0.1.0",
-        };
-        let set = variant("plan.enabled=false").unwrap();
-        let text = table(&header, &set, &compared, 1.0);
-        assert!(text.contains("nemotron-3-30b"));
-        assert!(text.contains("light-20"));
-        assert!(text.contains("`lg` 0.1.0"));
-        assert!(text.contains("| base | 1/1 | 0.5000 | 3.0 |"));
-        assert!(text.contains("| a | pass | fail |"));
-        assert_eq!(text, table(&header, &set, &compared, 1.0), "deterministic");
-    }
-
-    #[test]
-    fn the_estimate_counts_each_config_and_task() {
-        let args = AblationArgs {
-            tasks: PathBuf::from("tasks"),
-            config: PathBuf::from("lg.toml"),
-            sets: vec![String::from("plan.enabled=false")],
-            model: String::from("m"),
-            limit: 20,
-            price_in: 1.0,
-            price_out: 10.0,
-            input_tokens: 1_000_000,
-            output_tokens: 100_000,
-            yes: false,
-            from: None,
-            harbor: Vec::new(),
-        };
-        // (1 + 1) USD per task, two configs, 20 tasks.
-        assert!((estimate(&args, 2, 20) - 80.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn a_file_part_keeps_only_safe_characters() {
-        assert_eq!(file_part("openai/gpt-5.5"), "openai-gpt-5.5");
-        assert_eq!(file_part("plan.enabled"), "plan.enabled");
-    }
-}
+mod tests;

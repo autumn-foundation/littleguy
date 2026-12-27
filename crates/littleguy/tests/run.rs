@@ -563,6 +563,32 @@ mod on_a_provider {
         Ok(())
     }
 
+    /// A config that turns each part off leaves one tool. No editor can
+    /// connect to `lg run`, so no editor tool reaches a request (ADR
+    /// `a-harness-that-decides-less`).
+    // The host backend does not run on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_config_sends_run_code_alone() -> TestResult {
+        let place = Place::new()?;
+        let provider = Provider::start(vec![Canned::Text("Done.")])?;
+        let bare = include_str!("../../../docs/harness-ablations/freehand/bare.toml");
+        let config = place.config(bare)?;
+        let output = on_provider(&place, &provider.base, &config)
+            .arg("say done")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let requests = provider.requests()?;
+        let tools: Vec<&str> = requests[0]["tools"]
+            .as_array()
+            .ok_or("no tools")?
+            .iter()
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert_eq!(tools, ["run_code"]);
+        Ok(())
+    }
+
     /// A task that used its rounds names the flag that gives more. Its
     /// fresh database goes, so there is nothing to go on from. A `--db`
     /// that stays can go on (issue #578).

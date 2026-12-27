@@ -297,6 +297,7 @@ const fn trial_of(args: &RunArgs, mcp_meta: McpMeta) -> Trial {
         #[cfg(not(feature = "skills"))]
         task_skill: false,
         mcp_meta,
+        no_editor: true,
     }
 }
 
@@ -311,6 +312,10 @@ pub struct Trial {
     /// The `_meta` fields of each MCP call (ADR
     /// `lessons-prove-their-gain`).
     pub mcp_meta: McpMeta,
+    /// Whether no editor can connect, so the task gets no editor tools.
+    /// The assistant of an editor opens through [`open`] too, and keeps
+    /// them.
+    pub no_editor: bool,
 }
 
 /// Opens the daemon of a task on `db`, as `lg serve` opens it, with each op
@@ -335,13 +340,17 @@ pub async fn open(
     let keys = Arc::new(house_keys::HouseKeys::open(db, &house_keys::process_env())?);
     let model = crate::build_model(serve, db, |var| keys.get(var))?;
     #[cfg_attr(
-        not(feature = "skills"),
-        expect(unused_mut, reason = "only skills sets a field")
+        not(any(feature = "skills", feature = "acp")),
+        expect(unused_mut, reason = "only skills and acp set a field")
     )]
     let mut extras = crate::shared_extras(config, serve, db, &keys, None, &trial.mcp_meta).await?;
     #[cfg(feature = "skills")]
     {
         extras.task_always = trial.task_skill;
+    }
+    #[cfg(feature = "acp")]
+    {
+        extras.no_editor = trial.no_editor;
     }
     let daemon = daemon::Daemon::open_with(db, config, model, uid, false, extras)?.finishing_ops();
     let mut daemon = match folder {

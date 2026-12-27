@@ -1470,6 +1470,10 @@ pub struct Extras {
     /// `lg run --task-skill`, as an eval trial of the metaskill runs.
     #[cfg(feature = "skills")]
     pub task_always: bool,
+    /// Whether no editor can connect, as under `lg run`. The assistant then
+    /// gets no editor tools: each call would fail.
+    #[cfg(feature = "acp")]
+    pub no_editor: bool,
     /// The model of the council. `None` takes the model of the assistant
     /// (ADR 0057).
     #[cfg(feature = "council")]
@@ -1807,6 +1811,8 @@ impl Daemon {
             task_block: None,
             #[cfg(feature = "skills")]
             task_always: extras.task_always,
+            #[cfg(feature = "acp")]
+            no_editor: extras.no_editor,
             #[cfg(feature = "skills")]
             task_op: None,
             model,

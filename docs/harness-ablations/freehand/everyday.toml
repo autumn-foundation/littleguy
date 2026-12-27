@@ -1,0 +1,13 @@
+# The base arm: `lg` as it comes, with code on the task container. The house
+# prompt, the memory, the plan, the workspace files and the tool catalog are
+# on, as they are for an agent of the fleet.
+owner = "lg"
+
+[sandbox]
+backend = "host"
+network = true
+approve = "dangerous"
+
+[sandbox.limits]
+default = { timeout_secs = 120 }
+max = { timeout_secs = 530 }

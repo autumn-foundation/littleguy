@@ -2078,14 +2078,18 @@ larger calls, and a weak one much worse, so `typed` stays the default.
 `cargo xtask harness-ablation` measures such a choice on your model. It
 runs the base config and one variant per `--set`, such as
 `--set plan.enabled=false`, on the same Harbor tasks with `harbor run`,
-and writes a table per key to `docs/harness-ablations/`: the passes, the
-mean cost and turns, an exact McNemar test and the Benjamini-Hochberg q
-over the keys. Each config reaches `lg run` as `LG_CONFIG_TOML`, so the
-Harbor agent must pass that variable through. You pay for the runs: it
+and writes a table per comparison to `docs/harness-ablations/`: the
+passes, the mean cost and turns, an exact paired test of each and the
+Benjamini-Hochberg q over the comparisons. `--variant bare=bare.toml` adds
+a whole config, and `--rival` another harness. `--samples` repeats each
+task. With `--lg`, the command brings its own Harbor agent. Without it,
+the agent after `--` must pass `LG_CONFIG_TOML` through. The
+[Freehand comparison](docs/harness-ablations/freehand/README.md) uses all
+of them. You pay for the runs: it
 needs a model key, prints the estimate from `--price-in` and
 `--price-out`, and runs only with `--yes`. `--from <jobs>` makes the
-tables again from an earlier run. It finds the job of each `--set` by its
-saved config, in any order, and refuses a `--set` or a base config that
+tables again from an earlier run. It finds the job of each arm by its
+saved config, in any order, and refuses an arm or a base config that
 the run does not hold. CI never runs it.
 
 ## Web pages

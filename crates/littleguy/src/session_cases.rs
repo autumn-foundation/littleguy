@@ -181,9 +181,12 @@ pub struct Subject<'a> {
 /// # Errors
 ///
 /// Returns an error when the store fails.
-#[cfg(all(
-    feature = "reflection",
-    any(feature = "followups", feature = "self-debug")
+#[cfg(any(
+    test,
+    all(
+        feature = "reflection",
+        any(feature = "followups", feature = "self-debug")
+    )
 ))]
 pub fn ask_for_look(stores: &SqliteStores) -> Result<()> {
     Ok(stores.set_skill_evals_meta(DUE_KEY, "due")?)

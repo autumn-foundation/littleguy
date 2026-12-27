@@ -7,8 +7,8 @@
 
 use anyhow::{Context, Result, bail};
 use autumn_harvest_agent::{
-    ChatMessage, ChatRequest, ChatRole, ContentPart, Dimension, Evidence, OverlayProposer,
-    OverlayValidator, ProfileOverlay, ProfileOverlayStore, ProposeContext, Provenance,
+    Dimension, Evidence, OverlayProposer, OverlayValidator, ProfileOverlay, ProfileOverlayStore,
+    ProposeContext, Provenance,
 };
 use littleguy_core::ASSISTANT_KIND;
 
@@ -131,38 +131,6 @@ impl Refine {
             .put(ASSISTANT_KIND, overlay, Provenance::operator(PROPOSER_ID))
             .await?;
         Ok(version.get())
-    }
-
-    /// One call to the model of the proposer, with `system` and `user`.
-    /// Returns the text of the answer.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the model fails.
-    pub async fn ask(&self, system: &str, user: &str) -> Result<String> {
-        let request = ChatRequest {
-            messages: vec![
-                ChatMessage::text(ChatRole::System, system),
-                ChatMessage::text(ChatRole::User, user),
-            ],
-            tools: Vec::new(),
-            max_tokens: None,
-            temperature: None,
-            draw: None,
-        };
-        let response = self
-            .model
-            .chat(&request)
-            .await
-            .map_err(|error| anyhow::anyhow!("the model call failed: {error}"))?;
-        Ok(response
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                ContentPart::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect())
     }
 }
 

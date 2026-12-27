@@ -17,7 +17,9 @@ use autumn_web::db::fleet_replication::replica_root;
 use autumn_web::replication::{ReplicaDestination, ReplicationSettings};
 use littleguy_core::OwnerName;
 
-use super::{Durability, Fence, RuntimeShipper, settle_runtime, start_shipper, workspace};
+use super::{
+    Durability, Fence, RuntimeShipper, runtime_settings, settle_runtime, start_shipper, workspace,
+};
 use crate::subthreads::Files;
 
 /// The replica of the thread files of one owner.
@@ -91,8 +93,7 @@ impl Files for ThreadFiles {
         let settings = ReplicationSettings {
             database_path: file.to_path_buf(),
             root: self.root_of(folder),
-            verify_interval: None,
-            ..self.settings.clone()
+            ..runtime_settings(&self.settings)
         };
         let shipper = start_shipper(
             settings,

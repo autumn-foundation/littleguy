@@ -427,6 +427,11 @@ fn the_replica_settings_follow_the_config() {
     let settings = replication_settings(&fleet, Path::new("/data/fleet"));
     assert_eq!(settings.root, "littleguy");
     assert_eq!(settings.sync_interval, Duration::from_secs(1));
+    // The runtime file reaches gigabytes, so its base snapshot is daily.
+    let runtime = runtime_settings(&settings);
+    assert_eq!(runtime.snapshot_interval, Duration::from_hours(24));
+    assert_eq!(runtime.sync_interval, settings.sync_interval);
+    assert!(runtime.verify_interval.is_none());
     let tenant = fleet_config(Path::new("/data/fleet")).unwrap();
     assert_eq!(tenant.path.as_deref(), Some(TENANT_PATH));
     assert_eq!(tenant.idle_close_secs, 0);

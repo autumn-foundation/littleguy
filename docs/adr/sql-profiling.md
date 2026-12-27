@@ -109,7 +109,10 @@ schema version. Four reads change:
   showed holds of 600 s and 1,800 s that stalled nothing. A thread notes
   the time each second (`sql_profile::pause`). A gap past 6 s is a pause.
   Each slow entry records how much of it was a pause, and the SQL page
-  says so.
+  says so. Only the rest of its time makes a call slow, and only that
+  counts in the totals and in the `ms` of the log. SQLite times a
+  statement with the wall clock, which jumps at a wake, so the time of a
+  statement stops at the time of its call.
 - **A machine that is short.** A slow entry says how much of its time the
   machine waited on the disk, a core or memory (`sql_profile::pressure`,
   ADR `the-stores-keep-a-connection`). Without it, a lookup by key that

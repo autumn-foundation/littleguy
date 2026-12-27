@@ -332,7 +332,8 @@ pub struct Slow {
     /// The call site of the store call, when one was known.
     pub site: Option<String>,
     /// How much of `took` the whole process stood still, as a Sprite does
-    /// between two wakes. Such time is not a stall ([`pause`]).
+    /// between two wakes. Such time is not a stall ([`pause`]). The rest of
+    /// `took` alone decides whether a call or a statement is slow.
     #[serde(default, skip_serializing_if = "Duration::is_zero")]
     pub paused: Duration,
     /// How much of `took` the machine was short of a core, the disk or
@@ -387,6 +388,8 @@ thread_local! {
     /// The call site of the store call that runs on this thread.
     static SITE: std::cell::Cell<Option<&'static Location<'static>>> =
         const { std::cell::Cell::new(None) };
+    /// When that call got its connection.
+    static STARTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// The profiler. One serves the whole process ([`global`]).
@@ -664,15 +667,23 @@ impl Profiler {
         if text.is_empty() || text.to_ascii_uppercase().starts_with("EXPLAIN") {
             return;
         }
-        let slow = took >= self.slow();
-        let (paused, stall) = if slow {
-            let end = Instant::now();
-            (
-                self.paused_before(end, took),
-                self.stalled_before(end, took),
-            )
+        let mut took = took;
+        let paused = if took >= self.slow() {
+            // SQLite times a statement with the wall clock, which jumps when
+            // a Sprite wakes. A statement never outlasts its call.
+            if let Some(started) = STARTED.with(std::cell::Cell::get) {
+                took = took.min(started.elapsed());
+            }
+            self.paused_before(Instant::now(), took)
         } else {
-            (Duration::ZERO, pressure::Stall::default())
+            Duration::ZERO
+        };
+        let ran = took.saturating_sub(paused);
+        let slow = ran >= self.slow();
+        let stall = if slow {
+            self.stalled_before(Instant::now(), took)
+        } else {
+            pressure::Stall::default()
         };
         let site = SITE.with(std::cell::Cell::get);
         let mut book = self.book();
@@ -702,15 +713,19 @@ impl Profiler {
                 flags: PlanFlags::default(),
             });
         stat.runs = stat.runs.saturating_add(1);
-        stat.total = stat.total.saturating_add(took);
-        stat.max = stat.max.max(took);
+        stat.total = stat.total.saturating_add(ran);
+        stat.max = stat.max.max(ran);
         stat.counters.add(counters);
         if slow {
             let site = site.map(|site| short_site(site));
             tracing::warn!(
                 target: "littleguy::sql",
                 db = db.as_str(),
-                ms = took.as_millis(),
+                ms = ran.as_millis(),
+                paused_ms = paused.as_millis(),
+                disk_ms = stall.io.as_millis(),
+                cpu_ms = stall.cpu.as_millis(),
+                memory_ms = stall.memory.as_millis(),
                 site = site.as_deref().unwrap_or("-"),
                 sql = %text,
                 "slow statement"
@@ -750,7 +765,8 @@ impl Profiler {
     }
 
     /// Records one store call of `site`, which waited `waited` for the
-    /// connection and held it `held`.
+    /// connection and held it `held`. A pause of the process counts in
+    /// neither: no code ran then.
     pub fn call(
         &self,
         db: DbName,
@@ -765,24 +781,26 @@ impl Profiler {
         let paused_wait = end
             .checked_sub(held)
             .map_or(Duration::ZERO, |end| self.paused_before(end, waited));
-        let stall_held = if held >= slow {
+        let ran_held = held.saturating_sub(paused_held);
+        let ran_wait = waited.saturating_sub(paused_wait);
+        let stall_held = if ran_held >= slow {
             self.stalled_before(end, held)
         } else {
             pressure::Stall::default()
         };
         let stall_wait = end
             .checked_sub(held)
-            .filter(|_| waited >= slow)
+            .filter(|_| ran_wait >= slow)
             .map_or_else(pressure::Stall::default, |end| {
                 self.stalled_before(end, waited)
             });
         let mut book = self.book();
         let total = book.dbs.entry(db).or_default();
         total.calls = total.calls.saturating_add(1);
-        total.waited = total.waited.saturating_add(waited);
-        total.max_wait = total.max_wait.max(waited);
-        total.held = total.held.saturating_add(held);
-        total.max_held = total.max_held.max(held);
+        total.waited = total.waited.saturating_add(ran_wait);
+        total.max_wait = total.max_wait.max(ran_wait);
+        total.held = total.held.saturating_add(ran_held);
+        total.max_held = total.max_held.max(ran_held);
         let stat = book
             .sites
             .entry((db, site.file(), site.line()))
@@ -795,19 +813,20 @@ impl Profiler {
                 max_wait: Duration::ZERO,
             });
         stat.calls = stat.calls.saturating_add(1);
-        stat.held = stat.held.saturating_add(held);
-        stat.max_held = stat.max_held.max(held);
-        stat.max_wait = stat.max_wait.max(waited);
+        stat.held = stat.held.saturating_add(ran_held);
+        stat.max_held = stat.max_held.max(ran_held);
+        stat.max_wait = stat.max_wait.max(ran_wait);
         for (kind, took, paused, stall) in [
             (SlowKind::Wait, waited, paused_wait, stall_wait),
             (SlowKind::Call, held, paused_held, stall_held),
         ] {
-            if took >= slow {
+            let ran = took.saturating_sub(paused);
+            if ran >= slow {
                 let site = short_site(site);
                 tracing::warn!(
                     target: "littleguy::sql",
                     db = db.as_str(),
-                    ms = took.as_millis(),
+                    ms = ran.as_millis(),
                     paused_ms = paused.as_millis(),
                     disk_ms = stall.io.as_millis(),
                     cpu_ms = stall.cpu.as_millis(),
@@ -842,8 +861,10 @@ impl Profiler {
     ) -> T {
         let previous = SITE.with(|cell| cell.replace(Some(site)));
         let start = Instant::now();
+        let started = STARTED.with(|cell| cell.replace(Some(start)));
         let answer = f(conn);
         let held = start.elapsed();
+        STARTED.with(|cell| cell.set(started));
         if !std::thread::panicking() {
             self.plan_new(db, conn);
         }

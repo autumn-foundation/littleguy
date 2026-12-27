@@ -103,6 +103,14 @@ littleguy today:
 - **zerg needs only a schema regen.** `[plan]` and `[projects] tools`
   reach the config form of zerg through the JSON Schema (ADR 0059).
 
+- **An update rides along** (added 2026-12-27). The tool description and
+  the block ask for `update_plan` in the same turn as the next tool call,
+  and for no update after the last step. In one night of fleet telemetry,
+  87 of 334 model calls of `autumn-coder` followed a turn that only
+  updated the plan, and each one sent about 29,000 tokens again. The text
+  asks, and nothing refuses an update alone. A refusal would cost one more
+  call.
+
 ## Consequences
 
 - Each op that uses tools pays for one more tool in the request, about

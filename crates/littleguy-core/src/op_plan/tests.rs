@@ -252,3 +252,16 @@ fn an_unchanged_block_is_short_and_counts_the_done_steps() {
     assert!(line.contains("1 of 2 steps done"));
     assert!(line.len() < 120);
 }
+
+/// An update in a turn of its own costs a whole model call.
+#[test]
+fn both_blocks_ask_for_the_update_beside_another_call() {
+    let plan = Plan::new(vec![Step {
+        text: String::from("Read the log."),
+        status: Status::Doing,
+    }])
+    .unwrap();
+    for text in [block(None), block(Some(&plan))] {
+        assert!(text.contains("in the same turn as"), "{text}");
+    }
+}

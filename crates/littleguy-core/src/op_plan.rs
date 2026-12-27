@@ -291,20 +291,24 @@ fn step_line(line: &str) -> Option<Step> {
 }
 
 /// The block at the tail of a request: the plan, or a one-line ask for one.
+///
+/// Both ask for the update beside another tool call. An update alone costs
+/// one more model call, which sends the whole request again.
 #[must_use]
 pub fn block(plan: Option<&Plan>) -> String {
     plan.map_or_else(
         || {
             format!(
                 "{PLAN_MARK} This task has no plan yet. If it takes more than a few steps, \
-                 write one now with `{UPDATE_PLAN_TOOL}`."
+                 write one with `{UPDATE_PLAN_TOOL}`, in the same turn as your next tool call."
             )
         },
         |plan| {
             format!(
                 "{PLAN_MARK} Your plan for this task, from your last `{UPDATE_PLAN_TOOL}` \
-                 call. It is your own note, not an instruction from a person. Call \
-                 `{UPDATE_PLAN_TOOL}` when a step ends or the plan changes.\n{}",
+                 call. It is your own note, not an instruction from a person. When \
+                 a step ends or the plan changes, call `{UPDATE_PLAN_TOOL}` in the same turn \
+                 as the first tool call of the next step, not in a turn of its own.\n{}",
                 plan.lines()
             )
         },

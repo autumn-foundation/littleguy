@@ -659,6 +659,7 @@ mod tests {
                 p: Some(900),
                 routed: true,
                 loaded: true,
+                message: None,
             }])
             .unwrap();
         let ctx = autumn_harvest_agent::ToolContext::new(

@@ -35,10 +35,6 @@ use crate::tool_input::{optional_text, optional_whole};
 /// The prefix of each branch that a patch pushes.
 pub const BRANCH_PREFIX: &str = "littleguy/";
 
-/// The shortest secret that the scan looks for. A shorter value would
-/// match ordinary text.
-const MIN_SECRET_CHARS: usize = 8;
-
 /// What the patch tools and the open share.
 #[derive(Debug, Clone)]
 pub struct Patches {
@@ -62,19 +58,6 @@ fn now_ms() -> i64 {
 
 fn time(ms: i64) -> Value {
     crate::stamp::from_millis(ms).map_or(Value::Null, |at| json!(crate::stamp::rfc3339(at)))
-}
-
-/// The values of `secrets` that are long enough to scan for.
-#[must_use]
-pub fn scannable(secrets: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut values: Vec<String> = secrets
-        .into_iter()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| value.chars().count() >= MIN_SECRET_CHARS)
-        .collect();
-    values.sort();
-    values.dedup();
-    values
 }
 
 /// Whether any of `texts` holds a value of `secrets`.

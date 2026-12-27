@@ -477,6 +477,8 @@ impl SqliteStores {
             )? == 1;
             if closed {
                 crate::skill_evals::supersede_draft_runs(tx, id)?;
+                #[cfg(feature = "session-cases")]
+                crate::session_cases::sweep(tx)?;
             }
             Ok(closed)
         })
@@ -498,6 +500,8 @@ impl SqliteStores {
             )? == 1;
             if closed {
                 crate::skill_evals::supersede_draft_runs(tx, id)?;
+                #[cfg(feature = "session-cases")]
+                crate::session_cases::sweep(tx)?;
             }
             Ok(closed)
         })
@@ -573,6 +577,8 @@ impl SqliteStores {
                      description = excluded.description, body = excluded.body",
                     params![id, now_ms],
                 )?;
+                #[cfg(feature = "session-cases")]
+                crate::session_cases::accept(tx, id)?;
             }
             Ok(closed)
         })

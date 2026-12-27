@@ -106,6 +106,8 @@ mod script_listing;
 #[cfg(feature = "scripts")]
 pub mod scripts;
 pub mod seen;
+#[cfg(feature = "session-cases")]
+pub mod session_cases;
 #[cfg(feature = "skills")]
 pub mod skill_drafts;
 #[cfg(feature = "skills")]
@@ -136,7 +138,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 47;
+pub const SCHEMA_VERSION: i64 = 48;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -291,7 +293,9 @@ CREATE TABLE IF NOT EXISTS skill_eval_runs (
     basis        TEXT,
     model        TEXT,
     text_digest  TEXT,
-    trial_meta   TEXT
+    trial_meta   TEXT,
+    session_evals TEXT,
+    evidence     TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -325,6 +329,27 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     validated_evals TEXT NOT NULL DEFAULT '',
     validated_ms    INTEGER,
     validated_text  TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS session_cases (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill      TEXT NOT NULL,
+    draft      INTEGER NOT NULL,
+    message    TEXT NOT NULL,
+    next       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    task       TEXT NOT NULL,
+    checks     TEXT NOT NULL,
+    quote      TEXT,
+    side       TEXT NOT NULL,
+    dropped    INTEGER NOT NULL DEFAULT 0,
+    created_ms INTEGER NOT NULL,
+    UNIQUE (skill, draft, message)
+);
+CREATE TABLE IF NOT EXISTS session_looks (
+    skill TEXT NOT NULL,
+    draft INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (skill, draft)
 );
 CREATE TABLE IF NOT EXISTS skill_records (
     name        TEXT PRIMARY KEY,
@@ -479,7 +504,8 @@ CREATE TABLE IF NOT EXISTS gate_log (
     name        TEXT NOT NULL,
     p           INTEGER,
     routed      INTEGER NOT NULL,
-    loaded      INTEGER NOT NULL
+    loaded      INTEGER NOT NULL,
+    message     TEXT
 );
 CREATE INDEX IF NOT EXISTS gate_log_at ON gate_log (at_ms);
 CREATE TABLE IF NOT EXISTS tick_calls (
@@ -858,6 +884,8 @@ const TABLES: &[&str] = &[
     "skill_eval_runs",
     "skill_trials",
     "skill_evals",
+    "session_cases",
+    "session_looks",
     "skill_records",
     "skill_merge_declines",
     "outside_merges",
@@ -1922,6 +1950,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("subthreads", "owes", "INTEGER NOT NULL DEFAULT 0"),
     ("subthreads", "stopping", "INTEGER NOT NULL DEFAULT 0"),
     ("subthreads", "base", "TEXT"),
+    // Version 48 (ADR `skill-cases-come-from-real-work`): the message of the
+    // op, so a skill finds the messages that loaded it. An old row has none.
+    ("gate_log", "message", "TEXT"),
+    // The cases from real messages of a run, and which cases show its gain.
+    ("skill_eval_runs", "session_evals", "TEXT"),
+    ("skill_eval_runs", "evidence", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

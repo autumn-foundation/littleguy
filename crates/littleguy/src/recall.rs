@@ -365,6 +365,7 @@ impl Filter {
                 p: scores.get(at).copied(),
                 routed: kept.contains(&at),
                 loaded: false,
+                message: None,
             })
             .collect();
         if let Err(error) = log.record_loads(&rows) {

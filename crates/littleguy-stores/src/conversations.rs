@@ -368,9 +368,17 @@ fn past_ops(
     agent: Agent<'_>,
     id: i64,
 ) -> Result<Option<Vec<PastOp>>, AgentError> {
-    let Some(turns) = part_turns(conn, agent, id)? else {
-        return Ok(None);
-    };
+    part_turns(conn, agent, id)?
+        .map(|turns| with_states(conn, agent, turns))
+        .transpose()
+}
+
+/// `turns` of `agent`, each with the state after its op.
+fn with_states(
+    conn: &Connection,
+    agent: Agent<'_>,
+    turns: Vec<PartTurn>,
+) -> Result<Vec<PastOp>, AgentError> {
     let runs = snapshots(
         conn,
         turns.iter().map(|turn| turn.2.as_str()),
@@ -418,7 +426,133 @@ fn past_ops(
             after,
         })
         .collect();
-    Ok(Some(ops))
+    Ok(ops)
+}
+
+/// The message id of each turn in `seqs`, by its `signal_seq`. A turn with
+/// no id has no entry.
+///
+/// # Errors
+///
+/// Returns a `Tool` error when the file cannot be read.
+#[cfg(feature = "session-cases")]
+pub fn message_ids(
+    db: &(impl RuntimeFile + ?Sized),
+    seqs: &[i64],
+) -> Result<HashMap<i64, String>, AgentError> {
+    if !db.path().exists() || seqs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let seqs = serde_json::to_string(seqs).map_err(|e| json_error(&e))?;
+    db.read(read_error, |conn| {
+        conn.prepare_cached(
+            "SELECT s.signal_seq, s.idempotency_key FROM json_each(?1) AS j \
+             CROSS JOIN harvest_signals AS s ON s.signal_seq = j.value \
+             WHERE s.idempotency_key IS NOT NULL",
+        )
+        .map_err(|e| read_error(&e))?
+        .query_map(params![seqs], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| read_error(&e))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| read_error(&e))
+    })
+}
+
+/// One turn, and the turn that came after it in the same conversation.
+#[cfg(feature = "session-cases")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exchange {
+    /// The turn, with the state after its op.
+    pub op: PastOp,
+    /// The message id and the text of the next turn.
+    pub next: (String, String),
+}
+
+/// The turn of `agent` with the message id `key`, and the turn after it.
+/// `None` when no turn has the id, or when a clear or nothing follows it.
+///
+/// `agent` names which turns count, so an empty prefix finds the next turn
+/// of any sender.
+///
+/// # Errors
+///
+/// Returns a `Tool` error when the file cannot be read.
+#[cfg(feature = "session-cases")]
+pub fn exchange(
+    db: &(impl RuntimeFile + ?Sized),
+    agent: Agent<'_>,
+    key: &str,
+) -> Result<Option<Exchange>, AgentError> {
+    if !db.path().exists() {
+        return Ok(None);
+    }
+    db.read(read_error, |conn| {
+        let turn: Option<PartTurn> = conn
+            .prepare_cached(
+                "SELECT s.signal_seq, coalesce(json_extract(s.payload_json, '$.op.text'), ''), \
+                        s.exec_id, s.idempotency_key \
+                 FROM harvest_signals AS s \
+                 CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
+                 WHERE s.name = ?3 AND s.idempotency_key = ?4 \
+                 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
+                 AND json_extract(s.payload_json, '$.op.type') = 'user_message' \
+                 ORDER BY s.signal_seq DESC LIMIT 1 \
+                 /* scan: from the newest signal back to the message, where it stops */",
+            )
+            .map_err(|e| read_error(&e))?
+            .query_row(params![agent.workflow, agent.id, OP_SIGNAL, key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .optional()
+            .map_err(|e| read_error(&e))?;
+        let Some(turn) = turn else {
+            return Ok(None);
+        };
+        // The next op that is a turn or a clear. A clear ends the
+        // conversation, also when it carries a message.
+        let next: Option<(String, Option<String>)> = conn
+            .prepare_cached(
+                "SELECT s.idempotency_key, \
+                        CASE WHEN coalesce(json_extract(s.payload_json, '$.op.action'), '') \
+                                  <> 'clear_transcript' \
+                             THEN coalesce(json_extract(s.payload_json, '$.op.text'), '') END \
+                 FROM harvest_signals AS s \
+                 CROSS JOIN harvest_executions AS e ON e.exec_id = s.exec_id \
+                 WHERE s.signal_seq > ?5 AND s.name = ?3 \
+                 AND e.workflow_name = ?1 AND e.workflow_id = ?2 \
+                 AND ((json_extract(s.payload_json, '$.op.type') = 'user_message' \
+                       AND s.idempotency_key LIKE ?4 ESCAPE '\\') \
+                      OR coalesce(json_extract(s.payload_json, '$.op.action'), '') \
+                         = 'clear_transcript') \
+                 ORDER BY s.signal_seq LIMIT 1",
+            )
+            .map_err(|e| read_error(&e))?
+            .query_row(
+                params![
+                    agent.workflow,
+                    agent.id,
+                    OP_SIGNAL,
+                    like(agent.key_prefix),
+                    turn.0
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?.unwrap_or_default(),
+                        row.get(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| read_error(&e))?;
+        let Some((next_key, Some(next_text))) = next else {
+            return Ok(None);
+        };
+        let op = with_states(conn, agent, vec![turn])?.pop();
+        Ok(op.map(|op| Exchange {
+            op,
+            next: (next_key, next_text),
+        }))
+    })
 }
 
 /// The arrivals and the state snapshots of one run, by event seq.
@@ -833,6 +967,49 @@ mod tests {
         .unwrap();
         say(&conn, "cli-1", "late", 10);
         assert!(conversations(&db, AGENT).unwrap().partial);
+    }
+
+    #[cfg(feature = "session-cases")]
+    #[test]
+    fn an_exchange_is_a_turn_and_the_next_one_of_its_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        say(&conn, "cli-1", "write it", 1);
+        say(&conn, "slack:2", "and this", 2);
+        say(&conn, "cli-3", "too long", 3);
+        clear(&conn, "new-conversation:4", 4);
+        say(&conn, "cli-5", "last", 5);
+        let any = Agent {
+            key_prefix: "",
+            ..AGENT
+        };
+        let next = |agent, key| {
+            exchange(&db, agent, key)
+                .unwrap()
+                .map(|found| (found.op.text, found.next.0, found.next.1))
+        };
+        let text = String::from;
+        assert_eq!(
+            next(AGENT, "cli-1"),
+            Some((text("write it"), text("cli-3"), text("too long")))
+        );
+        assert_eq!(
+            next(any, "cli-1"),
+            Some((text("write it"), text("slack:2"), text("and this")))
+        );
+        // A clear, or nothing, comes next.
+        assert_eq!(next(AGENT, "cli-3"), None);
+        assert_eq!(next(AGENT, "cli-5"), None);
+        assert_eq!(next(AGENT, "cli-9"), None);
+        let seqs: Vec<i64> = conversations(&db, AGENT)
+            .unwrap()
+            .conversations
+            .iter()
+            .map(|found| found.id)
+            .collect();
+        let mut ids: Vec<String> = message_ids(&db, &seqs).unwrap().into_values().collect();
+        ids.sort();
+        assert_eq!(ids, ["cli-1", "cli-5"]);
     }
 
     #[test]

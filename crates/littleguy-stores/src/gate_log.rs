@@ -11,6 +11,7 @@
 //! A row holds no message text.
 
 use autumn_harvest_agent::AgentError;
+use littleguy_core::MessageId;
 use rusqlite::params;
 
 use super::SqliteStores;
@@ -35,6 +36,9 @@ pub struct Load {
     pub routed: bool,
     /// Whether the run loaded the piece.
     pub loaded: bool,
+    /// The id of the message of the op. `None` in a row from before version
+    /// 48, and for a piece that no message op asked about.
+    pub message: Option<MessageId>,
 }
 
 /// The counts of one piece under one fingerprint.
@@ -67,8 +71,8 @@ impl SqliteStores {
         self.write(|tx| {
             for load in loads {
                 tx.execute(
-                    "INSERT INTO gate_log (at_ms, fingerprint, kind, name, p, routed, loaded) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO gate_log (at_ms, fingerprint, kind, name, p, routed, loaded, \
+                     message) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         load.at_ms,
                         load.fingerprint,
@@ -76,7 +80,8 @@ impl SqliteStores {
                         load.name,
                         load.p,
                         load.routed,
-                        load.loaded
+                        load.loaded,
+                        load.message.as_ref().map(MessageId::as_str)
                     ],
                 )?;
             }
@@ -139,6 +144,32 @@ impl SqliteStores {
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// The ids of the messages whose op loaded the skill `name`, after
+    /// `after_ms`, newest first. A row from before version 48 has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn skill_load_messages(
+        &self,
+        name: &str,
+        after_ms: i64,
+    ) -> Result<Vec<MessageId>, AgentError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT message FROM gate_log WHERE at_ms > ?2 AND kind = 'skill' \
+                 AND name = ?1 AND loaded AND message IS NOT NULL \
+                 GROUP BY message ORDER BY max(id) DESC",
+            )?;
+            let rows = statement.query_map(params![name, after_ms], |row| row.get(0))?;
+            let ids = rows.collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(ids
+                .into_iter()
+                .filter_map(|id| MessageId::new(id).ok())
+                .collect())
         })
     }
 
@@ -214,7 +245,32 @@ mod tests {
             p: routed.then_some(900),
             routed,
             loaded,
+            message: loaded.then(|| MessageId::new(format!("m{at_ms}")).unwrap()),
         }
+    }
+
+    #[test]
+    fn the_messages_that_loaded_a_skill_come_newest_first() {
+        let stores = SqliteStores::open_in_memory().unwrap();
+        let mut old = load(6, "off", "triage", false, true);
+        old.message = None;
+        let mut tool = load(12, "off", "triage", false, true);
+        tool.kind = String::from("tool");
+        stores
+            .record_loads(&[
+                load(5, "off", "triage", false, true),
+                old,
+                load(7, "off", "triage", true, true),
+                load(7, "off", "refund", true, true),
+                load(8, "off", "triage", true, false),
+                load(9, "off", "triage", false, true),
+                tool,
+            ])
+            .unwrap();
+        assert_eq!(
+            stores.skill_load_messages("triage", 5).unwrap(),
+            ["m9", "m7"].map(|id| MessageId::new(id).unwrap())
+        );
     }
 
     #[test]

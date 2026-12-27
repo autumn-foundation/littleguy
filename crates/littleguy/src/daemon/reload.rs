@@ -195,6 +195,10 @@ pub(super) struct Kit {
     /// The skills folder that the skill tools read, set at each sync.
     #[cfg(feature = "skills")]
     pub(super) skills_dir: crate::plans::SkillsDir,
+    /// The tools of the assistant that only read. An op with another call
+    /// gives no session case (ADR `skill-cases-come-from-real-work`).
+    #[cfg(feature = "session-cases")]
+    pub(super) read_tools: std::collections::BTreeSet<String>,
     /// The context gate of `[gate]`, built at each assembly (ADR
     /// `a-gate-picks-the-context`). `None` asks nothing.
     #[cfg(feature = "gate")]
@@ -211,11 +215,11 @@ pub(super) struct Kit {
     /// takes it.
     #[cfg(feature = "gate")]
     pub(super) gate_line: Option<String>,
-    /// The routing and the words of the message op that waits for a
+    /// The routing, the id and the words of the message op that waits for a
     /// decision. `resume` records its loads once the op ends. A restart
     /// loses it, so such an op has no rows.
     #[cfg(feature = "gate")]
-    pub(super) gate_waiting: Option<(crate::gate::Routed, String)>,
+    pub(super) gate_waiting: Option<(crate::gate::Routed, littleguy_core::MessageId, String)>,
     /// Whether the conversation holds untrusted input, for `approve =
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,
@@ -834,7 +838,7 @@ impl Kit {
             tracing::warn!("the patch tools are off: San Mateo did not start");
             return Ok(None);
         };
-        let secrets = crate::patches::scannable(crate::house_keys::values(&self.keys, config));
+        let secrets = crate::house_keys::scannable(crate::house_keys::values(&self.keys, config));
         Ok(Some(Arc::new(crate::patches::Patches {
             github: crate::patches::github::Github::new(
                 Arc::clone(api),
@@ -880,7 +884,7 @@ impl Kit {
             return None;
         };
         self.set_projects_dir(config);
-        let secrets = crate::patches::scannable(crate::house_keys::values(&self.keys, config));
+        let secrets = crate::house_keys::scannable(crate::house_keys::values(&self.keys, config));
         let projects = crate::projects::Projects::new(
             section.clone(),
             self.projects_dir.clone(),
@@ -1331,6 +1335,13 @@ impl Kit {
         }
         #[cfg(feature = "skills")]
         let names = tools.names().into_iter().map(str::to_owned).collect();
+        #[cfg(feature = "session-cases")]
+        let read_tools = tools
+            .all()
+            .iter()
+            .filter(|tool| tool.effect() == autumn_harvest_agent::ToolEffect::ReadOnly)
+            .map(|tool| tool.name().to_owned())
+            .collect();
         let assistant = harness(
             config,
             &models,
@@ -1372,6 +1383,10 @@ impl Kit {
         // `skills-consolidate-before-accept`).
         #[cfg(feature = "skills")]
         self.skills_dir.set_tools(names);
+        #[cfg(feature = "session-cases")]
+        {
+            self.read_tools = read_tools;
+        }
         Ok(Assembled {
             harness: assistant,
             wake,

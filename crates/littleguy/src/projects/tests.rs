@@ -15,7 +15,7 @@ use super::{
     MAX_NAME_CHARS, MAX_WHY_CHARS, Projects, agent_of_token, default_branch, is_topic,
     refusal_text, shown_name, tools,
 };
-use crate::patches::scannable;
+use crate::house_keys::scannable;
 
 const TOKEN: &str = "zmcp.mark.0123456789abcdef";
 const SECRET: &str = "sk-live-0123456789";

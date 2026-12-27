@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use super::edit::Edit;
 use super::fake::{FakeGithub, REPO};
 use super::github::Github;
-use super::{Patches, branch_for, scannable, tools, warnings};
+use super::{Patches, branch_for, tools, warnings};
+use crate::house_keys::scannable;
 
 struct Rig {
     github: FakeGithub,

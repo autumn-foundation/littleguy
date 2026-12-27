@@ -1,5 +1,5 @@
 ---
-status: planned
+status: done
 ---
 
 Skill cases come from real work: littleguy makes test cases for a skill

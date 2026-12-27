@@ -1615,24 +1615,13 @@ async fn draft_pr(
     title: &str,
     body: &str,
 ) -> Result<Value, AgentError> {
-    let git = projects.git(project);
+    // The conversations share the branches, so the one that pushed is not
+    // always the one that opens the PR.
+    let git = projects.shared_git(project);
     let branch = projects.branch(topic);
-    let head = if git.exists() {
-        git.ok(
-            &[
-                "rev-parse",
-                "--verify",
-                "-q",
-                &format!("refs/remotes/origin/{branch}"),
-            ],
-            false,
-        )
-        .await
-        .ok()
-    } else {
-        None
-    };
-    let Some(head) = head else {
+    let name = format!("refs/remotes/origin/{branch}");
+    let head = git.ok(&["rev-parse", "--verify", "-q", &name], false).await;
+    let Ok(head) = head else {
         return Err(refuse(format!(
             "{branch} was not pushed. Push it with propose_branch first"
         )));
@@ -1667,7 +1656,7 @@ async fn post_pr(
     title: &str,
     body: &str,
 ) -> Result<Value, AgentError> {
-    let base = needed_base(&projects.git(project), project).await?;
+    let base = needed_base(&projects.shared_git(project), project).await?;
     let request = json!({
         "title": title,
         "body": body,
@@ -1869,7 +1858,7 @@ fn tail(text: &str, max: usize) -> String {
 
 /// The CI of the branch of `topic`.
 async fn checks(projects: &Projects, project: &Project, topic: &str) -> Result<Value, AgentError> {
-    let git = projects.git(project);
+    let git = projects.shared_git(project);
     let branch = projects.branch(topic);
     let sha = remote_head(&git, &branch).await?;
     let (runs, complete) = check_runs(projects, project, &sha, &branch).await?;

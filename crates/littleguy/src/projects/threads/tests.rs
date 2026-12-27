@@ -200,6 +200,21 @@ async fn the_gate_builds_the_arms_of_a_thread_without_a_main_checkout() {
     assert!(new.join("tests/new.rs").is_file());
 }
 
+/// A branch belongs to the project, so each conversation opens its PR, also
+/// one with no checkout.
+#[tokio::test]
+async fn a_conversation_without_a_checkout_opens_the_pr_of_another() {
+    let (_rig, _holds, main, third) = chats();
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    third.push("two").await.unwrap();
+    let pr = json!({"topic": "two", "title": "Two", "body": "Work."});
+    main.ok("open_pr", pr).await;
+    let pr = json!({"topic": "three", "title": "Three", "body": "Work."});
+    let error = main.refused("open_pr", pr).await;
+    assert!(error.contains("was not pushed"), "{error}");
+}
+
 #[tokio::test]
 async fn an_archive_keeps_work_that_no_branch_holds() {
     let (rig, holds, main, third) = chats();

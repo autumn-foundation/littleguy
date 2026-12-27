@@ -2025,7 +2025,7 @@ git_token_env = "ZERG_MCP_TOKEN"           # the git proxy takes no grant token
 name = "app"
 integration = "github"
 repo = "acme/app"
-# base = "main"
+# base = "trunk"       # the default is the default branch of the repository
 # unattended = false   # true lets a heartbeat code here, builds included
 # sprite = false       # zerg writes true when the project has a project Sprite
 ```
@@ -2149,6 +2149,28 @@ link works once, for five minutes. Each action needs the session and the
 CSRF token. [ADR 0014](docs/adr/0014-autumn-web-app.md) explains the
 design.
 
+### Side threads
+
+A littleguy can hold more than one conversation. **New thread** on the chat
+page opens one beside the main chat. It knows what the littleguy remembers,
+and what it learns there the main chat knows too. It starts with a copy of
+the workspace files. The threads and the main chat run at the same time, and
+a call that waits for approval stops only its own thread. The list beside the
+chat shows which thread works and which one waits for you. Archive takes a
+thread off the list and keeps its turns.
+
+```sh
+lg threads new "Sort the docs"   # opens a thread and prints its number
+lg chat --thread 1 "Start with the README"
+lg threads                       # each thread and what it does now
+lg threads show 1                # its turns
+lg threads archive 1             # lg threads restore 1 brings it back
+```
+
+A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
+chat services stay with the main chat
+([ADR](docs/adr/a-littleguy-has-side-threads.md)).
+
 ## Hooks
 
 A host that sleeps, such as a Fly Sprite, fires no timer while it is
@@ -2165,7 +2187,8 @@ due timers and answers once the runs block, so the host stays awake while
 they work. Call it from a cron. With `[hooks]`, the app serves on the
 hooks address, and the pages serve only when that address is loopback.
 With `SLACK_SIGNING_SECRET`, Slack calls its own two hooks, and the Slack
-signature guards them.
+signature guards them. The app holds at most 256 connections, and a caller
+gets 10 s for the head of a request and 30 s for its body.
 [ADR 0015](docs/adr/0015-hooks-that-wake-the-host.md) explains the design.
 
 On a Sprite, run `lg serve` as a service, so a cold boot starts it again,
@@ -2206,6 +2229,14 @@ force_path_style = true
 # access_key_id_env = "LG_REPLICA_ACCESS_KEY_ID"          # the defaults
 # secret_access_key_env = "LG_REPLICA_SECRET_ACCESS_KEY"
 ```
+
+The files of `workspace/` ship too, before the runtime that names them, and
+come back with it on a new disk
+([ADR](docs/adr/the-workspace-ships-to-the-replica.md)). An encrypted
+workspace ships as it is, with its data key sealed: the new disk needs the
+same `LG_SAN_MATEO_KEY`. When the replica has no files either, littleguy
+starts with an empty workspace, and a wake tells you which files it
+remembers ([ADR](docs/adr/a-lost-workspace-starts-empty.md)).
 
 With the `aletheia` feature, the AletheiaDB memory lives in
 `<root>/memory/<owner>.aletheia/`. It ships a generation, a whole backup,

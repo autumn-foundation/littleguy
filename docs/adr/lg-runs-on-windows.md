@@ -57,7 +57,9 @@ start and says so. The config has no `[sandbox]` by default, so a default
 
 **CI runs it.** The job `Windows` runs the tests on a Windows runner. Tests
 of modes, links, signals and the Linux sandbox stay on Unix. The release
-adds `lg-x86_64-pc-windows-msvc.exe`.
+adds `lg-x86_64-pc-windows-msvc.exe`. This build takes the longest, so it
+joins the release of its commit after the Linux files. When merges come
+faster than the build, `edge` can lack the file until they stop.
 
 ## Consequences
 

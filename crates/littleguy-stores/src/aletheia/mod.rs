@@ -52,6 +52,7 @@ pub(crate) mod graph;
 pub mod health;
 mod index;
 mod log;
+mod loops;
 mod mirror;
 #[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
 mod paths;
@@ -417,6 +418,7 @@ impl AletheiaStores {
         // A killed daemon can leave the folders of its copies.
         #[cfg(feature = "explore-copy")]
         projection::sweep(dir)?;
+        Self::mend(dir).await?;
         reembed::settle(dir, &embedder).await?;
         let path = dir.to_string_lossy().into_owned();
         match Self::start(
@@ -463,7 +465,7 @@ impl AletheiaStores {
         if on_disk {
             index::drop_unordered(Path::new(&path))?;
         }
-        let db = match open_ready(config.clone()).await {
+        let opened = match open_ready(config.clone()).await {
             // Another tool, such as the `aletheia` command, has the
             // directory open. Its files are not ours to change.
             Err(error) if on_disk && is_locked(&error) => {
@@ -474,9 +476,17 @@ impl AletheiaStores {
             Err(error) if on_disk && error.kind() == DbErrorKind::FailedPrecondition => {
                 tracing::info!(%error, "the temporal vector index starts again with new settings");
                 forget_history(&path)?;
-                open_ready(config).await?
+                open_ready(config).await
             }
-            opened => opened?,
+            opened => opened,
+        };
+        let db = match opened {
+            Ok(db) => db,
+            Err(error) if on_disk => {
+                let other = Self::other_dimensions(Path::new(&path), &embedder).await;
+                return Err(other.unwrap_or(OpenError::Db(error)));
+            }
+            Err(error) => return Err(error.into()),
         };
         let open_millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(open_millis, "the memory store opened");
@@ -529,6 +539,19 @@ impl AletheiaStores {
         .await
     }
 
+    /// Breaks each loop in the version history of the closed directory
+    /// `dir`, and gives the number of loops (ADR
+    /// `a-looped-history-mends-at-open`). [`open`](Self::open) does it
+    /// itself. Call it before a fleet opens the directory, with the lock of
+    /// the home held: an open of a looped history never ends.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a looped history does not save.
+    pub async fn mend(dir: &Path) -> std::io::Result<usize> {
+        loops::mend_blocking(dir).await
+    }
+
     /// Finishes a move to new embeddings that a crash left in `dir`. It
     /// does nothing when no move is in flight.
     ///
@@ -552,6 +575,25 @@ impl AletheiaStores {
         stored: u32,
     ) -> Result<(), OpenError> {
         Ok(reembed::begin(dir, embedder, stored).await?)
+    }
+
+    /// [`OpenError::Dimensions`] when the closed directory `dir` holds
+    /// vectors of another length than `embedder` makes, or `None`.
+    ///
+    /// Call it after an open that failed. An open with no index files, such
+    /// as after a save that did not end, fills the index from the nodes. It
+    /// fails on a vector of another length, before the check of the
+    /// embedder can name the cause.
+    pub async fn other_dimensions(dir: &Path, embedder: &Arc<dyn Embedder>) -> Option<OpenError> {
+        let stored = match reembed::stored_dimensions(dir).await {
+            Ok(stored) => stored?,
+            Err(error) => {
+                tracing::debug!(%error, "the dimensions of the memory do not read");
+                return None;
+            }
+        };
+        let configured = embedder.dimensions();
+        (stored != configured).then_some(OpenError::Dimensions { stored, configured })
     }
 
     /// Removes the record of the temporal vector index from `dir`. The
@@ -2100,6 +2142,8 @@ mod history_tests;
 mod import_tests;
 #[cfg(test)]
 mod index_tests;
+#[cfg(test)]
+mod loops_tests;
 /// The snapshots that the tests keep.
 #[cfg(test)]
 const TEST_HISTORY: usize = 64;

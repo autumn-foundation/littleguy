@@ -189,7 +189,7 @@ impl Projects {
         if tests.is_empty() {
             return None;
         }
-        let git = self.git(project);
+        let git = self.shared_git(project);
         let files = match tree_files(&git, head).await {
             Ok(tree) => mutant_plan::mutate_set(changed, &tree),
             Err(why) => {
@@ -253,8 +253,11 @@ impl Projects {
     /// `head` changes a test path. A git error gives `true`, so the gate
     /// does not open on a fault.
     async fn range_changes_tests(&self, project: &Project, head: &str) -> bool {
-        let git = self.git(project);
-        let base = format!("refs/remotes/origin/{}", project.base);
+        let git = self.shared_git(project);
+        let Some(base) = super::base_of(&git, project).await else {
+            return true;
+        };
+        let base = format!("refs/remotes/origin/{base}");
         let Ok(fork) = git.ok(&["merge-base", &base, head], false).await else {
             return true;
         };
@@ -336,7 +339,7 @@ impl Projects {
             return Err(format!("run {id} is not a no-gain run"));
         }
         let project = self.project(&run.project).map_err(error)?.clone();
-        let git = self.git(&project);
+        let git = self.shared_git(&project);
         let pushed = git
             .ok(
                 &[
@@ -414,8 +417,9 @@ impl Projects {
         root: &Path,
         arm: Arm,
     ) -> Result<PathBuf, String> {
-        let git = self.git(project);
-        if !git.exists() {
+        let git = self.shared_git(project);
+        // The commits of a side thread are here without a main checkout.
+        if !git.is_made() {
             return Err(format!("{} is not checked out", project.name));
         }
         let dir = arm.dir(root);

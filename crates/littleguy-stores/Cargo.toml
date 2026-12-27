@@ -14,9 +14,15 @@ plans = []
 followups = []
 # The skill drafts of the assistant (`skill_drafts`).
 skills = []
+# The test cases of a skill from past messages of the owner
+# (`session_cases`, ADR `skill-cases-come-from-real-work`).
+session-cases = ["skills", "history"]
 # The prompt cases and optimize runs of the assistant (`prompt_evals`, ADR
 # `a-prompt-edit-proves-itself`).
 prompts = []
+# The side threads of the assistant (`subthreads`, ADR
+# `a-littleguy-has-side-threads`).
+subthreads = []
 # The run log, the tick log and the fetch log that the assistant reads to
 # debug itself (`runlog`, `tick_log`, `fetch_log`).
 self-debug = []
@@ -126,6 +132,10 @@ required-features = ["plans"]
 name = "news_fixture"
 
 [[example]]
+name = "ticks_fixture"
+required-features = ["self-debug"]
+
+[[example]]
 name = "skills_fixture"
 required-features = ["skills"]
 
@@ -176,6 +186,10 @@ name = "kept_news_settle_once"
 
 [[test]]
 name = "kept_news_read_once"
+
+[[test]]
+name = "tick_log_trim_reads_little"
+required-features = ["self-debug"]
 
 [lints]
 workspace = true

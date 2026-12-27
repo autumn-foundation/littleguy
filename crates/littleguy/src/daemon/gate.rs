@@ -940,9 +940,9 @@ impl Daemon {
         // The message op that waited has ended, so its loads count now
         // (ADR `a-gate-picks-the-context`).
         #[cfg(feature = "gate")]
-        if let Some((routed, asked)) = self.kit.gate_waiting.take() {
+        if let Some((routed, message, asked)) = self.kit.gate_waiting.take() {
             let state = sqlite::state(&self.rt, &id).await?;
-            self.record_loads(&routed, state.as_ref(), &asked);
+            self.record_loads(&routed, state.as_ref(), (&message, &asked));
         }
         if requester != Some(Requester::Cli) {
             return Ok(Response::Decided {
@@ -1243,6 +1243,7 @@ pub(super) fn approval_list(
             let connect = approvals::connect_need(&record);
             ApprovalEntry {
                 id: record.id,
+                subthread: None,
                 tool: record.tool,
                 text,
                 undo,

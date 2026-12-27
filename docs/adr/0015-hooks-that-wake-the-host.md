@@ -7,7 +7,9 @@ Accepted, 2026-11-10. Amended 2026-12-01:
 idle window is about 30 s today, a task can hold a Sprite running, and the
 URL needs `--url-auth public`. Amended 2026-12-18: the health routes are
 the bare probes only. A layer keeps the actuator of autumn-web off every
-bind, and keeps a public bind to the hooks and the probes.
+bind, and keeps a public bind to the hooks and the probes. Amended
+2026-12-26: an unfinished request ends, and a hook checks its token before
+it reads the body.
 
 ## Context
 
@@ -50,6 +52,19 @@ follow-ups and morning brief are timers inside the runtime.
   `hooks.token_env` names, `LG_HOOK_TOKEN` by default, and has at least 32
   characters. A missing or short token stops `lg serve` before the
   database opens. The token is compared in constant time and never logged.
+- **A stranger holds little, and not for long.** A caller with no token
+  can still open a connection, so autumn-web gets limits: 10 s for the
+  head of a request, 75 s for an idle connection, and 256 connections and
+  requests at one time. Linux gives a process 1024 files by default, so
+  the database, the owner socket and the model calls keep theirs. The
+  whole body gets 30 s. A hook with a bearer token reads the body only
+  after the token check. A Slack signature covers the body, so a Slack
+  hook reads at most 1 MB first. A host with only hooks also turns off
+  the form tokens of autumn-web, because their check reads the body of a
+  form before the hook runs. No limit bounds the time of a hook that
+  works. `lg-brain` takes the same connection limits. Strangers who keep
+  all 256 connections busy still delay a hook. The daemon, its socket and
+  its other channels keep working. Only a proxy in front can stop that.
 - **The hooks are exempt from CSRF.** A machine calls them with the token,
   not a browser with a session.
 

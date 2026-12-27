@@ -796,6 +796,49 @@ async fn a_loopback_hook_serves_the_pages_too() {
         .assert_status(200);
 }
 
+/// A hook that reads its whole body, as the hooks of Slack do.
+#[autumn_web::post("/hooks/length")]
+async fn length(body: axum::body::Bytes) -> String {
+    body.len().to_string()
+}
+
+/// A caller who sends a byte a second holds the hook for a bounded time.
+#[tokio::test(start_paused = true)]
+async fn a_body_that_trickles_in_does_not_hold_a_hook() {
+    use std::time::Duration;
+
+    use autumn_plugin_markstream::sse::stream;
+    use axum::body::{Body, Bytes};
+    use tower::ServiceExt as _;
+
+    let plan = Plan::of(&hooked("0.0.0.0:8080"));
+    let app = TestApp::new()
+        .config(settings(&plan))
+        .routes(autumn_web::routes![length])
+        .layer(edge(&plan))
+        .build()
+        .into_router();
+    let send = |body: Body| {
+        let request = axum::http::Request::post("/hooks/length")
+            .body(body)
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(300), app.clone().oneshot(request))
+    };
+    let whole = send(Body::from("0123456789")).await.unwrap().unwrap();
+    assert_eq!(whole.status(), 200);
+
+    let drip = stream::unfold((), |()| async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Some((
+            Ok::<_, std::convert::Infallible>(Bytes::from_static(b"a")),
+            (),
+        ))
+    });
+    let slow = send(Body::from_stream(drip)).await;
+    let slow = slow.expect("the hook waits for the whole body").unwrap();
+    assert_eq!(slow.status(), 400);
+}
+
 #[test]
 fn the_edge_admits_only_the_hooks_on_a_public_bind() {
     let public = Edge::of(&Plan::of(&hooked("0.0.0.0:8080")));
@@ -1351,6 +1394,8 @@ async fn a_tick_of_a_stopped_daemon_is_an_error() {
 mod relay_tests;
 #[cfg(feature = "slack")]
 mod slack_tests;
+#[cfg(feature = "subthreads")]
+mod subthread_tests;
 mod unread_tests;
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2820,9 +2865,10 @@ impl autumn_harvest::sandbox::SandboxBackend for Echo {
     }
 }
 
+/// A rig whose model asks for each `run_code` call, and whose sandbox runs
+/// nothing.
 #[cfg(feature = "sandbox")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_call_that_waits_is_decided_in_the_chat() {
+async fn asking_rig() -> Rig {
     let mut config = config(false);
     config.tools.files = false;
     config.sandbox = Some(littleguy_core::SandboxConfig {
@@ -2842,7 +2888,13 @@ async fn a_call_that_waits_is_decided_in_the_chat() {
         sandbox: Some(runtime),
         ..daemon::Extras::default()
     };
-    let rig = rig_extras(&config, None, Arc::new(Saver), extras).await;
+    rig_extras(&config, None, Arc::new(Saver), extras).await
+}
+
+#[cfg(feature = "sandbox")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_waits_is_decided_in_the_chat() {
+    let rig = asking_rig().await;
     let token = sign_in(&rig).await;
 
     // No call waits: the chat shows no card.
@@ -3329,6 +3381,17 @@ async fn a_hook_before_the_daemons_serve_says_lg_starts() {
     }
 }
 
+#[tokio::test]
+async fn a_hook_during_a_start_names_the_step() {
+    let starting = Starting::default();
+    let steps = starting.steps();
+    let client = starting_client(starting);
+    steps.enter("the open of the memory");
+    let answer = client.post("/hooks/tick").send().await;
+    answer.assert_status(503);
+    answer.assert_body_contains("lg is starting\nthe open of the memory runs for 0 s");
+}
+
 #[cfg(feature = "aletheia")]
 #[tokio::test]
 async fn a_hook_during_a_memory_move_reports_its_progress() {
@@ -3418,6 +3481,36 @@ fn an_unmeasured_draft_offers_its_evals_again() {
     assert!(!measuring.contains(rerun));
     let gained = super::pages::draft_doc(&draft("gain")).into_string();
     assert!(!gained.contains(rerun));
+}
+
+/// ADR `skill-cases-come-from-real-work`: the evals name the cases from past
+/// messages, and say whether the gain holds on them.
+#[cfg(feature = "skills")]
+#[test]
+fn the_evals_of_a_draft_name_the_cases_from_past_messages() {
+    let page = |evidence: Option<&str>| {
+        let draft = serde_json::from_value::<crate::protocol::SkillDraftEntry>(serde_json::json!({
+            "id": 7, "name": "note", "description": "Write the note.", "body": "1. Read.",
+            "created_ms": 1, "revises": false,
+            "evals": {
+                "id": 3, "subject": "draft", "draft": 7, "name": "note", "reason": "drafted",
+                "state": "running", "trials": 5, "margin": 200, "created_ms": 1,
+                "evals": [{"task": "by the author", "checks": [{"contains": "x"}]}],
+                "session_evals": [{"task": "by the owner", "checks": [{"contains": "y"}]}],
+                "evidence": evidence,
+            }
+        }))
+        .unwrap();
+        super::pages::draft_doc(&draft).into_string()
+    };
+    let real = page(Some("real"));
+    assert_eq!(real.matches("From one of your past messages").count(), 1);
+    assert!(real.find("by the author") < real.find("From one of your past messages"));
+    assert!(real.contains("0 of 20 trials"), "{real}");
+    assert!(real.contains("holds on your past messages"), "{real}");
+    assert!(page(Some("author")).contains("tested by its author only"));
+    let old = page(None);
+    assert!(!old.contains("holds on") && !old.contains("by its author only"));
 }
 
 /// ADR `a-skill-is-vetted-for-its-use`: a flagged draft shows each
@@ -3627,11 +3720,12 @@ const OPEN_PAGES: [&str; 2] = ["/login", "/logout"];
 
 /// A query with each field that a page reads, so the handler of each GET
 /// route runs, and not only its extractor.
-const QUERY: &str = "before=1&key=x&turns=1&tail=1&kept=1&hidden=1&days=7";
+const QUERY: &str = "open=1&page=1&asks=1&before=1&key=x&turns=1&tail=1&kept=1&hidden=1&days=7";
 
 /// A form with each field that a page reads, so the handler of each POST
 /// route runs, and not only its extractor.
-const FORM: &str = "text=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
+const FORM: &str =
+    "text=x&title=x&name=x&description=x&body=x&flags=x&confirm=on&code=x&sender=x&tool=x";
 
 /// `pattern` with each `{name}` part as `1`, as a caller would send it.
 fn filled(pattern: &str) -> String {

@@ -752,6 +752,11 @@ mod tests {
         ),
         ("littleguy/src/sprite_task.rs", 5, "the keeper itself"),
         (
+            "littleguy/src/start_steps.rs",
+            1,
+            "the watch of the start, which `lg-start` holds; it ends with the start",
+        ),
+        (
             "littleguy/src/editor.rs",
             1,
             "the stream pump of `lg acp`, a bridge of an editor, not `lg serve`; \

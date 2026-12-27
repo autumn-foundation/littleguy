@@ -119,6 +119,8 @@ mod pairs;
 #[cfg(feature = "patches")]
 mod patches;
 mod paths;
+#[cfg(feature = "plans")]
+mod plan_tool;
 mod plans;
 #[cfg(feature = "projects")]
 mod projects;
@@ -145,6 +147,8 @@ mod sandbox;
 mod script_docs;
 #[cfg(feature = "scripts")]
 mod scripts;
+#[cfg(feature = "session-cases")]
+mod session_cases;
 #[cfg(feature = "skill-catalog")]
 mod skill_catalog;
 #[cfg(feature = "skills")]
@@ -161,14 +165,18 @@ mod sprite_task;
 #[cfg(feature = "stale-notes")]
 mod stale_notes;
 mod stamp;
+mod start_steps;
 #[cfg(feature = "steady-window")]
 mod steady_window;
+#[cfg(feature = "subthreads")]
+mod subthreads;
 #[cfg(all(feature = "research", feature = "aletheia"))]
 mod support;
 mod system;
 #[cfg(feature = "skills")]
 mod task_skill;
 mod telemetry;
+mod threads_command;
 mod ticks;
 mod tidy;
 #[cfg(any(feature = "plans", feature = "patches", feature = "notes"))]
@@ -301,6 +309,14 @@ enum Command {
     },
     /// List the calls that wait for an approval or for a connect.
     Approvals,
+    /// List the side threads: more conversations with the same assistant
+    /// beside the main chat, with its memory, config, skills and tools
+    /// (ADR `a-littleguy-has-side-threads`).
+    Threads {
+        /// Without a command, it lists the threads.
+        #[command(subcommand)]
+        command: Option<threads_command::ThreadsCommand>,
+    },
     /// Show what wakes the assistant next: its booked wakes, the goal
     /// checks, the brief slots and the armed heartbeat, and whether that
     /// heartbeat spends a model call (ADR `the-owner-looks-ahead`).
@@ -921,6 +937,25 @@ enum SkillsCommand {
         #[arg(long, required = true)]
         dry_run: bool,
     },
+    /// Print the test cases that littleguy made from your past messages
+    /// (ADR `skill-cases-come-from-real-work`): each task, the words that
+    /// corrected the reply, and the checks of the answer. A skill must not
+    /// do worse on them than no skill.
+    Cases {
+        /// The skill, or every skill and draft.
+        name: Option<String>,
+        /// Drop the case with this number. Its message gives that skill no
+        /// other case.
+        #[arg(long, value_name = "CASE", conflicts_with = "name")]
+        drop: Option<littleguy_core::SessionCaseId>,
+        /// Change the case with this number to the one in `--file`.
+        #[arg(long, value_name = "CASE", requires = "file", conflicts_with_all = ["name", "drop"])]
+        edit: Option<littleguy_core::SessionCaseId>,
+        /// The changed case as JSON: `{"task": "...", "checks":
+        /// [{"contains": "..."}, {"absent": "..."}]}`.
+        #[arg(long, value_name = "FILE", requires = "edit")]
+        file: Option<PathBuf>,
+    },
     /// Print the metaskill: the guide that a task skill is written from
     /// (ADR `a-metaskill-writes-the-skill`), with the edits that the agent
     /// proposed. With `--write`, check the text of a file and write it as
@@ -958,6 +993,26 @@ async fn skills(socket: &Path, command: SkillsCommand) -> Result<bool> {
         SkillsCommand::Cluster => ask(socket, &Request::SkillConsolidation).await,
         SkillsCommand::Shelf { days } => ask(socket, &Request::Shelf { days: Some(days) }).await,
         SkillsCommand::Vet { name, .. } => ask(socket, &Request::VetKept { name }).await,
+        SkillsCommand::Cases {
+            edit: Some(id),
+            file: Some(file),
+            ..
+        } => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let case: littleguy_core::skill_gate::EvalCase = serde_json::from_str(&text)
+                .with_context(|| format!("reading {}", file.display()))?;
+            let request = Request::EditSessionCase {
+                id,
+                task: case.task,
+                checks: case.checks,
+            };
+            ask(socket, &request).await
+        }
+        SkillsCommand::Cases { drop: Some(id), .. } => {
+            ask(socket, &Request::DropSessionCase { id }).await
+        }
+        SkillsCommand::Cases { name, .. } => ask(socket, &Request::SessionCases { name }).await,
         SkillsCommand::Metaskill {
             write: Some(file), ..
         } => {
@@ -1310,6 +1365,10 @@ struct ChatArgs {
     /// The id takes at most 121 bytes.
     #[arg(long)]
     message_id: Option<String>,
+    /// The number of a side thread that gets the message, from `lg
+    /// threads`. Without it, the main chat gets the message.
+    #[arg(long)]
+    thread: Option<littleguy_core::SubthreadId>,
 }
 
 /// Reads the config: the text of `LG_CONFIG_TOML`, `--config` or the
@@ -2092,7 +2151,22 @@ async fn open_memory(
     {
         return (None, None);
     }
-    let stores = match open_aletheia(config, db, keys, durable).await {
+    // A stuck open must not hold the start for good (ADR
+    // `a-stuck-start-says-so`).
+    let dirs = memory_dirs(config, db);
+    let opened = start_steps::bounded(
+        start_steps::MEMORY_LIMIT,
+        || !web::moves(&dirs).is_empty(),
+        Box::pin(open_aletheia(config, db, keys, durable)),
+    )
+    .await
+    .unwrap_or_else(|| {
+        Err(anyhow::anyhow!(
+            "the open did not end in {}. A restart tries again",
+            start_steps::age_text(start_steps::MEMORY_LIMIT)
+        ))
+    });
+    let stores = match opened {
         Ok(stores) => stores,
         Err(error) => {
             let why = format!("{error:#}");
@@ -2233,11 +2307,11 @@ fn check_free(db: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The memory directory of the owner of `db`, whose move to new embeddings
-/// the hooks report while lg starts.
+/// The memory directories of the owner of `db`, whose moves to new
+/// embeddings the hooks report while lg starts.
 #[cfg(feature = "aletheia")]
 fn memory_dirs(config: &Config, db: &Path) -> Vec<PathBuf> {
-    vec![memory::directory(Some(config), db)]
+    memory::start_directories(config, db)
 }
 
 /// A build without `aletheia` has no memory directory.
@@ -2589,6 +2663,7 @@ async fn shared_extras(
     keys: &Arc<house_keys::HouseKeys>,
     durable: Option<&HostDurability>,
     mcp_meta: &littleguy_core::mcp_meta::McpMeta,
+    steps: &start_steps::Steps,
 ) -> Result<daemon::Extras> {
     #[cfg(any(
         feature = "auto-approve",
@@ -2604,17 +2679,22 @@ async fn shared_extras(
     let secrets = config.secret_vars();
     // One probe of the host toolchains serves each sandbox runtime and the
     // reload check (issue #268).
+    steps.enter("the check of the sandbox");
     let toolchains = sandbox::ToolchainWatch::start(config.sandbox.as_ref());
     let sandbox = config
         .sandbox
         .as_ref()
         .map(|section| sandbox::runtime(section, &secrets, &toolchains))
         .transpose()?;
+    steps.enter("the connect to the MCP servers");
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup(), mcp_meta).await;
+    #[cfg(feature = "aletheia")]
+    steps.enter(start_steps::MEMORY_STEP);
     #[cfg(feature = "aletheia")]
     let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;
     #[cfg(not(feature = "aletheia"))]
     let _ = durable;
+    steps.enter("the read of the model window");
     let window = model_window(config, args, db, &|var| keys.get(var)).await;
     #[cfg(not(any(
         feature = "auto-approve",
@@ -2763,7 +2843,9 @@ async fn start_owner(
     args: &ServeArgs,
     plan: &web::Plan,
     durable: Option<&HostDurability>,
+    steps: &start_steps::Steps,
 ) -> Result<(Started, web::Owner, HostParts)> {
+    steps.enter("the read of the keys");
     let (tenant, runtime) = tenant_files(durable);
     // The model comes from the config, then the flags.
     let args = &with_model(args, &owner.config.model);
@@ -2793,13 +2875,15 @@ async fn start_owner(
     let uid = crate::system::uid();
     // San Mateo starts first, because the Google tools send through it.
     #[cfg(feature = "oauth")]
+    steps.enter("the start of San Mateo");
+    #[cfg(feature = "oauth")]
     let connections = connections(&config, &db, tenant.as_deref(), &keys).await?;
     // The camel reply routes send to the job loop, so the jobs come first.
     let (handle, jobs) = daemon::jobs(uid);
     // Each step that can fail runs before San Mateo joins the daemon. A
     // failed step stops San Mateo, so it does not write to the tenant
     // while the durable files close.
-    let opened = async {
+    let opened = Box::pin(async {
         let extras = daemon::Extras {
             #[cfg(feature = "google")]
             google: google_api(&config, connections.as_ref()),
@@ -2818,6 +2902,12 @@ async fn start_owner(
             slack: relayed(&links),
             tenant,
             runtime: runtime.clone(),
+            #[cfg(feature = "subthreads")]
+            hosts_threads: true,
+            #[cfg(all(feature = "subthreads", feature = "durability"))]
+            thread_files: durable
+                .map(|host| host.durability.subthread_files())
+                .transpose()?,
             ..shared_extras(
                 &config,
                 args,
@@ -2825,6 +2915,7 @@ async fn start_owner(
                 &keys,
                 durable,
                 &littleguy_core::mcp_meta::McpMeta::default(),
+                steps,
             )
             .await?
         };
@@ -2835,6 +2926,7 @@ async fn start_owner(
         // The hook token is read first, so a missing one fails before the
         // daemon opens its database.
         let tokens = hook_tokens(&config, &keys)?;
+        steps.enter("the open of the daemon");
         let daemon = daemon::Daemon::open_with(&db, &config, model, uid, discord, extras)?;
         // The daemon holds the lock of the database now. No other
         // `lg serve` writes this file, so a reload reads only this text.
@@ -2870,6 +2962,7 @@ async fn start_owner(
         );
         // The daemon watches its config file, and `lg reload` reads it too.
         let daemon = with_config_file(daemon.with_home(home), file, folder.as_deref(), user);
+        steps.enter("the start of the socket and the routes");
         let listener = daemon::bind(&socket).await?;
         let runtime_db = runtime.unwrap_or_else(|| db.clone());
         #[cfg(feature = "camel")]
@@ -2886,7 +2979,7 @@ async fn start_owner(
             None
         };
         Ok::<_, anyhow::Error>((daemon, listener, camel, tokens))
-    }
+    })
     .await;
     let (daemon, listener, camel, tokens) = match opened {
         Ok(opened) => opened,
@@ -2968,12 +3061,37 @@ fn log_start(args: &ServeArgs, config: &Config, db: &Path, socket: &Path) {
     );
 }
 
-async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
-    let folder = config_folder(args.config.as_deref(), env);
-    let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
-    features::check(&config)?;
-    // The exporters send what waits when `serve` returns.
-    let _telemetry = start_telemetry(&config)?;
+/// A start that runs. The drop ends its last step and frees the Sprite.
+struct Begun {
+    steps: Arc<start_steps::Steps>,
+    _hold: Option<sprite_task::Hold>,
+}
+
+impl Drop for Begun {
+    fn drop(&mut self) {
+        self.steps.end();
+    }
+}
+
+/// Begins the start behind `ready`: holds the Sprite, and watches the steps
+/// (ADR `a-stuck-start-says-so`).
+async fn begin(ready: &web::Ready) -> Begun {
+    let hold = sprite_task::Hold::start("lg-start").await;
+    let steps = ready.steps();
+    steps.enter("the start of the daemon");
+    let (moving, failing) = (ready.clone(), ready.clone());
+    if let Err(error) = start_steps::watch(
+        Arc::clone(&steps),
+        move || moving.moving(),
+        move |why| failing.fail(why),
+    ) {
+        tracing::warn!(%error, "nothing watches the steps of the start");
+    }
+    Begun { steps, _hold: hold }
+}
+
+/// Sets the time of a slow statement from the environment.
+fn set_slow_sql() -> Result<()> {
     let slow = littleguy_stores::sql_profile::slow_of(
         std::env::var(littleguy_stores::sql_profile::SLOW_VAR)
             .ok()
@@ -2981,6 +3099,16 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
     )
     .map_err(anyhow::Error::msg)?;
     littleguy_stores::sql_profile::global().set_slow(slow);
+    Ok(())
+}
+
+async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
+    let folder = config_folder(args.config.as_deref(), env);
+    let config = serve_config(args.config.as_deref(), env, folder.as_deref())?;
+    features::check(&config)?;
+    // The exporters send what waits when `serve` returns.
+    let _telemetry = start_telemetry(&config)?;
+    set_slow_sql()?;
     let db = match args.db.clone() {
         Some(db) => db,
         None => env.db()?,
@@ -3029,15 +3157,16 @@ async fn serve(socket: PathBuf, args: ServeArgs, env: &Env) -> Result<()> {
         tokio::spawn(async move {
             // A Sprite pauses when no request comes, and a long start
             // answers none. The task keeps it running until the start ends.
-            let hold = sprite_task::Hold::start("lg-start").await;
+            let begun = begin(&ready).await;
             let started = Box::pin(start_owner(
                 owner,
                 &args,
                 &plan,
                 task_durable.as_ref().as_ref(),
+                &begun.steps,
             ))
             .await;
-            drop(hold);
+            drop(begun);
             let (started, page, host) = match started {
                 Ok(started) => {
                     task_bound.store(true, std::sync::atomic::Ordering::Release);
@@ -3248,7 +3377,7 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
                 message_id: client::message_key(args.message_id)?,
                 text: args.text,
             };
-            ask(&socket, &request).await
+            ask(&socket, &threads_command::beside(args.thread, request)).await
         }
         Command::Pair { code } => ask(&socket, &Request::Pair { code }).await,
         Command::Pairs => ask(&socket, &Request::Pairs).await,
@@ -3266,6 +3395,9 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
             ask(&socket, &request).await
         }
         Command::Approvals => ask(&socket, &Request::Approvals).await,
+        Command::Threads { command } => {
+            ask(&socket, &threads_command::ThreadsCommand::request(command)).await
+        }
         #[cfg(feature = "ahead-ics")]
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
@@ -4536,6 +4668,28 @@ mod tests {
         let cli = Cli::try_parse_from(["lg", "connect", "google"]).unwrap();
         assert!(
             matches!(cli.command, Command::Connect { ref integration } if integration == "google")
+        );
+        let cli = Cli::try_parse_from(["lg", "threads", "archive", "3"]).unwrap();
+        let Command::Threads { command } = cli.command else {
+            panic!("not threads");
+        };
+        let third = littleguy_core::SubthreadId::new(3).unwrap();
+        assert_eq!(
+            threads_command::ThreadsCommand::request(command),
+            Request::SubthreadArchive { thread: third }
+        );
+        assert!(Cli::try_parse_from(["lg", "threads", "archive", "0"]).is_err());
+        let cli = Cli::try_parse_from(["lg", "threads", "send", "3", "ship", "it"]).unwrap();
+        let Command::Threads { command } = cli.command else {
+            panic!("not threads");
+        };
+        assert!(matches!(
+            threads_command::ThreadsCommand::request(command),
+            Request::Chat { text, .. } if text.contains("#3") && text.ends_with(" ship it")
+        ));
+        let cli = Cli::try_parse_from(["lg", "chat", "hi", "--thread", "3"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Chat(ChatArgs { thread: Some(id), .. }) if id == third)
         );
         let cli = Cli::try_parse_from(["lg", "connections"]).unwrap();
         assert!(matches!(cli.command, Command::Connections));

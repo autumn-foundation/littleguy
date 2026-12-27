@@ -34,6 +34,12 @@
 //! With `--scripts`, the run profiles the scripts listing alone, on a
 //! library of that many kept scripts (`sql/scripts.rs`).
 //!
+//! With `--workspace`, the run profiles one view of each tab of the
+//! workspace page over HTTP (`sql/workspace.rs`).
+//!
+//! With `--ticks`, the run profiles one heartbeat alone, on the tick log of
+//! that many days (`sql/ticks.rs`).
+//!
 //! The daemon answers its SQL profile on the socket. The run takes one
 //! snapshot before each phase and one after it, and reports the difference
 //! per statement: runs, VM steps, full-scan steps, sorts and rows of an
@@ -56,7 +62,9 @@ use smop::prelude::*;
 use crate::profile::{Daemon, Tool, build_lg, out_dir, path_env, wait_for};
 
 mod scripts;
+mod ticks;
 mod times;
+mod workspace;
 
 /// Arguments of `cargo xtask profile sql`.
 #[derive(Debug, Args)]
@@ -75,12 +83,21 @@ pub struct SqlArgs {
     pub answers: Option<std::path::PathBuf>,
     /// Profile the skills listing alone, with this many kept skills and no
     /// history. The engine takes at most 32.
-    #[arg(long, conflicts_with_all = ["turns", "scripts"])]
+    #[arg(long, conflicts_with_all = ["turns", "scripts", "ticks"])]
     pub skills: Option<u32>,
     /// Profile the scripts listing alone, with this many kept scripts and
     /// no history.
-    #[arg(long, conflicts_with = "turns")]
+    #[arg(long, conflicts_with_all = ["turns", "ticks"])]
     pub scripts: Option<u32>,
+    /// Profile one view of each tab of the workspace page, with this many
+    /// kept skills, this many kept scripts and no history. The engine takes
+    /// at most 32 skills.
+    #[arg(long, conflicts_with_all = ["turns", "skills", "scripts", "ticks"])]
+    pub workspace: Option<u32>,
+    /// Profile one heartbeat alone, on the tick log of this many days and
+    /// no history. It waits up to two minutes for the tick.
+    #[arg(long, conflicts_with = "turns")]
+    pub ticks: Option<u32>,
 }
 
 /// The lengths of the conversations, in turns, in a fixed cycle. Most
@@ -757,6 +774,12 @@ pub fn run(root: &Path, args: &SqlArgs) -> Result<()> {
     }
     if let Some(scripts) = args.scripts {
         return scripts::run(root, &lg_bin, &home, &log, scripts, args);
+    }
+    if let Some(size) = args.workspace {
+        return workspace::run(root, &lg_bin, &home, &log, size, args);
+    }
+    if let Some(days) = args.ticks {
+        return ticks::run(root, &lg_bin, &home, &log, days, args);
     }
     seed_plans(root, &home, args.turns)?;
     seed_news(root, &home, args.turns)?;

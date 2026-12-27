@@ -43,6 +43,7 @@ pub mod ids;
 pub mod lately;
 pub mod latency;
 pub mod list_marker;
+pub mod lost_workspace;
 pub mod mcp_meta;
 pub mod memory_copies;
 pub mod memory_room;
@@ -57,6 +58,7 @@ pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
 pub mod permissions;
+pub mod plan_undo;
 pub mod plural;
 pub mod project_sprite;
 pub mod projection;
@@ -64,6 +66,7 @@ pub mod prompt_gate;
 pub mod provider_path;
 pub mod quiet;
 pub mod quote;
+pub mod real_gate;
 pub mod recall_window;
 pub mod reembed;
 pub mod ref_clash;
@@ -78,13 +81,16 @@ pub mod scope_rebuild;
 pub mod script_name;
 pub mod script_usage;
 pub mod sensitive_ops;
+pub mod session_case;
 pub mod shelf;
+pub mod shown_text;
 pub mod skill_chain;
 pub mod skill_gate;
 pub mod skill_overlap;
 pub mod slot_watch;
 pub mod sources;
 pub mod sprite_hold;
+pub mod subthread;
 pub mod tag_end;
 pub mod task_skill;
 pub mod tenant_name;
@@ -101,6 +107,7 @@ pub mod vet_verdict;
 pub mod wake_undo;
 pub mod window_start;
 pub mod word_cut;
+pub mod workspace_ship;
 
 pub use config::{
     ApiConfig, ApprovalsConfig, BriefConfig, CamelReply, CamelRoute, CamelTool, ChatConfig,
@@ -121,7 +128,9 @@ pub use config::{
 /// The shared integration table of the San Mateo crate.
 pub use san_mateo::settings::IntegrationSettings;
 
-pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
+pub use ids::{
+    ChannelId, IdError, MessageId, OwnerName, SenderId, SessionCaseId, SubthreadId, call_key,
+};
 pub use pairing::{PairingCode, Pending, PendingPairings};
 pub use route::{ChannelRule, Decision, Inbound, Route, Routing, decide, route};
 

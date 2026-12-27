@@ -207,7 +207,11 @@ pub fn pass_notes(_held: Option<&HeldParts>) -> Option<Arc<dyn PassNote>> {
 
 /// The memory scope of the assistant of `owner`, as the engine names it:
 /// `agent:<kind>/<owner>`. The episodes live in `<scope>:episodes`.
-#[cfg(any(feature = "aletheia", feature = "fact-overwrite"))]
+#[cfg(any(
+    feature = "aletheia",
+    feature = "fact-overwrite",
+    all(test, feature = "reversibility", feature = "notes")
+))]
 #[must_use]
 pub fn assistant_scope(owner: &str) -> autumn_harvest_agent::memory::MemoryScope {
     autumn_harvest_agent::memory::MemoryScope::new(format!(
@@ -249,6 +253,26 @@ pub fn directory(config: Option<&Config>, db: &Path) -> PathBuf {
     }
     let _ = config;
     littleguy_stores::aletheia::path_for(db)
+}
+
+/// The directories whose move to new embeddings can run in a start: the one
+/// of [`directory`], and first `memory.aletheia` beside `db` while the
+/// durable memory holds nothing. [`move_into_fleet`] settles a move there
+/// before it takes the directory. After that, nothing opens the old one, so
+/// a journal that it left says nothing about the start.
+#[cfg(feature = "aletheia")]
+#[must_use]
+pub fn start_directories(config: &Config, db: &Path) -> Vec<PathBuf> {
+    let data = directory(Some(config), db);
+    #[cfg(feature = "durability")]
+    {
+        let old = littleguy_stores::aletheia::path_for(db);
+        let taken = data.parent().is_some_and(crate::durability::memory_exists);
+        if old != data && !taken {
+            return vec![old, data];
+        }
+    }
+    vec![data]
 }
 
 /// Gives the harness the stores, and the agents of `db` a directory, so the
@@ -626,6 +650,9 @@ async fn open_durable_with(
     let dir = durability.memory_path()?;
     let data = dir.join(crate::durability::DATA_DIR);
     move_into_fleet(&aletheia::path_for(db), &dir, &data, &embedder).await?;
+    // An open of a looped history never ends, and the settle below can open
+    // the directory too.
+    AletheiaStores::mend(&data).await?;
     // A crash between two steps of a move can leave no `data/`, only the
     // checked copy beside it. The settle promotes it, so it runs before the
     // fleet looks for `data/`. With no journal it does nothing.
@@ -674,6 +701,9 @@ async fn open_on_fleet(
         // index fails the open. The index is derived data, so the open
         // forgets it once and tries again.
         Err(error) if data.exists() => {
+            if let Some(other) = AletheiaStores::other_dimensions(data, embedder).await {
+                return Ok(Err(other));
+            }
             tracing::info!(error = %format!("{error:#}"), "the memory opens again without its temporal vector index");
             AletheiaStores::forget_history(data)?;
             durability.open_memory(template).await?
@@ -713,6 +743,7 @@ async fn move_into_fleet(
     if crate::durability::memory_exists(dir) {
         return Ok(false);
     }
+    littleguy_stores::aletheia::AletheiaStores::mend(old).await?;
     littleguy_stores::aletheia::AletheiaStores::settle(old, embedder).await?;
     if !old.is_dir() {
         return Ok(false);
@@ -1487,6 +1518,30 @@ mod tests {
             .unwrap();
     }
 
+    /// Regression: a move to new embeddings in `memory.aletheia` ran in a
+    /// start that did not look there, so the start gave the memory up.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[test]
+    fn a_start_looks_at_the_old_directory_until_the_durable_memory_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let old = littleguy_stores::aletheia::path_for(&db);
+        let mut config = Config::for_owner(littleguy_core::OwnerName::new("mark").unwrap());
+        assert_eq!(start_directories(&config, &db), std::slice::from_ref(&old));
+        config.durability = Some(littleguy_core::DurabilityConfig {
+            root: Some(dir.path().join("fleet")),
+            restore_missing: true,
+            rpo_secs: 2,
+            replica: littleguy_core::Replica::Path(dir.path().join("replica")),
+            prefix: String::from("littleguy"),
+            ownership: None,
+        });
+        let data = directory(Some(&config), &db);
+        assert_eq!(start_directories(&config, &db), [old, data.clone()]);
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(start_directories(&config, &db), [data]);
+    }
+
     #[cfg(all(feature = "aletheia", feature = "durability"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_durable_start_moves_memory_aletheia_into_the_fleet() {
@@ -1644,6 +1699,56 @@ mod tests {
             .unwrap();
     }
 
+    /// The start of a fleet agent hung on a version that named itself (ADR
+    /// `a-looped-history-mends-at-open`).
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_looped_durable_memory_opens() {
+        use autumn_plugin_aletheiadb::aletheiadb::storage::index_persistence::temporal::{
+            load_temporal_index, save_temporal_index,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        add_fact(&*stores, "Mark drinks tea").await;
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        drop(stores);
+        durability.close_memory().await;
+        // The close saves the indexes.
+        let file = data.join("indexes/indexes/temporal/versions.idx");
+        let mut history = load_temporal_index(&file).unwrap();
+        let mut looped = 0;
+        for version in &mut history.node_versions {
+            if version.prev_version.is_some() {
+                version.prev_version = Some(version.version_id);
+                looped += 1;
+            }
+        }
+        assert!(looped > 0);
+        save_temporal_index(&history, &file).unwrap();
+        let stores = tokio::time::timeout(
+            std::time::Duration::from_mins(1),
+            open_durable_with(&durability, &db, 0, hashing(16)),
+        )
+        .await
+        .expect("the open ends")
+        .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        assert!(file.with_file_name("versions.idx.looped").exists());
+        drop(stores);
+        durability.close().await;
+    }
+
     /// Issue #228: a crash leaves a durable memory with its WAL alone. The
     /// open replays it in full and counts each version one time.
     #[cfg(all(feature = "aletheia", feature = "durability"))]
@@ -1741,6 +1846,39 @@ mod tests {
         let fresh = dir.path().join("fresh");
         let durability = durable(&fresh, &replica).await;
         let stores = open_durable_with(&durability, &fresh.join("lg.db"), 0, hashing(32))
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            vec![String::from("Mark drinks tea")]
+        );
+        drop(stores);
+        durability.close().await;
+    }
+
+    /// A daemon that died before its first save leaves no index files. A
+    /// new embedder at the next start still moves the memory.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_memory_with_no_index_files_moves_to_new_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(16))
+            .await
+            .unwrap();
+        add_fact(&*stores, "Mark drinks tea").await;
+        drop(stores);
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        durability.close().await;
+        let vectors = ["indexes", "indexes", "vector"];
+        std::fs::remove_dir_all(vectors.iter().fold(data, |at, part| at.join(part))).unwrap();
+        let durability = durable(&volume, &replica).await;
+        let stores = open_durable_with(&durability, &db, 0, hashing(32))
             .await
             .unwrap();
         assert_eq!(

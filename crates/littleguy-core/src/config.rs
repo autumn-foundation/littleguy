@@ -351,8 +351,8 @@ pub use jobs::{
 };
 pub use plan::{PlanConfig, PlanOps};
 pub use projects::{
-    DEFAULT_PROJECT_BASE, MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools,
-    ProjectsConfig, is_project_name,
+    MAX_PROJECT_NAME, MAX_PROJECTS, MutantsConfig, Project, ProjectTools, ProjectsConfig,
+    is_project_name,
 };
 pub use reversibility::{ReversibilityConfig, ReversibilityMode};
 pub use run_env::{
@@ -2756,6 +2756,12 @@ pub struct SkillEvalsConfig {
     pub max_steps: u32,
     /// The trials that may start in one day.
     pub daily_trials: u32,
+    /// The cases from real messages of the owner that one run adds (ADR
+    /// `skill-cases-come-from-real-work`). With 0, littleguy finds none.
+    pub session_cases: u32,
+    /// Whether the owner wrote a `session_cases` above 0. A build without
+    /// the search refuses such a config at start.
+    pub session_cases_set: bool,
 }
 
 impl Default for SkillEvalsConfig {
@@ -2767,6 +2773,8 @@ impl Default for SkillEvalsConfig {
             timeout_secs: 300,
             max_steps: 20,
             daily_trials: 100,
+            session_cases: 3,
+            session_cases_set: false,
         }
     }
 }
@@ -2944,6 +2952,11 @@ struct RawSkillEvals {
     /// cost the model calls of this agent. It is 100 by default.
     #[schemars(range(min = 10, max = 2_000))]
     daily_trials: Option<u32>,
+    /// The test cases from past messages of the owner that one run adds,
+    /// from 0 to 10. A gain must hold on them too. With 0, no past message
+    /// is read. It is 3 by default.
+    #[schemars(range(max = 10))]
+    session_cases: Option<u32>,
 }
 
 /// Checks `[skills.evals]`: each key in its bounds.
@@ -2995,6 +3008,14 @@ fn skill_evals(raw: &RawSkillEvals) -> Result<SkillEvalsConfig, ConfigError> {
             2_000,
             u64::from(base.daily_trials),
         )?),
+        session_cases: small(bounded(
+            "session_cases",
+            raw.session_cases.map(u64::from),
+            0,
+            10,
+            u64::from(base.session_cases),
+        )?),
+        session_cases_set: raw.session_cases.is_some_and(|most| most > 0),
     })
 }
 
@@ -5241,9 +5262,10 @@ mod tests {
         assert!(none.skills.evals.on);
         assert_eq!(none.skills.evals.trials, 5);
         assert_eq!(none.skills.evals.margin(), 200);
+        assert_eq!(none.skills.evals.session_cases, 3);
         let set = Config::parse(
             "owner = \"mark\"\n[skills.evals]\non = false\ntrials = 8\nmargin_percent = 0\n\
-             timeout_secs = 60\nmax_steps = 5\ndaily_trials = 40",
+             timeout_secs = 60\nmax_steps = 5\ndaily_trials = 40\nsession_cases = 0",
         )
         .unwrap();
         assert_eq!(
@@ -5255,6 +5277,8 @@ mod tests {
                 timeout_secs: 60,
                 max_steps: 5,
                 daily_trials: 40,
+                session_cases: 0,
+                session_cases_set: false,
             }
         );
     }
@@ -5340,6 +5364,7 @@ mod tests {
             ("timeout_secs", "9"),
             ("max_steps", "0"),
             ("daily_trials", "2001"),
+            ("session_cases", "11"),
         ] {
             let parsed = Config::parse(&format!("owner = \"mark\"\n[skills.evals]\n{key} = {bad}"));
             assert!(
@@ -6775,7 +6800,7 @@ mod tests {
                 name: String::from("app"),
                 integration: String::from("github"),
                 repo: String::from("acme/app"),
-                base: String::from("main"),
+                base: None,
                 unattended: false,
                 sprite: false,
             })
@@ -6814,6 +6839,11 @@ mod tests {
         );
         assert!(bad(&format!("{}{}", one(""), one(""))).contains("two projects"));
         assert!(bad(&one("base = \"a..b/../c\"\n")).contains("branch"));
+        let dev = parse(&one("base = \"dev/next\"\n"))
+            .unwrap()
+            .projects
+            .unwrap();
+        assert_eq!(dev.projects[0].base.as_deref(), Some("dev/next"));
         assert!(bad("[projects]\ngit_url = \"http://zerg.example/git\"\n").contains("https"));
         assert!(
             bad("[[projects.project]]\nname = \"App\"\nintegration = \"github\"\nrepo = \"a/b\"\n")

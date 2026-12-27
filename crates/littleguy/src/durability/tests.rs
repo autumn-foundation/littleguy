@@ -427,6 +427,11 @@ fn the_replica_settings_follow_the_config() {
     let settings = replication_settings(&fleet, Path::new("/data/fleet"));
     assert_eq!(settings.root, "littleguy");
     assert_eq!(settings.sync_interval, Duration::from_secs(1));
+    // The runtime file reaches gigabytes, so its base snapshot is daily.
+    let runtime = runtime_settings(&settings);
+    assert_eq!(runtime.snapshot_interval, Duration::from_hours(24));
+    assert_eq!(runtime.sync_interval, settings.sync_interval);
+    assert!(runtime.verify_interval.is_none());
     let tenant = fleet_config(Path::new("/data/fleet")).unwrap();
     assert_eq!(tenant.path.as_deref(), Some(TENANT_PATH));
     assert_eq!(tenant.idle_close_secs, 0);
@@ -867,7 +872,7 @@ pub(super) async fn open_owned(
 
 /// Writes `value` as the one row of the test table of the open runtime at
 /// `path`. The checkpoint stays off, as the daemon keeps it.
-fn write_runtime(path: &Path, value: &str) {
+pub(super) fn write_runtime(path: &Path, value: &str) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.execute_batch(
         "PRAGMA wal_autocheckpoint = 0; CREATE TABLE IF NOT EXISTS lg_test (v TEXT); DELETE FROM lg_test;",
@@ -1486,5 +1491,66 @@ async fn forced_move_after_failed_ship_recovers_only_the_shipped_row() {
     table.give_to("lg-b");
     let fleet = open_owned(&b, &replica, "lg-b", &table).await.unwrap();
     assert_eq!(runtime_row(fleet.tenant().unwrap().runtime()), "shipped");
+    fleet.close().await;
+}
+
+/// The runtime of a side thread ships while it is open, and a host with an
+/// empty volume gets it back with the files of the thread. Another thread
+/// keeps a file of its own.
+#[cfg(feature = "subthreads")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_file_of_a_side_thread_follows_its_tenant() {
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let (a, b) = (dir.path().join("volume-a"), dir.path().join("volume-b"));
+    let table = Arc::new(Table::default());
+    let snapshot = |file: &Path| {
+        let key = format!("{:016x}-{}", 2, "b".repeat(64));
+        crate::tools::workspace_for(file)
+            .join("a".repeat(64))
+            .join(key)
+    };
+    let base = |file: &Path| {
+        let key = format!("{:016x}-{}", 1, "d".repeat(64));
+        crate::tools::workspace_for(file)
+            .join("c".repeat(64))
+            .join(key)
+    };
+
+    let fleet = open_owned(&a, &replica, "lg-a", &table).await.unwrap();
+    let files = fleet.subthread_files().unwrap();
+    for (folder, value) in [("1-10", "one"), ("2-20", "two")] {
+        let file = a.join("threads").join(folder).join("lg.db");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        files.settle(folder, &file).unwrap();
+        let open = autumn_harvest_sqlite::SqliteRuntime::open_replicated(&file).unwrap();
+        let shipping = files.ship(folder, &file).unwrap();
+        write_runtime(&file, value);
+        let saved = snapshot(&file);
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        std::fs::write(&saved, format!("\"{value}\"")).unwrap();
+        drop(open);
+        // The drop ships what the last tick did not see.
+        drop(shipping);
+        // The main chat takes the files of a thread that rests.
+        let taken = base(&file);
+        std::fs::create_dir_all(taken.parent().unwrap()).unwrap();
+        std::fs::write(&taken, format!("\"base {value}\"")).unwrap();
+        files.ship_workspace(folder, &file).unwrap();
+    }
+    fleet.close().await;
+
+    let fleet = open_owned(&b, &replica, "lg-b", &table).await.unwrap();
+    let files = fleet.subthread_files().unwrap();
+    for (folder, value) in [("1-10", "one"), ("2-20", "two")] {
+        let file = b.join("threads").join(folder).join("lg.db");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        files.settle(folder, &file).unwrap();
+        assert_eq!(runtime_row(&file), value);
+        let saved = std::fs::read_to_string(snapshot(&file)).unwrap();
+        assert_eq!(saved, format!("\"{value}\""));
+        let taken = std::fs::read_to_string(base(&file)).unwrap();
+        assert_eq!(taken, format!("\"base {value}\""));
+    }
     fleet.close().await;
 }

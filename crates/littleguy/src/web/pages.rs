@@ -17,6 +17,7 @@ use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use autumn_web::security::CsrfToken;
 use autumn_web::session::Session;
 use autumn_web::sse::Sse;
+use littleguy_core::SubthreadId;
 use littleguy_core::code_text::{self, Piece};
 use serde::Deserialize;
 
@@ -45,6 +46,8 @@ mod shelf;
 #[cfg(feature = "sources")]
 mod sources;
 mod sql;
+#[cfg(feature = "subthreads")]
+mod threads;
 mod unread;
 #[cfg(any(
     feature = "ahead",
@@ -155,7 +158,30 @@ pub fn routes() -> Vec<autumn_web::Route> {
     .chain(shelf_routes())
     .chain(reversibility_routes())
     .chain(sources_routes())
+    .chain(thread_routes())
     .collect()
+}
+
+/// The routes of the side threads (ADR `a-littleguy-has-side-threads`).
+#[cfg(feature = "subthreads")]
+fn thread_routes() -> Vec<autumn_web::Route> {
+    routes![
+        threads::list,
+        threads::open,
+        threads::show,
+        threads::chat,
+        threads::ended,
+        threads::earlier,
+        threads::rename,
+        threads::archive,
+        threads::restore,
+    ]
+}
+
+/// No side threads in a build without them.
+#[cfg(not(feature = "subthreads"))]
+const fn thread_routes() -> Vec<autumn_web::Route> {
+    Vec::new()
 }
 
 /// The route of the Ahead page (ADR `the-owner-looks-ahead`).
@@ -448,9 +474,31 @@ fn answer_turn(text: &str, ok: bool) -> Markup {
     }
 }
 
+/// Where the owner comes from.
+#[derive(Debug, Deserialize)]
+struct Origin {
+    /// The side thread that goes to the main chat.
+    from: Option<littleguy_core::SubthreadId>,
+}
+
+impl Origin {
+    /// The text that waits in the box. The owner reads it and sends it, so
+    /// a link sends nothing.
+    fn draft(&self) -> String {
+        self.from
+            .map(|id| crate::threads_command::to_main(id, ""))
+            .unwrap_or_default()
+    }
+}
+
 /// The page of the owner: the conversation, and the box to write in.
 #[get("/")]
-async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken) -> Response {
+async fn index(
+    State(state): State<AppState>,
+    session: Session,
+    csrf: CsrfToken,
+    Query(origin): Query<Origin>,
+) -> Response {
     let web = match signed(&state, &session, false).await {
         Ok(web) => web,
         Err(refused) => return *refused,
@@ -464,59 +512,105 @@ async fn index(State(state): State<AppState>, session: Session, csrf: CsrfToken)
     };
     let seen = matches!(thread, Answer::Thread { .. }) && unread::see(&web, &mark, read).await;
     let count = if seen { 0 } else { unread::count(&web).await };
-    let pending = pending(&web).await;
+    let pending = pending(&web, None).await;
+    #[cfg(feature = "subthreads")]
+    let beside = threads::beside(&web, csrf.token(), None).await;
+    #[cfg(not(feature = "subthreads"))]
+    let beside = html! {};
     let body = html! {
         (bar(csrf.token(), "/", count))
         (memory_alert(&web))
-        main.chat {
-            // The thread holds no control, so only Chromium lets the
-            // keyboard scroll it without a tab stop. The name says what
-            // the tab stop is.
-            div #scroller tabindex="0" role="region" aria-label="Conversation" {
-                div #thread aria-live="polite" {
+        div.room {
+            (beside)
+            (conversation(&Room {
+                head: None,
+                turns: &html! {
                     @match &thread {
                         Answer::Thread { turns, earlier, .. } if turns.is_empty() && earlier.is_empty() => p.empty { "Say hi to littleguy." },
                         Answer::Thread { turns, earlier, .. } => {
-                            (thread_turns(turns, None))
+                            (thread_turns(turns, None, "/thread"))
                             @for row in earlier { (earlier_turn(&row.text)) }
                         }
                         other => (note(other)),
                     }
-                }
-                (pending)
-                div #thinking aria-hidden="true" {
-                    span.dot {} span.dot {} span.dot {}
-                    span.label { "littleguy is thinking…" }
-                }
-                (unread::poller(&mark, read, 0, false))
-            }
-            div.composer-wrap {
-                // A send that fails says why here, and the text goes back
-                // in the box. htmx swaps no failed answer, so the chat
-                // script fills it. It stays empty, and so in place, for
-                // the alert to read out its text.
-                p #send-error.error role="alert" {}
-                // The chat script shows the dots and locks the button until
-                // the answer settles.
-                form #composer hx-post="/chat" hx-target="#thread" hx-swap="beforeend" {
-                    textarea name="text" rows="1" required aria-label="Message"
-                        placeholder="Message littleguy" {}
-                    button type="submit" { "Send" }
-                }
-                div.hint {
-                    "Enter sends · Shift+Enter adds a line · "
+                },
+                pending: &pending,
+                polls: &unread::poller(&mark, read, 0, false),
+                send: Some("/chat"),
+                draft: &origin.draft(),
+                hints: &html! {
                     // The thread starts over in place. Memory, notes and the
                     // workspace stay.
+                    " · "
                     button.quiet type="button" hx-post="/new" hx-target="#thread"
                         hx-swap="innerHTML" { "New conversation" }
                     // The chat script shows it where the browser can
                     // notify, and asks for the permission on a click.
                     button.quiet #notify type="button" hidden { "Notify me of news" }
-                }
-            }
+                },
+            }))
         }
     };
     page(&unread::titled("Chat", count), Some(csrf.token()), &body).into_response()
+}
+
+/// One conversation of a page: the main chat or a side thread.
+struct Room<'a> {
+    /// What stands above the turns.
+    head: Option<&'a Markup>,
+    /// The turns, or why there are none.
+    turns: &'a Markup,
+    /// The cards of the calls that wait.
+    pending: &'a Markup,
+    /// The elements that ask for what comes next.
+    polls: &'a Markup,
+    /// Where a message goes. `None` for a conversation that takes none.
+    send: Option<&'a str>,
+    /// The text that waits in the box.
+    draft: &'a str,
+    /// What stands after the key hints.
+    hints: &'a Markup,
+}
+
+/// The view of `room`: its turns, and the box to write in.
+fn conversation(room: &Room<'_>) -> Markup {
+    html! {
+        main.chat {
+            @if let Some(head) = room.head { (head) }
+            // The thread holds no control, so only Chromium lets the
+            // keyboard scroll it without a tab stop. The name says what
+            // the tab stop is.
+            div #scroller tabindex="0" role="region" aria-label="Conversation" {
+                div #thread aria-live="polite" { (room.turns) }
+                (room.pending)
+                div #thinking aria-hidden="true" {
+                    span.dot {} span.dot {} span.dot {}
+                    span.label { "littleguy is thinking…" }
+                }
+                (room.polls)
+            }
+            @if let Some(send) = room.send {
+                div.composer-wrap {
+                    // A send that fails says why here, and the text goes
+                    // back in the box. htmx swaps no failed answer, so the
+                    // chat script fills it. It stays empty, and so in
+                    // place, for the alert to read out its text.
+                    p #send-error.error role="alert" {}
+                    // The chat script shows the dots and locks the button
+                    // until the answer settles.
+                    form #composer hx-post=(send) hx-target="#thread" hx-swap="beforeend" {
+                        textarea name="text" rows="1" required aria-label="Message"
+                            placeholder="Message littleguy" { (room.draft) }
+                        button type="submit" { "Send" }
+                    }
+                    div.hint {
+                        "Enter sends · Shift+Enter adds a line"
+                        (room.hints)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The turns that one read of the thread shows. A long conversation opens
@@ -555,13 +649,13 @@ pub(super) fn cursor_end(turns: &[Turn], index: usize, key: &str) -> usize {
 
 /// The turns of `turns` that end at `end`, with a button for the older
 /// ones above them. The chat script presses it when the owner scrolls
-/// near the top, and the answer takes its place.
-fn thread_turns(turns: &[Turn], end: Option<usize>) -> Markup {
+/// near the top, and the answer of `src` takes its place.
+fn thread_turns(turns: &[Turn], end: Option<usize>, src: &str) -> Markup {
     let shown = thread_window(turns.len(), end);
     html! {
         @if let Some(first) = turns.get(shown.start).filter(|_| shown.start > 0) {
             button.quiet.older type="button"
-                hx-get=(format!("/thread?before={}&key={}", shown.start, turn_key(first)))
+                hx-get=(format!("{src}?before={}&key={}", shown.start, turn_key(first)))
                 hx-trigger="click, lg-older" hx-target="this" hx-swap="outerHTML"
                 hx-disabled-elt="this" {
                 "Earlier messages"
@@ -594,7 +688,7 @@ async fn thread(
     match ask(&web, Request::History).await {
         Answer::History { turns } => {
             let end = cursor_end(&turns, query.before, &query.key);
-            thread_turns(&turns, Some(end)).into_response()
+            thread_turns(&turns, Some(end), "/thread").into_response()
         }
         other => note(&other).into_response(),
     }
@@ -808,58 +902,20 @@ pub(super) fn skill_url(name: &str) -> String {
     url
 }
 
-/// The answers that the tabs count from.
-struct Counts {
-    plans: Answer,
-    skills: Answer,
-    patches: Answer,
-    scripts: Answer,
-}
-
-impl Counts {
-    /// Asks the daemon for each listing.
-    async fn of(web: &Owner) -> Self {
-        Self {
-            plans: ask(web, Request::Plans).await,
-            skills: ask(web, Request::Skills).await,
-            patches: ask(web, Request::Patches).await,
-            scripts: ask(web, Request::Scripts).await,
-        }
-    }
-}
-
-/// The tabs of the workspace page, with `current` marked. The goals,
-/// skills and patches tabs count what waits for the owner. With `oob`, an
-/// htmx answer swaps the tabs too, so the counts stay right after a
-/// decision. The patches and scripts tabs show only when they are on.
-fn tabs(current: Tab, counts: &Counts, oob: bool) -> Markup {
-    let (plans, skills) = (&counts.plans, &counts.skills);
-    let waiting = match plans {
-        Answer::Plans { goals, .. } => goals.iter().filter(|g| g.status == "proposed").count(),
-        _ => 0,
-    };
-    // A draft whose evals still run does not wait for the owner yet.
-    let drafts = match skills {
-        Answer::Skills { drafts, .. } => drafts
-            .iter()
-            .filter(|draft| {
-                !draft
-                    .evals
-                    .as_ref()
-                    .is_some_and(|run| matches!(run.state.as_str(), "queued" | "running"))
-            })
-            .count(),
-        _ => 0,
-    };
-    let patches = match &counts.patches {
-        Answer::Patches { patches, .. } => {
-            Some(patches.iter().filter(|p| p.status == "waiting").count())
-        }
-        _ => None,
-    };
-    let scripts = match &counts.scripts {
-        Answer::Scripts { drafts, .. } => Some(drafts.len()),
-        _ => None,
+/// The tabs of the workspace page, with `current` marked and with what
+/// waits for the owner on each one. The page asks for the counts alone, so
+/// a view reads no listing but its own. With `oob`, an htmx answer swaps
+/// the tabs too, so the counts stay right after a decision. The patches and
+/// scripts tabs show only when they are on.
+async fn tabs(web: &Owner, current: Tab, oob: bool) -> Markup {
+    let (goals, skills, patches, scripts) = match ask(web, Request::TabCounts).await {
+        Answer::TabCounts {
+            goals,
+            skills,
+            patches,
+            scripts,
+        } => (goals, skills, patches, scripts),
+        _ => (0, 0, None, None),
     };
     let mark = |tab: Tab| (tab == current).then_some("page");
     html! {
@@ -867,14 +923,14 @@ fn tabs(current: Tab, counts: &Counts, oob: bool) -> Markup {
             a href=(Tab::Files.url(None)) aria-current=[mark(Tab::Files)] { "Files" }
             a href=(Tab::Goals.url(None)) aria-current=[mark(Tab::Goals)] {
                 "Goals"
-                @if waiting > 0 { span.count title="waiting for you" { (waiting) " waiting" } }
+                @if goals > 0 { span.count title="waiting for you" { (goals) " waiting" } }
             }
             a href=(Tab::Ideas.url(None)) aria-current=[mark(Tab::Ideas)] { "Ideas" }
             a href=(Tab::Notes.url(None)) aria-current=[mark(Tab::Notes)] { "Notes" }
             a href=(Tab::Memory.url(None)) aria-current=[mark(Tab::Memory)] { "Memory" }
             a href=(Tab::Skills.url(None)) aria-current=[mark(Tab::Skills)] {
                 "Skills"
-                @if drafts > 0 { span.count title="drafts wait for you" { (drafts) " waiting" } }
+                @if skills > 0 { span.count title="drafts wait for you" { (skills) " waiting" } }
             }
             @if let Some(waiting) = patches {
                 a href=(Tab::Patches.url(None)) aria-current=[mark(Tab::Patches)] {
@@ -908,26 +964,32 @@ async fn workspace(
         Err(refused) => return *refused,
     };
     let tab = Tab::parse(open.tab.as_deref());
-    let counts = Counts::of(&web).await;
     let view = match tab {
         Tab::Files => files_view(&web, open.path.as_deref()).await,
-        Tab::Goals | Tab::Ideas => plans_view(tab, &counts.plans, open.id, None),
+        Tab::Goals | Tab::Ideas => plans_view(tab, &ask(&web, Request::Plans).await, open.id, None),
         Tab::Notes => notes_view(&ask(&web, Request::Notes).await, open.name.as_deref()),
         Tab::Memory => memory_view(&ask(&web, Request::MemoryLeft).await),
         Tab::Skills if open.new.is_some() => {
-            let form = SkillForm::of(&counts.skills, open.name.as_deref());
-            skills_view(&counts.skills, None, None, None, Some(&form))
+            let skills = ask(&web, Request::Skills).await;
+            let form = SkillForm::of(&skills, open.name.as_deref());
+            skills_view(&skills, None, None, None, Some(&form))
         }
-        Tab::Skills => skills_view(&counts.skills, open.id, open.name.as_deref(), None, None),
-        Tab::Patches => patches_view(&counts.patches, open.id, None),
-        Tab::Scripts => scripts::view(&counts.scripts, open.id, open.name.as_deref(), None),
+        Tab::Skills => {
+            let skills = ask(&web, Request::Skills).await;
+            skills_view(&skills, open.id, open.name.as_deref(), None, None)
+        }
+        Tab::Patches => patches_view(&ask(&web, Request::Patches).await, open.id, None),
+        Tab::Scripts => {
+            let scripts = ask(&web, Request::Scripts).await;
+            scripts::view(&scripts, open.id, open.name.as_deref(), None)
+        }
     };
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/workspace", count))
         (memory_alert(&web))
         main.workspace {
-            (tabs(tab, &counts, false))
+            (tabs(&web, tab, false).await)
             (view)
         }
     };
@@ -1481,11 +1543,7 @@ async fn decide_plan(
     };
     // An accepted goal stays open. A gone item opens the first one.
     let view = plans_view(tab, &plans, Some(id), notice);
-    let counts = Counts {
-        plans,
-        ..Counts::of(&web).await
-    };
-    html! { (view) (tabs(tab, &counts, true)) }.into_response()
+    html! { (view) (tabs(&web, tab, true).await) }.into_response()
 }
 
 /// One skill, a draft or a file that does not load, as a document.
@@ -1609,6 +1667,16 @@ fn trial_row(label: &str, trials: &[crate::protocol::TrialEntry]) -> Markup {
     }
 }
 
+/// Which cases show a gain, in words (ADR
+/// `skill-cases-come-from-real-work`).
+fn evidence_words(evidence: &str) -> Option<&'static str> {
+    use littleguy_core::real_gate::Evidence;
+    Some(match Evidence::from_label(evidence)? {
+        Evidence::Real => "holds on your past messages",
+        Evidence::Author => "tested by its author only",
+    })
+}
+
 /// The evals of one run: the verdict, then each case with its trials.
 fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
     let done: usize = run
@@ -1616,7 +1684,8 @@ fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
         .iter()
         .map(|case| case.with.len() + case.without.len())
         .sum();
-    let asked = usize::try_from(run.trials).unwrap_or(0) * 2 * run.evals.len();
+    let asked =
+        usize::try_from(run.trials).unwrap_or(0) * 2 * (run.evals.len() + run.session_evals.len());
     html! {
         section.evals {
             p.meta {
@@ -1627,11 +1696,13 @@ fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
                 }
                 " · margin " (share(Some(run.margin)))
                 " · " (run.reason)
+                @if let Some(words) = run.evidence.as_deref().and_then(evidence_words) { " · " (words) }
                 @if let Some(note) = &run.note { " · " (note) }
             }
-            @for (index, case) in run.evals.iter().enumerate() {
+            @for (index, case) in run.evals.iter().chain(&run.session_evals).enumerate() {
                 div.eval-case {
                     p { strong { "Case " (index + 1) ": " } (case.task) }
+                    @if index >= run.evals.len() { p.meta { "From one of your past messages" } }
                     @if let Some(differs) = &case.differs {
                         p.meta { "Checks that the skill does no harm: " (differs) }
                     }
@@ -2419,19 +2490,13 @@ async fn add_skill(
     };
     let name = form.name.trim().to_owned();
     let answer = ask(&web, form.request()).await;
-    let (skills, view) = if matches!(answer, Answer::Skills { .. }) {
-        let view = skills_view(&answer, None, Some(&name), None, None);
-        (answer, view)
+    let view = if matches!(answer, Answer::Skills { .. }) {
+        skills_view(&answer, None, Some(&name), None, None)
     } else {
         let skills = ask(&web, Request::Skills).await;
-        let view = skills_view(&skills, None, None, Some(note(&answer)), Some(&form));
-        (skills, view)
+        skills_view(&skills, None, None, Some(note(&answer)), Some(&form))
     };
-    let counts = Counts {
-        skills,
-        ..Counts::of(&web).await
-    };
-    html! { (view) (tabs(Tab::Skills, &counts, true)) }.into_response()
+    html! { (view) (tabs(&web, Tab::Skills, true).await) }.into_response()
 }
 
 /// The owner's decision on a skill: accept or decline a draft, or retire a
@@ -2578,11 +2643,7 @@ async fn skill_decided(web: &Owner, request: Request) -> Response {
         (ask(web, Request::Skills).await, Some(note(&answer)))
     };
     let view = skills_view(&skills, open, accepted.as_deref(), notice, None);
-    let counts = Counts {
-        skills,
-        ..Counts::of(web).await
-    };
-    html! { (view) (tabs(Tab::Skills, &counts, true)) }.into_response()
+    html! { (view) (tabs(web, Tab::Skills, true).await) }.into_response()
 }
 
 /// The document of one patch: its title, status, warnings, body and diff,
@@ -2699,9 +2760,8 @@ async fn decide_patch(
         Answer::Patches { .. } => None,
         _ => Some(note(&answer)),
     };
-    let counts = Counts::of(&web).await;
-    let view = patches_view(&counts.patches, Some(id), notice);
-    html! { (view) (tabs(Tab::Patches, &counts, true)) }.into_response()
+    let view = patches_view(&ask(&web, Request::Patches).await, Some(id), notice);
+    html! { (view) (tabs(&web, Tab::Patches, true).await) }.into_response()
 }
 
 /// The owner accepts a script draft. The digest in the path is the one on
@@ -2784,9 +2844,8 @@ async fn script_answer(
         Answer::Scripts { .. } => None,
         _ => Some(note(answer)),
     };
-    let counts = Counts::of(web).await;
-    let view = scripts::view(&counts.scripts, id, name, notice);
-    html! { (view) (tabs(Tab::Scripts, &counts, true)) }.into_response()
+    let view = scripts::view(&ask(web, Request::Scripts).await, id, name, notice);
+    html! { (view) (tabs(web, Tab::Scripts, true).await) }.into_response()
 }
 
 /// Whether `path` names a Markdown file, in any case.
@@ -2926,20 +2985,61 @@ async fn chat_stream(
         .into_response()
 }
 
+/// Where a card of the chat stands, and who asks on it.
+#[derive(Debug, Default, Clone, Copy, Deserialize)]
+struct Place {
+    /// The side thread whose page shows the card. The main chat has none.
+    page: Option<SubthreadId>,
+    /// The side thread that asks. The main chat has none.
+    asks: Option<SubthreadId>,
+}
+
+impl Place {
+    /// The query that carries this place, or nothing for the main chat.
+    fn query(self) -> String {
+        let parts: Vec<String> = [("page", self.page), ("asks", self.asks)]
+            .into_iter()
+            .filter_map(|(name, id)| Some(format!("{name}={}", id?.get())))
+            .collect();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", parts.join("&"))
+        }
+    }
+
+    /// The side thread that asks, on a page that is not its own.
+    fn elsewhere(self) -> Option<SubthreadId> {
+        self.asks.filter(|asks| self.page != Some(*asks))
+    }
+}
+
+/// A link to the side thread `id`, called `name`.
+fn thread_link(id: SubthreadId, name: &str) -> Markup {
+    html! { a href=(format!("/threads/{}", id.get())) { (name) } }
+}
+
 /// The calls that wait, as cards under the thread of the chat. The chat
-/// script asks for them again after each answer.
-async fn pending(web: &Owner) -> Markup {
-    pending_with(web, None).await
+/// script asks for them again after each answer. The page of a side thread
+/// `page` shows its own calls. The main chat shows each one.
+async fn pending(web: &Owner, page: Option<SubthreadId>) -> Markup {
+    pending_with(web, page, None).await
 }
 
 /// The calls that wait, under `notice`.
-async fn pending_with(web: &Owner, notice: Option<Markup>) -> Markup {
+async fn pending_with(web: &Owner, page: Option<SubthreadId>, notice: Option<Markup>) -> Markup {
     let answer = ask(web, Request::Approvals).await;
+    let place = Place { page, asks: None };
+    let shows = |entry: &&ApprovalEntry| {
+        page.is_none() || entry.subthread.as_ref().map(|thread| thread.id) == page
+    };
     html! {
-        div #pending aria-live="polite" {
+        div #pending aria-live="polite" data-src={ "/chat/pending" (place.query()) } {
             @if let Some(notice) = notice { (notice) }
             @match &answer {
-                Answer::Approvals { entries } => @for entry in entries { (card(entry)) },
+                Answer::Approvals { entries } => @for entry in entries.iter().filter(shows) {
+                    (card(entry, page))
+                },
                 // A daemon with no approvals has nothing to show here.
                 Answer::Off { .. } => {},
                 other => (note(other)),
@@ -2958,9 +3058,18 @@ const fn choices(entry: &ApprovalEntry) -> (&'static str, &'static str) {
     }
 }
 
-/// One call that waits, with its buttons, in the chat.
-fn card(entry: &ApprovalEntry) -> Markup {
+/// One call that waits, with its buttons, in the chat of `page`.
+fn card(entry: &ApprovalEntry, page: Option<SubthreadId>) -> Markup {
     let base = format!("/chat/approvals/{}", entry.id);
+    let place = Place {
+        page,
+        asks: entry.subthread.as_ref().map(|thread| thread.id),
+    };
+    let query = place.query();
+    let other = entry
+        .subthread
+        .as_ref()
+        .filter(|_| place.elsewhere().is_some());
     let (yes, no) = choices(entry);
     let verb = if entry.connect.is_some() {
         "needs an account for"
@@ -2970,13 +3079,18 @@ fn card(entry: &ApprovalEntry) -> Markup {
     html! {
         div.msg.lg.approval {
             div.body {
-                p { "littleguy " (verb) " " strong { (entry.tool) } " (request #" (entry.id) ")" }
+                p {
+                    @if let Some(thread) = other {
+                        "The thread " (thread_link(thread.id, &thread.name)) " "
+                    } @else { "littleguy " }
+                    (verb) " " strong { (entry.tool) } " (request #" (entry.id) ")"
+                }
                 pre { (entry.text) }
-                (extras(entry, "/chat/approvals", "#pending"))
+                (extras(entry, "/chat/approvals", "#pending", &query))
                 div.actions {
-                    button.approve hx-post={ (base) "/approve" } hx-target="closest .approval"
+                    button.approve hx-post={ (base) "/approve" (query) } hx-target="closest .approval"
                         hx-swap="outerHTML" { (yes) }
-                    button hx-post={ (base) "/deny" } hx-target="closest .approval"
+                    button hx-post={ (base) "/deny" (query) } hx-target="closest .approval"
                         hx-swap="outerHTML" { (no) }
                 }
             }
@@ -2986,12 +3100,12 @@ fn card(entry: &ApprovalEntry) -> Markup {
 
 /// What the owner can do on `entry` beside the decision (ADR
 /// `the-owner-undoes-a-step`): answer about an unknown outcome, and undo
-/// an earlier step. Each button posts under `base` and renders `target`
-/// again, so the request keeps its decision buttons.
-fn extras(entry: &ApprovalEntry, base: &str, target: &str) -> Markup {
+/// an earlier step. Each button posts under `base`, with `query` at the end,
+/// and renders `target` again, so the request keeps its decision buttons.
+fn extras(entry: &ApprovalEntry, base: &str, target: &str, query: &str) -> Markup {
     let press = |kind: &str, value: &str, label: &str| {
         html! {
-            button.extra hx-post={ (base) "/" (entry.id) "/" (kind) "/" (value) }
+            button.extra hx-post={ (base) "/" (entry.id) "/" (kind) "/" (value) (query) }
                 hx-target=(target) hx-swap="outerHTML" { (label) }
         }
     };
@@ -3048,6 +3162,7 @@ async fn chat_extra(
     State(state): State<AppState>,
     session: Session,
     Path((id, kind, value)): Path<(i64, String, String)>,
+    Query(place): Query<Place>,
 ) -> Response {
     let web = match signed(&state, &session, true).await {
         Ok(web) => web,
@@ -3057,17 +3172,23 @@ async fn chat_extra(
         return StatusCode::NOT_FOUND.into_response();
     };
     let done = note(&ask(&web, request).await);
-    pending_with(&web, Some(done)).await.into_response()
+    pending_with(&web, place.page, Some(done))
+        .await
+        .into_response()
 }
 
 /// The calls that wait, for the chat.
 #[get("/chat/pending")]
-async fn chat_pending(State(state): State<AppState>, session: Session) -> Response {
+async fn chat_pending(
+    State(state): State<AppState>,
+    session: Session,
+    Query(place): Query<Place>,
+) -> Response {
     let web = match signed(&state, &session, true).await {
         Ok(web) => web,
         Err(refused) => return *refused,
     };
-    pending(&web).await.into_response()
+    pending(&web, place.page).await.into_response()
 }
 
 /// Approves or denies call `id` from its card in the chat. The card then
@@ -3077,6 +3198,7 @@ async fn chat_decide(
     State(state): State<AppState>,
     session: Session,
     Path((id, choice)): Path<(i64, String)>,
+    Query(place): Query<Place>,
 ) -> Response {
     let web = match signed(&state, &session, true).await {
         Ok(web) => web,
@@ -3090,7 +3212,7 @@ async fn chat_decide(
     let asked = web.clone();
     web.decisions
         .start(id, async move { ask(&asked, request).await });
-    let result = format!("/chat/approvals/{id}/result");
+    let result = format!("/chat/approvals/{id}/result{}", place.query());
     html! {
         div.msg.lg.approval.decided hx-get=(result) hx-trigger=(RESULT_EVERY)
             hx-target="#pending" hx-swap="outerHTML" {
@@ -3104,13 +3226,15 @@ async fn chat_decide(
 }
 
 /// The answer of the run after a decision in the chat. It joins the thread,
-/// and the cards show again: the run may wait on its next call. While the
-/// run goes on, it answers with no content, and the card asks again.
+/// and the cards show again: the run may wait on its next call. The answer
+/// of a side thread stays in that thread, so the main chat links to it. While
+/// the run goes on, it answers with no content, and the card asks again.
 #[get("/chat/approvals/{id}/result")]
 async fn chat_decided(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<i64>,
+    Query(place): Query<Place>,
 ) -> Response {
     let web = match signed(&state, &session, true).await {
         Ok(web) => web,
@@ -3126,14 +3250,24 @@ async fn chat_decided(
         Answer::Waiting { .. } => None,
         other => {
             let (text, ok) = answer::chat_text(other);
-            Some(answer_turn(&text, ok))
+            Some(place.elsewhere().filter(|_| ok).map_or_else(
+                || answer_turn(&text, ok),
+                |thread| {
+                    html! {
+                        p.note {
+                            "The thread went on. "
+                            (thread_link(thread, "Read its answer"))
+                        }
+                    }
+                },
+            ))
         }
     });
     html! {
         @if let Some(turn) = turn {
             div hx-swap-oob="beforeend:#thread" { (turn) }
         }
-        (pending(&web).await)
+        (pending(&web, place.page).await)
     }
     .into_response()
 }
@@ -3160,8 +3294,11 @@ fn approval(entry: &ApprovalEntry) -> Markup {
     html! {
         li {
             strong { "#" (entry.id) " " (entry.tool) }
+            @if let Some(thread) = &entry.subthread {
+                " in the thread " (thread_link(thread.id, &thread.name))
+            }
             pre { (entry.text) }
-            (extras(entry, "/approvals", "#approvals"))
+            (extras(entry, "/approvals", "#approvals", ""))
             button hx-post={ "/approvals/" (entry.id) "/approve" } hx-target="#approvals" hx-swap="outerHTML" { (yes) }
             button hx-post={ "/approvals/" (entry.id) "/deny" } hx-target="#approvals" hx-swap="outerHTML" { (no) }
         }
@@ -3520,6 +3657,7 @@ mod tests {
     fn a_card_shows_its_undo_steps_and_its_answers() {
         use crate::protocol::{Happened, UndoStep};
         let mut entry = ApprovalEntry {
+            subthread: None,
             id: 7,
             tool: String::from("send"),
             text: String::from("send it"),
@@ -3528,7 +3666,7 @@ mod tests {
             happened: Vec::new(),
             connect: None,
         };
-        let plain = extras(&entry, "/approvals", "#approvals").into_string();
+        let plain = extras(&entry, "/approvals", "#approvals", "").into_string();
         assert_eq!(plain, "", "shadow and off show nothing");
         entry.undo.push(UndoStep {
             call: String::from("6:0"),
@@ -3536,7 +3674,7 @@ mod tests {
             text: String::from("<b>drinks</b>"),
         });
         entry.happened.push(Happened::NotRun);
-        let card = extras(&entry, "/approvals", "#approvals").into_string();
+        let card = extras(&entry, "/approvals", "#approvals", "").into_string();
         assert!(card.contains("hx-post=\"/approvals/7/undo/6:0\""), "{card}");
         assert!(
             card.contains("hx-post=\"/approvals/7/happened/not-run\""),
@@ -3545,7 +3683,7 @@ mod tests {
         assert!(card.contains("&lt;b&gt;drinks"), "{card}");
         assert!(!card.contains("deny this request"), "{card}");
         entry.approval_ends_undo = true;
-        let ends = extras(&entry, "/approvals", "#approvals").into_string();
+        let ends = extras(&entry, "/approvals", "#approvals", "").into_string();
         assert!(ends.contains("deny this request"), "{ends}");
     }
 
@@ -3553,6 +3691,7 @@ mod tests {
     #[test]
     fn a_connect_request_shows_connected_and_skip() {
         let entry = |connect| ApprovalEntry {
+            subthread: None,
             id: 7,
             tool: String::from("api_get"),
             text: String::from("Connect `acme`, then the call goes on."),
@@ -3564,13 +3703,13 @@ mod tests {
         let connect = entry(Some(crate::protocol::ConnectNeed {
             integration: Some(String::from("acme")),
         }));
-        for shown in [card(&connect), approval(&connect)] {
+        for shown in [card(&connect, None), approval(&connect)] {
             let shown = shown.into_string();
             assert!(shown.contains(">Connected<"), "{shown}");
             assert!(shown.contains(">Skip<"), "{shown}");
             assert!(!shown.contains(">Approve<"), "{shown}");
         }
-        for shown in [card(&entry(None)), approval(&entry(None))] {
+        for shown in [card(&entry(None), None), approval(&entry(None))] {
             let shown = shown.into_string();
             assert!(shown.contains(">Approve<"), "{shown}");
             assert!(shown.contains(">Deny<"), "{shown}");

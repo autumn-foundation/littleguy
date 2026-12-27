@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 77] = [
+pub const ALL: [Feature; 79] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -99,6 +99,10 @@ pub const ALL: [Feature; 77] = [
     Feature {
         name: "brief-wait",
         on: cfg!(feature = "brief-wait"),
+    },
+    Feature {
+        name: "session-cases",
+        on: cfg!(feature = "session-cases"),
     },
     Feature {
         name: "shelf",
@@ -332,6 +336,10 @@ pub const ALL: [Feature; 77] = [
         name: "durability",
         on: cfg!(feature = "durability"),
     },
+    Feature {
+        name: "subthreads",
+        on: cfg!(feature = "subthreads"),
+    },
 ];
 
 /// The opt-in features: what `full` adds to `default` in `Cargo.toml`. A
@@ -474,6 +482,11 @@ fn needs(config: &Config) -> Vec<(bool, &'static str, &'static str)> {
         ),
         (config.refine.is_some(), "[refine]", "refine"),
         (config.skills.dir.is_some(), "[skills]", "skills"),
+        (
+            config.skills.evals.session_cases_set,
+            "[skills.evals] session_cases",
+            "session-cases",
+        ),
         (config.council.is_some(), "[council]", "council"),
         (
             config.compaction.is_some_and(|section| section.enabled),
@@ -612,6 +625,11 @@ fn log_switched_off(config: &Config) {
     if !has("memory-cleanup") && config.memory.enabled && config.memory.cleanup {
         tracing::info!(
             "the clean-up of a full memory block is off: this lg is built without the `memory-cleanup` feature"
+        );
+    }
+    if has("skills") && !has("session-cases") && config.skills.evals.session_cases > 0 {
+        tracing::info!(
+            "the test cases from past messages are off: this lg is built without the `session-cases` feature"
         );
     }
     if !has("self-debug") && config.tools.runs {
@@ -845,6 +863,23 @@ mod tests {
                 assert!(error.contains(&format!("`{feature}`")), "{error}");
                 assert!(error.contains(" --features "), "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn a_written_number_of_session_cases_needs_its_feature() {
+        let parse = |text: &str| Config::parse(&format!("owner = \"mark\"\n{text}")).unwrap();
+        // The default and 0 fit every build. A written number is a wish of
+        // the owner.
+        check(&parse("")).unwrap();
+        check(&parse("[skills.evals]\nsession_cases = 0")).unwrap();
+        let checked = check(&parse("[skills.evals]\nsession_cases = 10"));
+        if has("session-cases") {
+            checked.unwrap();
+        } else {
+            let error = checked.unwrap_err().to_string();
+            assert!(error.contains("[skills.evals] session_cases"), "{error}");
+            assert!(error.contains("`session-cases`"), "{error}");
         }
     }
 

@@ -44,6 +44,8 @@ cargo xtask profile daemon --tool dhat
 cargo xtask profile daemon --tool memcheck --messages 3
 cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
 cargo xtask profile daemon --messages 45 --reads 10 # and the reads of the owner
+cargo xtask profile daemon --messages 45 --pages 10 # and the chat page and its polls
+cargo xtask profile daemon --messages 10 --thread 10 # and messages to a side thread
 cargo xtask profile daemon --messages 300 --restart # only the next start
 ```
 
@@ -65,6 +67,18 @@ owner reads the history, the rhythm, the diary and the spend N times
 through `lg`, and the summary prints the cost of one read. `daemon.callgrind.txt` lists the functions by
 inclusive cost, `daemon.dhat.txt` lists the allocation sites by block
 count, and `daemon.memcheck.log` holds the memcheck report.
+
+With `--pages N` a browser tab of the owner signs in, opens the chat N
+times, and polls the news and the unread badge after each. An open tab
+polls once a minute. The summary prints the cost of one page and of one
+poll in its handler, without the middleware of autumn-web and without the
+one hash of the assets that the first page takes.
+
+With `--thread N` the owner opens a side thread and sends it N messages.
+The daemon of a thread opens for a message and closes after it (ADR
+`a-littleguy-has-side-threads`). The summary prints the cost of one
+message in the loop of the thread, and of the build of the daemon, the
+profile reload and the close.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of
@@ -218,3 +232,53 @@ daemon now keeps one connection for these reads (ADR
 `strace` counts 2,472 syscalls for 80 reads after 45 messages, down from
 7,982. What is left of a history and a rhythm read walks each op of the
 history, so it grows with the history.
+
+### The pages: an open tab
+
+The run of 2026-12-26 read the chat page and the polls of an open tab,
+which repeat once a minute. Each read decoded the state of the assistant,
+built the thread and hashed each turn, also when no message came since the
+last read. The daemon now keeps the decoded conversation until the engine
+records a new snapshot (ADR `a-page-decodes-the-conversation-once`). The
+numbers are the mean of `--pages 10`, in the handler of the request.
+
+| Path | Before | After |
+|---|---|---|
+| Chat page, 45 messages | 1,234,125 | 465,081 (-62%) |
+| Chat page, 200 messages | 1,228,738 | 465,997 (-62%) |
+| News poll, 45 messages | 1,132,751 | 362,880 (-68%) |
+| News poll, 200 messages | 1,130,966 | 364,469 (-68%) |
+| Badge poll, 45 messages | 549,122 | 112,205 (-80%) |
+| Badge poll, 200 messages | 545,451 | 113,027 (-79%) |
+| State read of one op, 45 messages | 749,483 | 535,262 (-29%) |
+| State read of one op, 200 messages | 921,407 | 594,238 (-36%) |
+
+One op falls by 1.0% to 1.6%. The window holds 80 messages, so the cost of
+a page is the same after 45 and after 200 messages. What is left of a
+badge poll is mostly SQL: the check of the run, the kept news and the seen
+mark.
+
+### A message to a side thread
+
+The run of 2026-12-27 read the side threads, which no pass before had
+measured. The daemon of a thread opens for a message and closes after it.
+Each open sent a profile reload to the run, one more op of the engine,
+also when the profile was the same. The host now keeps the profile that
+the run read last, and an equal one needs no reload (ADR
+`a-thread-keeps-the-profile-it-read`). The numbers are the mean of
+`--messages 10 --thread N`.
+
+| Path | Before | After |
+|---|---|---|
+| One message in a thread, 10 messages | 50,952,019 | 46,116,323 (-9.5%) |
+| One message in a thread, 40 messages | 65,883,332 | 57,025,697 (-13.4%) |
+| Its profile reload, 40 messages | 10,803,986 | 2,018 |
+
+`strace` counts the whole daemon over 10 messages to the main chat and 40
+to the thread: `fsync` falls from 1,390 to 1,078, and `pwrite64` from
+33,685 to 25,154. The file of the thread is 3.7 MB after them, not 5.9 MB,
+and it holds 41 runs, not 80.
+
+What is left around the op is the open. The build of the daemon takes 19
+million instructions, and 17 million of them are in `SqliteRuntime::open`:
+the engine runs its schema and its migrations each time.

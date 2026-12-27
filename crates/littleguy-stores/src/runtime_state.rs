@@ -8,7 +8,7 @@
 
 use std::panic::Location;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
@@ -92,7 +92,22 @@ pub fn entity_state(
     StateReader::default().read(db, workflow_name, workflow_id, snapshot)
 }
 
+/// The side effect whose newest value the engine keeps in the projection
+/// `harvest_entity_state` (`autumn_harvest::entity`).
+const PROJECTED: &str = "harvest.entity.state";
+
+/// Whether `error` says that the file has no projection table yet. A
+/// reader cannot create it.
+fn is_missing_table(error: &rusqlite::Error) -> bool {
+    error.to_string().contains("no such table")
+}
+
 /// Reads the newest state of one entity, and keeps what it read.
+///
+/// The engine keeps the newest snapshot of each entity in one row of
+/// `harvest_entity_state`, so a read takes that row. A state from before
+/// the projection has no row until its next snapshot, and a new run has
+/// none until its first. Then the reader walks the events of the run.
 ///
 /// The owner pages read the state of the assistant often. A long run has
 /// many events, and an event can hold a whole model answer. A walk from
@@ -103,17 +118,31 @@ pub fn entity_state(
 ///
 /// The connection cannot write and holds no transaction between reads,
 /// so it never blocks the writer or a checkpoint.
-#[derive(Debug, Default)]
-pub struct StateReader {
-    held: Mutex<Option<Held>>,
+///
+/// `T` is the decoded snapshot that [`StateReader::read_kept`] keeps
+/// between reads: a JSON value by default.
+#[derive(Debug)]
+pub struct StateReader<T = serde_json::Value> {
+    held: Mutex<Option<Held<T>>>,
+}
+
+impl<T> Default for StateReader<T> {
+    fn default() -> Self {
+        Self {
+            held: Mutex::new(None),
+        }
+    }
 }
 
 /// The connection of a [`StateReader`] and what it read.
 #[derive(Debug)]
-struct Held {
+struct Held<T> {
     db: PathBuf,
     conn: Connection,
     seen: Seen,
+    /// The snapshot text of `seen`, decoded. A read that finds another
+    /// text drops it.
+    decoded: Option<Arc<T>>,
 }
 
 /// What a [`StateReader`] read last.
@@ -127,6 +156,9 @@ struct Seen {
     last_seq: i64,
     /// The newest snapshot of `exec`, as JSON text.
     value: Option<String>,
+    /// How many texts `value` held. Two reads with the same count saw the
+    /// same text.
+    texts: u64,
 }
 
 impl StateReader {
@@ -148,7 +180,9 @@ impl StateReader {
     ) -> Result<EntityState, AgentError> {
         self.read_with(db, workflow_name, workflow_id, snapshot, json_value)
     }
+}
 
+impl<T> StateReader<T> {
     /// The newest committed state of an entity, as [`StateReader::read`]
     /// finds it, with the snapshot text decoded by `decode`.
     ///
@@ -161,15 +195,70 @@ impl StateReader {
     /// Returns a `Tool` error when the file cannot be read, and the error
     /// of `decode` when the snapshot does not decode.
     #[track_caller]
-    pub fn read_with<T>(
+    pub fn read_with<D>(
         &self,
         db: &Path,
         workflow_name: &str,
         workflow_id: &str,
         snapshot: &str,
-        decode: impl FnOnce(&str) -> Result<T, AgentError>,
-    ) -> Result<EntityState<T>, AgentError> {
-        let site = Location::caller();
+        decode: impl FnOnce(&str) -> Result<D, AgentError>,
+    ) -> Result<EntityState<D>, AgentError> {
+        self.walk(
+            db,
+            (workflow_name, workflow_id, snapshot),
+            Location::caller(),
+            |text, _| decode(text).map(EntityState::Snapshot),
+        )
+    }
+
+    /// The newest committed state of an entity, as [`StateReader::read`]
+    /// finds it, decoded by `decode` once for each snapshot.
+    ///
+    /// The reader keeps what `decode` gave until a read finds a newer
+    /// snapshot or another run. So reads with no new snapshot between them
+    /// share one value. `decode` must depend on the text alone. A decode
+    /// that gives `None` or fails keeps nothing, and the next read decodes
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// Returns a `Tool` error when the file cannot be read, and the error
+    /// of `decode` when the snapshot does not decode.
+    #[track_caller]
+    pub fn read_kept<E: From<AgentError>>(
+        &self,
+        db: &Path,
+        workflow_name: &str,
+        workflow_id: &str,
+        snapshot: &str,
+        decode: impl FnOnce(&str) -> Result<Option<T>, E>,
+    ) -> Result<EntityState<Arc<T>>, E> {
+        self.walk(
+            db,
+            (workflow_name, workflow_id, snapshot),
+            Location::caller(),
+            |text, decoded| {
+                if decoded.is_none() {
+                    *decoded = decode(text)?.map(Arc::new);
+                }
+                Ok(decoded
+                    .clone()
+                    .map_or(EntityState::Unknown, EntityState::Snapshot))
+            },
+        )
+    }
+
+    /// Walks the events after the last read, and gives the text of the
+    /// newest snapshot to `take`, with the place of its decoded value. The
+    /// place is empty when the text is new. `key` holds the workflow name,
+    /// the workflow id and the snapshot name.
+    fn walk<D, E: From<AgentError>>(
+        &self,
+        db: &Path,
+        key: (&str, &str, &str),
+        site: &'static Location<'static>,
+        take: impl FnOnce(&str, &mut Option<Arc<T>>) -> Result<EntityState<D>, E>,
+    ) -> Result<EntityState<D>, E> {
         let asked = Instant::now();
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let waited = asked.elapsed();
@@ -178,36 +267,44 @@ impl StateReader {
                 db: db.to_path_buf(),
                 conn: open(db).map_err(|e| read_error(&e))?,
                 seen: Seen::default(),
+                decoded: None,
             });
         }
-        let Some(Held { conn, seen, .. }) = held.as_mut() else {
-            return Err(read_error(&rusqlite::Error::InvalidQuery));
+        let Some(Held {
+            conn,
+            seen,
+            decoded,
+            ..
+        }) = held.as_mut()
+        else {
+            return Err(read_error(&rusqlite::Error::InvalidQuery).into());
         };
-        let key = (
-            workflow_name.to_owned(),
-            workflow_id.to_owned(),
-            snapshot.to_owned(),
-        );
+        let key = (key.0.to_owned(), key.1.to_owned(), key.2.to_owned());
         if seen.key != key {
             *seen = Seen {
                 key,
                 ..Seen::default()
             };
+            *decoded = None;
         }
+        let texts = seen.texts;
         let read = sql_profile::global().run(DbName::Runtime, site, waited, conn, |conn| {
             seen.advance(conn)
         });
+        if seen.texts != texts {
+            *decoded = None;
+        }
         let state = match read {
             Ok(Found::NoRun) => Ok(EntityState::NoRun),
             Ok(Found::Unknown) => Ok(EntityState::Unknown),
-            Ok(Found::Snapshot) => seen.value.as_deref().map_or_else(
-                || Ok(EntityState::Unknown),
-                |text| decode(text).map(EntityState::Snapshot),
-            ),
+            Ok(Found::Snapshot) => seen
+                .value
+                .as_deref()
+                .map_or(Ok(EntityState::Unknown), |text| take(text, decoded)),
             Err(error) => {
                 // A failed read starts over on a new connection.
                 *held = None;
-                Err(read_error(&error))
+                Err(read_error(&error).into())
             }
         };
         drop(held);
@@ -284,9 +381,57 @@ impl Commits {
 }
 
 impl Seen {
-    /// Reads the events after the last read, and says what it found. The
+    /// Reads what is new since the last read, and says what it found. The
     /// statements are cached, so a read compiles none after the first.
     fn advance(&mut self, conn: &Connection) -> rusqlite::Result<Found> {
+        if self.key.2 == PROJECTED && self.project(conn)? {
+            return Ok(Found::Snapshot);
+        }
+        self.walk(conn)
+    }
+
+    /// Takes the newest snapshot from the projection of the engine.
+    /// Returns `false` when it holds none for a running run. A snapshot
+    /// that the last read took stays, and its text is not read again.
+    ///
+    /// One entity has one writer, so its running run is the newest one.
+    fn project(&mut self, conn: &Connection) -> rusqlite::Result<bool> {
+        let (workflow_name, workflow_id, _) = &self.key;
+        let known = self.value.as_ref().and(self.exec.as_ref());
+        let row: rusqlite::Result<Option<(String, i64, Option<String>)>> = conn
+            .prepare_cached(
+                "SELECT s.exec_id, s.seq, \
+                        CASE WHEN s.exec_id = ?3 AND s.seq = ?4 THEN NULL ELSE s.snapshot END \
+                   FROM harvest_entity_state s \
+                   JOIN harvest_executions x ON x.exec_id = s.exec_id \
+                  WHERE s.workflow_name = ?1 AND s.workflow_id = ?2 \
+                    AND s.deleted = 0 AND s.snapshot <> 'null' AND x.state = 'RUNNING'",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row(
+                        params![workflow_name, workflow_id, known, self.last_seq],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()
+            });
+        let (exec, seq, snapshot) = match row {
+            Ok(Some(row)) => row,
+            Ok(None) => return Ok(false),
+            Err(error) if is_missing_table(&error) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if let Some(snapshot) = snapshot {
+            self.value = Some(snapshot);
+            self.texts += 1;
+        }
+        self.exec = Some(exec);
+        self.last_seq = seq;
+        Ok(true)
+    }
+
+    /// Walks the events after the last read, from the newest one back.
+    fn walk(&mut self, conn: &Connection) -> rusqlite::Result<Found> {
         let (workflow_name, workflow_id, snapshot) = &self.key;
         if let Some(exec) = &self.exec {
             // The run of the last read, by its key.
@@ -315,6 +460,7 @@ impl Seen {
             self.exec = Some(exec);
             self.last_seq = i64::MIN;
             self.value = None;
+            self.texts += 1;
         }
         let Some(exec) = &self.exec else {
             return Ok(Found::NoRun);
@@ -339,6 +485,7 @@ impl Seen {
                 .optional()?;
             if let Some(value) = value {
                 self.value = value;
+                self.texts += 1;
             }
             self.last_seq = newest;
         }
@@ -473,6 +620,94 @@ mod tests {
         assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 2})));
     }
 
+    /// The snapshot event as the engine records it, which its trigger
+    /// copies into the projection.
+    fn projected(n: u32) -> String {
+        format!(
+            r#"{{"type":"SideEffectRecorded","data":{{"kind":"EntityState","name":"harvest.entity.state","value":{{"n":{n}}}}}}}"#
+        )
+    }
+
+    /// Regression: the first read after each new run walked the events of
+    /// the run for its newest snapshot. On a Sprite with a slow disk that
+    /// walk took 566 ms.
+    #[test]
+    fn a_projected_state_needs_no_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        run(&conn, "r1", "RUNNING", 1, None);
+        event(&conn, "r1", 1, &projected(1));
+        event(&conn, "r1", 2, OTHER);
+        let reader = StateReader::default();
+        let read = || {
+            reader
+                .read(&db, "agent", "", "harvest.entity.state")
+                .unwrap()
+        };
+        let last_seq = || reader.held.lock().unwrap().as_ref().unwrap().seen.last_seq;
+        let n = |n: u32| EntityState::Snapshot(serde_json::json!({ "n": n }));
+        assert_eq!(read(), n(1));
+        assert_eq!(last_seq(), 1, "the read took the row and walked no event");
+        assert_eq!(read(), n(1), "an unchanged row keeps its snapshot");
+        event(&conn, "r1", 3, &projected(2));
+        assert_eq!(read(), n(2));
+        // The next run has no snapshot yet, and the row is of the last run.
+        conn.execute(
+            "UPDATE harvest_executions SET state = 'CONTINUED_AS_NEW' WHERE exec_id = 'r1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read(), EntityState::NoRun);
+        run(&conn, "r2", "RUNNING", 2, None);
+        assert_eq!(read(), EntityState::Unknown);
+        event(&conn, "r2", 3, &projected(3));
+        assert_eq!(read(), n(3), "the same seq of another run is new");
+    }
+
+    /// Regression: a new row of the projection did not count as a new text.
+    /// So the kept state of a conversation never changed after its first op.
+    #[test]
+    fn a_new_projected_state_drops_the_kept_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        run(&conn, "r1", "RUNNING", 1, None);
+        let reader = StateReader::<String>::default();
+        let read = || {
+            reader
+                .read_kept(&db, "agent", "", "harvest.entity.state", |text| {
+                    Ok::<_, AgentError>(Some(text.to_owned()))
+                })
+                .unwrap()
+        };
+        for n in 1..=3 {
+            event(&conn, "r1", i64::from(n), &projected(n));
+            let EntityState::Snapshot(first) = read() else {
+                panic!("the run has a snapshot");
+            };
+            assert_eq!(*first, format!(r#"{{"n":{n}}}"#));
+            let EntityState::Snapshot(again) = read() else {
+                panic!("the run has a snapshot");
+            };
+            assert!(Arc::ptr_eq(&first, &again), "no new text, no new decode");
+        }
+    }
+
+    #[test]
+    fn a_file_with_no_projection_is_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        run(&conn, "r1", "RUNNING", 1, None);
+        event(&conn, "r1", 1, &projected(4));
+        conn.execute_batch(
+            "DROP TRIGGER harvest_entity_state_projection_trg; DROP TABLE harvest_entity_state;",
+        )
+        .unwrap();
+        assert_eq!(
+            entity_state(&db, "agent", "", "harvest.entity.state").unwrap(),
+            EntityState::Snapshot(serde_json::json!({"n": 4}))
+        );
+    }
+
     #[test]
     fn a_reader_gives_the_snapshot_text_to_its_decode() {
         let dir = tempfile::tempdir().unwrap();
@@ -535,5 +770,109 @@ mod tests {
             EntityState::NoRun
         );
         assert_eq!(read(), EntityState::Snapshot(serde_json::json!({"n": 3})));
+    }
+
+    #[test]
+    fn a_kept_read_decodes_each_snapshot_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let reader = StateReader::<String>::default();
+        let decodes = std::cell::Cell::new(0);
+        let read_of = |id: &str| {
+            reader
+                .read_kept(&db, "agent", id, "harvest.entity.state", |text| {
+                    decodes.set(decodes.get() + 1);
+                    Ok::<_, AgentError>(Some(text.to_owned()))
+                })
+                .unwrap()
+        };
+        let kept = |id: &str| match read_of(id) {
+            EntityState::Snapshot(text) => text,
+            other => panic!("no snapshot: {other:?}"),
+        };
+        assert_eq!(read_of(""), EntityState::NoRun);
+        run(&conn, "r1", "RUNNING", 1, None);
+        assert_eq!(read_of(""), EntityState::Unknown);
+        assert_eq!(decodes.get(), 0, "no snapshot, no decode");
+        event(&conn, "r1", 1, &snapshot(1));
+        let first = kept("");
+        assert_eq!(*first, r#"{"n":1}"#);
+        // New events with no snapshot keep the value.
+        event(&conn, "r1", 2, OTHER);
+        assert!(Arc::ptr_eq(&first, &kept("")), "the reads share one value");
+        assert_eq!(decodes.get(), 1);
+        // A new snapshot decodes again, also when its text is the same.
+        event(&conn, "r1", 3, &snapshot(2));
+        assert_eq!(*kept(""), r#"{"n":2}"#);
+        event(&conn, "r1", 4, &snapshot(2));
+        assert_eq!(*kept(""), r#"{"n":2}"#);
+        assert_eq!(decodes.get(), 3);
+        // The next run never answers with the state of the last one.
+        conn.execute(
+            "UPDATE harvest_executions SET state = 'CONTINUED_AS_NEW' WHERE exec_id = 'r1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(read_of(""), EntityState::NoRun);
+        run(&conn, "r2", "RUNNING", 2, None);
+        assert_eq!(read_of(""), EntityState::Unknown);
+        event(&conn, "r2", 1, &snapshot(3));
+        assert_eq!(*kept(""), r#"{"n":3}"#);
+        // Another entity never answers with this state, nor this with it.
+        assert_eq!(read_of("other"), EntityState::NoRun);
+        assert_eq!(*kept(""), r#"{"n":3}"#);
+        // A closed reader starts over.
+        reader.close();
+        assert_eq!(*kept(""), r#"{"n":3}"#);
+    }
+
+    /// The projection gives a new text without a walk. The value of the
+    /// old text must not stay then: the daemon would miss each answer.
+    #[test]
+    fn a_kept_read_decodes_each_projected_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let reader = StateReader::<String>::default();
+        let read = || {
+            reader
+                .read_kept(&db, "agent", "", "harvest.entity.state", |text| {
+                    Ok::<_, AgentError>(Some(text.to_owned()))
+                })
+                .unwrap()
+        };
+        run(&conn, "r1", "RUNNING", 1, None);
+        event(&conn, "r1", 1, &projected(1));
+        let first = read();
+        assert_eq!(read(), first, "no new snapshot");
+        event(&conn, "r1", 2, &projected(2));
+        let EntityState::Snapshot(second) = read() else {
+            panic!("the run has a snapshot");
+        };
+        assert!(second.contains('2'), "{second}");
+    }
+
+    #[test]
+    fn a_kept_read_keeps_no_failed_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let reader = StateReader::<u32>::default();
+        run(&conn, "r1", "RUNNING", 1, None);
+        event(&conn, "r1", 1, &snapshot(1));
+        let read = |decoded: Result<Option<u32>, AgentError>| {
+            reader.read_kept(&db, "agent", "", "harvest.entity.state", |_| decoded)
+        };
+        let failed = read(Err(AgentError::new(ErrorKind::Tool, "no")));
+        assert!(failed.unwrap_err().to_string().contains("no"));
+        // The decode finds no state in the text.
+        assert_eq!(read(Ok(None)).unwrap(), EntityState::Unknown);
+        assert_eq!(
+            read(Ok(Some(7))).unwrap(),
+            EntityState::Snapshot(Arc::new(7))
+        );
+        assert_eq!(
+            read(Ok(Some(8))).unwrap(),
+            EntityState::Snapshot(Arc::new(7)),
+            "no new snapshot, so the kept value answers"
+        );
     }
 }

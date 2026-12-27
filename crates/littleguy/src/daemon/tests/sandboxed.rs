@@ -15,8 +15,8 @@ use super::*;
 /// A backend that runs nothing. It counts its runs and prints `hi`. With
 /// `network`, it says that the code has the network.
 #[derive(Debug, Default)]
-struct CountingBackend {
-    runs: AtomicUsize,
+pub(super) struct CountingBackend {
+    pub(super) runs: AtomicUsize,
     network: bool,
 }
 
@@ -52,7 +52,7 @@ impl SandboxBackend for CountingBackend {
     }
 }
 
-fn sandbox_config(approver: Option<&str>, timeout: u64) -> Config {
+pub(super) fn sandbox_config(approver: Option<&str>, timeout: u64) -> Config {
     let mut config = config();
     config.tools.files = false;
     config.sandbox = Some(SandboxConfig {
@@ -2589,7 +2589,7 @@ fn coding_config(on: bool) -> Config {
             name: String::from("app"),
             integration: String::from("github"),
             repo: String::from("acme/app"),
-            base: String::from("main"),
+            base: None,
             unattended: on,
             sprite: false,
         }],

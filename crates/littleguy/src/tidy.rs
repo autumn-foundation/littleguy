@@ -9,9 +9,12 @@
 //!   `- - x`;
 //! - finds the entry that `old` means when the engine cannot. The engine
 //!   trims `old`, and so removes a trailing space that makes `old` unique.
-//!   A model also copies the shown line `- x` into `old`.
+//!   A model also copies the shown line `- x` into `old`;
+//! - undoes the escape of a text that the model copied from the prompt. The
+//!   prompt shows `<id>` as `&lt;id&gt;`, and no entry holds that text.
 //!
-//! The kernel is `littleguy_core::list_marker`. The wrapper sends each edit
+//! The kernels are `littleguy_core::list_marker` and
+//! `littleguy_core::shown_text`. The wrapper sends each edit
 //! key with no change. Thus a retried call is one edit.
 
 use std::collections::BTreeSet;
@@ -21,7 +24,8 @@ use autumn_harvest_agent::memory::{
     EditKey, MemoryBlock, MemoryOp, MemoryScope, MemoryStore, MemoryUndo, MemoryUndone, Tracked,
 };
 use autumn_harvest_agent::{AgentError, BoxFuture};
-use littleguy_core::list_marker::{entry_text, may_resolve, resolve_old};
+use littleguy_core::list_marker::{entry_text, find_unique};
+use littleguy_core::shown_text;
 
 use crate::edit_route::Route;
 
@@ -45,36 +49,45 @@ impl Tidy {
                 text: entry_text(&text).to_owned(),
                 block,
             },
-            MemoryOp::Replace { block, old, text } => MemoryOp::Replace {
-                old: self.resolve(scope, &block, old).await?,
-                text: entry_text(&text).to_owned(),
-                block,
-            },
+            MemoryOp::Replace { block, old, text } => {
+                let (old, text) = self.resolve(scope, &block, old, text).await?;
+                MemoryOp::Replace {
+                    old,
+                    text: entry_text(&text).to_owned(),
+                    block,
+                }
+            }
             MemoryOp::Remove { block, old } => MemoryOp::Remove {
-                old: self.resolve(scope, &block, old).await?,
+                old: self.resolve(scope, &block, old, String::new()).await?.0,
                 block,
             },
         })
     }
 
-    /// The full text of the entry of `block` that `old` means, or `old`.
-    /// It reads the block only when `old` has white space at an end or a
-    /// list marker.
+    /// `old` as the full text of the entry of `block` that it means, and
+    /// `text` with no escape from the prompt. Both stay as they are when no
+    /// single entry fits, so the model reads the error of the engine.
     async fn resolve(
         &self,
         scope: &MemoryScope,
         block: &str,
         old: String,
-    ) -> Result<String, AgentError> {
-        if !may_resolve(&old) {
-            return Ok(old);
-        }
+        text: String,
+    ) -> Result<(String, String), AgentError> {
         let blocks = self.inner.load(scope).await?;
-        Ok(blocks
-            .iter()
-            .find(|held| held.label == block)
-            .and_then(|held| resolve_old(&held.entries, &old))
-            .unwrap_or(old))
+        let Some(held) = blocks.iter().find(|held| held.label == block) else {
+            return Ok((old, text));
+        };
+        let Some(found) = shown_text::find(&held.entries, &old) else {
+            return Ok((old, text));
+        };
+        let text = shown_text::new_text(found, &text).into_owned();
+        let old = if find_unique(&held.entries, &old).is_some() {
+            old
+        } else {
+            found.entry.to_owned()
+        };
+        Ok((old, text))
     }
 
     async fn apply_tidy(
@@ -284,6 +297,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(entries(store.as_ref()).await, ["likes rain"]);
+    }
+
+    #[tokio::test]
+    async fn an_escaped_copy_edits_its_entry() {
+        let store = store(&["run <id> of \"reader\"", "R&D\nplans", "a < b"]).await;
+        store
+            .apply(
+                &scope(),
+                replace("run &lt;id&gt;", "run &lt;id&gt; of &quot;writer&quot;"),
+                &EditKey::new("r"),
+            )
+            .await
+            .unwrap();
+        store
+            .apply(&scope(), remove("R&amp;D plans"), &EditKey::new("x"))
+            .await
+            .unwrap();
+        // `old` has no entity, but the new text is a copy of the prompt.
+        store
+            .apply(&scope(), replace("a <", "a &lt; c"), &EditKey::new("z"))
+            .await
+            .unwrap();
+        assert_eq!(
+            entries(store.as_ref()).await,
+            ["run <id> of \"writer\"", "a < c"]
+        );
     }
 
     #[tokio::test]

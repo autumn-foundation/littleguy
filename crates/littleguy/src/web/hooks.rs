@@ -5,7 +5,8 @@
 //! request open until the work it starts is done.
 //!
 //! Each hook needs the bearer token from the variable that `[hooks]`
-//! names. The token is compared in constant time and never logged.
+//! names. The token is compared in constant time and never logged. A hook
+//! reads its body only after that check, so a stranger fills no memory.
 //!
 //! The owner request hook (M5.6, ADR 0051) takes one owner [`Request`] and
 //! answers with its [`Answer`] as JSON. The zerg control plane forwards its
@@ -29,6 +30,7 @@
 
 use autumn_web::AppState;
 use autumn_web::prelude::*;
+use autumn_web::reexports::axum::extract::{FromRequest as _, Request as Call};
 use autumn_web::reexports::axum::http::{HeaderMap, StatusCode, header};
 use autumn_web::reexports::axum::response::{IntoResponse, Response};
 use std::convert::Infallible;
@@ -140,11 +142,21 @@ pub struct OwnerCall {
     pub request: Request,
 }
 
+/// The body of `call`, or the answer that refuses it.
+///
+/// An extractor of a route runs before its token check, so a hook calls
+/// this after the check.
+pub(super) async fn body_of(call: Call) -> Result<Bytes, Box<Response>> {
+    Bytes::from_request(call, &())
+        .await
+        .map_err(|refused| Box::new(refused.into_response()))
+}
+
 /// Sends one owner request to the daemon of its owner, and answers with
 /// the response as JSON. The request holds the hook open until the daemon
 /// answers, so the host stays awake while it works.
 #[post("/hooks/owner")]
-async fn owner(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn owner(State(state): State<AppState>, headers: HeaderMap, call: Call) -> Response {
     let Some(web) = state.extension::<Web>() else {
         return super::starting(&state);
     };
@@ -154,6 +166,10 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
+    let body = match body_of(call).await {
+        Ok(body) => body,
+        Err(refused) => return *refused,
+    };
     let call: OwnerCall = match serde_json::from_slice(&body) {
         Ok(call) => call,
         Err(error) => {
@@ -167,31 +183,54 @@ async fn owner(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -
     let Some(owner) = web.owner(&call.owner) else {
         return (StatusCode::NOT_FOUND, "no such owner on this host\n").into_response();
     };
-    let request = match call.request {
+    // A chat of a side thread streams from the loop of that thread, and the
+    // status of each answer is that of the whole assistant (ADR
+    // `a-littleguy-has-side-threads`).
+    #[cfg(feature = "subthreads")]
+    let (speaker, beside, request) = match call.request {
+        Request::InSubthread { thread, request }
+            if crate::daemon::subthreads::streams(&request) =>
+        {
+            match owner.handle.thread(thread).await {
+                Ok(speaker) => (speaker, true, *request),
+                Err(error) => {
+                    let answer = Answer::Error {
+                        message: format!("{error:#}"),
+                    };
+                    let status = owner.handle.status_beside().await;
+                    return with_status(json(&answer), status);
+                }
+            }
+        }
+        request => (owner.handle.clone(), false, request),
+    };
+    #[cfg(not(feature = "subthreads"))]
+    let (speaker, beside, request) = (owner.handle.clone(), false, call.request);
+    let request = match request {
         Request::ChatStream { message_id, text } => {
-            let pieces = owner.handle.chat_live_as(message_id, text);
-            return streamed(pieces, owner.handle.clone());
+            let pieces = speaker.chat_live_as(message_id, text);
+            return streamed(pieces, owner.handle.clone(), beside);
         }
         // An editor chat or decision streams its tool and editor calls
         // too, so a bridge behind a control plane works as on the socket
         // (ADR `the-assistant-in-an-editor`).
         #[cfg(feature = "acp")]
         request @ (Request::EditorChat { .. } | Request::EditorDecide { .. }) => {
-            let pieces = owner.handle.editor_live(request);
-            return streamed(pieces, owner.handle.clone());
+            let pieces = speaker.editor_live(request);
+            return streamed(pieces, owner.handle.clone(), beside);
         }
         // The op waits for this answer and holds the loop, so it never
         // goes through the loop.
         #[cfg(feature = "acp")]
         Request::EditorAnswer { call, answer } => {
-            let answer = owner.handle.editor_answer(&call, answer);
+            let answer = speaker.editor_answer(&call, answer);
             return with_status(json(&answer), owner.handle.side_status());
         }
         // The op holds the loop while it runs, so a stop never goes
         // through the loop.
         #[cfg(feature = "acp")]
         Request::EditorStop { message_id } => {
-            let answer = owner.handle.editor_stop(&message_id);
+            let answer = speaker.editor_stop(&message_id);
             return with_status(json(&answer), owner.handle.side_status());
         }
         request => request,
@@ -245,18 +284,31 @@ fn line(value: &impl Serialize) -> String {
 /// The body has the lines of the socket protocol: a [`Piece`] line for
 /// each piece, then the response line. A [`StatusLine`] ends it. The call
 /// stays open until the answer, so the host stays awake. The message id
-/// of the caller keeps the op idempotent, as with `chat`.
+/// of the caller keeps the op idempotent, as with `chat`. With `beside`,
+/// a side thread answers, and its status never waits for a long turn of
+/// the main chat.
 ///
 /// [`Piece`]: crate::protocol::Piece
 fn streamed(
     pieces: tokio::sync::mpsc::Receiver<crate::daemon::live::Piece>,
     handle: Handle,
+    beside: bool,
 ) -> Response {
-    let lines = stream::unfold(Some((pieces, handle)), |state| async move {
+    let lines = stream::unfold(Some((pieces, handle)), move |state| async move {
         let (mut pieces, handle) = state?;
         let text = match pieces.recv().await {
             Some(Piece::Answer(answer)) => {
-                let status = handle.status().await.unwrap_or_default();
+                #[cfg(feature = "subthreads")]
+                let status = if beside {
+                    handle.status_beside().await
+                } else {
+                    handle.status().await.unwrap_or_default()
+                };
+                #[cfg(not(feature = "subthreads"))]
+                let status = {
+                    let _ = beside;
+                    handle.status().await.unwrap_or_default()
+                };
                 let last = format!("{}{}", line(&answer), line(&StatusLine::from(status)));
                 return Some((Ok::<_, Infallible>(last), None));
             }
@@ -332,7 +384,7 @@ fn is_wake_id(id: &str) -> bool {
 /// Books a wake of the control plane as due now, ticks, and answers with
 /// the next wake (M5.7).
 #[post("/hooks/wake")]
-async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, call: Call) -> Response {
     let Some(web) = state.extension::<Web>() else {
         return super::starting(&state);
     };
@@ -342,6 +394,10 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Byt
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
+    let body = match body_of(call).await {
+        Ok(body) => body,
+        Err(refused) => return *refused,
+    };
     let call = match serde_json::from_slice::<FleetWakeCall>(&body) {
         Ok(call) if is_wake_id(&call.wake) => call,
         Ok(_) => {
@@ -378,7 +434,7 @@ async fn fleet_wake(State(state): State<AppState>, headers: HeaderMap, body: Byt
 /// Stops this host for a move: it marks the home, then stops `lg serve`,
 /// which ships and releases (M5.9).
 #[post("/hooks/handoff")]
-async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn handoff(State(state): State<AppState>, headers: HeaderMap, call: Call) -> Response {
     let Some(web) = state.extension::<Web>() else {
         return super::starting(&state);
     };
@@ -388,6 +444,10 @@ async fn handoff(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
     if !token.admits(&headers) {
         return (StatusCode::UNAUTHORIZED, "a hook needs its bearer token\n").into_response();
     }
+    let body = match body_of(call).await {
+        Ok(body) => body,
+        Err(refused) => return *refused,
+    };
     let call = match serde_json::from_slice::<HandoffCall>(&body) {
         Ok(call) => call,
         Err(error) => {

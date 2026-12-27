@@ -27,6 +27,8 @@ pub mod no_change;
 pub mod secret_scan;
 #[cfg(feature = "project-sprite")]
 pub mod sprite;
+#[cfg(feature = "subthreads")]
+pub mod threads;
 #[cfg(feature = "project-sprite")]
 pub mod zerg;
 
@@ -136,6 +138,10 @@ pub struct Projects {
     /// The store of the no-change verdicts (ADR `no-change-is-a-pass`).
     /// Without it, `no_change_needed` is not offered.
     verdicts: Option<Arc<littleguy_stores::SqliteStores>>,
+    /// The conversation that these tools belong to. Without it, the
+    /// assistant has one conversation.
+    #[cfg(feature = "subthreads")]
+    conversation: Option<threads::Conversation>,
 }
 
 impl std::fmt::Debug for Projects {
@@ -200,6 +206,8 @@ impl Projects {
             zerg,
             attended: None,
             verdicts: None,
+            #[cfg(feature = "subthreads")]
+            conversation: None,
         })
     }
 
@@ -264,7 +272,15 @@ impl Projects {
                 project.name
             ))),
             Route::Refuse => Err(refuse(format!("`{}` is not a project", project.name))),
-            route => Ok(route),
+            Route::Sprite(place) => {
+                // The conversations share the work tree of a project Sprite.
+                #[cfg(feature = "subthreads")]
+                if run.is_some() {
+                    self.hold(project)?;
+                }
+                Ok(Route::Sprite(place))
+            }
+            route @ Route::Local => Ok(route),
         }
     }
 
@@ -334,8 +350,19 @@ impl Projects {
         })
     }
 
-    /// The git of `project`.
+    /// The git of the checkout of `project` that this conversation writes.
     fn git(&self, project: &Project) -> Git {
+        #[cfg(feature = "subthreads")]
+        if !project.sprite {
+            let (work_tree, meta_dir) = self.place(project);
+            return self.git_at(project, work_tree, meta_dir);
+        }
+        self.shared_git(project)
+    }
+
+    /// The git of the main checkout of `project`. It holds the objects and
+    /// the refs of each conversation, and it outlives a side thread.
+    fn shared_git(&self, project: &Project) -> Git {
         let dir = self.dir.get();
         // A project Sprite holds the work tree. Each git call runs in an
         // empty folder, which no file of the project reaches.
@@ -344,9 +371,14 @@ impl Projects {
         } else {
             dir.join(&project.name)
         };
+        self.git_at(project, work_tree, dir.join(".git").join(&project.name))
+    }
+
+    /// The git of `project` with these folders.
+    fn git_at(&self, project: &Project, work_tree: PathBuf, meta_dir: PathBuf) -> Git {
         Git::new(
             work_tree,
-            dir.join(".git").join(&project.name),
+            meta_dir,
             format!(
                 "{}/{}/{}.git",
                 self.config.git_url, project.integration, project.repo
@@ -591,6 +623,93 @@ fn cut(text: &str, max: usize) -> String {
 const SPRITE_CHANGES_NOTE: &str = "the changes live on the project Sprite: call project_status \
      with this project to list them";
 
+/// The ref that records the default branch of the remote.
+const DEFAULT_REF: &str = "refs/remotes/origin/HEAD";
+
+/// The base branch of a checkout from an older `lg`, which recorded no
+/// default branch. That `lg` took `main` for each project with no `base`.
+const OLD_BASE: &str = "main";
+
+/// The base branch of `project`: its `base`, or the default branch that
+/// the last sync recorded. `None` when neither names one yet.
+async fn base_of(git: &Git, project: &Project) -> Option<String> {
+    if project.base.is_some() {
+        return project.base.clone();
+    }
+    let recorded = git
+        .ok(&["symbolic-ref", "-q", DEFAULT_REF], false)
+        .await
+        .ok()
+        .and_then(|name| {
+            name.trim()
+                .strip_prefix("refs/remotes/origin/")
+                .map(str::to_owned)
+        });
+    if recorded.is_some() {
+        return recorded;
+    }
+    let old = format!("refs/remotes/origin/{OLD_BASE}");
+    git.ok(&["rev-parse", "--verify", "-q", &old], false)
+        .await
+        .ok()
+        .map(|_| String::from(OLD_BASE))
+}
+
+/// [`base_of`], or the refusal of a project whose base is not known.
+async fn needed_base(git: &Git, project: &Project) -> Result<String, AgentError> {
+    base_of(git, project).await.ok_or_else(|| {
+        refuse(format!(
+            "the base branch of {} is not known yet. Call project_sync first",
+            project.name
+        ))
+    })
+}
+
+/// The branch that HEAD names in `listed`, the output of `git ls-remote
+/// --symref <url> HEAD`. Its line reads `ref: refs/heads/<branch>`, a tab
+/// and `HEAD`.
+fn default_branch(listed: &str) -> Option<&str> {
+    listed.lines().find_map(|line| {
+        let (target, name) = line.strip_prefix("ref: ")?.split_once('\t')?;
+        (name == "HEAD")
+            .then(|| target.strip_prefix("refs/heads/"))
+            .flatten()
+    })
+}
+
+/// The base branch for a sync: the `base` of `project`, or the default
+/// branch of the remote. It asks at each sync, so a renamed default branch
+/// needs no change of the config.
+async fn remote_base(git: &Git, project: &Project) -> Result<String, AgentError> {
+    if let Some(base) = &project.base {
+        return Ok(base.clone());
+    }
+    let listed = git
+        .ok(&["ls-remote", "--symref", &git.url, "HEAD"], true)
+        .await
+        .map_err(refuse)?;
+    let branch = default_branch(&listed).ok_or_else(|| {
+        refuse(format!(
+            "{} names no default branch. An empty repository has none: push a first commit. \
+             Or the owner sets `base` on the project",
+            project.repo
+        ))
+    })?;
+    // The name comes from the remote and goes into a refspec next.
+    git.ok(
+        &["check-ref-format", &format!("refs/heads/{branch}")],
+        false,
+    )
+    .await
+    .map_err(|_| {
+        refuse(format!(
+            "the default branch of {} has a bad name",
+            project.repo
+        ))
+    })?;
+    Ok(branch.to_owned())
+}
+
 /// The state of one project: whether it is checked out, its head, and the
 /// files that changed.
 async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentError> {
@@ -627,14 +746,16 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
     } else {
         json!(status.lines().collect::<Vec<&str>>())
     };
-    let base_ref = format!("refs/remotes/origin/{}", project.base);
-    let ahead = git
-        .ok(
-            &["rev-list", "--count", &format!("{base_ref}..HEAD")],
-            false,
-        )
-        .await
-        .unwrap_or_default();
+    let base = base_of(&git, project).await;
+    let ahead = match &base {
+        Some(base) => {
+            let range = format!("refs/remotes/origin/{base}..HEAD");
+            git.ok(&["rev-list", "--count", &range], false)
+                .await
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
     let pushed = git
         .ok(
             &[
@@ -649,7 +770,7 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
     let mut found = json!({
         "project": project.name,
         "repo": project.repo,
-        "base": project.base,
+        "base": base,
         "unattended": project.unattended,
         "sprite": project.sprite,
         "checked_out": true,
@@ -660,6 +781,13 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
     });
     if project.sprite {
         found["changed_note"] = json!(SPRITE_CHANGES_NOTE);
+    }
+    #[cfg(feature = "subthreads")]
+    {
+        let threads = projects.threads_on(project);
+        if !threads.is_empty() {
+            found["side_threads_with_a_checkout"] = json!(threads);
+        }
     }
     Ok(found)
 }
@@ -772,7 +900,9 @@ async fn sync(
     discard: bool,
     sprite: bool,
 ) -> Result<Value, AgentError> {
-    let git = projects.git(project);
+    #[cfg(feature = "subthreads")]
+    let refs = projects.refs(project).await;
+    let git = projects.shared_git(project);
     std::fs::create_dir_all(&git.work_tree).map_err(|e| refuse(e.to_string()))?;
     if !git.exists() {
         if let Some(parent) = git.meta_dir.parent() {
@@ -780,11 +910,17 @@ async fn sync(
         }
         git.ok(&["init", "-q"], false).await.map_err(refuse)?;
     }
-    let base_spec = format!("+refs/heads/{0}:refs/remotes/origin/{0}", project.base);
+    let base = remote_base(&git, project).await?;
+    let base_spec = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
     git.ok(&["fetch", "-q", "--no-tags", &git.url, &base_spec], true)
         .await
         .map_err(refuse)?;
-    let mut target = format!("refs/remotes/origin/{}", project.base);
+    let mut target = format!("refs/remotes/origin/{base}");
+    if project.base.is_none() {
+        git.ok(&["symbolic-ref", DEFAULT_REF, &target], false)
+            .await
+            .map_err(refuse)?;
+    }
     let mut note = None;
     if let Some(topic) = topic {
         let branch = projects.branch(topic);
@@ -796,8 +932,7 @@ async fn sync(
             Ok(_) => target = format!("refs/remotes/origin/{branch}"),
             Err(_) => {
                 note = Some(format!(
-                    "{branch} does not exist yet, so the checkout starts at {}",
-                    project.base
+                    "{branch} does not exist yet, so the checkout starts at {base}"
                 ));
             }
         }
@@ -813,6 +948,17 @@ async fn sync(
     }
     #[cfg(not(feature = "project-sprite"))]
     let _ = sprite;
+    // The checkout is this conversation's own, so the others go on.
+    let git = projects.git(project);
+    #[cfg(feature = "subthreads")]
+    let _writes = projects.checkout(project).await;
+    #[cfg(feature = "subthreads")]
+    {
+        projects
+            .link(project, &git)
+            .map_err(|e| refuse(e.to_string()))?;
+        drop(refs);
+    }
     let status = git
         .ok(
             &["status", "--porcelain=v1", "--untracked-files=all"],
@@ -965,6 +1111,8 @@ fn project_edit(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             async move {
                 let project = projects.project(text(&input, "project")?)?;
                 let sprite = projects.on_sprite(project, Some(ctx.run_id.as_str()))?;
+                #[cfg(feature = "subthreads")]
+                let _writes = projects.checkout(project).await;
                 let git = projects.git(project);
                 if !git.exists() {
                     return Err(refuse(format!(
@@ -1063,8 +1211,12 @@ async fn push_branch(
     let branch = projects.branch(topic);
     // Check before the commit, so that a refused topic leaves the
     // checkout as it was.
+    #[cfg(feature = "subthreads")]
+    let _refs = projects.refs(project).await;
     refuse_clash(projects, &git, topic, &branch).await?;
-    let base_ref = format!("refs/remotes/origin/{}", project.base);
+    #[cfg(feature = "subthreads")]
+    projects.may_push(&git, topic, &branch).await?;
+    let base_ref = format!("refs/remotes/origin/{}", needed_base(&git, project).await?);
     // The index of a project Sprite tree lives to the end of the push.
     let (git, _index) = if sprite {
         sprite_tree(projects, project, git).await?
@@ -1086,6 +1238,8 @@ async fn push_branch(
         }
     };
     let (commit, committed) = commit_and_push(&git, &branch, &head, &tree, message).await?;
+    #[cfg(feature = "subthreads")]
+    projects.note_push(&git, topic, &commit).await;
     let stat = git
         .ok(&["diff", "--stat", &fork, &commit], false)
         .await
@@ -1461,24 +1615,13 @@ async fn draft_pr(
     title: &str,
     body: &str,
 ) -> Result<Value, AgentError> {
-    let git = projects.git(project);
+    // The conversations share the branches, so the one that pushed is not
+    // always the one that opens the PR.
+    let git = projects.shared_git(project);
     let branch = projects.branch(topic);
-    let head = if git.exists() {
-        git.ok(
-            &[
-                "rev-parse",
-                "--verify",
-                "-q",
-                &format!("refs/remotes/origin/{branch}"),
-            ],
-            false,
-        )
-        .await
-        .ok()
-    } else {
-        None
-    };
-    let Some(head) = head else {
+    let name = format!("refs/remotes/origin/{branch}");
+    let head = git.ok(&["rev-parse", "--verify", "-q", &name], false).await;
+    let Ok(head) = head else {
         return Err(refuse(format!(
             "{branch} was not pushed. Push it with propose_branch first"
         )));
@@ -1505,6 +1648,52 @@ async fn draft_pr(
     }
 }
 
+/// The most characters of one refusal of GitHub that a tool shows.
+const MAX_WHY_CHARS: usize = 600;
+
+/// Why GitHub refused a call: the status, the message and each entry of
+/// `errors`. A 422 says only `Validation Failed` in its message. The
+/// reason, such as a pull request that exists already, is in `errors`. It
+/// takes the house keys out before the cut, because a key that straddles
+/// the cut would leave a part.
+fn github_why(projects: &Projects, status: u16, body: &[u8]) -> String {
+    let why = cut(&redact(projects, &refusal_text(body)), MAX_WHY_CHARS);
+    format!("status {status}: {why}")
+}
+
+/// The message and the errors in the `body` of a refusal of GitHub. A body
+/// with no message shows as it is.
+fn refusal_text(body: &[u8]) -> String {
+    let doc: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let message = doc["message"]
+        .as_str()
+        .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
+    let details: Vec<String> = doc["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(error_detail)
+        .collect();
+    if details.is_empty() {
+        message
+    } else {
+        format!("{message}: {}", details.join("; "))
+    }
+}
+
+/// One entry of `errors`: its message, or its field and code. GitHub also
+/// sends a plain text for some routes.
+fn error_detail(error: &Value) -> Option<String> {
+    if let Some(text) = error.as_str().or_else(|| error["message"].as_str()) {
+        return Some(text.to_owned());
+    }
+    let parts: Vec<&str> = ["resource", "field", "code"]
+        .iter()
+        .filter_map(|key| error[*key].as_str())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// Sends `POST /pulls` for a draft PR of `branch` into the base.
 async fn post_pr(
     projects: &Projects,
@@ -1513,11 +1702,12 @@ async fn post_pr(
     title: &str,
     body: &str,
 ) -> Result<Value, AgentError> {
+    let base = needed_base(&projects.shared_git(project), project).await?;
     let request = json!({
         "title": title,
         "body": body,
         "head": branch,
-        "base": project.base,
+        "base": base,
         "draft": true,
     });
     let answer = projects
@@ -1542,18 +1732,9 @@ async fn post_pr(
         .await?;
     let doc: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !(200..300).contains(&answer.status) {
-        let why = doc["message"].as_str().map_or_else(
-            || {
-                String::from_utf8_lossy(&answer.body)
-                    .chars()
-                    .take(300)
-                    .collect()
-            },
-            str::to_owned,
-        );
         return Err(refuse(format!(
-            "the draft PR was not opened (status {}): {why}",
-            answer.status
+            "the draft PR was not opened ({})",
+            github_why(projects, answer.status, &answer.body)
         )));
     }
     Ok(json!({
@@ -1714,7 +1895,7 @@ fn tail(text: &str, max: usize) -> String {
 
 /// The CI of the branch of `topic`.
 async fn checks(projects: &Projects, project: &Project, topic: &str) -> Result<Value, AgentError> {
-    let git = projects.git(project);
+    let git = projects.shared_git(project);
     let branch = projects.branch(topic);
     let sha = remote_head(&git, &branch).await?;
     let (runs, complete) = check_runs(projects, project, &sha, &branch).await?;
@@ -1800,9 +1981,9 @@ async fn check_runs(
         .await?;
         let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
-            let why = doc["message"].as_str().unwrap_or("no message");
             return Err(refuse(format!(
-                "the checks of {branch} were not read (status {status}): {why}"
+                "the checks of {branch} were not read ({})",
+                github_why(projects, status, &body)
             )));
         }
         let listed = doc["check_runs"].as_array().cloned().unwrap_or_default();
@@ -1882,6 +2063,10 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 let project = projects.project(text(&input, "project")?)?;
                 let sprite = projects.on_sprite(project, Some(ctx.run_id.as_str()))?;
                 let git = projects.git(project);
+                #[cfg(feature = "subthreads")]
+                let _refs = projects.refs(project).await;
+                #[cfg(feature = "subthreads")]
+                let _writes = projects.drop_threads(project).await?;
                 for folder in [&git.work_tree, &git.meta_dir] {
                     match std::fs::remove_dir_all(folder) {
                         Ok(()) => {}

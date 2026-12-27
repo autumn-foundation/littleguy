@@ -1,0 +1,467 @@
+//! The side threads beside the chat (ADR `a-littleguy-has-side-threads`).
+//!
+//! The list shows the main chat first, then each thread with its state. A
+//! thread opens in the chat view of the main chat, on its own turns and its
+//! own approvals. The list asks again on its own, so a thread that finishes
+//! or waits shows it on each open chat.
+
+use autumn_web::AppState;
+use autumn_web::prelude::*;
+use autumn_web::reexports::axum::http::StatusCode;
+use autumn_web::reexports::axum::response::{IntoResponse, Response};
+use autumn_web::security::CsrfToken;
+use autumn_web::session::Session;
+use littleguy_core::SubthreadId;
+use serde::Deserialize;
+
+use super::{
+    Answer, Message, Owner, Request, Room, ThreadQuery, Turn, answer_stream, ask, bar,
+    conversation, cursor_end, memory_alert, note, page, pending, signed, thread_turns, turn,
+    turn_key, unread,
+};
+use crate::protocol::{SubthreadEntry, SubthreadPhase};
+
+/// The time between two reads of the list.
+const LIST_EVERY: &str = "every 10s, lg-threads";
+
+/// The time between two looks at a turn that ran when the page opened.
+const TURN_EVERY: &str = "every 2s";
+
+/// `request` for the thread `id`.
+fn within(thread: SubthreadId, request: Request) -> Request {
+    Request::InSubthread {
+        thread,
+        request: Box::new(request),
+    }
+}
+
+/// The threads, or `None` in a daemon that has none to give.
+async fn listed(web: &Owner) -> Option<Vec<SubthreadEntry>> {
+    match ask(web, Request::Subthreads).await {
+        Answer::Subthreads { entries } => Some(entries),
+        _ => None,
+    }
+}
+
+/// The list beside the chat, with the thread `open` marked. `None` marks
+/// the main chat.
+pub(super) async fn beside(web: &Owner, csrf: &str, open: Option<SubthreadId>) -> Markup {
+    let Some(entries) = listed(web).await else {
+        return html! {};
+    };
+    let src = open.map_or_else(
+        || String::from("/threads"),
+        |open| format!("/threads?open={}", open.get()),
+    );
+    html! {
+        aside.threads {
+            nav #threads aria-label="Threads" hx-get=(src) hx-trigger=(LIST_EVERY)
+                hx-swap="innerHTML" {
+                (links(&entries, open))
+            }
+            form method="post" action="/threads" {
+                input type="hidden" name="_csrf" value=(csrf);
+                button type="submit" { "New thread" }
+            }
+        }
+    }
+}
+
+/// The links of the list: the main chat, the open threads, and the archived
+/// ones behind a fold.
+fn links(entries: &[SubthreadEntry], open: Option<SubthreadId>) -> Markup {
+    let (away, here): (Vec<_>, Vec<_>) = entries
+        .iter()
+        .partition(|entry| entry.phase == SubthreadPhase::Archived);
+    html! {
+        a #thread-main href="/" aria-current=[open.is_none().then_some("page")] { "Main chat" }
+        @for entry in here { (link(entry, open)) }
+        @if !away.is_empty() {
+            details open[away.iter().any(|entry| Some(entry.id) == open)] {
+                summary { "Archived" }
+                @for entry in away { (link(entry, open)) }
+            }
+        }
+    }
+}
+
+/// One thread of the list. An idle thread says nothing after its name.
+fn link(entry: &SubthreadEntry, open: Option<SubthreadId>) -> Markup {
+    let state = match entry.phase {
+        SubthreadPhase::Working => Some("working"),
+        SubthreadPhase::Waiting => Some("waiting"),
+        SubthreadPhase::Idle | SubthreadPhase::Archived => None,
+    };
+    html! {
+        a id=(format!("thread-{}", entry.id.get())) href=(path(entry.id))
+            aria-current=[(open == Some(entry.id)).then_some("page")] {
+            span.name { (entry.name()) }
+            @if let Some(state) = state {
+                " " span.state.(state) { (entry.phase.label()) }
+            }
+        }
+    }
+}
+
+/// The page of the thread `id`.
+fn path(id: SubthreadId) -> String {
+    format!("/threads/{}", id.get())
+}
+
+/// Which thread a page shows, for its list.
+#[derive(Debug, Deserialize)]
+pub(super) struct Open {
+    open: Option<SubthreadId>,
+}
+
+/// The name of a thread, on its page. With `oob`, it replaces the one of the
+/// page from an htmx answer: the first message names a thread.
+fn heading(entry: &SubthreadEntry, oob: bool) -> Markup {
+    html! {
+        h2 #thread-name hx-swap-oob=[oob.then_some("true")] { (entry.name()) }
+    }
+}
+
+/// The links of the list, for a page that asks again.
+#[get("/threads")]
+pub(super) async fn list(
+    State(state): State<AppState>,
+    session: Session,
+    Query(open): Query<Open>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    // The old list stays when the daemon gives none.
+    listed(&web).await.map_or_else(
+        || StatusCode::NO_CONTENT.into_response(),
+        |entries| {
+            let shown = entries.iter().find(|entry| Some(entry.id) == open.open);
+            html! {
+                (links(&entries, open.open))
+                @if let Some(entry) = shown { (heading(entry, true)) }
+            }
+            .into_response()
+        },
+    )
+}
+
+/// Opens a new thread, and goes to it. Its first message names it.
+#[post("/threads")]
+pub(super) async fn open(
+    State(state): State<AppState>,
+    session: Session,
+    csrf: CsrfToken,
+) -> Response {
+    let request = Request::SubthreadOpen {
+        key: crate::client::fresh_message_id(),
+        title: None,
+    };
+    change(&state, &session, &csrf, None, request).await
+}
+
+/// The new name of a thread.
+#[derive(Debug, Deserialize)]
+pub(super) struct Name {
+    title: String,
+}
+
+/// Gives the thread `id` another name.
+#[post("/threads/{id}/name")]
+pub(super) async fn rename(
+    State(state): State<AppState>,
+    session: Session,
+    csrf: CsrfToken,
+    Path(id): Path<SubthreadId>,
+    Form(name): Form<Name>,
+) -> Response {
+    let request = Request::SubthreadRename {
+        thread: id,
+        title: name.title,
+    };
+    change(&state, &session, &csrf, Some(id), request).await
+}
+
+/// Archives the thread `id`. Its page stays readable.
+#[post("/threads/{id}/archive")]
+pub(super) async fn archive(
+    State(state): State<AppState>,
+    session: Session,
+    csrf: CsrfToken,
+    Path(id): Path<SubthreadId>,
+) -> Response {
+    let request = Request::SubthreadArchive { thread: id };
+    change(&state, &session, &csrf, Some(id), request).await
+}
+
+/// Takes the thread `id` back from the archive.
+#[post("/threads/{id}/restore")]
+pub(super) async fn restore(
+    State(state): State<AppState>,
+    session: Session,
+    csrf: CsrfToken,
+    Path(id): Path<SubthreadId>,
+) -> Response {
+    let request = Request::SubthreadRestore { thread: id };
+    change(&state, &session, &csrf, Some(id), request).await
+}
+
+/// Sends `request`, and goes to the thread that it answers. A refusal shows
+/// with a way back to the thread `from`, or to the main chat.
+async fn change(
+    state: &AppState,
+    session: &Session,
+    csrf: &CsrfToken,
+    from: Option<SubthreadId>,
+    request: Request,
+) -> Response {
+    let web = match signed(state, session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    match ask(&web, request).await {
+        Answer::Subthread { entry } => Redirect::to(&path(entry.id)).into_response(),
+        refused => {
+            let back = from.map_or_else(|| String::from("/"), path);
+            let body = html! {
+                (note(&refused))
+                p { a href=(back) { "Go back" } }
+            };
+            alone(&web, csrf, StatusCode::CONFLICT, &body).await
+        }
+    }
+}
+
+/// A page with only `body` under the bar.
+async fn alone(web: &Owner, csrf: &CsrfToken, status: StatusCode, body: &Markup) -> Response {
+    let count = unread::count(web).await;
+    let body = html! {
+        (bar(csrf.token(), "/threads", count))
+        main { (body) }
+    };
+    let title = unread::titled("Thread", count);
+    (status, page(&title, Some(csrf.token()), &body)).into_response()
+}
+
+/// The chat of the thread `id`.
+#[get("/threads/{id}")]
+pub(super) async fn show(
+    State(state): State<AppState>,
+    session: Session,
+    csrf: CsrfToken,
+    Path(id): Path<SubthreadId>,
+) -> Response {
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let entries = listed(&web).await.unwrap_or_default();
+    let Some(entry) = entries.into_iter().find(|entry| entry.id == id) else {
+        let body =
+            html! { p.error { "There is no thread " (id) "." } p { a href="/" { "Main chat" } } };
+        return alone(&web, &csrf, StatusCode::NOT_FOUND, &body).await;
+    };
+    let answer = ask(&web, within(id, Request::Thread)).await;
+    let turns: &[Turn] = match &answer {
+        Answer::Thread { turns, .. } => turns,
+        _ => &[],
+    };
+    let count = unread::count(&web).await;
+    let cards = pending(&web, Some(id)).await;
+    let base = path(id);
+    let body = html! {
+        (bar(csrf.token(), "/threads", count))
+        (memory_alert(&web))
+        div.room {
+            (beside(&web, csrf.token(), Some(id)).await)
+            (conversation(&Room {
+                head: Some(&head(&entry, csrf.token())),
+                turns: &html! {
+                    @match &answer {
+                        Answer::Thread { .. } if turns.is_empty() => p.empty {
+                            "A new thread. It knows what littleguy remembers, and starts with a \
+                             copy of its files. The main chat goes on beside it."
+                        },
+                        Answer::Thread { .. } => (thread_turns(turns, None, &format!("{base}/earlier"))),
+                        other => (note(other)),
+                    }
+                },
+                pending: &cards,
+                polls: &html! {
+                    @if entry.phase == SubthreadPhase::Working { (running(id, turns)) }
+                },
+                send: (entry.phase != SubthreadPhase::Archived).then(|| format!("{base}/chat")).as_deref(),
+                draft: "",
+                hints: &html! {
+                    " · "
+                    a #to-main href=(format!("/?from={}", id.get())) { "Send to main chat" }
+                },
+            }))
+        }
+    };
+    let title = unread::titled(&entry.name(), count);
+    page(&title, Some(csrf.token()), &body).into_response()
+}
+
+/// The name of a thread, and what the owner can do with it.
+fn head(entry: &SubthreadEntry, csrf: &str) -> Markup {
+    let base = path(entry.id);
+    let archived = entry.phase == SubthreadPhase::Archived;
+    let (action, label) = if archived {
+        ("restore", "Restore")
+    } else {
+        ("archive", "Archive")
+    };
+    html! {
+        header.thread-head {
+            (heading(entry, false))
+            @if archived { span.state { "archived" } }
+            details {
+                summary { "Rename" }
+                form method="post" action={ (base) "/name" } {
+                    input type="hidden" name="_csrf" value=(csrf);
+                    input name="title" value=(entry.name()) required aria-label="Name of the thread";
+                    button type="submit" { "Save" }
+                }
+            }
+            form method="post" action={ (base) "/" (action) } {
+                input type="hidden" name="_csrf" value=(csrf);
+                button type="submit" { (label) }
+            }
+        }
+    }
+}
+
+/// The element that waits for a turn that ran when the page opened. The
+/// page shows `turns`. The chat script keeps the box locked while it is
+/// there.
+fn running(id: SubthreadId, turns: &[Turn]) -> Markup {
+    let last = turns.last().map(turn_key).unwrap_or_default();
+    let at = turns.len().saturating_sub(1);
+    html! {
+        div #working hidden hx-get=(format!("{}/ended?before={at}&key={last}", path(id)))
+            hx-trigger=(TURN_EVERY) hx-swap="outerHTML" {}
+    }
+}
+
+/// The turns after the turn `index` with the key `key`. A page that showed
+/// no turn has no key, and gets each one. So does a page whose last turn
+/// left the window.
+fn after<'a>(turns: &'a [Turn], index: usize, key: &str) -> &'a [Turn] {
+    let known = turns.iter().any(|turn| turn_key(turn) == key);
+    if known {
+        &turns[cursor_end(turns, index, key) + 1..]
+    } else {
+        turns
+    }
+}
+
+/// The turns that came since the page opened, once the turn ended. Until
+/// then it answers with no content, and the page asks again.
+#[get("/threads/{id}/ended")]
+pub(super) async fn ended(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<SubthreadId>,
+    Query(query): Query<ThreadQuery>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    let works = listed(&web)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|entry| entry.id == id && entry.phase == SubthreadPhase::Working);
+    if works {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    let answer = ask(&web, within(id, Request::Thread)).await;
+    html! {
+        div hx-swap-oob="beforeend:#thread" {
+            @match &answer {
+                Answer::Thread { turns, .. } => @for each in after(turns, query.before, &query.key) {
+                    (turn(each))
+                },
+                other => (note(other)),
+            }
+        }
+    }
+    .into_response()
+}
+
+/// The turns of the thread before a turn that the page shows.
+#[get("/threads/{id}/earlier")]
+pub(super) async fn earlier(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<SubthreadId>,
+    Query(query): Query<ThreadQuery>,
+) -> Response {
+    let web = match signed(&state, &session, false).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    match ask(&web, within(id, Request::History)).await {
+        Answer::History { turns } => {
+            let end = cursor_end(&turns, query.before, &query.key);
+            thread_turns(&turns, Some(end), &format!("{}/earlier", path(id))).into_response()
+        }
+        other => note(&other).into_response(),
+    }
+}
+
+/// Sends one message to the thread `id`. Its answer streams as one of the
+/// main chat does.
+#[post("/threads/{id}/chat")]
+pub(super) async fn chat(
+    State(state): State<AppState>,
+    session: Session,
+    Path(id): Path<SubthreadId>,
+    Form(form): Form<Message>,
+) -> Response {
+    let web = match signed(&state, &session, true).await {
+        Ok(web) => web,
+        Err(refused) => return *refused,
+    };
+    match web.handle.thread(id).await {
+        Ok(thread) => {
+            let stream = web.streams.put(thread.chat_live(form.text));
+            answer_stream(&format!("/chat/stream/{stream}")).into_response()
+        }
+        Err(error) => {
+            tracing::warn!(%id, error = %format!("{error:#}"), "a side thread did not open");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Speaker;
+
+    fn turns(texts: &[&str]) -> Vec<Turn> {
+        texts
+            .iter()
+            .map(|text| Turn {
+                from: Speaker::Person,
+                text: (*text).to_owned(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_page_gets_the_turns_after_its_last_one() {
+        let all = turns(&["a", "b", "a", "c"]);
+        let key = |at: usize| turn_key(&all[at]);
+        assert_eq!(after(&all, 0, &key(0)), &all[1..]);
+        assert_eq!(after(&all, 2, &key(2)), &all[3..]);
+        assert_eq!(after(&all, 3, &key(3)), &[] as &[Turn]);
+        // No turn yet, and a turn that left the window.
+        assert_eq!(after(&all, 0, ""), &all[..]);
+        assert_eq!(after(&all, 0, "gone"), &all[..]);
+    }
+}

@@ -1,0 +1,87 @@
+# Builds the Linux files of a release and publishes them. `release.yml` calls
+# it as one job, so one concurrency group holds the builds and the publish.
+name: Release for Linux
+
+on:
+  workflow_call:
+    outputs:
+      published:
+        description: Whether the release of this commit exists now.
+        value: ${{ jobs.publish.outputs.published }}
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lg:
+    name: lg and lg-acp
+    # The oldest supported runner, so the binary needs an old glibc only.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build lg, lg-acp and their SHA-256
+        run: |
+          cargo xtask dist
+          cargo xtask dist-acp
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lg-linux
+          path: dist/
+          if-no-files-found: error
+
+  # The server of the Elder Brain builds DuckDB, a large C++ library, so it
+  # builds beside `lg` and not before it.
+  brain:
+    name: lg-brain
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build lg-brain and its SHA-256
+        run: cargo xtask dist-brain
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lg-brain
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [lg, brain]
+    # A failed lg-brain never holds back the lg of the fleet.
+    if: ${{ !cancelled() && needs.lg.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      published: ${{ steps.publish.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Gather the builds
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: lg-*
+          path: dist/
+          merge-multiple: true
+      # A push to main replaces the `edge` prerelease. A `v*` tag makes its
+      # release.
+      - name: Publish the release
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: cargo xtask release

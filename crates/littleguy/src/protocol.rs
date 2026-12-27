@@ -17,7 +17,7 @@
 
 use std::collections::BTreeMap;
 
-use littleguy_core::MessageId;
+use littleguy_core::{MessageId, SubthreadId};
 pub use littleguy_stores::seen::{KeptNews, SeenMark};
 use serde::{Deserialize, Serialize};
 
@@ -190,6 +190,46 @@ pub enum Request {
         from: String,
         /// The text.
         text: String,
+    },
+    /// List the side threads, the newest change first (ADR
+    /// `a-littleguy-has-side-threads`). Only the owner may.
+    Subthreads,
+    /// Open a side thread: another conversation with the same assistant,
+    /// beside this one. It runs nothing until its first message. Only the
+    /// owner may.
+    SubthreadOpen {
+        /// The id of the request. A retry with the same id opens one thread.
+        key: String,
+        /// The name. A thread with no name takes it from its first message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Give a side thread another name. Only the owner may.
+    SubthreadRename {
+        /// The thread.
+        thread: SubthreadId,
+        /// The new name.
+        title: String,
+    },
+    /// Put a side thread away. It keeps its history. A thread that works
+    /// or waits for the owner refuses. Only the owner may.
+    SubthreadArchive {
+        /// The thread.
+        thread: SubthreadId,
+    },
+    /// Take an archived side thread back. Only the owner may.
+    SubthreadRestore {
+        /// The thread.
+        thread: SubthreadId,
+    },
+    /// Send `request` to a side thread. A thread takes a chat, a decision
+    /// of its own call, and a read of its conversation and its files. Only
+    /// the owner may.
+    InSubthread {
+        /// The thread.
+        thread: SubthreadId,
+        /// What the thread gets.
+        request: Box<Self>,
     },
     /// Redeem a pairing code. Only the owner may.
     Pair {
@@ -384,6 +424,9 @@ pub enum Request {
     /// How many turns that the assistant sent on its own came after the
     /// seen mark. Only the owner may.
     Unread,
+    /// What waits for the owner on each tab of the workspace page, as
+    /// counts. Only the owner may.
+    TabCounts,
     /// Keep `mark` as the point that the owner saw last, and drop the
     /// kept news that the page showed. Only the owner may.
     MarkSeen {
@@ -797,6 +840,30 @@ pub enum Request {
     CancelLessonEvals {
         /// zerg's key of the lesson draft.
         lesson: String,
+    },
+    /// The test cases that littleguy made from past messages of the owner
+    /// (ADR `skill-cases-come-from-real-work`). It changes nothing. Answers
+    /// with [`Response::SessionCases`]. Only the owner may.
+    SessionCases {
+        /// The skill, or every skill and draft.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Give the session case `id` another task and other checks. Its next
+    /// runs take them. Answers with every session case. Only the owner may.
+    EditSessionCase {
+        /// The case.
+        id: littleguy_core::SessionCaseId,
+        /// One message to the agent.
+        task: String,
+        /// The checks of the answer.
+        checks: Vec<littleguy_core::skill_gate::Check>,
+    },
+    /// Drop the session case `id`. Its message never gives that skill
+    /// another case. Answers with every session case. Only the owner may.
+    DropSessionCase {
+        /// The case.
+        id: littleguy_core::SessionCaseId,
     },
     /// The patches of the assistant (ADR 0042). Only the owner may.
     Patches,
@@ -1246,9 +1313,47 @@ pub struct EvalRunEntry {
     /// it apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeps_apart_as: Option<String>,
-    /// The trials of each case, in the order of `evals`.
+    /// The cases from past messages of the owner that it ran after `evals`
+    /// (ADR `skill-cases-come-from-real-work`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_evals: Vec<littleguy_core::skill_gate::EvalCase>,
+    /// For a gain, which cases show it: `real` when the cases from past
+    /// messages do too, and `author` when only the author of the skill
+    /// tested it. An older run and an older daemon send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+    /// The trials of each case, in the order of `evals` and then of
+    /// `session_evals`.
     #[serde(default)]
     pub cases: Vec<CaseTrials>,
+}
+
+/// One test case from a past message of the owner (ADR
+/// `skill-cases-come-from-real-work`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCaseEntry {
+    /// Its number.
+    pub id: littleguy_core::SessionCaseId,
+    /// The skill that it tests.
+    pub skill: String,
+    /// The draft, for a case of a skill that waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<i64>,
+    /// `correction` when the owner corrected the reply, and `accepted` when
+    /// they went on.
+    pub kind: String,
+    /// `train` or `held_out`. An edit of the skill never sees a held-out
+    /// case.
+    pub side: String,
+    /// One message to the agent.
+    pub task: String,
+    /// The checks of the answer.
+    pub checks: Vec<littleguy_core::skill_gate::Check>,
+    /// The words that corrected the reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// When it joined, in epoch milliseconds.
+    pub created_ms: i64,
 }
 
 /// How the gate stands (ADR `a-skill-proves-its-gain`).
@@ -2314,11 +2419,88 @@ impl ConnectNeed {
     }
 }
 
+/// Where a side thread stands (ADR `a-littleguy-has-side-threads`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubthreadPhase {
+    /// Nothing runs. The thread takes a message.
+    Idle,
+    /// A turn runs.
+    Working,
+    /// A call waits for the owner.
+    Waiting,
+    /// The owner put the thread away.
+    Archived,
+}
+
+impl SubthreadPhase {
+    /// The words of this phase in a list.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Waiting => "waiting for you",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+/// Who opened a side thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubthreadOpener {
+    /// The owner.
+    Owner,
+    /// The main chat of the assistant.
+    Assistant,
+}
+
+/// One side thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubthreadEntry {
+    /// Its number.
+    pub id: SubthreadId,
+    /// Its name, once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Where it stands.
+    pub phase: SubthreadPhase,
+    /// Who opened it.
+    pub opener: SubthreadOpener,
+    /// When it was opened, in epoch milliseconds.
+    pub created_ms: i64,
+    /// When it last changed, in epoch milliseconds.
+    pub active_ms: i64,
+}
+
+impl SubthreadEntry {
+    /// The name that a list shows.
+    #[must_use]
+    pub fn name(&self) -> String {
+        self.title
+            .clone()
+            .unwrap_or_else(|| format!("Thread {}", self.id))
+    }
+}
+
+/// The side thread that asks for an approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskingSubthread {
+    /// Its number.
+    pub id: SubthreadId,
+    /// The name that a list shows.
+    pub name: String,
+}
+
 /// One call that waits for an approval or for a connect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalEntry {
     /// The request number.
     pub id: i64,
+    /// The side thread that asks. The main chat has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subthread: Option<AskingSubthread>,
     /// The tool.
     pub tool: String,
     /// What the call does, as the approver sees it.
@@ -2696,6 +2878,16 @@ pub enum Response {
         /// The sender that may talk to the assistant now.
         sender: String,
     },
+    /// The side threads, the newest change first.
+    Subthreads {
+        /// One entry a thread.
+        entries: Vec<SubthreadEntry>,
+    },
+    /// One side thread, after it opened or changed.
+    Subthread {
+        /// The thread.
+        entry: SubthreadEntry,
+    },
     /// The allowed senders.
     Pairs {
         /// Each allowed sender, by channel.
@@ -3011,6 +3203,20 @@ pub enum Response {
         /// How many.
         count: u64,
     },
+    /// What waits on each tab of the workspace page. Each count is the
+    /// count of the listing of its tab, with no regard to the council.
+    TabCounts {
+        /// The proposed goals.
+        goals: u32,
+        /// The skill drafts whose evals do not run.
+        skills: u32,
+        /// The patches that wait, or `None` when patches are off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patches: Option<u32>,
+        /// The script drafts, or `None` when scripts are off.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scripts: Option<u32>,
+    },
     /// The seen mark is kept.
     Seen,
     /// The chat thread.
@@ -3241,6 +3447,11 @@ pub enum Response {
     LessonEvals {
         /// The runs, superseded ones too.
         runs: Vec<EvalRunEntry>,
+    },
+    /// The test cases from past messages of the owner, by skill.
+    SessionCases {
+        /// The cases, newest first for each skill.
+        cases: Vec<SessionCaseEntry>,
     },
     /// The metaskill of the agent.
     Metaskill {
@@ -3784,6 +3995,8 @@ mod tests {
                 evals: Vec::new(),
                 draft_status: None,
                 keeps_apart_as: None,
+                session_evals: Vec::new(),
+                evidence: None,
                 cases: Vec::new(),
             }],
         };
@@ -3791,6 +4004,68 @@ mod tests {
         assert_eq!(wire["kind"], "lesson_evals");
         assert_eq!(wire["runs"][0]["subject"], "lesson");
         assert_eq!(wire["runs"][0]["name"], "lesson:l");
+        assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
+    }
+
+    /// ADR `skill-cases-come-from-real-work`: zerg mirrors these shapes.
+    #[test]
+    fn the_session_case_requests_and_answer_have_their_shape() {
+        use littleguy_core::skill_gate::Check;
+        let checks = vec![Check::Contains(String::from("what changed"))];
+        for (request, shape) in [
+            (
+                Request::SessionCases { name: None },
+                serde_json::json!({"kind": "session_cases"}),
+            ),
+            (
+                Request::SessionCases {
+                    name: Some(String::from("note")),
+                },
+                serde_json::json!({"kind": "session_cases", "name": "note"}),
+            ),
+            (
+                Request::EditSessionCase {
+                    id: littleguy_core::SessionCaseId::new(3),
+                    task: String::from("t"),
+                    checks: checks.clone(),
+                },
+                serde_json::json!({
+                    "kind": "edit_session_case", "id": 3, "task": "t",
+                    "checks": [{"contains": "what changed"}],
+                }),
+            ),
+            (
+                Request::DropSessionCase {
+                    id: littleguy_core::SessionCaseId::new(3),
+                },
+                serde_json::json!({"kind": "drop_session_case", "id": 3}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&request).unwrap(), shape);
+            assert_eq!(serde_json::from_value::<Request>(shape).unwrap(), request);
+        }
+        let answer = Response::SessionCases {
+            cases: vec![SessionCaseEntry {
+                id: littleguy_core::SessionCaseId::new(3),
+                skill: String::from("note"),
+                draft: None,
+                kind: String::from("correction"),
+                side: String::from("held_out"),
+                task: String::from("t"),
+                checks,
+                quote: Some(String::from("start with what changed")),
+                created_ms: 1,
+            }],
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"kind": "session_cases", "cases": [{
+                "id": 3, "skill": "note", "kind": "correction", "side": "held_out",
+                "task": "t", "checks": [{"contains": "what changed"}],
+                "quote": "start with what changed", "created_ms": 1,
+            }]})
+        );
         assert_eq!(serde_json::from_value::<Response>(wire).unwrap(), answer);
     }
 
@@ -4105,6 +4380,7 @@ mod tests {
             Request::OverlayRollback,
             Request::History,
             Request::Unread,
+            Request::TabCounts,
             Request::MarkSeen {
                 mark: SeenMark {
                     turns: 4,
@@ -4165,6 +4441,32 @@ mod tests {
         }
         let chat = serde_json::to_value(Request::Pairs).unwrap();
         assert_eq!(chat, serde_json::json!({"kind": "pairs"}));
+    }
+
+    /// An answer names no count of a tab that is off, and an answer without
+    /// one reads as off.
+    #[test]
+    fn the_tab_counts_round_trip() {
+        assert_eq!(
+            serde_json::to_string(&Request::TabCounts).unwrap(),
+            r#"{"kind":"tab_counts"}"#
+        );
+        for (patches, wire) in [
+            (None, r#"{"kind":"tab_counts","goals":1,"skills":2}"#),
+            (
+                Some(0),
+                r#"{"kind":"tab_counts","goals":1,"skills":2,"patches":0}"#,
+            ),
+        ] {
+            let answer = Response::TabCounts {
+                goals: 1,
+                skills: 2,
+                patches,
+                scripts: None,
+            };
+            assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Response>(wire).unwrap(), answer);
+        }
     }
 
     #[test]
@@ -4289,6 +4591,67 @@ mod tests {
                 partial: false,
             }
         );
+    }
+
+    #[test]
+    fn the_requests_of_the_side_threads_round_trip() {
+        for request in [
+            Request::Subthreads,
+            Request::SubthreadOpen {
+                key: String::from("k-1"),
+                title: None,
+            },
+            Request::SubthreadRename {
+                thread: SubthreadId::new(3).unwrap(),
+                title: String::from("Docs"),
+            },
+            Request::SubthreadArchive {
+                thread: SubthreadId::new(3).unwrap(),
+            },
+            Request::SubthreadRestore {
+                thread: SubthreadId::new(3).unwrap(),
+            },
+            Request::InSubthread {
+                thread: SubthreadId::new(3).unwrap(),
+                request: Box::new(Request::ChatStream {
+                    message_id: String::from("cli-1"),
+                    text: String::from("hello"),
+                }),
+            },
+        ] {
+            let line = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&line).unwrap(), request);
+        }
+    }
+
+    /// zerg reads these answers, so their wire form stays.
+    #[test]
+    fn the_answers_of_the_side_threads_round_trip() {
+        let entry = SubthreadEntry {
+            id: SubthreadId::new(3).unwrap(),
+            title: None,
+            phase: SubthreadPhase::Waiting,
+            opener: SubthreadOpener::Owner,
+            created_ms: 10,
+            active_ms: 20,
+        };
+        assert_eq!(entry.name(), "Thread #3");
+        let shape = r#"{"id":3,"phase":"waiting","opener":"owner","created_ms":10,"active_ms":20}"#;
+        for (answer, wire) in [
+            (
+                Response::Subthreads {
+                    entries: vec![entry.clone()],
+                },
+                format!(r#"{{"kind":"subthreads","entries":[{shape}]}}"#),
+            ),
+            (
+                Response::Subthread { entry },
+                format!(r#"{{"kind":"subthread","entry":{shape}}}"#),
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<Response>(&wire).unwrap(), answer);
+        }
     }
 
     #[test]

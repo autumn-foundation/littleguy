@@ -25,12 +25,15 @@ pub mod streams;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use autumn_plugin_markstream::sse::stream::{self, StreamExt as _};
 use autumn_web::app::AppBuilder;
 use autumn_web::config::{AutumnConfig, ConfigError, ConfigLoader};
 use autumn_web::config::{LogConfig, TelemetryConfig};
 use autumn_web::reexports::axum;
 use autumn_web::telemetry::{TelemetryGuard, TelemetryInitError, TelemetryProvider};
+use axum::body::Body;
 use axum::extract::State;
 use axum::middleware::Next;
 use std::net::SocketAddr;
@@ -49,6 +52,7 @@ pub use slack::SlackHook;
 pub use streams::Streams;
 
 use crate::daemon::Handle;
+use crate::start_steps::{Steps, age_text};
 
 /// The session cookie of the pages.
 pub const COOKIE: &str = "lg.sid";
@@ -95,6 +99,8 @@ pub struct Starting {
     memory: Vec<PathBuf>,
     /// Why the start failed, once it has.
     failed: Mutex<Option<String>>,
+    /// The step that runs (ADR `a-stuck-start-says-so`).
+    steps: Arc<Steps>,
 }
 
 /// The seconds that a 503 of a start asks a caller to wait.
@@ -103,11 +109,23 @@ pub const STARTING_RETRY_SECS: u32 = 15;
 impl Starting {
     /// A start that reports the moves of the memory directories `memory`.
     #[must_use]
-    pub const fn new(memory: Vec<PathBuf>) -> Self {
+    pub fn new(memory: Vec<PathBuf>) -> Self {
         Self {
             memory,
-            failed: Mutex::new(None),
+            ..Self::default()
         }
+    }
+
+    /// The steps of this start.
+    #[must_use]
+    pub fn steps(&self) -> Arc<Steps> {
+        Arc::clone(&self.steps)
+    }
+
+    /// True while a move of a memory directory runs.
+    #[must_use]
+    pub fn moving(&self) -> bool {
+        !moves(&self.memory).is_empty()
     }
 
     /// Records why the start failed.
@@ -115,8 +133,8 @@ impl Starting {
         *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.into());
     }
 
-    /// The body of the answer: the failure, or each move of the memory in
-    /// flight, or that lg starts.
+    /// The body of the answer: the failure, or that lg starts, with the
+    /// step that runs and each move of the memory in flight.
     #[must_use]
     pub fn text(&self) -> String {
         if let Some(why) = self
@@ -128,6 +146,9 @@ impl Starting {
             return format!("lg did not start: {why}\n");
         }
         let mut lines = moves(&self.memory);
+        if let Some((step, age)) = self.steps.now() {
+            lines.insert(0, format!("{step} runs for {}", age_text(age)));
+        }
         lines.insert(0, String::from("lg is starting"));
         lines.join("\n") + "\n"
     }
@@ -135,7 +156,7 @@ impl Starting {
 
 /// A line for each move of the memory in flight among `dirs`.
 #[cfg(feature = "aletheia")]
-fn moves(dirs: &[PathBuf]) -> Vec<String> {
+pub fn moves(dirs: &[PathBuf]) -> Vec<String> {
     use littleguy_core::reembed::Phase;
     dirs.iter()
         .filter(|dir| {
@@ -281,10 +302,32 @@ pub fn check_port(plan: &Plan) -> anyhow::Result<()> {
         })
 }
 
+/// The most connections that the app holds, and the most requests that it
+/// runs at one time.
+///
+/// Each connection takes a file of the process, and Linux gives a process
+/// 1024 by default. So this leaves files for the database, the owner socket
+/// and the calls to the model.
+pub const CONNECTIONS: usize = 256;
+
+/// The longest wait for the head of a request, in milliseconds.
+const HEAD_WAIT_MS: u64 = 10_000;
+
+/// The longest life of a connection with no request, in milliseconds.
+const IDLE_WAIT_MS: u64 = 75_000;
+
+/// The longest wait for the whole body of a request.
+const BODY_WAIT: Duration = Duration::from_secs(30);
+
 /// The autumn-web settings of the app at `plan`.
 ///
-/// Every mutating request needs the CSRF token, except a hook. A hook
-/// comes from a machine, with a bearer token instead. The session cookie
+/// The limits of autumn-web are off by default. A stranger reaches a public
+/// bind with no token, so an unfinished request must not hold a connection
+/// for good (ADR 0015). No limit bounds the time of a hook that works, as a
+/// tick can run a model for minutes.
+///
+/// Every mutating request of a page needs the CSRF token. A hook comes from
+/// a machine, with a bearer token instead. The session cookie
 /// is HTTP-only and same-site strict. It is not `Secure`, because the
 /// pages serve plain HTTP on a loopback address only.
 ///
@@ -303,9 +346,18 @@ pub fn settings(plan: &Plan) -> AutumnConfig {
     config.server.host = plan.bind.ip().to_string();
     config.server.port = plan.bind.port();
     config.server.prestop_grace_secs = 0;
+    config.server.http.header_read_timeout_ms = Some(HEAD_WAIT_MS);
+    config.server.http.keep_alive_timeout_ms = Some(IDLE_WAIT_MS);
+    config.server.http.max_connections = Some(CONNECTIONS);
+    config.server.max_concurrent_requests = Some(CONNECTIONS);
     config.aeo.enabled = false;
-    config.security.csrf.enabled = true;
-    config.security.csrf.exempt_paths = vec![String::from("/hooks")];
+    // Each of these guards reads a form to find its token, before a hook
+    // checks its own. A host with only hooks has no form of its own.
+    let hooks = vec![String::from("/hooks")];
+    config.security.csrf.enabled = plan.pages;
+    config.security.csrf.exempt_paths.clone_from(&hooks);
+    config.security.submit_token.enabled = plan.pages;
+    config.security.submit_token.exempt_paths = hooks;
     if plan.hooks && !plan.pages {
         config.security.trusted_hosts.hosts = vec![String::from("*")];
     }
@@ -386,8 +438,25 @@ fn percent_decoded(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `body`, which fails when it does not end within `wait`. The wait is for
+/// the whole body, so a caller who sends a byte at a time gains no time.
+fn timed(body: Body, wait: Duration) -> Body {
+    let end = tokio::time::Instant::now() + wait;
+    let pieces = stream::unfold(Some(body.into_data_stream()), move |state| async move {
+        let mut data = state?;
+        match tokio::time::timeout_at(end, data.next()).await {
+            Ok(None) => None,
+            Ok(Some(Ok(piece))) => Some((Ok(piece), Some(data))),
+            Ok(Some(Err(error))) => Some((Err(axum::BoxError::from(error)), None)),
+            Err(_) => Some((Err("the body takes too long".into()), None)),
+        }
+    });
+    Body::from_stream(pieces)
+}
+
 /// Answers 404 for each path that `edge` does not admit, before any route
-/// of lg or of autumn-web sees the request.
+/// of lg or of autumn-web sees the request. A route gets [`BODY_WAIT`] to
+/// read the body.
 async fn guard_edge(
     State(edge): State<Edge>,
     request: axum::extract::Request,
@@ -395,7 +464,7 @@ async fn guard_edge(
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     if edge.admits(request.uri().path()) {
-        next.run(request).await
+        next.run(request.map(|body| timed(body, BODY_WAIT))).await
     } else {
         axum::http::StatusCode::NOT_FOUND.into_response()
     }
@@ -559,6 +628,22 @@ impl Ready {
     /// The routes serve `web` from now on.
     pub fn serve(&self, web: Web) {
         self.0.insert_extension(web);
+    }
+
+    /// The steps of the start.
+    #[must_use]
+    pub fn steps(&self) -> Arc<Steps> {
+        self.0
+            .extension::<Starting>()
+            .map_or_else(Arc::default, |starting| starting.steps())
+    }
+
+    /// True while a move of the memory runs in the start.
+    #[must_use]
+    pub fn moving(&self) -> bool {
+        self.0
+            .extension::<Starting>()
+            .is_some_and(|starting| starting.moving())
     }
 
     /// The routes answer that the start failed, and why.

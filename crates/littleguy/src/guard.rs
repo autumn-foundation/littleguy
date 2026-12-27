@@ -50,6 +50,9 @@ pub const UNTRUSTED_CODE_REASON: &str =
 #[derive(Debug, Default)]
 pub struct Untrusted {
     seen: AtomicBool,
+    /// Whether the conversation started from outside text, as a side thread
+    /// of a marked chat does. No reset clears it.
+    kept: AtomicBool,
     /// The mark of a message from a colleague, which is untrusted input
     /// from an agent (ADR `a-colleague-is-not-the-owner`).
     colleague: Arc<Colleague>,
@@ -120,7 +123,25 @@ impl Untrusted {
     /// Whether the conversation holds untrusted input.
     #[must_use]
     pub fn seen(&self) -> bool {
-        self.seen.load(Ordering::SeqCst)
+        self.seen.load(Ordering::SeqCst) || self.kept.load(Ordering::SeqCst)
+    }
+
+    /// Marks the conversation for its whole life with `marks`, the marks of
+    /// the chat that opened it (ADR `a-littleguy-has-side-threads`).
+    #[cfg(feature = "subthreads")]
+    pub fn keep(&self, marks: littleguy_core::subthread::Marks) {
+        self.kept.store(marks.outside, Ordering::SeqCst);
+        self.colleague.kept.store(marks.colleague, Ordering::SeqCst);
+    }
+
+    /// The marks of the conversation now.
+    #[cfg(feature = "subthreads")]
+    #[must_use]
+    pub fn marks(&self) -> littleguy_core::subthread::Marks {
+        littleguy_core::subthread::Marks {
+            outside: self.seen(),
+            colleague: self.colleague.seen(),
+        }
     }
 
     /// Marks that the conversation holds untrusted input.
@@ -202,6 +223,9 @@ impl Untrusted {
 #[derive(Debug, Default)]
 pub struct Colleague {
     seen: AtomicBool,
+    /// Whether the conversation started from such a message. No reset
+    /// clears it.
+    kept: AtomicBool,
     /// Whether a reset set the mark since the start. A restart builds the
     /// mark clear, so the daemon resets it from the transcript before it
     /// drives any run.
@@ -218,7 +242,7 @@ impl Colleague {
     /// Whether the conversation holds a message from a colleague.
     #[must_use]
     pub fn seen(&self) -> bool {
-        self.seen.load(Ordering::SeqCst)
+        self.seen.load(Ordering::SeqCst) || self.kept.load(Ordering::SeqCst)
     }
 
     /// Marks that the conversation holds a message from a colleague.
@@ -548,6 +572,40 @@ fn starts(held: &str, run_id: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
+/// The turn that runs now, as the main chat asked for it. The engine runs
+/// each message attended. But a turn that a heartbeat of the main chat asked
+/// for has no person there, so the rules of a heartbeat hold for it (ADR
+/// `a-littleguy-has-side-threads`). The main chat never sets it.
+#[derive(Debug, Default)]
+pub struct Turn {
+    unattended: AtomicBool,
+    stopped: AtomicBool,
+}
+
+impl Turn {
+    /// Says whether a person watches the turns from now on.
+    #[cfg(feature = "subthreads")]
+    pub fn watch(&self, attended: bool) {
+        self.unattended.store(!attended, Ordering::SeqCst);
+    }
+
+    /// Whether no person watches the turn.
+    #[must_use]
+    pub fn unattended(&self) -> bool {
+        self.unattended.load(Ordering::SeqCst)
+    }
+
+    /// Stops the turn: no tool runs while `on` is set.
+    #[cfg(feature = "subthreads")]
+    pub fn stop(&self, on: bool) {
+        self.stopped.store(on, Ordering::SeqCst);
+    }
+}
+
+/// Why no tool runs in a turn that the main chat stopped.
+const TURN_STOPPED: &str = "Your main chat stopped this turn. Call no more tools. Say in one \
+     line where you stopped.";
+
 /// A policy that lets a held run call only the tools that read. It refuses
 /// each other call, also each `internal` call, such as a memory note.
 /// `inner` decides the rest.
@@ -568,6 +626,12 @@ pub struct ReadOnlyRuns {
     /// Where the policy gives each run its goal, for the provider calls
     /// (ADR `a-provider-call-says-why`).
     goals: Arc<crate::purpose::Goals>,
+    /// The turn of a side thread.
+    turn: Arc<Turn>,
+    /// Whether the policy inside has a rule for each unattended call. Without
+    /// one, an unattended turn may only read and keep notes, as a heartbeat
+    /// does.
+    acts: bool,
 }
 
 impl ReadOnlyRuns {
@@ -582,7 +646,18 @@ impl ReadOnlyRuns {
             marking: None,
             watched: Arc::default(),
             goals: Arc::default(),
+            turn: Arc::default(),
+            acts: false,
         }
+    }
+
+    /// Follows `turn`. `acts` says that `inner` decides each unattended
+    /// call.
+    #[must_use]
+    pub fn in_turn(mut self, turn: Arc<Turn>, acts: bool) -> Self {
+        self.turn = turn;
+        self.acts = acts;
+        self
     }
 
     /// Notes in `watched` whether a person watches the run of each call, and
@@ -618,11 +693,12 @@ impl ReadOnlyRuns {
     }
 
     /// Refuses each call that does more than read while `colleague` holds.
+    /// `None` refuses no call.
     /// The daemon sets it when `inner` is no approval gate, so no person
     /// can approve such a call (ADR `a-colleague-is-not-the-owner`).
     #[must_use]
-    pub fn refusing_after(mut self, colleague: Arc<Colleague>) -> Self {
-        self.colleague = Some(colleague);
+    pub fn refusing_after(mut self, colleague: Option<Arc<Colleague>>) -> Self {
+        self.colleague = colleague;
         self
     }
 }
@@ -638,6 +714,31 @@ impl ToolPolicy for ReadOnlyRuns {
             if let Some(mark) = &self.marking {
                 mark.see_call(call.name.as_str(), tool);
             }
+            if self.turn.stopped.load(Ordering::SeqCst) {
+                return ToolDecision::Deny {
+                    reason: String::from(TURN_STOPPED),
+                };
+            }
+            let as_tick;
+            let info = if self.turn.unattended() && !info.unattended {
+                as_tick = RunInfo {
+                    unattended: true,
+                    ..info.clone()
+                };
+                if !self.acts {
+                    let quiet = ToolRules::only_effects(&BTreeSet::from([
+                        ToolEffect::ReadOnly,
+                        ToolEffect::Internal,
+                    ]));
+                    let decision = quiet.decide(call, tool, &as_tick).await;
+                    if matches!(decision, ToolDecision::Deny { .. }) {
+                        return decision;
+                    }
+                }
+                &as_tick
+            } else {
+                info
+            };
             // The learn mode takes the first run that asks, so ask once.
             let run = info.run_id.as_str();
             let held = self.runs.holds(run);
@@ -1391,7 +1492,7 @@ mod tests {
             Arc::new(autumn_harvest_agent::AllowAll),
             Arc::new(Unattended::default()),
         )
-        .refusing_after(Arc::clone(&colleague));
+        .refusing_after(Some(Arc::clone(&colleague)));
         let read = tool("read", ToolEffect::ReadOnly, &[]);
         let write = tool("write", ToolEffect::Write, &[]);
         let decide = |tool: &Arc<dyn Tool>| {
@@ -1413,6 +1514,70 @@ mod tests {
                 reason: String::from(COLLEAGUE_REFUSED),
             }
         );
+    }
+
+    /// A turn that a heartbeat asked for writes nothing, with no grant for
+    /// it. A turn that the main chat stopped calls nothing.
+    #[cfg(feature = "subthreads")]
+    #[tokio::test]
+    async fn a_turn_has_the_rules_of_the_run_that_asked() {
+        let turn = Arc::new(Turn::default());
+        let policy = |acts| {
+            ReadOnlyRuns::new(
+                Arc::new(autumn_harvest_agent::AllowAll),
+                Arc::new(Unattended::default()),
+            )
+            .in_turn(Arc::clone(&turn), acts)
+        };
+        let effects = [
+            ToolEffect::ReadOnly,
+            ToolEffect::Internal,
+            ToolEffect::Write,
+            ToolEffect::External,
+        ];
+        let allowed = async |acts| {
+            let policy = policy(acts);
+            let mut runs = Vec::new();
+            for effect in effects {
+                let tool = tool("t", effect, &[]);
+                let decision = policy
+                    .decide(&call_of("t"), Some(tool.as_ref()), &info("life:s1"))
+                    .await;
+                runs.push(decision == ToolDecision::Allow);
+            }
+            runs
+        };
+        assert_eq!(allowed(false).await, [true; 4], "a person watches");
+        turn.watch(false);
+        assert_eq!(allowed(false).await, [true, true, false, false]);
+        assert_eq!(allowed(true).await, [true; 4], "the tick rules decide");
+        turn.watch(true);
+        assert_eq!(allowed(false).await, [true; 4]);
+        turn.stop(true);
+        assert_eq!(allowed(true).await, [false; 4]);
+        turn.stop(false);
+        assert_eq!(allowed(true).await, [true; 4]);
+    }
+
+    /// The mark of the chat that opened a thread stays in the thread, also
+    /// when its own transcript has none.
+    #[cfg(feature = "subthreads")]
+    #[test]
+    fn a_kept_mark_outlives_each_reset() {
+        use littleguy_core::subthread::Marks;
+        let mark = Untrusted::default();
+        let both = Marks {
+            outside: true,
+            colleague: true,
+        };
+        mark.keep(both);
+        mark.reset(&[]);
+        mark.colleague().reset(&[]);
+        assert_eq!(mark.marks(), both);
+        mark.keep(Marks::default());
+        assert_eq!(mark.marks(), Marks::default());
+        mark.see();
+        assert!(mark.marks().outside && !mark.marks().colleague);
     }
 
     #[cfg(feature = "api")]

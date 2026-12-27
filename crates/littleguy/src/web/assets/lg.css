@@ -154,10 +154,151 @@ button:disabled {
   margin: 0;
 }
 
+/* The chat, with the list of the side threads beside it. */
+
+.room {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+.threads {
+  flex: 0 0 13rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1.25rem 0.75rem;
+  border-right: 1px solid var(--line);
+  overflow-y: auto;
+}
+
+#threads,
+#threads details {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+#threads a,
+#threads summary {
+  padding: 0.4rem 0.6rem;
+  border-radius: 8px;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 0.92rem;
+}
+
+#threads a:hover,
+#threads a[aria-current="page"] {
+  background: var(--surface);
+  color: var(--text);
+}
+
+#threads .name {
+  overflow-wrap: anywhere;
+}
+
+#threads summary {
+  cursor: pointer;
+}
+
+.state {
+  color: var(--muted);
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.state.waiting {
+  color: var(--accent);
+}
+
+.threads form {
+  margin: 0;
+}
+
+.thread-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 0.75rem;
+  align-items: center;
+  width: 100%;
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 0.75rem 1rem 0;
+  box-sizing: border-box;
+}
+
+.thread-head h2 {
+  flex: 1 1 8rem;
+  margin: 0;
+  font-size: 1.05rem;
+  overflow-wrap: anywhere;
+}
+
+.thread-head form {
+  display: flex;
+  gap: 0.4rem;
+  margin: 0;
+}
+
+.thread-head summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+/* On a phone the list is one row above the chat, which scrolls sideways. */
+@media (max-width: 48rem) {
+  .room {
+    flex-direction: column;
+  }
+
+  .threads {
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    padding: 0.4rem 1rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow: visible;
+  }
+
+  #threads,
+  #threads details {
+    flex-direction: row;
+    align-items: center;
+  }
+
+  #threads {
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+  }
+
+  #threads a,
+  #threads summary {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  #threads .name {
+    display: inline-block;
+    max-width: 11rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+
+  .threads button {
+    white-space: nowrap;
+  }
+}
+
 /* The chat: a thread that scrolls, and the box under it. */
 
 .chat {
   flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;

@@ -42,6 +42,7 @@ use autumn_harvest_agent::BoxFuture;
 use littleguy_core::config::SkillEvalsConfig;
 use littleguy_core::mcp_meta::McpMeta;
 use littleguy_core::metaskill_gate;
+use littleguy_core::real_gate;
 use littleguy_core::skill_gate::{self, CaseScores, EvalCase};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::metaskill_edits::{self, METASKILL, edit_of_run};
@@ -90,6 +91,21 @@ pub struct Settings {
     /// The vet of each draft before its evals (ADR
     /// `a-skill-is-vetted-for-its-use`).
     pub vet: VetSettings,
+    /// The past work that gives the cases from real messages (ADR
+    /// `skill-cases-come-from-real-work`).
+    #[cfg(feature = "session-cases")]
+    pub work: crate::session_cases::Source,
+}
+
+#[cfg(feature = "session-cases")]
+impl Settings {
+    /// The past work to look for cases in, or `None` when a run would add
+    /// no case from it.
+    fn past_work(&self) -> Option<&dyn crate::session_cases::Work> {
+        self.work
+            .get()
+            .filter(|_| self.evals.on && self.evals.session_cases > 0)
+    }
 }
 
 /// The state of a run that the vet flagged. The draft waits for the owner,
@@ -414,6 +430,8 @@ impl Link {
             model: String::new(),
             config: String::new(),
             vet: VetSettings::default(),
+            #[cfg(feature = "session-cases")]
+            work: crate::session_cases::Source::default(),
         });
         Self {
             launch,
@@ -428,6 +446,17 @@ impl Link {
             #[cfg(feature = "prompt-optimizer")]
             prompts_started: false,
         }
+    }
+
+    /// Sends the past work of the assistant. Each later
+    /// [`Self::update`] keeps it.
+    #[cfg(feature = "session-cases")]
+    pub fn set_work(&self, work: crate::session_cases::Source) {
+        self.tx.send_if_modified(|current| {
+            let changed = current.work != work;
+            current.work = work;
+            changed
+        });
     }
 
     /// The link with the copy of the config that its trials read.
@@ -466,6 +495,8 @@ impl Link {
                 on: config.skills.vet.on,
                 model: vet,
             },
+            #[cfg(feature = "session-cases")]
+            work: self.tx.borrow().work.clone(),
         };
         #[cfg(feature = "prompt-optimizer")]
         {
@@ -615,7 +646,7 @@ pub async fn pass(
     let Some(run) = next_run(stores, settings, now).await? else {
         return Ok(Pass::Idle);
     };
-    if let Some(stop) = vet_draft(stores, &run, settings, now).await? {
+    if let Some(stop) = ready_draft(stores, &run, settings, now).await? {
         return Ok(stop);
     }
     if !settings.evals.on {
@@ -636,10 +667,13 @@ pub async fn pass(
         stores.finish_eval_run(run.id, ending, now())?;
         Ok(Pass::Ended)
     };
-    let cases: Vec<EvalCase> = serde_json::from_str(&run.evals).unwrap_or_default();
+    let mut cases: Vec<EvalCase> = serde_json::from_str(&run.evals).unwrap_or_default();
     if cases.is_empty() {
         return unmeasured("it has no eval cases");
     }
+    // The cases of the author come first, so the number of each stays.
+    let written = cases.len();
+    cases.extend(session_evals(stores, &run, config)?);
     let Some(dir) = settings.skills_dir.as_deref() else {
         return unmeasured("the agent has no skills folder");
     };
@@ -699,18 +733,21 @@ pub async fn pass(
     if let Some(note) = silent_side(&done) {
         return unmeasured(note);
     }
-    let (judged, verdict, note) = verdict_of(stores, &run, &done, &cases, config)?;
+    let ended = verdict_of(stores, &run, &done, &cases, written, config)?;
+    if let Some(evidence) = ended.evidence {
+        stores.set_eval_run_evidence(run.id, evidence.label())?;
+    }
     // A run restarts on a model change, so its trials ran on this model.
     // The `with` arm holds the text that they measured.
     stores.set_eval_run_model(run.id, &settings.model, &arms.measured(&run.name))?;
     let ending = Ending {
-        state: verdict.label(),
-        with_mean: judged.with_mean,
-        without_mean: judged.without_mean,
-        note: note.as_deref(),
+        state: ended.verdict.label(),
+        with_mean: ended.with_mean,
+        without_mean: ended.without_mean,
+        note: ended.note.as_deref(),
     };
     if stores.finish_eval_run(run.id, ending, now())? {
-        tracing::info!(run = run.id, skill = %run.name, verdict = judged.verdict.label(), "an eval run ended");
+        tracing::info!(run = run.id, skill = %run.name, verdict = ended.verdict.label(), "an eval run ended");
     }
     Ok(Pass::Ended)
 }
@@ -719,35 +756,52 @@ pub async fn pass(
 pub const NO_CASE_TELLS: &str = "no case shows a difference: each case scored the same in every \
      trial, with it and without it";
 
+/// The note of a run that gained over every case, and lost on the cases
+/// from real messages.
+pub const LOST_REAL_WORK: &str = "on the cases from your past messages, the agent does worse with \
+     it than without it";
+
 /// The note of a run whose do-no-harm cases could not show harm.
 pub const NO_CASE_SHOWS_HARM: &str = "no do-no-harm case could show harm: with the skill and \
      without it, the agent does not do what the request asks. Give a request that the agent \
      meets without the skill";
 
-/// The judgement of the trials `done` of `run` over its `cases`, the
-/// verdict, and its note: why a merge fell below one of its sources, or
-/// why complete trials measured nothing. A merge that fell is no gain,
+/// How the trials of a run ended.
+struct Ended {
+    verdict: skill_gate::Verdict,
+    with_mean: Option<u32>,
+    without_mean: Option<u32>,
+    /// Which cases show a gain.
+    evidence: Option<real_gate::Evidence>,
+    /// Why there is no gain, or why complete trials measured nothing.
+    note: Option<String>,
+}
+
+/// How the trials `done` of `run` ended over its `cases`. The author of
+/// the skill wrote the first `written` of them, and the others come from
+/// real messages. A merge that fell below one of its sources is no gain,
 /// whatever its means say.
 fn verdict_of(
     stores: &SqliteStores,
     run: &EvalRun,
     done: &[Trial],
     cases: &[EvalCase],
+    written: usize,
     config: SkillEvalsConfig,
-) -> Result<(skill_gate::Judgement, skill_gate::Verdict, Option<String>)> {
+) -> Result<Ended> {
     let by_case = scores(done, cases.len());
     // An edit of the metaskill gains by the ratio of fixed to broken cases
     // (ADR `a-metaskill-writes-the-skill`). So does the metaskill over the
     // shelf in a comparison of the modes.
     if run.subject == METASKILL || run.subject == MODES {
         let judged = metaskill_gate::judge(&by_case, config.trials, config.margin());
-        let means = skill_gate::Judgement {
+        return Ok(Ended {
             verdict: judged.verdict,
             with_mean: judged.with_mean,
             without_mean: judged.without_mean,
-            telling: true,
-        };
-        return Ok((means, judged.verdict, Some(judged.note())));
+            evidence: None,
+            note: Some(judged.note()),
+        });
     }
     let harms: Vec<bool> = cases.iter().map(|case| case.differs.is_some()).collect();
     let merge = merge_of_run(stores, run)?;
@@ -757,22 +811,146 @@ fn verdict_of(
         .unwrap_or_default();
     let judged =
         skill_gate::judge_with_floors(&by_case, &floors, &harms, config.trials, config.margin());
+    let ended = |verdict, evidence, note| Ended {
+        verdict,
+        with_mean: judged.with_mean,
+        without_mean: judged.without_mean,
+        evidence,
+        note,
+    };
     let fell =
         merge.and_then(|merge| crate::skill_merge::regression(&by_case, &merge, config.margin()));
-    Ok(match judged.verdict {
-        _ if fell.is_some() => (judged, skill_gate::Verdict::NoGain, fell),
+    if fell.is_some() {
+        return Ok(ended(skill_gate::Verdict::NoGain, None, fell));
+    }
+    let real = by_case.get(written..).unwrap_or_default();
+    let both = real_gate::judge(judged.verdict, real);
+    let note = match (judged.verdict, both.verdict()) {
         // Every trial ran, so no case told the arms apart, or no harm could
         // show.
-        skill_gate::Verdict::Unmeasured => {
-            let note = if judged.telling {
-                NO_CASE_SHOWS_HARM
-            } else {
-                NO_CASE_TELLS
-            };
-            (judged, judged.verdict, Some(String::from(note)))
+        (skill_gate::Verdict::Unmeasured, _) if judged.telling => Some(NO_CASE_SHOWS_HARM.into()),
+        (skill_gate::Verdict::Unmeasured, _) => Some(NO_CASE_TELLS.into()),
+        (skill_gate::Verdict::Gain, skill_gate::Verdict::NoGain) => Some(LOST_REAL_WORK.into()),
+        _ => None,
+    };
+    Ok(ended(both.verdict(), both.evidence(), note))
+}
+
+/// The cases from real messages that `run` scores after its own, at most
+/// `[skills.evals] session_cases`. The run keeps its first choice, so a run
+/// that resumes scores the same cases.
+fn session_evals(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    config: SkillEvalsConfig,
+) -> Result<Vec<EvalCase>> {
+    if let Some(chosen) = &run.session_evals {
+        return Ok(serde_json::from_str(chosen).unwrap_or_default());
+    }
+    #[cfg(feature = "session-cases")]
+    let chosen = {
+        let most = usize::try_from(config.session_cases).unwrap_or(usize::MAX);
+        crate::session_cases::chosen(session_cases_of(stores, run)?, most)
+    };
+    #[cfg(not(feature = "session-cases"))]
+    let chosen: Vec<EvalCase> = {
+        let _ = config;
+        Vec::new()
+    };
+    stores.set_eval_run_session_evals(run.id, &serde_json::to_string(&chosen)?)?;
+    Ok(chosen)
+}
+
+/// The session cases of what `run` measures: those of its draft, of the
+/// kept skill that it revises, and of the kept skills that it merges.
+#[cfg(feature = "session-cases")]
+fn session_cases_of(
+    stores: &SqliteStores,
+    run: &EvalRun,
+) -> Result<Vec<littleguy_stores::session_cases::SessionCase>> {
+    use littleguy_stores::session_cases::CaseOf;
+    let Some(name) = target_of(run) else {
+        return Ok(Vec::new());
+    };
+    let merge = merge_of_run(stores, run)?;
+    let mut owners = vec![CaseOf::Skill(name)];
+    owners.extend(run.draft.map(CaseOf::Draft));
+    for source in merge.iter().flat_map(crate::skill_merge::MergeOf::local) {
+        if source != name {
+            owners.push(CaseOf::Skill(source));
         }
-        verdict => (judged, verdict, fell),
-    })
+    }
+    let mut cases: Vec<littleguy_stores::session_cases::SessionCase> = Vec::new();
+    for owner in owners {
+        for found in stores.session_cases(owner)? {
+            if !cases
+                .iter()
+                .any(|kept| kept.case.message == found.case.message)
+            {
+                cases.push(found);
+            }
+        }
+    }
+    Ok(cases)
+}
+
+/// Looks for cases of the draft of `run` in past messages, once per draft.
+/// A look that fails only logs, and counts as done: a draft that waits for
+/// the daily cap passes here at each poll.
+#[cfg(feature = "session-cases")]
+async fn look_for_draft(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    settings: &Settings,
+    now: fn() -> i64,
+) -> Result<()> {
+    use littleguy_stores::session_cases::CaseOf;
+    let Some(work) = settings.past_work() else {
+        return Ok(());
+    };
+    let Some(draft) = run.draft else {
+        return Ok(());
+    };
+    let of = CaseOf::Draft(draft);
+    if stores.session_look(of)?.is_some() {
+        return Ok(());
+    }
+    let Some((found, _)) = stores.skill_draft_any(draft)? else {
+        return Ok(());
+    };
+    let record = serde_json::from_str(&found.record).ok();
+    let subject = crate::session_cases::Subject {
+        of,
+        name: &found.name,
+        description: &found.description,
+        record: record.as_ref(),
+    };
+    if let Err(error) = crate::session_cases::look(stores, work, &subject, &[], now()).await {
+        tracing::warn!(draft, error = %format!("{error:#}"), "a look for real cases failed");
+        stores.note_session_look(of, now())?;
+    }
+    Ok(())
+}
+
+/// What the draft of `run` needs before its trials: a vet, and a look for
+/// cases in past messages. Returns the end of the pass, or `None` when the
+/// trials go on.
+///
+/// # Errors
+///
+/// Returns an error when the store fails.
+async fn ready_draft(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    settings: &Settings,
+    now: fn() -> i64,
+) -> Result<Option<Pass>> {
+    let stop = vet_draft(stores, run, settings, now).await?;
+    #[cfg(feature = "session-cases")]
+    if stop.is_none() {
+        look_for_draft(stores, run, settings, now).await?;
+    }
+    Ok(stop)
 }
 
 /// Vets the draft of `run` before its trials (ADR
@@ -831,6 +1009,10 @@ async fn next_run(
 ) -> Result<Option<EvalRun>> {
     note_model(stores, &settings.model, now())?;
     vet_waiting(stores, settings, now).await?;
+    #[cfg(feature = "session-cases")]
+    if let (Some(work), Some(dir)) = (settings.past_work(), settings.skills_dir.as_deref()) {
+        crate::session_cases::look_at_kept(stores, work, dir, now()).await?;
+    }
     Ok(stores.next_eval_run()?)
 }
 

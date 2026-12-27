@@ -1760,7 +1760,7 @@
       "description": "One project as the file holds it.",
       "properties": {
         "base": {
-          "description": "The branch that work starts from and each PR targets. The default\nis `main`.",
+          "description": "The branch that work starts from and each PR targets. With no\n`base`, it is the default branch of the repository, which each\n`project_sync` reads again.",
           "type": [
             "string",
             "null"
@@ -2379,6 +2379,16 @@
           "description": "Whether the daemon runs the evals of each draft. Off, a draft waits\nunmeasured, as before. It is on by default.",
           "type": [
             "boolean",
+            "null"
+          ]
+        },
+        "session_cases": {
+          "description": "The test cases from past messages of the owner that one run adds,\nfrom 0 to 10. A gain must hold on them too. With 0, no past message\nis read. It is 3 by default.",
+          "format": "uint32",
+          "maximum": 10,
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },

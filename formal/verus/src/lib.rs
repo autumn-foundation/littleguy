@@ -43,6 +43,7 @@ pub mod ics;
 pub mod lately;
 pub mod latency;
 pub mod list_marker;
+pub mod lost_workspace;
 pub mod memory_room;
 pub mod news_trim;
 pub mod no_change;
@@ -52,8 +53,10 @@ pub mod op_plan;
 pub mod pairing;
 pub mod patch_path;
 pub mod permissions;
+pub mod plan_undo;
 pub mod projection;
 pub mod quiet;
+pub mod real_gate;
 pub mod recall_window;
 pub mod reembed;
 pub mod ref_clash;
@@ -76,6 +79,7 @@ pub mod skill_gate;
 pub mod slot_watch;
 pub mod sources;
 pub mod sprite_hold;
+pub mod subthread;
 pub mod tag_end;
 pub mod tenant_name;
 pub mod tick_calls;
@@ -86,6 +90,7 @@ pub mod unread;
 pub mod vet_verdict;
 pub mod wake_undo;
 pub mod window_start;
+pub mod workspace_ship;
 
 verus! {
 

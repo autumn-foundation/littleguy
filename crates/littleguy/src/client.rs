@@ -19,6 +19,7 @@ use crate::protocol::{
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
 use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptRunEntry};
+use crate::protocol::{SubthreadEntry, SubthreadOpener};
 
 /// The prefix of each message id of the web and the CLI. The history shows
 /// only the turns whose key starts with it.
@@ -338,6 +339,8 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Dropped => (String::from("the daemon dropped the message"), false),
         Response::Paired { sender } => (format!("paired {sender}"), true),
         Response::Pairs { entries } => (render_pairs(entries), true),
+        Response::Subthreads { entries } => (render_subthreads(entries), true),
+        Response::Subthread { entry } => (subthread_line(entry), true),
         Response::Unpaired { removed: true } => (String::from("unpaired"), true),
         Response::ConnectLink { link } => (
             format!("Open this link in a browser on this machine:\n{link}"),
@@ -503,6 +506,12 @@ pub fn render(response: &Response) -> (String, bool) {
             (render_history(turns), true)
         }
         Response::Unread { count } => (format!("{count} new from littleguy"), true),
+        Response::TabCounts {
+            goals,
+            skills,
+            patches,
+            scripts,
+        } => (render_tab_counts(*goals, *skills, *patches, *scripts), true),
         Response::Seen => (String::from("marked as seen"), true),
         Response::Thread { turns, earlier, .. } => (render_thread(turns, earlier), true),
         Response::Answered => (String::from("the editor answer is in"), true),
@@ -666,6 +675,7 @@ pub fn render(response: &Response) -> (String, bool) {
             (lines.join("\n"), true)
         }
         Response::Metaskill { metaskill } => (render_metaskill(metaskill), true),
+        Response::SessionCases { cases } => (render_session_cases(cases), true),
         Response::KeptVets { vets, unread } => (render_kept_vets(vets, unread), true),
         Response::LessonEvals { runs } => (render_lesson_runs(runs), true),
         Response::SkillConsolidation { consolidation } => {
@@ -977,6 +987,48 @@ fn render_lesson_runs(runs: &[crate::protocol::EvalRunEntry]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Each test case from a past message, under its skill, with its number for
+/// a change or a drop (ADR `skill-cases-come-from-real-work`).
+fn render_session_cases(cases: &[crate::protocol::SessionCaseEntry]) -> String {
+    use littleguy_core::skill_gate::Check;
+    use std::fmt::Write as _;
+    if cases.is_empty() {
+        return String::from("no test case comes from a past message yet");
+    }
+    let mut out = String::new();
+    let mut last: Option<(&str, Option<i64>)> = None;
+    for case in cases {
+        let owner = (case.skill.as_str(), case.draft);
+        if last != Some(owner) {
+            let draft = case
+                .draft
+                .map(|id| format!(" (draft {id})"))
+                .unwrap_or_default();
+            let _ = writeln!(out, "{}{draft}", case.skill);
+            last = Some(owner);
+        }
+        let _ = writeln!(
+            out,
+            "  {} {}, {}: {}",
+            case.id,
+            case.kind,
+            case.side.replace('_', "-"),
+            case.task
+        );
+        if let Some(quote) = &case.quote {
+            let _ = writeln!(out, "    you said: {quote}");
+        }
+        for check in &case.checks {
+            let _ = match check {
+                Check::Contains(text) => writeln!(out, "    contains: {text}"),
+                Check::Absent(text) => writeln!(out, "    absent: {text}"),
+            };
+        }
+    }
+    out.truncate(out.trim_end().len());
+    out
 }
 
 /// The dry-run vet of each kept item, with each operation and the answer
@@ -1817,6 +1869,19 @@ fn render_thread(turns: &[Turn], earlier: &[crate::protocol::KeptNews]) -> Strin
         .join("\n\n")
 }
 
+/// What waits on each tab of the workspace page, on one line.
+fn render_tab_counts(
+    goals: u32,
+    skills: u32,
+    patches: Option<u32>,
+    scripts: Option<u32>,
+) -> String {
+    let mut parts = vec![format!("{goals} goals"), format!("{skills} skill drafts")];
+    parts.extend(patches.map(|n| format!("{n} patches")));
+    parts.extend(scripts.map(|n| format!("{n} script drafts")));
+    format!("waiting for you: {}", parts.join(", "))
+}
+
 /// One block per turn, oldest first.
 fn render_history(turns: &[Turn]) -> String {
     if turns.is_empty() {
@@ -2055,6 +2120,32 @@ fn connect_steps(approval: i64, need: &ConnectNeed) -> String {
 
 /// Each call that waits, with what it does. A call that waits for a
 /// connect says how to connect.
+/// The side threads as `lg threads` prints them, one a line.
+fn render_subthreads(entries: &[SubthreadEntry]) -> String {
+    if entries.is_empty() {
+        return String::from("no side threads. lg threads new opens one");
+    }
+    entries
+        .iter()
+        .map(subthread_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One side thread as a line: its number, where it stands, and its name.
+fn subthread_line(entry: &SubthreadEntry) -> String {
+    let opener = match entry.opener {
+        SubthreadOpener::Owner => "",
+        SubthreadOpener::Assistant => " (opened by the assistant)",
+    };
+    format!(
+        "{} {}: {}{opener}",
+        entry.id,
+        entry.phase.label(),
+        entry.name()
+    )
+}
+
 fn render_approvals(entries: &[ApprovalEntry]) -> String {
     if entries.is_empty() {
         return String::from("no calls wait for an approval or a connect");
@@ -2062,6 +2153,9 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
     entries
         .iter()
         .map(|e| {
+            let asker = e.subthread.as_ref().map_or_else(String::new, |thread| {
+                format!("\nAsked in side thread {}: {}", thread.id, thread.name)
+            });
             let text = e.connect.as_ref().map_or_else(
                 || format!("#{} {}\n{}", e.id, e.tool, e.text),
                 |need| {
@@ -2074,6 +2168,7 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
                     )
                 },
             );
+            let text = format!("{text}{asker}");
             match crate::approvals::Extras::of(e).text(e.id, usize::MAX) {
                 Some(more) => format!("{text}\n{more}"),
                 None => text,
@@ -2122,6 +2217,27 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 mod tests {
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
+
+    #[test]
+    fn the_tab_counts_leave_out_a_tab_that_is_off() {
+        let counts = |patches, scripts| Response::TabCounts {
+            goals: 2,
+            skills: 0,
+            patches,
+            scripts,
+        };
+        assert_eq!(
+            render(&counts(None, None)),
+            (
+                String::from("waiting for you: 2 goals, 0 skill drafts"),
+                true
+            )
+        );
+        assert_eq!(
+            render(&counts(Some(0), Some(3))).0,
+            "waiting for you: 2 goals, 0 skill drafts, 0 patches, 3 script drafts"
+        );
+    }
 
     /// Issue 545: the owner reads each open ask for a merge across agents.
     #[test]
@@ -2174,6 +2290,44 @@ mod tests {
     }
 
     #[test]
+    fn the_cases_from_past_messages_render_under_their_skill() {
+        use littleguy_core::skill_gate::Check;
+        let case = |id, skill: &str, draft| crate::protocol::SessionCaseEntry {
+            id: littleguy_core::SessionCaseId::new(id),
+            skill: skill.to_owned(),
+            draft,
+            kind: String::from("correction"),
+            side: String::from("held_out"),
+            task: String::from("Write the note."),
+            checks: vec![
+                Check::Contains(String::from("what changed")),
+                Check::Absent(String::from("exciting")),
+            ],
+            quote: (id == 1).then(|| String::from("too long")),
+            created_ms: 1,
+        };
+        let (text, ok) = render(&Response::SessionCases {
+            cases: vec![
+                case(1, "note", None),
+                case(2, "note", None),
+                case(3, "note", Some(9)),
+            ],
+        });
+        assert!(ok);
+        let checks = "    contains: what changed\n    absent: exciting";
+        assert_eq!(
+            text,
+            format!(
+                "note\n  #1 correction, held-out: Write the note.\n    you said: too long\n{checks}\n  \
+                 #2 correction, held-out: Write the note.\n{checks}\nnote (draft 9)\n  \
+                 #3 correction, held-out: Write the note.\n{checks}"
+            )
+        );
+        let (none, _) = render(&Response::SessionCases { cases: Vec::new() });
+        assert!(none.contains("no test case"), "{none}");
+    }
+
+    #[test]
     fn the_runs_of_a_lesson_render_one_per_line() {
         let run = |id, state: &str, with_mean, note: Option<&str>| crate::protocol::EvalRunEntry {
             id,
@@ -2192,6 +2346,8 @@ mod tests {
             evals: Vec::new(),
             draft_status: None,
             keeps_apart_as: None,
+            session_evals: Vec::new(),
+            evidence: None,
             cases: Vec::new(),
         };
         let (text, ok) = render(&Response::LessonEvals {
@@ -3821,6 +3977,7 @@ mod tests {
         };
         let listed = Response::Approvals {
             entries: vec![ApprovalEntry {
+                subthread: None,
                 id: 7,
                 tool: String::from("api_get"),
                 text: String::from("Connect `acme`, then the call goes on."),

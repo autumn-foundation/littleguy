@@ -85,6 +85,16 @@ pub(super) fn off_for(has_dir: bool, has_refine: bool) -> Option<String> {
     })
 }
 
+/// Why the listing is off, or `None` when it answers. The count of the
+/// skills tab is off with it.
+pub(super) fn listing_off_for(
+    has_dir: bool,
+    has_refine: bool,
+    config: &SkillsConfig,
+) -> Option<String> {
+    metaskill_off_for(has_dir, has_refine, config.mode)
+}
+
 /// Why the metaskill is off, or `None` when it works. A task skill goes
 /// into the turn, not into the overlay. So with `mode = "metaskill"` the
 /// metaskill works with no `[refine]` section (issue #383). In shelf mode
@@ -116,7 +126,7 @@ pub(super) fn listing_of(
     let off = if consolidation_only {
         off_for(dir.is_some(), has_refine)
     } else {
-        metaskill_off_for(dir.is_some(), has_refine, config.mode)
+        listing_off_for(dir.is_some(), has_refine, config)
     };
     if let Some(message) = off {
         return Ok(Response::Off { message });
@@ -242,6 +252,10 @@ impl Daemon {
                     .map(|refine| refine as std::sync::Arc<dyn crate::prompt_evals::Brain>),
             );
         }
+        #[cfg(feature = "session-cases")]
+        if let Some(link) = &self.skill_evals {
+            link.set_work(self.past_work());
+        }
         if let Some(link) = &self.skill_evals {
             link.update(
                 &self.kit.config,
@@ -250,6 +264,25 @@ impl Daemon {
                 Some(std::sync::Arc::clone(&self.kit.vet)),
             );
         }
+    }
+
+    /// The past work that gives the cases from real messages. With no
+    /// `[refine]` section, no skill loads, and there is none.
+    #[cfg(feature = "session-cases")]
+    pub(super) fn past_work(&self) -> crate::session_cases::Source {
+        let secrets = crate::house_keys::scannable(crate::house_keys::values(
+            &self.kit.keys,
+            &self.kit.config,
+        ));
+        crate::session_cases::Source::new(self.refine.clone().map(|refine| {
+            std::sync::Arc::new(super::session_cases::PastWork {
+                runtime: std::sync::Arc::clone(&self.owner_reads),
+                assistant: self.assistant().clone(),
+                refine,
+                secrets,
+                reads: self.kit.read_tools.clone(),
+            }) as std::sync::Arc<dyn crate::session_cases::Work>
+        }))
     }
 
     /// The skills folder of this daemon.
@@ -289,6 +322,10 @@ impl Daemon {
             .skills_dir
             .set_consolidate(self.kit.config.skills.consolidate);
         self.kit.skills_dir.set_mode(self.kit.config.skills.mode);
+        // The main chat keeps the overlay, and a side thread reads it.
+        if self.kit.is_seated() {
+            return;
+        }
         {
             let Some(dir) = self.skills_dir() else {
                 return;
@@ -1155,6 +1192,8 @@ fn retire_owner_skill(
     if let Some(stores) = stores {
         stores.forget_skill_evals(name, jiff::Timestamp::now().as_millisecond())?;
         stores.forget_skill_record(name)?;
+        #[cfg(feature = "session-cases")]
+        stores.forget_session_cases(name)?;
     }
     tracing::info!(skill = %name, "the owner retired a skill");
     Ok(None)
@@ -1763,7 +1802,12 @@ pub(super) fn eval_run_entry(
     use littleguy_stores::skill_evals::Arm;
     let evals: Vec<littleguy_core::skill_gate::EvalCase> =
         serde_json::from_str(&run.evals).unwrap_or_default();
-    let mut cases = vec![crate::protocol::CaseTrials::default(); evals.len()];
+    let session_evals: Vec<littleguy_core::skill_gate::EvalCase> = run
+        .session_evals
+        .as_deref()
+        .and_then(|chosen| serde_json::from_str(chosen).ok())
+        .unwrap_or_default();
+    let mut cases = vec![crate::protocol::CaseTrials::default(); evals.len() + session_evals.len()];
     for trial in trials {
         let Some(case) = usize::try_from(trial.case_no)
             .ok()
@@ -1801,6 +1845,8 @@ pub(super) fn eval_run_entry(
         draft_status: run.draft_status,
         keeps_apart_as: run.keeps_apart_as,
         evals,
+        session_evals,
+        evidence: run.evidence,
         cases,
     }
 }
@@ -2543,6 +2589,8 @@ mod tests {
             finished_ms: None,
             draft_status: Some(String::from("draft")),
             keeps_apart_as: None,
+            session_evals: None,
+            evidence: None,
             model: None,
             trial_meta: None,
         }

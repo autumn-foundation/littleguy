@@ -9,7 +9,7 @@ use littleguy_tools::api::{ApiAnswer, ApiCall, ProviderApi};
 use serde_json::{Value, json};
 
 use super::{Action, is_label, is_title, labels_after, signed};
-use crate::patches::scannable;
+use crate::house_keys::scannable;
 use crate::projects::{Dir, Projects, tools};
 
 const TOKEN: &str = "zmcp.qa.0123456789abcdef";
@@ -83,7 +83,7 @@ fn rig() -> Rig {
             name: String::from("app"),
             integration: String::from("github"),
             repo: String::from("acme/app"),
-            base: String::from("main"),
+            base: None,
             unattended: false,
             sprite: false,
         }],

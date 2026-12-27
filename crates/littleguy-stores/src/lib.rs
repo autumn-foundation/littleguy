@@ -37,7 +37,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use autumn_harvest_agent::episode::{
     Appended, Cleared, Episode, EpisodeLog, EpisodeStore, PassMark,
@@ -47,9 +47,11 @@ use autumn_harvest_agent::memory::{
 };
 use autumn_harvest_agent::model::BoxFuture;
 use autumn_harvest_agent::{AgentError, ErrorKind};
+use littleguy_core::SubthreadId;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 
+use kept_connection::KeptConnection;
 use memory_undo::Rule;
 
 #[cfg(feature = "aletheia")]
@@ -73,6 +75,7 @@ pub mod fetch_log;
 pub mod gate_log;
 pub mod held;
 pub mod kept_answers;
+mod kept_connection;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
@@ -103,6 +106,8 @@ mod script_listing;
 #[cfg(feature = "scripts")]
 pub mod scripts;
 pub mod seen;
+#[cfg(feature = "session-cases")]
+pub mod session_cases;
 #[cfg(feature = "skills")]
 pub mod skill_drafts;
 #[cfg(feature = "skills")]
@@ -112,6 +117,10 @@ mod skill_listing;
 #[cfg(feature = "skills")]
 pub mod skill_vets;
 pub mod sql_profile;
+#[cfg(feature = "subthreads")]
+pub mod subthread_asks;
+#[cfg(feature = "subthreads")]
+pub mod subthreads;
 #[cfg(feature = "skills")]
 pub mod task_skills;
 pub mod tick_calls;
@@ -129,7 +138,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 44;
+pub const SCHEMA_VERSION: i64 = 48;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -180,7 +189,32 @@ CREATE TABLE IF NOT EXISTS approvals (
     requester TEXT,
     verdict   TEXT,
     closed    INTEGER NOT NULL DEFAULT 0,
-    goal      TEXT
+    goal      TEXT,
+    subthread INTEGER
+);
+CREATE TABLE IF NOT EXISTS subthreads (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    key        TEXT NOT NULL UNIQUE,
+    title      TEXT,
+    opener     TEXT NOT NULL,
+    phase      TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    active_ms  INTEGER NOT NULL,
+    outside    INTEGER NOT NULL DEFAULT 0,
+    colleague  INTEGER NOT NULL DEFAULT 0,
+    attended   INTEGER NOT NULL DEFAULT 1,
+    owes       INTEGER NOT NULL DEFAULT 0,
+    stopping   INTEGER NOT NULL DEFAULT 0,
+    base       TEXT
+);
+CREATE TABLE IF NOT EXISTS subthread_asks (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    key      TEXT NOT NULL UNIQUE,
+    thread   INTEGER NOT NULL,
+    text     TEXT NOT NULL,
+    attended INTEGER NOT NULL,
+    at_ms    INTEGER NOT NULL,
+    state    TEXT NOT NULL DEFAULT 'waits'
 );
 CREATE TABLE IF NOT EXISTS kept_answers (
     approval INTEGER PRIMARY KEY,
@@ -221,7 +255,8 @@ CREATE TABLE IF NOT EXISTS goal_notes (
     goal  INTEGER NOT NULL,
     text  TEXT NOT NULL,
     at_ms INTEGER NOT NULL,
-    key   TEXT UNIQUE
+    key   TEXT UNIQUE,
+    before_ms INTEGER
 );
 CREATE TABLE IF NOT EXISTS skill_drafts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -258,7 +293,9 @@ CREATE TABLE IF NOT EXISTS skill_eval_runs (
     basis        TEXT,
     model        TEXT,
     text_digest  TEXT,
-    trial_meta   TEXT
+    trial_meta   TEXT,
+    session_evals TEXT,
+    evidence     TEXT
 );
 CREATE TABLE IF NOT EXISTS skill_trials (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -292,6 +329,27 @@ CREATE TABLE IF NOT EXISTS skill_evals (
     validated_evals TEXT NOT NULL DEFAULT '',
     validated_ms    INTEGER,
     validated_text  TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS session_cases (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill      TEXT NOT NULL,
+    draft      INTEGER NOT NULL,
+    message    TEXT NOT NULL,
+    next       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    task       TEXT NOT NULL,
+    checks     TEXT NOT NULL,
+    quote      TEXT,
+    side       TEXT NOT NULL,
+    dropped    INTEGER NOT NULL DEFAULT 0,
+    created_ms INTEGER NOT NULL,
+    UNIQUE (skill, draft, message)
+);
+CREATE TABLE IF NOT EXISTS session_looks (
+    skill TEXT NOT NULL,
+    draft INTEGER NOT NULL,
+    at_ms INTEGER NOT NULL,
+    PRIMARY KEY (skill, draft)
 );
 CREATE TABLE IF NOT EXISTS skill_records (
     name        TEXT PRIMARY KEY,
@@ -446,7 +504,8 @@ CREATE TABLE IF NOT EXISTS gate_log (
     name        TEXT NOT NULL,
     p           INTEGER,
     routed      INTEGER NOT NULL,
-    loaded      INTEGER NOT NULL
+    loaded      INTEGER NOT NULL,
+    message     TEXT
 );
 CREATE INDEX IF NOT EXISTS gate_log_at ON gate_log (at_ms);
 CREATE TABLE IF NOT EXISTS tick_calls (
@@ -711,6 +770,9 @@ CREATE TABLE IF NOT EXISTS fact_ends (
 );
 CREATE INDEX IF NOT EXISTS approvals_open ON approvals (closed, id);
 CREATE UNIQUE INDEX IF NOT EXISTS approvals_notice ON approvals (notice);
+CREATE INDEX IF NOT EXISTS subthreads_active ON subthreads (active_ms, id);
+CREATE INDEX IF NOT EXISTS subthread_asks_thread ON subthread_asks (thread, state, id);
+CREATE INDEX IF NOT EXISTS subthread_asks_state ON subthread_asks (state, thread);
 CREATE INDEX IF NOT EXISTS ideas_status ON ideas (status, id);
 CREATE INDEX IF NOT EXISTS idea_notes_idea ON idea_notes (idea, id);
 CREATE INDEX IF NOT EXISTS goals_status ON goals (status, next_check_ms);
@@ -809,6 +871,8 @@ const TABLES: &[&str] = &[
     "sent_reports",
     "episode_clears",
     "approvals",
+    "subthreads",
+    "subthread_asks",
     "ideas",
     "idea_notes",
     "goals",
@@ -820,6 +884,8 @@ const TABLES: &[&str] = &[
     "skill_eval_runs",
     "skill_trials",
     "skill_evals",
+    "session_cases",
+    "session_looks",
     "skill_records",
     "skill_merge_declines",
     "outside_merges",
@@ -853,12 +919,18 @@ enum Source {
     /// One connection for the life of the stores. The lock lets one call
     /// use it at a time.
     Held(Mutex<Connection>),
-    /// A file that another part keeps open and checkpoints. Each call opens
-    /// its own connection, and closes it before it returns. The calls do
-    /// not wait for each other: the locks of the file in WAL mode keep them
-    /// apart. A read runs beside a write, and a write waits for the lock of
-    /// the file ([`BUSY_TIMEOUT`]).
-    Shared(PathBuf),
+    /// A file that another part keeps open and checkpoints. One connection
+    /// stays between two calls, and a call that finds it taken opens its
+    /// own. So the calls do not wait for each other: the locks of the file
+    /// in WAL mode keep them apart. A read runs beside a write, and a write
+    /// waits for the lock of the file ([`BUSY_TIMEOUT`]).
+    Shared {
+        /// The file.
+        path: PathBuf,
+        /// The connection between two calls (ADR
+        /// `the-stores-keep-a-connection`).
+        kept: KeptConnection,
+    },
 }
 
 /// The memory and the episode log of every agent, in one SQLite file.
@@ -866,7 +938,10 @@ enum Source {
 /// Its `Debug` output shows no entry and no episode, because both can hold
 /// personal data.
 pub struct SqliteStores {
-    source: Source,
+    source: Arc<Source>,
+    /// The side thread that uses these stores, or none for the main chat.
+    /// It only scopes the approvals ([`approvals`]).
+    seat: Option<SubthreadId>,
     /// The blocks of a new scope. [`SqliteStores::set_limits`] sizes them.
     template: Mutex<Vec<MemoryBlock>>,
     /// The last keyed settle of the kept news that changed nothing
@@ -909,9 +984,10 @@ impl SqliteStores {
     /// database (ADR 0017).
     ///
     /// The fleet replicates the file, so only the fleet replication may
-    /// checkpoint the WAL. Each call opens a connection with the checkpoint
-    /// off, and closes it at once. A connection that is not the last one open does
-    /// not checkpoint at its close.
+    /// checkpoint the WAL. The stores keep one connection with the
+    /// checkpoint off, also at its close. It holds no transaction between
+    /// two calls, so it never blocks a checkpoint. Call
+    /// [`close_kept`](Self::close_kept) before the fleet closes the file.
     ///
     /// # Errors
     ///
@@ -921,7 +997,11 @@ impl SqliteStores {
         let path = path.as_ref().to_path_buf();
         prepare(&connect_shared(&path)?)?;
         Ok(Self {
-            source: Source::Shared(path),
+            source: Arc::new(Source::Shared {
+                path,
+                kept: KeptConnection::default(),
+            }),
+            seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
             kept: Mutex::new(None),
@@ -946,6 +1026,22 @@ impl SqliteStores {
         prepare(&conn)
     }
 
+    /// Closes the connection that the stores keep on a shared file, for
+    /// good. The fleet must be the last to close its file. A later call
+    /// opens its own connection and closes it. Stores with a file of their
+    /// own keep their connection.
+    ///
+    /// The stores of a side thread share the connection of the main chat,
+    /// which goes on after the thread closes. So their close does nothing.
+    pub fn close_kept(&self) {
+        if self.seat.is_some() {
+            return;
+        }
+        if let Source::Shared { kept, .. } = &*self.source {
+            kept.close();
+        }
+    }
+
     fn with_connection(mut conn: Connection) -> Result<Self, StoreError> {
         sql_profile::global().attach(&mut conn, sql_profile::DbName::Stores)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -959,7 +1055,8 @@ impl SqliteStores {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         prepare(&conn)?;
         Ok(Self {
-            source: Source::Held(Mutex::new(conn)),
+            source: Arc::new(Source::Held(Mutex::new(conn))),
+            seat: None,
             template: Mutex::new(MemoryBlock::defaults()),
             news: Mutex::new(None),
             kept: Mutex::new(None),
@@ -1126,7 +1223,7 @@ impl SqliteStores {
     /// call under the file and line of its caller (ADR sql-profiling).
     ///
     /// The call waits for the connection: for the lock of the held one, or
-    /// for the open of its own on the shared file. The profile counts that
+    /// for an open on the shared file when none is kept. The profile counts that
     /// time as the wait of the call.
     #[track_caller]
     fn connected<T, E: From<rusqlite::Error>>(
@@ -1137,15 +1234,27 @@ impl SqliteStores {
         let profiler = sql_profile::global();
         let db = sql_profile::DbName::Stores;
         let asked = std::time::Instant::now();
-        match &self.source {
+        match &*self.source {
             Source::Held(conn) => {
                 let mut conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
                 profiler.run(db, site, asked.elapsed(), &mut conn, f)
             }
-            Source::Shared(path) => {
-                let mut conn = connect_shared(path)?;
-                profiler.attach(&mut conn, db)?;
-                profiler.run(db, site, asked.elapsed(), &mut conn, f)
+            Source::Shared { path, kept } => {
+                let mut conn = if let Some(conn) = kept.take() {
+                    conn
+                } else {
+                    let mut conn = connect_shared(path)?;
+                    profiler.attach(&mut conn, db)?;
+                    conn
+                };
+                let answer = profiler.run(db, site, asked.elapsed(), &mut conn, f);
+                // A call that failed may leave a state that the next call
+                // must not see, such as an attached file. So its connection
+                // closes.
+                if answer.is_ok() {
+                    kept.give_back(conn);
+                }
+                answer
             }
         }
     }
@@ -1173,7 +1282,7 @@ impl SqliteStores {
     /// write waits for.
     #[track_caller]
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T, Failure>) -> Result<T, AgentError> {
-        let shared = matches!(self.source, Source::Shared(_));
+        let shared = matches!(*self.source, Source::Shared { .. });
         self.connected(|conn| {
             if !shared {
                 return f(conn);
@@ -1644,7 +1753,7 @@ pub fn is_busy(error: &rusqlite::Error) -> bool {
 /// The file must exist: the part that keeps it open creates it. The
 /// connection does not checkpoint after a commit
 /// (`wal_autocheckpoint = 0`) or at its close, and it waits up to 5 s for a
-/// lock. Close it at the end of each call.
+/// lock. Close it before that part closes the file.
 ///
 /// # Errors
 ///
@@ -1826,6 +1935,27 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Version 44 (ADR `a-memory-edit-takes-back-its-own-write`): what a
     // tracked add changed, or what an undo did, so a retry answers the same.
     ("memory_edits", "outcome", "TEXT"),
+    // Version 45 (ADR `a-plan-write-takes-back-itself`): the next check of
+    // the goal before a progress note, so an undo of the note restores it.
+    ("goal_notes", "before_ms", "INTEGER"),
+    // Version 46 (ADR `a-littleguy-has-side-threads`): the side thread that
+    // asks. None is the main chat, so each old row is one of the main chat.
+    ("approvals", "subthread", "INTEGER"),
+    // Version 47 (ADR `a-littleguy-has-side-threads`): the marks that a
+    // thread started with, who watches its turn, whether the turn owes the
+    // main chat a report, whether it stops, and the files of the last merge.
+    ("subthreads", "outside", "INTEGER NOT NULL DEFAULT 0"),
+    ("subthreads", "colleague", "INTEGER NOT NULL DEFAULT 0"),
+    ("subthreads", "attended", "INTEGER NOT NULL DEFAULT 1"),
+    ("subthreads", "owes", "INTEGER NOT NULL DEFAULT 0"),
+    ("subthreads", "stopping", "INTEGER NOT NULL DEFAULT 0"),
+    ("subthreads", "base", "TEXT"),
+    // Version 48 (ADR `skill-cases-come-from-real-work`): the message of the
+    // op, so a skill finds the messages that loaded it. An old row has none.
+    ("gate_log", "message", "TEXT"),
+    // The cases from real messages of a run, and which cases show its gain.
+    ("skill_eval_runs", "session_evals", "TEXT"),
+    ("skill_eval_runs", "evidence", "TEXT"),
 ];
 
 /// Adds each column of [`ADDED_COLUMNS`] that an old table of `conn` lacks.

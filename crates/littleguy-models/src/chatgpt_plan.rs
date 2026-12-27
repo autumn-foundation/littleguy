@@ -7,9 +7,15 @@ use autumn_harvest_agent::{
 use serde_json::{Value, json};
 
 use crate::http::{MAX_BODY_BYTES, SseFrames, credential_client, error_kind};
+use crate::openai::cache_key;
 
 mod session;
 pub use session::{GRANT_KIND, GRANT_VERSION, Grant, RELAY_TOKEN_VAR, Session, login, models};
+
+/// The header that routes a plan call to a warm cache (ADR
+/// `requests-stick-to-a-warm-cache`). A plan call takes its cache from this
+/// header, and the body field alone does not route it.
+const SESSION_HEADER: &str = "session-id";
 
 /// A model that uses the owner's `ChatGPT` plan grant, held on this host
 /// or by a relay such as zerg.
@@ -38,15 +44,19 @@ impl PlanModel {
         request: &ChatRequest,
         on_delta: &(dyn Fn(&str) + Send + Sync),
     ) -> Result<ChatResponse, AgentError> {
-        let body = body(request, &self.model);
+        let key = cache_key(&self.model, request);
+        let body = body(request, &self.model, key.as_deref());
         let (base, token) = self.grant.access().await?;
-        let call = self
+        let mut call = self
             .http
             .as_ref()
             .map_err(Clone::clone)?
             .post(format!("{base}/responses"))
             .bearer_auth(token)
             .json(&body);
+        if let Some(key) = key {
+            call = call.header(SESSION_HEADER, key);
+        }
         stream(call, on_delta).await
     }
 }
@@ -125,7 +135,8 @@ fn decode(detail: &'static str) -> AgentError {
     AgentError::new(ErrorKind::Decode, detail)
 }
 
-fn body(request: &ChatRequest, model: &str) -> Value {
+/// The body of a plan call. `key` is the [`cache_key`] of the request.
+fn body(request: &ChatRequest, model: &str, key: Option<&str>) -> Value {
     let mut input = Vec::new();
     for message in &request.messages {
         let role = match message.role {
@@ -157,6 +168,9 @@ fn body(request: &ChatRequest, model: &str) -> Value {
         }
     }
     let mut result = json!({"model":model, "input":input, "store":false, "stream":true});
+    if let Some(key) = key {
+        result["prompt_cache_key"] = json!(key);
+    }
     if !request.tools.is_empty() {
         let tools: Vec<_> = request.tools.iter().map(|tool| {
             json!({"type":"function", "name":tool.name, "description":tool.description, "parameters":tool.input_schema, "strict":false})
@@ -368,12 +382,16 @@ mod tests {
         .unwrap();
         let model = PlanModel::new(grant, "gpt-fixture");
         let request = ChatRequest {
-            messages: vec![ChatMessage::text(ChatRole::User, "hi")],
+            messages: vec![
+                ChatMessage::text(ChatRole::System, "You are littleguy."),
+                ChatMessage::text(ChatRole::User, "hi"),
+            ],
             tools: Vec::new(),
             max_tokens: None,
             temperature: None,
             draw: None,
         };
+        let key = cache_key("gpt-fixture", &request).unwrap();
         let answer = model.chat(&request).await.unwrap();
         assert!(matches!(&answer.content[0], ContentPart::Text(text) if text == "relayed"));
         let head = server.await.unwrap();
@@ -382,6 +400,36 @@ mod tests {
             "{head}"
         );
         assert!(head.contains("authorization: bearer relay-token"));
+        assert!(head.contains(&format!("session-id: {key}\r\n")), "{head}");
+    }
+
+    #[test]
+    fn each_call_of_one_tier_0_carries_one_cache_key() {
+        use autumn_harvest_agent::ChatMessage;
+        let ask = |system: &str, user: &str| ChatRequest {
+            messages: vec![
+                ChatMessage::text(ChatRole::System, system),
+                ChatMessage::text(ChatRole::User, user),
+            ],
+            tools: Vec::new(),
+            max_tokens: None,
+            temperature: None,
+            draw: None,
+        };
+        let key = |request: &ChatRequest| {
+            let key = cache_key("model", request);
+            body(request, "model", key.as_deref())["prompt_cache_key"].clone()
+        };
+        let first = key(&ask("You are littleguy.", "hi"));
+        assert!(first.is_string());
+        assert_eq!(first, key(&ask("You are littleguy.", "what now?")));
+        assert_ne!(first, key(&ask("You are bigguy.", "hi")));
+        // A request with no Tier 0 has nothing to share, so it names no key.
+        assert!(
+            body(&ask("", "hi"), "model", None)
+                .get("prompt_cache_key")
+                .is_none()
+        );
     }
 
     #[test]
@@ -431,7 +479,7 @@ mod tests {
             temperature: Some(0.5),
             draw: None,
         };
-        let wire = body(&request, "model");
+        let wire = body(&request, "model", None);
         assert_eq!(wire["store"], false);
         assert_eq!(wire["stream"], true);
         assert!(wire.get("max_output_tokens").is_none());

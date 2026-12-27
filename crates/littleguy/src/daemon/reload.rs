@@ -369,19 +369,6 @@ impl Kit {
         &self.db
     }
 
-    /// The project tools `tools`, where a turn that writes a project holds
-    /// it from the other conversations of the assistant.
-    #[cfg(all(feature = "subthreads", feature = "projects"))]
-    fn held(
-        &self,
-        tools: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
-    ) -> Vec<Arc<dyn autumn_harvest_agent::Tool>> {
-        tools
-            .into_iter()
-            .map(|tool| crate::subthreads::holds::Held::wrap(tool, &self.holds, self.seat_number()))
-            .collect()
-    }
-
     /// The number that names this conversation in the subthread kernel.
     #[cfg(all(feature = "subthreads", feature = "projects"))]
     pub(super) fn seat_number(&self) -> u64 {
@@ -702,10 +689,7 @@ impl Kit {
         }
         #[cfg(feature = "projects")]
         if let Some(projects) = self.projects_of(config) {
-            let kept = crate::projects::tools(&projects);
-            #[cfg(feature = "subthreads")]
-            let kept = self.held(kept);
-            tools = tools.with(kept);
+            tools = tools.with(crate::projects::tools(&projects));
         }
         #[cfg(feature = "scripts")]
         {
@@ -911,6 +895,10 @@ impl Kit {
         // of its project (the route kernel of each tool).
         let projects =
             projects.map(|projects| projects.with_attended(Arc::clone(&self.presence.attended)));
+        // Each conversation has a checkout of its own.
+        #[cfg(feature = "subthreads")]
+        let projects = projects
+            .map(|projects| projects.with_seat(self.seat_number(), Arc::clone(&self.holds)));
         // `no_change_needed` keeps its verdicts in the store (ADR
         // `no-change-is-a-pass`). Without the store, the tool is not offered.
         let projects = projects.map(|projects| match self.stores() {

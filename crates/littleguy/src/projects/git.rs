@@ -223,10 +223,13 @@ impl Git {
         }
     }
 
-    /// Whether the project has a git folder.
+    /// Whether the project is checked out. A sync puts HEAD at a commit. A
+    /// git folder whose HEAD still names a branch is new: its first sync did
+    /// not end, or only a side thread has a checkout.
     #[must_use]
     pub fn exists(&self) -> bool {
-        self.meta_dir.join("HEAD").is_file()
+        std::fs::read_to_string(self.meta_dir.join("HEAD"))
+            .is_ok_and(|head| !head.starts_with("ref:"))
     }
 
     /// Runs `git` with `args`. With `remote`, the call carries the token

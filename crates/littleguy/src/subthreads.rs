@@ -31,7 +31,7 @@ pub struct Seat {
     pub stores: Arc<SqliteStores>,
     /// The main chat, for the tool that reads it.
     pub main: lookup::MainChat,
-    /// Who holds the checkout of each project.
+    /// What the conversations share of each project.
     #[cfg(feature = "projects")]
     pub holds: Arc<holds::Holds>,
     /// The background jobs. The registry of the main chat holds them all,
@@ -110,7 +110,9 @@ pub fn system_tail(id: SubthreadId) -> String {
         "\n\nThis conversation is side thread {id} of yours, for one job. Your main chat with \
          the owner goes on beside it, and other threads can run too. You share your memory, \
          skills and tools with them, not the conversation: `read_main_chat` reads the main \
-         chat. Your workspace files are a copy from the start of this thread. Stay on the job \
+         chat. Your workspace files are a copy from the start of this thread. A project that \
+         you code in has a checkout of its own for this thread, so start with `project_sync`, \
+         and push to a topic of your own. Stay on the job \
          of this thread. When your main chat gave you the job, your last message is your \
          report to it, so say there what you did and what is open. Your wakes and heartbeats run in the main chat."
     )

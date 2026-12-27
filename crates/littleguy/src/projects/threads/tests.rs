@@ -1,0 +1,201 @@
+//! Two conversations of one assistant in one project, on real git.
+
+use autumn_harvest_agent::{Tool, ToolContext};
+use serde_json::{Value, json};
+
+use super::super::tests::{Rig, rig};
+use super::*;
+
+/// The project tools of one conversation.
+struct Chat {
+    tools: Vec<Arc<dyn Tool>>,
+    dir: PathBuf,
+}
+
+impl Chat {
+    fn at(rig: &Rig, holds: &Arc<Holds>, seat: u64) -> Self {
+        let projects = Projects::clone(&rig.projects).with_seat(seat, Arc::clone(holds));
+        let dir = place(&rig.dir, "app", seat).0;
+        Self {
+            tools: super::super::tools(&Arc::new(projects)),
+            dir,
+        }
+    }
+
+    async fn call(&self, name: &str, mut input: Value) -> Result<Value, AgentError> {
+        input["project"] = json!("app");
+        let ctx = ToolContext::new(autumn_harvest_agent::RunId::new("r"), "c");
+        let tool = self.tools.iter().find(|tool| tool.name() == name).unwrap();
+        tool.execute(input, &ctx).await
+    }
+
+    async fn ok(&self, name: &str, input: Value) -> Value {
+        self.call(name, input)
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+
+    async fn refused(&self, name: &str, input: Value) -> String {
+        self.call(name, input).await.unwrap_err().to_string()
+    }
+
+    /// Writes a new file.
+    async fn write(&self, path: &str) {
+        let edits = json!({"edits": [{"path": path, "create": "text\n"}]});
+        self.ok("project_edit", edits).await;
+    }
+
+    async fn push(&self, topic: &str) -> Result<Value, AgentError> {
+        let input = json!({"topic": topic, "message": format!("Work on {topic}")});
+        self.call("propose_branch", input).await
+    }
+}
+
+fn chats() -> (Rig, Arc<Holds>, Chat, Chat) {
+    let rig = rig(false);
+    let holds = Arc::new(Holds::default());
+    let main = Chat::at(&rig, &holds, MAIN_SEAT);
+    let third = Chat::at(&rig, &holds, 3);
+    (rig, holds, main, third)
+}
+
+#[tokio::test]
+async fn each_conversation_writes_a_checkout_of_its_own() {
+    let (rig, _holds, main, third) = chats();
+    tokio::join!(
+        main.ok("project_sync", json!({})),
+        third.ok("project_sync", json!({}))
+    );
+    main.write("main.txt").await;
+    third.write("third.txt").await;
+    assert!(main.dir.join("main.txt").is_file());
+    assert!(!main.dir.join("third.txt").exists());
+    assert!(third.dir.join("third.txt").is_file());
+    assert!(!third.dir.join("main.txt").exists());
+    let status = third.ok("project_status", json!({})).await;
+    assert_eq!(status["changed"], json!(["?? third.txt"]));
+    let status = main.ok("project_status", json!({})).await;
+    assert_eq!(status["changed"], json!(["?? main.txt"]));
+    assert_eq!(status["side_threads_with_a_checkout"], json!(["#3"]));
+    // Both push at once, each to a branch of its own.
+    let (one, two) = tokio::join!(main.push("one"), third.push("two"));
+    assert_eq!(one.unwrap()["files"], json!(["main.txt"]));
+    assert_eq!(two.unwrap()["files"], json!(["third.txt"]));
+    assert_eq!(rig.remote_file("lg/mark/two", "third.txt"), "text\n");
+}
+
+#[tokio::test]
+async fn a_thread_can_be_the_first_in_a_project() {
+    let (_rig, _holds, main, third) = chats();
+    let error = third.refused("project_read", json!({})).await;
+    assert!(error.contains("project_sync"), "{error}");
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    third.push("two").await.unwrap();
+    // The main chat still has no checkout.
+    let status = main.ok("project_status", json!({})).await;
+    assert_eq!(status["checked_out"], false);
+    main.ok("project_sync", json!({})).await;
+    main.write("main.txt").await;
+}
+
+#[tokio::test]
+async fn a_topic_of_another_conversation_keeps_its_commits() {
+    let (rig, _holds, main, third) = chats();
+    main.ok("project_sync", json!({})).await;
+    third.ok("project_sync", json!({})).await;
+    main.write("main.txt").await;
+    main.push("fix").await.unwrap();
+    third.write("third.txt").await;
+    let error = third.push("fix").await.unwrap_err().to_string();
+    assert!(error.contains("your main chat"), "{error}");
+    // It goes on from the branch, and the push then loses nothing.
+    third
+        .ok("project_sync", json!({"topic": "fix", "discard": true}))
+        .await;
+    third.write("third.txt").await;
+    third.push("fix").await.unwrap();
+    assert_eq!(rig.remote_file("lg/mark/fix", "main.txt"), "text\n");
+    // The topic is the thread's now.
+    main.write("more.txt").await;
+    let error = main.push("fix").await.unwrap_err().to_string();
+    assert!(error.contains("side thread #3"), "{error}");
+    // Its own topic takes a second push.
+    third.write("fourth.txt").await;
+    third.push("fix").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_drop_never_loses_the_work_of_a_thread() {
+    let (_rig, _holds, main, third) = chats();
+    main.ok("project_sync", json!({})).await;
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    let error = main.refused("project_drop", json!({})).await;
+    assert!(error.contains("#3"), "{error}");
+    assert!(main.dir.is_dir() && third.dir.is_dir());
+    third.push("two").await.unwrap();
+    main.ok("project_drop", json!({})).await;
+    assert!(!main.dir.exists() && !third.dir.exists());
+    // A thread drops its own checkout only.
+    main.ok("project_sync", json!({})).await;
+    third.ok("project_sync", json!({})).await;
+    third.ok("project_drop", json!({})).await;
+    assert!(main.dir.is_dir() && !third.dir.exists());
+    main.write("main.txt").await;
+}
+
+#[tokio::test]
+async fn an_archive_keeps_work_that_no_branch_holds() {
+    let (rig, holds, main, third) = chats();
+    let id = SubthreadId::new(3).unwrap();
+    main.ok("project_sync", json!({})).await;
+    third.ok("project_sync", json!({})).await;
+    third.write("third.txt").await;
+    tidy(&rig.dir, id, &holds).await;
+    assert!(third.dir.join("third.txt").is_file());
+    third.push("two").await.unwrap();
+    tidy(&rig.dir, id, &holds).await;
+    assert!(!third.dir.exists() && main.dir.is_dir());
+    assert_eq!(linked(&rig.dir, "app"), [] as [u64; 0]);
+    // A thread that is back starts again.
+    third.ok("project_sync", json!({"topic": "two"})).await;
+    assert!(third.dir.join("third.txt").is_file());
+}
+
+#[tokio::test]
+async fn git_cleans_up_no_checkout_of_a_thread() {
+    let (rig, _holds, main, third) = chats();
+    main.ok("project_sync", json!({})).await;
+    third.ok("project_sync", json!({})).await;
+    let git = rig.dir.join(".git/app");
+    let pruned = std::process::Command::new("git")
+        .args(["worktree", "prune", "--expire", "now"])
+        .env("GIT_DIR", &git)
+        .status()
+        .unwrap();
+    assert!(pruned.success());
+    third.write("third.txt").await;
+    assert_eq!(linked(&rig.dir, "app"), [3]);
+}
+
+#[cfg(feature = "project-sprite")]
+#[tokio::test]
+async fn one_conversation_at_a_time_writes_a_project_sprite() {
+    let rig = rig(false);
+    let holds = Arc::new(Holds::default());
+    let at = |seat| {
+        let mut projects = Projects::clone(&rig.projects).with_seat(seat, Arc::clone(&holds));
+        projects.config.projects[0].sprite = true;
+        projects
+    };
+    let (main, third) = (at(MAIN_SEAT), at(3));
+    let project = main.config.projects[0].clone();
+    assert!(third.on_sprite(&project, Some("r")).unwrap());
+    let error = main.on_sprite(&project, Some("r")).unwrap_err().to_string();
+    assert!(error.contains("side thread #3"), "{error}");
+    // A read needs no turn.
+    assert!(main.on_sprite(&project, None).unwrap());
+    holds.release(3);
+    assert!(main.on_sprite(&project, Some("r")).unwrap());
+}

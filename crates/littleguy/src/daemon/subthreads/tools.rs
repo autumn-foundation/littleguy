@@ -183,7 +183,15 @@ impl Main {
                     other => self.taken(other).map(|thread| row(&thread)),
                 }
             }
-            "archive" => self.archive(number(input)?),
+            "archive" => {
+                let id = number(input)?;
+                let row = self.archive(id)?;
+                #[cfg(feature = "projects")]
+                if let Some(threads) = self.host.get() {
+                    threads.tidy_beside(id);
+                }
+                Ok(row)
+            }
             other => Err(refused(format!(
                 "there is no action `{other}`. Use one of: open, message, stop, archive"
             ))),

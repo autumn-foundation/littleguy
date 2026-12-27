@@ -19,7 +19,11 @@ harbor datasets download terminal-bench/terminal-bench@4.1.0 -o tasks
 
 Check each task on the machine of the run first, with its known-good
 solution. It costs nothing. Leave out a task that does not pass: it would
-fail every arm for a reason that is not the arm.
+fail every arm for a reason that is not the arm. On a four-core cloud
+machine these six passed on 2026-12-27: `data-anonymization`,
+`mvcc-lsm-compaction`, `photonic-waveguide-routing`,
+`session-window-debug`, `telecom-entity-resolution` and
+`vf2-speedup-networkx`.
 
 ```sh
 harbor run -p tasks/terminal-bench -i photonic-waveguide-routing -a oracle

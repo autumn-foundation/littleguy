@@ -505,6 +505,8 @@ impl Link {
                     .refine
                     .as_ref()
                     .map(littleguy_core::RefineConfig::optimize),
+                evals: config.skills.evals,
+                improve: config.skills.improve,
                 skills_dir: settings.skills_dir.clone(),
                 model: settings.model.clone(),
                 config: settings.config.clone(),
@@ -752,6 +754,48 @@ pub async fn pass(
     Ok(Pass::Ended)
 }
 
+/// Ends the first run of a draft that an improve run proved, with no trial
+/// (ADR `a-kept-skill-improves`). The winner beat the kept text on more
+/// cases than this run would score. Returns whether it ended.
+#[cfg(feature = "skill-improve")]
+fn end_proved(
+    stores: &SqliteStores,
+    run: &EvalRun,
+    settings: &Settings,
+    now: fn() -> i64,
+) -> Result<bool> {
+    let Some(draft) = run
+        .draft
+        .filter(|_| run.reason == littleguy_stores::skill_evals::DRAFTED)
+    else {
+        return Ok(false);
+    };
+    let Some((draft, _)) = stores.skill_draft_any(draft)? else {
+        return Ok(false);
+    };
+    let Some(proof) = crate::prompt_evals::improve::proof(stores, &draft, settings)? else {
+        return Ok(false);
+    };
+    let config = settings.evals;
+    if !stores.start_eval_run(run.id, config.trials, config.margin())? {
+        // A newer run of the draft took its place, and the next pass takes
+        // that one.
+        return Ok(true);
+    }
+    stores.set_eval_run_evidence(run.id, real_gate::Evidence::Real.label())?;
+    let text = text_digest(&draft.description, &draft.body);
+    stores.set_eval_run_model(run.id, &settings.model, &text)?;
+    let note = format!("improve run {} measured it", proof.run);
+    let ending = Ending {
+        state: skill_gate::Verdict::Gain.label(),
+        with_mean: proof.with_mean,
+        without_mean: proof.without_mean,
+        note: Some(&note),
+    };
+    stores.finish_eval_run(run.id, ending, now())?;
+    Ok(true)
+}
+
 /// The note of a run whose every case scored the same in each trial.
 pub const NO_CASE_TELLS: &str = "no case shows a difference: each case scored the same in every \
      trial, with it and without it";
@@ -933,7 +977,8 @@ async fn look_for_draft(
 }
 
 /// What the draft of `run` needs before its trials: a vet, and a look for
-/// cases in past messages. Returns the end of the pass, or `None` when the
+/// cases in past messages. A draft that an improve run proved needs no
+/// trial. Returns the end of the pass, or `None` when the
 /// trials go on.
 ///
 /// # Errors
@@ -946,6 +991,10 @@ async fn ready_draft(
     now: fn() -> i64,
 ) -> Result<Option<Pass>> {
     let stop = vet_draft(stores, run, settings, now).await?;
+    #[cfg(feature = "skill-improve")]
+    if stop.is_none() && settings.evals.on && end_proved(stores, run, settings, now)? {
+        return Ok(Some(Pass::Ended));
+    }
     #[cfg(feature = "session-cases")]
     if stop.is_none() {
         look_for_draft(stores, run, settings, now).await?;
@@ -1595,7 +1644,7 @@ impl Drop for Arms {
 
 /// A new private folder `<prefix>-<pid>-<nanos>-<count>` under the temp
 /// folder.
-fn fresh_dir(prefix: &str) -> Result<PathBuf> {
+pub fn fresh_dir(prefix: &str) -> Result<PathBuf> {
     // Two passes in one process can read the same clock tick, as parallel
     // tests on a coarse clock do. The count keeps their folders apart.
     static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1612,7 +1661,7 @@ fn fresh_dir(prefix: &str) -> Result<PathBuf> {
 
 /// Copies the folder `from` into the new folder `to`. A missing `from`
 /// makes an empty `to`. Links are not followed.
-fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+pub fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
     // A folder that is not there yet holds no skills. One that is there
     // and does not read is an error, never an empty arm.
@@ -1652,7 +1701,7 @@ impl Process {
 
     async fn trial(&self, spec: TrialSpec<'_>) -> Result<TrialResult> {
         let clock = Instant::now();
-        let place = Place(fresh_dir("lg-trial")?);
+        let place = Folder(fresh_dir("lg-trial")?);
         let db = place.0.join("lg.db");
         let keys = crate::house_keys::path_for(&self.launch.db);
         if keys.exists() {
@@ -1803,9 +1852,9 @@ impl Trials for Process {
 }
 
 /// The temp folder of one trial. It goes at the end.
-struct Place(PathBuf);
+pub struct Folder(pub PathBuf);
 
-impl Drop for Place {
+impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }

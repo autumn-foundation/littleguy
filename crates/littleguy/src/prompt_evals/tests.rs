@@ -8,15 +8,18 @@ use crate::skill_evals::TrialResult;
 /// Trials that answer "ok" when the overlay of the arm holds `good`, and
 /// "no" when it does not.
 #[derive(Default)]
-struct Fake {
-    good: String,
-    seen: Mutex<Vec<(String, bool)>>,
+pub(super) struct Fake {
+    pub(super) good: String,
+    /// A task that fails, whatever the overlay is.
+    pub(super) hard: String,
+    pub(super) seen: Mutex<Vec<(String, bool)>>,
 }
 
 impl Fake {
-    fn new(good: &str) -> Self {
+    pub(super) fn new(good: &str) -> Self {
         Self {
             good: good.to_owned(),
+            hard: String::from("none"),
             seen: Mutex::new(Vec::new()),
         }
     }
@@ -26,12 +29,13 @@ impl Trials for Fake {
     fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
         Box::pin(async move {
             let overlay = spec.overlay.unwrap_or_default();
+            let failing = spec.task == self.hard;
             self.seen
                 .lock()
                 .unwrap()
                 .push((spec.message_id.clone(), spec.trajectory));
             TrialResult {
-                answer: String::from(if overlay.contains(&self.good) {
+                answer: String::from(if overlay.contains(&self.good) && !failing {
                     "ok"
                 } else {
                     "no"
@@ -56,16 +60,16 @@ impl Trials for Fake {
 }
 
 /// A model side with a fixed active overlay, diagnosis and edits.
-struct Mind {
+pub(super) struct Mind {
     active: ProfileOverlay,
     diagnosis: String,
     edits: Vec<&'static str>,
-    briefs: Mutex<Vec<String>>,
+    pub(super) briefs: Mutex<Vec<String>>,
     stored: Mutex<Vec<ProfileOverlay>>,
 }
 
 impl Mind {
-    fn new(active: &str, diagnosis: &str, edits: &[&'static str]) -> Self {
+    pub(super) fn new(active: &str, diagnosis: &str, edits: &[&'static str]) -> Self {
         Self {
             active: serde_json::from_str(active).unwrap(),
             diagnosis: diagnosis.to_owned(),
@@ -85,7 +89,7 @@ impl Brain for Mind {
         overlay.system.as_deref().unwrap_or("config prompt").len() as u64
     }
 
-    fn diagnose<'a>(&'a self, brief: &'a str) -> BoxFuture<'a, Result<String>> {
+    fn ask<'a>(&'a self, _system: &'a str, brief: &'a str) -> BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             self.briefs.lock().unwrap().push(brief.to_owned());
             Ok(self.diagnosis.clone())
@@ -119,12 +123,14 @@ impl Brain for Mind {
     }
 }
 
-const RULE: &str = r#"Here: [{"label": "no ok", "cause": "It never says ok.", "kind": "rule", "trials": ["t1"]},
+pub(super) const RULE: &str = r#"Here: [{"label": "no ok", "cause": "It never says ok.", "kind": "rule", "trials": ["t1"]},
     {"label": "the date", "cause": "It lacks the date.", "kind": "knowledge"}]"#;
 
-fn settings() -> Settings {
+pub(super) fn settings() -> Settings {
     Settings {
         optimize: Some(OptimizeConfig::default()),
+        evals: SkillEvalsConfig::default(),
+        improve: SkillImproveConfig::default(),
         skills_dir: None,
         model: String::from("openrouter:a"),
         config: String::from("digest"),
@@ -132,7 +138,7 @@ fn settings() -> Settings {
 }
 
 /// Case ids with the side `side`.
-fn ids(side: Side, n: usize) -> Vec<String> {
+pub(super) fn ids(side: Side, n: usize) -> Vec<String> {
     (0..)
         .map(|i| format!("case-{i}"))
         .filter(|id| Side::of(id) == side)
@@ -140,7 +146,7 @@ fn ids(side: Side, n: usize) -> Vec<String> {
         .collect()
 }
 
-fn add_cases(stores: &SqliteStores, train: usize, held_out: usize) {
+pub(super) fn add_cases(stores: &SqliteStores, train: usize, held_out: usize) {
     let all = ids(Side::Train, train)
         .into_iter()
         .chain(ids(Side::HeldOut, held_out));
@@ -162,7 +168,7 @@ fn now() -> i64 {
     1_000
 }
 
-async fn drive(
+pub(super) async fn drive(
     stores: &SqliteStores,
     settings: &Settings,
     brain: Option<&dyn Brain>,
@@ -182,7 +188,7 @@ async fn drive(
     stores.prompt_runs(1).unwrap().remove(0)
 }
 
-fn optimize(stores: &SqliteStores) -> i64 {
+pub(super) fn optimize(stores: &SqliteStores) -> i64 {
     queue(stores, &OptimizeConfig::default(), OPTIMIZE, OWNER, None, 1)
         .unwrap()
         .unwrap()
@@ -480,12 +486,12 @@ async fn a_change_during_the_last_trial_stores_no_winner() {
         model: String::from("openrouter:b"),
         ..settings()
     };
-    // One read of the settings per trial: 60 trials, then the read before
-    // the verdict sees the new model.
+    // One read of the settings per trial and one for the edit: 60 trials,
+    // then the read before the verdict sees the new model.
     let reads = AtomicUsize::new(0);
     let after = changed.clone();
     let fresh = move || {
-        if reads.fetch_add(1, Ordering::SeqCst) < 60 {
+        if reads.fetch_add(1, Ordering::SeqCst) < 61 {
             settings()
         } else {
             after.clone()
@@ -598,6 +604,7 @@ fn a_long_text_keeps_its_head_and_tail() {
 fn the_train_view_holds_no_held_out_result() {
     let report = Report {
         held_out: vec![HeldOut {
+            harmed: false,
             arm: String::from("c0"),
             verdict: String::from("gain"),
             fixed: 3,

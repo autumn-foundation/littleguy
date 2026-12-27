@@ -127,21 +127,44 @@ pub fn passes_screen(c_sum: u64, c_n: u64, b_sum: u64, b_n: u64, shorter: bool) 
     // mirror-end passes_screen
 }
 
+/// A candidate that passes the screen passes it with any higher sum of the
+/// same trials too. So the screen may stop a candidate whose trials that are
+/// left cannot make it pass, even with full credit.
+pub proof fn lemma_screen_keeps_a_higher_sum(c: int, best: int, cn: int, b: int, bn: int, shorter: bool)
+    requires
+        cn > 0,
+        bn > 0,
+        c <= best,
+        c * bn > b * cn || (shorter && c * bn == b * cn),
+    ensures
+        best * bn > b * cn || (shorter && best * bn == b * cn),
+{
+    assert(best * bn >= c * bn) by (nonlinear_arith)
+        requires
+            c <= best,
+            bn > 0;
+}
+
 // mirror: crates/littleguy-core/src/prompt_gate.rs verdict
-pub fn verdict(measured: bool, fixed: u32, broken: u32, shorter: bool) -> (r: Verdict)
+pub fn verdict(measured: bool, harmed: bool, fixed: u32, broken: u32, shorter: bool) -> (r:
+    Verdict)
     ensures
         // Too few trials is never a gain, a trim or a loss.
         !measured ==> r == Verdict::Unmeasured,
-        // A gain is exactly a measured edit with the ratio.
-        r == Verdict::Gain <==> (measured && fixed > 0 && fixed as int > 2 * broken as int),
+        // A broken do-no-harm case is never a gain or a trim.
+        measured && harmed ==> r == Verdict::NoGain,
+        // A gain is exactly a measured edit with the ratio and no harm.
+        r == Verdict::Gain <==> (measured && !harmed && fixed > 0 && fixed as int > 2 * broken as int),
         // A trim broke no case and cut the prompt.
-        r == Verdict::Trim ==> (measured && broken == 0 && shorter),
+        r == Verdict::Trim ==> (measured && !harmed && broken == 0 && shorter),
         // A trim is never a gain in disguise.
         r == Verdict::Trim ==> !(fixed > 0 && fixed as int > 2 * broken as int),
 {
     // mirror-begin verdict
     if !measured {
         Verdict::Unmeasured
+    } else if harmed {
+        Verdict::NoGain
     } else if fixed > 0 && (fixed as u64) > 2 * (broken as u64) {
         Verdict::Gain
     } else if broken == 0 && shorter {

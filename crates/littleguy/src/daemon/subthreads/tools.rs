@@ -186,7 +186,6 @@ impl Main {
             "archive" => {
                 let id = number(input)?;
                 let row = self.archive(id)?;
-                #[cfg(feature = "projects")]
                 if let Some(threads) = self.host.get() {
                     threads.tidy_beside(id);
                 }

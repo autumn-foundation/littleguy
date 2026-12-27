@@ -687,6 +687,12 @@ mod tests {
             "the camel pump forwards jobs, and the loop holds each job",
         ),
         (
+            "littleguy/src/daemon/subthreads.rs",
+            1,
+            "the loop of a side thread holds each turn, and lets go while \
+             it waits for the next message",
+        ),
+        (
             "littleguy/src/daemon/slack.rs",
             2,
             "the socket stays open while idle and must not hold; the loop \

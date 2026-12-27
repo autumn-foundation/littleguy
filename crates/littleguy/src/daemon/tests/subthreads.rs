@@ -498,7 +498,108 @@ fn reloads_sent(dir: &Path) -> u32 {
     .unwrap()
 }
 
-/// The daemon of a thread opens for each message (ADR
+/// The write-ahead log of the one thread under `dir`. It exists while a
+/// daemon has the file open.
+fn open_file(dir: &Path) -> bool {
+    dir_of_thread(dir).join("lg.db-wal").exists()
+}
+
+/// How many times the daemon of a thread opened.
+fn opens(handle: &Handle) -> u64 {
+    threads(handle)
+        .opens
+        .load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn threads(handle: &Handle) -> Arc<super::super::subthreads::Threads> {
+    Arc::clone(handle.reads.as_ref().unwrap().threads().unwrap())
+}
+
+/// ADR `a-thread-stays-open-for-the-next-message`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_message_finds_the_thread_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &config(), &Arc::default());
+    let home = dir.path().to_path_buf();
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        for n in 0..3 {
+            say(&handle, one, &format!("c-{n}"), "a word").await;
+        }
+        assert_eq!(opens(&handle), 1, "one open for three messages");
+        assert!(open_file(&home));
+        let closes = async {
+            while open_file(&home) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(LONG, closes).await.unwrap();
+        assert_eq!(say(&handle, one, "c-3", "a word").await, "ok: a word");
+        assert_eq!(opens(&handle), 2, "the linger ended");
+    })
+    .await;
+    assert!(
+        !open_file(dir.path()),
+        "the stop closes a thread that lingers"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_closes_a_thread_that_lingers() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &config(), &Arc::default());
+    let home = dir.path().to_path_buf();
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        say(&handle, one, "c-1", "a word").await;
+        assert!(threads(&handle).lingers(one).await);
+        ask(&handle, Request::SubthreadArchive { thread: one }).await;
+        assert!(!open_file(&home));
+        ask(&handle, Request::SubthreadRestore { thread: one }).await;
+        assert_eq!(say(&handle, one, "c-2", "again").await, "ok: again");
+    })
+    .await;
+}
+
+/// The main chat can open many threads at once. None of them lingers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_of_the_main_chat_keeps_no_thread_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &config(), &Arc::default());
+    let home = dir.path().to_path_buf();
+    serving(dir.path(), daemon, |handle| async move {
+        let asker = littleguy_stores::subthread_asks::Asker {
+            key: "k-1",
+            attended: true,
+            marks: littleguy_core::subthread::Marks::default(),
+            now_ms: 1,
+        };
+        stores_of(&home)
+            .open_asked(Some("Docs"), "a word", &asker)
+            .unwrap();
+        let one = SubthreadId::new(1).unwrap();
+        let hosted = threads(&handle);
+        hosted.poke(one);
+        let answered = async {
+            while turns_of(&handle, one).await < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(LONG, answered).await.unwrap();
+        assert!(!hosted.lingers(one).await);
+    })
+    .await;
+}
+
+/// How many turns the page of `thread` shows.
+async fn turns_of(handle: &Handle, thread: SubthreadId) -> usize {
+    match ask(handle, beside(thread, Request::Thread)).await {
+        Response::Thread { turns, .. } => turns.len(),
+        _ => 0,
+    }
+}
+
+/// The daemon of a thread opens again after each close (ADR
 /// `a-thread-keeps-the-profile-it-read`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_reads_its_profile_again_only_after_a_change() {
@@ -516,7 +617,9 @@ async fn a_thread_reads_its_profile_again_only_after_a_change() {
         let one = new_thread(&handle, "k-1").await;
         for n in 0..3 {
             say(&handle, one, &format!("c-{n}"), "a word").await;
+            threads(&handle).close_idle(one).await;
         }
+        assert_eq!(opens(&handle), 3);
         assert_eq!(reloads_sent(&home), 0, "nothing changed");
 
         std::fs::write(&first, text("Speak like an otter.")).unwrap();
@@ -529,6 +632,7 @@ async fn a_thread_reads_its_profile_again_only_after_a_change() {
             asked.contains("otter") && !asked.contains("heron"),
             "{asked}"
         );
+        threads(&handle).close_idle(one).await;
         say(&handle, one, "c-4", "a word").await;
         assert_eq!(reloads_sent(&home), 1, "one change");
     })
@@ -548,6 +652,7 @@ async fn a_thread_reads_its_profile_again_only_after_a_change() {
             asked.contains("stork") && !asked.contains("otter"),
             "{asked}"
         );
+        threads(&handle).close_idle(one).await;
         say(&handle, one, "c-6", "a word").await;
         assert_eq!(reloads_sent(&home), 2, "one restart");
     })

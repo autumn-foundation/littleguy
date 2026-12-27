@@ -145,6 +145,61 @@ async fn a_drop_never_loses_the_work_of_a_thread() {
     main.write("main.txt").await;
 }
 
+/// A write that is on its way when the main chat drops the project counts
+/// as work of the thread.
+#[tokio::test]
+async fn a_drop_waits_for_a_write_in_the_checkout_of_a_thread() {
+    let (_rig, holds, main, third) = chats();
+    main.ok("project_sync", json!({})).await;
+    third.ok("project_sync", json!({})).await;
+    let writing = holds.checkout("app", 3).await;
+    let wait = std::time::Duration::from_millis(300);
+    let edits = json!({"edits": [{"path": "late.txt", "create": "text\n"}]});
+    let edit = tokio::time::timeout(wait, third.call("project_edit", edits)).await;
+    assert!(edit.is_err(), "an edit takes its turn");
+    let mut drop_call = Box::pin(main.call("project_drop", json!({})));
+    let dropped = tokio::time::timeout(wait, &mut drop_call).await;
+    assert!(dropped.is_err(), "the drop waits");
+    std::fs::write(third.dir.join("third.txt"), "text\n").unwrap();
+    drop(writing);
+    let error = drop_call.await.unwrap_err().to_string();
+    assert!(error.contains("#3"), "{error}");
+    assert!(third.dir.join("third.txt").is_file());
+    // A write after the drop reads that the checkout is gone.
+    third.push("two").await.unwrap();
+    main.ok("project_drop", json!({})).await;
+    let edits = json!({"edits": [{"path": "late.txt", "create": "text\n"}]});
+    let error = third.refused("project_edit", edits).await;
+    assert!(error.contains("project_sync"), "{error}");
+    assert!(!third.dir.exists());
+}
+
+/// The mutant gate reads the commits of a thread in the shared git folder,
+/// also when the main chat has no checkout.
+#[cfg(feature = "mutants")]
+#[tokio::test]
+async fn the_gate_builds_the_arms_of_a_thread_without_a_main_checkout() {
+    let (rig, stores, _wake) = super::super::gate::tests::gated(true);
+    let holds = Arc::new(Holds::default());
+    let third = Chat::at(&rig, &holds, 3);
+    third.ok("project_sync", json!({})).await;
+    let edits = json!({"edits": [
+        {"path": "tests/new.rs", "create": "#[test]\nfn new() {}\n"},
+    ]});
+    third.ok("project_edit", edits).await;
+    let pushed = third.push("two").await.unwrap();
+    let id = pushed["mutant_gate"]["run"].as_i64().unwrap();
+    let run = stores.mutant_run(id).unwrap().unwrap();
+    let project = rig.projects.config.project("app").unwrap().clone();
+    let root = rig.dir.join(".mutants-test");
+    let (new, _) = rig
+        .projects
+        .build_arms(&project, &run, &root)
+        .await
+        .unwrap();
+    assert!(new.join("tests/new.rs").is_file());
+}
+
 #[tokio::test]
 async fn an_archive_keeps_work_that_no_branch_holds() {
     let (rig, holds, main, third) = chats();

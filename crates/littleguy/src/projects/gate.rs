@@ -418,7 +418,8 @@ impl Projects {
         arm: Arm,
     ) -> Result<PathBuf, String> {
         let git = self.shared_git(project);
-        if !git.exists() {
+        // The commits of a side thread are here without a main checkout.
+        if !git.is_made() {
             return Err(format!("{} is not checked out", project.name));
         }
         let dir = arm.dir(root);

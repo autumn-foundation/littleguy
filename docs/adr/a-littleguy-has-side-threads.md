@@ -124,6 +124,7 @@ conversation in the same file waits for the first one, whatever `lg` does.
   no change in it and a branch of the remote has each commit. Another checkout
   stays until the owner restores the thread. `project_drop` in the main chat
   refuses, and names the threads, while one has such work.
+  A removal waits for a write that is on its way, and then counts it.
 - **A project Sprite keeps one work tree.** A project with `sprite = true` has
   its files on its own Sprite, which has one work tree. There one conversation
   writes at a time: the first write of a turn takes it, `run_code` too, and

@@ -951,6 +951,8 @@ async fn sync(
     // The checkout is this conversation's own, so the others go on.
     let git = projects.git(project);
     #[cfg(feature = "subthreads")]
+    let _writes = projects.checkout(project).await;
+    #[cfg(feature = "subthreads")]
     {
         projects
             .link(project, &git)
@@ -1109,6 +1111,8 @@ fn project_edit(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             async move {
                 let project = projects.project(text(&input, "project")?)?;
                 let sprite = projects.on_sprite(project, Some(ctx.run_id.as_str()))?;
+                #[cfg(feature = "subthreads")]
+                let _writes = projects.checkout(project).await;
                 let git = projects.git(project);
                 if !git.exists() {
                     return Err(refuse(format!(
@@ -2036,7 +2040,7 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 #[cfg(feature = "subthreads")]
                 let _refs = projects.refs(project).await;
                 #[cfg(feature = "subthreads")]
-                projects.drop_threads(project).await?;
+                let _writes = projects.drop_threads(project).await?;
                 for folder in [&git.work_tree, &git.meta_dir] {
                     match std::fs::remove_dir_all(folder) {
                         Ok(()) => {}

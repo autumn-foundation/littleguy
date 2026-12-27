@@ -123,6 +123,7 @@ pub async fn tidy(dir: &Path, id: SubthreadId, holds: &Holds) {
             continue;
         }
         let _refs = holds.refs(&project).await;
+        let _writes = holds.checkout(&project, id.seat()).await;
         let git = local(dir, &project, id.seat());
         if !spent(&git).await {
             tracing::info!(%id, %project, "the checkout has work that no branch holds, so it stays");
@@ -191,6 +192,14 @@ impl Projects {
         }
     }
 
+    /// Waits until no other call writes or removes the checkout that this
+    /// conversation writes. A project Sprite has [`Self::hold`] for that.
+    pub(super) async fn checkout(&self, project: &Project) -> Option<OwnedMutexGuard<()>> {
+        let conversation = self.conversation.as_ref().filter(|_| !project.sprite)?;
+        let Conversation { seat, holds } = conversation;
+        Some(holds.checkout(&project.name, *seat).await)
+    }
+
     /// Makes the worktree of this conversation, when it has none yet. The
     /// HEAD names a branch that never exists, so the checkout counts as
     /// empty until a sync moves it.
@@ -225,20 +234,30 @@ impl Projects {
     }
 
     /// Removes the checkouts of the threads that hold nothing to lose,
-    /// before the git folder of `project` goes.
+    /// before the git folder of `project` goes. No thread writes its
+    /// checkout until the answer drops, so keep it until that folder is
+    /// gone. A write that comes after reads that the checkout is gone.
     ///
     /// # Errors
     ///
     /// Returns an error that names the threads with work that no branch of
     /// the remote holds. No checkout goes then.
-    pub(super) async fn drop_threads(&self, project: &Project) -> Result<(), AgentError> {
+    pub(super) async fn drop_threads(
+        &self,
+        project: &Project,
+    ) -> Result<Vec<OwnedMutexGuard<()>>, AgentError> {
+        let mut writes = Vec::new();
         if self.checkout_seat(project) != MAIN_SEAT {
-            return Ok(());
+            writes.extend(self.checkout(project).await);
+            return Ok(writes);
         }
         let dir = self.dir.get();
         let mut busy = Vec::new();
         let mut done = Vec::new();
         for seat in linked(&dir, &project.name) {
+            if let Some(Conversation { holds, .. }) = &self.conversation {
+                writes.push(holds.checkout(&project.name, seat).await);
+            }
             let git = local(&dir, &project.name, seat);
             if spent(&git).await {
                 done.push(git);
@@ -257,7 +276,7 @@ impl Projects {
         for git in done {
             remove(&git.work_tree).map_err(|e| refuse(e.to_string()))?;
         }
-        Ok(())
+        Ok(writes)
     }
 
     /// Checks that a push of `topic` to `branch` loses no commit of another

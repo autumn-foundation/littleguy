@@ -223,6 +223,14 @@ impl Git {
         }
     }
 
+    /// Whether the git folder is there, with or without a checkout of its
+    /// own. It can hold the commits of a side thread.
+    #[cfg(feature = "mutants")]
+    #[must_use]
+    pub fn is_made(&self) -> bool {
+        self.meta_dir.join("HEAD").is_file()
+    }
+
     /// Whether the project is checked out. A sync puts HEAD at a commit. A
     /// git folder whose HEAD still names a branch is new: its first sync did
     /// not end, or only a side thread has a checkout.

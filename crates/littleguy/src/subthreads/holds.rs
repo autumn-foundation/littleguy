@@ -3,7 +3,8 @@
 //!
 //! The main chat and its side threads have a checkout each, on one git
 //! folder. Two things stay shared. The refs of the git folder take one
-//! writer at a time, so a git call waits for the one before it. The work
+//! writer at a time, so a git call waits for the one before it. A removal
+//! of a checkout waits for a write in it in the same way. The work
 //! tree of a project Sprite is one for all: the first turn that writes it
 //! holds it until that turn ends, and another turn reads who holds it.
 
@@ -13,11 +14,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use littleguy_core::subthread::takes;
 use tokio::sync::OwnedMutexGuard;
 
+/// A lock that one call holds at a time.
+type Turn = Arc<tokio::sync::Mutex<()>>;
+
 /// Who holds each project.
 #[derive(Debug, Default)]
 pub struct Holds {
     by: Mutex<BTreeMap<String, u64>>,
-    refs: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// The turns of the short writes: the refs of a project, or its
+    /// checkout at a seat.
+    turns: Mutex<BTreeMap<(String, Option<u64>), Turn>>,
 }
 
 impl Holds {
@@ -53,9 +59,21 @@ impl Holds {
     /// Waits until no other git call moves the refs of `project`, and
     /// keeps them until the answer drops.
     pub async fn refs(&self, project: &str) -> OwnedMutexGuard<()> {
+        self.turn(project, None).await
+    }
+
+    /// Waits until no call writes or removes the checkout of `project` at
+    /// `seat`, and keeps it until the answer drops. A call that needs the
+    /// refs too takes them first.
+    pub async fn checkout(&self, project: &str, seat: u64) -> OwnedMutexGuard<()> {
+        self.turn(project, Some(seat)).await
+    }
+
+    /// Waits for the refs of `project`, or for its checkout at a seat.
+    async fn turn(&self, project: &str, seat: Option<u64>) -> OwnedMutexGuard<()> {
         let turn = {
-            let mut refs = self.refs.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::clone(refs.entry(project.to_owned()).or_default())
+            let mut turns = self.turns.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(turns.entry((project.to_owned(), seat)).or_default())
         };
         turn.lock_owned().await
     }

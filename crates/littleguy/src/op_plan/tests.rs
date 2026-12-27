@@ -416,3 +416,16 @@ proptest::proptest! {
         }
     }
 }
+
+/// The description asks for the update beside another call, as the block
+/// does. A turn that only updates the plan sends the whole request again.
+#[test]
+fn the_tool_asks_for_no_turn_of_its_own() {
+    let tool = tool();
+    let text = tool.description();
+    assert!(
+        text.contains("in the same turn as the next tool call"),
+        "{text}"
+    );
+    assert!(text.contains("needs no last update"), "{text}");
+}

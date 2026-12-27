@@ -902,58 +902,20 @@ pub(super) fn skill_url(name: &str) -> String {
     url
 }
 
-/// The answers that the tabs count from.
-struct Counts {
-    plans: Answer,
-    skills: Answer,
-    patches: Answer,
-    scripts: Answer,
-}
-
-impl Counts {
-    /// Asks the daemon for each listing.
-    async fn of(web: &Owner) -> Self {
-        Self {
-            plans: ask(web, Request::Plans).await,
-            skills: ask(web, Request::Skills).await,
-            patches: ask(web, Request::Patches).await,
-            scripts: ask(web, Request::Scripts).await,
-        }
-    }
-}
-
-/// The tabs of the workspace page, with `current` marked. The goals,
-/// skills and patches tabs count what waits for the owner. With `oob`, an
-/// htmx answer swaps the tabs too, so the counts stay right after a
-/// decision. The patches and scripts tabs show only when they are on.
-fn tabs(current: Tab, counts: &Counts, oob: bool) -> Markup {
-    let (plans, skills) = (&counts.plans, &counts.skills);
-    let waiting = match plans {
-        Answer::Plans { goals, .. } => goals.iter().filter(|g| g.status == "proposed").count(),
-        _ => 0,
-    };
-    // A draft whose evals still run does not wait for the owner yet.
-    let drafts = match skills {
-        Answer::Skills { drafts, .. } => drafts
-            .iter()
-            .filter(|draft| {
-                !draft
-                    .evals
-                    .as_ref()
-                    .is_some_and(|run| matches!(run.state.as_str(), "queued" | "running"))
-            })
-            .count(),
-        _ => 0,
-    };
-    let patches = match &counts.patches {
-        Answer::Patches { patches, .. } => {
-            Some(patches.iter().filter(|p| p.status == "waiting").count())
-        }
-        _ => None,
-    };
-    let scripts = match &counts.scripts {
-        Answer::Scripts { drafts, .. } => Some(drafts.len()),
-        _ => None,
+/// The tabs of the workspace page, with `current` marked and with what
+/// waits for the owner on each one. The page asks for the counts alone, so
+/// a view reads no listing but its own. With `oob`, an htmx answer swaps
+/// the tabs too, so the counts stay right after a decision. The patches and
+/// scripts tabs show only when they are on.
+async fn tabs(web: &Owner, current: Tab, oob: bool) -> Markup {
+    let (goals, skills, patches, scripts) = match ask(web, Request::TabCounts).await {
+        Answer::TabCounts {
+            goals,
+            skills,
+            patches,
+            scripts,
+        } => (goals, skills, patches, scripts),
+        _ => (0, 0, None, None),
     };
     let mark = |tab: Tab| (tab == current).then_some("page");
     html! {
@@ -961,14 +923,14 @@ fn tabs(current: Tab, counts: &Counts, oob: bool) -> Markup {
             a href=(Tab::Files.url(None)) aria-current=[mark(Tab::Files)] { "Files" }
             a href=(Tab::Goals.url(None)) aria-current=[mark(Tab::Goals)] {
                 "Goals"
-                @if waiting > 0 { span.count title="waiting for you" { (waiting) " waiting" } }
+                @if goals > 0 { span.count title="waiting for you" { (goals) " waiting" } }
             }
             a href=(Tab::Ideas.url(None)) aria-current=[mark(Tab::Ideas)] { "Ideas" }
             a href=(Tab::Notes.url(None)) aria-current=[mark(Tab::Notes)] { "Notes" }
             a href=(Tab::Memory.url(None)) aria-current=[mark(Tab::Memory)] { "Memory" }
             a href=(Tab::Skills.url(None)) aria-current=[mark(Tab::Skills)] {
                 "Skills"
-                @if drafts > 0 { span.count title="drafts wait for you" { (drafts) " waiting" } }
+                @if skills > 0 { span.count title="drafts wait for you" { (skills) " waiting" } }
             }
             @if let Some(waiting) = patches {
                 a href=(Tab::Patches.url(None)) aria-current=[mark(Tab::Patches)] {
@@ -1002,26 +964,32 @@ async fn workspace(
         Err(refused) => return *refused,
     };
     let tab = Tab::parse(open.tab.as_deref());
-    let counts = Counts::of(&web).await;
     let view = match tab {
         Tab::Files => files_view(&web, open.path.as_deref()).await,
-        Tab::Goals | Tab::Ideas => plans_view(tab, &counts.plans, open.id, None),
+        Tab::Goals | Tab::Ideas => plans_view(tab, &ask(&web, Request::Plans).await, open.id, None),
         Tab::Notes => notes_view(&ask(&web, Request::Notes).await, open.name.as_deref()),
         Tab::Memory => memory_view(&ask(&web, Request::MemoryLeft).await),
         Tab::Skills if open.new.is_some() => {
-            let form = SkillForm::of(&counts.skills, open.name.as_deref());
-            skills_view(&counts.skills, None, None, None, Some(&form))
+            let skills = ask(&web, Request::Skills).await;
+            let form = SkillForm::of(&skills, open.name.as_deref());
+            skills_view(&skills, None, None, None, Some(&form))
         }
-        Tab::Skills => skills_view(&counts.skills, open.id, open.name.as_deref(), None, None),
-        Tab::Patches => patches_view(&counts.patches, open.id, None),
-        Tab::Scripts => scripts::view(&counts.scripts, open.id, open.name.as_deref(), None),
+        Tab::Skills => {
+            let skills = ask(&web, Request::Skills).await;
+            skills_view(&skills, open.id, open.name.as_deref(), None, None)
+        }
+        Tab::Patches => patches_view(&ask(&web, Request::Patches).await, open.id, None),
+        Tab::Scripts => {
+            let scripts = ask(&web, Request::Scripts).await;
+            scripts::view(&scripts, open.id, open.name.as_deref(), None)
+        }
     };
     let count = unread::count(&web).await;
     let body = html! {
         (bar(csrf.token(), "/workspace", count))
         (memory_alert(&web))
         main.workspace {
-            (tabs(tab, &counts, false))
+            (tabs(&web, tab, false).await)
             (view)
         }
     };
@@ -1575,11 +1543,7 @@ async fn decide_plan(
     };
     // An accepted goal stays open. A gone item opens the first one.
     let view = plans_view(tab, &plans, Some(id), notice);
-    let counts = Counts {
-        plans,
-        ..Counts::of(&web).await
-    };
-    html! { (view) (tabs(tab, &counts, true)) }.into_response()
+    html! { (view) (tabs(&web, tab, true).await) }.into_response()
 }
 
 /// One skill, a draft or a file that does not load, as a document.
@@ -2513,19 +2477,13 @@ async fn add_skill(
     };
     let name = form.name.trim().to_owned();
     let answer = ask(&web, form.request()).await;
-    let (skills, view) = if matches!(answer, Answer::Skills { .. }) {
-        let view = skills_view(&answer, None, Some(&name), None, None);
-        (answer, view)
+    let view = if matches!(answer, Answer::Skills { .. }) {
+        skills_view(&answer, None, Some(&name), None, None)
     } else {
         let skills = ask(&web, Request::Skills).await;
-        let view = skills_view(&skills, None, None, Some(note(&answer)), Some(&form));
-        (skills, view)
+        skills_view(&skills, None, None, Some(note(&answer)), Some(&form))
     };
-    let counts = Counts {
-        skills,
-        ..Counts::of(&web).await
-    };
-    html! { (view) (tabs(Tab::Skills, &counts, true)) }.into_response()
+    html! { (view) (tabs(&web, Tab::Skills, true).await) }.into_response()
 }
 
 /// The owner's decision on a skill: accept or decline a draft, or retire a
@@ -2672,11 +2630,7 @@ async fn skill_decided(web: &Owner, request: Request) -> Response {
         (ask(web, Request::Skills).await, Some(note(&answer)))
     };
     let view = skills_view(&skills, open, accepted.as_deref(), notice, None);
-    let counts = Counts {
-        skills,
-        ..Counts::of(web).await
-    };
-    html! { (view) (tabs(Tab::Skills, &counts, true)) }.into_response()
+    html! { (view) (tabs(web, Tab::Skills, true).await) }.into_response()
 }
 
 /// The document of one patch: its title, status, warnings, body and diff,
@@ -2793,9 +2747,8 @@ async fn decide_patch(
         Answer::Patches { .. } => None,
         _ => Some(note(&answer)),
     };
-    let counts = Counts::of(&web).await;
-    let view = patches_view(&counts.patches, Some(id), notice);
-    html! { (view) (tabs(Tab::Patches, &counts, true)) }.into_response()
+    let view = patches_view(&ask(&web, Request::Patches).await, Some(id), notice);
+    html! { (view) (tabs(&web, Tab::Patches, true).await) }.into_response()
 }
 
 /// The owner accepts a script draft. The digest in the path is the one on
@@ -2878,9 +2831,8 @@ async fn script_answer(
         Answer::Scripts { .. } => None,
         _ => Some(note(answer)),
     };
-    let counts = Counts::of(web).await;
-    let view = scripts::view(&counts.scripts, id, name, notice);
-    html! { (view) (tabs(Tab::Scripts, &counts, true)) }.into_response()
+    let view = scripts::view(&ask(web, Request::Scripts).await, id, name, notice);
+    html! { (view) (tabs(web, Tab::Scripts, true).await) }.into_response()
 }
 
 /// Whether `path` names a Markdown file, in any case.

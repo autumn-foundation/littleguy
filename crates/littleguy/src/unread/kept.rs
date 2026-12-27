@@ -14,7 +14,7 @@
 use littleguy_core::unread::{TAIL, resume_at};
 use littleguy_stores::seen::NewsPlan;
 
-use super::{print, resume};
+use super::{news_from, print, resume_in};
 use crate::protocol::{KeptNews, SeenMark, Speaker, Turn};
 
 /// The thread as the loop reads it: the text turns, and the print of each
@@ -51,10 +51,18 @@ impl Spine {
         }
     }
 
+    /// The index of the first turn after `mark`, as [`super::resume`]
+    /// finds it. The spine holds the print of each turn, so it hashes none
+    /// again.
+    fn resume(&self, mark: Option<&SeenMark>) -> usize {
+        let prints: Vec<u64> = self.ends.iter().map(|end| self.prints[end - 1]).collect();
+        resume_in(&prints, mark)
+    }
+
     /// The count of messages up to and including the last turn that `mark`
     /// covers.
     fn seen_end(&self, mark: Option<&SeenMark>) -> usize {
-        resume(&self.turns, mark)
+        self.resume(mark)
             .checked_sub(1)
             .map_or(0, |last| self.ends[last])
     }
@@ -99,7 +107,7 @@ pub fn left<'a>(spine: &Spine, kept: &'a [KeptNews]) -> Vec<&'a KeptNews> {
 #[must_use]
 pub fn count(spine: &Spine, mark: Option<&SeenMark>, kept: &[KeptNews]) -> u64 {
     let gone = u64::try_from(left(spine, kept).len()).unwrap_or(u64::MAX);
-    super::count(&spine.turns, mark).saturating_add(gone)
+    news_from(&spine.turns, spine.resume(mark)).saturating_add(gone)
 }
 
 /// The ids of the rows of `kept` at `points` that `mark` covers: their
@@ -129,7 +137,7 @@ fn covered(
 pub fn keep(spine: &Spine, mark: Option<&SeenMark>, kept: &[KeptNews]) -> NewsPlan {
     let points = points(spine, kept);
     let mut drop = covered(spine, mark, kept, &points);
-    let fresh: Vec<usize> = (resume(&spine.turns, mark)..spine.turns.len())
+    let fresh: Vec<usize> = (spine.resume(mark)..spine.turns.len())
         .filter(|at| spine.turns[*at].from == Speaker::Unprompted)
         .map(|at| spine.ends[at])
         .filter(|end| !points.contains(end))

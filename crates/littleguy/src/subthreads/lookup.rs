@@ -13,6 +13,7 @@ use littleguy_stores::runtime_reads::RuntimeReads;
 use littleguy_stores::runtime_state::StateReader;
 use serde_json::{Value, json};
 
+use crate::daemon::Conversation;
 use crate::protocol::Turn;
 
 /// The name of the tool.
@@ -33,7 +34,7 @@ pub struct MainChat {
     /// The runtime database of the main chat.
     pub runtime: Arc<RuntimeReads>,
     /// The reader of its newest state.
-    pub state: Arc<StateReader>,
+    pub state: Arc<StateReader<Conversation>>,
     /// The assistant.
     pub assistant: AgentId,
 }

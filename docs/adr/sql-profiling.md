@@ -131,6 +131,13 @@ schema version. Four reads change:
   every item, by a JSON list of keys, so the count does not grow with the
   library. `cargo xtask profile sql --skills 32` measures it, and
   `docs/sql-profiles/skills-listing/` keeps the counters.
+- **The counts of the workspace tabs.** Each tab shows how much waits on
+  the goals, skills, patches and scripts tabs. A view of any tab read those
+  four listings whole for the four counts. Now the page asks for
+  `tab_counts`, which the waiting counts of a hook answer give, and a view
+  reads the listing of its own tab alone. `cargo xtask profile sql
+  --workspace 32` measures each tab over HTTP, and
+  `docs/sql-profiles/workspace-tabs/` keeps the counters.
 - **The trim of the tick log.** The log keeps the newest 500 ticks, and the
   newest 500 briefs also when they are older. So after a year almost every
   old row is a brief that stays. Each tick walked those rows for one that

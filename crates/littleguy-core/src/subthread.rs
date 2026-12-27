@@ -96,6 +96,16 @@ pub const fn takes(holder: Option<u64>, seat: u64) -> bool {
     // mirror-end takes
 }
 
+/// Whether the thread at `seat` may push a topic that the thread at `last`
+/// pushed before it. `follows` says that its checkout holds the commits of
+/// the branch, so the push loses none.
+#[must_use]
+pub const fn pushes(last: u64, seat: u64, follows: bool) -> bool {
+    // mirror-begin pushes
+    last == seat || follows
+    // mirror-end pushes
+}
+
 /// The marks of a conversation: what it holds that the owner did not write.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Marks {
@@ -133,6 +143,14 @@ pub const fn attended(by_main: bool, watched: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_push_never_drops_the_commits_of_another_thread() {
+        assert!(pushes(3, 3, false), "its own topic");
+        assert!(pushes(MAIN_SEAT, 3, true), "it goes on from the branch");
+        assert!(!pushes(MAIN_SEAT, 3, false));
+        assert!(!pushes(3, MAIN_SEAT, false));
+    }
 
     const PHASES: [Phase; 4] = [Phase::Idle, Phase::Working, Phase::Waiting, Phase::Archived];
     const EVENTS: [Event; 5] = [

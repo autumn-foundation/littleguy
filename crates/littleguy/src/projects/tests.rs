@@ -89,10 +89,14 @@ pub struct Rig {
     pub api: Arc<Remote>,
     tools: Vec<Arc<dyn Tool>>,
     #[cfg_attr(
-        not(any(feature = "mutants", feature = "project-sprite")),
+        not(any(
+            feature = "mutants",
+            feature = "project-sprite",
+            feature = "subthreads"
+        )),
         expect(
             dead_code,
-            reason = "the tests of the mutant gate and of a project Sprite read it"
+            reason = "the tests of the mutant gate, a project Sprite and a side thread read it"
         )
     )]
     pub projects: Arc<Projects>,

@@ -474,6 +474,30 @@ async fn a_thread_with_a_held_handle_follows_a_reload() {
     .await;
 }
 
+#[cfg(feature = "projects")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_removes_the_checkouts_of_the_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let projects = dir.path().join("projects");
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &config(), &model);
+    daemon.kit.projects_dir.set(projects.clone());
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        // Checkouts whose first sync did not end, so they hold nothing.
+        for seat in ["1", "2"] {
+            let meta = projects.join(".git/app/worktrees").join(seat);
+            std::fs::create_dir_all(&meta).unwrap();
+            std::fs::write(meta.join("HEAD"), "ref: refs/heads/none").unwrap();
+            std::fs::create_dir_all(projects.join(format!("app_{seat}"))).unwrap();
+        }
+        ask(&handle, Request::SubthreadArchive { thread: one }).await;
+        assert!(!projects.join("app_1").exists());
+        assert!(projects.join("app_2").is_dir(), "another thread");
+    })
+    .await;
+}
+
 /// The one folder of a thread under `dir`.
 fn dir_of_thread(dir: &Path) -> std::path::PathBuf {
     let mut folders = std::fs::read_dir(dir.join("threads")).unwrap();

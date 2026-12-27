@@ -27,6 +27,8 @@ pub mod no_change;
 pub mod secret_scan;
 #[cfg(feature = "project-sprite")]
 pub mod sprite;
+#[cfg(feature = "subthreads")]
+pub mod threads;
 #[cfg(feature = "project-sprite")]
 pub mod zerg;
 
@@ -136,6 +138,10 @@ pub struct Projects {
     /// The store of the no-change verdicts (ADR `no-change-is-a-pass`).
     /// Without it, `no_change_needed` is not offered.
     verdicts: Option<Arc<littleguy_stores::SqliteStores>>,
+    /// The conversation that these tools belong to. Without it, the
+    /// assistant has one conversation.
+    #[cfg(feature = "subthreads")]
+    conversation: Option<threads::Conversation>,
 }
 
 impl std::fmt::Debug for Projects {
@@ -200,6 +206,8 @@ impl Projects {
             zerg,
             attended: None,
             verdicts: None,
+            #[cfg(feature = "subthreads")]
+            conversation: None,
         })
     }
 
@@ -264,7 +272,15 @@ impl Projects {
                 project.name
             ))),
             Route::Refuse => Err(refuse(format!("`{}` is not a project", project.name))),
-            route => Ok(route),
+            Route::Sprite(place) => {
+                // The conversations share the work tree of a project Sprite.
+                #[cfg(feature = "subthreads")]
+                if run.is_some() {
+                    self.hold(project)?;
+                }
+                Ok(Route::Sprite(place))
+            }
+            route @ Route::Local => Ok(route),
         }
     }
 
@@ -334,8 +350,19 @@ impl Projects {
         })
     }
 
-    /// The git of `project`.
+    /// The git of the checkout of `project` that this conversation writes.
     fn git(&self, project: &Project) -> Git {
+        #[cfg(feature = "subthreads")]
+        if !project.sprite {
+            let (work_tree, meta_dir) = self.place(project);
+            return self.git_at(project, work_tree, meta_dir);
+        }
+        self.shared_git(project)
+    }
+
+    /// The git of the main checkout of `project`. It holds the objects and
+    /// the refs of each conversation, and it outlives a side thread.
+    fn shared_git(&self, project: &Project) -> Git {
         let dir = self.dir.get();
         // A project Sprite holds the work tree. Each git call runs in an
         // empty folder, which no file of the project reaches.
@@ -344,9 +371,14 @@ impl Projects {
         } else {
             dir.join(&project.name)
         };
+        self.git_at(project, work_tree, dir.join(".git").join(&project.name))
+    }
+
+    /// The git of `project` with these folders.
+    fn git_at(&self, project: &Project, work_tree: PathBuf, meta_dir: PathBuf) -> Git {
         Git::new(
             work_tree,
-            dir.join(".git").join(&project.name),
+            meta_dir,
             format!(
                 "{}/{}/{}.git",
                 self.config.git_url, project.integration, project.repo
@@ -750,6 +782,13 @@ async fn state(projects: &Projects, project: &Project) -> Result<Value, AgentErr
     if project.sprite {
         found["changed_note"] = json!(SPRITE_CHANGES_NOTE);
     }
+    #[cfg(feature = "subthreads")]
+    {
+        let threads = projects.threads_on(project);
+        if !threads.is_empty() {
+            found["side_threads_with_a_checkout"] = json!(threads);
+        }
+    }
     Ok(found)
 }
 
@@ -861,7 +900,9 @@ async fn sync(
     discard: bool,
     sprite: bool,
 ) -> Result<Value, AgentError> {
-    let git = projects.git(project);
+    #[cfg(feature = "subthreads")]
+    let refs = projects.refs(project).await;
+    let git = projects.shared_git(project);
     std::fs::create_dir_all(&git.work_tree).map_err(|e| refuse(e.to_string()))?;
     if !git.exists() {
         if let Some(parent) = git.meta_dir.parent() {
@@ -907,6 +948,17 @@ async fn sync(
     }
     #[cfg(not(feature = "project-sprite"))]
     let _ = sprite;
+    // The checkout is this conversation's own, so the others go on.
+    let git = projects.git(project);
+    #[cfg(feature = "subthreads")]
+    let _writes = projects.checkout(project).await;
+    #[cfg(feature = "subthreads")]
+    {
+        projects
+            .link(project, &git)
+            .map_err(|e| refuse(e.to_string()))?;
+        drop(refs);
+    }
     let status = git
         .ok(
             &["status", "--porcelain=v1", "--untracked-files=all"],
@@ -1059,6 +1111,8 @@ fn project_edit(projects: &Arc<Projects>) -> Arc<dyn Tool> {
             async move {
                 let project = projects.project(text(&input, "project")?)?;
                 let sprite = projects.on_sprite(project, Some(ctx.run_id.as_str()))?;
+                #[cfg(feature = "subthreads")]
+                let _writes = projects.checkout(project).await;
                 let git = projects.git(project);
                 if !git.exists() {
                     return Err(refuse(format!(
@@ -1157,7 +1211,11 @@ async fn push_branch(
     let branch = projects.branch(topic);
     // Check before the commit, so that a refused topic leaves the
     // checkout as it was.
+    #[cfg(feature = "subthreads")]
+    let _refs = projects.refs(project).await;
     refuse_clash(projects, &git, topic, &branch).await?;
+    #[cfg(feature = "subthreads")]
+    projects.may_push(&git, topic, &branch).await?;
     let base_ref = format!("refs/remotes/origin/{}", needed_base(&git, project).await?);
     // The index of a project Sprite tree lives to the end of the push.
     let (git, _index) = if sprite {
@@ -1180,6 +1238,8 @@ async fn push_branch(
         }
     };
     let (commit, committed) = commit_and_push(&git, &branch, &head, &tree, message).await?;
+    #[cfg(feature = "subthreads")]
+    projects.note_push(&git, topic, &commit).await;
     let stat = git
         .ok(&["diff", "--stat", &fork, &commit], false)
         .await
@@ -1555,24 +1615,13 @@ async fn draft_pr(
     title: &str,
     body: &str,
 ) -> Result<Value, AgentError> {
-    let git = projects.git(project);
+    // The conversations share the branches, so the one that pushed is not
+    // always the one that opens the PR.
+    let git = projects.shared_git(project);
     let branch = projects.branch(topic);
-    let head = if git.exists() {
-        git.ok(
-            &[
-                "rev-parse",
-                "--verify",
-                "-q",
-                &format!("refs/remotes/origin/{branch}"),
-            ],
-            false,
-        )
-        .await
-        .ok()
-    } else {
-        None
-    };
-    let Some(head) = head else {
+    let name = format!("refs/remotes/origin/{branch}");
+    let head = git.ok(&["rev-parse", "--verify", "-q", &name], false).await;
+    let Ok(head) = head else {
         return Err(refuse(format!(
             "{branch} was not pushed. Push it with propose_branch first"
         )));
@@ -1653,7 +1702,7 @@ async fn post_pr(
     title: &str,
     body: &str,
 ) -> Result<Value, AgentError> {
-    let base = needed_base(&projects.git(project), project).await?;
+    let base = needed_base(&projects.shared_git(project), project).await?;
     let request = json!({
         "title": title,
         "body": body,
@@ -1846,7 +1895,7 @@ fn tail(text: &str, max: usize) -> String {
 
 /// The CI of the branch of `topic`.
 async fn checks(projects: &Projects, project: &Project, topic: &str) -> Result<Value, AgentError> {
-    let git = projects.git(project);
+    let git = projects.shared_git(project);
     let branch = projects.branch(topic);
     let sha = remote_head(&git, &branch).await?;
     let (runs, complete) = check_runs(projects, project, &sha, &branch).await?;
@@ -2014,6 +2063,10 @@ fn project_drop(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                 let project = projects.project(text(&input, "project")?)?;
                 let sprite = projects.on_sprite(project, Some(ctx.run_id.as_str()))?;
                 let git = projects.git(project);
+                #[cfg(feature = "subthreads")]
+                let _refs = projects.refs(project).await;
+                #[cfg(feature = "subthreads")]
+                let _writes = projects.drop_threads(project).await?;
                 for folder in [&git.work_tree, &git.meta_dir] {
                     match std::fs::remove_dir_all(folder) {
                         Ok(()) => {}

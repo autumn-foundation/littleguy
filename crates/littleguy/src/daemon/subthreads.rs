@@ -100,6 +100,9 @@ pub(super) struct Folders {
     pub(super) config: Option<PathBuf>,
     #[cfg(feature = "projects")]
     pub(super) projects: Option<PathBuf>,
+    /// The folder of the project checkouts.
+    #[cfg(feature = "projects")]
+    pub(super) checkouts: crate::projects::Dir,
     #[cfg(feature = "scripts")]
     pub(super) scripts: Option<PathBuf>,
     #[cfg(feature = "skills")]
@@ -738,6 +741,31 @@ impl Threads {
         }
     }
 
+    /// Removes each project checkout of the thread `id` that holds nothing
+    /// to lose, after an archive. A thread that is back keeps its own.
+    #[cfg(feature = "projects")]
+    async fn tidy(&self, id: SubthreadId) {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            Arc::clone(slots.entry(id).or_default())
+        };
+        // No daemon of the thread opens while its checkouts go.
+        let closed = slot.lock().await;
+        let archived = self.known(id).map(|(seed, thread, _)| (seed, thread.phase));
+        if let Ok((seed, Phase::Archived)) = archived {
+            let dir = seed.folders.checkouts.get();
+            crate::projects::threads::tidy(&dir, id, &seed.seat.holds).await;
+        }
+        drop(closed);
+    }
+
+    /// [`Self::tidy`] beside the caller.
+    #[cfg(feature = "projects")]
+    fn tidy_beside(self: &Arc<Self>, id: SubthreadId) {
+        let threads = Arc::clone(self);
+        crate::sprite_task::spawn(async move { threads.tidy(id).await });
+    }
+
     /// Keeps the deadline of the thread `id` while it waits for a
     /// decision, so the tick of the host drives it then. Returns it.
     fn keep_wake(&self, daemon: &Daemon, id: SubthreadId) -> Option<i64> {
@@ -1001,7 +1029,12 @@ impl Threads {
             Request::Subthreads => self.listing(),
             Request::SubthreadOpen { key, title } => self.open_new(key, title.as_deref()),
             Request::SubthreadRename { thread, title } => self.rename(*thread, title),
-            Request::SubthreadArchive { thread } => self.shift(*thread, Event::Archive),
+            Request::SubthreadArchive { thread } => {
+                let answer = self.shift(*thread, Event::Archive);
+                #[cfg(feature = "projects")]
+                self.tidy(*thread).await;
+                answer
+            }
             Request::SubthreadRestore { thread } => self.shift(*thread, Event::Restore),
             Request::InSubthread { thread, request } => self.ask(*thread, request).await,
             Request::Approvals => return self.approvals(main).await,
@@ -1414,6 +1447,8 @@ impl Daemon {
                 config: self.config_dir().map(Path::to_path_buf),
                 #[cfg(feature = "projects")]
                 projects: kit.projects_base.clone(),
+                #[cfg(feature = "projects")]
+                checkouts: kit.projects_dir.clone(),
                 #[cfg(feature = "scripts")]
                 scripts: kit.scripts_default.clone(),
                 #[cfg(feature = "skills")]

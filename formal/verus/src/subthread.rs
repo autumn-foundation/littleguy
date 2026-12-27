@@ -107,6 +107,20 @@ pub fn takes(holder: Option<u64>, seat: u64) -> (r: bool)
     // mirror-end takes
 }
 
+// mirror: crates/littleguy-core/src/subthread.rs pushes
+pub fn pushes(last: u64, seat: u64, follows: bool) -> (r: bool)
+    ensures
+        // A push that drops commits drops those of its own thread only.
+        r && !follows ==> last == seat,
+        // A push that drops none always goes.
+        follows ==> r,
+        last == seat ==> r,
+{
+    // mirror-begin pushes
+    last == seat || follows
+    // mirror-end pushes
+}
+
 #[derive(Clone, Copy)]
 pub struct Marks {
     pub outside: bool,

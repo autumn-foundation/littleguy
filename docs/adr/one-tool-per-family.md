@@ -39,7 +39,7 @@ Two rules of littleguy keep a merge from being free:
   | Tool | Effect, label | Replaces |
   |---|---|---|
   | `plan` (`action`) | Internal | `add_idea`, `research_idea`, `conclude_idea`, `propose_goal`, `goal_progress` |
-  | `list_plans` (`draft`) | ReadOnly, untrusted | `list_plans`, `read_skill_draft` |
+  | `list_plans` (`goal`, `idea`, `draft`) | ReadOnly, untrusted | `list_plans`, `read_skill_draft` |
   | `wake` (`action`: `book`, `cancel`) | Internal | `wake_me`, `cancel_wake` |
   | `note` (`action`: `write`, `delete`) | Internal | `write_note`, `delete_note` |
   | `read_note` (no `name` lists) | ReadOnly, untrusted | `read_note`, `list_notes` |

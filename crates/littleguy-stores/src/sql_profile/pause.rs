@@ -65,10 +65,15 @@ impl Watch {
     /// The pause that runs up to `now` and that no note recorded yet. The
     /// watch thread can wake after a call that ended just after a resume,
     /// so a call reads this one too.
+    ///
+    /// The process can stop at any time up to one tick after the last note.
+    /// The pause counts from that note, so it is up to one tick too long.
+    /// A pause that counts too short leaves up to a second that looks like
+    /// a slow call.
     fn pending(&self, now: Instant) -> Option<Gap> {
         let since = now.checked_duration_since(self.last)?;
-        (since > TICK + LATE).then(|| Gap {
-            from: self.last + TICK,
+        (since > TICK + LATE).then_some(Gap {
+            from: self.last,
             to: now,
         })
     }

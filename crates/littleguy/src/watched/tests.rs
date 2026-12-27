@@ -6,7 +6,7 @@ use autumn_harvest_agent::{
 use tokio::sync::mpsc;
 
 use super::*;
-use crate::daemon::live::Piece;
+use crate::daemon::live::{Piece, STOPPED};
 
 fn ctx(call: &str) -> ToolContext {
     ctx_at(call, 0)
@@ -45,7 +45,7 @@ fn watched_by(live: &Arc<Live>, tools: bool) -> mpsc::Receiver<Piece> {
     if tools {
         live.watch_tools("m-1", tx, None);
     } else {
-        live.watch("m-1", tx);
+        live.watch("m-1", tx, false);
     }
     live.begin("m-1");
     live.expect("r");
@@ -97,6 +97,51 @@ async fn a_failed_call_ends_with_its_error() {
     let end = tool_of(rx.try_recv().unwrap());
     assert_eq!(end.phase, ToolPhase::Failed);
     assert!(end.output.unwrap().contains("no such file"));
+}
+
+/// ADR `the-chat-says-what-it-does`: a chat page learns what a call does
+/// and how it ends. No argument and no result goes on its wire.
+#[tokio::test]
+async fn a_chat_page_learns_what_a_call_does_and_not_its_arguments() {
+    let live = Arc::new(Live::default());
+    let (tx, mut rx) = mpsc::channel(8);
+    live.watch("m-1", tx, true);
+    live.begin("m-1");
+    live.expect("r");
+    let input = serde_json::json!({"text": "hi", "path": "a.md"});
+    Watched::wrap(echo(), &live)
+        .execute(input, &ctx("c-1"))
+        .await
+        .unwrap();
+    assert!(
+        Watched::wrap(broken(), &live)
+            .execute(serde_json::json!({}), &ctx("c-2"))
+            .await
+            .is_err()
+    );
+    let pieces: Vec<ToolPiece> = std::iter::from_fn(|| rx.try_recv().ok())
+        .map(tool_of)
+        .collect();
+    let seen: Vec<(ToolPhase, Option<&str>)> = pieces
+        .iter()
+        .map(|piece| (piece.phase, piece.about.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (ToolPhase::Start, Some("Using echo: a.md")),
+            (ToolPhase::Done, None),
+            (ToolPhase::Start, Some("Using broken")),
+            (ToolPhase::Failed, None),
+        ]
+    );
+    assert!(
+        pieces
+            .iter()
+            .all(|piece| piece.input.is_none() && piece.output.is_none())
+    );
+    // A page is no editor, so the editor tools refuse its op.
+    assert!(!live.sent_by_editor("r"));
 }
 
 #[tokio::test]

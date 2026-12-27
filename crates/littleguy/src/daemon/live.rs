@@ -35,8 +35,7 @@ pub enum Piece {
     /// Text that the model wrote.
     Text(String),
     /// A tool call starts or ends. Only a reader that asks for tool pieces
-    /// gets one (ADR `the-assistant-in-an-editor`).
-    #[cfg(feature = "acp")]
+    /// gets one (ADR `the-chat-says-what-it-does`).
     Tool(ToolPiece),
     /// The op asks the editor to read or write its files. Only a reader
     /// with an editor folder gets one.
@@ -46,16 +45,28 @@ pub enum Piece {
     Answer(Response),
 }
 
-/// A tool call of the watched run, as an editor shows it.
-#[cfg(feature = "acp")]
+/// A tool call of the watched run.
 pub type ToolPiece = crate::protocol::ToolPiece;
+
+/// How much of each tool call a reader gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Calls {
+    /// Nothing.
+    Hidden,
+    /// What it does and how it ends. A chat page shows no argument and no
+    /// result, so neither one goes on the wire.
+    Brief,
+    /// Its arguments and its result too. Only an editor gets them.
+    #[cfg(feature = "acp")]
+    Whole,
+}
 
 /// One reader of live pieces.
 #[derive(Debug)]
 struct Reader {
     pieces: mpsc::Sender<Piece>,
-    /// Whether the reader takes [`Piece::Tool`].
-    tools: bool,
+    /// How much of each [`Piece::Tool`] the reader takes.
+    calls: Calls,
     /// The folder that the editor of the reader lends to the op.
     #[cfg(feature = "acp")]
     editor: Option<crate::protocol::EditorFolder>,
@@ -107,11 +118,13 @@ impl Live {
         self.taps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sends the live text of `message_id` to `reader`.
-    pub fn watch(&self, message_id: &str, reader: mpsc::Sender<Piece>) {
+    /// Sends the live text of `message_id` to `reader`. With `tools`, the
+    /// reader also learns what each tool call does (ADR
+    /// `the-chat-says-what-it-does`).
+    pub fn watch(&self, message_id: &str, reader: mpsc::Sender<Piece>, tools: bool) {
         let reader = Reader {
             pieces: reader,
-            tools: false,
+            calls: if tools { Calls::Brief } else { Calls::Hidden },
             #[cfg(feature = "acp")]
             editor: None,
         };
@@ -130,7 +143,7 @@ impl Live {
     ) {
         let reader = Reader {
             pieces: reader,
-            tools: true,
+            calls: Calls::Whole,
             editor,
         };
         self.taps().readers.insert(message_id.to_owned(), reader);
@@ -139,10 +152,8 @@ impl Live {
     /// The reader of the current message, when `run_id` is the run of its
     /// op. The first run that writes becomes that run when it is not known
     /// yet.
-    fn reader_of(&self, run_id: &str, tool: bool) -> Option<mpsc::Sender<Piece>> {
-        self.with_reader(run_id, |reader| {
-            (reader.tools || !tool).then(|| reader.pieces.clone())
-        })
+    fn reader_of(&self, run_id: &str) -> Option<(mpsc::Sender<Piece>, Calls)> {
+        self.with_reader(run_id, |reader| Some((reader.pieces.clone(), reader.calls)))
     }
 
     /// `f` of the reader of the current message, when `run_id` is the run
@@ -179,11 +190,13 @@ impl Live {
 
     /// Whether an editor sent the message of the op of `run_id`. This is
     /// also true for an editor that lends no folder. Only an editor reader
-    /// takes tool pieces.
+    /// takes whole tool pieces.
     #[cfg(feature = "acp")]
     pub fn sent_by_editor(&self, run_id: &str) -> bool {
-        self.with_reader(run_id, |reader| reader.tools.then_some(()))
-            .is_some()
+        self.with_reader(run_id, |reader| {
+            (reader.calls == Calls::Whole).then_some(())
+        })
+        .is_some()
     }
 
     /// A new editor call id, and the receiver of its answer.
@@ -273,6 +286,26 @@ impl Live {
         taps.stopped && taps.run == Run::Id(run_id.to_owned())
     }
 
+    /// Why a tool call of `run_id` must not run, when the owner stopped its
+    /// op. Only an editor stops an op.
+    #[cfg_attr(
+        not(feature = "acp"),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "only an editor stops an op, and this build has none"
+        )
+    )]
+    pub fn refusal(&self, run_id: &str) -> Option<&'static str> {
+        #[cfg(feature = "acp")]
+        return self.stopped(run_id).then_some(STOPPED);
+        #[cfg(not(feature = "acp"))]
+        {
+            let _ = run_id;
+            None
+        }
+    }
+
     /// Whether the owner stopped the op of the current message. The mark
     /// goes, so one stop interrupts the run once.
     #[cfg(feature = "acp")]
@@ -282,12 +315,22 @@ impl Live {
 
     /// A tool call of `run_id` starts or ends. Only the reader of the op of
     /// the current message gets it, and only when it asked for tool pieces.
-    #[cfg(feature = "acp")]
     pub fn tool(&self, run_id: &str, piece: ToolPiece) {
-        if let Some(reader) = self.reader_of(run_id, true) {
-            // A sink must not block. A full or closed reader loses the piece.
-            let _ = reader.try_send(Piece::Tool(piece));
-        }
+        let Some((reader, calls)) = self.reader_of(run_id) else {
+            return;
+        };
+        let piece = match calls {
+            Calls::Hidden => return,
+            Calls::Brief => ToolPiece {
+                input: None,
+                output: None,
+                ..piece
+            },
+            #[cfg(feature = "acp")]
+            Calls::Whole => piece,
+        };
+        // A sink must not block. A full or closed reader loses the piece.
+        let _ = reader.try_send(Piece::Tool(piece));
     }
 
     /// Stops the pieces of `message_id`.
@@ -346,7 +389,7 @@ impl LiveSink for Live {
             LiveEvent::Start { .. } => self.traces.started(run_id),
             LiveEvent::Delta { text, .. } => self.traces.wrote(run_id, text),
         }
-        let Some(reader) = self.reader_of(run_id, false) else {
+        let Some((reader, _)) = self.reader_of(run_id) else {
             return;
         };
         let piece = match event {
@@ -374,7 +417,7 @@ mod tests {
     fn only_the_watched_message_of_the_drive_gets_its_pieces() {
         let live = Live::default();
         let (tx, mut rx) = mpsc::channel(8);
-        live.watch("m-1", tx);
+        live.watch("m-1", tx, false);
         live.send(&delta("before the drive"));
         live.begin("m-2");
         live.expect("r");
@@ -437,7 +480,7 @@ mod tests {
     fn with_no_run_before_the_first_run_that_writes_is_the_op() {
         let live = Live::default();
         let (tx, mut rx) = mpsc::channel(8);
-        live.watch("m-1", tx);
+        live.watch("m-1", tx, false);
         live.begin("m-1");
         live.expect_first();
         live.send(&delta("first"));
@@ -454,7 +497,7 @@ mod tests {
     fn a_full_or_forgotten_reader_loses_pieces_and_the_sink_never_blocks() {
         let live = Live::default();
         let (tx, mut rx) = mpsc::channel(1);
-        live.watch("m-1", tx);
+        live.watch("m-1", tx, false);
         live.begin("m-1");
         live.expect("r");
         live.send(&delta("a"));

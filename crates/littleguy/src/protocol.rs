@@ -105,6 +105,11 @@ pub enum Request {
         message_id: String,
         /// The text.
         text: String,
+        /// Whether the stream has a [`Piece::Tool`] line for each tool call
+        /// (ADR `the-chat-says-what-it-does`). An older client reads a line
+        /// that it does not know as the answer, so it must ask.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tools: bool,
     },
     /// A message for the assistant from an editor such as Zed, through `lg
     /// acp` (ADR `the-assistant-in-an-editor`). It streams as `chat_stream`
@@ -2679,7 +2684,8 @@ pub enum Piece {
         /// The text.
         text: String,
     },
-    /// A tool call starts or ends. Only an `editor_chat` gets it.
+    /// A tool call starts or ends. An `editor_chat` gets it, and a
+    /// `chat_stream` that asks with `tools`.
     Tool(ToolPiece),
     /// The op asks the editor to read or write its files. The bridge does
     /// it and sends an `editor_answer`.
@@ -2825,7 +2831,7 @@ pub enum ToolPhase {
     Failed,
 }
 
-/// A tool call of an op, as an editor shows it.
+/// A tool call of an op, as an editor or a chat page shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPiece {
     /// The key of the call: its run, its round and its provider id. The
@@ -2838,18 +2844,21 @@ pub struct ToolPiece {
     pub effect: String,
     /// What the call does now.
     pub phase: ToolPhase,
+    /// What the call does, as one short line for a person. Only a start
+    /// has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
     /// The arguments as compact JSON, cut to
-    /// [`MAX_TOOL_PIECE_CHARS`]. Only a start has them.
+    /// [`MAX_TOOL_PIECE_CHARS`]. Only a start for an editor has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
     /// The result or the error, cut to [`MAX_TOOL_PIECE_CHARS`]. Only an
-    /// end has it.
+    /// end for an editor has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
 }
 
 /// The most characters of the input or the output of a [`ToolPiece`].
-#[cfg(feature = "acp")]
 pub const MAX_TOOL_PIECE_CHARS: usize = 2_000;
 
 /// What one op spent: the model calls that its drive recorded in the cost
@@ -3820,7 +3829,8 @@ mod tests {
             "kind": "chat_stream", "message_id": "m-1", "text": "hello",
         }))
         .unwrap();
-        assert!(matches!(request, Request::ChatStream { .. }));
+        // An older client asks for no tool line, so it gets none.
+        assert!(matches!(request, Request::ChatStream { tools: false, .. }));
     }
 
     /// ADR `a-colleague-is-not-the-owner`: a colleague names itself on the
@@ -4741,6 +4751,7 @@ mod tests {
                 request: Box::new(Request::ChatStream {
                     message_id: String::from("cli-1"),
                     text: String::from("hello"),
+                    tools: true,
                 }),
             },
         ] {

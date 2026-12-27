@@ -572,6 +572,24 @@ struct Room<'a> {
     hints: &'a Markup,
 }
 
+/// What `name` does until its answer: whether it thinks or works, and its
+/// last tool calls (ADR `the-chat-says-what-it-does`). The chat script
+/// fills it.
+fn status_line(name: &str) -> Markup {
+    let thinking = format!("{name} is thinking…");
+    let working = format!("{name} is working…");
+    html! {
+        div #thinking aria-hidden="true" data-thinking=(thinking) data-working=(working) {
+            div.now {
+                span.dot {} span.dot {} span.dot {}
+                span.label { (thinking) }
+            }
+            p.earlier {}
+            ul.steps {}
+        }
+    }
+}
+
 /// The view of `room`: its turns, and the box to write in.
 fn conversation(room: &Room<'_>) -> Markup {
     html! {
@@ -583,10 +601,7 @@ fn conversation(room: &Room<'_>) -> Markup {
             div #scroller tabindex="0" role="region" aria-label="Conversation" {
                 div #thread aria-live="polite" { (room.turns) }
                 (room.pending)
-                div #thinking aria-hidden="true" {
-                    span.dot {} span.dot {} span.dot {}
-                    span.label { "littleguy is thinking…" }
-                }
+                (status_line("littleguy"))
                 (room.polls)
             }
             @if let Some(send) = room.send {

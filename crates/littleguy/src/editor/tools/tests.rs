@@ -252,7 +252,7 @@ fn the_tools_read_and_write_with_outside_text() {
 fn chat() -> (Arc<Live>, mpsc::Receiver<Piece>) {
     let live = Arc::new(Live::default());
     let (tx, rx) = mpsc::channel(8);
-    live.watch("m-1", tx);
+    live.watch("m-1", tx, false);
     live.begin("m-1");
     live.expect("r");
     (live, rx)
@@ -1210,6 +1210,7 @@ async fn a_dropped_call_sends_a_cancel_also_to_a_full_reader() {
                 tool: String::from("t"),
                 effect: String::from("read_only"),
                 phase: crate::protocol::ToolPhase::Start,
+                about: None,
                 input: None,
                 output: None,
             },

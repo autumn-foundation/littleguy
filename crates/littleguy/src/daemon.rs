@@ -2342,9 +2342,10 @@ impl Daemon {
     pub async fn handle_request(&mut self, uid: u32, request: Request) -> Response {
         let result = match request {
             // The socket server streams `chat_stream`. Here it is a chat.
-            Request::Chat { message_id, text } | Request::ChatStream { message_id, text } => {
-                self.chat_request(uid, message_id, text).await
-            }
+            Request::Chat { message_id, text }
+            | Request::ChatStream {
+                message_id, text, ..
+            } => self.chat_request(uid, message_id, text).await,
             Request::ChatFrom {
                 message_id,
                 from,
@@ -5008,22 +5009,28 @@ impl Handle {
     }
 
     /// Sends `text` to the assistant as the owner, and returns its pieces:
-    /// the text while the model writes it, then the answer. Without live
-    /// readers, the answer is the one piece. The chat runs to its end even
+    /// the text while the model writes it and what each tool call does, then
+    /// the answer. Without live readers, the answer is the one piece. The chat runs to its end even
     /// when the receiver goes.
     #[must_use]
     pub fn chat_live(&self, text: String) -> mpsc::Receiver<live::Piece> {
-        self.chat_live_as(crate::client::fresh_message_id(), text)
+        self.chat_live_as(crate::client::fresh_message_id(), text, true)
     }
 
     /// Sends `text` as [`Self::chat_live`] does, under the message id of
     /// the caller. A retry with the same id delivers once (the owner hook
-    /// of a control plane, ADR 0058).
+    /// of a control plane, ADR 0058). Only with `tools` does the reader
+    /// learn what each tool call does.
     #[must_use]
-    pub fn chat_live_as(&self, message_id: String, text: String) -> mpsc::Receiver<live::Piece> {
+    pub fn chat_live_as(
+        &self,
+        message_id: String,
+        text: String,
+        tools: bool,
+    ) -> mpsc::Receiver<live::Piece> {
         let (pieces, receiver) = mpsc::channel(live::LIVE_PIECES);
         if let Some(live) = &self.live {
-            live.watch(&message_id, pieces.clone());
+            live.watch(&message_id, pieces.clone(), tools);
         }
         let handle = self.clone();
         crate::sprite_task::spawn(
@@ -5835,9 +5842,10 @@ async fn answer_socket(
 /// What a stream of a chat shows of its message.
 #[derive(Debug, Clone)]
 enum Watch<'a> {
-    /// The text of the message with this id.
-    Text(&'a str),
-    /// The text and the tool calls of the message with this id (ADR
+    /// The text of the message with this id, and what each of its tool
+    /// calls does when the flag is set.
+    Text(&'a str, bool),
+    /// The text and the whole tool calls of the message with this id (ADR
     /// `the-assistant-in-an-editor`).
     #[cfg(feature = "acp")]
     Tools(&'a str, Option<crate::protocol::EditorFolder>),
@@ -5853,8 +5861,8 @@ async fn stream_chat(
 ) -> Result<Response> {
     let (pieces, taken) = mpsc::channel(live::LIVE_PIECES);
     let message_id = match watch {
-        Watch::Text(message_id) => {
-            taps.watch(message_id, pieces);
+        Watch::Text(message_id, tools) => {
+            taps.watch(message_id, pieces, tools);
             message_id
         }
         #[cfg(feature = "acp")]
@@ -5939,7 +5947,6 @@ pub fn wire_piece(piece: live::Piece) -> Option<crate::protocol::Piece> {
     match piece {
         live::Piece::Restart => Some(crate::protocol::Piece::Restart),
         live::Piece::Text(text) => Some(crate::protocol::Piece::Delta { text }),
-        #[cfg(feature = "acp")]
         live::Piece::Tool(piece) => Some(crate::protocol::Piece::Tool(piece)),
         #[cfg(feature = "acp")]
         live::Piece::EditorCall(call) => Some(crate::protocol::Piece::EditorCall(call)),
@@ -6026,12 +6033,16 @@ async fn respond(
         request => request,
     };
     Ok(match request {
-        Request::ChatStream { message_id, text } => {
+        Request::ChatStream {
+            message_id,
+            text,
+            tools,
+        } => {
             let request = Request::Chat {
                 message_id: message_id.clone(),
                 text,
             };
-            let watch = Watch::Text(&message_id);
+            let watch = Watch::Text(&message_id, tools);
             stream_chat(uid, request, watch, tx, taps, write).await?
         }
         #[cfg(feature = "acp")]

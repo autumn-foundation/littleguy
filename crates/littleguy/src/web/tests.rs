@@ -1106,6 +1106,45 @@ async fn the_owner_hook_streams_a_chat_as_lines() {
     assert!(matches!(answer, Response::Duplicate { .. }), "{again}");
 }
 
+/// ADR `the-chat-says-what-it-does`: a `chat_stream` that asks learns what
+/// each tool call does. One that does not ask gets the lines of before,
+/// because an older zerg takes a line that it does not know as the answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hook_says_what_each_tool_call_does_only_to_a_caller_that_asks() {
+    let rig = rig_on(&owner_hooked(), None, Arc::new(Saver)).await;
+    let mut lines = Vec::new();
+    for (id, asks) in [("zerg-t1", true), ("zerg-t2", false)] {
+        let mut request = serde_json::json!({
+            "kind": "chat_stream",
+            "message_id": id,
+            "text": "save notes/tea.md green tea",
+        });
+        if asks {
+            request["tools"] = serde_json::json!(true);
+        }
+        let call = serde_json::json!({"owner": "mark", "request": request}).to_string();
+        let body = owner_call(&rig.client, Some(OWNER_TOKEN), &call)
+            .await
+            .text();
+        let tools: Vec<serde_json::Value> = body
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["kind"] == "tool")
+            .collect();
+        lines.push(tools);
+    }
+    let [asked, silent] = &lines[..] else {
+        panic!("two calls: {lines:?}");
+    };
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_eq!(asked[0]["phase"], "start");
+    assert_eq!(asked[0]["about"], "Writing notes/tea.md");
+    assert_eq!(asked[1]["phase"], "done");
+    assert_eq!(asked[0]["call"], asked[1]["call"]);
+    assert!(asked.iter().all(|line| line.get("output").is_none()));
+    assert!(silent.is_empty(), "{silent:?}");
+}
+
 /// A bridge behind a control plane sends the editor kinds to the owner
 /// hook (ADR `the-assistant-in-an-editor`).
 #[cfg(feature = "acp")]

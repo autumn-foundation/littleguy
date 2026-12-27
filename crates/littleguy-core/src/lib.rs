@@ -3,6 +3,7 @@
 //! The crate holds no I/O. The binary crate reads the config file and the
 //! sockets, then asks [`route`] where each inbound message goes.
 
+pub mod activity;
 pub mod addr;
 pub mod ahead;
 pub mod answer_retry;

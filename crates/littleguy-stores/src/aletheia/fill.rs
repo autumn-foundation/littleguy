@@ -13,16 +13,21 @@
 //! write waits at most for one batch write, never for the model.
 
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
-use autumn_plugin_aletheiadb::{AletheiaDbError, NodeView, WriteTx};
+use autumn_plugin_aletheiadb::{AletheiaDbError, NodeView, WriteTx, aletheiadb};
 use serde_json::Value;
 
 use super::edges::EDGES_PER_WRITE;
-use super::graph::{EMBEDDING, Reads, find_all, patch, vector};
+use super::graph::{EMBEDDING, Reads, each_node, patch, vector};
 use super::reembed::{EMBEDDED, Settings, input};
 use super::{AletheiaStores, agent, now_ms};
 use crate::memory_health::Fill;
+
+/// The time that one scan of a label gets: the most that the engine allows.
+/// A wake of the machine in the middle can use up the default of 30 s.
+const SCAN_TIME: Duration = Duration::from_mins(5);
 
 /// True when `node` has no vector of `dims` values.
 pub(super) fn waits(node: &NodeView, dims: usize) -> bool {
@@ -37,13 +42,13 @@ pub(super) fn waits(node: &NodeView, dims: usize) -> bool {
 pub(super) fn waiting_in(tx: &impl Reads, dims: usize) -> Result<Vec<Waiting>, AletheiaDbError> {
     let mut out = Vec::new();
     for label in EMBEDDED {
-        for node in find_all(tx, label, "kind", label)? {
+        each_node(tx, label, |node| {
             if waits(&node, dims)
                 && let Some(text) = input(label, &node)
             {
                 out.push((node.id, label, text));
             }
-        }
+        })?;
     }
     Ok(out)
 }
@@ -198,9 +203,51 @@ impl AletheiaStores {
     }
 
     /// The nodes that wait for a vector of `dims` values and have a text.
+    ///
+    /// Each pass looks at every node, and most often none waits. So it
+    /// streams the nodes inside the engine first, and copies only the nodes
+    /// that wait. A vector as a [`Value`] is many times larger.
     async fn waiting(&self, dims: usize) -> Result<Vec<Waiting>, AgentError> {
+        let ids = self
+            .db
+            .with_engine("memory_waiting", move |engine| {
+                let mut out = Vec::new();
+                for label in EMBEDDED {
+                    let nodes = engine.query().scan_label(label).with_timeout(SCAN_TIME);
+                    for row in engine.execute_query(nodes.build())? {
+                        let row = row?;
+                        let Some(node) = row.as_node() else {
+                            continue;
+                        };
+                        let vector = node.properties.get(EMBEDDING);
+                        if vector
+                            .and_then(|value| value.as_vector())
+                            .is_none_or(|values| values.len() != dims)
+                        {
+                            out.push((node.id.as_u64(), label));
+                        }
+                    }
+                }
+                Ok::<_, aletheiadb::Error>(out)
+            })
+            .await
+            .map_err(|e| agent(&e))?;
         self.db
-            .read(move |tx| waiting_in(tx, dims))
+            .read(move |tx| {
+                let mut out = Vec::new();
+                for (id, label) in ids {
+                    let node = match tx.get_node(id) {
+                        Err(AletheiaDbError::NotFound(_)) => continue,
+                        found => found?,
+                    };
+                    if waits(&node, dims)
+                        && let Some(text) = input(label, &node)
+                    {
+                        out.push((id, label, text));
+                    }
+                }
+                Ok(out)
+            })
             .await
             .map_err(|e| agent(&e))
     }
@@ -250,7 +297,7 @@ impl AletheiaStores {
             .read(|tx| {
                 let mut held = Vec::new();
                 for label in EMBEDDED {
-                    for node in find_all(tx, label, "kind", label)? {
+                    each_node(tx, label, |node| {
                         if node
                             .properties
                             .get(EMBEDDING)
@@ -258,7 +305,7 @@ impl AletheiaStores {
                         {
                             held.push(node.id);
                         }
-                    }
+                    })?;
                 }
                 Ok(held)
             })

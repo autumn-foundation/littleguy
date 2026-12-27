@@ -510,9 +510,10 @@ async fn a_move_keeps_the_history_of_a_fact() {
     let removed = store
         .db
         .read(|tx| {
-            Ok(tx
-                .find(FACT, "text", &Value::from("fact 9 about tea"))?
-                .len())
+            Ok(find_all(tx, FACT, "kind", FACT)?
+                .iter()
+                .filter(|node| node.properties["text"] == "fact 9 about tea")
+                .count())
         })
         .await
         .unwrap();

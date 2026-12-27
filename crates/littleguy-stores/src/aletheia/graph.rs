@@ -11,6 +11,8 @@
 use autumn_plugin_aletheiadb::{AletheiaDbError, EdgeView, NodeView, ReadTx, WriteTx};
 use serde_json::{Map, Value};
 
+use super::lookup::covered;
+
 /// The label of the node that holds the blocks of one scope.
 pub const SCOPE: &str = "MemoryScope";
 /// The label of one version of one memory entry.
@@ -117,7 +119,7 @@ pub trait Reads {
     /// The node `id` as the transaction sees it.
     fn node(&self, id: u64) -> Result<NodeView, AletheiaDbError>;
     /// The ids of the nodes with `label` whose `property` equals `value`,
-    /// in id order.
+    /// in id order. A lookup by a key has a property index (`lookup`).
     fn find(&self, label: &str, property: &str, value: &Value)
     -> Result<Vec<u64>, AletheiaDbError>;
     /// The current edges `label` out of the node `id`.
@@ -138,6 +140,7 @@ impl Reads for WriteTx<'_> {
         property: &str,
         value: &Value,
     ) -> Result<Vec<u64>, AletheiaDbError> {
+        debug_assert!(covered(label, property), "{label}.{property} has no index");
         self.find_nodes(label, property, value)
     }
 
@@ -162,6 +165,7 @@ impl Reads for ReadTx<'_> {
         property: &str,
         value: &Value,
     ) -> Result<Vec<u64>, AletheiaDbError> {
+        debug_assert!(covered(label, property), "{label}.{property} has no index");
         self.find_nodes(label, property, value)
     }
 
@@ -197,6 +201,19 @@ pub fn find_all(
         .into_iter()
         .map(|id| tx.node(id))
         .collect()
+}
+
+/// Runs `each` on every node with `label`, in id order. It holds one node
+/// at a time, because a node with its vector is large in this form.
+pub fn each_node(
+    tx: &impl Reads,
+    label: &str,
+    mut each: impl FnMut(NodeView),
+) -> Result<(), AletheiaDbError> {
+    for id in tx.find(label, "kind", &Value::from(label))? {
+        each(tx.node(id)?);
+    }
+    Ok(())
 }
 
 /// The 64-bit FNV-1a hash. It is stable across builds, so a journal keeps

@@ -52,6 +52,7 @@ pub(crate) mod graph;
 pub mod health;
 mod index;
 mod log;
+mod lookup;
 mod mirror;
 #[cfg(all(feature = "entity-graph", feature = "semantic-reasoning"))]
 mod paths;
@@ -617,11 +618,7 @@ impl AletheiaStores {
             _lock: lock,
         };
         let embedded_ms = named("the check of the embedder", store.check_meta().await)?;
-        #[cfg(feature = "entity-graph")]
-        named(
-            "the index of the entities",
-            entities::index(&store.db).await,
-        )?;
+        named("the index of the lookups", lookup::index(&store.db).await)?;
         named(
             "the mark of the mentions",
             store.mark_mentions(cfg!(feature = "entity-graph")).await,

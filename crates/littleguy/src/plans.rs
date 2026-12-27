@@ -18,8 +18,9 @@
 //! holds each family of changes, with an `action` (ADR
 //! `one-tool-per-family`). `plan` files, researches and concludes ideas,
 //! and proposes and works on goals. It takes back its own write, so it
-//! lives in `plan_tool`. `list_plans` lists them all, and with a `draft`
-//! it reads one skill draft in full. Reads and changes stay in two tools:
+//! lives in `plan_tool`. `list_plans` lists them all, in short
+//! (ADR `a-short-list-of-plans`). With a `goal`, an `idea` or a `draft`, it
+//! reads that one in full. Reads and changes stay in two tools:
 //! a run that may only read keeps `list_plans`.
 //!
 //! `wake` books a wake: a look at something again at a later time
@@ -140,6 +141,98 @@ fn idea_json(idea: &Idea) -> Value {
         "filed": time(Some(idea.created_ms)),
         "notes": notes_json(&idea.notes),
     })
+}
+
+/// When the newest of `notes` was written.
+#[cfg(feature = "plans")]
+fn last_note(notes: &[Note]) -> Value {
+    time(notes.last().map(|note| note.at_ms))
+}
+
+/// One goal of the listing (ADR `a-short-list-of-plans`). A due goal shows
+/// in full, because the run works on it now. Any other goal leaves out its
+/// `why` and its notes, and `list_plans` with `goal` reads them.
+#[cfg(feature = "plans")]
+fn listed_goal(goal: &Goal, now: i64) -> Value {
+    let mut listed = goal_json(goal, now);
+    if listed["due"] == json!(false)
+        && let Some(fields) = listed.as_object_mut()
+    {
+        fields.remove("why");
+        fields.remove("notes");
+        fields.insert(String::from("last_note"), last_note(&goal.notes));
+    }
+    listed
+}
+
+/// One open idea of the listing, without its body and its notes.
+/// `list_plans` with `idea` reads them.
+#[cfg(feature = "plans")]
+fn listed_idea(idea: &Idea) -> Value {
+    json!({
+        "id": idea.id,
+        "title": idea.title,
+        "filed": time(Some(idea.created_ms)),
+        "last_note": last_note(&idea.notes),
+    })
+}
+
+/// One goal in full, for `list_plans` with a `goal`.
+#[cfg(feature = "plans")]
+fn read_goal(stores: &SqliteStores, goal: i64, now: i64) -> Result<Value, AgentError> {
+    let plans = stores.plans()?;
+    let found = plans.goals.iter().find(|row| row.id == goal);
+    found
+        .map(|row| json!({"goal": goal_json(row, now)}))
+        .ok_or_else(|| {
+            refuse(format!(
+                "no goal {goal} is active or proposed. list_plans with no goal lists them"
+            ))
+        })
+}
+
+/// One open or answered idea in full, for `list_plans` with an `idea`.
+#[cfg(feature = "plans")]
+fn read_idea(stores: &SqliteStores, idea: i64) -> Result<Value, AgentError> {
+    let plans = stores.plans()?;
+    let find = |ideas: &[Idea]| ideas.iter().find(|row| row.id == idea).map(idea_json);
+    find(&plans.ideas)
+        .map(|open| json!({"idea": open}))
+        .or_else(|| find(&plans.answered).map(|done| json!({"answered_idea": done})))
+        .ok_or_else(|| {
+            refuse(format!(
+                "no idea {idea} is open or newly answered. list_plans with no idea lists them"
+            ))
+        })
+}
+
+/// The one item that `input` asks `list_plans` to read in full, or `None`
+/// for the listing.
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+fn read_one(stores: &SqliteStores, input: &Value) -> Result<Option<Value>, AgentError> {
+    let asked: Vec<&str> = ["goal", "idea", "draft"]
+        .into_iter()
+        .filter(|name| !input[*name].is_null())
+        .collect();
+    if asked.len() > 1 {
+        return Err(AgentError::new(
+            ErrorKind::Tool,
+            format!("give only one of {} in a call", asked.join(", ")),
+        ));
+    }
+    match asked.first() {
+        #[cfg(feature = "plans")]
+        Some(&"goal") => read_goal(stores, id(input, "goal")?, now_ms()).map(Some),
+        #[cfg(feature = "plans")]
+        Some(&"idea") => read_idea(stores, id(input, "idea")?).map(Some),
+        #[cfg(feature = "skills")]
+        Some(&"draft") => read_skill_draft(stores, id(input, "draft")?).map(Some),
+        _ => {
+            // A build with only the wakes has no item to read.
+            let _ = stores;
+            Ok(None)
+        }
+    }
 }
 
 /// The tool calls of a run so far, by run id (ADR 0028). It is empty in a
@@ -357,7 +450,10 @@ fn list_plans_description() -> String {
             " An active goal is yours to work on; a goal with `due` true needs a check now. \
              A proposed goal waits for the owner to accept it. An idea is something to plan \
              and research. `ideas` holds the open ones; `answered_ideas` names the newest \
-             that you concluded, so you do not file them again. Change them with plan.",
+             that you concluded, so you do not file them again. A due goal shows in full. Each \
+             other goal and each idea shows without its text: with `goal` or `idea`, this tool \
+             reads that one in full in place of the list. Read one before you work on it. \
+             Change them with plan.",
         );
     }
     if cfg!(feature = "followups") {
@@ -406,6 +502,29 @@ pub fn tools(
     tools.collect()
 }
 
+/// The input of `list_plans`: the id of one item to read in full, for each
+/// kind of this build.
+#[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
+fn list_plans_schema() -> Value {
+    let kinds = [
+        ("goal", "a goal", cfg!(feature = "plans")),
+        ("idea", "an idea", cfg!(feature = "plans")),
+        ("draft", "a skill draft", cfg!(feature = "skills")),
+    ];
+    let properties: serde_json::Map<String, Value> = kinds
+        .into_iter()
+        .filter(|(_, _, on)| *on)
+        .map(|(name, what, _)| {
+            let says = format!("The id of {what} to read in full.");
+            (
+                name.to_owned(),
+                json!({"type": "integer", "description": says}),
+            )
+        })
+        .collect();
+    json!({"type": "object", "properties": properties})
+}
+
 /// `list_plans`: the goals, ideas, wakes and skill drafts of this build.
 #[cfg(any(feature = "plans", feature = "followups", feature = "skills"))]
 fn list_plans(
@@ -415,27 +534,18 @@ fn list_plans(
     let list = Arc::clone(stores);
     #[cfg(feature = "skills")]
     let shelf = skills.clone();
-    #[cfg(feature = "skills")]
-    let schema = json!({"type": "object", "properties": {
-        "draft": {"type": "integer", "description": "The id of a skill draft to read in full."},
-    }});
-    #[cfg(not(feature = "skills"))]
-    let schema = json!({"type": "object", "properties": {}});
     FnTool::new(
         "list_plans",
         list_plans_description(),
-        schema,
+        list_plans_schema(),
         move |input| {
             let stores = Arc::clone(&list);
             #[cfg(feature = "skills")]
             let shelf = shelf.clone();
             async move {
-                #[cfg(feature = "skills")]
-                if !input["draft"].is_null() {
-                    return read_skill_draft(&stores, id(&input, "draft")?);
+                if let Some(one) = read_one(&stores, &input)? {
+                    return Ok(one);
                 }
-                #[cfg(not(feature = "skills"))]
-                let _ = input;
                 #[cfg(any(feature = "plans", feature = "followups"))]
                 let now = now_ms();
                 let listing = json!({});
@@ -489,9 +599,9 @@ fn list_plans(
                     listing["goals"] = plans
                         .goals
                         .iter()
-                        .map(|goal| goal_json(goal, now))
+                        .map(|goal| listed_goal(goal, now))
                         .collect();
-                    listing["ideas"] = plans.ideas.iter().map(idea_json).collect();
+                    listing["ideas"] = plans.ideas.iter().map(listed_idea).collect();
                     // The answered ideas by name only, so a tick does not
                     // file one again, and does not read its notes again.
                     listing["answered_ideas"] = plans
@@ -1699,6 +1809,120 @@ mod tests {
         let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
         let first = add_idea(&stores, "A", &ctx("call_0", 0)).await;
         assert_ne!(add_idea(&stores, "B", &ctx("call_0", 1)).await, first);
+    }
+
+    /// `list_plans` over `stores`, as this build has it.
+    #[cfg(feature = "plans")]
+    fn listing_tool(stores: &Arc<SqliteStores>) -> Arc<dyn Tool> {
+        list_plans(
+            stores,
+            #[cfg(feature = "skills")]
+            &SkillsDir::default(),
+        )
+    }
+
+    /// Only a due goal shows its text in the listing. Each other goal and
+    /// each idea opens by its id.
+    #[cfg(feature = "plans")]
+    #[tokio::test]
+    async fn list_plans_shows_text_only_for_a_due_goal_and_reads_one_by_id() {
+        let stores = Arc::new(SqliteStores::open_in_memory().unwrap());
+        let plan = plan_tool(&stores);
+        let idea = add_idea(&stores, "Links", &ctx("c0", 0)).await;
+        plan.execute(
+            json!({"action": "research_idea", "idea": idea, "note": "3 broken."}),
+            &ctx("c1", 0),
+        )
+        .await
+        .unwrap();
+        let mut goals = Vec::new();
+        for (n, title) in ["Due", "Later"].into_iter().enumerate() {
+            let goal = plan
+                .execute(
+                    json!({"action": "propose_goal", "title": title, "why": "Dead ends.",
+                           "check_every_minutes": 60}),
+                    &ctx(&format!("g{n}"), 0),
+                )
+                .await
+                .unwrap()["goal"]
+                .as_i64()
+                .unwrap();
+            goals.push(goal);
+        }
+        // The first check of an accepted goal is due one interval later.
+        let hour = 60 * 60 * 1000;
+        stores.accept_goal(goals[0], now_ms() - 2 * hour).unwrap();
+        stores.accept_goal(goals[1], now_ms()).unwrap();
+        plan.execute(
+            json!({"action": "goal_progress", "goal": goals[1], "note": "Fixed two."}),
+            &ctx("c2", 0),
+        )
+        .await
+        .unwrap();
+
+        let list = listing_tool(&stores);
+        let listed = list.execute(json!({}), &ctx("l0", 0)).await.unwrap();
+        let row = |id: i64| {
+            listed["goals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == json!(id))
+                .unwrap()
+                .clone()
+        };
+        let due = row(goals[0]);
+        assert_eq!(
+            (&due["due"], &due["why"]),
+            (&json!(true), &json!("Dead ends."))
+        );
+        assert_eq!(due["notes"], json!([]));
+        let later = row(goals[1]);
+        assert_eq!(
+            (&later["due"], &later["title"]),
+            (&json!(false), &json!("Later"))
+        );
+        assert!(later["last_note"].is_string(), "{later}");
+        assert!(later.get("why").is_none() && later.get("notes").is_none());
+        let short = &listed["ideas"][0];
+        assert_eq!(
+            (&short["id"], &short["title"]),
+            (&json!(idea), &json!("Links"))
+        );
+        assert!(short["last_note"].is_string(), "{short}");
+        assert!(short.get("body").is_none() && short.get("notes").is_none());
+
+        let read = |input: Value, call: &'static str| {
+            let list = Arc::clone(&list);
+            async move { list.execute(input, &ctx(call, 0)).await }
+        };
+        let goal = read(json!({"goal": goals[1]}), "l1").await.unwrap();
+        assert_eq!(goal["goal"]["why"], "Dead ends.");
+        assert_eq!(goal["goal"]["notes"][0]["text"], "Fixed two.");
+        assert!(goal.get("ideas").is_none(), "a goal in place of the list");
+        let full = read(json!({"idea": idea}), "l2").await.unwrap();
+        assert_eq!(full["idea"]["body"], "why");
+        assert_eq!(full["idea"]["notes"][0]["text"], "3 broken.");
+
+        // An answered idea still opens by its id.
+        plan.execute(
+            json!({"action": "conclude_idea", "idea": idea, "note": "All fixed."}),
+            &ctx("c3", 0),
+        )
+        .await
+        .unwrap();
+        let answered = read(json!({"idea": idea}), "l3").await.unwrap();
+        assert_eq!(answered["answered_idea"]["notes"][1]["text"], "All fixed.");
+
+        for (input, says) in [
+            (json!({"goal": 99}), "no goal 99"),
+            (json!({"idea": 99}), "no idea 99"),
+            (json!({"idea": "1st"}), "`idea` must be a whole number"),
+            (json!({"goal": 1, "idea": 1}), "only one of goal, idea"),
+        ] {
+            let error = read(input, "l4").await.unwrap_err();
+            assert!(error.message().contains(says), "{error}");
+        }
     }
 
     /// A context with no plans feature to need it.

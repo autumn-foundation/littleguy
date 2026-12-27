@@ -104,6 +104,10 @@ enum Command {
     /// Publish `dist/` as a GitHub release: a push to `main` replaces the
     /// `edge` prerelease, and a `v*` tag makes its release. CI only.
     Release,
+    /// Add `dist/` to the release of the same commit, for a build that ends
+    /// after `release`. It adds nothing when a newer build replaced `edge`.
+    /// CI only.
+    ReleaseAdd,
     /// Follow the README `Try it` block and the `lg.toml.example` header
     /// in a fresh home, and log each step. Then start `lg serve` on each
     /// `toml` block of the README. CI does not run it.
@@ -541,6 +545,7 @@ fn run(command: &Command) -> Result<()> {
         Command::DistAcp => dist_acp(),
         Command::DistBrain => dist_brain(),
         Command::Release => release::publish(&repo_root()),
+        Command::ReleaseAdd => release::add(&repo_root()),
         Command::Profile(Profile::Bench(args)) => profile::bench(&repo_root(), args),
         Command::Profile(Profile::Daemon(args)) => profile::daemon(&repo_root(), args),
         Command::Profile(Profile::Sql(args)) => sql::run(&repo_root(), args),

@@ -3,9 +3,13 @@
 //! A push to `main` replaces the `edge` prerelease. A `v*` tag makes a
 //! release that does not change, for a fleet to pin. zerg installs the `lg`
 //! of these releases on each Sprite (zerg ADR 0008).
+//!
+//! `cargo xtask release-add` adds the files of a slower build, such as the
+//! `lg.exe` of Windows, to the release of the same commit.
 
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use smop::prelude::*;
 
 /// The tag of the prerelease that follows `main`.
@@ -45,10 +49,7 @@ pub fn plan(git_ref: &str, sha: &str, files: &[String]) -> Vec<GhCall> {
             call(create, false),
         ];
     }
-    if let Some(tag) = git_ref
-        .strip_prefix("refs/tags/")
-        .filter(|tag| tag.starts_with('v'))
-    {
+    if let Some(tag) = tag_of(git_ref) {
         let mut create = strings(&["release", "create", tag]);
         create.extend(files.iter().cloned());
         create.extend(strings(&["--verify-tag", "--title", tag, "--notes"]));
@@ -107,9 +108,217 @@ pub fn publish(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The parts of a GitHub release that an added file needs.
+#[derive(Debug, Deserialize)]
+struct Published {
+    id: u64,
+    target_commitish: String,
+    assets: Vec<Asset>,
+}
+
+/// One file of a release.
+#[derive(Debug, Deserialize)]
+struct Asset {
+    name: String,
+}
+
+/// What `release-add` does with its files.
+#[derive(Debug, PartialEq, Eq)]
+enum Add {
+    /// Uploads these files to the release with this id.
+    To(u64, Vec<String>),
+    /// Adds nothing, because `edge` has another build now.
+    Replaced,
+}
+
+/// The tag of the release that a push to `git_ref` makes.
+fn tag_of(git_ref: &str) -> Option<&str> {
+    if git_ref == "refs/heads/main" {
+        return Some(EDGE);
+    }
+    git_ref
+        .strip_prefix("refs/tags/")
+        .filter(|tag| tag.starts_with('v'))
+}
+
+/// Which of `files`, built at `sha`, go to the release `published` of `tag`.
+///
+/// `edge` moves to each new commit, so it takes the files of its own commit
+/// only. A `v*` release never moves. GitHub gives it no commit here, and its
+/// workflow run builds its tag. A file that the release has stays, so a
+/// second run of a job adds only what is missing.
+fn add_plan(
+    tag: &str,
+    sha: &str,
+    published: Option<&Published>,
+    files: Vec<String>,
+) -> Result<Add> {
+    let Some(published) = published else {
+        // A newer build deletes `edge` before it makes it again.
+        ensure!(tag == EDGE, "the release {tag} does not exist");
+        return Ok(Add::Replaced);
+    };
+    if tag == EDGE && published.target_commitish != sha {
+        return Ok(Add::Replaced);
+    }
+    let missing = files
+        .into_iter()
+        .filter(|file| {
+            let name = file_name(file);
+            published.assets.iter().all(|asset| asset.name != name)
+        })
+        .collect();
+    Ok(Add::To(published.id, missing))
+}
+
+/// The last part of the path `file`, on Unix and on Windows.
+fn file_name(file: &str) -> &str {
+    file.rsplit(['/', '\\']).next().unwrap_or(file)
+}
+
+/// The arguments of the `gh` call that uploads `file` to the release `id`
+/// of `repo`.
+///
+/// `gh release upload` finds a release by its tag, and `edge` can move
+/// between two calls. An id names one build for good. So a late upload to a
+/// deleted `edge` fails, and never lands beside the files of another commit.
+fn upload_args(repo: &str, id: u64, file: &str) -> Vec<String> {
+    let name = file_name(file);
+    let mut args: Vec<String> = ["api", "--method", "POST", "--silent", "-H"]
+        .map(String::from)
+        .into();
+    args.push("Content-Type: application/octet-stream".to_owned());
+    args.push("--input".to_owned());
+    args.push(file.to_owned());
+    args.push(format!(
+        "https://uploads.github.com/repos/{repo}/releases/{id}/assets?name={name}"
+    ));
+    args
+}
+
+/// Reads the release `tag` of `repo`, or `None` when it does not exist.
+fn read_release(repo: &str, tag: &str) -> Result<Option<Published>> {
+    let answer = sh::cmd("gh")
+        .args(["api", &format!("repos/{repo}/releases/tags/{tag}")])
+        .output_raw()?;
+    if answer.status.success() {
+        return Ok(Some(serde_json::from_slice(&answer.stdout)?));
+    }
+    let error = String::from_utf8_lossy(&answer.stderr);
+    ensure!(
+        error.contains("HTTP 404"),
+        "gh did not read the release {tag}: {error}"
+    );
+    Ok(None)
+}
+
+/// Adds the files of `dist/` to the release of `GITHUB_SHA`. It runs only
+/// in CI, after [`publish`] made the release.
+pub fn add(root: &Path) -> Result<()> {
+    ensure!(
+        env::is_ci(),
+        "`cargo xtask release-add` changes a release; it runs only in CI"
+    );
+    let git_ref: String = env::var("GITHUB_REF")?;
+    let sha: String = env::var("GITHUB_SHA")?;
+    let repo: String = env::var("GITHUB_REPOSITORY")?;
+    let Some(tag) = tag_of(&git_ref) else {
+        println!("{git_ref} has no release");
+        return Ok(());
+    };
+    let replaced = || println!("::notice::a newer build replaced {tag}, so {sha} adds no file");
+    let published = read_release(&repo, tag)?;
+    match add_plan(tag, &sha, published.as_ref(), dist_files(root)?)? {
+        Add::Replaced => replaced(),
+        Add::To(id, files) => {
+            for file in files {
+                let ok = sh::cmd("gh")
+                    .args(upload_args(&repo, id, &file))
+                    .dir(root)
+                    .echo()
+                    .success()?;
+                if !ok {
+                    let now = read_release(&repo, tag)?;
+                    ensure!(
+                        tag == EDGE && now.is_none_or(|now| now.id != id),
+                        "the upload of {file} failed"
+                    );
+                    replaced();
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EXE: &str = "dist\\lg-x86_64-pc-windows-msvc.exe";
+
+    fn published(sha: &str, names: &[&str]) -> Published {
+        serde_json::from_value(serde_json::json!({
+            "id": 7,
+            "target_commitish": sha,
+            "assets": names.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn edge_takes_the_files_of_its_own_commit_only() {
+        let exe = || vec![EXE.to_owned()];
+        let edge = published("abc", &["lg-x86_64-unknown-linux-gnu"]);
+        let to = |sha: &str| add_plan(EDGE, sha, Some(&edge), exe()).unwrap();
+        assert_eq!(to("abc"), Add::To(7, exe()));
+        assert_eq!(to("def"), Add::Replaced);
+        // A newer build is between its delete and its create.
+        assert_eq!(add_plan(EDGE, "abc", None, exe()).unwrap(), Add::Replaced);
+    }
+
+    #[test]
+    fn a_version_release_must_exist_and_takes_the_files_of_its_tag() {
+        let exe = || vec![EXE.to_owned()];
+        // GitHub names the default branch for the release of a tag.
+        let release = published("main", &[]);
+        assert_eq!(
+            add_plan("v0.4.0", "abc", Some(&release), exe()).unwrap(),
+            Add::To(7, exe())
+        );
+        assert!(add_plan("v0.4.0", "abc", None, exe()).is_err());
+    }
+
+    #[test]
+    fn a_second_run_adds_only_what_is_missing() {
+        let edge = published("abc", &["lg-x86_64-pc-windows-msvc.exe"]);
+        let sum = format!("{EXE}.sha256");
+        assert_eq!(
+            add_plan(EDGE, "abc", Some(&edge), vec![EXE.to_owned(), sum.clone()]).unwrap(),
+            Add::To(7, vec![sum])
+        );
+    }
+
+    #[test]
+    fn an_upload_names_the_release_by_its_id() {
+        let args = upload_args("o/r", 7, EXE);
+        assert!(args.windows(2).any(|w| w == ["--input", EXE]));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(
+                "https://uploads.github.com/repos/o/r/releases/7/assets?name=lg-x86_64-pc-windows-msvc.exe"
+            )
+        );
+    }
+
+    #[test]
+    fn only_main_and_version_tags_have_a_release() {
+        assert_eq!(tag_of("refs/heads/main"), Some(EDGE));
+        assert_eq!(tag_of("refs/tags/v0.4.0"), Some("v0.4.0"));
+        assert_eq!(tag_of("refs/heads/feature"), None);
+        assert_eq!(tag_of("refs/tags/nightly"), None);
+    }
 
     fn files() -> Vec<String> {
         vec![

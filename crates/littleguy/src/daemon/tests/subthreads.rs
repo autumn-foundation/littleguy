@@ -474,6 +474,73 @@ async fn a_thread_with_a_held_handle_follows_a_reload() {
     .await;
 }
 
+/// How many profile reloads the run of the one thread under `dir` took.
+fn reloads_sent(dir: &Path) -> u32 {
+    let db = rusqlite::Connection::open(dir_of_thread(dir).join("lg.db")).unwrap();
+    db.query_row(
+        "SELECT count(*) FROM harvest_signals WHERE idempotency_key LIKE 'reload-profile:%'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The daemon of a thread opens for each message (ADR
+/// `a-thread-keeps-the-profile-it-read`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_reads_its_profile_again_only_after_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    let text = |system: &str| format!("owner = \"mark\"\nsystem = \"{system}\"");
+    std::fs::write(&file, text("Speak like a heron.")).unwrap();
+    let config = Config::load(&file).unwrap();
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &config, &model).with_config_file(file.clone(), None);
+    let home = dir.path().to_path_buf();
+    let seen = Arc::clone(&model);
+    let first = file.clone();
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        for n in 0..3 {
+            say(&handle, one, &format!("c-{n}"), "a word").await;
+        }
+        assert_eq!(reloads_sent(&home), 0, "nothing changed");
+
+        std::fs::write(&first, text("Speak like an otter.")).unwrap();
+        let answer = ask(&handle, Request::Reload).await;
+        assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+        seen.inner.seen.lock().unwrap().clear();
+        say(&handle, one, "c-3", "a word").await;
+        let asked = seen.inner.seen.lock().unwrap().clone();
+        assert!(
+            asked.contains("otter") && !asked.contains("heron"),
+            "{asked}"
+        );
+        say(&handle, one, "c-4", "a word").await;
+        assert_eq!(reloads_sent(&home), 1, "one change");
+    })
+    .await;
+
+    // The next process does not know what the run read, so it asks once.
+    std::fs::write(&file, text("Speak like a stork.")).unwrap();
+    let config = Config::load(&file).unwrap();
+    let daemon = open_main(dir.path(), &config, &model).with_config_file(file, None);
+    let home = dir.path().to_path_buf();
+    model.inner.seen.lock().unwrap().clear();
+    serving(dir.path(), daemon, |handle| async move {
+        let one = SubthreadId::new(1).unwrap();
+        say(&handle, one, "c-5", "a word").await;
+        let asked = model.inner.seen.lock().unwrap().clone();
+        assert!(
+            asked.contains("stork") && !asked.contains("otter"),
+            "{asked}"
+        );
+        say(&handle, one, "c-6", "a word").await;
+        assert_eq!(reloads_sent(&home), 2, "one restart");
+    })
+    .await;
+}
+
 #[cfg(feature = "projects")]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_archive_removes_the_checkouts_of_the_thread() {

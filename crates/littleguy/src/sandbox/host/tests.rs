@@ -192,6 +192,20 @@ async fn seatbelt_confines_native_commands_and_their_output_files() {
     assert_eq!(outcome.stdout, "connected\n");
 }
 
+/// Regression: a build beside `lg serve` took its share of each core, and
+/// the store calls of the daemon waited behind the compilers.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_code_yields_the_cpu_to_lg() {
+    let host = Host::plain();
+    // Field 19 of the stat file is the nice value. A process that the code
+    // starts inherits it.
+    let outcome = host
+        .sh("sleep 0.2; sh -c 'cut -d\" \" -f19 /proc/self/stat'")
+        .await;
+    assert_eq!(outcome.stdout.trim(), "19");
+}
+
 #[tokio::test]
 async fn a_file_that_one_call_writes_reaches_the_next_call() {
     let host = Host::plain();

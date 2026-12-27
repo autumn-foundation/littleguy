@@ -749,6 +749,9 @@ impl Threads {
             let Sent { job, from } = match next {
                 Next::Job(sent) => sent,
                 Next::Drive => {
+                    // A reload can come during the wait. A notice that goes
+                    // out again needs the approver of now.
+                    self.follow_config(&mut daemon, id);
                     self.settle(&mut daemon, &stores, id).await;
                     continue;
                 }

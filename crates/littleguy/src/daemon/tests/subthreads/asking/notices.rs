@@ -210,6 +210,46 @@ async fn a_thread_asks_after_a_restart_and_only_once() {
     }
 }
 
+/// A config file whose approver is `approver`.
+fn approver_file(approver: &str) -> String {
+    format!(
+        "owner = \"mark\"\n[sandbox]\nbackend = \"process\"\n\
+         [approvals]\napprover = \"{approver}\"\n"
+    )
+}
+
+/// The caller holds the thread open, so no new daemon reads the config. The
+/// former approver must not see the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_notice_goes_out_again_to_the_approver_of_now() {
+    let fake = FakeDiscord::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lg.toml");
+    std::fs::write(&file, approver_file("42")).unwrap();
+    let config = Config::load(&file).unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let daemon = open_asking(dir.path(), &config, &backend).with_config_file(file.clone(), None);
+    let chat = fake.clone();
+    serving_with(dir.path(), daemon, links(&fake), |handle| async move {
+        let fake = chat;
+        online(&fake).await;
+        let one = new_thread(&handle, "k-1").await;
+        let held = handle.thread(one).await.unwrap();
+        fake.fail_sends(1_000);
+        let id = approval_of(&held.ask(request("c-1", "run echo hi")).await.unwrap());
+        assert_eq!(fake.sent(), []);
+        std::fs::write(&file, approver_file("44")).unwrap();
+        let answer = ask(&handle, Request::Reload).await;
+        assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
+        fake.fail_sends(0);
+        assert!(fake.wait_for(SOON, |f| !f.sent().is_empty()).await);
+        assert_eq!(asked_in(&fake, 1), id);
+        assert_eq!(fake.sent()[0].channel_id, "dm44");
+        drop(held);
+    })
+    .await;
+}
+
 /// A caller can hold a thread open over a reload, and the thread keeps the
 /// config that it asked under. The approver is the one of now.
 #[tokio::test(flavor = "multi_thread")]
@@ -217,13 +257,7 @@ async fn a_person_who_is_no_longer_the_approver_decides_nothing() {
     let fake = FakeDiscord::start().await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("lg.toml");
-    let text = |approver: &str| {
-        format!(
-            "owner = \"mark\"\n[sandbox]\nbackend = \"process\"\n\
-             [approvals]\napprover = \"{approver}\"\n"
-        )
-    };
-    std::fs::write(&file, text("42")).unwrap();
+    std::fs::write(&file, approver_file("42")).unwrap();
     let config = Config::load(&file).unwrap();
     let backend = Arc::new(CountingBackend::default());
     let daemon = open_asking(dir.path(), &config, &backend).with_config_file(file.clone(), None);
@@ -234,7 +268,7 @@ async fn a_person_who_is_no_longer_the_approver_decides_nothing() {
         let one = new_thread(&handle, "k-1").await;
         let held = handle.thread(one).await.unwrap();
         let id = approval_of(&held.ask(request("c-1", "run echo hi")).await.unwrap());
-        std::fs::write(&file, text("44")).unwrap();
+        std::fs::write(&file, approver_file("44")).unwrap();
         let answer = ask(&handle, Request::Reload).await;
         assert!(matches!(answer, Response::Reloaded { .. }), "{answer:?}");
         fake.push_press("i-1", "42", &format!("lg:approve:{id}"));

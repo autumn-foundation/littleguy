@@ -4,7 +4,9 @@
 use std::future::Future;
 use std::time::Duration;
 
-use autumn_harvest_agent::{AgentError, BoxFuture, ChatRequest, ChatResponse};
+use autumn_harvest_agent::{
+    AgentError, BoxFuture, ChatRequest, ChatResponse, ContentPart, StopReason, TokenUsage,
+};
 use littleguy_core::SubthreadId;
 use littleguy_core::subthread::Event;
 use littleguy_stores::SqliteStores;
@@ -24,6 +26,9 @@ const LONG: Duration = Duration::from_secs(60);
 struct Gated {
     inner: MemoryModel,
     gate: Semaphore,
+    /// The tool calls of the next turn of the main chat, one for each answer
+    /// of the model. A `hold` waits for a permit and calls nothing.
+    script: std::sync::Mutex<std::collections::VecDeque<(&'static str, serde_json::Value)>>,
 }
 
 impl Default for Gated {
@@ -31,6 +36,7 @@ impl Default for Gated {
         Self {
             inner: MemoryModel::default(),
             gate: Semaphore::new(0),
+            script: std::sync::Mutex::default(),
         }
     }
 }
@@ -46,6 +52,24 @@ impl AgentModel for Gated {
         Box::pin(async move {
             if held {
                 self.gate.acquire().await.unwrap().forget();
+            }
+            let system = request.messages.first().map(MemoryModel::text);
+            let of_thread = system.is_some_and(|text| text.contains("side thread #"));
+            let next = (!of_thread)
+                .then(|| self.script.lock().unwrap().pop_front())
+                .flatten();
+            if let Some(("hold", _)) = next {
+                self.gate.acquire().await.unwrap().forget();
+            } else if let Some((name, arguments)) = next {
+                return Ok(ChatResponse {
+                    content: vec![ContentPart::ToolCall {
+                        id: format!("scripted-{name}"),
+                        name: name.to_owned(),
+                        arguments,
+                    }],
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::new(1, 1),
+                });
             }
             self.inner.chat(request).await
         })
@@ -712,6 +736,47 @@ async fn the_main_chat_gives_a_thread_a_job_and_takes_its_files() {
     .await;
 }
 
+/// The main chat writes a file and opens a thread in one turn. The engine
+/// did not commit that file yet, and the thread starts with it.
+#[cfg(feature = "followups")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_starts_with_the_files_of_the_turn_that_opens_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &open_tools(), &model);
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        ask(&handle, request("c-1", "save plan.md old")).await;
+        model.script.lock().unwrap().extend([
+            ("write_file", json!({"path": "plan.md", "text": "new"})),
+            (
+                "threads",
+                json!({"action": "open", "message": "save own.md x"}),
+            ),
+            ("hold", json!({})),
+        ]);
+        let turn = {
+            let handle = handle.clone();
+            tokio::spawn(async move { ask(&handle, request("c-2", "go")).await })
+        };
+        // The thread ends its turn while that of the main chat still runs.
+        while stores.subthreads().unwrap().is_empty() {
+            assert!(!turn.is_finished());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        reported(&stores, 1).await;
+        assert!(!turn.is_finished());
+        model.gate.add_permits(1);
+        turn.await.unwrap();
+        let plan = json!({"thread": 1, "file": "plan.md"});
+        assert_eq!(call(&handle, "c-3", "read_thread", &plan).await, "new");
+        // The base of the merge is the same copy.
+        let read = call(&handle, "c-4", "read_thread", &json!({"thread": 1})).await;
+        assert!(read.contains(r#""changed_files":["own.md"]"#), "{read}");
+    })
+    .await;
+}
+
 /// The owner reads the answer in the thread, so only a turn that the main
 /// chat asked for gives a report.
 #[cfg(feature = "followups")]
@@ -839,6 +904,10 @@ impl crate::subthreads::Files for Shelf {
 
     fn ship(&self, _: &str, _: &Path) -> anyhow::Result<Box<dyn Send>> {
         Ok(Box::new(()))
+    }
+
+    fn ship_workspace(&self, _: &str, _: &Path) -> anyhow::Result<()> {
+        Ok(())
     }
 }
 

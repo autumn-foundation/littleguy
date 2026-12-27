@@ -4,29 +4,28 @@
 //! A thread starts with a copy of the files. That copy is the base of a
 //! three-way merge: the changes of the thread and of the main chat since
 //! then both stay. The engine deletes the old snapshots of a workspace, so
-//! the base is a copy of its own, in `base/` beside the runtime file.
+//! the base is a copy of its own. It is a scope of its own in the workspace
+//! folder of the thread, so it ships and comes back with the files there.
 //!
 //! After a merge, the files of the thread are the new base. A tool call can
 //! run again after a crash. So the base before the merge stays, with the
 //! key of the call, and the second run starts from it again.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use autumn_harvest_agent::swarm::{Files, MergeResult, three_way};
-use autumn_harvest_agent::{Workspace, WorkspaceMount, WorkspaceRef, WorkspaceStore};
+use autumn_harvest_agent::{AgentError, Workspace, WorkspaceMount, WorkspaceRef, WorkspaceStore};
 use littleguy_core::SubthreadId;
+use littleguy_core::subthread::Marks;
 use littleguy_stores::SqliteStores;
+use littleguy_stores::subthread_asks::Asked;
 use littleguy_stores::subthreads::Subthread;
 use serde::{Deserialize, Serialize};
 
-use super::{Seed, Threads};
+use super::{Copy, Seed, Threads};
 
-/// The folder of the bases, beside the runtime file of the thread.
-const BASE_DIR: &str = "base";
-
-/// The scope of the bases in their folder.
+/// The scope of the bases in the workspace folder of the thread.
 const SCOPE: &str = "base";
 
 /// Which files the next merge of a thread starts from.
@@ -59,7 +58,7 @@ fn base_in(stores: &SqliteStores, id: SubthreadId) -> Result<Option<Base>> {
 impl Seed {
     /// The store of the bases of `thread`.
     fn base_store(&self, thread: &Subthread) -> WorkspaceStore {
-        let folder: PathBuf = self.file_of(thread).with_file_name(BASE_DIR);
+        let folder = crate::tools::workspace_for(&self.file_of(thread));
         crate::workspace_blobs::store(folder, self.view.workspace_codecs.clone())
     }
 
@@ -100,6 +99,52 @@ impl Seed {
         Ok(())
     }
 
+    /// Ships the files of `thread`, when it has a durable store. A turn
+    /// ships them on its own, and this is for a change between two turns.
+    /// The next turn ships what does not arrive now.
+    async fn ship_base(&self, thread: &Subthread) {
+        let Some(files) = self.files.clone() else {
+            return;
+        };
+        let (folder, file) = (thread.folder(), self.file_of(thread));
+        let shipped =
+            tokio::task::spawn_blocking(move || files.ship_workspace(&folder, &file)).await;
+        if let Err(error) = shipped.map_err(anyhow::Error::from).flatten() {
+            tracing::warn!(id = %thread.id, error = %format!("{error:#}"), "the files of a side thread did not ship");
+        }
+    }
+
+    /// The files that wait for the first turn of `thread`, or those of the
+    /// last merge when the thread lost its runtime. `None` when no call
+    /// kept some, or the host lost them.
+    pub(super) async fn start_of(
+        &self,
+        thread: &Subthread,
+        stores: &SqliteStores,
+    ) -> Result<Option<Workspace>> {
+        let Some(base) = base_in(stores, thread.id)? else {
+            return Ok(None);
+        };
+        Ok(self.load_base(thread, base.now).await)
+    }
+
+    /// The files of the base `head` of `thread`. `None` when the host lost
+    /// them.
+    async fn load_base(&self, thread: &Subthread, head: WorkspaceRef) -> Option<Workspace> {
+        let mount = WorkspaceMount {
+            scope: String::from(SCOPE),
+            head: Some(head),
+            generation: 0,
+        };
+        match self.base_store(thread).load(&mount).await {
+            Ok(files) => Some(files),
+            Err(error) => {
+                tracing::warn!(id = %thread.id, %error, "the start files of a side thread are gone");
+                None
+            }
+        }
+    }
+
     /// The files that the merge of the call `key` starts from. A host that
     /// lost them gives none, so each file that differs is a conflict.
     async fn base_of(
@@ -112,19 +157,8 @@ impl Seed {
         let Some(head) = base.as_ref().and_then(|base| base.of_call(key)) else {
             return Ok(Workspace::default());
         };
-        let mount = WorkspaceMount {
-            scope: String::from(SCOPE),
-            head: Some(head.clone()),
-            generation: 0,
-        };
-        Ok(self
-            .base_store(thread)
-            .load(&mount)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(id = %thread.id, %error, "the start files of a side thread are gone");
-                Workspace::default()
-            }))
+        let files = self.load_base(thread, head.clone()).await;
+        Ok(files.unwrap_or_default())
     }
 }
 
@@ -224,7 +258,73 @@ impl Threads {
     /// Returns an error when the files or the row cannot be written.
     pub(super) async fn took(&self, id: SubthreadId, key: &str, files: &Workspace) -> Result<()> {
         let (seed, thread, stores) = self.known(id)?;
-        seed.keep_base(&thread, &stores, Some(key), files).await
+        seed.keep_base(&thread, &stores, Some(key), files).await?;
+        seed.ship_base(&thread).await;
+        Ok(())
+    }
+
+    /// Opens a thread with `open`, and gives it `files` to start with. The
+    /// main chat calls this in a turn, and the engine commits the files of
+    /// that turn at its end. So the thread cannot read them there.
+    ///
+    /// The first turn of the thread waits until the files are kept. After a
+    /// crash between the two steps it takes the committed files.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of `open`.
+    pub(super) async fn open_with_files(
+        &self,
+        files: Option<Workspace>,
+        open: impl FnOnce() -> Result<Asked, AgentError> + Send,
+    ) -> Result<Asked, AgentError> {
+        let starts = self.starts.lock().await;
+        let asked = open()?;
+        if let (Asked::Waits(thread), Some(files)) = (&asked, files)
+            && let Err(error) = self.keep_start(thread.id, &files).await
+        {
+            tracing::warn!(id = %thread.id, error = %format!("{error:#}"), "a side thread starts with older files");
+        }
+        drop(starts);
+        Ok(asked)
+    }
+
+    /// Keeps `files` for the first turn of the thread `id`. A call that
+    /// runs again changes nothing.
+    async fn keep_start(&self, id: SubthreadId, files: &Workspace) -> Result<()> {
+        let (seed, thread, stores) = self.known(id)?;
+        if !seed.view.config.tools.files || base_in(&stores, id)?.is_some() {
+            return Ok(());
+        }
+        self.level(&seed, &thread).await?;
+        seed.keep_base(&thread, &stores, None, files).await?;
+        seed.ship_base(&thread).await;
+        Ok(())
+    }
+
+    /// The files that the new run of `thread` starts with, and that its
+    /// first merge starts from.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state of the main chat cannot be read, or
+    /// the files cannot be kept.
+    pub(super) async fn start_copy(
+        &self,
+        seed: &Seed,
+        thread: &Subthread,
+        stores: &SqliteStores,
+        marks: Marks,
+    ) -> Result<Option<Copy>> {
+        let _starts = self.starts.lock().await;
+        if let Some(files) = seed.start_of(thread, stores).await? {
+            return Copy::with(files, &seed.view, marks).map(Some);
+        }
+        let copy = Copy::of(&seed.view).await?;
+        if let Some(copy) = &copy {
+            seed.keep_base(thread, stores, None, &copy.files).await?;
+        }
+        Ok(copy)
     }
 }
 

@@ -93,6 +93,11 @@ conversation in the same file waits for the first one, whatever `lg` does.
   those of the last merge, because the engine deletes old snapshots. The
   merge compares three sides with `swarm::three_way`. A file that both
   sides changed changes nothing until the main chat names a side for it.
+  The kept files live in the workspace folder of the thread, so they ship to
+  the replica with its other files.
+- **A thread starts with the files of now.** The engine commits the files of
+  a turn at its end. So the call that opens a thread keeps the files of its
+  own turn, and the thread starts with those.
 - **A loop is refused, not a number.** The same brief while its first thread
   is not archived, and the same message to one thread within an hour, are
   refused.

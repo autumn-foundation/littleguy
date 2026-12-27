@@ -11,7 +11,9 @@
 use std::sync::Arc;
 
 use autumn_harvest_agent::flow::labels;
-use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect};
+use autumn_harvest_agent::{
+    AgentError, ErrorKind, FnTool, Tool, ToolContext, ToolEffect, WorkspaceHandle,
+};
 use littleguy_core::subthread::{Event, Phase};
 use littleguy_core::{SubthreadId, call_key, tool_args};
 use littleguy_stores::SqliteStores;
@@ -137,7 +139,7 @@ impl Main {
     }
 
     /// What `threads` answers to `input`.
-    fn act(&self, input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
+    async fn act(&self, input: &Value, ctx: &ToolContext) -> Result<Value, AgentError> {
         let key = call_key(ctx);
         let asker = Asker {
             key: &key,
@@ -161,7 +163,9 @@ impl Main {
                 let brief = filled(input, "message")?;
                 let named = input["name"].as_str().unwrap_or(brief);
                 let title = name_from(named).or_else(|| name_from(brief));
-                let sent = self.stores.open_asked(title.as_deref(), brief, &asker)?;
+                let files = ctx.workspace.as_ref().map(WorkspaceHandle::snapshot);
+                let open = || self.stores.open_asked(title.as_deref(), brief, &asker);
+                let sent = self.threads()?.open_with_files(files, open).await?;
                 Ok(started(&self.taken(sent)?))
             }
             "message" => {
@@ -335,10 +339,12 @@ fn threads(main: &Main) -> Arc<dyn Tool> {
         }),
         move |input: Value, ctx: ToolContext| {
             let main = main.clone();
-            async move { main.act(&input, &ctx) }
+            async move { main.act(&input, &ctx).await }
         },
     )
     .effect(ToolEffect::Internal)
+    // A new thread starts with the files as they are now.
+    .uses_workspace()
     .idempotent()
     .shared()
 }

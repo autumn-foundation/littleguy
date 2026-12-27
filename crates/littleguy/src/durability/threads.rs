@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use autumn_web::db::fleet_replication::replica_root;
 use autumn_web::replication::{ReplicaDestination, ReplicationSettings};
 use littleguy_core::OwnerName;
@@ -104,6 +104,18 @@ impl Files for ThreadFiles {
             "lg-thread-ship",
         )?;
         Ok(Box::new(Shipping(Some(shipper))))
+    }
+
+    fn ship_workspace(&self, folder: &str, file: &Path) -> Result<()> {
+        if let Some(why) = self.fence.reason() {
+            bail!("this host does not own the tenant now: {why}");
+        }
+        // A pause in the middle of a ship cuts its upload (issue #289).
+        let _shipping = littleguy_core::sprite_hold::busy_soon();
+        // It deletes nothing, so it can run beside the shipper of a turn.
+        workspace::Shipper::new(self.workspace(folder, file))
+            .upload()
+            .map(drop)
     }
 }
 

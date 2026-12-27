@@ -74,6 +74,14 @@ pub trait Files: std::fmt::Debug + Send + Sync {
     ///
     /// Returns an error when the ship cannot start.
     fn ship(&self, folder: &str, file: &Path) -> anyhow::Result<Box<dyn Send>>;
+
+    /// Ships the workspace files beside `file` once, for a change that no
+    /// turn makes. It blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store refuses a file.
+    fn ship_workspace(&self, folder: &str, file: &Path) -> anyhow::Result<()>;
 }
 
 /// The longest name that a thread takes from its first message, in

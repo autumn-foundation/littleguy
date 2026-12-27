@@ -296,6 +296,9 @@ pub struct Threads {
     wakes: Mutex<BTreeMap<SubthreadId, i64>>,
     /// The threads whose file is level with the durable store.
     settled: tokio::sync::Mutex<std::collections::BTreeSet<SubthreadId>>,
+    /// Held while a thread opens and while it takes its first files, so its
+    /// run never starts between the two.
+    starts: tokio::sync::Mutex<()>,
     /// Whether the host stops.
     closing: watch::Sender<bool>,
 }
@@ -314,6 +317,7 @@ impl Default for Threads {
             slots: Mutex::default(),
             wakes: Mutex::default(),
             settled: tokio::sync::Mutex::default(),
+            starts: tokio::sync::Mutex::default(),
             closing: watch::Sender::new(false),
         }
     }
@@ -797,13 +801,10 @@ impl Threads {
             return Ok(());
         }
         let copy = if daemon.kit.config.tools.files {
-            Copy::of(&seed.view).await?
+            self.start_copy(seed, thread, stores, turn.marks).await?
         } else {
             None
         };
-        if let Some(copy) = &copy {
-            seed.keep_base(thread, stores, None, &copy.files).await?;
-        }
         daemon.start_with(copy, turn.marks).await
     }
 
@@ -1539,6 +1540,28 @@ struct Copy {
 }
 
 impl Copy {
+    /// `files` that a call of the main chat kept, whose reads are `main`.
+    /// The turn of that call can hold text from outside that the committed
+    /// state does not show, and `marks` say so.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the state of the main chat cannot be read.
+    fn with(files: autumn_harvest_agent::Workspace, main: &View, marks: Marks) -> Result<Self> {
+        let state = main.state().transpose()?;
+        // A state that does not read now can hold the label.
+        let outside = marks.outside || state.is_none();
+        let mut labels = state
+            .flatten()
+            .map(|state| state.workspace_labels)
+            .unwrap_or_default();
+        if outside {
+            let label = autumn_harvest_agent::flow::labels::UNTRUSTED_INPUT;
+            labels.insert(label.to_owned());
+        }
+        Ok(Self { files, labels })
+    }
+
     /// A copy of the workspace of the main chat, whose reads are `main`.
     /// `None` when it has none.
     ///

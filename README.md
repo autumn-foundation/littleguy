@@ -2149,6 +2149,28 @@ link works once, for five minutes. Each action needs the session and the
 CSRF token. [ADR 0014](docs/adr/0014-autumn-web-app.md) explains the
 design.
 
+### Side threads
+
+A littleguy can hold more than one conversation. **New thread** on the chat
+page opens one beside the main chat. It knows what the littleguy remembers,
+and what it learns there the main chat knows too. It starts with a copy of
+the workspace files. The threads and the main chat run at the same time, and
+a call that waits for approval stops only its own thread. The list beside the
+chat shows which thread works and which one waits for you. Archive takes a
+thread off the list and keeps its turns.
+
+```sh
+lg threads new "Sort the docs"   # opens a thread and prints its number
+lg chat --thread 1 "Start with the README"
+lg threads                       # each thread and what it does now
+lg threads show 1                # its turns
+lg threads archive 1             # lg threads restore 1 brings it back
+```
+
+A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
+chat services stay with the main chat
+([ADR](docs/adr/a-littleguy-has-side-threads.md)).
+
 ## Hooks
 
 A host that sleeps, such as a Fly Sprite, fires no timer while it is
@@ -2207,9 +2229,13 @@ force_path_style = true
 # secret_access_key_env = "LG_REPLICA_SECRET_ACCESS_KEY"
 ```
 
-The files of `workspace/` do not ship. After a new disk, littleguy starts
-with an empty workspace and a wake tells you which files it remembers
-([ADR](docs/adr/a-lost-workspace-starts-empty.md)).
+The files of `workspace/` ship too, before the runtime that names them, and
+come back with it on a new disk
+([ADR](docs/adr/the-workspace-ships-to-the-replica.md)). An encrypted
+workspace ships as it is, with its data key sealed: the new disk needs the
+same `LG_SAN_MATEO_KEY`. When the replica has no files either, littleguy
+starts with an empty workspace, and a wake tells you which files it
+remembers ([ADR](docs/adr/a-lost-workspace-starts-empty.md)).
 
 With the `aletheia` feature, the AletheiaDB memory lives in
 `<root>/memory/<owner>.aletheia/`. It ships a generation, a whole backup,

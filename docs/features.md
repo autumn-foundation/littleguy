@@ -122,6 +122,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `sources` | yes | `lg sources` and the Sources page: the hosts that `web_fetch` read in a window, from the fetch log, the most pages first, with the pages that came back thin, and whether a browser would help (ADR `the-owner-sees-what-the-assistant-reads`). It changes nothing. Needs `self-debug`, which keeps the log, and `web`, which reads the pages. | `reqwest`, `rustls`, `tracing`, `url`, `webpki-roots` |
 | `stale-notes` | yes | A rule first in each model call: a note that a tool failed records one past attempt, so the agent calls the tool once before it trusts the note (ADR `a-failed-call-is-a-dated-note`). | none |
 | `steady-window` | yes | The head of the window moves in jumps of about half the window, not one message at a time, so the provider cache of the conversation holds across messages; `steady_window = false` turns it off (ADR `the-window-moves-in-halves`). | `sha2` |
+| `subthreads` | yes | Side threads: more conversations of the same assistant beside the main chat, with its memory, config, skills and tools. A thread runs only while its turn runs, in the same process, with its own runtime file. `lg threads`, `lg chat --thread` and the thread list of the web page (ADR `a-littleguy-has-side-threads`). | none |
 | `tick-model` | yes | `[model] tick_name`: each heartbeat tick, each reflection and each memory pass runs on a cheaper model of the same provider. A chat, the brief and a booked wake keep the main model. `[model] tick_reasoning` sets how hard it thinks (ADR `a-tick-runs-on-a-cheaper-model`). | none |
 | `trajectory` | yes | One op as an ATIF trajectory, the `trajectory.json` of Harbor: the system prompt, the message, each model reply with its tool calls and their results, and the tokens and the cost of each call. It reads the engine history of the op from the runtime database (ADR `a-trajectory-for-each-op`). It adds no crate. | none |
 | `web` | yes | The `web_fetch` and `web_search` tools. | `reqwest`, `rustls`, `tracing`, `url`, `webpki-roots` |
@@ -185,6 +186,7 @@ manifests. `cargo xtask feature-docs --write` renders them again.
 | `self-debug` | no | The run log, the tick log and the fetch log that the assistant reads to debug itself (`runlog`, `tick_log`, `fetch_log`). | none |
 | `semantic-reasoning` | no | `connect`: the Muse engine of AletheiaDB finds the facts and episodes between topics (`semantic-reasoning`, ADR 0049). | `autumn-plugin-aletheiadb`, `tokio`, `toml`, `autumn-plugin-aletheiadb/semantic-reasoning` |
 | `skills` | no | The skill drafts of the assistant (`skill_drafts`). | none |
+| `subthreads` | no | The side threads of the assistant (`subthreads`, ADR `a-littleguy-has-side-threads`). | none |
 | `verdicts` | no | The no-change verdicts of the agent in a project (`verdicts`, ADR `no-change-is-a-pass`). | none |
 
 ### `littleguy-tools`

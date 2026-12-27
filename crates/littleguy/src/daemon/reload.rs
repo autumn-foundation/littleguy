@@ -219,6 +219,17 @@ pub(super) struct Kit {
     /// Whether the conversation holds untrusted input, for `approve =
     /// "untrusted"`. It lives across reloads (ADR 0033).
     pub(super) untrusted: Arc<crate::guard::Untrusted>,
+    /// The place of this daemon as a side thread. The main chat has none
+    /// (ADR `a-littleguy-has-side-threads`).
+    #[cfg(feature = "subthreads")]
+    pub(super) seat: Option<crate::subthreads::Seat>,
+    /// Who holds the checkout of each project: the main chat and its side
+    /// threads share it.
+    #[cfg(all(feature = "subthreads", feature = "projects"))]
+    pub(super) holds: Arc<crate::subthreads::holds::Holds>,
+    /// The durable copies of the runtime files of the threads.
+    #[cfg(feature = "subthreads")]
+    pub(super) thread_files: Option<Arc<dyn crate::subthreads::Files>>,
     /// The tools of the last assembly, as the harness got them. A test
     /// reads what each one declares (issue #474).
     #[cfg(test)]
@@ -260,6 +271,121 @@ const fn run_log_opens_store(config: &Config) -> bool {
 }
 
 impl Kit {
+    /// Whether this daemon runs a side thread.
+    #[cfg(feature = "subthreads")]
+    pub(super) const fn is_seated(&self) -> bool {
+        self.seat.is_some()
+    }
+
+    /// A build without side threads runs none.
+    #[cfg(not(feature = "subthreads"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "the build with side threads reads the seat"
+    )]
+    pub(super) const fn is_seated(&self) -> bool {
+        false
+    }
+
+    /// Makes the extras of the daemon of a side thread: the parts that `lg
+    /// serve` started once, which each thread shares (ADR
+    /// `a-littleguy-has-side-threads`). The batch model and the tick model
+    /// serve unattended calls, and a thread has none.
+    #[cfg(feature = "subthreads")]
+    pub(super) fn extras_beside(&self) -> Box<dyn Fn() -> super::Extras + Send + Sync> {
+        #[cfg(feature = "sandbox")]
+        let sandbox = self.sandbox.clone();
+        #[cfg(feature = "scripts")]
+        let scripts = self.scripts_runtime.clone();
+        #[cfg(feature = "jobs")]
+        let jobs = self.jobs_runtime.clone();
+        let mcp = self.mcp.clone();
+        #[cfg(feature = "google")]
+        let google = self.google.clone();
+        #[cfg(feature = "api")]
+        let api = self.api.clone();
+        #[cfg(feature = "camel")]
+        let camel = self.camel.clone();
+        let tenant = self.tenant.clone();
+        #[cfg(feature = "auto-approve")]
+        let reviewer = Arc::clone(&self.reviewer);
+        #[cfg(all(feature = "research", feature = "aletheia"))]
+        let judge = Arc::clone(&self.judge);
+        #[cfg(feature = "skills")]
+        let vet = Arc::clone(&self.vet);
+        #[cfg(feature = "skills")]
+        let writer = Arc::clone(&self.writer_model);
+        let keys = Arc::clone(&self.keys);
+        let window = self.window;
+        #[cfg(feature = "aletheia")]
+        let aletheia = self.aletheia.clone();
+        #[cfg(feature = "aletheia")]
+        let memory_down = self.memory_down.clone();
+        Box::new(move || super::Extras {
+            #[cfg(feature = "sandbox")]
+            sandbox: sandbox.clone(),
+            #[cfg(feature = "scripts")]
+            scripts: scripts.clone(),
+            #[cfg(feature = "jobs")]
+            jobs: jobs.clone(),
+            mcp: mcp.clone(),
+            #[cfg(feature = "google")]
+            google: google.clone(),
+            #[cfg(feature = "api")]
+            api: api.clone(),
+            #[cfg(feature = "camel")]
+            camel: camel.clone(),
+            tenant: tenant.clone(),
+            #[cfg(feature = "auto-approve")]
+            reviewer: Some(Arc::clone(&reviewer)),
+            #[cfg(all(feature = "research", feature = "aletheia"))]
+            judge: Some(Arc::clone(&judge)),
+            #[cfg(feature = "skills")]
+            vet: Some(Arc::clone(&vet)),
+            #[cfg(feature = "skills")]
+            writer: Some(Arc::clone(&writer)),
+            keys: Arc::clone(&keys),
+            window,
+            #[cfg(feature = "aletheia")]
+            aletheia: aletheia.clone(),
+            #[cfg(feature = "aletheia")]
+            memory_down: memory_down.clone(),
+            ..super::Extras::default()
+        })
+    }
+
+    /// The database path that the overlays live beside: a side thread
+    /// reads those of the main chat.
+    #[cfg(feature = "refine")]
+    fn overlay_db(&self) -> &Path {
+        #[cfg(feature = "subthreads")]
+        if let Some(seat) = &self.seat {
+            return &seat.home_db;
+        }
+        &self.db
+    }
+
+    /// The project tools `tools`, where a turn that writes a project holds
+    /// it from the other conversations of the assistant.
+    #[cfg(all(feature = "subthreads", feature = "projects"))]
+    fn held(
+        &self,
+        tools: Vec<Arc<dyn autumn_harvest_agent::Tool>>,
+    ) -> Vec<Arc<dyn autumn_harvest_agent::Tool>> {
+        tools
+            .into_iter()
+            .map(|tool| crate::subthreads::holds::Held::wrap(tool, &self.holds, self.seat_number()))
+            .collect()
+    }
+
+    /// The number that names this conversation in the subthread kernel.
+    #[cfg(all(feature = "subthreads", feature = "projects"))]
+    pub(super) fn seat_number(&self) -> u64 {
+        self.seat
+            .as_ref()
+            .map_or(littleguy_core::subthread::MAIN_SEAT, |seat| seat.id.seat())
+    }
+
     /// The search of the owner's `recall` request (ADR 0061): the store
     /// and the refresh of the tool. `None` while memory is off, or before
     /// the memory store opens.
@@ -458,7 +584,10 @@ impl Kit {
             return;
         };
         let owner = config.owner.as_str();
-        self.tool_mirror.mirror(&aletheia, owner, &catalog);
+        // A side thread has the same tools, so the main chat mirrors them.
+        if !self.is_seated() {
+            self.tool_mirror.mirror(&aletheia, owner, &catalog);
+        }
         let search = crate::mirror::MirrorSearch::new(
             &aletheia,
             littleguy_stores::aletheia::Mirrored::Tool,
@@ -545,6 +674,10 @@ impl Kit {
                 config.refine.is_some().then_some(&self.skills_dir),
             ));
         }
+        #[cfg(feature = "subthreads")]
+        if let Some(seat) = &self.seat {
+            tools = tools.with([crate::subthreads::lookup::tool(&seat.main)]);
+        }
         #[cfg(feature = "patches")]
         {
             self.patches = self.patches_of(config)?;
@@ -554,7 +687,10 @@ impl Kit {
         }
         #[cfg(feature = "projects")]
         if let Some(projects) = self.projects_of(config) {
-            tools = tools.with(crate::projects::tools(&projects));
+            let kept = crate::projects::tools(&projects);
+            #[cfg(feature = "subthreads")]
+            let kept = self.held(kept);
+            tools = tools.with(kept);
         }
         #[cfg(feature = "scripts")]
         {
@@ -877,7 +1013,10 @@ impl Kit {
     ) -> Option<Arc<crate::jobs::Jobs>> {
         config.jobs?;
         if let Some(jobs) = &self.jobs {
-            jobs.set_waker(waker);
+            // The registry belongs to the main chat, so its waker stays.
+            if !self.is_seated() {
+                jobs.set_waker(waker);
+            }
             return Some(Arc::clone(jobs));
         }
         let (Some(runtime), Some(section)) = (self.jobs_runtime.clone(), config.jobs) else {
@@ -1210,8 +1349,13 @@ impl Kit {
             },
         );
         #[cfg(feature = "refine")]
-        let (assistant, refine) =
-            super::refine::attach(assistant, config, &self.db, self.tenant.as_deref(), model)?;
+        let (assistant, refine) = super::refine::attach(
+            assistant,
+            config,
+            self.overlay_db(),
+            self.tenant.as_deref(),
+            model,
+        )?;
         #[cfg(not(feature = "refine"))]
         let _ = model;
         let assistant = assistant.live_sink(Arc::clone(&self.live) as Arc<dyn LiveSink>);

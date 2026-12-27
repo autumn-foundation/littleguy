@@ -299,6 +299,10 @@ impl Daemon {
             .skills_dir
             .set_consolidate(self.kit.config.skills.consolidate);
         self.kit.skills_dir.set_mode(self.kit.config.skills.mode);
+        // The main chat keeps the overlay, and a side thread reads it.
+        if self.kit.is_seated() {
+            return;
+        }
         {
             let Some(dir) = self.skills_dir() else {
                 return;

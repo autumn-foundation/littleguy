@@ -29,6 +29,9 @@
 //! host that loses its slots, or whose replicator meets a newer epoch, is
 //! fenced: `lg serve` stops, and its next start claims again.
 //!
+//! The workspace snapshots ship beside the runtime, under `<tenant
+//! key>/workspace` (ADR `the-workspace-ships-to-the-replica`).
+//!
 //! With `aletheia`, the AletheiaDB memory lives on a second fleet in
 //! `<root>/memory`, and ships as generations under `<tenant key>/memory`
 //! (ADR `aletheiadb-memory-is-durable`).
@@ -37,6 +40,9 @@
 mod memory;
 mod ownership;
 mod release;
+#[cfg(feature = "subthreads")]
+mod threads;
+mod workspace;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -300,6 +306,11 @@ pub struct Durability {
     settings: ReplicationSettings,
     /// The first part of each replica key.
     prefix: String,
+    /// Whether a missing file comes back from the replica.
+    #[cfg(feature = "subthreads")]
+    restore_missing: bool,
+    /// The database that the workspace and the house keys live beside.
+    db: PathBuf,
     runtime: Mutex<Option<RuntimeShipper>>,
     ownership: Option<OwnershipLoop>,
     watch: Option<tokio::task::JoinHandle<()>>,
@@ -444,6 +455,9 @@ impl Durability {
             destination: Arc::clone(&destination),
             settings: replication_settings(config, &root),
             prefix: config.prefix.clone(),
+            #[cfg(feature = "subthreads")]
+            restore_missing: config.restore_missing,
+            db: db.to_path_buf(),
             runtime: Mutex::new(None),
             ownership,
             watch: None,
@@ -509,26 +523,26 @@ impl Durability {
             verify_interval: None,
             ..self.settings.clone()
         };
-        let status = Arc::new(ReplicationStatus::new(self.destination.describe()));
-        let replicator = Replicator::new(settings, Arc::clone(&self.destination), status)
-            .with_epoch(tenant.epoch);
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let stop = Arc::clone(&stop);
-            let fence = self.fence.clone();
-            let interval = self.settings.sync_interval;
-            let owner = tenant.owner.clone();
-            std::thread::Builder::new()
-                .name(format!("lg-runtime-{owner}"))
-                .spawn(move || ship_runtime_loop(replicator, &stop, interval, &fence, &owner))
-                .context("starting the runtime shipper")?
-        };
-        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(RuntimeShipper {
-            owner: tenant.owner.clone(),
-            stop,
-            thread,
-        });
+        let shipper = start_shipper(
+            settings,
+            &self.destination,
+            tenant.epoch,
+            &self.fence,
+            &tenant.owner,
+            self.workspace_place(&tenant.key),
+            &format!("lg-runtime-{}", tenant.owner),
+        )?;
+        *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(shipper);
         Ok(())
+    }
+
+    /// Where the workspace of the tenant `key` lives and ships.
+    fn workspace_place(&self, key: &FleetDbKey) -> workspace::Place {
+        workspace::Place::new(
+            Arc::clone(&self.destination),
+            &replica_root(&self.prefix, key),
+            &self.db,
+        )
     }
 
     /// Restores the file of `owner` when it is missing, opens it, and gives
@@ -581,8 +595,9 @@ impl Durability {
             runtime.clone(),
             Arc::clone(destination),
         );
+        let workspace = self.workspace_place(&key);
         tokio::task::spawn_blocking(move || {
-            settle_runtime(&replica, &root, &file, epoch, restore_missing)
+            settle_runtime(&replica, &root, &file, &workspace, epoch, restore_missing)
         })
         .await
         .context("preparing the runtime")??;
@@ -991,10 +1006,50 @@ fn note_ship(owner: &OwnerName, report: &TickReport, took: Duration) {
     }
 }
 
+/// Starts the thread `name`, which ships the runtime file of `settings`
+/// and the files of `workspace` for `owner` under `epoch` until its stop is
+/// set.
+fn start_shipper(
+    settings: ReplicationSettings,
+    destination: &Arc<dyn ReplicaDestination>,
+    epoch: Option<u64>,
+    fence: &Fence,
+    owner: &OwnerName,
+    workspace: workspace::Place,
+    name: &str,
+) -> Result<RuntimeShipper> {
+    let interval = settings.sync_interval;
+    let status = Arc::new(ReplicationStatus::new(destination.describe()));
+    let replicator = Replicator::new(settings, Arc::clone(destination), status).with_epoch(epoch);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let stop = Arc::clone(&stop);
+        let fence = fence.clone();
+        let owner = owner.clone();
+        let workspace = workspace::Shipper::new(workspace);
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                ship_runtime_loop(replicator, workspace, &stop, interval, &fence, &owner);
+            })
+            .context("starting the runtime shipper")?
+    };
+    Ok(RuntimeShipper {
+        owner: owner.clone(),
+        stop,
+        thread,
+    })
+}
+
 /// Ships one runtime every `interval` until `stop`, then ships what is
 /// left. A newer epoch at the replica raises `fence`.
+///
+/// Each pass ships the files of the `workspace` first, because the runtime
+/// names them. A pass that fails there still ships the runtime: the
+/// conversation matters more than the files.
 fn ship_runtime_loop(
     mut replicator: Replicator,
+    mut workspace: workspace::Shipper,
     stop: &AtomicBool,
     interval: Duration,
     fence: &Fence,
@@ -1003,11 +1058,7 @@ fn ship_runtime_loop(
     while !stop.load(Ordering::Acquire) {
         // A pause in the middle of a ship cuts its upload (issue #289).
         let shipping = littleguy_core::sprite_hold::busy_soon();
-        let started = Instant::now();
-        match replicator.tick() {
-            Ok(report) => note_ship(owner, &report, started.elapsed()),
-            Err(error) => tracing::warn!(%owner, %error, "the runtime did not ship"),
-        }
+        ship_pass(&mut replicator, &mut workspace, owner);
         drop(shipping);
         if let Some(newest) = replicator.fenced_by() {
             fence.raise(format!(
@@ -1025,19 +1076,62 @@ fn ship_runtime_loop(
     let deadline = std::time::Instant::now() + FINAL_FLUSH;
     let _shipping = littleguy_core::sprite_hold::busy_soon();
     loop {
-        let started = Instant::now();
-        match replicator.tick() {
-            Ok(report) => {
-                note_ship(owner, &report, started.elapsed());
-                if report.segments == 0 && report.pending_bytes == 0 {
-                    return;
-                }
-            }
-            Err(error) => tracing::warn!(%owner, %error, "the last runtime frames did not ship"),
+        if ship_pass(&mut replicator, &mut workspace, owner) {
+            return;
         }
         if replicator.fenced_by().is_some() || std::time::Instant::now() >= deadline {
-            tracing::error!(%owner, "the last frames of the runtime did not all ship");
+            tracing::error!(%owner, "the last writes of the runtime or the workspace did not all ship");
             return;
+        }
+    }
+}
+
+/// One pass: the workspace, then a tick of the runtime. Returns whether
+/// the pass left nothing to ship.
+fn ship_pass(
+    replicator: &mut Replicator,
+    workspace: &mut workspace::Shipper,
+    owner: &OwnerName,
+) -> bool {
+    let before = upload_workspace(workspace, owner);
+    let started = Instant::now();
+    let report = match replicator.tick() {
+        Ok(report) => report,
+        Err(error) => {
+            tracing::warn!(%owner, %error, "the runtime did not ship");
+            return false;
+        }
+    };
+    note_ship(owner, &report, started.elapsed());
+    if replicator.fenced_by().is_some() {
+        return false;
+    }
+    let caught_up = report.pending_bytes == 0;
+    // An op can save a snapshot and commit its state during the tick. The
+    // tick then shipped a state that names a file that the first upload did
+    // not see, so a second one follows at once.
+    let Some(before) = before else {
+        return false;
+    };
+    let after = upload_workspace(workspace, owner);
+    if let Err(error) = workspace.prune(&before, caught_up) {
+        // The next pass tries again. The replica only holds too much.
+        tracing::warn!(%owner, error = %format!("{error:#}"), "an old workspace snapshot stays in the replica");
+    }
+    after.is_some() && caught_up && report.segments == 0
+}
+
+/// Ships the new files of the workspace. Returns what the disk held, or
+/// `None` when a file did not ship.
+fn upload_workspace(
+    workspace: &mut workspace::Shipper,
+    owner: &OwnerName,
+) -> Option<workspace::OnDisk> {
+    match workspace.upload() {
+        Ok(on_disk) => Some(on_disk),
+        Err(error) => {
+            tracing::warn!(%owner, error = %format!("{error:#}"), "the workspace did not ship");
+            None
         }
     }
 }
@@ -1055,13 +1149,21 @@ fn ship_runtime_loop(
 /// owns the tenant now: the open fails. Last, the file records `epoch`. The
 /// checks follow `check_epoch_stamp` of the autumn-web fleet, which guards
 /// the tenant file the same way.
+///
+/// The files of the `workspace` come back before the runtime. So a stop
+/// between the two leaves no runtime file, and the next start does both
+/// again.
 fn settle_runtime(
     destination: &Arc<dyn ReplicaDestination>,
     root: &str,
     file: &Path,
+    workspace: &workspace::Place,
     epoch: Option<u64>,
     restore_missing: bool,
 ) -> Result<()> {
+    if restore_missing && !file.exists() {
+        workspace.pull()?;
+    }
     let Some(epoch) = epoch else {
         if restore_missing && !file.exists() && restore_missing_file(destination, root, file)? {
             tracing::info!(path = %file.display(), "the runtime came back from the replica");
@@ -1098,6 +1200,7 @@ fn settle_runtime(
                 epoch,
                 "the runtime is older than its replica; another host held it, so it comes back"
             );
+            workspace.pull()?;
             for suffix in ["", "-wal", "-shm"] {
                 remove_if_present(&with_suffix(file, suffix))?;
             }

@@ -19,6 +19,7 @@ use crate::protocol::{
 use crate::protocol::{ConversationEntry, PastTurn};
 use crate::protocol::{InvalidSkill, PatchEntry, SkillDraftEntry, SkillEntry};
 use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptRunEntry};
+use crate::protocol::{SubthreadEntry, SubthreadOpener};
 
 /// The prefix of each message id of the web and the CLI. The history shows
 /// only the turns whose key starts with it.
@@ -338,6 +339,8 @@ pub fn render(response: &Response) -> (String, bool) {
         Response::Dropped => (String::from("the daemon dropped the message"), false),
         Response::Paired { sender } => (format!("paired {sender}"), true),
         Response::Pairs { entries } => (render_pairs(entries), true),
+        Response::Subthreads { entries } => (render_subthreads(entries), true),
+        Response::Subthread { entry } => (subthread_line(entry), true),
         Response::Unpaired { removed: true } => (String::from("unpaired"), true),
         Response::ConnectLink { link } => (
             format!("Open this link in a browser on this machine:\n{link}"),
@@ -2074,6 +2077,32 @@ fn connect_steps(approval: i64, need: &ConnectNeed) -> String {
 
 /// Each call that waits, with what it does. A call that waits for a
 /// connect says how to connect.
+/// The side threads as `lg threads` prints them, one a line.
+fn render_subthreads(entries: &[SubthreadEntry]) -> String {
+    if entries.is_empty() {
+        return String::from("no side threads. lg threads new opens one");
+    }
+    entries
+        .iter()
+        .map(subthread_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One side thread as a line: its number, where it stands, and its name.
+fn subthread_line(entry: &SubthreadEntry) -> String {
+    let opener = match entry.opener {
+        SubthreadOpener::Owner => "",
+        SubthreadOpener::Assistant => " (opened by the assistant)",
+    };
+    format!(
+        "{} {}: {}{opener}",
+        entry.id,
+        entry.phase.label(),
+        entry.name()
+    )
+}
+
 fn render_approvals(entries: &[ApprovalEntry]) -> String {
     if entries.is_empty() {
         return String::from("no calls wait for an approval or a connect");
@@ -2081,6 +2110,9 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
     entries
         .iter()
         .map(|e| {
+            let asker = e.subthread.as_ref().map_or_else(String::new, |thread| {
+                format!("\nAsked in side thread {}: {}", thread.id, thread.name)
+            });
             let text = e.connect.as_ref().map_or_else(
                 || format!("#{} {}\n{}", e.id, e.tool, e.text),
                 |need| {
@@ -2093,6 +2125,7 @@ fn render_approvals(entries: &[ApprovalEntry]) -> String {
                     )
                 },
             );
+            let text = format!("{text}{asker}");
             match crate::approvals::Extras::of(e).text(e.id, usize::MAX) {
                 Some(more) => format!("{text}\n{more}"),
                 None => text,
@@ -3861,6 +3894,7 @@ mod tests {
         };
         let listed = Response::Approvals {
             entries: vec![ApprovalEntry {
+                subthread: None,
                 id: 7,
                 tool: String::from("api_get"),
                 text: String::from("Connect `acme`, then the call goes on."),

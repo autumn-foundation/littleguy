@@ -100,6 +100,10 @@ impl std::fmt::Debug for View {
 #[derive(Debug, Default)]
 pub struct Reads {
     now: RwLock<Option<Arc<View>>>,
+    /// The side threads, once `lg serve` hosts them (ADR
+    /// `a-littleguy-has-side-threads`).
+    #[cfg(feature = "subthreads")]
+    threads: std::sync::OnceLock<Arc<super::subthreads::Threads>>,
 }
 
 impl Reads {
@@ -108,9 +112,24 @@ impl Reads {
         *self.now.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(view));
     }
 
+    /// The side threads, when this daemon hosts them.
+    #[cfg(feature = "subthreads")]
+    pub(super) fn threads(&self) -> Option<&Arc<super::subthreads::Threads>> {
+        self.threads.get()
+    }
+
+    /// Hosts `threads`. A second call keeps the first ones.
+    #[cfg(feature = "subthreads")]
+    pub(super) fn host(
+        &self,
+        threads: Arc<super::subthreads::Threads>,
+    ) -> Arc<super::subthreads::Threads> {
+        Arc::clone(self.threads.get_or_init(|| threads))
+    }
+
     /// The uid of the owner, from the newest view. `None` before the first
     /// view.
-    #[cfg(feature = "acp")]
+    #[cfg(any(feature = "acp", feature = "subthreads"))]
     pub fn owner_uid(&self) -> Option<u32> {
         self.now
             .read()
@@ -131,6 +150,11 @@ impl Reads {
         // A kept answer can need a tick before the runtime wake. That tick
         // has no kind.
         let next_wake_ms = super::earlier(view.next_wake_ms, view.next_answer_ms);
+        #[cfg(feature = "subthreads")]
+        let next_wake_ms = super::earlier(
+            next_wake_ms,
+            self.threads().and_then(|threads| threads.next_wake_ms()),
+        );
         Some(super::HookStatus {
             next_wake_ms,
             next_wake_kind: view
@@ -169,6 +193,14 @@ impl Reads {
         // Only the owner reads. The loop refuses anyone else.
         if uid != view.owner_uid {
             return None;
+        }
+        // A request of a side thread never enters the loop of the main
+        // chat, so both run at the same time.
+        #[cfg(feature = "subthreads")]
+        if let Some(threads) = self.threads()
+            && let Some(answer) = threads.answer(&view, request).await
+        {
+            return Some(answer);
         }
         let answer = view.answer(request).await?;
         Some(answer.unwrap_or_else(|error| {
@@ -863,7 +895,7 @@ impl View {
     /// The committed state of the assistant, or `None` with no run. The
     /// outer `None` means that the snapshot cannot give it, so the loop
     /// reads it.
-    fn state(&self) -> Option<Result<Option<AgentState>>> {
+    pub(super) fn state(&self) -> Option<Result<Option<AgentState>>> {
         match committed_state(&self.state_reader, self.runtime.path(), &self.assistant) {
             Ok(Committed::NoRun) => Some(Ok(None)),
             Ok(Committed::State(state)) => Some(Ok(Some(*state))),
@@ -873,7 +905,7 @@ impl View {
     }
 
     /// The workspace of the assistant at `state`.
-    async fn workspace(
+    pub(super) async fn workspace(
         &self,
         state: Option<AgentState>,
     ) -> Result<autumn_harvest_agent::Workspace> {

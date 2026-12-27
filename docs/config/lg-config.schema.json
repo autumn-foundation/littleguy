@@ -2382,6 +2382,16 @@
             "null"
           ]
         },
+        "session_cases": {
+          "description": "The test cases from past messages of the owner that one run adds,\nfrom 0 to 10. A gain must hold on them too. With 0, no past message\nis read. It is 3 by default.",
+          "format": "uint32",
+          "maximum": 10,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "timeout_secs": {
           "description": "The cap of one trial in seconds, from 10 to 3600. It is 300 by\ndefault.",
           "format": "uint64",

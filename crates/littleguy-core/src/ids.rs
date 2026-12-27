@@ -235,6 +235,47 @@ impl fmt::Display for SubthreadId {
     }
 }
 
+/// The number of a session case: a test case of a skill that came from a past
+/// message (ADR `skill-cases-come-from-real-work`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SessionCaseId(i64);
+
+impl SessionCaseId {
+    /// Wraps the number of a row.
+    #[must_use]
+    pub const fn new(number: i64) -> Self {
+        Self(number)
+    }
+
+    /// The id as a number.
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl std::str::FromStr for SessionCaseId {
+    type Err = IdError;
+
+    /// Reads `3` or `#3`.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        text.strip_prefix('#')
+            .unwrap_or(text)
+            .parse()
+            .map(Self)
+            .map_err(|_| IdError::NotANumber {
+                kind: "test case number",
+            })
+    }
+}
+
+impl fmt::Display for SessionCaseId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "#{}", self.0)
+    }
+}
+
 /// The retry key of one tool call: the engine's effect key of the run,
 /// the tool round and the provider call id (issue #474).
 ///
@@ -297,6 +338,12 @@ mod tests {
 
     #[test]
     fn a_thread_number_reads_with_or_without_its_mark() {
+        let case = SessionCaseId::new(3);
+        assert_eq!((case.to_string().as_str(), case.get()), ("#3", 3));
+        assert_eq!("3".parse(), Ok(case));
+        assert_eq!("#3".parse(), Ok(case));
+        assert!("three".parse::<SessionCaseId>().is_err());
+        assert_eq!(serde_json::to_string(&case).unwrap(), "3");
         let three = SubthreadId::new(3).unwrap();
         assert_eq!("3".parse(), Ok(three));
         assert_eq!("#3".parse(), Ok(three));

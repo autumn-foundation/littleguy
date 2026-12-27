@@ -14,6 +14,9 @@ plans = []
 followups = []
 # The skill drafts of the assistant (`skill_drafts`).
 skills = []
+# The test cases of a skill from past messages of the owner
+# (`session_cases`, ADR `skill-cases-come-from-real-work`).
+session-cases = ["skills", "history"]
 # The prompt cases and optimize runs of the assistant (`prompt_evals`, ADR
 # `a-prompt-edit-proves-itself`).
 prompts = []

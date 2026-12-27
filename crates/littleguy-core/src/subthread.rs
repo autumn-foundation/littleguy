@@ -140,6 +140,29 @@ pub const fn attended(by_main: bool, watched: bool) -> bool {
     // mirror-end attended
 }
 
+/// Whether a daemon that closes keeps its profile for the next daemon of
+/// its side thread (ADR `a-thread-keeps-the-profile-it-read`).
+///
+/// `due` says that the run must still read the profile of this daemon.
+#[must_use]
+pub const fn keeps_profile(due: bool) -> bool {
+    // mirror-begin keeps_profile
+    !due
+    // mirror-end keeps_profile
+}
+
+/// Whether the run of a side thread must read its profile again when a
+/// daemon opens.
+///
+/// `known` says that the last daemon kept a profile, and `same` that the
+/// new daemon has an equal one.
+#[must_use]
+pub const fn reads_again(known: bool, same: bool) -> bool {
+    // mirror-begin reads_again
+    !known || !same
+    // mirror-end reads_again
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +249,15 @@ mod tests {
         assert!(attended(false, false), "the owner wrote it");
         assert!(attended(true, true));
         assert!(!attended(true, false), "a heartbeat asked");
+    }
+
+    #[test]
+    fn a_run_skips_only_the_profile_that_it_read() {
+        assert!(!reads_again(true, true));
+        assert!(reads_again(true, false), "the config changed");
+        assert!(reads_again(false, true), "a restart knows nothing");
+        assert!(reads_again(false, false));
+        assert!(keeps_profile(false));
+        assert!(!keeps_profile(true), "the run did not read it yet");
     }
 }

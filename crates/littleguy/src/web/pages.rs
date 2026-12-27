@@ -1667,6 +1667,16 @@ fn trial_row(label: &str, trials: &[crate::protocol::TrialEntry]) -> Markup {
     }
 }
 
+/// Which cases show a gain, in words (ADR
+/// `skill-cases-come-from-real-work`).
+fn evidence_words(evidence: &str) -> Option<&'static str> {
+    use littleguy_core::real_gate::Evidence;
+    Some(match Evidence::from_label(evidence)? {
+        Evidence::Real => "holds on your past messages",
+        Evidence::Author => "tested by its author only",
+    })
+}
+
 /// The evals of one run: the verdict, then each case with its trials.
 fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
     let done: usize = run
@@ -1674,7 +1684,8 @@ fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
         .iter()
         .map(|case| case.with.len() + case.without.len())
         .sum();
-    let asked = usize::try_from(run.trials).unwrap_or(0) * 2 * run.evals.len();
+    let asked =
+        usize::try_from(run.trials).unwrap_or(0) * 2 * (run.evals.len() + run.session_evals.len());
     html! {
         section.evals {
             p.meta {
@@ -1685,11 +1696,13 @@ fn eval_panel(run: &crate::protocol::EvalRunEntry) -> Markup {
                 }
                 " · margin " (share(Some(run.margin)))
                 " · " (run.reason)
+                @if let Some(words) = run.evidence.as_deref().and_then(evidence_words) { " · " (words) }
                 @if let Some(note) = &run.note { " · " (note) }
             }
-            @for (index, case) in run.evals.iter().enumerate() {
+            @for (index, case) in run.evals.iter().chain(&run.session_evals).enumerate() {
                 div.eval-case {
                     p { strong { "Case " (index + 1) ": " } (case.task) }
+                    @if index >= run.evals.len() { p.meta { "From one of your past messages" } }
                     @if let Some(differs) = &case.differs {
                         p.meta { "Checks that the skill does no harm: " (differs) }
                     }

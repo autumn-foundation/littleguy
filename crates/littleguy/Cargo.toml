@@ -79,7 +79,7 @@ fs4 = { version = "1.1", optional = true, default-features = false }
 win32job = "2.1"
 
 [features]
-default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources", "subthreads", "thread-notices"]
+default = ["chatgpt-plan", "discord", "slack", "chat-relay", "claude", "openai", "batch", "tick-model", "web", "mcp", "sandbox", "auto-approve", "host-code", "refine", "prompt-optimizer", "coach", "plans", "heartbeat", "heartbeat-chat", "followups", "reflection", "memory-cleanup", "skills", "self-debug", "council", "compaction", "research", "search-notes", "grep-files", "notes", "history", "history-find", "sealed-keys", "scripts", "jobs", "aletheia", "semantic-reasoning", "entity-graph", "explore", "explore-copy", "explore-history", "clock", "masking", "fact-overwrite", "held-memory", "fact-conflicts", "steady-window", "catalog", "skill-catalog", "gate", "otel", "ahead", "ahead-ics", "lately", "trajectory", "acp", "acp-load", "op-plan", "diary", "disk", "mimalloc", "stale-notes", "rhythm", "brief-wait", "shelf", "reversibility", "sources", "subthreads", "thread-notices", "session-cases"]
 # `lg acp`: the assistant as an agent of Zed and other editors over the
 # Agent Client Protocol, with each tool call shown live and the files of
 # the editor through `editor_read` and `editor_edit` (ADR
@@ -181,6 +181,13 @@ memory-cleanup = ["reflection", "littleguy-stores/memory-cleanup"]
 # evals of the lesson drafts of zerg run beside those of the skill drafts
 # (ADR `lessons-prove-their-gain`).
 skills = ["refine", "littleguy-stores/skills", "dep:sha2"]
+# Test cases for a skill from past messages of the owner. Code keeps one
+# only when its checks agree with what the owner said of the reply (ADR
+# `skill-cases-come-from-real-work`). `trajectory` reads the past ops,
+# `history-find` finds the messages, and `sealed-keys` lists the secrets
+# that no case may hold. `gate` records which message loaded which skill,
+# also with no gate in the config.
+session-cases = ["skills", "gate", "trajectory", "history-find", "sealed-keys", "littleguy-stores/session-cases"]
 # Side threads: more conversations of the same assistant beside the main
 # chat, with its memory, config, skills and tools. A thread runs only while
 # its turn runs, in the same process, with its own runtime file. `lg

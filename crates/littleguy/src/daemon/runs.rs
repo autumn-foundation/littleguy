@@ -7,7 +7,9 @@
 //! `Control::ReloadProfile`. The engine reads the profile of the harness
 //! that runs now, and ends the run at a checkpoint. The next run uses the
 //! new profile. The op does not change a pause, so a paused assistant
-//! stays paused.
+//! stays paused. The daemon of a side thread opens for each message, so it
+//! sends that op only for a profile that its run did not read (ADR
+//! `a-thread-keeps-the-profile-it-read`).
 //!
 //! Each op also ends its run, so a run holds the history of one op, not of
 //! every op since the first.

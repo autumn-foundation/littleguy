@@ -188,7 +188,7 @@ fn words(text: &str) -> usize {
 }
 
 /// The words of `text`, with plain marks and no punctuation around them.
-fn tokens(text: &str) -> Vec<String> {
+pub(crate) fn tokens(text: &str) -> Vec<String> {
     quote::fold(text)
         .split_whitespace()
         .map(bare)
@@ -222,7 +222,7 @@ fn is_strict(token: &str) -> bool {
 
 /// Whether `token` is a number, a link, a path, a flag, or a name of code or
 /// of a tool. A word that is none of them may change.
-fn is_literal(token: &str) -> bool {
+pub(crate) fn is_literal(token: &str) -> bool {
     let inner_capital = token.chars().skip(1).any(char::is_uppercase);
     inner_capital
         || token.starts_with(['-', '$', '~'])

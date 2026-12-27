@@ -66,6 +66,7 @@ pub mod prompt_gate;
 pub mod provider_path;
 pub mod quiet;
 pub mod quote;
+pub mod real_gate;
 pub mod recall_window;
 pub mod reembed;
 pub mod ref_clash;
@@ -80,7 +81,9 @@ pub mod scope_rebuild;
 pub mod script_name;
 pub mod script_usage;
 pub mod sensitive_ops;
+pub mod session_case;
 pub mod shelf;
+pub mod shown_text;
 pub mod skill_chain;
 pub mod skill_gate;
 pub mod skill_overlap;
@@ -125,7 +128,9 @@ pub use config::{
 /// The shared integration table of the San Mateo crate.
 pub use san_mateo::settings::IntegrationSettings;
 
-pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, SubthreadId, call_key};
+pub use ids::{
+    ChannelId, IdError, MessageId, OwnerName, SenderId, SessionCaseId, SubthreadId, call_key,
+};
 pub use pairing::{PairingCode, Pending, PendingPairings};
 pub use route::{ChannelRule, Decision, Inbound, Route, Routing, decide, route};
 

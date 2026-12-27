@@ -56,6 +56,7 @@ pub mod permissions;
 pub mod plan_undo;
 pub mod projection;
 pub mod quiet;
+pub mod real_gate;
 pub mod recall_window;
 pub mod reembed;
 pub mod ref_clash;

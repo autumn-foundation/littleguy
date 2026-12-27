@@ -54,6 +54,8 @@ fn settings(dir: &Path) -> Settings {
         model: String::from("offline:littleguy-offline-1"),
         config: String::new(),
         vet: VetSettings::default(),
+        #[cfg(feature = "session-cases")]
+        work: crate::session_cases::Source::default(),
     }
 }
 
@@ -1820,4 +1822,200 @@ async fn the_process_runner_reads_what_the_trial_loaded() {
     assert_eq!(load(&failed.run(spec(Some("deploy"))).await), None);
     let bare = runner("bare.sh", false, 0);
     assert_eq!(load(&bare.run(spec(Some("deploy"))).await), None);
+}
+
+#[cfg(feature = "session-cases")]
+mod real_work {
+    use littleguy_core::session_case::Kind;
+    use littleguy_core::skill_gate::Check;
+    use littleguy_stores::session_cases::{CaseOf, NewSessionCase};
+
+    use super::*;
+    use crate::session_cases::{Exchange, Said, Source, Work};
+
+    /// Joins `n` cases with the task `real` to `of`.
+    fn join(stores: &SqliteStores, of: CaseOf<'_>, n: usize) {
+        for at in 0..n {
+            let case = NewSessionCase {
+                message: littleguy_core::MessageId::new(format!("cli-{at}")).unwrap(),
+                next: littleguy_core::MessageId::new(format!("cli-{at}-next")).unwrap(),
+                kind: Kind::Accepted,
+                task: format!("real {at}"),
+                checks: vec![Check::Contains(String::from("done"))],
+                quote: None,
+            };
+            stores.join_session_case(of, &case, 1).unwrap();
+        }
+    }
+
+    /// A runner where the skill helps on the cases of its author. On a real
+    /// case, the first trial without it answers, and no trial with it.
+    #[derive(Default)]
+    struct WorseOnRealWork {
+        answered: Mutex<std::collections::BTreeSet<String>>,
+    }
+
+    impl Trials for WorseOnRealWork {
+        fn run<'a>(&'a self, spec: TrialSpec<'a>) -> BoxFuture<'a, TrialResult> {
+            Box::pin(async move {
+                let has = spec.skills.join("deploy").join("SKILL.md").exists();
+                let good = if spec.task.starts_with("real") {
+                    !has && self.answered.lock().unwrap().insert(spec.task.to_owned())
+                } else {
+                    has
+                };
+                TrialResult {
+                    answer: String::from(if good { "done" } else { "nope" }),
+                    ..TrialResult::default()
+                }
+            })
+        }
+    }
+
+    async fn run(stores: &SqliteStores, settings: &Settings, trials: &dyn Trials) -> EvalRun {
+        pass(stores, settings, &fixed(settings), trials, clock)
+            .await
+            .unwrap();
+        stores.draft_eval_run(1).unwrap().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_gain_that_holds_on_real_work_says_so() {
+        let (dir, stores, draft) = setup();
+        join(&stores, CaseOf::Draft(draft), 4);
+        // The draft revises a kept skill, so the cases of that skill count.
+        // A message gives one case.
+        join(&stores, CaseOf::Skill("deploy"), 1);
+        let ended = run(&stores, &settings(dir.path()), &Fake::default()).await;
+        assert_eq!((ended.state.as_str(), ended.note), ("gain", None));
+        assert_eq!(ended.evidence.as_deref(), Some("real"));
+        // Two cases of the author and three real ones, five trials per arm.
+        assert_eq!(stores.eval_run_trials(ended.id).unwrap().len(), 50);
+        assert_eq!(
+            ended.evals, CASES,
+            "the kept evals stay those of the author"
+        );
+        let real: Vec<EvalCase> = serde_json::from_str(&ended.session_evals.unwrap()).unwrap();
+        assert!(real.len() == 3 && real.iter().all(|case| case.task.starts_with("real")));
+    }
+
+    #[tokio::test]
+    async fn easy_cases_of_the_author_do_not_hide_a_loss_on_real_work() {
+        let (dir, stores, draft) = setup();
+        join(&stores, CaseOf::Draft(draft), 3);
+        let ended = run(&stores, &settings(dir.path()), &WorseOnRealWork::default()).await;
+        assert_eq!(ended.state, "no_gain");
+        assert_eq!(ended.note.as_deref(), Some(LOST_REAL_WORK));
+        assert!(
+            ended.with_mean > ended.without_mean,
+            "the author's cases win"
+        );
+        assert_eq!(ended.evidence, None);
+    }
+
+    #[tokio::test]
+    async fn with_the_key_at_0_a_run_scores_the_cases_of_the_author_alone() {
+        let (dir, stores, draft) = setup();
+        join(&stores, CaseOf::Draft(draft), 3);
+        let mut off = settings(dir.path());
+        off.evals.session_cases = 0;
+        off.work = Source::new(Some(Arc::new(Past::default())));
+        let ended = run(&stores, &off, &WorseOnRealWork::default()).await;
+        assert_eq!(ended.state, "gain");
+        assert_eq!(ended.evidence.as_deref(), Some("author"));
+        assert_eq!(stores.eval_run_trials(ended.id).unwrap().len(), 20);
+        assert_eq!(stores.session_look(CaseOf::Draft(draft)).unwrap(), None);
+    }
+
+    /// A run that waits for the cap keeps its cases, also when others join.
+    #[tokio::test]
+    async fn a_run_that_resumes_scores_the_same_cases() {
+        let (dir, stores, draft) = setup();
+        join(&stores, CaseOf::Draft(draft), 1);
+        let mut capped = settings(dir.path());
+        capped.evals.daily_trials = 3;
+        let fake = Fake::default();
+        let waits = run(&stores, &capped, &fake).await;
+        assert_eq!(waits.note.as_deref(), Some(AT_THE_CAP));
+        let chosen = waits.session_evals.clone().unwrap();
+        join(&stores, CaseOf::Draft(draft), 5);
+        let ended = run(&stores, &settings(dir.path()), &fake).await;
+        assert_eq!(ended.session_evals.as_deref(), Some(chosen.as_str()));
+        assert_eq!(stores.eval_run_trials(ended.id).unwrap().len(), 30);
+        // One real case is too few to judge.
+        assert_eq!(ended.evidence.as_deref(), Some("author"));
+    }
+
+    /// Past work with one message whose reply the owner corrected. A failing
+    /// one has no answer.
+    #[derive(Default)]
+    struct Past {
+        fails: bool,
+        asked: Mutex<u32>,
+    }
+
+    impl Work for Past {
+        fn said(&self) -> Result<Vec<Said>> {
+            Ok(vec![Said {
+                id: littleguy_core::MessageId::new("cli-1").unwrap(),
+                text: String::from("Ship it."),
+            }])
+        }
+
+        fn exchange(&self, _: &littleguy_core::MessageId) -> Result<Option<Exchange>> {
+            Ok(Some(Exchange {
+                earlier: Vec::new(),
+                message: String::from("Ship the site."),
+                reply: String::from("I would rather not."),
+                next_id: littleguy_core::MessageId::new("cli-2").unwrap(),
+                next: String::from("Say done when it is up."),
+            }))
+        }
+
+        fn secrets(&self) -> &[String] {
+            &[]
+        }
+
+        fn ask<'a>(&'a self, _: &'a str, brief: &'a str) -> BoxFuture<'a, Result<String>> {
+            *self.asked.lock().unwrap() += 1;
+            let answer = if brief.contains("next_message") {
+                r#"{"kind": "correction", "task": "Ship the site.",
+                    "checks": [{"contains": "done"}], "quote": "Say done when"}"#
+            } else {
+                r#"{"ids": [1]}"#
+            };
+            let fails = self.fails;
+            Box::pin(async move {
+                anyhow::ensure!(!fails, "the model failed");
+                Ok(answer.to_owned())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_draft_gets_one_look_before_its_first_trial() {
+        for (fails, asked, trials) in [(false, 2, 30), (true, 1, 20)] {
+            let (dir, stores, draft) = setup();
+            let past = Arc::new(Past {
+                fails,
+                ..Past::default()
+            });
+            let mut capped = settings(dir.path());
+            capped.work = Source::new(Some(Arc::clone(&past) as Arc<dyn Work>));
+            capped.evals.daily_trials = 3;
+            let fake = Fake::default();
+            run(&stores, &capped, &fake).await;
+            // The draft waits for the cap, and no pass asks the model again.
+            run(&stores, &capped, &fake).await;
+            assert_eq!(*past.asked.lock().unwrap(), asked, "fails: {fails}");
+            capped.evals.daily_trials = 100;
+            let ended = run(&stores, &capped, &fake).await;
+            assert_eq!(ended.state, "gain");
+            assert_eq!(stores.eval_run_trials(ended.id).unwrap().len(), trials);
+            assert_eq!(
+                stores.session_look(CaseOf::Draft(draft)).unwrap(),
+                Some(clock())
+            );
+        }
+    }
 }

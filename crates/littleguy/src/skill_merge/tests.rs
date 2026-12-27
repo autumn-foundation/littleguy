@@ -475,3 +475,43 @@ fn a_merge_that_found_no_gain_keeps_its_evidence_while_its_sources_stand() {
         []
     );
 }
+
+#[cfg(feature = "session-cases")]
+#[test]
+fn a_merge_that_takes_the_name_of_a_source_keeps_every_session_case() {
+    use littleguy_stores::session_cases::{CaseOf, NewSessionCase};
+    let stores = littleguy_stores::SqliteStores::open_in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["fix-ci", "heal-ci"] {
+        crate::skills::write(dir.path(), name, "Fix CI.", "1. Fix.", "mark").unwrap();
+        let case = NewSessionCase {
+            message: littleguy_core::MessageId::new(format!("lg-{name}")).unwrap(),
+            next: littleguy_core::MessageId::new("lg-next").unwrap(),
+            kind: littleguy_core::session_case::Kind::Accepted,
+            task: String::from("Fix the build."),
+            checks: vec![littleguy_core::skill_gate::Check::Contains(name.to_owned())],
+            quote: None,
+        };
+        let joined = stores.join_session_case(CaseOf::Skill(name), &case, 1);
+        assert!(joined.unwrap().is_some());
+    }
+    let merge = MergeOf {
+        sources: ["fix-ci", "heal-ci"]
+            .map(|name| MergeSource {
+                name: name.to_owned(),
+                ..MergeSource::default()
+            })
+            .into(),
+        cluster: String::from("digest"),
+        case_sources: Vec::new(),
+        sections: Vec::new(),
+        outside: None,
+    };
+    super::absorb(dir.path(), &stores, &merge, "heal-ci").unwrap();
+    let cases = stores.session_cases(CaseOf::Skill("heal-ci")).unwrap();
+    assert_eq!(cases.len(), 2);
+    assert_eq!(
+        stores.session_cases(CaseOf::Skill("fix-ci")).unwrap(),
+        Vec::new()
+    );
+}

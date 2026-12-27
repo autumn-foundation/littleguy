@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed, 2026-12-27. Mark asked how much of Microsoft SkillOpt littleguy
+Accepted, 2026-12-27. Mark asked how much of Microsoft SkillOpt littleguy
 has already. Two parts were missing, and he asked for a design of both.
 This ADR is the first: test cases from past conversations. ADR
 `a-kept-skill-improves` is the second and builds on it. It amends ADR
@@ -92,8 +92,11 @@ reason in the log.
 2. The quote of a correction is in the next message of the owner, letter
    for letter. A `contains` check of a correction is in the words of the
    owner, so the model cannot invent what the owner wanted.
-3. The task has no number, link or name that the messages lack. The check
-   of `coach::repeats` does this today.
+3. The task has no number, link or name that the message and the earlier
+   messages lack. The check of `coach::repeats` does this today. The task
+   may not hold the text of a `contains` check either, unless those messages
+   hold it. The next message is the answer, so a task that repeats it would
+   test nothing.
 4. The case passes `skill_gate::refusal`, as each case does.
 5. No text of the case holds a secret of the config (`patches::scannable`).
 6. No case came from the same message, and the owner did not drop one from
@@ -121,7 +124,10 @@ reply that the owner accepted.
 
 A run of a draft adds up to `session_cases` session cases to the cases of
 the author, held-out ones first and corrections first among them. A re-run
-of a kept skill does the same.
+of a kept skill does the same. A draft that revises a kept skill takes the
+cases of that skill too, and a merge takes those of its sources. A run
+chooses its cases once, so a run that waits for the daily cap goes on with
+the same ones.
 
 A new kernel, `littleguy_core::real_gate`, takes the verdict of
 `skill_gate` over every case, and then reads the session cases alone:
@@ -144,7 +150,9 @@ case that tells, and that the kernel never turns another verdict into a
 ### When it runs
 
 - **For a draft**: in the eval task, after the vet and before the first
-  trial.
+  trial, once per draft. A look that fails is not tried again. A draft that
+  waits for the daily cap comes past at each poll, and would ask the model
+  each time.
 - **For kept skills**: after the nightly reflection, when at least three
   ops loaded the skill since the last look. The Sprite is awake then, so it
   adds no wake.
@@ -158,6 +166,10 @@ the checks, the side, the message ids, the quote and the state. A skill
 keeps its newest 20. An accept moves the cases of the draft to the skill. A
 merge takes the cases of its sources, and a retire deletes them.
 
+`lg skills cases` prints the cases. `--drop` removes one, and `--edit` with
+`--file` gives it another task and other checks. An edited case keeps its
+side, so an edit cannot use a check text of the other side.
+
 A case is a copy of words of the owner, and it outlives the purge of the
 run. It stays in the store of this agent, beside the conversation. A merge
 across agents (`propose_merge`) sends no session case.
@@ -169,7 +181,9 @@ across agents (`propose_merge`) sends no session case.
 | `[skills.evals] session_cases` | `3` | 0 to 10 | The session cases of one run. 0 turns the mining off |
 
 The feature is `session-cases`, on by default. It needs `skills`,
-`trajectory` and `history-find`.
+`trajectory`, `history-find` and `sealed-keys`. With no `[refine]` section,
+no skill loads, and no past message is read. The model of that section makes
+the calls.
 
 ## The cost
 

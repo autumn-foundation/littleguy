@@ -386,8 +386,9 @@ pub fn config_names(config: &littleguy_core::Config) -> Vec<String> {
 /// The value of each house key that this daemon may hold: the known
 /// names, the names of `config`, each sealed name and the ring itself. A
 /// patch scans for them, so a secret never reaches a public PR (ADR 0042).
+/// A session case holds none either.
 #[must_use]
-#[cfg(feature = "patches")]
+#[cfg(any(feature = "patches", feature = "session-cases"))]
 pub fn values(keys: &HouseKeys, config: &littleguy_core::Config) -> Vec<String> {
     let mut names: Vec<String> = KNOWN.iter().map(|name| (*name).to_owned()).collect();
     names.extend(config_names(config));
@@ -396,6 +397,25 @@ pub fn values(keys: &HouseKeys, config: &littleguy_core::Config) -> Vec<String> 
     names.sort();
     names.dedup();
     names.iter().filter_map(|name| keys.get(name)).collect()
+}
+
+/// The shortest secret that the scan looks for. A shorter value would
+/// match ordinary text.
+#[cfg(any(feature = "patches", feature = "session-cases"))]
+const MIN_SECRET_CHARS: usize = 8;
+
+/// The values of `secrets` that are long enough to scan for.
+#[must_use]
+#[cfg(any(feature = "patches", feature = "session-cases"))]
+pub fn scannable(secrets: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut values: Vec<String> = secrets
+        .into_iter()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| value.chars().count() >= MIN_SECRET_CHARS)
+        .collect();
+    values.sort();
+    values.dedup();
+    values
 }
 
 #[cfg(test)]

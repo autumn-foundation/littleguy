@@ -135,6 +135,7 @@ mod tests {
             p: None,
             routed: !loaded,
             loaded,
+            message: None,
         }
     }
 

@@ -265,9 +265,8 @@ pub struct Refine {
     settings: RefineConfig,
     proposer: ModelProposer,
     base: AgentHarness,
-    /// The model of the proposer. The prompt optimizer asks it for the
-    /// diagnosis too.
-    #[cfg(feature = "prompt-optimizer")]
+    /// The model of the proposer. [`Self::ask`] calls it too.
+    #[cfg(any(feature = "prompt-optimizer", feature = "session-cases"))]
     model: Arc<dyn AgentModel>,
 }
 
@@ -310,7 +309,7 @@ impl Refine {
         Self {
             store: Arc::new(store),
             settings: settings.clone(),
-            #[cfg(feature = "prompt-optimizer")]
+            #[cfg(any(feature = "prompt-optimizer", feature = "session-cases"))]
             model: Arc::clone(&model),
             proposer: ModelProposer::new(model),
             base: base.clone(),
@@ -751,6 +750,8 @@ fn block(message: &ChatMessage) -> String {
     format!("[{role}]\n{}", parts.join("\n"))
 }
 
+#[cfg(any(feature = "prompt-optimizer", feature = "session-cases"))]
+mod ask;
 #[cfg(feature = "prompt-optimizer")]
 mod optimize;
 

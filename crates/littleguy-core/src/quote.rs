@@ -149,6 +149,18 @@ pub fn occurs(quote: &str, sources: &[&str]) -> bool {
     !quote.is_empty() && sources.iter().any(|source| fold(source).contains(&quote))
 }
 
+/// `words` as a quote of `message`, folded, when the message holds them. A
+/// quote under [`MIN_QUOTE_WORDS`] shows no copy, except when it is the
+/// whole message, such as "Too long".
+#[must_use]
+pub fn said(message: &str, words: &str) -> Option<String> {
+    let words = fold(words);
+    let long = words.split_whitespace().count() >= MIN_QUOTE_WORDS;
+    let whole = !words.is_empty() && words == fold(message);
+    ((long || whole) && words.chars().count() <= MAX_QUOTE_CHARS && occurs(&words, &[message]))
+        .then_some(words)
+}
+
 /// The copy check of one answer against the texts that its run read.
 ///
 /// # Errors

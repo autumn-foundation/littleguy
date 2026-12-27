@@ -2116,7 +2116,7 @@ async fn open_memory(
     let opened = start_steps::bounded(
         start_steps::MEMORY_LIMIT,
         || !web::moves(&dirs).is_empty(),
-        open_aletheia(config, db, keys, durable),
+        Box::pin(open_aletheia(config, db, keys, durable)),
     )
     .await
     .unwrap_or_else(|| {
@@ -2266,11 +2266,11 @@ fn check_free(db: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The memory directory of the owner of `db`, whose move to new embeddings
-/// the hooks report while lg starts.
+/// The memory directories of the owner of `db`, whose moves to new
+/// embeddings the hooks report while lg starts.
 #[cfg(feature = "aletheia")]
 fn memory_dirs(config: &Config, db: &Path) -> Vec<PathBuf> {
-    vec![memory::directory(Some(config), db)]
+    memory::start_directories(config, db)
 }
 
 /// A build without `aletheia` has no memory directory.
@@ -2648,7 +2648,7 @@ async fn shared_extras(
     steps.enter("the connect to the MCP servers");
     let mcp = tools::mcp_tools(&config.mcp, keys.lookup(), mcp_meta).await;
     #[cfg(feature = "aletheia")]
-    steps.enter("the open of the memory");
+    steps.enter(start_steps::MEMORY_STEP);
     #[cfg(feature = "aletheia")]
     let (aletheia, memory_down) = open_memory(config, db, keys, durable).await;
     #[cfg(not(feature = "aletheia"))]

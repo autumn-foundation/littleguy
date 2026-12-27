@@ -255,6 +255,26 @@ pub fn directory(config: Option<&Config>, db: &Path) -> PathBuf {
     littleguy_stores::aletheia::path_for(db)
 }
 
+/// The directories whose move to new embeddings can run in a start: the one
+/// of [`directory`], and first `memory.aletheia` beside `db` while the
+/// durable memory holds nothing. [`move_into_fleet`] settles a move there
+/// before it takes the directory. After that, nothing opens the old one, so
+/// a journal that it left says nothing about the start.
+#[cfg(feature = "aletheia")]
+#[must_use]
+pub fn start_directories(config: &Config, db: &Path) -> Vec<PathBuf> {
+    let data = directory(Some(config), db);
+    #[cfg(feature = "durability")]
+    {
+        let old = littleguy_stores::aletheia::path_for(db);
+        let taken = data.parent().is_some_and(crate::durability::memory_exists);
+        if old != data && !taken {
+            return vec![old, data];
+        }
+    }
+    vec![data]
+}
+
 /// Gives the harness the stores, and the agents of `db` a directory, so the
 /// consolidation dispatcher finds the assistant.
 #[must_use]
@@ -1496,6 +1516,30 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    /// Regression: a move to new embeddings in `memory.aletheia` ran in a
+    /// start that did not look there, so the start gave the memory up.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[test]
+    fn a_start_looks_at_the_old_directory_until_the_durable_memory_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("lg.db");
+        let old = littleguy_stores::aletheia::path_for(&db);
+        let mut config = Config::for_owner(littleguy_core::OwnerName::new("mark").unwrap());
+        assert_eq!(start_directories(&config, &db), std::slice::from_ref(&old));
+        config.durability = Some(littleguy_core::DurabilityConfig {
+            root: Some(dir.path().join("fleet")),
+            restore_missing: true,
+            rpo_secs: 2,
+            replica: littleguy_core::Replica::Path(dir.path().join("replica")),
+            prefix: String::from("littleguy"),
+            ownership: None,
+        });
+        let data = directory(Some(&config), &db);
+        assert_eq!(start_directories(&config, &db), [old, data.clone()]);
+        std::fs::create_dir_all(&data).unwrap();
+        assert_eq!(start_directories(&config, &db), [data]);
     }
 
     #[cfg(all(feature = "aletheia", feature = "durability"))]

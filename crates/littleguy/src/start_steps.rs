@@ -9,6 +9,9 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+/// The step that opens the memory. A move to new embeddings runs only in it.
+pub const MEMORY_STEP: &str = "the open of the memory";
+
 /// The longest open of the memory with no move in flight. A normal one
 /// takes seconds. After it, lg serves with the memory off (ADR
 /// `a-memory-that-does-not-open`).
@@ -81,15 +84,39 @@ enum Verdict {
     Stop,
 }
 
-/// The verdict on a step of age `age` that warned `warned` times. A move
-/// of the memory to new embeddings can take hours, so `moving` never stops.
-fn verdict(age: Duration, warned: usize, moving: bool) -> Verdict {
-    if age >= STEP_LIMIT && !moving {
-        Verdict::Stop
-    } else if WARN_AT.get(warned).is_some_and(|&at| age >= at) {
-        Verdict::Warn
-    } else {
-        Verdict::Wait
+/// What the watch saw of the step that runs.
+#[derive(Debug, Default)]
+struct Look {
+    step: &'static str,
+    /// How often the step warned.
+    warned: usize,
+    /// The age of the step when a move of the memory last ran in it.
+    moved: Duration,
+}
+
+impl Look {
+    /// The verdict on `step` at `age`. A move of the memory can take hours,
+    /// so [`STEP_LIMIT`] counts from the last time that `moving` said yes.
+    /// Only [`MEMORY_STEP`] asks: a move that failed leaves its journal,
+    /// and that must not keep a later step alive.
+    fn at(&mut self, step: &'static str, age: Duration, moving: impl Fn() -> bool) -> Verdict {
+        if step != self.step {
+            *self = Self {
+                step,
+                ..Self::default()
+            };
+        }
+        if step == MEMORY_STEP && moving() {
+            self.moved = age;
+        }
+        if age.saturating_sub(self.moved) >= STEP_LIMIT {
+            Verdict::Stop
+        } else if WARN_AT.get(self.warned).is_some_and(|&at| age >= at) {
+            self.warned += 1;
+            Verdict::Warn
+        } else {
+            Verdict::Wait
+        }
     }
 }
 
@@ -112,17 +139,11 @@ pub fn watch(
     std::thread::Builder::new()
         .name(String::from("lg-start-watch"))
         .spawn(move || {
-            let mut last = "";
-            let mut warned = 0;
+            let mut look = Look::default();
             while let Some((step, age)) = steps.now() {
-                if step != last {
-                    last = step;
-                    warned = 0;
-                }
-                match verdict(age, warned, moving()) {
+                match look.at(step, age, &moving) {
                     Verdict::Wait => {}
                     Verdict::Warn => {
-                        warned += 1;
                         tracing::warn!(step, age = %age_text(age), "a step of the start takes long");
                     }
                     Verdict::Stop => {
@@ -139,8 +160,9 @@ pub fn watch(
         .map(drop)
 }
 
-/// The answer of `open`, or `None` when it does not come in `limit`. While
-/// `moving` says that a move of the memory runs, the limit starts again.
+/// The answer of `open`, or `None` when it does not come in `limit`. The
+/// limit counts from the last time that `moving` said that a move of the
+/// memory runs, so the open after a long move has its whole time.
 #[cfg(feature = "aletheia")]
 pub async fn bounded<T>(
     limit: Duration,
@@ -148,13 +170,18 @@ pub async fn bounded<T>(
     open: impl Future<Output = T>,
 ) -> Option<T> {
     let mut open = std::pin::pin!(open);
-    loop {
-        match tokio::time::timeout(limit, &mut open).await {
-            Ok(opened) => return Some(opened),
-            Err(_) if moving() => {}
-            Err(_) => return None,
+    let mut quiet = Duration::ZERO;
+    while quiet < limit {
+        if let Ok(opened) = tokio::time::timeout(LOOK_EVERY, &mut open).await {
+            return Some(opened);
         }
+        quiet = if moving() {
+            Duration::ZERO
+        } else {
+            quiet + LOOK_EVERY
+        };
     }
+    None
 }
 
 #[cfg(test)]
@@ -176,17 +203,49 @@ mod tests {
     #[test]
     fn a_long_step_warns_once_at_each_age_then_stops() {
         let mins = Duration::from_mins;
-        assert_eq!(verdict(Duration::from_secs(59), 0, false), Verdict::Wait);
-        assert_eq!(verdict(mins(1), 0, false), Verdict::Warn);
-        assert_eq!(verdict(mins(1), 1, false), Verdict::Wait);
-        assert_eq!(verdict(mins(5), 1, false), Verdict::Warn);
-        assert_eq!(verdict(mins(39), 3, false), Verdict::Wait);
-        assert_eq!(verdict(mins(40), 3, false), Verdict::Stop);
+        let mut look = Look::default();
+        let mut at = |age| look.at("the open of the daemon", age, || false);
+        assert_eq!(at(Duration::from_secs(59)), Verdict::Wait);
+        assert_eq!(at(mins(1)), Verdict::Warn);
+        assert_eq!(at(mins(1)), Verdict::Wait);
+        assert_eq!(at(mins(5)), Verdict::Warn);
+        assert_eq!(at(mins(20)), Verdict::Warn);
+        assert_eq!(at(mins(39)), Verdict::Wait);
+        assert_eq!(at(mins(40)), Verdict::Stop);
     }
 
     #[test]
-    fn a_move_of_the_memory_never_stops() {
-        assert_eq!(verdict(Duration::from_hours(9), 3, true), Verdict::Wait);
+    fn the_next_step_warns_again() {
+        let mut look = Look::default();
+        let minute = Duration::from_mins(1);
+        assert_eq!(look.at("one", minute, || false), Verdict::Warn);
+        assert_eq!(look.at("two", minute, || false), Verdict::Warn);
+    }
+
+    /// The open after a long move has its whole time.
+    #[test]
+    fn the_limit_counts_from_the_end_of_a_move() {
+        let mins = Duration::from_mins;
+        let mut look = Look {
+            step: MEMORY_STEP,
+            warned: WARN_AT.len(),
+            moved: Duration::ZERO,
+        };
+        assert_eq!(look.at(MEMORY_STEP, mins(540), || true), Verdict::Wait);
+        assert_eq!(look.at(MEMORY_STEP, mins(579), || false), Verdict::Wait);
+        assert_eq!(look.at(MEMORY_STEP, mins(580), || false), Verdict::Stop);
+    }
+
+    /// A move that failed leaves its journal for the next start.
+    #[test]
+    fn a_move_keeps_no_other_step_alive() {
+        let mut look = Look::default();
+        let age = Duration::from_mins(40);
+        assert_eq!(look.at(MEMORY_STEP, age, || true), Verdict::Warn);
+        assert_eq!(
+            look.at("the open of the daemon", age, || true),
+            Verdict::Stop
+        );
     }
 
     #[test]
@@ -208,6 +267,14 @@ mod tests {
             7
         };
         assert_eq!(bounded(limit, || true, slow).await, Some(7));
+        // The limit counts from the end of the move.
+        let start = tokio::time::Instant::now();
+        let moving = || start.elapsed() < Duration::from_mins(19);
+        let after = async {
+            tokio::time::sleep(Duration::from_mins(30)).await;
+            7
+        };
+        assert_eq!(bounded(limit, moving, after).await, Some(7));
     }
 
     #[cfg(feature = "aletheia")]

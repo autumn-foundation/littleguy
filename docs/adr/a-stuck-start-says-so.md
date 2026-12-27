@@ -24,7 +24,10 @@ did not name the part that hung. The start also held the Sprite awake.
 - **Any other step ends after 40 minutes.** lg logs an error, answers with
   the reason for 30 seconds, and stops. Its service starts it again.
 - **A move of the memory has no limit.** It can take hours, and it reports
-  its progress.
+  its progress. The limits count from the last time that a move ran, so the
+  open after it has its whole time. Only the step that opens the memory
+  asks for a move: one that failed leaves its journal, and that must not
+  keep a later step alive.
 
 A thread watches the steps, not a task. A step can block each thread of
 the runtime. The stop is an exit of the process, because the runtime waits

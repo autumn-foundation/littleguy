@@ -13,6 +13,9 @@
 //! of the call go to a private scratch folder, which each call removes.
 //! The outputs come from the work folder.
 //!
+//! The code runs at the lowest CPU priority, so a build does not slow the
+//! daemon beside it.
+//!
 //! The only limit is the wall clock. The workspace forbids unsafe code, so
 //! no `setrlimit` runs in the child. A call ends when its main process
 //! exits, its wall clock runs out, or it is cancelled. Then the whole
@@ -484,6 +487,7 @@ impl HostBackend {
                 .and_then(Pid::from_raw),
             self.live,
         );
+        yield_to_lg(group.leader);
         if let Some(mut pipe) = child.stdin.take() {
             let stdin = plan.stdin.clone();
             // A child that exits without reading breaks the pipe, which is
@@ -587,6 +591,24 @@ impl Backend for HostBackend {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<SandboxOutcome, SandboxError>> {
         Box::pin(async move { self.run(&job.run_id, job.plan, cancel).await })
+    }
+}
+
+/// The lowest priority of a process on Unix.
+const LOWEST: i32 = 19;
+
+/// Gives the process group `leader` the lowest CPU priority. A process that
+/// it starts later inherits it.
+///
+/// A build runs one compiler per core on the machine of `lg serve`. At the
+/// same priority, each store call then waits for its turn on a core. The
+/// code still gets each core that `lg` leaves idle. A failure is no error:
+/// the code then runs at the priority of `lg`.
+fn yield_to_lg(leader: Option<Pid>) {
+    if leader.is_some()
+        && let Err(error) = rustix::process::setpriority_pgrp(leader, LOWEST)
+    {
+        tracing::debug!(%error, "the code runs at the priority of lg");
     }
 }
 

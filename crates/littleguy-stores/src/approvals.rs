@@ -12,8 +12,14 @@
 //!
 //! A record keeps the run of its wait. Each op is its own run, so a record
 //! of an earlier op never stands in for a wait of a later op.
+//!
+//! A record keeps the side thread that asks, or none for the main chat. The
+//! stores of a thread see only its own records (ADR
+//! `a-littleguy-has-side-threads`). So no thread closes, answers or
+//! releases the wait of another.
 
 use autumn_harvest_agent::AgentError;
+use littleguy_core::SubthreadId;
 use rusqlite::{OptionalExtension, Row, params};
 use serde_json::Value;
 
@@ -118,13 +124,43 @@ fn record(row: &Row<'_>) -> rusqlite::Result<(ApprovalRecord, String)> {
     ))
 }
 
-/// Decodes the arguments of a row read by [`record`].
-fn finish((mut found, arguments): (ApprovalRecord, String)) -> Result<ApprovalRecord, Failure> {
-    found.arguments = decode(&arguments)?;
-    Ok(found)
-}
-
 impl SqliteStores {
+    /// Decodes the arguments of a row read by [`record`], and takes the mark
+    /// of the thread off its signal.
+    fn finish(
+        &self,
+        (mut found, arguments): (ApprovalRecord, String),
+    ) -> Result<ApprovalRecord, Failure> {
+        found.arguments = decode(&arguments)?;
+        found.signal = found.signal.map(|signal| self.unseated(&signal));
+        Ok(found)
+    }
+
+    /// The seat of these stores in the table: none for the main chat.
+    fn seat_number(&self) -> Option<u32> {
+        self.seat.map(SubthreadId::get)
+    }
+
+    /// The text that names `name` in the shared table: a signal or a notice
+    /// key.
+    ///
+    /// The engine names a wait by the step and the call, so two threads can
+    /// wait on one name. The mark of the seat keeps the names apart.
+    fn seated(&self, name: &str) -> String {
+        self.seat.map_or_else(
+            || name.to_owned(),
+            |id| format!("subthread/{}/{name}", id.get()),
+        )
+    }
+
+    /// The name that [`Self::seated`] wrote, without its mark.
+    fn unseated(&self, stored: &str) -> String {
+        stored
+            .strip_prefix(&self.seated(""))
+            .unwrap_or(stored)
+            .to_owned()
+    }
+
     /// Keeps the engine notice `notice`. Returns the number of its record.
     ///
     /// A notice with a known key changes nothing, so a retry keeps one
@@ -136,11 +172,13 @@ impl SqliteStores {
     ///
     /// Returns an error when the store cannot write.
     pub fn record_notice(&self, notice: &Notice<'_>) -> Result<i64, AgentError> {
+        let key = self.seated(notice.key);
+        let signal = self.seated(notice.signal);
         self.write(|tx| {
             let known = tx
                 .query_row(
                     "SELECT id FROM approvals WHERE notice = ?1",
-                    params![notice.key],
+                    params![key],
                     |row| row.get(0),
                 )
                 .optional()?;
@@ -149,7 +187,7 @@ impl SqliteStores {
             }
             let stale: i64 = tx.query_row(
                 "SELECT COUNT(*) FROM approvals WHERE signal = ?1 AND closed = 0",
-                params![notice.signal],
+                params![signal],
                 |row| row.get(0),
             )?;
             if stale > 0 {
@@ -160,20 +198,21 @@ impl SqliteStores {
             }
             tx.execute(
                 "UPDATE approvals SET signal = NULL WHERE signal = ?1",
-                params![notice.signal],
+                params![signal],
             )?;
             tx.execute(
                 "INSERT INTO approvals \
-                 (notice, execution, tool, arguments, truncated, reason, signal) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (notice, execution, tool, arguments, truncated, reason, signal, subthread) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
-                    notice.key,
+                    key,
                     notice.execution,
                     notice.tool,
                     encode(notice.arguments)?,
                     notice.truncated,
                     notice.reason,
-                    notice.signal,
+                    signal,
+                    self.seat_number(),
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -200,6 +239,7 @@ impl SqliteStores {
         requester: Option<&str>,
     ) -> Result<Option<ApprovalRecord>, AgentError> {
         const MATCH: &str = "signal = ?1 AND closed = 0 AND (execution IS NULL OR execution = ?2)";
+        let signal = self.seated(signal);
         self.write(|tx| {
             tx.execute(
                 &format!("UPDATE approvals SET requester = ?3 WHERE {MATCH} AND requester IS NULL"),
@@ -211,12 +251,12 @@ impl SqliteStores {
                 record,
             )
             .optional()?
-            .map(finish)
+            .map(|row| self.finish(row))
             .transpose()
         })
     }
 
-    /// The record with the number `id`.
+    /// The record with the number `id`, when it is one of this thread.
     ///
     /// # Errors
     ///
@@ -225,12 +265,12 @@ impl SqliteStores {
     pub fn approval(&self, id: i64) -> Result<Option<ApprovalRecord>, AgentError> {
         self.read(|conn| {
             conn.query_row(
-                &format!("SELECT {COLUMNS} FROM approvals WHERE id = ?1"),
-                params![id],
+                &format!("SELECT {COLUMNS} FROM approvals WHERE id = ?1 AND subthread IS ?2"),
+                params![id, self.seat_number()],
                 record,
             )
             .optional()?
-            .map(finish)
+            .map(|row| self.finish(row))
             .transpose()
         })
     }
@@ -262,10 +302,11 @@ impl SqliteStores {
     fn records(&self, filter: &str) -> Result<Vec<ApprovalRecord>, AgentError> {
         self.read(|conn| {
             let mut statement = conn.prepare(&format!(
-                "SELECT {COLUMNS} FROM approvals WHERE {filter} ORDER BY id"
+                "SELECT {COLUMNS} FROM approvals WHERE {filter} AND subthread IS ?1 \
+                 ORDER BY id"
             ))?;
-            let rows = statement.query_map([], record)?;
-            rows.map(|row| finish(row?)).collect()
+            let rows = statement.query_map(params![self.seat_number()], record)?;
+            rows.map(|row| self.finish(row?)).collect()
         })
     }
 
@@ -280,8 +321,8 @@ impl SqliteStores {
         self.write(|tx| {
             let changed = tx.execute(
                 "UPDATE approvals SET verdict = ?1 WHERE id = ?2 AND verdict IS NULL \
-                 AND closed = 0 AND signal IS NOT NULL",
-                params![verdict.as_str(), id],
+                 AND closed = 0 AND signal IS NOT NULL AND subthread IS ?3",
+                params![verdict.as_str(), id, self.seat_number()],
             )?;
             Ok(changed == 1)
         })

@@ -1498,6 +1498,13 @@ pub struct Extras {
     /// (ADR `a-memory-that-does-not-open`).
     #[cfg(feature = "aletheia")]
     pub memory_down: Option<String>,
+    /// The place of a side thread. `None` opens the main chat (ADR
+    /// `a-littleguy-has-side-threads`).
+    #[cfg(feature = "subthreads")]
+    pub seat: Option<crate::subthreads::Seat>,
+    /// The durable copies of the runtime files of the side threads.
+    #[cfg(feature = "subthreads")]
+    pub thread_files: Option<Arc<dyn crate::subthreads::Files>>,
 }
 
 /// The marker that a runtime leaves at `db` when it moves into the
@@ -1781,6 +1788,8 @@ impl Daemon {
         let services = chat_services(discord, extras.slack);
         let chats = Arc::new(Chats::default());
         let live = Arc::new(live::Live::default());
+        #[cfg(feature = "subthreads")]
+        let seat = extras.seat;
         let mut kit = reload::Kit {
             #[cfg(all(feature = "catalog", feature = "aletheia"))]
             tool_mirror: crate::mirror::ToolMirror::default(),
@@ -1827,7 +1836,12 @@ impl Daemon {
             projects: None,
             #[cfg(feature = "project-sprite")]
             sprite_projects: None,
-            #[cfg(feature = "mutants")]
+            #[cfg(all(feature = "mutants", feature = "subthreads"))]
+            mutants: seat
+                .as_ref()
+                .map(|seat| crate::mutants::Link::beside(seat.mutants.clone()))
+                .unwrap_or_default(),
+            #[cfg(all(feature = "mutants", not(feature = "subthreads")))]
             mutants: crate::mutants::Link::default(),
             #[cfg(feature = "scripts")]
             scripts_runtime: extras.scripts,
@@ -1840,6 +1854,9 @@ impl Daemon {
             #[cfg(feature = "jobs")]
             jobs_runtime: extras.jobs,
             #[cfg(feature = "jobs")]
+            #[cfg(feature = "subthreads")]
+            jobs: seat.as_ref().and_then(|seat| seat.jobs.clone()),
+            #[cfg(all(feature = "jobs", not(feature = "subthreads")))]
             jobs: None,
             tenant: extras.tenant,
             keys: extras.keys,
@@ -1849,6 +1866,9 @@ impl Daemon {
             #[cfg(feature = "aletheia")]
             memory_down: extras.memory_down,
             services,
+            #[cfg(feature = "subthreads")]
+            stores: seat.as_ref().map(|seat| Arc::clone(&seat.stores)),
+            #[cfg(not(feature = "subthreads"))]
             stores: None,
             config: config.clone(),
             file: None,
@@ -1857,7 +1877,12 @@ impl Daemon {
             watch_every: reload::WATCH_EVERY,
             live: Arc::clone(&live),
             armed_kind: Arc::default(),
-            #[cfg(feature = "followups")]
+            #[cfg(all(feature = "followups", feature = "subthreads"))]
+            wake_links: seat
+                .as_ref()
+                .map(|seat| seat.wake_links.clone())
+                .unwrap_or_default(),
+            #[cfg(all(feature = "followups", not(feature = "subthreads")))]
             wake_links: crate::plans::WakeLinks::default(),
             #[cfg(feature = "heartbeat")]
             verdict: Arc::default(),
@@ -1876,17 +1901,31 @@ impl Daemon {
             #[cfg(feature = "gate")]
             gate_waiting: None,
             untrusted: Arc::default(),
+            #[cfg(all(feature = "subthreads", feature = "projects"))]
+            holds: seat
+                .as_ref()
+                .map(|seat| Arc::clone(&seat.holds))
+                .unwrap_or_default(),
+            #[cfg(feature = "subthreads")]
+            thread_files: extras.thread_files,
+            #[cfg(feature = "subthreads")]
+            seat,
             #[cfg(test)]
             tools: Vec::new(),
             presence: crate::ticks::Presence::default(),
             #[cfg(feature = "self-debug")]
             boot: crate::config_view::Boot::this_process().clone(),
         };
+        // The main chat keeps the reply routes and the nightly memory pass.
         #[cfg(feature = "camel")]
-        replies::hold_again(&mut kit, config)?;
+        if !kit.is_seated() {
+            replies::hold_again(&mut kit, config)?;
+        }
         let built = kit.assemble(config, &chats)?;
         sqlite::register(&mut rt, Arc::new(built.harness));
-        crate::memory::schedule(&mut rt, &config.memory)?;
+        if !kit.is_seated() {
+            crate::memory::schedule(&mut rt, &config.memory)?;
+        }
         // The runtime lock is held now, so this daemon is the store's one
         // writer. With durability, `lg serve` also holds the lock of the home.
         let store = PairStore::open(crate::pairs::path_for(db))?;
@@ -2086,6 +2125,15 @@ impl Daemon {
             disk.configure(self.disk_settings());
         }
         self.reads.publish(self.view());
+        // A turn that waits for a decision keeps its projects.
+        #[cfg(all(feature = "subthreads", feature = "projects"))]
+        if self.waiting.is_none() {
+            self.kit.holds.release(self.kit.seat_number());
+        }
+        #[cfg(feature = "subthreads")]
+        if let Some(threads) = self.reads.threads() {
+            threads.refresh(self.seed());
+        }
     }
 
     /// The readers of live answers. A [`Handle`] with them streams a chat.
@@ -2452,6 +2500,12 @@ impl Daemon {
             request @ (Request::MemoryMerge { .. } | Request::MemoryUnmerge { .. }) => {
                 Ok(self.merge_request(request).await)
             }
+            request @ (Request::Subthreads
+            | Request::SubthreadOpen { .. }
+            | Request::SubthreadRename { .. }
+            | Request::SubthreadArchive { .. }
+            | Request::SubthreadRestore { .. }
+            | Request::InSubthread { .. }) => Ok(no_threads(&request)),
             Request::NewConversation => self.new_conversation_and_mark().await,
             Request::Workspace => self.workspace_files().await,
             Request::WorkspaceFile { path } => self.workspace_file(path).await,
@@ -4099,6 +4153,14 @@ impl Daemon {
     #[must_use]
     pub fn hook_status(&self) -> HookStatus {
         let next_wake_ms = self.next_tick_ms();
+        // A side thread can need a tick first. That wake has no kind.
+        #[cfg(feature = "subthreads")]
+        let next_wake_ms = earlier(
+            next_wake_ms,
+            self.reads
+                .threads()
+                .and_then(|threads| threads.next_wake_ms()),
+        );
         HookStatus {
             next_wake_kind: self.next_wake_kind(next_wake_ms),
             next_wake_ms,
@@ -4804,6 +4866,8 @@ impl Handle {
     /// Returns an error when the daemon stops before it answers.
     pub async fn ask(&self, request: Request) -> Result<Response> {
         // A read answers at once, also while a run holds the loop.
+        #[cfg(feature = "subthreads")]
+        self.threads_ready(&request).await;
         if let Some(reads) = &self.reads
             && let Some(answer) = reads.answer(self.uid, &request).await
         {
@@ -4821,9 +4885,15 @@ impl Handle {
     ///
     /// Returns an error when the daemon stops before it answers.
     pub async fn ask_with_status(&self, request: Request) -> Result<(Response, HookStatus)> {
+        #[cfg(feature = "subthreads")]
+        self.threads_ready(&request).await;
         if let Some(reads) = &self.reads
             && let Some(answer) = reads.answer(self.uid, &request).await
         {
+            #[cfg(feature = "subthreads")]
+            if subthreads::may_run(&request) {
+                return Ok((answer, self.status_beside().await));
+            }
             return Ok((answer, reads.status().unwrap_or_default()));
         }
         let answer = self.ask_loop(request).await?;
@@ -5377,6 +5447,18 @@ async fn stop_tasks(tasks: Vec<tokio::task::JoinHandle<()>>) {
     }
 }
 
+/// Starts the workers that check a skill, a prompt and the tests of a
+/// project.
+#[cfg(any(feature = "skills", feature = "prompt-optimizer", feature = "mutants"))]
+fn start_checks(daemon: &mut Daemon, tasks: &mut Vec<tokio::task::JoinHandle<()>>) {
+    #[cfg(feature = "skills")]
+    tasks.extend(daemon.start_skill_evals());
+    #[cfg(feature = "prompt-optimizer")]
+    tasks.extend(daemon.start_prompt_evals());
+    #[cfg(feature = "mutants")]
+    tasks.extend(daemon.start_mutants());
+}
+
 /// The loop of [`run`].
 async fn serve(
     mut daemon: Daemon,
@@ -5394,6 +5476,9 @@ async fn serve(
     #[cfg(not(feature = "batch"))]
     let (queue, mut rx) = queue(rx);
     daemon.publish();
+    // The side threads answer from the first connection on.
+    #[cfg(feature = "subthreads")]
+    let threads = daemon.start_threads();
     let mut tasks = vec![
         queue,
         tokio::spawn(accept_loop(
@@ -5405,12 +5490,8 @@ async fn serve(
     ];
     start_chats(&daemon, links, &tx, &mut tasks);
     start_upkeep(&mut daemon, &mut tasks);
-    #[cfg(feature = "skills")]
-    tasks.extend(daemon.start_skill_evals());
-    #[cfg(feature = "prompt-optimizer")]
-    tasks.extend(daemon.start_prompt_evals());
-    #[cfg(feature = "mutants")]
-    tasks.extend(daemon.start_mutants());
+    #[cfg(any(feature = "skills", feature = "prompt-optimizer", feature = "mutants"))]
+    start_checks(&mut daemon, &mut tasks);
     #[cfg(feature = "camel")]
     if let Some(camel) = &camel {
         let pump = crate::camel::pump(camel.inbound(), tx.clone(), |apply| {
@@ -5476,12 +5557,17 @@ async fn serve(
                 if let Err(error) = crate::sprite_task::while_busy(Box::pin(daemon.tick())).await {
                     tracing::warn!(error = %format!("{error:#}"), "a tick failed");
                 }
+                #[cfg(feature = "subthreads")]
+                threads.wake_due(jiff::Timestamp::now().as_millisecond());
             }
             () = &mut stop => break,
         }
         // Each job may change what a read sees: a pair, a reload, a skill.
         daemon.publish();
     }
+    // A turn of a side thread ends before its files close.
+    #[cfg(feature = "subthreads")]
+    threads.close().await;
     stop_tasks(tasks).await;
     // No job runs now. A reply route that waits fails at once.
     drop(rx);
@@ -5832,6 +5918,108 @@ fn owner_only(uid: u32, reads: &Reads, answer: impl FnOnce() -> Response) -> Res
     }
 }
 
+/// The answer to one parsed request of the socket. A chat writes its
+/// pieces to `write` first.
+async fn respond(
+    uid: u32,
+    request: Request,
+    tx: &mpsc::Sender<Sent>,
+    taps: &live::Live,
+    reads: &Reads,
+    write: &mut local::WriteHalf,
+) -> Result<Response> {
+    // A chat of a side thread streams from the loop of that thread (ADR
+    // `a-littleguy-has-side-threads`).
+    #[cfg(feature = "subthreads")]
+    let request = match request {
+        Request::InSubthread { thread, request } if subthreads::streams(&request) => {
+            if reads.owner_uid() != Some(uid) {
+                return Ok(Response::Error {
+                    message: String::from("only the owner of the daemon may do that"),
+                });
+            }
+            let handle = match reads.enter_thread(thread).await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    return Ok(Response::Error {
+                        message: format!("{error:#}"),
+                    });
+                }
+            };
+            let Some(live) = handle.live.clone() else {
+                return Ok(Response::Error {
+                    message: String::from("this side thread streams no chat"),
+                });
+            };
+            return Box::pin(respond(uid, *request, &handle.tx, &live, reads, write)).await;
+        }
+        request => request,
+    };
+    Ok(match request {
+        Request::ChatStream { message_id, text } => {
+            let request = Request::Chat {
+                message_id: message_id.clone(),
+                text,
+            };
+            let watch = Watch::Text(&message_id);
+            stream_chat(uid, request, watch, tx, taps, write).await?
+        }
+        #[cfg(feature = "acp")]
+        Request::EditorChat {
+            message_id,
+            text,
+            editor,
+        } => {
+            let request = Request::EditorChat {
+                message_id: message_id.clone(),
+                text,
+                editor: editor.clone(),
+            };
+            let watch = Watch::Tools(&message_id, editor);
+            stream_chat(uid, request, watch, tx, taps, write).await?
+        }
+        #[cfg(feature = "acp")]
+        Request::EditorDecide {
+            message_id,
+            id,
+            approve,
+            reason,
+            editor,
+        } => {
+            let request = Request::EditorDecide {
+                message_id: message_id.clone(),
+                id,
+                approve,
+                reason,
+                editor: None,
+            };
+            let watch = Watch::Tools(&message_id, editor);
+            stream_chat(uid, request, watch, tx, taps, write).await?
+        }
+        // The loop waits for this answer, so it never queues there.
+        #[cfg(feature = "acp")]
+        Request::EditorAnswer { call, answer } => owner_only(uid, reads, || {
+            crate::editor::answered(taps.answer(&call, answer), &call)
+        }),
+        // The op holds the loop, so a stop never queues there.
+        #[cfg(feature = "acp")]
+        Request::EditorStop { message_id } => owner_only(uid, reads, || Response::Stopped {
+            stopped: taps.stop(&message_id),
+        }),
+        // A command answers at once when its request is a read.
+        #[cfg(feature = "acp")]
+        Request::EditorCommand { line } => {
+            match crate::editor::parse(&line, jiff::Timestamp::now().as_millisecond()) {
+                Ok(request) => {
+                    crate::editor::answer(&answer_socket(uid, request, tx, reads).await?)
+                }
+                Err(text) => Response::Reply { text, usage: None },
+            }
+        }
+        request => answer_socket(uid, request, tx, reads).await?,
+    })
+}
+
 async fn serve_connection(
     stream: local::Stream,
     tx: mpsc::Sender<Sent>,
@@ -5867,69 +6055,7 @@ async fn serve_connection(
     let answer = matches!(parsed, Some(Ok(ref request)) if is_editor_answer(request));
     let response = match parsed {
         Some(parsed) if request_size::admits(line.len(), owner, answer) => match parsed {
-            Ok(Request::ChatStream { message_id, text }) => {
-                let request = Request::Chat {
-                    message_id: message_id.clone(),
-                    text,
-                };
-                let watch = Watch::Text(&message_id);
-                stream_chat(uid, request, watch, &tx, taps, &mut write).await?
-            }
-            #[cfg(feature = "acp")]
-            Ok(Request::EditorChat {
-                message_id,
-                text,
-                editor,
-            }) => {
-                let request = Request::EditorChat {
-                    message_id: message_id.clone(),
-                    text,
-                    editor: editor.clone(),
-                };
-                let watch = Watch::Tools(&message_id, editor);
-                stream_chat(uid, request, watch, &tx, taps, &mut write).await?
-            }
-            #[cfg(feature = "acp")]
-            Ok(Request::EditorDecide {
-                message_id,
-                id,
-                approve,
-                reason,
-                editor,
-            }) => {
-                let request = Request::EditorDecide {
-                    message_id: message_id.clone(),
-                    id,
-                    approve,
-                    reason,
-                    editor: None,
-                };
-                let watch = Watch::Tools(&message_id, editor);
-                stream_chat(uid, request, watch, &tx, taps, &mut write).await?
-            }
-            // The loop waits for this answer, so it never queues there.
-            #[cfg(feature = "acp")]
-            Ok(Request::EditorAnswer { call, answer }) => owner_only(uid, reads, || {
-                crate::editor::answered(taps.answer(&call, answer), &call)
-            }),
-            // The op holds the loop, so a stop never queues there.
-            #[cfg(feature = "acp")]
-            Ok(Request::EditorStop { message_id }) => {
-                owner_only(uid, reads, || Response::Stopped {
-                    stopped: taps.stop(&message_id),
-                })
-            }
-            // A command answers at once when its request is a read.
-            #[cfg(feature = "acp")]
-            Ok(Request::EditorCommand { line }) => {
-                match crate::editor::parse(&line, jiff::Timestamp::now().as_millisecond()) {
-                    Ok(request) => {
-                        crate::editor::answer(&answer_socket(uid, request, &tx, reads).await?)
-                    }
-                    Err(text) => Response::Reply { text, usage: None },
-                }
-            }
-            Ok(request) => answer_socket(uid, request, &tx, reads).await?,
+            Ok(request) => respond(uid, request, &tx, taps, reads, &mut write).await?,
             Err(error) => Response::Error {
                 message: format!("the request is not valid: {error}"),
             },
@@ -5963,7 +6089,13 @@ const fn sends_answers(_reads: &Reads, _uid: u32) -> bool {
 const fn is_editor_answer(request: &Request) -> bool {
     #[cfg(feature = "acp")]
     {
-        matches!(request, Request::EditorAnswer { .. })
+        match request {
+            Request::EditorAnswer { .. } => true,
+            Request::InSubthread { request, .. } => {
+                matches!(**request, Request::EditorAnswer { .. })
+            }
+            _ => false,
+        }
     }
     #[cfg(not(feature = "acp"))]
     {
@@ -6057,8 +6189,41 @@ mod replay;
 pub use relay::{RelayAnswer, RelayInbox};
 #[cfg(feature = "slack")]
 mod slack;
+#[cfg(feature = "subthreads")]
+pub mod subthreads;
 #[cfg(feature = "slack")]
 pub use slack::SlackInbox;
+
+/// The answer to a request of the side threads in a daemon that hosts
+/// none: a build without them, `lg run`, or a side thread itself.
+fn no_threads(request: &Request) -> Response {
+    let message = if cfg!(feature = "subthreads") {
+        String::from("this assistant has no side threads here: only lg serve runs them")
+    } else {
+        crate::features::missing("a side thread", "subthreads")
+    };
+    if matches!(request, Request::Subthreads) {
+        Response::Off { message }
+    } else {
+        Response::Error { message }
+    }
+}
+
+/// The turns of the main chat, oldest first, for the tool of a side
+/// thread that reads them.
+///
+/// # Errors
+///
+/// Returns an error when the runtime database cannot be read.
+#[cfg(feature = "subthreads")]
+pub fn main_turns(main: &crate::subthreads::lookup::MainChat) -> Result<Vec<Turn>> {
+    use littleguy_stores::runtime_reads::RuntimeFile as _;
+    match reads::committed_state(&main.state, main.runtime.path(), &main.assistant)? {
+        reads::Committed::State(state) => Ok(turns(&state.transcript)),
+        reads::Committed::NoRun => Ok(Vec::new()),
+        reads::Committed::Unknown => bail!("the main chat cannot be read now. Try again later"),
+    }
+}
 
 /// The spine of the conversation at `state`.
 fn spine_of(state: Option<&autumn_harvest_agent::AgentState>) -> crate::unread::kept::Spine {
@@ -6130,7 +6295,8 @@ fn mark_seen(
 /// the next see the same spine. Then the store skips the read of the rows
 /// (`docs/sql-profiles/kept-news-settle-once`).
 fn keep_news(kit: &reload::Kit, transcript: &[autumn_harvest_agent::ChatMessage]) {
-    let Some(stores) = &kit.stores else {
+    // A side thread has no ticks, so it has no news of its own.
+    let Some(stores) = kit.stores.as_ref().filter(|_| !kit.is_seated()) else {
         return;
     };
     if let Err(error) = stores.settle_news_keyed(spine(transcript), |spine, mark, kept| {
@@ -13955,6 +14121,8 @@ mod tests {
     #[cfg(feature = "skills")]
     mod skill_evals;
     mod stack;
+    #[cfg(feature = "subthreads")]
+    mod subthreads;
     #[cfg(feature = "skills")]
     mod task_skills;
     #[cfg(all(

@@ -109,6 +109,13 @@ pub enum Pass {
     Superseded,
 }
 
+/// The bell of a mutant runner, which a queued run rings. A side thread
+/// rings the runner of the main chat with it (ADR
+/// `a-littleguy-has-side-threads`).
+#[cfg(feature = "subthreads")]
+#[derive(Debug, Clone)]
+pub struct Bell(Arc<Notify>);
+
 /// What the daemon shares with the mutant runner: the settings of the
 /// config that runs now, and the bell that a queued run rings.
 #[derive(Debug)]
@@ -130,6 +137,25 @@ impl Default for Link {
 }
 
 impl Link {
+    /// The bell of this runner.
+    #[cfg(feature = "subthreads")]
+    #[must_use]
+    pub fn bell(&self) -> Bell {
+        Bell(Arc::clone(&self.wake))
+    }
+
+    /// A link that rings `bell` and starts no runner of its own. Its
+    /// settings reach nobody: the runner has those of the main chat.
+    #[cfg(feature = "subthreads")]
+    #[must_use]
+    pub fn beside(bell: Bell) -> Self {
+        Self {
+            rx: None,
+            wake: bell.0,
+            ..Self::default()
+        }
+    }
+
     /// The gate that the project tools take: it queues runs in `stores`
     /// and rings this runner.
     #[must_use]

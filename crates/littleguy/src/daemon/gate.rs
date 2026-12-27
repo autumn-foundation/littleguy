@@ -1243,6 +1243,7 @@ pub(super) fn approval_list(
             let connect = approvals::connect_need(&record);
             ApprovalEntry {
                 id: record.id,
+                subthread: None,
                 tool: record.tool,
                 text,
                 undo,

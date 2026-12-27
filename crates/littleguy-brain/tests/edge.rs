@@ -181,3 +181,22 @@ fn the_real_server_does_not_start_without_a_long_token() -> TestResult {
     }
     Ok(())
 }
+
+/// A caller with no token sends a part of a head and stops. The server ends
+/// the connection, so strangers cannot use up its files (ADR 0015).
+#[test]
+fn a_stranger_with_half_a_head_loses_the_connection() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let server = serve(dir.path())?;
+    let mut stream = TcpStream::connect(server.addr)?;
+    // The server gives a head 10 s. The rest is for a slow machine.
+    stream.set_read_timeout(Some(Duration::from_secs(25)))?;
+    stream.write_all(b"POST /query HTTP/1.1\r\nHost: brain.test\r\n")?;
+    let mut answer = Vec::new();
+    match stream.read_to_end(&mut answer) {
+        Err(error) if error.kind() != std::io::ErrorKind::ConnectionReset => {
+            Err(format!("the server holds the connection: {error}").into())
+        }
+        _ => Ok(()),
+    }
+}

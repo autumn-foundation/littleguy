@@ -132,19 +132,40 @@ async fn query(State(state): State<AppState>, Json(query): Json<Query>) -> Respo
     }
 }
 
+/// The most connections that the server holds, and the most requests that
+/// it runs at one time. Each connection takes a file of the process, and
+/// Linux gives a process 1024 by default.
+const CONNECTIONS: usize = 256;
+
+/// The longest wait for the head of a request, in milliseconds.
+const HEAD_WAIT_MS: u64 = 10_000;
+
+/// The longest life of a connection with no request, in milliseconds.
+const IDLE_WAIT_MS: u64 = 75_000;
+
 /// The settings of the server at `bind`.
+///
+/// The limits of autumn-web are off by default. The address is public, so
+/// an unfinished request must not hold a connection for good (ADR 0015).
+/// The token check comes before the body, so only a holder of the token
+/// sends one.
 ///
 /// It takes any `Host`, since the Sprite proxy sends a name that this
 /// binary cannot know. The token guards each route instead. It has no page
-/// and no cookie, so a CSRF token protects nothing here.
+/// and no cookie, so a token of a form protects nothing here.
 #[must_use]
 pub fn settings(bind: SocketAddr) -> AutumnConfig {
     let mut config = AutumnConfig::default();
     config.server.host = bind.ip().to_string();
     config.server.port = bind.port();
     config.server.prestop_grace_secs = 0;
+    config.server.http.header_read_timeout_ms = Some(HEAD_WAIT_MS);
+    config.server.http.keep_alive_timeout_ms = Some(IDLE_WAIT_MS);
+    config.server.http.max_connections = Some(CONNECTIONS);
+    config.server.max_concurrent_requests = Some(CONNECTIONS);
     config.aeo.enabled = false;
     config.security.csrf.enabled = false;
+    config.security.submit_token.enabled = false;
     config.security.trusted_hosts.hosts = vec![String::from("*")];
     config
 }

@@ -87,6 +87,7 @@ pub mod skill_overlap;
 pub mod slot_watch;
 pub mod sources;
 pub mod sprite_hold;
+pub mod subthread;
 pub mod tag_end;
 pub mod task_skill;
 pub mod tenant_name;
@@ -124,7 +125,7 @@ pub use config::{
 /// The shared integration table of the San Mateo crate.
 pub use san_mateo::settings::IntegrationSettings;
 
-pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, call_key};
+pub use ids::{ChannelId, IdError, MessageId, OwnerName, SenderId, SubthreadId, call_key};
 pub use pairing::{PairingCode, Pending, PendingPairings};
 pub use route::{ChannelRule, Decision, Inbound, Route, Routing, decide, route};
 

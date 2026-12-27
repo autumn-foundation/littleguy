@@ -815,6 +815,35 @@ mod shared {
         drop(keeper);
     }
 
+    /// A side thread closes while the main chat goes on. Its close must not
+    /// take the kept connection away from the main chat.
+    #[cfg(feature = "subthreads")]
+    #[test]
+    fn a_side_thread_does_not_close_the_connection_of_the_main_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mark.db");
+        let keeper = keeper(&path);
+        let main = SqliteStores::open_shared(&path).unwrap();
+        let stays = || match &*main.source {
+            crate::Source::Shared { kept, .. } => kept.stays(),
+            crate::Source::Held(_) => false,
+        };
+        let id = main
+            .open_subthread("key", None, crate::subthreads::Opener::Owner, 1)
+            .unwrap()
+            .id;
+        let side = main.for_subthread(id);
+        assert!(!side.was_sent("one").unwrap());
+        side.close_kept();
+        assert!(!main.was_sent("one").unwrap());
+        assert!(stays());
+        // The main chat closes it for both.
+        main.close_kept();
+        assert!(!side.was_sent("one").unwrap());
+        assert!(!stays());
+        drop(keeper);
+    }
+
     /// The kept connection holds no lock between two calls. So the
     /// replication can still empty the WAL.
     #[test]

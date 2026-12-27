@@ -165,12 +165,15 @@ mod stale_notes;
 mod stamp;
 #[cfg(feature = "steady-window")]
 mod steady_window;
+#[cfg(feature = "subthreads")]
+mod subthreads;
 #[cfg(all(feature = "research", feature = "aletheia"))]
 mod support;
 mod system;
 #[cfg(feature = "skills")]
 mod task_skill;
 mod telemetry;
+mod threads_command;
 mod ticks;
 mod tidy;
 #[cfg(any(feature = "plans", feature = "patches", feature = "notes"))]
@@ -303,6 +306,14 @@ enum Command {
     },
     /// List the calls that wait for an approval or for a connect.
     Approvals,
+    /// List the side threads: more conversations with the same assistant
+    /// beside the main chat, with its memory, config, skills and tools
+    /// (ADR `a-littleguy-has-side-threads`).
+    Threads {
+        /// Without a command, it lists the threads.
+        #[command(subcommand)]
+        command: Option<threads_command::ThreadsCommand>,
+    },
     /// Show what wakes the assistant next: its booked wakes, the goal
     /// checks, the brief slots and the armed heartbeat, and whether that
     /// heartbeat spends a model call (ADR `the-owner-looks-ahead`).
@@ -1312,6 +1323,10 @@ struct ChatArgs {
     /// The id takes at most 121 bytes.
     #[arg(long)]
     message_id: Option<String>,
+    /// The number of a side thread that gets the message, from `lg
+    /// threads`. Without it, the main chat gets the message.
+    #[arg(long)]
+    thread: Option<littleguy_core::SubthreadId>,
 }
 
 /// Reads the config: the text of `LG_CONFIG_TOML`, `--config` or the
@@ -2820,6 +2835,10 @@ async fn start_owner(
             slack: relayed(&links),
             tenant,
             runtime: runtime.clone(),
+            #[cfg(all(feature = "subthreads", feature = "durability"))]
+            thread_files: durable
+                .map(|host| host.durability.subthread_files())
+                .transpose()?,
             ..shared_extras(
                 &config,
                 args,
@@ -3250,7 +3269,7 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
                 message_id: client::message_key(args.message_id)?,
                 text: args.text,
             };
-            ask(&socket, &request).await
+            ask(&socket, &threads_command::beside(args.thread, request)).await
         }
         Command::Pair { code } => ask(&socket, &Request::Pair { code }).await,
         Command::Pairs => ask(&socket, &Request::Pairs).await,
@@ -3268,6 +3287,9 @@ async fn run_with_socket(command: Command, socket: PathBuf, env: &Env) -> Result
             ask(&socket, &request).await
         }
         Command::Approvals => ask(&socket, &Request::Approvals).await,
+        Command::Threads { command } => {
+            ask(&socket, &threads_command::ThreadsCommand::request(command)).await
+        }
         #[cfg(feature = "ahead-ics")]
         Command::Ahead { hours, ics: true } => ahead_calendar(&socket, hours).await,
         Command::Ahead { hours, .. } => ask(&socket, &Request::Ahead { hours: Some(hours) }).await,
@@ -4538,6 +4560,20 @@ mod tests {
         let cli = Cli::try_parse_from(["lg", "connect", "google"]).unwrap();
         assert!(
             matches!(cli.command, Command::Connect { ref integration } if integration == "google")
+        );
+        let cli = Cli::try_parse_from(["lg", "threads", "archive", "3"]).unwrap();
+        let Command::Threads { command } = cli.command else {
+            panic!("not threads");
+        };
+        let third = littleguy_core::SubthreadId::new(3).unwrap();
+        assert_eq!(
+            threads_command::ThreadsCommand::request(command),
+            Request::SubthreadArchive { thread: third }
+        );
+        assert!(Cli::try_parse_from(["lg", "threads", "archive", "0"]).is_err());
+        let cli = Cli::try_parse_from(["lg", "chat", "hi", "--thread", "3"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Chat(ChatArgs { thread: Some(id), .. }) if id == third)
         );
         let cli = Cli::try_parse_from(["lg", "connections"]).unwrap();
         assert!(matches!(cli.command, Command::Connections));

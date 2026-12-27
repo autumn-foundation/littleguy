@@ -40,6 +40,8 @@ at the median, against 0.6 ms on an idle one.
    it back. A call that finds it taken opens its own, so no call waits for
    another. A call that fails closes its connection. `impl Drop for Daemon`
    closes it for good, because the fleet must close its file last.
+   A side thread (ADR `a-littleguy-has-side-threads`) shares the
+   connection of the main chat, so its own close leaves it open.
 2. **The state reader reads the projection.** It takes the row when a
    running run wrote it. Otherwise it walks the events, as before.
 3. **Code on the `host` backend runs at the lowest CPU priority.** The

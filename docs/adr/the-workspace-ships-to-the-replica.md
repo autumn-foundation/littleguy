@@ -43,6 +43,11 @@ plain copy of the folder can hold a state with no snapshot for it.
   data key ships beside it, sealed by the ring, at
   `<tenant key>/workspace-key`. A new disk adopts the key before the house
   keys open. No other house key ships.
+- **A side thread ships its own files.** Each side thread (ADR
+  `a-littleguy-has-side-threads`) has a `workspace/` beside its runtime. It
+  ships under the replica key of the thread while the thread is open. The
+  data key is the one of the owner, so it comes back at each restore, also
+  when the main chat has no files.
 
 ## Options
 

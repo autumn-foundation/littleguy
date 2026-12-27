@@ -295,8 +295,8 @@ version one time (AletheiaDB#4072).
   that did it is gone (ADR
   [a looped history mends at open](a-looped-history-mends-at-open.md)).
 - **A property index stays on disk.** A backup does not hold it, so each open
-  still enables the indexes of the entity graph. An index that is there
-  already costs nothing.
+  still enables the indexes of the memory (ADR
+  [the memory indexes its lookup keys](the-memory-indexes-its-lookup-keys.md)).
 
 ### A recall with no time (amended 2026-12-08)
 

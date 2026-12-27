@@ -98,7 +98,9 @@ whole transaction.
 - AletheiaDB finds a node by a property with a scan of each node of the
   label. The store already finds an episode by its id this way. An append
   now also finds the facts of its run, and an edit of a tool call finds
-  the episodes of its run. An engine property index removes these scans.
+  the episodes of its run. (Amended 2026-12-27: property indexes remove
+  these scans, ADR [the memory indexes its lookup
+  keys](the-memory-indexes-its-lookup-keys.md).)
 - A call id with `:` names no run, or a run with no episode. Its fact then
   gets no `FROM` edge, never a wrong one.
 - The design reads the key format of autumn-harvest 0.11 for a tool call,

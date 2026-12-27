@@ -43,8 +43,8 @@ use super::edges::EDGES_PER_WRITE;
 use super::fill::take_off;
 use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, Fnv, GOAL, IDEA, LOG,
-    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, TOOL, find_all, find_one, int,
-    patch, text,
+    LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, Reads, SCOPE, SCRIPT, SKILL, TOOL, each_node, find_one,
+    int, patch, text,
 };
 use super::{CALL_TIMEOUT_MS, HISTORY_FILE, db_config, log_settings, mirror, now_ms};
 
@@ -481,8 +481,9 @@ async fn sums(db: &AletheiaDb) -> Result<Vec<LabelSum>, AletheiaDbError> {
         let mut out = Vec::new();
         for label in LABELS {
             let mut hash = Fnv::new();
-            let nodes = find_all(tx, label, "kind", label)?;
-            for node in &nodes {
+            let ids = tx.find(label, "kind", &Value::from(label))?;
+            for id in &ids {
+                let node = &tx.get_node(*id)?;
                 hash.add(&node.id.to_string());
                 for (key, value) in sorted(node) {
                     hash.add(key);
@@ -500,7 +501,7 @@ async fn sums(db: &AletheiaDb) -> Result<Vec<LabelSum>, AletheiaDbError> {
             }
             out.push(LabelSum {
                 label: label.to_owned(),
-                count: nodes.len() as u64,
+                count: ids.len() as u64,
                 digest: hash.finish(),
             });
         }
@@ -524,7 +525,7 @@ async fn stale(db: &AletheiaDb, dims: usize) -> Result<Vec<u64>, AletheiaDbError
     db.read(move |tx| {
         let mut out = Vec::new();
         for label in EMBEDDED {
-            for node in find_all(tx, label, "kind", label)? {
+            each_node(tx, label, |node| {
                 let length = node
                     .properties
                     .get(EMBEDDING)
@@ -533,7 +534,7 @@ async fn stale(db: &AletheiaDb, dims: usize) -> Result<Vec<u64>, AletheiaDbError
                 if length.is_some_and(|n| n != dims) {
                     out.push(node.id);
                 }
-            }
+            })?;
         }
         Ok(out)
     })

@@ -72,6 +72,11 @@ backend on 2026-12-27 showed what it does not cover:
    there under one name, `thread`.
 7. **A gauge reads at the export.** So no value goes out older than it is.
    A system with no `/proc` sends no memory, core or stall metric.
+8. **The bounds of a histogram fit its unit.** The default bounds of
+   OpenTelemetry count milliseconds, so each call under 5 s landed in one
+   bucket, and each percentile read 4.75 s. Times now have bounds from
+   10 ms to an hour, and tokens up to a million. This also changes
+   `lg.job.duration`, `lg.tool.duration` and the `gen_ai.client` metrics.
 
 ## Consequences
 

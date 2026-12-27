@@ -179,6 +179,7 @@ fn the_active_time_is_never_below_zero() {
     assert_eq!(times(5, 6).active(), Duration::ZERO);
 }
 
+#[cfg(feature = "otel")]
 fn load_call(arguments: serde_json::Value) -> ContentPart {
     ContentPart::ToolCall {
         id: String::from("c-1"),

@@ -38,6 +38,13 @@ impl Kept {
 static KEPT: LazyLock<Arc<Kept>> = LazyLock::new(Arc::default);
 static SKILLS: OnceLock<Skills> = OnceLock::new();
 
+/// A label for `yes`. It is text, because not each backend of metrics
+/// takes a label of another type.
+#[cfg(feature = "skills")]
+const fn yes_or_no(yes: bool) -> &'static str {
+    if yes { "true" } else { "false" }
+}
+
 /// The instruments of the skills.
 #[derive(Debug)]
 struct Skills {
@@ -109,8 +116,8 @@ impl Skills {
             1,
             &[
                 KeyValue::new("lg.skill", self.kept.label(name)),
-                KeyValue::new("lg.skill.routed", load.routed),
-                KeyValue::new("lg.skill.loaded", load.loaded),
+                KeyValue::new("lg.skill.routed", yes_or_no(load.routed)),
+                KeyValue::new("lg.skill.loaded", yes_or_no(load.loaded)),
             ],
         );
     }
@@ -125,7 +132,7 @@ impl Skills {
             .record(f64::from(trial.score) / 1000.0, &labels);
         self.trial_duration
             .record(Duration::from_millis(trial.ms).as_secs_f64(), &labels);
-        labels.push(KeyValue::new("lg.skill.ok", trial.ok));
+        labels.push(KeyValue::new("lg.skill.ok", yes_or_no(trial.ok)));
         labels.push(KeyValue::new("lg.skill.load", trial.load));
         self.trials.add(1, &labels);
     }

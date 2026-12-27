@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{is_literal, is_strict, object_in, tokens};
-use crate::quote::{self, MAX_QUOTE_CHARS, MIN_QUOTE_WORDS};
+use crate::quote;
 
 /// The fewest messages that make a correction a repeat.
 pub const MIN_TIMES: usize = 3;
@@ -151,7 +151,7 @@ fn checked(text: &str, messages: &[Message], offer: &Value) -> Option<Repeat> {
             .and_then(|place| place.checked_sub(1))
             .and_then(|at| messages.get(at));
         if let Some(message) = message
-            && let Some(words) = quoted(&message.text, words)
+            && let Some(words) = quote::said(&message.text, words)
             && places.insert(place)
         {
             found.push((message, words));
@@ -173,19 +173,6 @@ fn checked(text: &str, messages: &[Message], offer: &Value) -> Option<Repeat> {
         line: line.to_owned(),
         said,
     })
-}
-
-/// `words` as a quote of `message`, when the message holds them. A quote
-/// under [`MIN_QUOTE_WORDS`] shows no copy, except when it is the whole
-/// message, such as "Too long".
-fn quoted(message: &str, words: &str) -> Option<String> {
-    let words = quote::fold(words);
-    let long = words.split_whitespace().count() >= MIN_QUOTE_WORDS;
-    let whole = !words.is_empty() && words == quote::fold(message);
-    ((long || whole)
-        && words.chars().count() <= MAX_QUOTE_CHARS
-        && quote::occurs(&words, &[message]))
-    .then_some(words)
 }
 
 /// Whether each number, link and name of `line` is in the messages of

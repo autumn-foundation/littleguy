@@ -38,8 +38,20 @@ rule of this repository is to work around a missing engine piece here.
     text after a marker is a copy of a shown line, so the entry must
     start with it. The wrapper sends the full text of that entry as
     `old`.
-  - The wrapper reads the block only when `old` has white space at an
-    end or a marker at its start.
+  - The wrapper reads the block before each replace and each remove.
+- **A copy of the prompt loses its escape** (added 2026-12-27). The prompt
+  shows `&`, `<`, `>` and `"` as entities, and a line break as a space. A
+  model copied `run &lt;id&gt;` into `old`, and no entry held that text.
+  One agent lost at least four edits this way on 2026-12-27.
+  - The stored text goes first. When it names no entry, the wrapper
+    compares `old` with the shown text of each entry, and sends the full
+    stored text of the one that fits.
+  - After such a match, the new text loses one level of the escape too. The
+    model wrote it from the same prompt.
+  - When the stored text matched, an entity in the new text is undone only
+    if the entry holds its character and not the entity. So an entry about
+    `&lt;` keeps it.
+  - An add stays as it is. No entry tells whether `&lt;` is a copy.
 - **The full text of an entry is a safe `old`.** An entry that holds the
   full text of entry E also holds the matched text. Only E holds that
   text. Thus the engine edits E and no other entry. The wrapper also
@@ -69,4 +81,6 @@ marker after blanks alone.
   for more text. With `fact 1 a` and `my fact 1`, `old: "fact 1 "` edits
   `fact 1 a`. The model wrote the space, so this is the entry it means.
 - `lg embeddings` shows the count that the fill embeds.
+- An entry that an earlier edit stored with `&lt;` stays so until the model
+  writes `<` over it.
 - When the engine adopts these rules, remove the wrapper.

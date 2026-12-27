@@ -47,7 +47,7 @@ pub const EDGES_VERSION: i64 = 1;
 pub const VERSIONED: [&str; 7] = [FACT, NOTE, IDEA, GOAL, SKILL, SCRIPT, TOOL];
 
 /// The most edges or nodes that one write of the backfill or of a clear
-/// holds. It stays below the entries of one commit
+/// holds. It stays below the entries of one stripe of the log
 /// ([`LOG_ENTRIES`](super::LOG_ENTRIES)).
 pub const EDGES_PER_WRITE: usize = 10_000;
 

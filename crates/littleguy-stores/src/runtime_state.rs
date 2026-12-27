@@ -423,6 +423,7 @@ impl Seen {
         };
         if let Some(snapshot) = snapshot {
             self.value = Some(snapshot);
+            self.texts += 1;
         }
         self.exec = Some(exec);
         self.last_seq = seq;
@@ -795,6 +796,31 @@ mod tests {
         // A closed reader starts over.
         reader.close();
         assert_eq!(*kept(""), r#"{"n":3}"#);
+    }
+
+    /// The projection gives a new text without a walk. The value of the
+    /// old text must not stay then: the daemon would miss each answer.
+    #[test]
+    fn a_kept_read_decodes_each_projected_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, conn) = database(dir.path());
+        let reader = StateReader::<String>::default();
+        let read = || {
+            reader
+                .read_kept(&db, "agent", "", "harvest.entity.state", |text| {
+                    Ok::<_, AgentError>(Some(text.to_owned()))
+                })
+                .unwrap()
+        };
+        run(&conn, "r1", "RUNNING", 1, None);
+        event(&conn, "r1", 1, &projected(1));
+        let first = read();
+        assert_eq!(read(), first, "no new snapshot");
+        event(&conn, "r1", 2, &projected(2));
+        let EntityState::Snapshot(second) = read() else {
+            panic!("the run has a snapshot");
+        };
+        assert!(second.contains('2'), "{second}");
     }
 
     #[test]

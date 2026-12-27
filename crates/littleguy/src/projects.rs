@@ -1599,6 +1599,52 @@ async fn draft_pr(
     }
 }
 
+/// The most characters of one refusal of GitHub that a tool shows.
+const MAX_WHY_CHARS: usize = 600;
+
+/// Why GitHub refused a call: the status, the message and each entry of
+/// `errors`. A 422 says only `Validation Failed` in its message. The
+/// reason, such as a pull request that exists already, is in `errors`. It
+/// takes the house keys out before the cut, because a key that straddles
+/// the cut would leave a part.
+fn github_why(projects: &Projects, status: u16, body: &[u8]) -> String {
+    let why = cut(&redact(projects, &refusal_text(body)), MAX_WHY_CHARS);
+    format!("status {status}: {why}")
+}
+
+/// The message and the errors in the `body` of a refusal of GitHub. A body
+/// with no message shows as it is.
+fn refusal_text(body: &[u8]) -> String {
+    let doc: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let message = doc["message"]
+        .as_str()
+        .map_or_else(|| String::from_utf8_lossy(body).into_owned(), str::to_owned);
+    let details: Vec<String> = doc["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(error_detail)
+        .collect();
+    if details.is_empty() {
+        message
+    } else {
+        format!("{message}: {}", details.join("; "))
+    }
+}
+
+/// One entry of `errors`: its message, or its field and code. GitHub also
+/// sends a plain text for some routes.
+fn error_detail(error: &Value) -> Option<String> {
+    if let Some(text) = error.as_str().or_else(|| error["message"].as_str()) {
+        return Some(text.to_owned());
+    }
+    let parts: Vec<&str> = ["resource", "field", "code"]
+        .iter()
+        .filter_map(|key| error[*key].as_str())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
 /// Sends `POST /pulls` for a draft PR of `branch` into the base.
 async fn post_pr(
     projects: &Projects,
@@ -1637,18 +1683,9 @@ async fn post_pr(
         .await?;
     let doc: Value = serde_json::from_slice(&answer.body).unwrap_or(Value::Null);
     if !(200..300).contains(&answer.status) {
-        let why = doc["message"].as_str().map_or_else(
-            || {
-                String::from_utf8_lossy(&answer.body)
-                    .chars()
-                    .take(300)
-                    .collect()
-            },
-            str::to_owned,
-        );
         return Err(refuse(format!(
-            "the draft PR was not opened (status {}): {why}",
-            answer.status
+            "the draft PR was not opened ({})",
+            github_why(projects, answer.status, &answer.body)
         )));
     }
     Ok(json!({
@@ -1895,9 +1932,9 @@ async fn check_runs(
         .await?;
         let doc: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if !(200..300).contains(&status) {
-            let why = doc["message"].as_str().unwrap_or("no message");
             return Err(refuse(format!(
-                "the checks of {branch} were not read (status {status}): {why}"
+                "the checks of {branch} were not read ({})",
+                github_why(projects, status, &body)
             )));
         }
         let listed = doc["check_runs"].as_array().cloned().unwrap_or_default();

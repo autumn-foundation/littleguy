@@ -338,7 +338,16 @@ pub async fn open(
         not(feature = "skills"),
         expect(unused_mut, reason = "only skills sets a field")
     )]
-    let mut extras = crate::shared_extras(config, serve, db, &keys, None, &trial.mcp_meta).await?;
+    let mut extras = crate::shared_extras(
+        config,
+        serve,
+        db,
+        &keys,
+        None,
+        &trial.mcp_meta,
+        &crate::start_steps::Steps::default(),
+    )
+    .await?;
     #[cfg(feature = "skills")]
     {
         extras.task_always = trial.task_skill;

@@ -17,9 +17,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use autumn_harvest_agent::{AGENT_WORKFLOW_NAME, AgentId, AgentModel, WorkspaceMount, sqlite};
-use littleguy_core::subthread::{Event, Marks, Phase};
-use littleguy_core::{Config, SubthreadId};
+use autumn_harvest_agent::{
+    AGENT_WORKFLOW_NAME, AgentHarness, AgentId, AgentModel, ProfileRead, WorkspaceMount, sqlite,
+};
+use littleguy_core::subthread::{Event, Marks, Phase, keeps_profile, reads_again};
+use littleguy_core::{ASSISTANT_KIND, Config, SubthreadId};
 use littleguy_stores::SqliteStores;
 use littleguy_stores::runtime_reads::RuntimeReads;
 use littleguy_stores::runtime_state::StateReader;
@@ -289,6 +291,18 @@ impl HostLink {
     }
 }
 
+/// The profile that the engine reads for the assistant of a side thread.
+pub(super) type Profile = Arc<ProfileRead>;
+
+/// The profile that `harness` gives the assistant, when `kit` belongs to a
+/// side thread.
+pub(super) fn profile_of(kit: &super::reload::Kit, harness: &AgentHarness) -> Option<Profile> {
+    kit.is_seated()
+        .then(|| harness.profile_read(ASSISTANT_KIND))
+        .flatten()
+        .map(Arc::new)
+}
+
 /// The side threads of one assistant.
 pub struct Threads {
     seed: RwLock<Option<Arc<Seed>>>,
@@ -298,6 +312,9 @@ pub struct Threads {
     /// When a thread that waits needs a drive: the deadline of its
     /// approval. A restart reads it again from the file.
     wakes: Mutex<BTreeMap<SubthreadId, i64>>,
+    /// The profile that the run of each closed thread read last. A daemon
+    /// takes it at its open, so a lost close leaves none.
+    profiles: Mutex<BTreeMap<SubthreadId, Profile>>,
     /// The threads whose file is level with the durable store.
     settled: tokio::sync::Mutex<std::collections::BTreeSet<SubthreadId>>,
     /// Held while a thread opens and while it takes its first files, so its
@@ -320,6 +337,7 @@ impl Default for Threads {
             seed: RwLock::default(),
             slots: Mutex::default(),
             wakes: Mutex::default(),
+            profiles: Mutex::default(),
             settled: tokio::sync::Mutex::default(),
             starts: tokio::sync::Mutex::default(),
             closing: watch::Sender::new(false),
@@ -708,6 +726,12 @@ impl Threads {
             tracing::Instrument::instrument(turn, span).await;
         }
         self.keep_wake(&daemon, id);
+        if let Some(profile) = daemon.read_profile() {
+            self.profiles
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id, profile);
+        }
         self.turns
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -790,6 +814,12 @@ impl Threads {
             .with_context(|| format!("no side thread {id}"))?;
         let db = self.level(&seed, &thread).await?;
         let mut daemon = seed.open(&thread, &db, &stores)?;
+        let read = self
+            .profiles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+        daemon.know_profile(read.as_ref());
         let ship = match seed.files.clone() {
             Some(files) => {
                 let folder = thread.folder();
@@ -1416,6 +1446,22 @@ impl Daemon {
         self.publish();
         threads.resume();
         threads
+    }
+
+    /// Takes `read`, the profile that the run of this side thread read
+    /// last. An equal profile needs no reload before the next op (ADR
+    /// `a-thread-keeps-the-profile-it-read`).
+    fn know_profile(&mut self, read: Option<&Profile>) {
+        let same = read == self.thread_profile.as_ref();
+        self.reload_due = reads_again(read.is_some(), same);
+    }
+
+    /// The profile that the run of this side thread read last. `None` when
+    /// the run must still read the one of this daemon.
+    fn read_profile(&self) -> Option<Profile> {
+        self.thread_profile
+            .clone()
+            .filter(|_| keeps_profile(self.reload_due))
     }
 
     /// What the daemon of a side thread opens from now.

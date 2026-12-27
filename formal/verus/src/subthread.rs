@@ -162,6 +162,111 @@ pub fn attended(by_main: bool, watched: bool) -> (r: bool)
     // mirror-end attended
 }
 
+pub open spec fn keeps_profile_spec(due: bool) -> bool {
+    !due
+}
+
+pub open spec fn reads_again_spec(known: bool, same: bool) -> bool {
+    !(known && same)
+}
+
+// mirror: crates/littleguy-core/src/subthread.rs keeps_profile
+pub fn keeps_profile(due: bool) -> (r: bool)
+    ensures
+        r == keeps_profile_spec(due),
+{
+    // mirror-begin keeps_profile
+    !due
+    // mirror-end keeps_profile
+}
+
+// mirror: crates/littleguy-core/src/subthread.rs reads_again
+pub fn reads_again(known: bool, same: bool) -> (r: bool)
+    ensures
+        r == reads_again_spec(known, same),
+{
+    // mirror-begin reads_again
+    !known || !same
+    // mirror-end reads_again
+}
+
+/// The profile of a side thread: what its run read last, what the host
+/// keeps, and the daemon that is open, if one is. A profile is a number
+/// here, because only its equality counts.
+pub struct Profiles {
+    pub read: int,
+    pub kept: Option<int>,
+    pub open: Option<Open>,
+}
+
+/// An open daemon: its profile, and whether the run must read it.
+pub struct Open {
+    pub profile: int,
+    pub due: bool,
+}
+
+/// What happens to the profile of a side thread.
+pub enum ProfileEvent {
+    /// A daemon with this profile opens. It takes what the host keeps.
+    Opens(int),
+    /// A reload gives the open daemon this profile.
+    Reloads(int),
+    /// The open daemon runs an op. It reads a due profile before it.
+    Runs,
+    /// The open daemon closes.
+    Closes,
+}
+
+pub open spec fn profiles_after(now: Profiles, event: ProfileEvent) -> Profiles {
+    match (event, now.open) {
+        (ProfileEvent::Opens(profile), None) => Profiles {
+            read: now.read,
+            kept: None,
+            open: Some(
+                Open {
+                    profile,
+                    due: reads_again_spec(now.kept.is_some(), now.kept == Some(profile)),
+                },
+            ),
+        },
+        (ProfileEvent::Reloads(profile), Some(_)) => Profiles {
+            open: Some(Open { profile, due: true }),
+            ..now
+        },
+        (ProfileEvent::Runs, Some(open)) => Profiles {
+            read: if open.due { open.profile } else { now.read },
+            open: Some(Open { due: false, ..open }),
+            ..now
+        },
+        (ProfileEvent::Closes, Some(open)) => Profiles {
+            kept: if keeps_profile_spec(open.due) { Some(open.profile) } else { None },
+            open: None,
+            ..now
+        },
+        _ => now,
+    }
+}
+
+/// The host keeps only what the run read, and nothing while a daemon is
+/// open. A daemon with nothing due has the profile that the run read.
+pub open spec fn profiles_agree(now: Profiles) -> bool {
+    &&& now.open.is_some() ==> now.kept.is_none()
+    &&& now.kept matches Some(kept) ==> kept == now.read
+    &&& now.open matches Some(open) ==> !open.due ==> open.profile == now.read
+}
+
+/// Whatever happens to a side thread, its ops run on the profile of the
+/// daemon that runs them.
+pub proof fn an_op_runs_on_the_profile_of_its_daemon(now: Profiles, event: ProfileEvent)
+    requires
+        profiles_agree(now),
+    ensures
+        profiles_agree(profiles_after(now, event)),
+        event == ProfileEvent::Runs && now.open.is_some() ==> profiles_after(now, event).read
+            == now.open.unwrap().profile,
+{
+}
+
 /// A mark never gets lost over a chain of messages.
 pub proof fn marks_carry_on(one: Marks, two: Marks, three: Marks)
     requires

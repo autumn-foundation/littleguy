@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 #[cfg(target_os = "linux")]
 use super::{MAX_LISTED_FILES, cut};
 use super::{
-    MAX_NAME_CHARS, Projects, agent_of_token, default_branch, is_topic, shown_name, tools,
+    MAX_NAME_CHARS, MAX_WHY_CHARS, Projects, agent_of_token, default_branch, github_why, is_topic,
+    shown_name, tools,
 };
 use crate::patches::scannable;
 
@@ -49,6 +50,9 @@ impl ProviderApi for Remote {
             .iter()
             .find(|(name, value)| name == "page" && value != "1")
             .map(|(_, page)| format!("{}?page={page}", call.path));
+        // A write has its own script entry, `<method> <path>`.
+        let write = format!("{} {}", call.method, call.path);
+        let written = self.script.lock().unwrap().get(&write).cloned();
         let scripted = (call.method == "GET")
             .then(|| {
                 let script = self.script.lock().unwrap();
@@ -56,7 +60,8 @@ impl ProviderApi for Remote {
                     .and_then(|key| script.get(&key).cloned())
                     .or_else(|| script.get(&call.path).cloned())
             })
-            .flatten();
+            .flatten()
+            .or(written);
         self.calls.lock().unwrap().push(call);
         let (status, body) = scripted.unwrap_or_else(|| {
             (
@@ -389,6 +394,69 @@ async fn an_agent_clones_edits_pushes_its_branch_and_opens_a_draft() {
     assert_eq!(body["head"], "lg/mark/fix-b");
     assert_eq!(body["base"], "main");
     assert_eq!(body["draft"], true);
+}
+
+#[tokio::test]
+async fn a_refused_pr_says_the_reason_of_github() {
+    let rig = rig(false);
+    rig.ok("project_sync", json!({"project": "app"})).await;
+    rig.ok(
+        "project_edit",
+        json!({"project": "app", "edits": [{"path": "src/new.rs", "create": "pub fn c() {}\n"}]}),
+    )
+    .await;
+    rig.ok(
+        "propose_branch",
+        json!({"project": "app", "topic": "again", "message": "Add c"}),
+    )
+    .await;
+    rig.api.answer(
+        "POST /repos/acme/app/pulls",
+        422,
+        serde_json::to_vec(&json!({
+            "message": "Validation Failed",
+            "errors": [{
+                "resource": "PullRequest",
+                "code": "custom",
+                "message": format!("A pull request already exists for acme:lg/mark/again. {SECRET}"),
+            }],
+        }))
+        .unwrap(),
+    );
+    let why = rig
+        .refused(
+            "open_pr",
+            json!({"project": "app", "topic": "again", "title": "Add c", "body": "b"}),
+        )
+        .await;
+    assert!(why.contains("status 422: Validation Failed"), "{why}");
+    assert!(why.contains("A pull request already exists"), "{why}");
+    assert!(!why.contains(SECRET), "{why}");
+}
+
+#[test]
+fn a_refusal_of_github_names_each_error() {
+    let why = |body: &Value| github_why(422, &serde_json::to_vec(body).unwrap());
+    // An error with no message names its field and its code.
+    assert_eq!(
+        why(&json!({
+            "message": "Validation Failed",
+            "errors": [{"resource": "PullRequest", "field": "head", "code": "invalid"}, "plain"],
+        })),
+        "status 422: Validation Failed: PullRequest head invalid; plain"
+    );
+    assert_eq!(
+        why(&json!({"message": "Not Found"})),
+        "status 422: Not Found"
+    );
+    // An empty entry adds nothing, and a body with no JSON shows as it is.
+    assert_eq!(
+        why(&json!({"message": "No", "errors": [{}]})),
+        "status 422: No"
+    );
+    assert_eq!(github_why(502, b"bad gateway"), "status 502: bad gateway");
+    let long = github_why(422, "x".repeat(5_000).as_bytes());
+    assert_eq!(long.len(), "status 422: ".len() + MAX_WHY_CHARS);
 }
 
 /// Renames the branch `main` of the remote to `name`. The HEAD of the

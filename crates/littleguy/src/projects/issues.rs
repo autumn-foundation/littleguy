@@ -21,7 +21,7 @@ use littleguy_core::Project;
 use littleguy_tools::api::ApiCall;
 use serde_json::{Map, Value, json};
 
-use super::{Projects, cut, github_get, redact, refuse, text};
+use super::{Projects, cut, github_get, github_why, redact, refuse, text};
 
 /// The issues on one page of `read_issues`.
 const ISSUES_PER_PAGE: usize = 30;
@@ -205,16 +205,6 @@ fn shown(projects: &Projects, text: &str, max: usize) -> String {
     cut(&redact(projects, text), max)
 }
 
-/// Why GitHub refused a call.
-fn why(status: u16, body: &[u8]) -> String {
-    let doc: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-    let reason = doc["message"].as_str().map_or_else(
-        || String::from_utf8_lossy(body).chars().take(300).collect(),
-        str::to_owned,
-    );
-    format!("status {status}: {reason}")
-}
-
 /// One GET of `path` through zerg, as JSON.
 async fn get_json(
     projects: &Projects,
@@ -226,7 +216,7 @@ async fn get_json(
     if !(200..300).contains(&status) {
         return Err(refuse(format!(
             "GitHub did not answer the read ({})",
-            why(status, &body)
+            github_why(status, &body)
         )));
     }
     serde_json::from_slice(&body).map_err(|e| refuse(format!("GitHub sent no JSON: {e}")))
@@ -263,7 +253,7 @@ async fn write_json(
     if !(200..300).contains(&answer.status) {
         return Err(refuse(format!(
             "GitHub refused the write ({})",
-            why(answer.status, &answer.body)
+            github_why(answer.status, &answer.body)
         )));
     }
     Ok(serde_json::from_slice(&answer.body).unwrap_or(Value::Null))

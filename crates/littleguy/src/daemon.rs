@@ -2481,6 +2481,7 @@ impl Daemon {
             | Request::CoachTidy { .. }
             | Request::CoachRepeats { .. }
             | Request::Plans
+            | Request::TabCounts
             | Request::Conversations
             | Request::Conversation { .. }
             | Request::EditorThread { .. }) => {
@@ -14152,6 +14153,13 @@ mod tests {
     mod stack;
     #[cfg(feature = "subthreads")]
     mod subthreads;
+    #[cfg(all(
+        feature = "patches",
+        feature = "plans",
+        feature = "scripts",
+        feature = "skills"
+    ))]
+    mod tab_counts;
     #[cfg(feature = "skills")]
     mod task_skills;
     #[cfg(all(

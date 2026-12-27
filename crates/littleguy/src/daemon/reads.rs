@@ -661,6 +661,7 @@ impl View {
             #[cfg(not(feature = "disk"))]
             Request::Disk | Request::DiskSweep { .. } => Ok(super::disk::answer(request)),
             Request::Plans => self.plans(),
+            Request::TabCounts => self.tab_counts(),
             Request::Skills => self.skills_listing(false),
             Request::SkillConsolidation => self.skills_listing(true),
             // A dry run waits on one model call per item. Beside the loop,
@@ -697,6 +698,42 @@ impl View {
             Request::Scripts => Ok(super::scripts::off(request)),
             Request::Pairs => Ok(self.pairs.clone()),
             _ => return None,
+        })
+    }
+
+    /// What waits on each tab of the workspace page: the counts of the
+    /// listings of the tabs, with no listing read. A listing that is off
+    /// counts nothing.
+    fn tab_counts(&self) -> Result<Response> {
+        // The tabs count each proposal, also one that the council may still
+        // decide. So this names no council kind.
+        let waiting = match self.stores.as_deref() {
+            Some(stores) => stores.waiting(littleguy_stores::waiting::CouncilKinds::default())?,
+            None => littleguy_stores::waiting::Waiting::default(),
+        };
+        let has_plans = cfg!(feature = "plans") && self.config.tools.plans;
+        #[cfg(feature = "skills")]
+        let has_skills = super::skills::listing_off_for(
+            self.skills_dir.is_some(),
+            self.refine.is_some(),
+            &self.config.skills,
+        )
+        .is_none();
+        #[cfg(not(feature = "skills"))]
+        let has_skills = false;
+        #[cfg(feature = "patches")]
+        let has_patches = self.patches.is_some();
+        #[cfg(not(feature = "patches"))]
+        let has_patches = false;
+        #[cfg(feature = "scripts")]
+        let has_scripts = self.scripts.is_some();
+        #[cfg(not(feature = "scripts"))]
+        let has_scripts = false;
+        Ok(Response::TabCounts {
+            goals: if has_plans { waiting.goals } else { 0 },
+            skills: if has_skills { waiting.skills } else { 0 },
+            patches: has_patches.then_some(waiting.patches),
+            scripts: has_scripts.then_some(waiting.scripts),
         })
     }
 

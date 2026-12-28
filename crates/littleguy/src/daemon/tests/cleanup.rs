@@ -783,3 +783,35 @@ async fn a_clean_up_waits_while_its_held_edits_wait_for_the_owner() {
     three_minutes(&mut daemon, &clock, 9).await;
     assert!(model.tidies.load(Ordering::SeqCst) > 3, "a new clean-up");
 }
+
+/// A build without the held list cannot decide or expire an edit that an
+/// earlier build held, so that edit stops no clean-up.
+#[cfg(not(feature = "held-memory"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_old_held_edit_stops_no_clean_up_without_the_held_list() {
+    use littleguy_stores::held::{HeldEdit, HeldSource, NewHeld};
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy::default());
+    let mut sized = config();
+    sized.memory.memory_chars = 170;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "memory").await;
+    stores
+        .hold(&NewHeld {
+            scope: String::from("agent:assistant/mark"),
+            block: String::from("memory"),
+            edit: HeldEdit::Remove {
+                old: String::from(CAT),
+            },
+            labels: Vec::new(),
+            source: HeldSource::Tool,
+            key: String::from("old"),
+            at_ms: 0,
+        })
+        .unwrap();
+    daemon.tick().await.unwrap();
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
+}

@@ -4065,8 +4065,14 @@ impl Daemon {
         }
         let labelled = crate::cleanup::labelled(&blocks);
         // The edits of the last clean-up can still wait for the owner. Their
-        // block gets no other clean-up until the owner decides on them.
-        let waiting = stores.held_waiting()?;
+        // block gets no other clean-up until the owner decides on them. A
+        // build without the held list cannot decide or expire them, so an
+        // edit from an earlier build holds nothing back.
+        let waiting = if cfg!(feature = "held-memory") {
+            stores.held_waiting()?
+        } else {
+            Vec::new()
+        };
         blocks.retain(|block| !crate::cleanup::waits_for_owner(block, &scope, &waiting));
         due.retain(|due| blocks.iter().any(|block| block.label == due.label));
         if due.is_empty() {

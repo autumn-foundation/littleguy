@@ -7,8 +7,10 @@
 //! counts say whether littleguy needs a browser. A row holds no path, no
 //! query and no page text.
 
+use std::collections::HashMap;
+
 use autumn_harvest_agent::AgentError;
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 use super::SqliteStores;
 use super::gate_log::Reach;
@@ -67,29 +69,21 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn fetch_stats(&self, since_ms: i64, top: u32) -> Result<FetchStats, AgentError> {
-        self.read(|conn| {
-            let (total, thin): (i64, i64) = conn.query_row(
-                "SELECT count(*), count(thin) FROM fetch_log WHERE at_ms >= ?1",
-                params![since_ms],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let grouped = |column: &str, limit: u32| -> rusqlite::Result<Vec<(String, u64)>> {
-                let mut statement = conn.prepare(&format!(
-                    "SELECT {column}, count(*) AS n FROM fetch_log \
-                     WHERE at_ms >= ?1 AND thin IS NOT NULL \
-                     GROUP BY {column} ORDER BY n DESC, {column} LIMIT ?2"
-                ))?;
-                let rows = statement.query_map(params![since_ms, limit], |row| {
-                    Ok((row.get(0)?, count(row.get(1)?)))
-                })?;
-                rows.collect()
-            };
-            Ok(FetchStats {
-                total: count(total),
-                thin: count(thin),
-                reasons: grouped("thin", u32::MAX)?,
-                hosts: grouped("host", top)?,
-            })
+        let FetchReads { hosts, reasons } = self.fetch_reads(since_ms)?;
+        let total = hosts.iter().map(|host| host.pages).sum();
+        let thin = hosts.iter().map(|host| host.thin).sum();
+        let mut hosts: Vec<(String, u64)> = hosts
+            .into_iter()
+            .filter(|host| host.thin > 0)
+            .map(|host| (host.host, host.thin))
+            .collect();
+        most_first(&mut hosts);
+        hosts.truncate(usize::try_from(top).unwrap_or(usize::MAX));
+        Ok(FetchStats {
+            total,
+            thin,
+            reasons,
+            hosts,
         })
     }
 }
@@ -107,7 +101,27 @@ pub struct HostCount {
     pub last_ms: i64,
 }
 
+/// The pages of a window: host by host, and the thin ones by reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchReads {
+    /// The pages of each host, by host name.
+    pub hosts: Vec<HostCount>,
+    /// The thin pages per reason, most first.
+    pub reasons: Vec<(String, u64)>,
+}
+
 impl SqliteStores {
+    /// The pages read at or after `since_ms`, from one walk of the window
+    /// (ADR `the-owner-sees-what-the-assistant-reads`). The log holds at
+    /// most [`MAX_FETCHES`] rows, so the lists stay short.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails.
+    pub fn fetch_reads(&self, since_ms: i64) -> Result<FetchReads, AgentError> {
+        self.read(|conn| Ok(count_window(conn, since_ms)?))
+    }
+
     /// The pages of each host read at or after `since_ms`, by host name
     /// (ADR `the-owner-sees-what-the-assistant-reads`). The log holds at
     /// most [`MAX_FETCHES`] rows, so the list stays short.
@@ -116,21 +130,7 @@ impl SqliteStores {
     ///
     /// Returns an error when the store fails.
     pub fn fetch_hosts(&self, since_ms: i64) -> Result<Vec<HostCount>, AgentError> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT host, count(*), count(thin), max(at_ms) FROM fetch_log \
-                 WHERE at_ms >= ?1 GROUP BY host ORDER BY host",
-            )?;
-            let rows = statement.query_map(params![since_ms], |row| {
-                Ok(HostCount {
-                    host: row.get(0)?,
-                    pages: count(row.get(1)?),
-                    thin: count(row.get(2)?),
-                    last_ms: row.get(3)?,
-                })
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
+        Ok(self.fetch_reads(since_ms)?.hosts)
     }
 
     /// How far back the log reaches: its rows and the time of its oldest
@@ -164,6 +164,59 @@ impl SqliteStores {
     }
 }
 
+/// Counts the pages at or after `since_ms` in one walk.
+///
+/// SQLite groups with a sort of every row, once for the hosts and once more
+/// for the reasons. A map needs no sort of the rows, so the walk hands back
+/// each row and the counts grow here (ADR `sql-profiling`).
+fn count_window(conn: &Connection, since_ms: i64) -> rusqlite::Result<FetchReads> {
+    let mut statement =
+        conn.prepare("SELECT host, thin, at_ms FROM fetch_log WHERE at_ms >= ?1")?;
+    let mut rows = statement.query(params![since_ms])?;
+    let mut hosts: HashMap<String, HostCount> = HashMap::new();
+    let mut reasons: HashMap<String, u64> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        // Most rows name a host that an earlier row named, so only a new
+        // name takes a copy.
+        let host = row.get_ref(0)?.as_str()?;
+        let reason = row.get_ref(1)?.as_str_or_null()?;
+        let at_ms = row.get(2)?;
+        let (page, thin) = (1, u64::from(reason.is_some()));
+        if let Some(count) = hosts.get_mut(host) {
+            count.pages += page;
+            count.thin += thin;
+            count.last_ms = count.last_ms.max(at_ms);
+        } else {
+            hosts.insert(
+                host.to_owned(),
+                HostCount {
+                    host: host.to_owned(),
+                    pages: page,
+                    thin,
+                    last_ms: at_ms,
+                },
+            );
+        }
+        if let Some(reason) = reason {
+            if let Some(count) = reasons.get_mut(reason) {
+                *count += 1;
+            } else {
+                reasons.insert(reason.to_owned(), 1);
+            }
+        }
+    }
+    let mut hosts: Vec<HostCount> = hosts.into_values().collect();
+    hosts.sort_unstable_by(|a, b| a.host.cmp(&b.host));
+    let mut reasons: Vec<(String, u64)> = reasons.into_iter().collect();
+    most_first(&mut reasons);
+    Ok(FetchReads { hosts, reasons })
+}
+
+/// Sorts `counts` by the count, most first, then by name.
+fn most_first(counts: &mut [(String, u64)]) {
+    counts.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+}
+
 /// A SQLite count, which is never negative.
 fn count(n: i64) -> u64 {
     u64::try_from(n).unwrap_or_default()
@@ -171,7 +224,76 @@ fn count(n: i64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    /// The hosts of the window as SQLite groups them.
+    fn grouped_hosts(conn: &Connection, since_ms: i64) -> Vec<HostCount> {
+        conn.prepare(
+            "SELECT host, count(*), count(thin), max(at_ms) FROM fetch_log \
+             WHERE at_ms >= ?1 GROUP BY host ORDER BY host",
+        )
+        .unwrap()
+        .query_map(params![since_ms], |row| {
+            Ok(HostCount {
+                host: row.get(0)?,
+                pages: count(row.get(1)?),
+                thin: count(row.get(2)?),
+                last_ms: row.get(3)?,
+            })
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    /// The thin pages of the window by reason, as SQLite groups them.
+    fn grouped_reasons(conn: &Connection, since_ms: i64) -> Vec<(String, u64)> {
+        conn.prepare(
+            "SELECT thin, count(*) AS n FROM fetch_log WHERE at_ms >= ?1 AND thin IS NOT NULL \
+             GROUP BY thin ORDER BY n DESC, thin",
+        )
+        .unwrap()
+        .query_map(params![since_ms], |row| {
+            Ok((row.get(0)?, count(row.get(1)?)))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    proptest! {
+        /// The names hold an empty one, two cases of one letter and one past
+        /// ASCII, so the order of the names is the byte order of SQLite. The
+        /// times repeat, come in any order and sit on the edge of the window.
+        #[test]
+        fn the_walk_counts_as_sqlite_groups(
+            rows in proptest::collection::vec(
+                (0_i64..12, "[abBé]{0,2}", proptest::option::of("[xXé]{0,1}")),
+                0..60,
+            ),
+            since_ms in 0_i64..14,
+        ) {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE fetch_log (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, \
+                 host TEXT NOT NULL, thin TEXT);
+                 CREATE INDEX fetch_log_at ON fetch_log (at_ms);",
+            )
+            .unwrap();
+            for (at_ms, host, thin) in &rows {
+                conn.execute(
+                    "INSERT INTO fetch_log (at_ms, host, thin) VALUES (?1, ?2, ?3)",
+                    params![at_ms, host, thin],
+                )
+                .unwrap();
+            }
+            let read = count_window(&conn, since_ms).unwrap();
+            prop_assert_eq!(read.hosts, grouped_hosts(&conn, since_ms));
+            prop_assert_eq!(read.reasons, grouped_reasons(&conn, since_ms));
+        }
+    }
 
     fn fetch(at_ms: i64, host: &str, thin: Option<&str>) -> Fetch {
         Fetch {

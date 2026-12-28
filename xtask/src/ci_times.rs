@@ -68,11 +68,19 @@ impl Cache {
     }
 }
 
+/// The id of a run of a workflow on GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RunId(u64);
+
+/// The id of one job of a run on GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JobId(u64);
+
 /// One job of one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Job {
-    run: u64,
-    id: u64,
+    run: RunId,
+    id: JobId,
     seconds: u64,
     name: String,
     cache: Option<Cache>,
@@ -86,8 +94,8 @@ impl Job {
         let mut fields = line.splitn(4, '\t');
         let mut next = || fields.next().context("a job line has four fields");
         Ok(Self {
-            run: next()?.parse()?,
-            id: next()?.parse()?,
+            run: RunId(next()?.parse()?),
+            id: JobId(next()?.parse()?),
             seconds: next()?.parse()?,
             name: next()?.to_owned(),
             cache: None,
@@ -115,7 +123,7 @@ fn minutes(seconds: Option<u64>) -> String {
 /// The report of `jobs`: one row per job name, then the longest jobs.
 fn report(jobs: &[Job]) -> String {
     let mut names: BTreeMap<&str, Vec<&Job>> = BTreeMap::new();
-    let mut runs: BTreeMap<u64, &Job> = BTreeMap::new();
+    let mut runs: BTreeMap<RunId, &Job> = BTreeMap::new();
     for job in jobs {
         names.entry(&job.name).or_default().push(job);
         let longest = runs.entry(job.run).or_insert(job);
@@ -201,7 +209,7 @@ pub fn run(args: &CiTimesArgs) -> Result<()> {
             let readers: Vec<_> = some
                 .iter_mut()
                 .map(|job| {
-                    let path = format!("{base}/jobs/{}/logs", job.id);
+                    let path = format!("{base}/jobs/{}/logs", job.id.0);
                     scope.spawn(move || -> Result<()> {
                         job.cache = Cache::of_log(&gh(&path, None)?);
                         Ok(())
@@ -241,7 +249,7 @@ mod tests {
     #[test]
     fn a_job_line_keeps_the_spaces_of_its_name() {
         let job = Job::parse("7\t9\t61\tFeature matrix (1/3)").unwrap();
-        assert_eq!((job.run, job.id, job.seconds), (7, 9, 61));
+        assert_eq!((job.run, job.id, job.seconds), (RunId(7), JobId(9), 61));
         assert_eq!(job.name, "Feature matrix (1/3)");
         assert!(Job::parse("7\t9").is_err());
     }
@@ -259,8 +267,8 @@ mod tests {
     #[test]
     fn the_report_names_the_job_that_each_run_waits_on() {
         let job = |run, seconds, name: &str, cache| Job {
-            run,
-            id: 1,
+            run: RunId(run),
+            id: JobId(1),
             seconds,
             name: name.to_owned(),
             cache: Some(cache),

@@ -72,6 +72,11 @@ with its own Sprite has `lg.session` (`session-<number>`) and
 `lg.repository`. zerg and the index can then join the messages of one
 session.
 
+**An MCP call of a session names it too**, as W3C baggage in `_meta`:
+`lg.session=session-<number>`. The spans of a turn leave after the turn, so
+zerg cannot join a write to its session by the trace. A server that does not
+know the field ignores it.
+
 ## Consequences
 
 - A woken turn is unattended. It codes only in a project with

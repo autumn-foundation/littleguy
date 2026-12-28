@@ -70,7 +70,8 @@ pub async fn in_session<F: Future>(session: Option<CodingSession>, turns: F) -> 
 }
 
 /// The name of the session that this turn belongs to.
-#[cfg(all(test, feature = "subthreads"))]
+#[cfg(any(feature = "otel", all(test, feature = "subthreads")))]
+#[must_use]
 pub fn session_now() -> Option<String> {
     SESSION.try_with(|session| session.name.clone()).ok()
 }

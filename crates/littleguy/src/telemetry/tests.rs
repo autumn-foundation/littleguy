@@ -266,6 +266,28 @@ mod otel {
     }
 
     #[test]
+    fn a_call_of_a_coding_session_names_it_in_the_baggage() {
+        let session = CodingSession {
+            name: String::from("session-3"),
+            repository: None,
+        };
+        let baggage = |session| {
+            let fields = block_on(in_session(session, async {
+                super::super::otel::read_context()
+            }));
+            fields
+                .into_iter()
+                .find(|(name, _)| name == "baggage")
+                .map(|(_, value)| value)
+        };
+        assert_eq!(
+            baggage(Some(session)).as_deref(),
+            Some("lg.session=session-3")
+        );
+        assert_eq!(baggage(None), None);
+    }
+
+    #[test]
     fn a_job_with_no_sender_starts_a_trace() {
         let spans = spans_of(|| {
             job_span(&tracing::Span::none(), "tick").in_scope(|| {});

@@ -142,7 +142,7 @@ pub use runlog::RunLog;
 ///
 /// An older build refuses the file after that. So an upgrade only adds to the
 /// file (ADR `an-older-build-opens-no-newer-file`).
-pub const SCHEMA_VERSION: i64 = 50;
+pub const SCHEMA_VERSION: i64 = 51;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps

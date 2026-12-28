@@ -21,7 +21,7 @@
 //! queues no run.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -123,6 +123,8 @@ pub struct Link {
     tx: watch::Sender<Option<Settings>>,
     rx: Option<watch::Receiver<Option<Settings>>>,
     wake: Arc<Notify>,
+    /// Turns true once the first copy of the runtime file shipped.
+    copied: OnceLock<watch::Receiver<bool>>,
 }
 
 impl Default for Link {
@@ -132,6 +134,7 @@ impl Default for Link {
             tx,
             rx: Some(rx),
             wake: Arc::new(Notify::new()),
+            copied: OnceLock::new(),
         }
     }
 }
@@ -172,6 +175,13 @@ impl Link {
         self.tx.send_replace(settings);
     }
 
+    /// Holds the first run until `copied` is true. A first call wins. The
+    /// daemon calls it before [`Self::start`].
+    #[cfg(feature = "durability")]
+    pub fn hold(&self, copied: watch::Receiver<bool>) {
+        let _ = self.copied.set(copied);
+    }
+
     /// Starts the runner once. A second call starts none.
     pub fn start(&mut self, stores: Arc<SqliteStores>) -> Option<tokio::task::JoinHandle<()>> {
         let rx = self.rx.take()?;
@@ -179,21 +189,44 @@ impl Link {
             stores,
             rx,
             Arc::clone(&self.wake),
+            self.copied.get().cloned(),
         )))
     }
 }
 
+/// The longest wait for the first copy of the runtime file. A replica that
+/// is down never gets the copy, and the gate must still run.
+const COPY_WAIT: Duration = Duration::from_mins(30);
+
+/// Waits until `copied` is true, its sender goes, or [`COPY_WAIT`] ends.
+///
+/// Each start of `lg serve` copies the whole runtime file to the replica. A
+/// build at the same time fights for the same disk, and then each write of
+/// the agent waits for minutes (ADR `mutants-wait-for-the-first-copy`).
+async fn first_copy(copied: Option<watch::Receiver<bool>>) {
+    let Some(mut copied) = copied else {
+        return;
+    };
+    let waited = tokio::time::timeout(COPY_WAIT, copied.wait_for(|done| *done)).await;
+    if waited.is_err() {
+        tracing::warn!("the runtime file has no first copy yet; the mutant gate runs anyway");
+    }
+}
+
 /// Runs the gate beside the loop for as long as the daemon runs. A pass
-/// that fails only logs, and the next one tries again.
+/// that fails only logs, and the next one tries again. The first run waits
+/// for `copied`, the first copy of the runtime file.
 pub async fn run_forever(
     stores: Arc<SqliteStores>,
     mut settings: watch::Receiver<Option<Settings>>,
     wake: Arc<Notify>,
+    copied: Option<watch::Receiver<bool>>,
 ) {
     // A run that the last daemon left mid-way runs again.
     if let Err(error) = stores.requeue_running_mutant_runs() {
         tracing::warn!(%error, "the mutant runs that ran were not put back");
     }
+    first_copy(copied).await;
     loop {
         let current = settings.borrow_and_update().clone();
         let outcome = match &current {

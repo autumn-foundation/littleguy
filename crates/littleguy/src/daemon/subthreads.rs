@@ -1401,12 +1401,13 @@ impl Threads {
 
 impl Handle {
     /// A handle on the loop behind `jobs`, with no reads beside it.
-    const fn on(jobs: mpsc::Sender<Sent>, uid: u32, live: Arc<live::Live>) -> Self {
+    fn on(jobs: mpsc::Sender<Sent>, uid: u32, live: Arc<live::Live>) -> Self {
         Self {
             tx: jobs,
             uid,
             live: Some(live),
             reads: None,
+            open_tick: Arc::default(),
         }
     }
 

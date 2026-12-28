@@ -68,6 +68,7 @@ use littleguy_core::slot_watch::{SlotWatch, watch_slot};
 use littleguy_core::sprite_hold::lapse_holds;
 use littleguy_core::tenant_name::is_tenant_name;
 use littleguy_core::{DurabilityConfig, OwnerName, Replica};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use littleguy_stores::SqliteStores;
@@ -510,13 +511,14 @@ impl Durability {
     }
 
     /// Starts to ship the runtime of the owner. Call it once the daemon
-    /// opened its runtime with `SqliteRuntime::open_replicated`.
+    /// opened its runtime with `SqliteRuntime::open_replicated`. The
+    /// receiver turns true once the first copy of the file shipped.
     ///
     /// # Errors
     ///
     /// Returns an error when the tenant closed, the runtime ships already,
     /// or the thread does not start.
-    pub fn ship_runtime(&self) -> Result<()> {
+    pub fn ship_runtime(&self) -> Result<watch::Receiver<bool>> {
         let tenant = self.tenant().context("the tenant database is closed")?;
         if self
             .runtime
@@ -531,6 +533,7 @@ impl Durability {
             root: runtime_root(&self.prefix, &tenant.key),
             ..runtime_settings(&self.settings)
         };
+        let (tx, copied) = watch::channel(false);
         let shipper = start_shipper(
             settings,
             &self.destination,
@@ -538,10 +541,13 @@ impl Durability {
             &self.fence,
             &tenant.owner,
             self.workspace_place(&tenant.key),
-            RUNTIME,
+            Shipped {
+                replica: RUNTIME,
+                copied: Some(tx),
+            },
         )?;
         *self.runtime.lock().unwrap_or_else(PoisonError::into_inner) = Some(shipper);
-        Ok(())
+        Ok(copied)
     }
 
     /// Where the workspace of the tenant `key` lives and ships.
@@ -1016,9 +1022,33 @@ fn note_ship(owner: &OwnerName, report: &TickReport, took: Duration) {
     }
 }
 
+/// What a shipper tells about its ships.
+struct Shipped {
+    /// The name of the replica in the metrics.
+    replica: &'static str,
+    /// Turns true at the first ship that works. That ship holds the copy of
+    /// the whole file, because a new replicator starts with one.
+    copied: Option<watch::Sender<bool>>,
+}
+
+impl Shipped {
+    /// Tells a ship that worked, with its `report`.
+    fn worked(&self, report: &TickReport) {
+        freshness::shipped(self.replica, report);
+        if let Some(copied) = &self.copied {
+            copied.send_if_modified(|done| !std::mem::replace(done, true));
+        }
+    }
+
+    /// Tells a ship that failed.
+    fn failed(&self) {
+        freshness::failed(self.replica);
+    }
+}
+
 /// Starts a thread that ships the runtime file of `settings` and the files
-/// of `workspace` for `owner` under `epoch` until its stop is set. Its
-/// metrics carry the name `replica`.
+/// of `workspace` for `owner` under `epoch` until its stop is set. It tells
+/// each ship to `shipped`.
 fn start_shipper(
     settings: ReplicationSettings,
     destination: &Arc<dyn ReplicaDestination>,
@@ -1026,7 +1056,7 @@ fn start_shipper(
     fence: &Fence,
     owner: &OwnerName,
     workspace: workspace::Place,
-    replica: &'static str,
+    shipped: Shipped,
 ) -> Result<RuntimeShipper> {
     let interval = settings.sync_interval;
     let status = Arc::new(ReplicationStatus::new(destination.describe()));
@@ -1038,10 +1068,10 @@ fn start_shipper(
         let owner = owner.clone();
         let workspace = workspace::Shipper::new(workspace);
         std::thread::Builder::new()
-            .name(format!("lg-{replica}-{owner}"))
+            .name(format!("lg-{}-{owner}", shipped.replica))
             .spawn(move || {
                 ship_runtime_loop(
-                    replicator, workspace, &stop, interval, &fence, &owner, replica,
+                    replicator, workspace, &stop, interval, &fence, &owner, &shipped,
                 );
             })
             .context("starting the runtime shipper")?
@@ -1066,12 +1096,12 @@ fn ship_runtime_loop(
     interval: Duration,
     fence: &Fence,
     owner: &OwnerName,
-    replica: &'static str,
+    shipped: &Shipped,
 ) {
     while !stop.load(Ordering::Acquire) {
         // A pause in the middle of a ship cuts its upload (issue #289).
         let shipping = littleguy_core::sprite_hold::busy_soon();
-        ship_pass(&mut replicator, &mut workspace, owner, replica);
+        ship_pass(&mut replicator, &mut workspace, owner, shipped);
         drop(shipping);
         if let Some(newest) = replicator.fenced_by() {
             fence.raise(format!(
@@ -1089,7 +1119,7 @@ fn ship_runtime_loop(
     let deadline = std::time::Instant::now() + FINAL_FLUSH;
     let _shipping = littleguy_core::sprite_hold::busy_soon();
     loop {
-        if ship_pass(&mut replicator, &mut workspace, owner, replica) {
+        if ship_pass(&mut replicator, &mut workspace, owner, shipped) {
             return;
         }
         if replicator.fenced_by().is_some() || std::time::Instant::now() >= deadline {
@@ -1105,7 +1135,7 @@ fn ship_pass(
     replicator: &mut Replicator,
     workspace: &mut workspace::Shipper,
     owner: &OwnerName,
-    replica: &'static str,
+    shipped: &Shipped,
 ) -> bool {
     let before = upload_workspace(workspace, owner);
     let started = Instant::now();
@@ -1113,12 +1143,12 @@ fn ship_pass(
         Ok(report) => report,
         Err(error) => {
             tracing::warn!(%owner, %error, "the runtime did not ship");
-            freshness::failed(replica);
+            shipped.failed();
             return false;
         }
     };
     note_ship(owner, &report, started.elapsed());
-    freshness::shipped(replica, &report);
+    shipped.worked(&report);
     if replicator.fenced_by().is_some() {
         return false;
     }

@@ -2950,7 +2950,11 @@ async fn start_owner(
         // The runtime is open now, so it can ship beside its tenant (ADR 0053).
         #[cfg(feature = "durability")]
         if let Some(host) = durable {
-            host.durability.ship_runtime()?;
+            let copied = host.durability.ship_runtime()?;
+            #[cfg(feature = "mutants")]
+            daemon.hold_mutants(copied);
+            #[cfg(not(feature = "mutants"))]
+            drop(copied);
         }
         // The eval trials of skill drafts run as `lg run` with the flags
         // and the config of this daemon (ADR `a-skill-proves-its-gain`).

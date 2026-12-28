@@ -900,7 +900,12 @@ async fn serve_once(
     );
     let daemon = autumn_harvest_sqlite::SqliteRuntime::open_replicated(&runtime).unwrap();
     write_runtime(&runtime, value);
-    fleet.ship_runtime().unwrap();
+    let mut copied = fleet.ship_runtime().unwrap();
+    // The first ship tells that the replica holds a copy of the file.
+    tokio::time::timeout(Duration::from_secs(30), copied.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
     drop(daemon);
     fleet.close().await;
     epoch

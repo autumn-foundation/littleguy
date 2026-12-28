@@ -532,7 +532,7 @@ impl Threads {
     }
 
     /// The newest seed.
-    fn seed(&self) -> Result<Arc<Seed>> {
+    pub(super) fn seed(&self) -> Result<Arc<Seed>> {
         self.seed
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1520,7 +1520,11 @@ impl Daemon {
     /// Hosts the side threads of this daemon, and goes on with each turn
     /// that a stop cut.
     pub(super) fn start_threads(&self) -> Arc<Threads> {
-        let threads = self.reads.host(Arc::default());
+        // A request passes as soon as the reads show the host, so the host
+        // knows what a thread opens from before that.
+        let host: Arc<Threads> = Arc::default();
+        host.refresh(self.seed());
+        let threads = self.reads.host(host);
         if let Some(link) = &self.kit.thread_host {
             link.set(&threads);
         }

@@ -59,6 +59,9 @@ struct State {
     connects: usize,
     failing_posts: usize,
     rate_limited: usize,
+    /// When each channel took its last post, once the channels have the
+    /// limit of Slack.
+    last_post: Option<BTreeMap<String, tokio::time::Instant>>,
     next_envelope: u64,
 }
 
@@ -187,6 +190,30 @@ impl FakeSlack {
         lock(&self.state).rate_limited = n;
     }
 
+    /// Gives each channel the limit of Slack: one post a second. A post that
+    /// comes sooner answers 429 with `Retry-After: 1`.
+    pub fn limit_channels(&self) {
+        lock(&self.state).last_post = Some(BTreeMap::new());
+    }
+
+    /// Whether `channel` took a post less than a second ago. A post that it
+    /// takes now starts the next second.
+    fn is_early(&self, channel: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        let mut state = lock(&self.state);
+        let Some(last) = &mut state.last_post else {
+            return false;
+        };
+        let early = last
+            .get(channel)
+            .is_some_and(|at| now.duration_since(*at) < std::time::Duration::from_secs(1));
+        if !early {
+            last.insert(channel.to_owned(), now);
+        }
+        drop(state);
+        early
+    }
+
     /// Every message that the bot posted, in order.
     #[must_use]
     pub fn posted(&self) -> Vec<Posted> {
@@ -303,13 +330,19 @@ async fn answer(mut socket: TcpStream, fake: &FakeSlack) -> std::io::Result<()> 
         let reply = json!({"ok": false, "error": "ratelimited"});
         return write_json(&mut socket, 429, &reply, "retry-after: 0\r\n").await;
     }
+    let fields = form(&body);
+    let channel = fields.get("channel").map_or("", String::as_str);
+    if method == "chat.postMessage" && fake.is_early(channel) {
+        let reply = json!({"ok": false, "error": "ratelimited"});
+        return write_json(&mut socket, 429, &reply, "retry-after: 1\r\n").await;
+    }
     let wanted = if method == "apps.connections.open" {
         APP_TOKEN
     } else {
         BOT_TOKEN
     };
     let (status, reply) = if token.as_deref() == Some(wanted) {
-        route(fake, &method, &form(&body))
+        route(fake, &method, &fields)
     } else {
         (200, json!({"ok": false, "error": "invalid_auth"}))
     };

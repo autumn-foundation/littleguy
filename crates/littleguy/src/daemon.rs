@@ -3134,7 +3134,15 @@ impl Daemon {
                 true,
             ),
             Response::NoAnswer { reason } => (format!("Sorry, I could not answer: {reason}"), true),
-            Response::Pairing { code } => (pairing_text(code.as_deref()), false),
+            // One loop sends the replies of a service, so many replies to a
+            // stranger would hold the answer to the owner.
+            Response::Pairing { code } => {
+                let known = code.as_deref().and_then(PairingCode::parse);
+                if !self.pending.tells(known.as_ref(), now_secs()) {
+                    return Ok(None);
+                }
+                (pairing_text(code.as_deref()), false)
+            }
             Response::Waiting { approval, .. } => (self.waiting_text(approval), true),
             _ => return Ok(None),
         };
@@ -8071,13 +8079,10 @@ mod tests {
         assert_eq!(first.track, None, "a pairing prompt moves no cursor");
         let code = code_in(&first.text);
         assert_eq!(model.calls(), 0, "a stranger runs nothing");
-        // The stranger asks again and gets the same code.
-        let again = daemon
-            .discord(&dm("1002", "111", "hello?"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(code_in(&again.text), code);
+        // The stranger asks again at once and hears nothing new. The code
+        // above still pairs them.
+        let again = daemon.discord(&dm("1002", "111", "hello?")).await.unwrap();
+        assert_eq!(again, None);
 
         let paired = daemon
             .handle_request(
@@ -14404,6 +14409,8 @@ mod tests {
     #[cfg(feature = "skills")]
     mod skill_evals;
     mod stack;
+    #[cfg(feature = "slack")]
+    mod stranger_replies;
     #[cfg(feature = "subthreads")]
     mod subthreads;
     #[cfg(all(

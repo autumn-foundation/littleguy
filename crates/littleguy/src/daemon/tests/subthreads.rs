@@ -368,6 +368,30 @@ async fn a_request_before_the_loop_waits_for_the_threads() {
     served.await.unwrap().unwrap();
 }
 
+/// A request passes as soon as the reads show the host. So the host has all
+/// that a thread opens from before anyone can see it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_that_a_request_can_see_opens_a_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &config(), &Arc::default());
+    daemon.publish();
+    let reads = daemon.reads();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let early = std::thread::spawn(move || {
+        ready_tx.send(()).unwrap();
+        loop {
+            if let Some(threads) = reads.threads() {
+                return threads.seed().map(drop);
+            }
+            std::hint::spin_loop();
+        }
+    });
+    ready_rx.recv().unwrap();
+    let threads = daemon.start_threads();
+    early.join().unwrap().unwrap();
+    threads.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_shares_the_memory_and_copies_the_files() {
     let dir = tempfile::tempdir().unwrap();

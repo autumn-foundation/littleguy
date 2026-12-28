@@ -647,16 +647,21 @@ async fn a_stranger_who_writes_while_a_request_waits_is_never_held() {
             0,
             "a stranger's message never waits in memory (pairing {pairing})"
         );
-        for answer in answers {
-            if pairing {
-                let answer = answer.expect("a stranger gets a pairing answer at once");
-                assert_eq!(answer.channel_id, "dm99");
-                assert!(answer.text.contains("lg pair"), "{}", answer.text);
-                assert_eq!(answer.track, None, "a pairing answer moves no cursor");
-            } else {
-                assert_eq!(answer, None, "a stranger with no pairing is dropped");
-            }
+        // One loop sends each reply, so the stranger hears the code once.
+        let mut answers = answers.into_iter();
+        let first = answers.next().unwrap();
+        if pairing {
+            let answer = first.expect("a stranger gets a pairing answer at once");
+            assert_eq!(answer.channel_id, "dm99");
+            assert!(answer.text.contains("lg pair"), "{}", answer.text);
+            assert_eq!(answer.track, None, "a pairing answer moves no cursor");
+        } else {
+            assert_eq!(first, None, "a stranger with no pairing is dropped");
         }
+        assert!(
+            answers.all(|answer| answer.is_none()),
+            "one code, one reply"
+        );
 
         // The owner's own message still waits for the decision.
         assert_eq!(dm_job(&mut daemon, "4201", "42", "hello").await, None);

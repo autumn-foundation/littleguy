@@ -310,6 +310,21 @@ mod tests {
         std::fs::read_to_string(root.join(name)).unwrap()
     }
 
+    /// GitHub keeps 10 GB of caches for the repository, and drops the
+    /// oldest. A cache that a pull request saves serves only that pull
+    /// request, and it pushes out the caches of `main` that serve them all.
+    #[test]
+    fn only_main_saves_the_caches_of_ci() {
+        let steps = cache_steps(&workflow("ci.yml"));
+        assert!(steps.len() >= 7, "{steps:?}");
+        for step in steps {
+            assert!(
+                step.contains("save-if: ${{ github.ref == 'refs/heads/main' }}\n"),
+                "{step}"
+            );
+        }
+    }
+
     /// The key of a cache has the id of its job, and not the name of its
     /// workflow. `brain` and `windows` are jobs of the release too, and a
     /// release build is of no use to a test.

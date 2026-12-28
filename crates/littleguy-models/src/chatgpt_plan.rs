@@ -6,7 +6,7 @@ use autumn_harvest_agent::{
 };
 use serde_json::{Value, json};
 
-use crate::http::{MAX_BODY_BYTES, SseFrames, credential_client, error_kind};
+use crate::http::{MAX_BODY_BYTES, SseFrames, Text, credential_client, error_kind};
 use crate::openai::cache_key;
 
 mod session;
@@ -180,14 +180,53 @@ fn body(request: &ChatRequest, model: &str, key: Option<&str>) -> Value {
     result
 }
 
+/// The type of an event that carries a piece of the text.
+const TEXT_DELTA: &str = "response.output_text.delta";
+
+/// The types of the events that end an answer, whole or not.
+const ENDS: [&str; 5] = [
+    "response.completed",
+    "response.incomplete",
+    "response.failed",
+    "error",
+    "response.refusal.done",
+];
+
+/// The fields of an event that carries a piece of the answer.
+#[derive(serde::Deserialize)]
+struct Piece<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Text<'a>>,
+    #[serde(borrow)]
+    delta: Option<Text<'a>>,
+}
+
 fn event(data: &str, on_delta: &dyn Fn(&str)) -> Result<Option<ChatResponse>, AgentError> {
     if data == "[DONE]" {
         return Ok(None);
     }
+    // Nearly each event of an answer is a piece of text or one that changes
+    // nothing here. Only an event that ends the answer, or one of another
+    // shape, goes through a value.
+    if let Ok(Piece {
+        kind: Some(kind),
+        delta,
+    }) = serde_json::from_str::<Piece<'_>>(data)
+    {
+        if *kind == *TEXT_DELTA {
+            if let Some(delta) = delta {
+                on_delta(&delta);
+            }
+            return Ok(None);
+        }
+        if !ENDS.contains(&&*kind) {
+            return Ok(None);
+        }
+    }
     let value: Value =
         serde_json::from_str(data).map_err(|_| decode("invalid ChatGPT plan stream event"))?;
     match value["type"].as_str() {
-        Some("response.output_text.delta") => {
+        Some(TEXT_DELTA) => {
             if let Some(delta) = value["delta"].as_str() {
                 on_delta(delta);
             }
@@ -352,6 +391,30 @@ mod tests {
                 assert!(!answer.unwrap_err().to_string().contains("test secret"));
             }
             server.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn an_event_of_another_type_or_shape_changes_nothing() {
+        let seen = std::sync::Mutex::new(Vec::new());
+        let on_delta = |piece: &str| seen.lock().unwrap().push(piece.to_owned());
+        for data in [
+            json!({"type": TEXT_DELTA, "delta": "a\n", "logprobs": []}),
+            json!({"type": TEXT_DELTA, "delta": {"a": 1}}),
+            json!({"type": TEXT_DELTA}),
+            json!({"type": "response.function_call_arguments.delta", "delta": "{"}),
+            json!({"type": "response.output_item.added", "item": {"type": "message"}}),
+            json!({"type": 7}),
+        ] {
+            assert_eq!(event(&data.to_string(), &on_delta).unwrap(), None, "{data}");
+        }
+        assert_eq!(event("[DONE]", &on_delta).unwrap(), None);
+        assert_eq!(seen.into_inner().unwrap(), ["a\n"]);
+        let junk = event("{not json", &|_| {}).unwrap_err();
+        assert_eq!(junk.kind(), ErrorKind::Decode);
+        for kind in ENDS {
+            let end = json!({"type": kind, "delta": "x"});
+            assert!(event(&end.to_string(), &|_| {}).is_err(), "{kind}");
         }
     }
 

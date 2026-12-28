@@ -30,13 +30,13 @@ rustix = { workspace = true, optional = true }
 
 [features]
 # Subscription-backed Responses API and local Sign in with ChatGPT.
-chatgpt-plan = ["openai", "dep:base64", "dep:form_urlencoded", "dep:getrandom", "dep:jsonwebtoken", "dep:rustix", "dep:serde", "dep:tempfile", "dep:tokio", "dep:uuid"]
+chatgpt-plan = ["openai", "dep:base64", "dep:form_urlencoded", "dep:getrandom", "dep:jsonwebtoken", "dep:rustix", "dep:tempfile", "dep:tokio", "dep:uuid"]
 default = ["claude", "openai", "batch", "jev"]
 # Claude over the Messages API, with its turn store.
-claude = ["littleguy-core/pq-tls", "dep:reqwest", "dep:sha2", "dep:tracing"]
+claude = ["littleguy-core/pq-tls", "dep:reqwest", "dep:serde", "dep:sha2", "dep:tracing"]
 # OpenAI, OpenRouter and any Chat Completions server, and the embeddings
 # API of the same servers.
-openai = ["littleguy-core/pq-tls", "dep:reqwest", "dep:sha2", "dep:tracing"]
+openai = ["littleguy-core/pq-tls", "dep:reqwest", "dep:serde", "dep:sha2", "dep:tracing"]
 # Unattended calls over the batch API of OpenRouter, at about half the
 # price (ADR `unhurried-turns-go-by-batch`).
 batch = ["openai", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:tracing"]

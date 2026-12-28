@@ -12,9 +12,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "research")]
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use autumn_harvest::payload_codec::PayloadCodecs;
+#[cfg(feature = "research")]
+use autumn_harvest_agent::ErrorKind;
 use autumn_harvest_agent::{
     AgentError, BoxFuture, DirWorkspaceBlobs, Workspace, WorkspaceBlobs, WorkspaceMount,
     WorkspaceRef, WorkspaceStore,
@@ -37,6 +41,15 @@ pub fn store(root: PathBuf, codecs: PayloadCodecs) -> WorkspaceStore {
     open(root, codecs, true)
 }
 
+/// The store of the harness under `root`, with each snapshot that it loads
+/// or saves noted in `newest`.
+#[cfg(feature = "research")]
+#[must_use]
+pub fn followed(root: PathBuf, codecs: PayloadCodecs, newest: Arc<Newest>) -> WorkspaceStore {
+    let inner = blobs(root, &codecs, true);
+    WorkspaceStore::new(Arc::new(Followed { inner, newest }), codecs)
+}
+
 /// The store of the pages of the owner under `root`. It reads a plain
 /// snapshot too, but it writes nothing.
 ///
@@ -48,17 +61,21 @@ pub fn reader(root: PathBuf, codecs: PayloadCodecs) -> WorkspaceStore {
 }
 
 fn open(root: PathBuf, codecs: PayloadCodecs, write_back: bool) -> WorkspaceStore {
+    WorkspaceStore::new(blobs(root, &codecs, write_back), codecs)
+}
+
+/// The snapshots under `root`, each one as `codecs` can read it.
+fn blobs(root: PathBuf, codecs: &PayloadCodecs, write_back: bool) -> Arc<dyn WorkspaceBlobs> {
     let folder = Arc::new(DirWorkspaceBlobs::new(root));
     // Without a key, a snapshot is plain and stays plain.
     if codecs.active_codec_id().is_none() {
-        return WorkspaceStore::new(folder, codecs);
+        return folder;
     }
-    let blobs = Upgrade {
+    Arc::new(Upgrade {
         inner: folder,
         codecs: codecs.clone(),
         write_back,
-    };
-    WorkspaceStore::new(Arc::new(blobs), codecs)
+    })
 }
 
 /// The generation and the digest in `key`, the key of a snapshot
@@ -72,6 +89,17 @@ fn snapshot_key(key: &str) -> Option<(u64, &str)> {
         return None;
     }
     Some((u64::from_str_radix(generation, 16).ok()?, digest))
+}
+
+/// The head at `generation` with `digest`. A load reads only the key and
+/// checks the digest, so the sizes stay 0.
+fn at(generation: u64, digest: &str) -> WorkspaceRef {
+    WorkspaceRef {
+        digest: digest.to_owned(),
+        bytes: 0,
+        files: 0,
+        generation,
+    }
 }
 
 /// The generation of `name`, a file that a backup of the workspace keeps: a
@@ -166,17 +194,17 @@ pub async fn page(
     scope: &str,
     head: Option<WorkspaceRef>,
 ) -> anyhow::Result<Workspace> {
-    let at = |head: Option<WorkspaceRef>| WorkspaceMount {
+    let mount = |head: Option<WorkspaceRef>| WorkspaceMount {
         scope: scope.to_owned(),
         head,
         generation: 0,
     };
     let Some(head) = head else {
-        return Ok(store.load(&at(None)).await?);
+        return Ok(store.load(&mount(None)).await?);
     };
     let mut wanted = head.clone();
     for _ in 0..LOOKS {
-        let failed = match store.load(&at(Some(wanted.clone()))).await {
+        let failed = match store.load(&mount(Some(wanted.clone()))).await {
             Ok(workspace) => return Ok(workspace),
             Err(failed) => failed,
         };
@@ -193,18 +221,129 @@ pub async fn page(
         match newer[..] {
             [] => break,
             [(generation, digest)] => {
-                // The load reads only the key and checks the digest.
-                wanted = WorkspaceRef {
-                    digest: digest.to_owned(),
-                    bytes: 0,
-                    files: 0,
-                    generation,
-                };
+                wanted = at(generation, digest);
             }
             _ => tokio::time::sleep(LOOK_PAUSE).await,
         }
     }
     anyhow::bail!(GONE)
+}
+
+/// The snapshot that the running op of the assistant works on.
+///
+/// The state of the assistant names a snapshot only after the op ends, so
+/// a source run of the op cannot ask it. The engine loads the head before
+/// each file call and saves the new head after a change. So the last
+/// snapshot that it loaded or saved is the head now.
+#[cfg(feature = "research")]
+#[derive(Debug, Default)]
+pub struct Newest(std::sync::Mutex<Option<(String, String)>>);
+
+/// What a source run reads when a restart cut an op that saved its files
+/// more than once. No record says which snapshot is the newest.
+#[cfg(feature = "research")]
+const UNSURE: &str = "the workspace files cannot be read in this run, because lg restarted in the \
+     middle of the work. The assistant can read one file itself and then sweep again";
+
+#[cfg(feature = "research")]
+impl Newest {
+    /// Notes `key` of `scope`, when it names a snapshot.
+    fn note(&self, scope: &str, key: &str) {
+        if snapshot_key(key).is_some() {
+            let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            *last = Some((scope.to_owned(), key.to_owned()));
+        }
+    }
+
+    /// The noted key of `scope`.
+    fn noted(&self, scope: &str) -> Option<String> {
+        let last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        last.as_ref()
+            .filter(|(of, _)| of == scope)
+            .map(|(_, key)| key.clone())
+    }
+
+    /// The workspace of `scope` in `store` as it is now. With no note, such
+    /// as after a start, it is the one snapshot of the newest generation,
+    /// because the end of an op deletes the others. With no snapshot, the
+    /// workspace is empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot read, or when two snapshots
+    /// can be the newest.
+    pub async fn load(&self, store: &WorkspaceStore, scope: &str) -> Result<Workspace, AgentError> {
+        let keys = store.blobs().list(scope).await?;
+        let noted = self.noted(scope).filter(|key| keys.contains(key));
+        let keys = noted.map_or(keys, |key| vec![key]);
+        let found: Vec<(u64, &str)> = keys.iter().filter_map(|key| snapshot_key(key)).collect();
+        let newest = found.iter().map(|(generation, _)| *generation).max();
+        let mut heads = found
+            .into_iter()
+            .filter(|(generation, _)| Some(*generation) == newest);
+        let head = heads
+            .next()
+            .map(|(generation, digest)| at(generation, digest));
+        if heads.next().is_some() {
+            return Err(AgentError::new(ErrorKind::Tool, UNSURE));
+        }
+        let mount = WorkspaceMount {
+            scope: scope.to_owned(),
+            head,
+            generation: 0,
+        };
+        store.load(&mount).await
+    }
+}
+
+/// A blob store that notes each snapshot that it loads or saves.
+#[cfg(feature = "research")]
+#[derive(Debug)]
+struct Followed {
+    inner: Arc<dyn WorkspaceBlobs>,
+    newest: Arc<Newest>,
+}
+
+#[cfg(feature = "research")]
+impl WorkspaceBlobs for Followed {
+    fn put<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), AgentError>> {
+        Box::pin(async move {
+            self.inner.put(scope, digest, bytes).await?;
+            self.newest.note(scope, digest);
+            Ok(())
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>, AgentError>> {
+        Box::pin(async move {
+            let found = self.inner.get(scope, digest).await?;
+            if found.is_some() {
+                self.newest.note(scope, digest);
+            }
+            Ok(found)
+        })
+    }
+
+    fn list<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<Vec<String>, AgentError>> {
+        self.inner.list(scope)
+    }
+
+    fn delete<'a>(
+        &'a self,
+        scope: &'a str,
+        digest: &'a str,
+    ) -> BoxFuture<'a, Result<bool, AgentError>> {
+        self.inner.delete(scope, digest)
+    }
 }
 
 /// A blob store that reads a plain snapshot as an envelope of `codecs`.

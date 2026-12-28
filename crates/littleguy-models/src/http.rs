@@ -1,5 +1,7 @@
 //! The HTTP pieces that every remote model shares.
 
+#[cfg(any(feature = "claude", feature = "openai"))]
+use std::borrow::Cow;
 use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, ErrorKind};
@@ -202,13 +204,17 @@ pub const fn error_kind(status: u16) -> ErrorKind {
 /// network chunk can end inside a line, inside a `\r\n` pair or inside a
 /// multi-byte character. So the parser keeps bytes, and it decodes a line
 /// only when the line is whole. The rest waits for the next chunk.
+///
+/// A model sends an event for each token or few, so the parser copies the
+/// data of an event once.
 #[cfg(any(feature = "claude", feature = "openai"))]
 #[derive(Debug, Default)]
 pub struct SseFrames {
     /// The bytes of a line that is not whole yet.
     pending: Vec<u8>,
-    /// The `data` lines of the event that is not whole yet.
-    data: Vec<String>,
+    /// The `data` lines of the event that is not whole yet, joined with
+    /// `\n`. `None` before the first one.
+    data: Option<String>,
     /// The last chunk ended with `\r`. A `\n` at the start of the next
     /// chunk is the rest of that line end.
     after_cr: bool,
@@ -239,8 +245,7 @@ impl SseFrames {
                     None => self.after_cr = true,
                 }
             }
-            let line = String::from_utf8_lossy(&self.pending[start..end]).into_owned();
-            self.line(&line, &mut out);
+            take_line(&mut self.data, &self.pending[start..end], &mut out);
             start = next;
         }
         self.pending.drain(..start);
@@ -253,23 +258,67 @@ impl SseFrames {
         self.after_cr = false;
         let mut out = Vec::new();
         if !rest.is_empty() {
-            self.line(&String::from_utf8_lossy(&rest), &mut out);
+            take_line(&mut self.data, &rest, &mut out);
         }
-        self.line("", &mut out);
+        take_line(&mut self.data, b"", &mut out);
         out
     }
+}
 
-    /// Apply one whole line. A blank line ends the event.
-    fn line(&mut self, line: &str, out: &mut Vec<String>) {
-        if line.is_empty() {
-            if !self.data.is_empty() {
-                out.push(self.data.join("\n"));
-                self.data.clear();
+/// Applies one whole line to the `data` of its event. A blank line ends the
+/// event and moves its data to `out`.
+#[cfg(any(feature = "claude", feature = "openai"))]
+fn take_line(data: &mut Option<String>, line: &[u8], out: &mut Vec<String>) {
+    if line.is_empty() {
+        out.extend(data.take());
+    } else if let Some(more) = line.strip_prefix(b"data:") {
+        let more = more.strip_prefix(b" ").unwrap_or(more);
+        // The check of a whole line is far cheaper than the lossy decode,
+        // which only a line that is not UTF-8 needs.
+        let more =
+            std::str::from_utf8(more).map_or_else(|_| String::from_utf8_lossy(more), Cow::Borrowed);
+        match data {
+            Some(data) => {
+                data.push('\n');
+                data.push_str(&more);
             }
-        } else if let Some(data) = line.strip_prefix("data:") {
-            self.data
-                .push(data.strip_prefix(' ').unwrap_or(data).to_owned());
+            None => *data = Some(more.into_owned()),
         }
+    }
+}
+
+/// A JSON string of a stream event. It borrows from the event when no
+/// character of it is escaped.
+///
+/// The adapters read the events that carry the pieces of an answer into
+/// types of these, and not into a [`serde_json::Value`]: a value allocates
+/// a map, a key and a string for each field, also for the fields that no
+/// adapter reads.
+#[cfg(any(feature = "claude", feature = "openai"))]
+#[derive(Debug, serde::Deserialize)]
+pub struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+#[cfg(any(feature = "claude", feature = "openai"))]
+impl<'a> Text<'a> {
+    /// The string of `value`, or `None` when it is no string.
+    pub fn of(value: &'a serde_json::Value) -> Option<Self> {
+        value.as_str().map(|text| Self(Cow::Borrowed(text)))
+    }
+}
+
+#[cfg(feature = "openai")]
+impl From<String> for Text<'_> {
+    fn from(text: String) -> Self {
+        Self(Cow::Owned(text))
+    }
+}
+
+#[cfg(any(feature = "claude", feature = "openai"))]
+impl std::ops::Deref for Text<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
     }
 }
 
@@ -287,6 +336,14 @@ mod tests {
         assert_eq!(frames.push(b"\r\ndata: 2\r\n\r\n"), ["1\n2"]);
         assert_eq!(frames.push(b"data: 3"), Vec::<String>::new());
         assert_eq!(frames.end(), ["3"]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_keeps_the_rest_and_an_empty_line_counts() {
+        let mut frames = SseFrames::default();
+        assert_eq!(frames.push(b"data: a\xffb\n\n"), ["a\u{fffd}b"]);
+        assert_eq!(frames.push(b"data:\ndata: x\n\n"), ["\nx"]);
+        assert_eq!(frames.push(b"data\n\ndata:\n\n\n"), [""]);
     }
 
     #[test]

@@ -347,6 +347,9 @@ pub struct Guard {
     /// The jobs that a long run on a project Sprite goes to.
     #[cfg(all(feature = "project-sprite", feature = "jobs"))]
     pub background: Option<crate::projects::sprite_jobs::Background>,
+    /// The live taps, which see each `run_code` call as they see the calls
+    /// of the other tools.
+    pub live: Arc<crate::daemon::live::Live>,
 }
 
 /// The integration tools that are on. Each one has calls that always wait
@@ -412,6 +415,16 @@ impl Guard {
         local
     }
 
+    /// `tool` with each call in the traces and in the live taps. The guard
+    /// adds `run_code` after the other tools got their wrappers. So without
+    /// this one, no chat shows the call, no tick log names it and no stop of
+    /// the editor ends it (issues #760 and #761).
+    fn seen(&self, tool: Arc<dyn Tool>) -> Arc<dyn Tool> {
+        #[cfg(feature = "self-debug")]
+        let tool = crate::trace::Traced::wrap(tool, self.live.traces());
+        crate::watched::Watched::wrap(tool, &self.live)
+    }
+
     /// Gives the harness the `run_code` tool and the flow rules, and the
     /// profile the wait. Returns the gate, for the harness policy.
     #[must_use]
@@ -420,7 +433,7 @@ impl Guard {
         mut harness: AgentHarness,
         profile: AgentProfile,
     ) -> (AgentHarness, AgentProfile, Arc<dyn ToolPolicy>) {
-        let code_tool = self.code_tool();
+        let code_tool = self.code_tool().map(|tool| self.seen(tool));
         let code = match (self.sandbox.is_some(), self.untrusted) {
             (false, _) => Code::Off,
             (true, _) if self.code_unasked => Code::Never,

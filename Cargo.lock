@@ -4709,6 +4709,7 @@ dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
  "getrandom 0.4.3",
+ "gungraun",
  "jsonwebtoken 11.1.0",
  "littleguy-core",
  "proptest",
@@ -4729,11 +4730,13 @@ dependencies = [
 name = "littleguy-stores"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "autumn-harvest-agent",
  "autumn-harvest-sqlite",
  "autumn-plugin-aletheiadb",
  "chrono",
+ "clap",
  "littleguy-core",
  "proptest",
  "rusqlite",

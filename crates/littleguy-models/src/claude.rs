@@ -68,9 +68,11 @@ use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
     StopReason, TokenUsage,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::empty_turn::{NO_ANSWER, is_blank};
+use crate::http::Text;
 pub use crate::prefix::{CacheTtl, MEMORY_HEAD, prefix_blocks, split_snapshot, system_blocks};
 use crate::price::{self, CacheWrites, UsageKey, usage_key};
 use crate::recent::Recent;
@@ -528,6 +530,57 @@ fn capped(stop: &str) -> bool {
     matches!(stop, "max_tokens" | "model_context_window_exceeded")
 }
 
+/// The type of an event that carries a piece of a block.
+const BLOCK_DELTA: &str = "content_block_delta";
+
+/// An event that carries a piece of a content block: the fields that the
+/// assembler reads.
+///
+/// An event with another shape does not parse as one. [`BlockDelta::of`]
+/// then reads it from its value.
+#[derive(Debug, Deserialize)]
+struct BlockDelta<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Text<'a>>,
+    index: Option<u64>,
+    #[serde(borrow)]
+    delta: Delta<'a>,
+}
+
+/// The piece of a [`BlockDelta`].
+#[derive(Debug, Deserialize)]
+struct Delta<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Option<Text<'a>>,
+    #[serde(borrow)]
+    text: Option<Text<'a>>,
+    #[serde(borrow)]
+    thinking: Option<Text<'a>>,
+    #[serde(borrow)]
+    signature: Option<Text<'a>>,
+    #[serde(borrow)]
+    partial_json: Option<Text<'a>>,
+}
+
+impl<'a> BlockDelta<'a> {
+    /// The delta of any JSON value. A field of another type than the API
+    /// names counts as absent.
+    fn of(value: &'a Value) -> Self {
+        let delta = &value["delta"];
+        Self {
+            kind: Text::of(&value["type"]),
+            index: value["index"].as_u64(),
+            delta: Delta {
+                kind: Text::of(&delta["type"]),
+                text: Text::of(&delta["text"]),
+                thinking: Text::of(&delta["thinking"]),
+                signature: Text::of(&delta["signature"]),
+                partial_json: Text::of(&delta["partial_json"]),
+            },
+        }
+    }
+}
+
 /// Builds the message of a streamed response from its events.
 ///
 /// The result has the shape of a plain response body, so
@@ -557,20 +610,26 @@ impl StreamAssembler {
     /// An `error` event is the error of its type. Data that is not JSON, or
     /// a delta for no block, is a `Decode` error.
     pub fn event(&mut self, data: &str, on_delta: &dyn Fn(&str)) -> Result<(), AgentError> {
+        // Nearly each event of an answer is a delta. Any other event, or a
+        // delta of another shape, goes through a value.
+        if let Ok(delta) = serde_json::from_str::<BlockDelta<'_>>(data)
+            && delta.kind.as_deref() == Some(BLOCK_DELTA)
+        {
+            return self.delta(&delta, on_delta);
+        }
         let event: Value = serde_json::from_str(data).map_err(|e| {
             AgentError::new(ErrorKind::Decode, format!("an event is not JSON: {e}"))
         })?;
-        let is_text =
-            event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta";
-        self.apply(&event, on_delta)?;
-        if !is_text {
-            on_delta("");
+        if event["type"] == BLOCK_DELTA {
+            return self.delta(&BlockDelta::of(&event), on_delta);
         }
+        self.apply(&event)?;
+        on_delta("");
         Ok(())
     }
 
-    /// Apply one parsed event.
-    fn apply(&mut self, event: &Value, on_delta: &dyn Fn(&str)) -> Result<(), AgentError> {
+    /// Apply one parsed event that is no delta of a block.
+    fn apply(&mut self, event: &Value) -> Result<(), AgentError> {
         match event["type"].as_str() {
             Some("message_start") => self.message = Some(event["message"].clone()),
             Some("content_block_start") => {
@@ -580,7 +639,6 @@ impl StreamAssembler {
                 }
                 self.blocks[index] = event["content_block"].clone();
             }
-            Some("content_block_delta") => self.delta(event, on_delta)?,
             Some("content_block_stop") => self.close_block(block_index(event)?),
             Some("message_delta") => {
                 let message = self.message.get_or_insert_with(|| json!({}));
@@ -616,46 +674,50 @@ impl StreamAssembler {
         Ok(())
     }
 
-    fn delta(&mut self, event: &Value, on_delta: &dyn Fn(&str)) -> Result<(), AgentError> {
-        let index = block_index(event)?;
+    /// Add the piece of `event` to its block.
+    fn delta(&mut self, event: &BlockDelta<'_>, on_delta: &dyn Fn(&str)) -> Result<(), AgentError> {
+        let index = checked_index(event.index)?;
         let block = self
             .blocks
             .get_mut(index)
             .filter(|block| !block.is_null())
             .ok_or_else(|| AgentError::new(ErrorKind::Decode, "a delta for no block"))?;
-        let delta = &event["delta"];
-        let append = |block: &mut Value, key: &str, piece: &str| {
-            let text = format!("{}{piece}", block[key].as_str().unwrap_or_default());
-            block[key] = json!(text);
+        let delta = &event.delta;
+        // The text grows in place. A copy for each piece would make the
+        // cost of an answer grow with the square of its length.
+        let append = |block: &mut Value, key: &str, piece: &str| match &mut block[key] {
+            Value::String(text) => text.push_str(piece),
+            other => *other = json!(piece),
         };
-        match delta["type"].as_str() {
+        let mut shown = "";
+        match delta.kind.as_deref() {
             Some("text_delta") => {
-                let piece = delta["text"].as_str().unwrap_or_default();
-                append(block, "text", piece);
-                on_delta(piece);
+                shown = delta.text.as_deref().unwrap_or_default();
+                append(block, "text", shown);
             }
             Some("thinking_delta") => {
                 append(
                     block,
                     "thinking",
-                    delta["thinking"].as_str().unwrap_or_default(),
+                    delta.thinking.as_deref().unwrap_or_default(),
                 );
             }
             Some("signature_delta") => {
                 append(
                     block,
                     "signature",
-                    delta["signature"].as_str().unwrap_or_default(),
+                    delta.signature.as_deref().unwrap_or_default(),
                 );
             }
             Some("input_json_delta") => {
                 self.inputs
                     .entry(index)
                     .or_default()
-                    .push_str(delta["partial_json"].as_str().unwrap_or_default());
+                    .push_str(delta.partial_json.as_deref().unwrap_or_default());
             }
             _ => {}
         }
+        on_delta(shown);
         Ok(())
     }
 
@@ -724,8 +786,12 @@ impl StreamAssembler {
 
 /// The `index` of a content-block event.
 fn block_index(event: &Value) -> Result<usize, AgentError> {
-    event["index"]
-        .as_u64()
+    checked_index(event["index"].as_u64())
+}
+
+/// `index` as the place of a content block.
+fn checked_index(index: Option<u64>) -> Result<usize, AgentError> {
+    index
         .and_then(|index| usize::try_from(index).ok())
         .filter(|index| *index < 4096)
         .ok_or_else(|| AgentError::new(ErrorKind::Decode, "a content-block event has no index"))
@@ -1372,6 +1438,7 @@ pub fn parse_response(body: &Value) -> Result<ChatResponse, AgentError> {
 mod tests {
 
     use autumn_harvest_agent::{ChatMessage, ChatRole, ContentPart, StopReason, ToolDefinition};
+    use proptest::prelude::*;
     use serde_json::json;
 
     use super::*;
@@ -1946,6 +2013,57 @@ mod tests {
             stream.event(&data, &on_delta)?;
         }
         Ok((stream.finish()?, seen.into_inner().unwrap()))
+    }
+
+    /// A field of an event: a string, with or without an escape, or a value
+    /// of another type.
+    fn field() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            4 => "[a-z\"\n\u{e9}]{0,6}".prop_map(Value::from),
+            1 => Just(Value::Null),
+            1 => Just(json!(7)),
+            1 => Just(json!({"a": [1]})),
+        ]
+    }
+
+    proptest! {
+        /// An event that parses as a `BlockDelta` does what its value does.
+        #[test]
+        fn a_typed_delta_does_what_its_value_does(
+            kind in prop_oneof![
+                4 => prop::sample::select(vec![
+                    "text_delta", "thinking_delta", "signature_delta", "input_json_delta", "later",
+                ]).prop_map(Value::from),
+                1 => field(),
+            ],
+            index in prop_oneof![
+                3 => Just(json!(0)), 1 => Just(json!(1)), 1 => Just(json!(9000)), 1 => field(),
+            ],
+            fields in prop::collection::hash_map(
+                prop::sample::select(vec!["text", "thinking", "signature", "partial_json"]),
+                field(), 0..5),
+        ) {
+            let mut delta = json!({"type": kind});
+            for (key, value) in fields {
+                delta[key] = value;
+            }
+            let event = json!({"type": BLOCK_DELTA, "index": index, "delta": delta});
+            let read = |typed: bool| {
+                let mut stream = StreamAssembler {
+                    blocks: vec![json!({"type": "text", "text": "so far"})],
+                    ..StreamAssembler::default()
+                };
+                let seen = Mutex::new(Vec::new());
+                let on_delta = |piece: &str| seen.lock().unwrap().push(piece.to_owned());
+                let done = if typed {
+                    stream.event(&event.to_string(), &on_delta)
+                } else {
+                    stream.delta(&BlockDelta::of(&event), &on_delta)
+                };
+                (format!("{done:?} {stream:?}"), seen.into_inner().unwrap())
+            };
+            prop_assert_eq!(read(true), read(false));
+        }
     }
 
     fn start() -> Value {

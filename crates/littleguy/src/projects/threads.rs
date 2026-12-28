@@ -223,11 +223,23 @@ impl Projects {
         holds.take(&project.name, *seat).map_err(|holder| {
             refuse(format!(
                 "{} works on the project Sprite of {} now, so nothing ran. It lets go when its \
-                 turn ends. Do other work, or tell the owner",
+                 turn and its jobs there end. Do other work, or tell the owner",
                 who(holder),
                 project.name
             ))
         })
+    }
+
+    /// Keeps the work tree of the project Sprite of `project` for a job of
+    /// this conversation, until the answer drops.
+    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    pub(super) fn hold_for_job(
+        &self,
+        project: &Project,
+    ) -> Option<crate::subthreads::holds::JobHold> {
+        self.conversation
+            .as_ref()
+            .map(|Conversation { seat, holds }| holds.job(&project.name, *seat))
     }
 
     /// Waits for the refs of `project`, which the conversations share. Two

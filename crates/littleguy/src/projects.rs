@@ -27,6 +27,8 @@ pub mod no_change;
 pub mod secret_scan;
 #[cfg(feature = "project-sprite")]
 pub mod sprite;
+#[cfg(all(feature = "project-sprite", feature = "jobs"))]
+pub mod sprite_jobs;
 #[cfg(feature = "subthreads")]
 pub mod threads;
 #[cfg(feature = "project-sprite")]

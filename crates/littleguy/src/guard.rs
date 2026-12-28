@@ -1333,6 +1333,11 @@ mod tests {
             .with_sprites(BTreeSet::from([String::from("app")]));
         let boxed = call(json!({"project": "app", "runtime": "sh", "code": "cargo test"}));
         assert_eq!(gate.decide_call(&boxed, None), ToolDecision::Allow);
+        let job = ToolCall {
+            name: String::from(crate::sandbox::JOB_TOOL),
+            ..boxed.clone()
+        };
+        assert_eq!(gate.decide_call(&job, None), ToolDecision::Allow);
         // Code here, or in a project with no project Sprite, still asks.
         let asks = ToolDecision::RequireApproval {
             reason: String::from(ASK_REASON),

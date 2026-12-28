@@ -917,6 +917,14 @@ pub(super) fn skill_url(name: &str) -> String {
     url
 }
 
+/// The id of the list link that opens `url`. The link swaps its own list,
+/// and htmx then gives the focus to the new element with the id of the old
+/// one. Without it, the keyboard starts again at the top of the page. A
+/// note name can hold spaces, which an id cannot, so the id is a hash.
+fn link_id(url: &str) -> String {
+    format!("open-{:016x}", crate::fnv::fnv1a(url))
+}
+
 /// The tabs of the workspace page, with `current` marked and with what
 /// waits for the owner on each one. The page asks for the counts alone, so
 /// a view reads no listing but its own. With `oob`, an htmx answer swaps
@@ -1373,7 +1381,7 @@ fn notes_view(notes: &Answer, name: Option<&str>) -> Markup {
                                 @let current = open.is_some_and(|o| o.name == note.name);
                                 @let url = note_url(&note.name);
                                 li {
-                                    a href=(url) aria-current=[current.then_some("page")]
+                                    a id=(link_id(&url)) href=(url) aria-current=[current.then_some("page")]
                                         hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                                         hx-swap="outerHTML" hx-push-url="true" {
                                         span.path { bdi { (marked(&note.name)) } }
@@ -1450,7 +1458,7 @@ fn idea_list(tab: Tab, ideas: &[crate::protocol::IdeaEntry], open: Option<i64>) 
             @for idea in ideas {
                 @let url = tab.url(Some(idea.id));
                 li {
-                    a href=(url) aria-current=[(open == Some(idea.id)).then_some("page")]
+                    a id=(link_id(&url)) href=(url) aria-current=[(open == Some(idea.id)).then_some("page")]
                         hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                         hx-swap="outerHTML" hx-push-url="true" {
                         span.path { "#" (idea.id) " " (idea.title) }
@@ -1481,7 +1489,7 @@ fn plans_view(tab: Tab, plans: &Answer, id: Option<i64>, notice: Option<Markup>)
                                 @let current = open.is_some_and(|o| o.id == goal.id);
                                 @let url = tab.url(Some(goal.id));
                                 li {
-                                    a href=(url) aria-current=[current.then_some("page")]
+                                    a id=(link_id(&url)) href=(url) aria-current=[current.then_some("page")]
                                         hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                                         hx-swap="outerHTML" hx-push-url="true" {
                                         span.path { "#" (goal.id) " " (goal.title) }
@@ -2386,7 +2394,7 @@ fn skills_view(
                 }
                 ul {
                     li {
-                        a.new href=(add) aria-current=[form.map(|_| "page")]
+                        a.new id=(link_id(&add)) href=(add) aria-current=[form.map(|_| "page")]
                             hx-get=(add) hx-select="#plan-view" hx-target="#plan-view"
                             hx-swap="outerHTML" hx-push-url="true" {
                             span.path { "+ Add skill" }
@@ -2395,7 +2403,7 @@ fn skills_view(
                     @for (index, (url, item)) in items.iter().enumerate() {
                         @let current = (open == Some(index)).then_some("page");
                         li {
-                            a href=(url) aria-current=[current]
+                            a id=(link_id(url)) href=(url) aria-current=[current]
                                 hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                                 hx-swap="outerHTML" hx-push-url="true" {
                                 (skill_label(item))
@@ -2724,7 +2732,7 @@ fn patches_view(patches: &Answer, id: Option<i64>, notice: Option<Markup>) -> Ma
                         @let url = Tab::Patches.url(Some(patch.id));
                         @let current = (open == Some(index)).then_some("page");
                         li {
-                            a href=(url) aria-current=[current]
+                            a id=(link_id(&url)) href=(url) aria-current=[current]
                                 hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                                 hx-swap="outerHTML" hx-push-url="true" {
                                 span.path { (patch.title) }

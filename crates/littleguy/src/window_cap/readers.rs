@@ -21,6 +21,9 @@ enum Step {
     Round,
     /// An answer with no tool call. It ends the op.
     Answer,
+    /// An answer that the answer check rejected, and the note of the
+    /// engine that asks again. The op goes on.
+    Rejected,
 }
 
 /// The transcript of `steps`, and the index where its current op starts.
@@ -34,6 +37,13 @@ fn transcript(steps: &[Step]) -> (Vec<ChatMessage>, usize) {
             Step::Answer => {
                 messages.push(ChatMessage::text(ChatRole::Assistant, format!("done {n}")));
                 start = messages.len();
+            }
+            Step::Rejected => {
+                messages.push(ChatMessage::text(ChatRole::Assistant, format!("bad {n}")));
+                messages.push(ChatMessage::text(
+                    ChatRole::User,
+                    format!("{RETRY_NOTE}\n<reason>\nno\n</reason>"),
+                ));
             }
         }
     }
@@ -87,7 +97,12 @@ fn changed(before: &[ChatMessage], after: Option<Vec<ChatMessage>>) -> Vec<usize
 }
 
 fn any_step() -> impl Strategy<Value = Step> {
-    prop_oneof![Just(Step::Ask), Just(Step::Round), Just(Step::Answer)]
+    prop_oneof![
+        Just(Step::Ask),
+        Just(Step::Round),
+        Just(Step::Answer),
+        Just(Step::Rejected),
+    ]
 }
 
 proptest! {

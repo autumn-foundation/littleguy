@@ -2892,6 +2892,23 @@ mod tests {
         assert_placed(&body);
     }
 
+    /// The engine asks again in the same op, so the snapshot and the marks
+    /// stay where the first request of the op put them.
+    #[test]
+    fn a_rejected_answer_does_not_move_the_opening() {
+        use autumn_harvest_agent::answer_check::RETRY_NOTE;
+        use autumn_harvest_agent::memory::SnapshotAccess;
+        let snapshot = memory(SnapshotAccess::Edit, "x");
+        let mut history = vec![user("one"), answer("1"), user("two")];
+        let first = plain(&remembering(&snapshot, history.clone()), DEFAULT_MODEL);
+        history.push(answer("a bad answer"));
+        history.push(user(&format!("{RETRY_NOTE}\nTry again.")));
+        let again = plain(&remembering(&snapshot, history), DEFAULT_MODEL);
+        assert_eq!(snapshot_at(&first), Some(3));
+        assert_eq!(snapshot_at(&again), Some(3));
+        assert_placed(&again);
+    }
+
     #[test]
     fn user_messages_right_after_the_opening_go_before_the_snapshot() {
         use autumn_harvest_agent::memory::SnapshotAccess;

@@ -235,13 +235,7 @@ pub fn render(crates: &[Crate], manifest: impl Fn(&str) -> Result<String>) -> Re
     let mut missing = Vec::new();
     for krate in crates {
         let notes = comments(&manifest(&krate.manifest)?);
-        let defaults: BTreeSet<&str> = krate
-            .features
-            .get("default")
-            .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .collect();
+        let defaults = defaults(krate);
         let _ = write!(out, "\n### `{}`\n\n", krate.name);
         out.push_str("| Feature | Default | What it builds | Crates it adds |\n");
         out.push_str("|---|---|---|---|\n");
@@ -258,10 +252,10 @@ pub fn render(crates: &[Crate], manifest: impl Fn(&str) -> Result<String>) -> Re
             } else {
                 pulled.join(", ")
             };
-            let default = if defaults.contains(feature.as_str()) {
-                "yes"
-            } else {
-                "no"
+            let default = match defaults.get(feature.as_str()) {
+                Some(by) if by == feature => String::from("yes"),
+                Some(by) => format!("yes, with `{by}`"),
+                None => String::from("no"),
             };
             let _ = writeln!(out, "| `{feature}` | {default} | {note} | {pulled} |");
         }

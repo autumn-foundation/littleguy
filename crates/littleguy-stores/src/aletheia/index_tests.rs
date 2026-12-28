@@ -297,6 +297,37 @@ async fn a_save_that_did_not_end_leaves_no_old_vector() {
     }
 }
 
+/// Another handle, such as the `aletheia` tool, can have the memory open,
+/// even in the middle of a save. Its files are not ours to move.
+#[tokio::test]
+async fn an_open_database_keeps_its_index_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    write(&path, TEST_HISTORY, 0..3, true).await;
+    let ids = Ids::of(&path);
+    let config = db_config(
+        path.to_string_lossy().into_owned(),
+        embedder().dimensions(),
+        TEST_HISTORY,
+    );
+    let other = open_ready(config).await.unwrap();
+    // The times say that the save did not end.
+    ids.put_back(false);
+    drop_unordered(&path).unwrap();
+    let error = index::set_aside(&path).unwrap_err();
+    assert!(says_locked(&error.to_string()), "{error}");
+    assert!(vectors(&path).join(EMBEDDING).exists());
+    drop(other);
+    let copies = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().contains(".old-index-")
+        })
+        .count();
+    assert_eq!(copies, 0);
+}
+
 #[test]
 fn the_newest_two_copies_of_old_index_files_stay() {
     let dir = tempfile::tempdir().unwrap();

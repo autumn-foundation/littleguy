@@ -77,12 +77,60 @@ const KEPT: usize = 2;
 /// files for a look at the cause, and touches no other file of the memory.
 /// The newest [`KEPT`] copies stay.
 ///
-/// Call it with the lock of the directory held.
+/// It takes the lock of the engine on the directory first. When another
+/// handle has the database open, the move fails and changes no file.
 pub(super) fn set_aside(dir: &Path) -> io::Result<()> {
-    let from = [files(dir), dir.join(HISTORY_FILE)];
-    if !from.iter().any(|path| path.exists()) {
+    if !holds_index(dir) {
         return Ok(());
     }
+    let _lock = lock(dir)?;
+    move_aside(dir)
+}
+
+/// The folder of the persisted indexes, and the file there that the engine
+/// locks for as long as a handle is open.
+const ENGINE_LOCK: [&str; 2] = ["indexes", "writer.lock"];
+
+/// Takes the lock that the engine holds while a handle has `dir` open. The
+/// drop of the file ends it, so drop it before the open.
+fn lock(dir: &Path) -> io::Result<std::fs::File> {
+    let locked = || {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("{} at {}", super::LOCKED, dir.display()),
+        )
+    };
+    let folder = dir.join(ENGINE_LOCK[0]);
+    std::fs::create_dir_all(&folder)?;
+    let file = match std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folder.join(ENGINE_LOCK[1]))
+    {
+        // On Windows the engine refuses a second open of the file for
+        // writing (a sharing violation), and takes no other lock.
+        Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => return Err(locked()),
+        opened => opened?,
+    };
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Err(locked()),
+        // The engine opens a directory with no lock support too.
+        Err(std::fs::TryLockError::Error(error)) if error.kind() != io::ErrorKind::Unsupported => {
+            Err(error)
+        }
+        _ => Ok(file),
+    }
+}
+
+/// True when `dir` has a file that [`set_aside`] moves.
+fn holds_index(dir: &Path) -> bool {
+    files(dir).exists() || dir.join(HISTORY_FILE).exists()
+}
+
+/// The move of [`set_aside`], with the lock held.
+fn move_aside(dir: &Path) -> io::Result<()> {
+    let from = [files(dir), dir.join(HISTORY_FILE)];
     let mut prefix = dir.file_name().unwrap_or_default().to_os_string();
     prefix.push(OLD_INDEX);
     // Two copies of one millisecond get two names.
@@ -154,12 +202,18 @@ fn prune(dir: &Path, prefix: &std::ffi::OsStr) -> io::Result<()> {
 /// drop the files too. That costs a small store one short fill. The
 /// manifest follows the vectors at once, so there equal times are normal.
 ///
-/// Call it before the open, with the lock of the directory held.
+/// Call it before the open. It reads and moves the files with the lock of the
+/// engine held. When another handle has the database open, perhaps in the
+/// middle of a save, it changes nothing, and the open names the lock.
 pub(super) fn drop_unordered(dir: &Path) -> io::Result<()> {
     let vectors = files(dir);
     if written(&vectors)?.is_none() {
         return Ok(());
     }
+    let _lock = match lock(dir) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        lock => lock?,
+    };
     let nodes = written(&vectors.with_file_name("graph").join("adjacency.idx"))?;
     let manifest = written(&vectors.with_file_name("manifest.idx"))?;
     let ordered = match (nodes, span(&vectors)?, manifest) {
@@ -168,7 +222,7 @@ pub(super) fn drop_unordered(dir: &Path) -> io::Result<()> {
     };
     if !ordered {
         tracing::info!("the last save of the memory did not end, so its vector index fills again");
-        set_aside(dir)?;
+        move_aside(dir)?;
     }
     Ok(())
 }

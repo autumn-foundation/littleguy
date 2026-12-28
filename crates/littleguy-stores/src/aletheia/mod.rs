@@ -354,11 +354,15 @@ fn is_locked(error: &AletheiaDbError) -> bool {
     error.kind() == DbErrorKind::FailedPrecondition && says_locked(&error.to_string())
 }
 
+/// What the text of an open error says when another handle has the
+/// directory open.
+const LOCKED: &str = "another handle has the database";
+
 /// True when the text of an open error says that another handle has the
 /// directory open. A durable fleet gives the error as text only.
 #[must_use]
 pub fn says_locked(error: &str) -> bool {
-    error.contains("another handle has the database")
+    error.contains(LOCKED)
 }
 
 /// The settings of the memory directory on a durable fleet.
@@ -627,14 +631,16 @@ impl AletheiaStores {
     ///
     /// # Errors
     ///
-    /// Returns an error when a file is there and does not move.
+    /// Returns an error when another handle has the database open, or when a
+    /// file is there and does not move.
     pub fn set_index_aside(dir: &Path) -> std::io::Result<()> {
         index::set_aside(dir)
     }
 
     /// Moves the vector index files of the closed directory `dir` out of it
     /// when the last save did not end. [`open`](Self::open) does this
-    /// itself. Call it before a durable fleet opens the directory.
+    /// itself. Call it before a durable fleet opens the directory. A directory
+    /// that another handle has open stays as it is.
     ///
     /// # Errors
     ///

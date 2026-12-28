@@ -47,6 +47,7 @@ jev = ["littleguy-core/pq-tls", "dep:reqwest", "dep:tracing"]
 [dev-dependencies]
 # The tests check an id against the cost ledger of the engine.
 autumn-harvest = { version = "0.12.0", default-features = false }
+gungraun = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
@@ -63,6 +64,12 @@ required-features = ["claude", "openai", "jev"]
 [[test]]
 name = "batch_model"
 required-features = ["batch"]
+
+# The read of a streamed answer under callgrind: `cargo xtask profile bench`.
+[[bench]]
+name = "streams"
+harness = false
+required-features = ["claude", "openai"]
 
 [lints]
 workspace = true

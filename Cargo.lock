@@ -4729,11 +4729,13 @@ dependencies = [
 name = "littleguy-stores"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "autumn-harvest-agent",
  "autumn-harvest-sqlite",
  "autumn-plugin-aletheiadb",
  "chrono",
+ "clap",
  "littleguy-core",
  "proptest",
  "rusqlite",

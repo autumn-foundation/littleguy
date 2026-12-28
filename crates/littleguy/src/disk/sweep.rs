@@ -402,12 +402,27 @@ fn remove_cache(
     removed.map(|()| true)
 }
 
+/// A lock file that the sweep holds. The drop unlocks it.
+///
+/// A close alone is not enough. A process that another thread forks gets a
+/// copy of the open file, and the lock lasts until its last copy closes. So
+/// the next look would find an idle build busy.
+#[derive(Debug)]
+struct Held(File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // After an error the close is all that is left.
+        let _ = self.0.unlock();
+    }
+}
+
 /// The outcome of one try of a lock.
 enum Lock {
     /// Another process holds the lock.
     Held,
     /// The sweep holds the lock until the file drops.
-    Taken(File),
+    Taken(Held),
     /// There is no lock file to take.
     None,
 }
@@ -417,7 +432,7 @@ fn try_lock(path: &Path) -> Lock {
         return Lock::None;
     };
     match file.try_lock() {
-        Ok(()) => Lock::Taken(file),
+        Ok(()) => Lock::Taken(Held(file)),
         Err(TryLockError::WouldBlock) => Lock::Held,
         Err(TryLockError::Error(_)) => Lock::None,
     }
@@ -431,7 +446,7 @@ fn is_cargo_lock(name: &str) -> bool {
 /// The cargo locks under the build at `path`, each taken, or `None` when a
 /// build holds one. Cargo keeps one lock in each profile folder, at most
 /// three levels down: `target/<triple>/debug/.cargo-lock`.
-fn take_locks(path: &Path) -> Option<Vec<File>> {
+fn take_locks(path: &Path) -> Option<Vec<Held>> {
     let mut taken = Vec::new();
     let mut stack = vec![(path.to_path_buf(), 0_usize)];
     while let Some((dir, depth)) = stack.pop() {

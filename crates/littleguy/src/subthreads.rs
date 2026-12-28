@@ -24,6 +24,8 @@ pub mod lookup;
 pub struct Seat {
     /// The thread.
     pub id: SubthreadId,
+    /// The project where it has a project Sprite of its own.
+    pub project: Option<String>,
     /// The database path of the main chat. The overlays live beside it.
     #[cfg(feature = "refine")]
     pub home_db: std::path::PathBuf,
@@ -35,9 +37,13 @@ pub struct Seat {
     #[cfg(feature = "projects")]
     pub holds: Arc<holds::Holds>,
     /// The background jobs. The registry of the main chat holds them all,
-    /// so one limit counts them, and the end of a job wakes the main chat.
+    /// so one limit counts them.
     #[cfg(feature = "jobs")]
     pub jobs: Option<Arc<crate::jobs::Jobs>>,
+    /// The bell of this thread: the end of a job that it started wakes it,
+    /// not the main chat (ADR `a-thread-with-its-own-sprite`).
+    #[cfg(feature = "jobs")]
+    pub job_waker: Arc<dyn crate::jobs::Waker>,
     /// The wakes. The main chat runs each one.
     #[cfg(feature = "followups")]
     pub wake_links: crate::plans::WakeLinks,
@@ -110,9 +116,16 @@ pub fn name_from(text: &str) -> Option<String> {
     Some(format!("{}…", words.trim_end()))
 }
 
-/// The tail of the system text of a side thread.
+/// The tail of the system text of a side thread. `project` is the one where
+/// it has a project Sprite of its own.
 #[must_use]
-pub fn system_tail(id: SubthreadId) -> String {
+pub fn system_tail(id: SubthreadId, project: Option<&str>) -> String {
+    let own = project.map_or_else(String::new, |project| {
+        format!(
+            " This thread works on the project `{project}`, and it has a project Sprite of its own \
+             there, which no other conversation uses."
+        )
+    });
     format!(
         "\n\nThis conversation is side thread {id} of yours, for one job. Your main chat with \
          the owner goes on beside it, and other threads can run too. You share your memory, \
@@ -121,7 +134,9 @@ pub fn system_tail(id: SubthreadId) -> String {
          you code in has a checkout of its own for this thread, so start with `project_sync`, \
          and push to a topic of your own. Stay on the job \
          of this thread. When your main chat gave you the job, your last message is your \
-         report to it, so say there what you did and what is open. Your wakes and heartbeats run in the main chat."
+         report to it, so say there what you did and what is open. The end of a job that you start here \
+         wakes this thread, and so does a failed check on a branch that you pushed from it. Your \
+         other wakes and your heartbeats run in the main chat.{own}"
     )
 }
 
@@ -149,7 +164,10 @@ mod tests {
 
     #[test]
     fn the_tail_names_the_thread() {
-        let tail = system_tail(SubthreadId::new(3).unwrap());
+        let tail = system_tail(SubthreadId::new(3).unwrap(), None);
         assert!(tail.contains("side thread #3"), "{tail}");
+        assert!(!tail.contains("of its own there"), "{tail}");
+        let own = system_tail(SubthreadId::new(3).unwrap(), Some("app"));
+        assert!(own.contains("project `app`"), "{own}");
     }
 }

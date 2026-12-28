@@ -29,6 +29,8 @@ struct Gated {
     /// The tool calls of the next turn of the main chat, one for each answer
     /// of the model. A `hold` waits for a permit and calls nothing.
     script: std::sync::Mutex<std::collections::VecDeque<(&'static str, serde_json::Value)>>,
+    /// The coding session of each call.
+    sessions: std::sync::Mutex<Vec<Option<String>>>,
 }
 
 impl Default for Gated {
@@ -37,6 +39,7 @@ impl Default for Gated {
             inner: MemoryModel::default(),
             gate: Semaphore::new(0),
             script: std::sync::Mutex::default(),
+            sessions: std::sync::Mutex::default(),
         }
     }
 }
@@ -50,6 +53,8 @@ impl AgentModel for Gated {
             .last()
             .is_some_and(|message| MemoryModel::text(message).starts_with("hold"));
         Box::pin(async move {
+            let session = crate::telemetry::session_now();
+            self.sessions.lock().unwrap().push(session);
             if held {
                 self.gate.acquire().await.unwrap().forget();
             }
@@ -145,6 +150,7 @@ async fn new_thread(handle: &Handle, key: &str) -> SubthreadId {
         Request::SubthreadOpen {
             key: String::from(key),
             title: None,
+            project: None,
         },
     )
     .await;
@@ -340,6 +346,7 @@ async fn a_daemon_off_the_loop_hosts_no_thread() {
     let open = Request::SubthreadOpen {
         key: String::from("k-1"),
         title: None,
+        project: None,
     };
     assert!(matches!(
         daemon.handle_request(UID, open).await,
@@ -865,7 +872,7 @@ async fn a_start_brings_a_cut_thread_to_rest() {
     let dir = tempfile::tempdir().unwrap();
     let stores = SqliteStores::open(crate::memory::path_for(&dir.path().join("lg.db"))).unwrap();
     let thread = stores
-        .open_subthread("k-1", Some("Docs"), Opener::Owner, 1)
+        .open_subthread("k-1", Some("Docs"), Opener::Owner, None, 1)
         .unwrap();
     stores.move_subthread(thread.id, Event::Start, 2).unwrap();
     drop(stores);
@@ -1081,6 +1088,222 @@ async fn a_turn_of_the_owner_gives_no_report() {
             stores.wake_by_key(&format!("thread:{folder}:1")).unwrap(),
             None
         );
+    })
+    .await;
+}
+
+/// Waits until `thread` has `count` turns.
+#[cfg(any(feature = "jobs", all(feature = "projects", feature = "followups")))]
+async fn grown(handle: &Handle, thread: SubthreadId, count: usize) {
+    let wait = async {
+        while turns_of(handle, thread).await < count {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(LONG, wait)
+        .await
+        .unwrap_or_else(|_| panic!("the thread never has {count} turns"));
+}
+
+/// ADR `a-thread-with-its-own-sprite`: the end of a job wakes the thread that
+/// started it.
+#[cfg(feature = "jobs")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_end_of_a_job_wakes_the_thread_that_started_it() {
+    use crate::jobs::{Ended, Entry, Jobs};
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &config(), &model);
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        say(&handle, one, "c-1", "start a build").await;
+        let jobs = Arc::new(Jobs::new(None, 9, None, false));
+        let bell: Arc<dyn crate::jobs::Waker> = Arc::new(super::super::subthreads::JobBell::new(
+            super::super::subthreads::HostLink::to(&threads(&handle)),
+            &stores,
+            one,
+        ));
+        let end = |call: &str| {
+            let entry = Entry {
+                runtime: String::from("bash"),
+                project: None,
+                waker: Some(Arc::clone(&bell)),
+                thread: Some(1),
+            };
+            let ended = Ended::without_output(String::from("failed: <outside>"), 1);
+            jobs.enter(call, entry, |_| async { Some(ended) }).unwrap()
+        };
+        let id = end("call-1");
+        grown(&handle, one, 4).await;
+        until(&handle, one, SubthreadPhase::Idle).await;
+        let Response::Thread { turns, .. } = ask(&handle, beside(one, Request::Thread)).await
+        else {
+            panic!("the thread reads");
+        };
+        let woke = &turns[2].text;
+        assert!(woke.contains(id.as_str()), "{woke}");
+        assert!(!woke.contains("outside"), "{woke}");
+        // Nobody watched that turn, and it owes the main chat nothing.
+        let turn = stores.turn_of(one).unwrap().unwrap();
+        assert!(!turn.attended && !turn.owes);
+        // A turn that sees the end takes the wake back.
+        let held = tokio::spawn({
+            let handle = handle.clone();
+            async move { say(&handle, one, "c-2", "hold the thread").await }
+        });
+        until(&handle, one, SubthreadPhase::Working).await;
+        let id = end("call-2");
+        let waits = async {
+            while stores.next_ask(one).unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(LONG, waits).await.unwrap();
+        // The registry takes the wake just after the store has it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        jobs.status(id.as_str()).unwrap();
+        assert_eq!(stores.next_ask(one).unwrap(), None);
+        model.gate.add_permits(1);
+        held.await.unwrap();
+        assert_eq!(turns_of(&handle, one).await, 6);
+    })
+    .await;
+}
+
+/// The section of one project `app`, which has a project Sprite with
+/// `sprite`.
+#[cfg(any(
+    feature = "project-sprite",
+    all(feature = "projects", feature = "followups")
+))]
+fn app_project(sprite: bool) -> littleguy_core::ProjectsConfig {
+    littleguy_core::ProjectsConfig {
+        mutants: littleguy_core::MutantsConfig::default(),
+        dir: None,
+        git_url: String::from("http://127.0.0.1:9/git"),
+        git_token_env: String::from("ZERG_MCP_TOKEN"),
+        tools: littleguy_core::ProjectTools::Typed,
+        projects: vec![littleguy_core::Project {
+            name: String::from("app"),
+            integration: String::from("github"),
+            repo: String::from("acme/app"),
+            base: None,
+            unattended: true,
+            sprite,
+        }],
+    }
+}
+
+/// ADR `a-thread-with-its-own-sprite`: a thread with a Sprite of its own is a
+/// coding session, and the calls of its turns run in that session.
+#[cfg(feature = "project-sprite")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_with_its_own_sprite_is_a_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.projects = Some(app_project(true));
+    let model = Arc::new(Gated::default());
+    let daemon = open_main(dir.path(), &config, &model);
+    serving(dir.path(), daemon, |handle| async move {
+        let open = Request::SubthreadOpen {
+            key: String::from("k-1"),
+            title: None,
+            project: Some(String::from("app")),
+        };
+        let Response::Subthread { entry } = ask(&handle, open).await else {
+            panic!("the thread opens");
+        };
+        assert_eq!(entry.project.as_deref(), Some("app"));
+        let other = new_thread(&handle, "k-2").await;
+        model.sessions.lock().unwrap().clear();
+        say(&handle, entry.id, "c-1", "fix it").await;
+        say(&handle, other, "c-2", "docs").await;
+        let calls = model.sessions.lock().unwrap().clone();
+        assert_eq!(calls, [Some(format!("session-{}", entry.id.get())), None]);
+    })
+    .await;
+}
+
+/// ADR `a-thread-with-its-own-sprite`: a failed check wakes the thread that
+/// pushed the branch, and any other one wakes the main chat.
+#[cfg(all(feature = "projects", feature = "followups"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_check_wakes_the_thread_that_pushed_the_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.projects = Some(app_project(false));
+    let projects = dir.path().join("projects");
+    let git = projects.join(".git/app");
+    std::fs::create_dir_all(&git).unwrap();
+    let run = |args: &[&str]| {
+        let done = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&git)
+            .env("GIT_DIR", &git)
+            .env("GIT_WORK_TREE", dir.path())
+            .status();
+        assert!(done.unwrap().success(), "{args:?}");
+    };
+    run(&["init", "-q"]);
+    run(&["commit", "-q", "--allow-empty", "-m", "seed"]);
+    run(&["update-ref", "refs/lg/pushed/1/fix/+", "HEAD"]);
+    let daemon = open_main(dir.path(), &config, &Arc::default());
+    daemon.kit.projects_dir.set(projects);
+    let stores = stores_of(dir.path());
+    serving(dir.path(), daemon, |handle| async move {
+        let one = new_thread(&handle, "k-1").await;
+        say(&handle, one, "c-1", "fix it").await;
+        let failed = |branch: &str| {
+            let check = FailedCheck {
+                repo: String::from("acme/app"),
+                branch: String::from(branch),
+            };
+            handle.fleet_wake(
+                format!("w-{}", branch.len()),
+                String::from("a note"),
+                Some(check),
+            )
+        };
+        for _ in 0..2 {
+            failed("lg/mark/fix").await.unwrap().unwrap();
+        }
+        grown(&handle, one, 4).await;
+        until(&handle, one, SubthreadPhase::Idle).await;
+        assert_eq!(turns_of(&handle, one).await, 4, "a retry wakes it once");
+        assert_eq!(stores.wake_by_key("fleet:w-11").unwrap(), None);
+        failed("lg/mark/other").await.unwrap().unwrap();
+        assert!(stores.wake_by_key("fleet:w-13").unwrap().is_some());
+        // An archived thread runs nothing, so the main chat hears of it.
+        ask(&handle, Request::SubthreadArchive { thread: one }).await;
+        let check = FailedCheck {
+            repo: String::from("acme/app"),
+            branch: String::from("lg/mark/fix"),
+        };
+        let late = handle.fleet_wake(String::from("late"), String::from("a note"), Some(check));
+        late.await.unwrap().unwrap();
+        assert!(stores.wake_by_key("fleet:late").unwrap().is_some());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thread_gets_its_own_sprite_only_in_a_project_that_has_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = open_main(dir.path(), &config(), &Arc::default());
+    serving(dir.path(), daemon, |handle| async move {
+        let open = Request::SubthreadOpen {
+            key: String::from("k-1"),
+            title: None,
+            project: Some(String::from("app")),
+        };
+        let answer = ask(&handle, open).await;
+        assert!(
+            matches!(&answer, Response::Error { message } if message.contains("`app`")),
+            "{answer:?}"
+        );
+        assert_eq!(listed(&handle).await, []);
     })
     .await;
 }

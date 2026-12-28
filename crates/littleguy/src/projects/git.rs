@@ -117,6 +117,10 @@ pub struct Git {
     /// The index file of the calls, or `None` for the index of the git
     /// folder.
     index: Option<PathBuf>,
+    /// The prefix of the refs that `lg` keeps for one work tree of a project
+    /// Sprite.
+    #[cfg(feature = "project-sprite")]
+    marks: String,
 }
 
 impl std::fmt::Debug for Git {
@@ -153,7 +157,26 @@ impl Git {
             token,
             author: author.to_owned(),
             index: None,
+            #[cfg(feature = "project-sprite")]
+            marks: String::from("refs/lg/"),
         }
+    }
+
+    /// The same git, whose marks are those of the project Sprite of the side
+    /// thread at `seat`. They live beside the others and not in the worktree,
+    /// because a prune in another worktree does not count its refs.
+    #[cfg(all(feature = "project-sprite", feature = "subthreads"))]
+    #[must_use]
+    pub fn of_seat(mut self, seat: u64) -> Self {
+        self.marks = format!("refs/lg/seat/{seat}/");
+        self
+    }
+
+    /// The ref `name` of the marks of this work tree.
+    #[cfg(feature = "project-sprite")]
+    #[must_use]
+    pub fn mark(&self, name: &str) -> String {
+        format!("{}{name}", self.marks)
     }
 
     /// The same git with `work_tree` as the checkout and `index` as the
@@ -257,12 +280,21 @@ impl Git {
                 ControlFlow::Continue(())
             })
             .await?;
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&self.token, "<token>");
+        let text = |bytes: &[u8]| self.without_token(&String::from_utf8_lossy(bytes));
         Ok(GitOutput {
             ok,
             stdout: text(&stdout),
             stderr: text(&stderr),
         })
+    }
+
+    /// `text` with no token in it. A git that only reads its own folder has
+    /// none, and an empty pattern matches between all letters.
+    fn without_token(&self, text: &str) -> String {
+        if self.token.is_empty() {
+            return text.to_owned();
+        }
+        text.replace(&self.token, "<token>")
     }
 
     /// The current remote branch heads, or none if the listing is unavailable
@@ -317,9 +349,7 @@ impl Git {
             Err(format!(
                 "git {} failed: {}",
                 args.first().copied().unwrap_or_default(),
-                String::from_utf8_lossy(&stderr)
-                    .replace(&self.token, "<token>")
-                    .trim()
+                self.without_token(&String::from_utf8_lossy(&stderr)).trim()
             ))
         }
     }

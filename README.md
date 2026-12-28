@@ -1223,8 +1223,8 @@ limits = { timeout_secs = 3600, memory_mib = 8192 }  # optional
 job runs outside the turn. `job_status` shows its outcome and the end of its
 output, and `job_cancel` stops it. The end of the job books a wake, so
 littleguy looks at the outcome on its own. `job_wait` waits for one minute
-a call, or for eight where no wake comes: in a side thread, or with
-`[tools] plans` off. `start_job` waits for your approval where `run_code`
+a call, or for eight where no wake comes: in the main chat with
+`[tools] plans` off. A job of a side thread wakes that thread. `start_job` waits for your approval where `run_code`
 does.
 
 In a project with a project Sprite, `run_code` starts a job by itself for a

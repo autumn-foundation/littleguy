@@ -31,27 +31,29 @@ use autumn_harvest_agent::{AgentError, BoxFuture, FnTool, Tool, ToolContext, Too
 use littleguy_core::Project;
 use serde_json::{Value, json};
 use sha2::Digest as _;
+use tokio::sync::OwnedMutexGuard;
 
 use super::git::{Git, TempIndex};
 use super::zerg::{Put, RunCall, Zerg, ZergError};
 use super::{Projects, files, refuse, text};
 use crate::patches::edit::{self, Change, Edit};
 
-/// The ref of the git folder that names the commit the project Sprite
-/// last checked out.
-pub const SYNCED: &str = "refs/lg/box";
+/// The mark that names the commit the project Sprite last checked out. It is
+/// `refs/lg/box`, or `refs/lg/seat/<n>/box` for the Sprite of a side thread
+/// ([`Git::mark`]).
+pub const SYNCED: &str = "box";
 
 /// The ref that a sync bundle holds (the wire contract of zerg).
 const SYNC_REF: &str = "refs/lg/sync";
 
-/// The refs that keep the synced commit of each checkpoint that `lg` made.
+/// The marks that keep the synced commit of each checkpoint that `lg` made.
 /// A restore moves [`SYNCED`] back with it.
-const CHECKPOINT_REFS: &str = "refs/lg/checkpoints/";
+const CHECKPOINT_REFS: &str = "checkpoints/";
 
-/// The refs that keep HEAD of the git folder at each checkpoint that `lg`
+/// The marks that keep HEAD of the git folder at each checkpoint that `lg`
 /// made: the synced commit, or the branch that `lg` pushed since. HEAD is
 /// the parent of the next branch, so a restore moves it back too.
-const CHECKPOINT_HEADS: &str = "refs/lg/checkpoint-heads/";
+const CHECKPOINT_HEADS: &str = "checkpoint-heads/";
 
 /// The longest checkpoint comment that zerg takes.
 const MAX_COMMENT: usize = 200;
@@ -128,7 +130,7 @@ async fn commit_at(git: &Git, name: &str) -> Option<String> {
 
 /// The commit that the project Sprite of `git` last checked out, if any.
 async fn synced(git: &Git) -> Option<String> {
-    commit_at(git, SYNCED).await
+    commit_at(git, &git.mark(SYNCED)).await
 }
 
 /// Points each ref of `refs` at its commit in one transaction, so a failure
@@ -141,6 +143,20 @@ async fn point_refs(git: &Git, refs: &[(&str, &str)]) -> Result<(), String> {
     git.bytes_in(&["update-ref", "--stdin"], lines.as_bytes())
         .await
         .map(drop)
+}
+
+/// Whether the project Sprite of a side thread holds nothing to lose: zerg
+/// has none, or its work tree has no change. `git` is the git of the thread.
+#[cfg(feature = "subthreads")]
+pub async fn spent(zerg: &Zerg, project: &str, git: &Git) -> bool {
+    // With no synced commit, the thread wrote nothing there.
+    let Some(base) = synced(git).await else {
+        return true;
+    };
+    match zerg.changes(project, &base).await {
+        Ok(changes) => changes.files.is_empty() && !changes.cut,
+        Err(error) => error.status() == Some(404),
+    }
 }
 
 /// The refusal of a project whose project Sprite holds no synced commit.
@@ -269,6 +285,10 @@ pub async fn changed(
 /// `target` with a bundle. Without `discard`, a work tree with changes
 /// stays as it is. Returns where it moved, or `None` when it stayed.
 ///
+/// `refs` is the turn at the refs of the project. The bundle needs it. The
+/// send does not, when the Sprite belongs to one thread: a first send can take
+/// minutes, and another thread can sync in that time.
+///
 /// # Errors
 ///
 /// Returns why git or zerg failed.
@@ -278,6 +298,7 @@ pub async fn sync(
     git: &Git,
     target: &str,
     discard: bool,
+    refs: Option<OwnedMutexGuard<()>>,
 ) -> Result<Option<String>, AgentError> {
     let commit = git
         .ok(
@@ -295,6 +316,8 @@ pub async fn sync(
     git.ok(&["bundle", "create", "-q", &path, SYNC_REF], false)
         .await
         .map_err(refuse)?;
+    #[cfg(feature = "subthreads")]
+    let refs = refs.filter(|_| !projects.owns(project));
     let sent = projects
         .zerg()?
         .sync(&project.name, &commit, discard, &bundle)
@@ -308,9 +331,10 @@ pub async fn sync(
                     project.name
                 )));
             }
-            point_refs(git, &[(SYNCED, &commit), ("HEAD", &commit)])
+            point_refs(git, &[(&git.mark(SYNCED), &commit), ("HEAD", &commit)])
                 .await
                 .map_err(refuse)?;
+            drop(refs);
             Ok(Some(commit))
         }
         Err(ZergError::Refused {
@@ -523,8 +547,8 @@ fn project_checkpoint(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     point_refs(
                         &git,
                         &[
-                            (&format!("{CHECKPOINT_REFS}{id}"), &base),
-                            (&format!("{CHECKPOINT_HEADS}{id}"), &head),
+                            (&git.mark(&format!("{CHECKPOINT_REFS}{id}")), &base),
+                            (&git.mark(&format!("{CHECKPOINT_HEADS}{id}")), &head),
                         ],
                     )
                     .await
@@ -615,7 +639,7 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     .map_err(|e| zerg_failed(project, &e))?;
                 let git = projects.git(project);
                 let kept = if is_checkpoint_id(&restored) {
-                    commit_at(&git, &format!("{CHECKPOINT_REFS}{restored}")).await
+                    commit_at(&git, &git.mark(&format!("{CHECKPOINT_REFS}{restored}"))).await
                 } else {
                     None
                 };
@@ -623,17 +647,17 @@ fn project_restore(projects: &Arc<Projects>) -> Arc<dyn Tool> {
                     // An older lg kept no HEAD. The synced commit is then
                     // the parent: the branch holds each edit, and no
                     // revert of a later sync.
-                    let head = commit_at(&git, &format!("{CHECKPOINT_HEADS}{restored}"))
+                    let head = commit_at(&git, &git.mark(&format!("{CHECKPOINT_HEADS}{restored}")))
                         .await
                         .unwrap_or_else(|| base.clone());
-                    point_refs(&git, &[(SYNCED, &base), ("HEAD", &head)])
+                    point_refs(&git, &[(&git.mark(SYNCED), &base), ("HEAD", &head)])
                         .await
                         .map_err(refuse)?;
                     format!("the changes now count from {base}, the checkout of the checkpoint")
                 } else {
                     // lg does not know which commit the checkpoint holds,
                     // so no tree builds until a sync.
-                    git.ok(&["update-ref", "-d", SYNCED], false).await.ok();
+                    git.ok(&["update-ref", "-d", &git.mark(SYNCED)], false).await.ok();
                     String::from(
                         "lg did not make this checkpoint, so it does not know its commit. Call \
                          project_sync with `discard` before you push",

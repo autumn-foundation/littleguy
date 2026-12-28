@@ -5004,6 +5004,16 @@ pub struct Jobs {
     rx: mpsc::Receiver<Sent>,
 }
 
+/// A check that failed on a branch of the assistant, as zerg names it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailedCheck {
+    /// The repository, as `owner/name`.
+    pub repo: String,
+    /// The branch, as `lg/<agent>/<topic>`.
+    pub branch: String,
+}
+
 /// A client of the job loop inside this process, such as the web pages.
 ///
 /// Each request goes through [`Daemon::handle_request`] as the owner, so the
@@ -5264,10 +5274,31 @@ impl Handle {
     /// tick then runs it. The outer error says the daemon stops. The inner
     /// one says why the wake was not booked.
     ///
+    /// A failed `check` on a branch that a side thread pushed wakes that
+    /// thread instead, beside the main chat (ADR
+    /// `a-thread-with-its-own-sprite`).
+    ///
     /// # Errors
     ///
     /// Returns an error when the daemon stops before it answers.
-    pub async fn fleet_wake(&self, key: String, note: String) -> Result<Result<(), String>> {
+    pub async fn fleet_wake(
+        &self,
+        key: String,
+        note: String,
+        check: Option<FailedCheck>,
+    ) -> Result<Result<(), String>> {
+        #[cfg(all(feature = "subthreads", feature = "projects"))]
+        if let Some(check) = &check
+            && let Some(threads) = self.reads.as_ref().and_then(|reads| reads.threads())
+        {
+            match threads.wake_for_check(&key, check).await {
+                Ok(true) => return Ok(Ok(())),
+                Ok(false) => {}
+                Err(error) => return Ok(Err(format!("{error:#}"))),
+            }
+        }
+        #[cfg(not(all(feature = "subthreads", feature = "projects")))]
+        drop(check);
         let (reply, answer) = oneshot::channel();
         self.tx
             .send(Sent::from(Job::FleetWake { key, note, reply }))

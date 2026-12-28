@@ -1347,7 +1347,16 @@ async fn a_fleet_wake_books_a_due_wake_and_says_the_next_wake() {
     )
     .await;
     assert!(asked.header(hooks::NEXT_WAKE_HEADER).is_some());
+    // A failed check that no thread pushed for wakes the main chat too.
+    let checked = r#"{"owner":"mark","wake":"w-5","untrusted_text":"x","check":{"repo":"acme/app","branch":"lg/mark/fix"}}"#;
+    wake_call(&rig.client, OWNER_TOKEN, checked)
+        .await
+        .assert_status(200);
     for (bad, status) in [
+        (
+            r#"{"owner":"mark","wake":"w-6","untrusted_text":"x","check":{"repo":"acme/app"}}"#,
+            400,
+        ),
         (r#"{"owner":"ana","wake":"w-2","untrusted_text":"x"}"#, 404),
         (r#"{"owner":"mark","wake":"a b","untrusted_text":"x"}"#, 400),
         (r#"{"owner":"mark","wake":"w-3"}"#, 400),

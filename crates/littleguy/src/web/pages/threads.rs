@@ -184,6 +184,7 @@ pub(super) async fn open(
     let request = Request::SubthreadOpen {
         key: crate::client::fresh_message_id(),
         title: None,
+        project: None,
     };
     change(&state, &session, &csrf, None, request).await
 }
@@ -510,6 +511,7 @@ mod tests {
             title: Some(String::from("Docs")),
             phase: SubthreadPhase::Working,
             opener: crate::protocol::SubthreadOpener::Owner,
+            project: None,
             created_ms: 0,
             active_ms: 0,
             step: Some(SubthreadStep {

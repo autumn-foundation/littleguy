@@ -43,11 +43,56 @@ pub use otel::{Guard, Late, install, start};
 #[derive(Debug)]
 pub struct Guard;
 
+/// The coding session that a side thread is (ADR
+/// `a-thread-with-its-own-sprite`). Each span of its turns names it, so one
+/// query adds up the tokens, the time and the errors of a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodingSession {
+    /// Its name: `session-<number>`.
+    pub name: String,
+    /// The repository that it works in, as `owner/name`.
+    pub repository: Option<String>,
+}
+
+tokio::task_local! {
+    /// The session of the turn that runs now.
+    static SESSION: CodingSession;
+}
+
+/// Runs `turns`, the loop of a side thread. With a `session`, each span that
+/// starts in it carries the name of the session.
+#[cfg(any(feature = "subthreads", all(test, feature = "otel")))]
+pub async fn in_session<F: Future>(session: Option<CodingSession>, turns: F) -> F::Output {
+    match session {
+        Some(session) => SESSION.scope(session, turns).await,
+        None => turns.await,
+    }
+}
+
+/// The name of the session that this turn belongs to.
+#[cfg(all(test, feature = "subthreads"))]
+pub fn session_now() -> Option<String> {
+    SESSION.try_with(|session| session.name.clone()).ok()
+}
+
+/// Puts the session of this turn on `span`, which leaves `lg.session` and
+/// `lg.repository` empty.
+fn of_session(span: tracing::Span) -> tracing::Span {
+    // Outside of a session there is no value, and the fields stay empty.
+    let _ = SESSION.try_with(|session| {
+        span.record("lg.session", session.name.as_str());
+        if let Some(repository) = &session.repository {
+            span.record("lg.repository", repository.as_str());
+        }
+    });
+    span
+}
+
 /// A span for one job of the loop, named `kind`, whose parent is `from`,
 /// the span that sent the job. With no sender span, the job starts a trace.
 #[must_use]
 pub fn job_span(from: &tracing::Span, kind: &'static str) -> tracing::Span {
-    tracing::info_span!(
+    of_session(tracing::info_span!(
         parent: from,
         "lg.job",
         otel.name = kind,
@@ -56,7 +101,9 @@ pub fn job_span(from: &tracing::Span, kind: &'static str) -> tracing::Span {
         lg.elapsed_ms = Empty,
         lg.paused_ms = Empty,
         lg.active_ms = Empty,
-    )
+        lg.session = Empty,
+        lg.repository = Empty,
+    ))
 }
 
 /// The times of one job of the loop.
@@ -233,7 +280,7 @@ impl SpannedModel {
 
     fn span(&self) -> tracing::Span {
         let model = self.inner.model_id().unwrap_or("unknown");
-        tracing::info_span!(
+        of_session(tracing::info_span!(
             "gen_ai.chat",
             otel.name = %format_args!("chat {model}"),
             otel.kind = "client",
@@ -250,8 +297,10 @@ impl SpannedModel {
             lg.usage.price = Empty,
             lg.usage.cost_usd = Empty,
             lg.skills.asked = Empty,
+            lg.session = Empty,
+            lg.repository = Empty,
             error.type = Empty,
-        )
+        ))
     }
 
     async fn record(
@@ -384,7 +433,7 @@ impl SpannedTool {
         run: BoxFuture<'a, Result<T, AgentError>>,
     ) -> BoxFuture<'a, Result<T, AgentError>> {
         let name = self.inner.name();
-        let span = tracing::info_span!(
+        let span = of_session(tracing::info_span!(
             "gen_ai.execute_tool",
             otel.name = %format_args!("execute_tool {name}"),
             otel.status_code = Empty,
@@ -392,8 +441,10 @@ impl SpannedTool {
             gen_ai.tool.name = name,
             gen_ai.tool.call.id = ctx.call_id.as_str(),
             lg.run = ctx.run_id.as_str(),
+            lg.session = Empty,
+            lg.repository = Empty,
             error.type = Empty,
-        );
+        ));
         let started = Instant::now();
         Box::pin(
             async move {

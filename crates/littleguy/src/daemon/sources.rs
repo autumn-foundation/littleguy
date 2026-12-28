@@ -55,8 +55,9 @@ pub(super) fn answer(
     };
     let days = days_of(days);
     let since = since_ms(now_ms, days);
-    let hosts: Vec<HostReads> = stores
-        .fetch_hosts(since)?
+    let read = stores.fetch_reads(since)?;
+    let hosts: Vec<HostReads> = read
+        .hosts
         .into_iter()
         .map(|row| HostReads {
             host: row.host,
@@ -65,14 +66,13 @@ pub(super) fn answer(
             last_ms: row.last_ms,
         })
         .collect();
-    let reasons = stores.fetch_stats(since, 0)?.reasons;
     let reach = stores.fetch_log_reach()?;
     let full = i64::try_from(reach.rows).is_ok_and(|rows| rows >= MAX_FETCHES);
     Ok(Response::Sources {
         now_ms,
         days,
         partial: full && reach.oldest_ms.is_some_and(|oldest| oldest > since),
-        sources: tally(&hosts, reasons),
+        sources: tally(&hosts, read.reasons),
     })
 }
 

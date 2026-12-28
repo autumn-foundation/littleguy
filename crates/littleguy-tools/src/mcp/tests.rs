@@ -457,3 +457,154 @@ async fn the_server_sees_the_meta_of_each_call() {
     let seen: Value = serde_json::from_str(seen.as_str().unwrap()).unwrap();
     assert!(seen.get("zerg.dev/arm").is_none(), "{seen}");
 }
+
+/// A URL whose server takes a connection and never answers.
+async fn silent() -> (String, tokio::net::TcpListener) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    (url, listener)
+}
+
+/// `known` with the list of the server at `from` as the list of `to`.
+fn moved(known: &Listings, from: &McpServer, to: &McpServer) -> Listings {
+    let mut other = Listings::default();
+    other.put(to, known.get(from).unwrap().to_vec());
+    other
+}
+
+/// ADR `a-late-mcp-server-keeps-its-tools`: ten agents of a fleet lost
+/// their index tools for hours, because the index slept at their start.
+#[tokio::test]
+async fn a_server_that_does_not_answer_keeps_its_known_tools() {
+    let none = McpMeta::default();
+    let server = testing::serve_http(None).await.unwrap();
+    let up = http(&server.url, None);
+    let mut known = Listings::default();
+    let first = connect_known(std::slice::from_ref(&up), &vars(&[]), &none, &mut known).await;
+    assert!(first.failed.is_empty() && first.remembered.is_empty());
+
+    // Port 1 refuses each connection.
+    let mut down = http("http://127.0.0.1:1/mcp", None);
+    down.effect = ToolEffect::ReadOnly;
+    down.tools = Some(vec![String::from("echo")]);
+    let mut known = moved(&known, &up, &down);
+    let before = known.clone();
+    let again = connect_known(std::slice::from_ref(&down), &vars(&[]), &none, &mut known).await;
+    assert!(again.failed.is_empty(), "{:?}", again.failed);
+    assert_eq!(again.remembered.len(), 1);
+    assert_eq!(again.remembered[0].0, "web");
+    assert_eq!(known, before, "a failed ask keeps the known list");
+    // The config of today decides the kept tools and the effect.
+    assert_eq!(again.tools.len(), 1);
+    let echo = find(&again, "web__echo");
+    assert_eq!(echo.effect(), ToolEffect::ReadOnly);
+    assert_eq!(
+        echo.input_schema(),
+        find(&first, "web__echo").input_schema()
+    );
+    let error = echo
+        .execute(json!({"text": "a"}), &ctx())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("is not open"), "{error}");
+}
+
+/// The call of a remembered tool opens the connection by itself.
+#[tokio::test]
+async fn a_remembered_tool_works_once_its_server_answers() {
+    let none = McpMeta::default();
+    let server = testing::serve_http(None).await.unwrap();
+    let up = http(&server.url, None);
+    let mut known = Listings::default();
+    connect_known(std::slice::from_ref(&up), &vars(&[]), &none, &mut known).await;
+    let connection = Connection::new(up.clone(), connector(&up, &vars(&[])));
+    let (tools, _) = connection.named(known.get(&up).unwrap().to_vec(), &mut BTreeSet::new());
+    let echo = tools.iter().find(|t| t.name() == "web__echo").unwrap();
+    let out = echo.execute(json!({"text": "hi"}), &ctx()).await.unwrap();
+    assert_eq!(out, json!("hi"));
+}
+
+#[tokio::test]
+async fn a_known_list_is_not_used_at_another_address_or_without_its_token() {
+    let none = McpMeta::default();
+    let server = testing::serve_http(None).await.unwrap();
+    let up = http(&server.url, None);
+    let mut known = Listings::default();
+    connect_known(std::slice::from_ref(&up), &vars(&[]), &none, &mut known).await;
+    assert!(known.get(&up).is_some());
+
+    let unset = http(&server.url, Some("LG_T"));
+    let found = connect_known(&[unset], &vars(&[]), &none, &mut known).await;
+    assert!(found.tools.is_empty());
+    assert!(matches!(
+        found.failed.as_slice(),
+        [(_, McpError::Bearer(_))]
+    ));
+
+    let elsewhere = http("http://127.0.0.1:1/mcp", None);
+    assert!(known.get(&elsewhere).is_none());
+    let found = connect_known(&[elsewhere], &vars(&[]), &none, &mut known).await;
+    assert_eq!((found.tools.len(), found.failed.len()), (0, 1));
+    assert_eq!(known, Listings::default(), "a moved server leaves no list");
+}
+
+#[test]
+fn a_known_list_survives_its_file_and_hides_the_address() {
+    let server = http("http://127.0.0.1:1/mcp?key=s3cret", None);
+    let mut known = Listings::default();
+    let tool: ListedTool =
+        serde_json::from_value(json!({"name": "a", "inputSchema": {"type": "object"}})).unwrap();
+    known.put(&server, vec![tool]);
+    let text = serde_json::to_string(&known).unwrap();
+    assert!(!text.contains("s3cret"), "{text}");
+    assert_eq!(serde_json::from_str::<Listings>(&text).unwrap(), known);
+    let stdio = |args: &[&str]| McpServer {
+        transport: McpTransport::Stdio {
+            command: String::from("npx"),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            env: Vec::new(),
+        },
+        ..server.clone()
+    };
+    known.put(&stdio(&["a", "b"]), Vec::new());
+    assert!(known.get(&stdio(&["a", "b"])).is_some());
+    assert!(known.get(&stdio(&["ab"])).is_none());
+}
+
+/// A server with no known list gets more tries, and one with a known list
+/// gets one, so it does not hold the start.
+#[tokio::test(start_paused = true)]
+async fn only_a_server_with_no_known_list_gets_more_tries() {
+    let none = McpMeta::default();
+    let (url, _listener) = silent().await;
+    let server = http(&url, None);
+    let took = |start: tokio::time::Instant| start.elapsed().as_secs() / CONNECT_TIMEOUT.as_secs();
+    let mut known = Listings::default();
+    let start = tokio::time::Instant::now();
+    let found = connect_known(std::slice::from_ref(&server), &vars(&[]), &none, &mut known).await;
+    assert!(matches!(
+        found.failed.as_slice(),
+        [(_, McpError::Timeout(_))]
+    ));
+    assert_eq!(took(start), u64::from(LIST_TRIES));
+
+    known.put(&server, Vec::new());
+    let start = tokio::time::Instant::now();
+    let found = connect_known(&[server], &vars(&[]), &none, &mut known).await;
+    assert_eq!(found.remembered.len(), 1);
+    assert_eq!(took(start), 1);
+}
+
+/// The servers open at once, so two that sleep cost the time of one.
+#[tokio::test(start_paused = true)]
+async fn the_servers_open_at_once() {
+    let none = McpMeta::default();
+    let (url, _listener) = silent().await;
+    let mut second = http(&url, None);
+    second.id = String::from("other");
+    let mut known = Listings::default();
+    let start = tokio::time::Instant::now();
+    let found = connect_known(&[http(&url, None), second], &vars(&[]), &none, &mut known).await;
+    assert_eq!(found.failed.len(), 2);
+    assert!(start.elapsed() < CONNECT_TIMEOUT * (LIST_TRIES + 1));
+}

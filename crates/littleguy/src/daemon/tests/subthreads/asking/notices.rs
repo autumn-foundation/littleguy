@@ -160,6 +160,8 @@ async fn the_answer_of_a_job_of_the_main_chat_goes_to_the_main_chat() {
         fake.push_press("i-1", "42", &format!("lg:approve:{id}"));
         assert!(fake.wait_for(SOON, |f| f.callbacks().len() == 1).await);
         let thread = stores.subthreads().unwrap()[0].id;
+        // The job of the main chat kept nothing open. The press does.
+        assert!(threads(&handle).lingers(thread).await);
         let done = async {
             while stores.turn_of(thread).unwrap().unwrap().owes {
                 tokio::time::sleep(Duration::from_millis(20)).await;

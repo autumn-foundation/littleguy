@@ -203,6 +203,70 @@ async fn each_page_shows_the_calls_that_wait_for_it() {
     settled(&rig, &result).await.assert_body_contains("saved");
 }
 
+/// The list and a page that opens in the middle of a turn say which tool
+/// call runs (ADR `a-side-thread-says-what-it-does-now`).
+#[cfg(all(feature = "sandbox", feature = "thread-steps"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_says_what_a_thread_does_now() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let backend = Echo {
+        gate: Some(Arc::clone(&gate)),
+    };
+    let rig = code_rig(littleguy_core::SandboxApprove::Dangerous, backend).await;
+    let token = sign_in(&rig).await;
+    let path = opened(&rig, &token).await;
+    let ask = "use run_code {\"runtime\": \"sh\", \"code\": \"echo hi\"}".replace(' ', "+");
+    let form = format!("text={ask}");
+    let reply = post(&rig, &token, &format!("{path}/chat"), &form).await;
+    reply.assert_status(200);
+    let list = async {
+        loop {
+            let list = rig.client.get("/threads").send().await;
+            if list.selector_count("#thread-1 .step") > 0 {
+                return list;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let list = tokio::time::timeout(std::time::Duration::from_secs(30), list)
+        .await
+        .expect("the list says what the thread runs");
+    list.assert_text_contains("#thread-1 .step", "Running echo hi");
+    // The page shows the call, so its next look brings nothing new.
+    let page = rig.client.get(&path).send().await;
+    let of = |answer: &TestResponse, name| {
+        let found = answer.selector_attr("#working", name);
+        found.into_iter().flatten().next()
+    };
+    assert_eq!(of(&page, "data-step").as_deref(), Some("Running echo hi"));
+    let ended = of(&page, "hx-get").unwrap();
+    rig.client.get(&ended).send().await.assert_status(204);
+    // A page that shows no call yet learns of it, and goes on to ask.
+    let (stale, _) = ended.split_once("&step=").unwrap();
+    let fresh = rig.client.get(stale).send().await;
+    fresh.assert_status(200);
+    assert_eq!(of(&fresh, "data-step").as_deref(), Some("Running echo hi"));
+    assert_eq!(of(&fresh, "hx-get").as_deref(), Some(ended.as_str()));
+    gate.add_permits(1);
+    let turns = settled_turns(&rig, &ended).await;
+    turns.assert_body_contains("beforeend:#thread");
+    let list = rig.client.get("/threads").send().await;
+    list.assert_selector_count("#thread-1 .step", 0);
+}
+
+/// Reads `path` until the turn that it waits for ended.
+#[cfg(all(feature = "sandbox", feature = "thread-steps"))]
+async fn settled_turns(rig: &Rig, path: &str) -> TestResponse {
+    for _ in 0..400 {
+        let answer = rig.client.get(path).send().await;
+        if answer.status.as_u16() == 200 && answer.selector_count("#working") == 0 {
+            return answer;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("the turn behind {path} never ends");
+}
+
 /// The hook of a control plane streams a chat of a thread, and ends with
 /// the status of the whole assistant.
 #[tokio::test(flavor = "multi_thread")]

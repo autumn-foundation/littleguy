@@ -5,7 +5,10 @@
 //! own [`Daemon`] in a task of this process. So the main chat and each
 //! thread run at the same time, and an idle thread is only rows on disk. A
 //! request opens the daemon of its thread, and the daemon closes when no
-//! request holds it. A read of a thread opens no daemon.
+//! request holds it. After a message of the owner it stays open for
+//! [`LINGER`], so the next message finds it (ADR
+//! `a-thread-stays-open-for-the-next-message`). A read of a thread opens no
+//! daemon.
 //!
 //! The daemons share what the assistant is: the config, the models, the
 //! tools, the memory and the sandboxes. Each one keeps its own marks: the
@@ -56,6 +59,14 @@ const FILE: &str = "lg.db";
 /// The longest that a turn holds its daemon for a wake of its run, such as
 /// the backoff of a model retry. A later wake waits on disk.
 const HOLD_FOR_WAKE: Duration = Duration::from_mins(15);
+
+/// How long the daemon of a thread stays open after a message or a
+/// decision of the owner. A test closes it sooner.
+const LINGER: Duration = if cfg!(test) {
+    Duration::from_secs(3)
+} else {
+    Duration::from_mins(2)
+};
 
 /// What the daemon of a thread opens from: the parts of the main daemon as
 /// they are now. The main daemon gives a new one after each job, so a
@@ -257,6 +268,16 @@ enum Next {
     End,
 }
 
+/// The times of a loop that waits for its next job.
+struct Rest {
+    /// When a drive is due, in epoch milliseconds.
+    deadline: Option<i64>,
+    /// When the queue that the loop keeps open goes.
+    until: tokio::time::Instant,
+    /// When the Sprite may pause. The last changes shipped by then.
+    shipped: tokio::time::Instant,
+}
+
 /// Waits until `deadline`, or for ever with none. It waits a second at
 /// least, so a deadline that a drive cannot clear never makes a loop spin.
 async fn passed(deadline: Option<i64>) {
@@ -268,6 +289,35 @@ async fn passed(deadline: Option<i64>) {
     tokio::time::sleep(nap).await;
 }
 
+/// What the loop of a thread does next. While it waits, it lets go of the
+/// Sprite in `hold` at `rest.shipped`, and of the queue at `rest.until`.
+async fn wait(
+    jobs: &mut mpsc::Receiver<Sent>,
+    parts: &Parts,
+    closing: &mut watch::Receiver<bool>,
+    rest: &Rest,
+    hold: &mut Option<littleguy_core::sprite_hold::Busy>,
+) -> Next {
+    let deadline = passed(rest.deadline);
+    tokio::pin!(deadline);
+    loop {
+        let lingers = parts.lingers();
+        tokio::select! {
+            biased;
+            _ = closing.wait_for(|closing| *closing) => return Next::End,
+            // A message of the main chat can come while the last handle
+            // goes, so the loop looks for one before it ends.
+            () = parts.nudge.notified() => return Next::Drive,
+            sent = jobs.recv() => return sent.map_or(Next::End, |sent| Next::Job(Box::new(sent))),
+            () = &mut deadline => return Next::Drive,
+            () = tokio::time::sleep_until(rest.shipped), if lingers && hold.is_some() => {
+                *hold = None;
+            }
+            () = tokio::time::sleep_until(rest.until), if lingers => parts.keep(None),
+        }
+    }
+}
+
 /// A running daemon of a thread.
 struct Running {
     /// The queue of its loop. The loop ends when the last sender goes, so
@@ -275,6 +325,17 @@ struct Running {
     jobs: mpsc::WeakSender<Sent>,
     parts: Parts,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// Ends the linger of `running`, and waits for the close. A client that
+/// still holds the thread keeps it open.
+async fn let_go(running: &mut Option<Running>) {
+    if let Some(now) = running.as_ref() {
+        now.parts.keep(None);
+    }
+    if let Some(last) = running.take_if(|now| now.jobs.upgrade().is_none()) {
+        let _ = last.task.await;
+    }
 }
 
 /// The name of the main chat as a peer of its side threads.
@@ -286,6 +347,24 @@ struct Parts {
     live: Arc<live::Live>,
     /// Wakes its loop to look for a message of the main chat.
     nudge: Arc<Notify>,
+    /// The sender that keeps the queue of the loop open after a message of
+    /// the owner. Without it, the loop ends with its last handle.
+    kept: Arc<Mutex<Option<mpsc::Sender<Sent>>>>,
+}
+
+impl Parts {
+    /// Keeps `sender`, or lets go of the kept one with `None`.
+    fn keep(&self, sender: Option<mpsc::Sender<Sent>>) {
+        *self.kept.lock().unwrap_or_else(PoisonError::into_inner) = sender;
+    }
+
+    /// Whether the loop stays open with no handle.
+    fn lingers(&self) -> bool {
+        self.kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
 }
 
 /// The one place where a thread runs. The lock makes two requests share
@@ -343,6 +422,9 @@ pub struct Threads {
     starts: tokio::sync::Mutex<()>,
     /// Whether the host stops.
     closing: watch::Sender<bool>,
+    /// How many times a daemon of a thread opened.
+    #[cfg(test)]
+    pub(super) opens: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Threads {
@@ -364,6 +446,8 @@ impl Default for Threads {
             settled: tokio::sync::Mutex::default(),
             starts: tokio::sync::Mutex::default(),
             closing: watch::Sender::new(false),
+            #[cfg(test)]
+            opens: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -390,6 +474,7 @@ fn entry_of(thread: &Subthread) -> SubthreadEntry {
         },
         created_ms: thread.created_ms,
         active_ms: thread.active_ms,
+        step: None,
     }
 }
 
@@ -482,6 +567,17 @@ const fn runs(request: &Request) -> bool {
             | Request::Approve { .. }
             | Request::Deny { .. }
     )
+}
+
+/// Whether `job` is a message or a decision of the owner, so the thread
+/// stays open after it.
+const fn of_the_owner(job: &Job) -> bool {
+    match job {
+        Job::Socket { request, .. } => runs(request),
+        #[cfg(feature = "thread-notices")]
+        Job::Press { .. } => true,
+        _ => false,
+    }
 }
 
 /// Whether `request` streams or answers beside the loop of its thread, so
@@ -615,7 +711,7 @@ impl Threads {
     /// Opens the daemon of `id` once, beside the caller. It drives its run
     /// to rest at the open, and runs each message of the main chat that
     /// waits.
-    fn poke(self: &Arc<Self>, id: SubthreadId) {
+    pub(super) fn poke(self: &Arc<Self>, id: SubthreadId) {
         let threads = Arc::clone(self);
         crate::sprite_task::spawn(async move {
             match threads.enter_parts(id).await {
@@ -698,8 +794,13 @@ impl Threads {
         }
         let (tx, rx) = mpsc::channel(64);
         let (ready, opened) = oneshot::channel();
-        // Boxed, so the future of each caller stays small.
-        let task = crate::sprite_task::spawn(Box::pin(Arc::clone(self).run(id, rx, ready)));
+        // Boxed, so the future of each caller stays small. The loop holds
+        // the Sprite itself, because it lets go while it waits.
+        let task = tokio::spawn(Box::pin(Arc::clone(self).run(
+            id,
+            (tx.downgrade(), rx),
+            ready,
+        )));
         let parts = opened.await.context("the side thread did not open")??;
         *running = Some(Running {
             jobs: tx.downgrade(),
@@ -715,9 +816,10 @@ impl Threads {
     async fn run(
         self: Arc<Self>,
         id: SubthreadId,
-        mut jobs: mpsc::Receiver<Sent>,
+        (queue, mut jobs): (mpsc::WeakSender<Sent>, mpsc::Receiver<Sent>),
         ready: oneshot::Sender<Result<Parts>>,
     ) {
+        let mut hold = Some(littleguy_core::sprite_hold::busy_soon());
         let (mut daemon, stores, ship) = match self.open(id).await {
             Ok(opened) => opened,
             Err(error) => {
@@ -728,29 +830,27 @@ impl Threads {
         let parts = Parts {
             live: daemon.live(),
             nudge: Arc::default(),
+            kept: Arc::default(),
         };
-        let nudge = Arc::clone(&parts.nudge);
-        let _ = ready.send(Ok(parts));
+        let _ = ready.send(Ok(parts.clone()));
         // A turn that a stop of the host cut goes on, and a deadline that
         // passed ends its wait.
         self.settle(&mut daemon, &stores, id).await;
         let mut closing = self.closing.subscribe();
+        let mut until = tokio::time::Instant::now();
         loop {
             self.follow_config(&mut daemon, id);
             Box::pin(self.run_asks(&mut daemon, &stores, id)).await;
             // A client can hold its handle for longer than a decision
             // waits. So the host knows the deadline now, and the loop
             // drives it.
-            let deadline = self.keep_wake(&daemon, id);
-            let next = tokio::select! {
-                biased;
-                _ = closing.wait_for(|closing| *closing) => Next::End,
-                // A message of the main chat can come while the last handle
-                // goes, so the loop looks for one before it ends.
-                () = nudge.notified() => Next::Drive,
-                sent = jobs.recv() => sent.map_or(Next::End, |sent| Next::Job(Box::new(sent))),
-                () = passed(deadline) => Next::Drive,
+            let rest = Rest {
+                deadline: self.keep_wake(&daemon, id),
+                until,
+                shipped: tokio::time::Instant::now() + self.ship_time(),
             };
+            let next = wait(&mut jobs, &parts, &mut closing, &rest, &mut hold).await;
+            hold.get_or_insert_with(littleguy_core::sprite_hold::busy_soon);
             let Sent { job, from, at } = match next {
                 Next::Job(sent) => *sent,
                 Next::Drive => {
@@ -763,10 +863,18 @@ impl Threads {
             let span = crate::telemetry::job_span(&from, kind);
             let started = std::time::Instant::now();
             self.follow_config(&mut daemon, id);
+            // The sender of the job holds the queue until its turn is over,
+            // so the queue is open now.
+            if of_the_owner(&job) {
+                parts.keep(queue.upgrade());
+            }
             let turn = Box::pin(self.job(&mut daemon, &stores, id, job));
             tracing::Instrument::instrument(turn, span.clone()).await;
             crate::telemetry::end_job(&span, kind, at, started);
+            until = tokio::time::Instant::now() + LINGER;
         }
+        // The next request opens a new daemon.
+        parts.keep(None);
         self.keep_wake(&daemon, id);
         if let Some(profile) = daemon.read_profile() {
             self.profiles
@@ -807,40 +915,77 @@ impl Threads {
         }
     }
 
-    /// Removes each project checkout of the thread `id` that holds nothing
-    /// to lose, after an archive. A thread that is back keeps its own.
-    #[cfg(feature = "projects")]
+    /// How long the last changes of a turn take to ship. The shipper starts
+    /// a pass twice in the RPO, and each pass holds the Sprite itself.
+    fn ship_time(&self) -> Duration {
+        self.seed()
+            .ok()
+            .filter(|seed| seed.files.is_some())
+            .and_then(|seed| seed.view.config.durability.as_ref().map(|own| own.rpo_secs))
+            .map_or(Duration::ZERO, Duration::from_secs)
+    }
+
+    /// Closes the daemon of the thread `id` after an archive, when only its
+    /// linger keeps it open. Then it removes each project checkout of the
+    /// thread that holds nothing to lose. A thread that is back keeps its
+    /// own.
     async fn tidy(&self, id: SubthreadId) {
         let slot = {
             let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             Arc::clone(slots.entry(id).or_default())
         };
         // No daemon of the thread opens while its checkouts go.
-        let closed = slot.lock().await;
+        let mut running = slot.lock().await;
         let archived = self.known(id).map(|(seed, thread, _)| (seed, thread.phase));
         if let Ok((seed, Phase::Archived)) = archived {
-            let dir = seed.folders.checkouts.get();
-            let remote = seed.view.config.projects.as_ref().and_then(|config| {
-                (seed.extras)()
-                    .keys
-                    .get(&config.git_token_env)
-                    .map(|token| (config, token))
-            });
-            crate::projects::threads::tidy(
-                &dir,
-                id,
-                &seed.seat.holds,
-                remote
-                    .as_ref()
-                    .map(|(config, token)| (*config, token.as_str())),
-            )
-            .await;
+            let_go(&mut running).await;
+            #[cfg(feature = "projects")]
+            {
+                let dir = seed.folders.checkouts.get();
+                let remote = seed.view.config.projects.as_ref().and_then(|config| {
+                    (seed.extras)()
+                        .keys
+                        .get(&config.git_token_env)
+                        .map(|token| (config, token))
+                });
+                crate::projects::threads::tidy(
+                    &dir,
+                    id,
+                    &seed.seat.holds,
+                    remote
+                        .as_ref()
+                        .map(|(config, token)| (*config, token.as_str())),
+                )
+                .await;
+            }
+            #[cfg(not(feature = "projects"))]
+            drop(seed);
         }
-        drop(closed);
+        drop(running);
+    }
+
+    /// Closes the daemon of the thread `id`, as the end of its linger does.
+    #[cfg(test)]
+    pub(super) async fn close_idle(&self, id: SubthreadId) {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap();
+            Arc::clone(slots.entry(id).or_default())
+        };
+        let_go(&mut *slot.lock().await).await;
+    }
+
+    /// Whether the daemon of the thread `id` stays open for the owner.
+    #[cfg(test)]
+    pub(super) async fn lingers(&self, id: SubthreadId) -> bool {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap();
+            Arc::clone(slots.entry(id).or_default())
+        };
+        let running = slot.lock().await;
+        running.as_ref().is_some_and(|now| now.parts.lingers())
     }
 
     /// [`Self::tidy`] beside the caller.
-    #[cfg(feature = "projects")]
     fn tidy_beside(self: &Arc<Self>, id: SubthreadId) {
         let threads = Arc::clone(self);
         crate::sprite_task::spawn(async move { threads.tidy(id).await });
@@ -874,6 +1019,8 @@ impl Threads {
             .with_context(|| format!("no side thread {id}"))?;
         let db = self.level(&seed, &thread).await?;
         let mut daemon = seed.open(&thread, &db, &stores)?;
+        #[cfg(test)]
+        self.opens.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let read = self
             .profiles
             .lock()
@@ -1133,7 +1280,6 @@ impl Threads {
             Request::SubthreadRename { thread, title } => self.rename(*thread, title),
             Request::SubthreadArchive { thread } => {
                 let answer = self.shift(*thread, Event::Archive);
-                #[cfg(feature = "projects")]
                 self.tidy(*thread).await;
                 answer
             }
@@ -1167,6 +1313,47 @@ impl Threads {
         Ok(stores.subthread_of_approval(id)?)
     }
 
+    /// The tool call that `thread` runs now. `None` while it does not work,
+    /// while the model thinks, and while its daemon opens or closes.
+    #[cfg(feature = "thread-steps")]
+    fn step(&self, thread: &Subthread) -> Option<crate::protocol::SubthreadStep> {
+        if thread.phase != Phase::Working {
+            return None;
+        }
+        let slot = {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.get(&thread.id).cloned()?
+        };
+        // The slot is locked only while a daemon opens or closes, and no
+        // tool runs then. So a list never waits for a thread.
+        let step = slot.try_lock().ok()?.as_ref()?.parts.live.step_now()?;
+        Some(crate::protocol::SubthreadStep {
+            number: step.number,
+            about: step.about,
+            since_ms: step.since_ms,
+        })
+    }
+
+    /// `thread` as the protocol shows it, with what it does now.
+    #[cfg(feature = "thread-steps")]
+    fn entry(&self, thread: &Subthread) -> SubthreadEntry {
+        SubthreadEntry {
+            step: self.step(thread),
+            ..entry_of(thread)
+        }
+    }
+
+    /// `thread` as the protocol shows it. This build does not know what it
+    /// does now.
+    #[cfg(not(feature = "thread-steps"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "a build with thread-steps asks the daemon of the thread"
+    )]
+    fn entry(&self, thread: &Subthread) -> SubthreadEntry {
+        entry_of(thread)
+    }
+
     /// The list of the threads.
     fn listing(&self) -> Result<Response> {
         let threads = match self.seed()?.stores(false)? {
@@ -1174,7 +1361,7 @@ impl Threads {
             None => Vec::new(),
         };
         Ok(Response::Subthreads {
-            entries: threads.iter().map(entry_of).collect(),
+            entries: threads.iter().map(|thread| self.entry(thread)).collect(),
         })
     }
 
@@ -1187,7 +1374,7 @@ impl Threads {
         Ok(found.map_or_else(
             || unknown(id),
             |thread| Response::Subthread {
-                entry: entry_of(&thread),
+                entry: self.entry(&thread),
             },
         ))
     }
@@ -1760,5 +1947,40 @@ impl Copy {
                 Ok(None)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Sprite may pause once the last changes shipped, and the queue
+    /// goes at the end of the linger.
+    #[tokio::test(start_paused = true)]
+    async fn a_loop_that_lingers_lets_go_of_the_sprite_and_then_of_its_queue() {
+        let (tx, mut jobs) = mpsc::channel(1);
+        let parts = Parts {
+            live: Arc::default(),
+            nudge: Arc::default(),
+            kept: Arc::default(),
+        };
+        parts.keep(Some(tx));
+        let (_stop, mut closing) = watch::channel(false);
+        let start = tokio::time::Instant::now();
+        let rest = Rest {
+            deadline: None,
+            until: start + Duration::from_secs(120),
+            shipped: start + Duration::from_secs(5),
+        };
+        let mut hold = Some(littleguy_core::sprite_hold::busy_soon());
+        {
+            let waits = wait(&mut jobs, &parts, &mut closing, &rest, &mut hold);
+            let early = tokio::time::timeout(Duration::from_secs(60), waits).await;
+            assert!(early.is_err(), "it still lingers");
+        }
+        assert!(hold.is_none() && parts.lingers());
+        let next = wait(&mut jobs, &parts, &mut closing, &rest, &mut hold).await;
+        assert!(matches!(next, Next::End));
+        assert_eq!(start.elapsed(), Duration::from_secs(120));
     }
 }

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+#[cfg(feature = "subthreads")]
 use std::time::Duration;
 
 use autumn_harvest_agent::{RunId, Tool, ToolContext, ToolEffect};

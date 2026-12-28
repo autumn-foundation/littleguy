@@ -2238,6 +2238,7 @@ mod tests {
         };
         assert_eq!(super::subthread_line(&entry), "#3 working: Docs");
         entry.step = Some(crate::protocol::SubthreadStep {
+            number: 1,
             about: String::from("Running cargo test"),
             since_ms: jiff::Timestamp::now().as_millisecond() - 245_000,
         });

@@ -1183,6 +1183,7 @@ impl Threads {
         // tool runs then. So a list never waits for a thread.
         let step = slot.try_lock().ok()?.as_ref()?.parts.live.step_now()?;
         Some(crate::protocol::SubthreadStep {
+            number: step.number,
             about: step.about,
             since_ms: step.since_ms,
         })

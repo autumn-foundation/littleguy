@@ -407,14 +407,14 @@
   let joined = document.getElementById("working") !== null;
   let shownStep = "";
   const follows = () => {
-    const { step: about, since = "" } = document.getElementById("working").dataset;
-    if (since === shownStep) {
+    const { step: about, call = "" } = document.getElementById("working").dataset;
+    if (call === shownStep) {
       return;
     }
-    shownStep = since;
+    shownStep = call;
     endSteps();
     if (about) {
-      step(JSON.stringify({ call: since, phase: "start", about }));
+      step(JSON.stringify({ call, phase: "start", about }));
     }
   };
   if (joined) {

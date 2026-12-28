@@ -60,7 +60,9 @@ without it says only "working", as before.
 
 ## Consequences
 
-- `SubthreadEntry` has a new field `step`, with the line and the start. It is
+- `SubthreadEntry` has a new field `step`, with the line, the start and the
+  number of the call. Two calls can start in one millisecond, so a page tells
+  them apart by the number too. It is
   left out when there is none, so an older client reads the list as before.
   The chat of zerg can show it too.
 - The list of the page asks every ten seconds. A call that is shorter often

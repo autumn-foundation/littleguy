@@ -2554,6 +2554,9 @@ pub struct SubthreadEntry {
 /// The tool call that a side thread runs now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubthreadStep {
+    /// Its number in the conversation. Two calls can start in one
+    /// millisecond, so the start does not tell them apart.
+    pub number: u64,
     /// What it does, as one short line such as `Running cargo test`.
     pub about: String,
     /// When it started, in epoch milliseconds.
@@ -2561,6 +2564,14 @@ pub struct SubthreadStep {
 }
 
 impl SubthreadStep {
+    /// What tells this step from each other one of its thread. The numbers
+    /// start again when the daemon of the thread opens again, so the start
+    /// is a part of it.
+    #[must_use]
+    pub fn key(&self) -> String {
+        format!("{}-{}", self.since_ms, self.number)
+    }
+
     /// The step as the owner reads it at `now_ms`.
     #[must_use]
     pub fn line(&self, now_ms: i64) -> String {
@@ -4812,10 +4823,11 @@ mod tests {
             assert_eq!(serde_json::from_str::<Response>(&wire).unwrap(), answer);
         }
         let step = SubthreadStep {
+            number: 2,
             about: String::from("Running make"),
             since_ms: 30,
         };
-        let wire = r#"{"about":"Running make","since_ms":30}"#;
+        let wire = r#"{"number":2,"about":"Running make","since_ms":30}"#;
         assert_eq!(serde_json::to_string(&step).unwrap(), wire);
         assert_eq!(serde_json::from_str::<SubthreadStep>(wire).unwrap(), step);
     }

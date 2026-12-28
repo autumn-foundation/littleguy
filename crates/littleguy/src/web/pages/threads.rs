@@ -372,14 +372,14 @@ fn joined(entry: &SubthreadEntry, turns: &[Turn]) -> Markup {
 /// `step`. The chat script shows the step, and keeps the box locked while
 /// the element is there.
 fn running(id: SubthreadId, at: usize, last: &str, step: Option<&SubthreadStep>) -> Markup {
-    let since = step.map(|step| step.since_ms);
+    let key = step.map(SubthreadStep::key);
     let mut src = format!("{}/ended?before={at}&key={last}", path(id));
-    if let Some(since) = since {
-        src = format!("{src}&step={since}");
+    if let Some(key) = &key {
+        src = format!("{src}&step={key}");
     }
     html! {
         div #working hidden hx-get=(src) hx-trigger=(TURN_EVERY) hx-swap="outerHTML"
-            data-step=[step.map(|step| &step.about)] data-since=[since] {}
+            data-step=[step.map(|step| &step.about)] data-call=[key] {}
     }
 }
 
@@ -388,8 +388,8 @@ fn running(id: SubthreadId, at: usize, last: &str, step: Option<&SubthreadStep>)
 pub(super) struct Joined {
     before: usize,
     key: String,
-    /// When the tool call that the page shows started.
-    step: Option<i64>,
+    /// The key of the tool call that the page shows.
+    step: Option<String>,
 }
 
 /// The turns after the turn `index` with the key `key`. A page that showed
@@ -423,7 +423,7 @@ pub(super) async fn ended(
         .filter(|entry| entry.phase == SubthreadPhase::Working);
     if let Some(entry) = works {
         let step = entry.step.as_ref();
-        if step.map(|step| step.since_ms) == query.step {
+        if step.map(SubthreadStep::key) == query.step {
             return StatusCode::NO_CONTENT.into_response();
         }
         return running(id, query.before, &query.key, step).into_response();
@@ -513,6 +513,7 @@ mod tests {
             created_ms: 0,
             active_ms: 0,
             step: Some(SubthreadStep {
+                number: 1,
                 about: String::from("Running make"),
                 since_ms: now_ms() - 245_000,
             }),
@@ -530,17 +531,25 @@ mod tests {
     fn a_page_that_waits_for_a_turn_knows_its_tool_call() {
         let id = SubthreadId::new(3).unwrap();
         let step = SubthreadStep {
+            number: 7,
             about: String::from("Running <b>"),
             since_ms: 40,
         };
         let shown = running(id, 1, "k", Some(&step)).into_string();
         assert!(
-            shown.contains(r#"hx-get="/threads/3/ended?before=1&amp;key=k&amp;step=40""#),
+            shown.contains(r#"hx-get="/threads/3/ended?before=1&amp;key=k&amp;step=40-7""#),
             "{shown}"
         );
         assert!(
-            shown.contains(r#"data-step="Running &lt;b&gt;" data-since="40""#),
+            shown.contains(r#"data-step="Running &lt;b&gt;" data-call="40-7""#),
             "{shown}"
+        );
+        // A call that started in the same millisecond is another one.
+        let other = SubthreadStep { number: 8, ..step };
+        assert!(
+            running(id, 1, "k", Some(&other))
+                .into_string()
+                .contains("step=40-8")
         );
         let thinks = running(id, 1, "k", None).into_string();
         assert!(!thinks.contains("step"), "{thinks}");

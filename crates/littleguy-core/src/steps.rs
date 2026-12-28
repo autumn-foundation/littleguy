@@ -10,6 +10,8 @@ use crate::brief_wait::span;
 /// A tool call that runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
+    /// Its number among the calls of its conversation.
+    pub number: u64,
     /// What it does, as one short line ([`crate::activity::activity`]).
     pub about: String,
     /// When it started, in epoch milliseconds.
@@ -19,7 +21,7 @@ pub struct Step {
 /// The calls that run now, in the order of their starts.
 #[derive(Debug, Default)]
 pub struct Steps {
-    running: Vec<(u64, Step)>,
+    running: Vec<Step>,
     started: u64,
 }
 
@@ -28,23 +30,23 @@ impl Steps {
     /// that comes back ends it.
     pub fn start(&mut self, about: &str, now_ms: i64) -> u64 {
         self.started = self.started.wrapping_add(1);
-        let step = Step {
+        self.running.push(Step {
+            number: self.started,
             about: about.to_owned(),
             since_ms: now_ms,
-        };
-        self.running.push((self.started, step));
+        });
         self.started
     }
 
     /// Notes that the call `number` ended. A second end changes nothing.
     pub fn end(&mut self, number: u64) {
-        self.running.retain(|(running, _)| *running != number);
+        self.running.retain(|step| step.number != number);
     }
 
     /// The call that started last and still runs.
     #[must_use]
     pub fn now(&self) -> Option<&Step> {
-        self.running.last().map(|(_, step)| step)
+        self.running.last()
     }
 }
 

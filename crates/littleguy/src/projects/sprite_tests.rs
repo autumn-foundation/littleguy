@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use autumn_harvest_agent::{RunId, Tool, ToolContext, ToolEffect};
 use base64::Engine as _;
@@ -49,6 +50,10 @@ struct State {
     gone: bool,
     /// Whether `read` and `list` fail as a Sprite that does not answer.
     down: bool,
+    /// A sync notes whether the checkout of the thread with this number is
+    /// held while it runs.
+    #[cfg(feature = "subthreads")]
+    watch: Option<(Arc<crate::subthreads::holds::Holds>, u64)>,
 }
 
 /// A fake zerg with the project Sprite of `app`.
@@ -256,6 +261,18 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
         return json_answer(&mut socket, 404, &json!({"error": "no project Sprite"})).await;
     }
     if route == "sync" {
+        #[cfg(feature = "subthreads")]
+        {
+            let watch = state.lock().unwrap().watch.clone();
+            if let Some((holds, seat)) = watch {
+                let turn = holds.checkout("app", seat);
+                let held = tokio::time::timeout(Duration::from_millis(20), turn)
+                    .await
+                    .is_err();
+                let word = format!("checkout held={held}");
+                state.lock().unwrap().seen.push(word);
+            }
+        }
         let (status, value) = sync(state, query["commit"], query["discard"] == "true", &body);
         return json_answer(&mut socket, status, &value).await;
     }
@@ -1425,6 +1442,27 @@ mod own_sprite {
                 None
             );
         }
+    }
+
+    /// A drop from the main chat removes the git folder that the threads
+    /// share. It takes the checkout of each thread first.
+    #[tokio::test]
+    async fn a_thread_holds_its_checkout_while_its_sync_runs() {
+        let (_rig, holds, _main, third, _fourth) = chats().await;
+        third.fake.state.lock().unwrap().watch = Some((Arc::clone(&holds), 3));
+        third.ok("project_sync", json!({})).await;
+        let seen = third.fake.seen();
+        assert!(
+            seen.contains(&String::from("checkout held=true")),
+            "{seen:?}"
+        );
+        // The lock goes back with the answer.
+        let turn = holds.checkout("app", 3);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), turn)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]

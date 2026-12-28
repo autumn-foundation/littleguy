@@ -959,6 +959,15 @@ async fn sync(
     let (target, note) = fetch_target(projects, project, &git, topic).await?;
     #[cfg(feature = "project-sprite")]
     if sprite {
+        // The send of a thread gives the refs back while it runs. This lock
+        // keeps the git folder until the marks stand: a drop from the main
+        // chat takes it first.
+        #[cfg(feature = "subthreads")]
+        let _writes = if projects.owns(project) {
+            projects.checkout(project).await
+        } else {
+            None
+        };
         #[cfg(feature = "subthreads")]
         let git = if projects.owns(project) {
             let own = projects.git(project);

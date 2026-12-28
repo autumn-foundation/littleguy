@@ -163,6 +163,15 @@ schema version. Four reads change:
   `subthread_show`, which reads one row by its key. `cargo xtask profile
   sql --threads 365` measures one minute of the page, and
   `docs/sql-profiles/thread-looks/` keeps the counters.
+- **The reads of the fetch log.** The Sources page took the hosts, the
+  totals and the thin reasons of a window from three statements over the same
+  rows, and SQLite sorted the rows to group them. Now one statement hands
+  back each row of the window, and the store counts it in a map. The `fetches`
+  view of `run_log` takes its counts from the same walk. A `GROUP BY host,
+  thin` is one statement too, but its sort is most of the work, so it saves
+  only a seventh of the instructions. `cargo xtask profile sql --logs 90`
+  measures the reads, and `docs/sql-profiles/source-reads/` keeps the
+  counters.
 
 ## Consequences
 

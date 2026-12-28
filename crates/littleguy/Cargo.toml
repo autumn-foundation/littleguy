@@ -143,7 +143,9 @@ sandbox = ["autumn-harvest/sandbox-activities", "autumn-harvest-agent/sandbox", 
 scripts = ["sandbox", "littleguy-stores/scripts", "dep:sha2", "dep:tokio-util"]
 # `[jobs]`: `start_job`, `job_status`, `job_wait` and `job_cancel`. A job
 # runs code outside the turn, with the limits of `[jobs]`, holds the Sprite
-# while it runs, and books a wake when it ends (ADR `background-jobs`).
+# while it runs, and books a wake when it ends (ADR `background-jobs`). A job
+# with `project` runs on the project Sprite of that project, with no `[jobs]`
+# section.
 # Needs `sandbox`.
 jobs = ["sandbox", "dep:tokio-util", "dep:base64"]
 # `[sandbox] approve = "auto"`: a reviewer model decides each call that

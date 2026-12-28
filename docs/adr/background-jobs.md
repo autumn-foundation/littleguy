@@ -145,7 +145,53 @@ sequenceDiagram
   responsive while it runs.
 - The owner bounds each job, and the number of jobs, in the config.
 - A job works on the code and files that it is given and the copied
-  workspace. To build in a project, the model calls `run_code` with the
-  project, which runs on its project Sprite (ADR
-  `a-project-runs-on-its-own-sprite`).
-- A live output tail and jobs that survive a restart stay open.
+  workspace. To build in a project, the model names the project, and the
+  code runs on its project Sprite (ADR
+  `a-project-runs-on-its-own-sprite`, and the amendment below).
+- A live output tail in the sandbox and jobs that survive a restart stay
+  open.
+
+## Amendment: jobs on a project Sprite
+
+Accepted, 2026-12-27. Mark: "need to extend the jobs tool out to project
+sprites". The `harvest` agent ran `cargo test` in autumn-harvest with
+`run_code` on its project Sprite. The link of the run was cut twice, each
+time about 300 seconds after it opened, and a run there ends with its
+link. zerg ADR `a-sprite-per-project`, amendment "jobs that outlive the
+link", holds the zerg half.
+
+- **`start_job` takes `project`.** The job runs in the work tree of that
+  project, on its project Sprite, for one hour by default and four at most.
+  The tools, the ids, the cap on jobs at once and the wake at the end are
+  those of each other job.
+- **The job needs no link.** zerg starts it apart from the call. `lg` then
+  polls it, each ten seconds at most. The job holds its project Sprite with
+  a task of that Sprite, and `lg` holds its own Sprite as for each job.
+- **It needs no `[jobs]` and no `[sandbox]`.** An agent with a project
+  Sprite gets the job tools. Without `[jobs]`, two jobs run at once, and a
+  call with no `project` is refused.
+- **The rules of `run_code` on a project Sprite hold.** A job there starts
+  unasked, a tick needs the switch of the project, and `args`, `stdin`,
+  `files` and `env` are refused.
+- **`job_status` shows the output while the job runs.** It shows the end of
+  one log, which holds stdout and stderr in order. The answer names the
+  log, so a later run can read all of it.
+- **A failed call to zerg is not the end of a job.** A start gets three
+  tries, and its key starts once. Polls go on for ten minutes without an
+  answer. After that, zerg ends a job that nobody polls.
+- **`run_code` on a project Sprite takes 280 seconds at most**, and 240 by
+  default. A longer one is refused, and the refusal names `start_job`. A
+  build without the feature `jobs` keeps the bound of one hour.
+
+A restart of `lg` still loses the job: the registry is in memory. The code
+then ends within ten minutes, because nobody polls it.
+
+| Option | Result |
+|---|---|
+| A longer timeout for `run_code` | Rejected. The cut is on the link, and the engine ends a tool call after nine minutes. |
+| New tools for project jobs | Rejected. The model would learn two sets of tools for one idea. |
+| `project` on `start_job` | Accepted. |
+
+This needs a zerg with the ops `start`, `poll` and `stop`. An older zerg
+refuses the start, and the tool returns that refusal. The tests use a fake
+zerg. A real project Sprite has not run a job yet.

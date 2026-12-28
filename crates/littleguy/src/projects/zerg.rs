@@ -170,8 +170,27 @@ pub struct RunCall<'a> {
     pub runtime: &'a str,
     /// The code.
     pub code: &'a str,
-    /// The wall clock of the run, from 1 to 3600 seconds.
+    /// The wall clock, in seconds: up to one hour for a run, and up to four
+    /// for a job.
     pub timeout_secs: u64,
+}
+
+/// How a job on a project Sprite goes.
+#[cfg(feature = "jobs")]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct JobSeen {
+    /// `running` or `ended`.
+    pub state: String,
+    /// The exit code of a job that ended. A timeout gives 124.
+    pub exit: Option<i32>,
+    /// `exited`, `timeout`, `stopped`, `unwatched` or `lost`.
+    pub why: Option<String>,
+    /// The hash of the key, which names the log.
+    pub log: String,
+    /// The bytes of the whole log.
+    pub size: u64,
+    /// The end of the log: stdout and stderr in the order that they came.
+    pub tail: String,
 }
 
 /// What a run answered.
@@ -600,6 +619,48 @@ impl Zerg {
             .as_str()
             .map(str::to_owned)
             .ok_or_else(|| ZergError::Answer(String::from("the sync has no `head`")))
+    }
+}
+
+/// The ops of a background job.
+#[cfg(feature = "jobs")]
+impl Zerg {
+    /// Starts `call` as a job, which runs apart from this link. A key starts
+    /// once, so a second call with a key that started changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the call.
+    pub async fn start(&self, project: &str, call: &RunCall<'_>) -> Result<(), ZergError> {
+        let body = json!({
+            "op": "start",
+            "key": call.key,
+            "runtime": call.runtime,
+            "code": call.code,
+            "timeout_secs": call.timeout_secs,
+        });
+        self.op(project, body).await.map(drop)
+    }
+
+    /// How the job of `key` goes. zerg ends a job that nobody polls for ten
+    /// minutes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the call.
+    pub async fn poll(&self, project: &str, key: &str) -> Result<JobSeen, ZergError> {
+        let answer = self.op(project, json!({"op": "poll", "key": key})).await?;
+        serde_json::from_value(answer).map_err(|e| ZergError::Answer(e.to_string()))
+    }
+
+    /// Asks the job of `key` to end. A later poll says how it ended.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the call.
+    pub async fn stop(&self, project: &str, key: &str) -> Result<(), ZergError> {
+        let body = json!({"op": "stop", "key": key});
+        self.op(project, body).await.map(drop)
     }
 }
 

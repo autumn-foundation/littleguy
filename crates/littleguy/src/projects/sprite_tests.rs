@@ -2,7 +2,7 @@
 //! this process that keeps the work tree of the project Sprite in a
 //! folder, and runs real git and real code there.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -38,6 +38,10 @@ struct State {
     seen: Vec<String>,
     /// Each run key that came.
     keys: Vec<String>,
+    /// The answers of the polls of a job, in order. The last one stays.
+    polls: VecDeque<Value>,
+    /// How many starts, stops and polls each fail before one passes.
+    failing: BTreeMap<String, u32>,
     /// Whether `read` and `list` fail as a Sprite that does not answer.
     down: bool,
 }
@@ -252,6 +256,10 @@ async fn serve(mut socket: TcpStream, state: &Arc<Mutex<State>>) {
         let (status, kind, bytes) = run(state, &op);
         return answer(&mut socket, status, kind, &bytes).await;
     }
+    if matches!(name.as_str(), "start" | "poll" | "stop") {
+        let (status, value) = job(state, &name, &op);
+        return json_answer(&mut socket, status, &value).await;
+    }
     if state.lock().unwrap().down && (name == "read" || name == "list") {
         return json_answer(
             &mut socket,
@@ -358,6 +366,42 @@ fn run(state: &Arc<Mutex<State>>, op: &Value) -> (u16, &'static str, Vec<u8>) {
         json!({"exit": exit, "log": hash})
     );
     (200, "application/x-ndjson", lines.into_bytes())
+}
+
+/// The job ops: a start keeps its key, and each poll takes the next answer.
+fn job(state: &Arc<Mutex<State>>, name: &str, op: &Value) -> (u16, Value) {
+    let mut state = state.lock().unwrap();
+    if let Some(left) = state.failing.get_mut(name).filter(|left| **left > 0) {
+        *left -= 1;
+        return (502, json!({"error": "input/output error"}));
+    }
+    let key = op["key"].as_str().unwrap_or_default().to_owned();
+    if name == "start" {
+        state.keys.push(key);
+        return (200, json!({"state": "running", "log": "ab"}));
+    }
+    if !state.keys.contains(&key) {
+        return (400, json!({"error": "no run of this project has that key"}));
+    }
+    if name == "stop" {
+        state.polls = VecDeque::from([seen_job(&json!(143), &json!("stopped"), "half\n")]);
+        return (200, json!({"stopping": true}));
+    }
+    let next = if state.polls.len() > 1 {
+        state.polls.pop_front()
+    } else {
+        state.polls.front().cloned()
+    };
+    (
+        200,
+        next.unwrap_or_else(|| seen_job(&Value::Null, &Value::Null, "so far\n")),
+    )
+}
+
+/// The answer of a poll. A null `why` is a job that runs.
+fn seen_job(exit: &Value, why: &Value, tail: &str) -> Value {
+    let state = if why.is_null() { "running" } else { "ended" };
+    json!({"state": state, "exit": exit, "why": why, "log": "ab", "size": tail.len(), "tail": tail})
 }
 
 fn ops(state: &Arc<Mutex<State>>, name: &str, op: &Value) -> (u16, Value) {
@@ -956,7 +1000,7 @@ async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_
         json!({"project": "app", "runtime": "ruby", "code": "1"}),
         json!({"project": "app", "runtime": "bash", "code": "1", "files": [{"path": "a", "text": "b"}]}),
         json!({"project": "app", "runtime": "bash", "code": "1", "timeout_secs": 0}),
-        json!({"project": "app", "runtime": "bash", "code": "1", "timeout_secs": 3601}),
+        json!({"project": "app", "runtime": "bash", "code": "1", "timeout_secs": 281}),
         json!({"runtime": "bash", "code": "1"}),
     ] {
         assert!(code.execute(bad, &ctx_of("r1", "c3")).await.is_err());
@@ -1253,6 +1297,215 @@ async fn an_unwatched_write_needs_the_switch_of_its_project() {
         )
         .await
         .unwrap();
+}
+
+#[cfg(feature = "jobs")]
+mod jobs {
+    use std::time::Duration;
+
+    use super::super::super::sprite_jobs::{Pace, start_at};
+    use super::*;
+    use crate::jobs::{JobId, Jobs, Places, StartJob};
+
+    const PACE: Pace = Pace {
+        first: Duration::from_millis(5),
+        most: Duration::from_millis(20),
+        give_up: Duration::from_millis(200),
+    };
+
+    /// Jobs with no `[jobs]` section: they run on project Sprites only.
+    fn registry() -> Arc<Jobs> {
+        Arc::new(Jobs::new(None, 2, None, false))
+    }
+
+    fn cargo_test(input: &Value) -> StartJob {
+        let mut whole = json!({"project": "app", "runtime": "bash", "code": "cargo test"});
+        whole
+            .as_object_mut()
+            .unwrap()
+            .extend(input.as_object().unwrap().clone());
+        serde_json::from_value(whole).unwrap()
+    }
+
+    async fn begin(rig: &Rig, jobs: &Arc<Jobs>, call: &str) -> JobId {
+        let job = cargo_test(&json!({}));
+        start_at(jobs, &rig.projects, job, &ctx_of("r1", call), PACE)
+            .await
+            .unwrap()
+    }
+
+    async fn end(jobs: &Jobs, id: &JobId) -> Value {
+        let view = jobs.wait(id.as_str(), Duration::from_secs(20)).await;
+        view.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_job_shows_its_output_while_it_runs_and_ends_with_its_exit() {
+        let (rig, fake) = sprite_rig(false).await;
+        let jobs = registry();
+        let id = begin(&rig, &jobs, "c1").await;
+        let mut view = Value::Null;
+        for _ in 0..200 {
+            view = jobs.status(id.as_str()).unwrap();
+            if view["output_so_far"] == "so far\n" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(view["state"], "running");
+        assert_eq!(view["output_so_far"], "so far\n");
+        assert_eq!(view["project"], "app");
+        // A retry of the call starts nothing more.
+        assert_eq!(begin(&rig, &jobs, "c1").await, id);
+        assert_eq!(fake.state.lock().unwrap().keys.len(), 1);
+        fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(101), &json!("exited"), "1 failed\n")]);
+        let ended = end(&jobs, &id).await;
+        assert_eq!(ended["outcome"], "exited 101");
+        assert_eq!(ended["exit_code"], 101);
+        assert_eq!(ended["stdout"], "1 failed\n");
+        assert_eq!(ended["log"], "/home/sprite/.lg-runs/ab.log");
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_the_sprite_loses_no_job() {
+        let (rig, fake) = sprite_rig(false).await;
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.failing = BTreeMap::from([
+                (String::from("start"), 2),
+                (String::from("poll"), 3),
+                (String::from("stop"), 1),
+            ]);
+        }
+        let jobs = registry();
+        let id = begin(&rig, &jobs, "c1").await;
+        assert!(jobs.cancel(id.as_str()).unwrap());
+        let ended = end(&jobs, &id).await;
+        assert_eq!(ended["outcome"], "cancelled");
+        assert_eq!(ended["stdout"], "half\n");
+    }
+
+    #[tokio::test]
+    async fn a_job_that_zerg_never_starts_leaves_no_job() {
+        let (rig, fake) = sprite_rig(false).await;
+        fake.state.lock().unwrap().failing = BTreeMap::from([(String::from("start"), 9)]);
+        let jobs = registry();
+        let ctx = ctx_of("r1", "c1");
+        let error = start_at(&jobs, &rig.projects, cargo_test(&json!({})), &ctx, PACE)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("input/output error"), "{error}");
+        for _ in 0..200 {
+            if jobs.list()["jobs"] == json!([]) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(jobs.list()["jobs"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn each_end_of_zerg_reads_as_what_happened() {
+        for (exit, why, outcome) in [
+            (124, "timeout", "timed out"),
+            (-1, "lost", "failed: the project Sprite lost it"),
+            (143, "unwatched", "failed: zerg ended it"),
+        ] {
+            let (rig, fake) = sprite_rig(false).await;
+            fake.state.lock().unwrap().polls =
+                VecDeque::from([seen_job(&json!(exit), &json!(why), "")]);
+            let jobs = registry();
+            let id = begin(&rig, &jobs, "c1").await;
+            let ended = end(&jobs, &id).await;
+            let said = ended["outcome"].as_str().unwrap();
+            assert!(said.starts_with(outcome), "{said}");
+            assert_eq!(ended["exit_code"], Value::Null);
+        }
+        // A Sprite that never answers again ends the job here.
+        let (rig, fake) = sprite_rig(false).await;
+        fake.state.lock().unwrap().failing = BTreeMap::from([(String::from("poll"), u32::MAX)]);
+        let jobs = registry();
+        let id = begin(&rig, &jobs, "c1").await;
+        let ended = end(&jobs, &id).await;
+        assert!(
+            ended["outcome"]
+                .as_str()
+                .unwrap()
+                .contains("input/output error"),
+            "{ended}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_job_that_a_project_sprite_does_not_take_never_starts() {
+        let (rig, fake) = sprite_rig(false).await;
+        let jobs = registry();
+        for (bad, why) in [
+            (json!({"project": "local"}), "sprite = true"),
+            (json!({"project": "gone"}), "not a project"),
+            (json!({"args": ["-q"]}), "`args`"),
+            (json!({"runtime": "ruby"}), "runtimes"),
+            (json!({"code": " "}), "`code`"),
+            (json!({"timeout_secs": 14_401}), "14400"),
+            (json!({"timeout_secs": 0}), "14400"),
+        ] {
+            let ctx = ctx_of("r1", "c1");
+            let error = start_at(&jobs, &rig.projects, cargo_test(&bad), &ctx, PACE)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(why), "{error}");
+        }
+        assert_eq!(fake.state.lock().unwrap().keys, Vec::<String>::new());
+        // A tick needs the switch of the project, as for run_code.
+        let attended = Arc::new(Attended::default());
+        let projects = Arc::new(rig.projects.as_ref().clone().with_attended(attended));
+        let ctx = ctx_of("tick", "c");
+        let error = start_at(&jobs, &projects, cargo_test(&json!({})), &ctx, PACE)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("unattended = true"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn start_job_offers_a_project_with_no_jobs_section() {
+        let (rig, _fake) = sprite_rig(false).await;
+        let jobs = registry();
+        let places = Places {
+            sandbox: false,
+            projects: Some(Arc::clone(&rig.projects)),
+        };
+        let tools = crate::jobs::tools(&jobs, &places);
+        let start = &tools[0];
+        let schema = start.input_schema();
+        assert_eq!(schema["required"], json!(["project", "runtime", "code"]));
+        assert_eq!(schema["properties"]["project"]["enum"], json!(["app"]));
+        assert!(schema["properties"]["files"].is_null());
+        assert_eq!(start.effect(), ToolEffect::External);
+        assert!(!start.uses_workspace());
+        let input = json!({"project": "app", "runtime": "bash", "code": "cargo test"});
+        let started = start.execute(input, &ctx_of("r1", "c1")).await.unwrap();
+        assert_eq!(started["state"], "running");
+        let error = start
+            .execute(
+                json!({"runtime": "bash", "code": "ls"}),
+                &ctx_of("r1", "c2"),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("project"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_long_run_points_at_start_job() {
+        let (rig, _fake) = sprite_rig(false).await;
+        let code = SpriteCode::new(None, Arc::clone(&rig.projects));
+        let input =
+            json!({"project": "app", "runtime": "bash", "code": "true", "timeout_secs": 1800});
+        let error = code.execute(input, &ctx_of("r1", "c1")).await.unwrap_err();
+        assert!(error.to_string().contains("start_job"), "{error}");
+        assert!(code.description().contains("start_job"));
+    }
 }
 
 #[tokio::test]

@@ -148,3 +148,32 @@ async fn a_reload_that_turns_plans_on_gives_jobs_a_wake() {
     assert_eq!(backend.runs(), 2);
     assert_eq!(wakes.len(), 1, "the reload gave the jobs a waker");
 }
+
+/// zerg writes no `[jobs]` section. An agent with a project Sprite still
+/// needs the job tools, and the wake at the end of a job.
+#[cfg(feature = "project-sprite")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_sprite_gives_jobs_and_a_wake_with_no_jobs_section() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    config.tools.plans = true;
+    assert!(config.jobs.is_none() && config.sandbox.is_none());
+    let mut daemon = Daemon::open_with(
+        &dir.path().join("lg.db"),
+        &config,
+        Arc::new(MemoryModel::default()),
+        UID,
+        false,
+        Extras::default(),
+    )
+    .unwrap();
+    assert!(daemon.kit.jobs_of(&config, None).is_none());
+    #[cfg(feature = "followups")]
+    assert!(daemon.kit.job_waker(&config).unwrap().is_none());
+    let rig = crate::projects::tests::rig(false);
+    daemon.kit.sprite_projects = Some(Arc::clone(&rig.projects));
+    let jobs = daemon.kit.jobs_of(&config, None).unwrap();
+    assert!(!jobs.has_sandbox());
+    #[cfg(feature = "followups")]
+    assert!(daemon.kit.job_waker(&config).unwrap().is_some());
+}

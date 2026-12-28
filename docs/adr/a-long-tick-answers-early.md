@@ -28,7 +28,8 @@ that age too.
   other status as an answer. This works with each zerg release.
 - **The next call joins the open tick.** It queues no second one.
 - **A tick that is open for 2 hours answers 500.** So an agent whose loop
-  hangs still fails its wake check.
+  hangs still fails its wake check. A tick that found the job queue full
+  for the whole 4 minutes answers 504, because nothing waits or runs for it.
 - **A wake answers 200 only once it is booked.** When the loop is busy for
   the whole 4 minutes, the hook answers 504 and zerg keeps the wake. A retry
   has the same id, so it books no second wake.

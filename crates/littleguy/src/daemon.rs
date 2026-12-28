@@ -4843,6 +4843,10 @@ impl OpenTick {
 pub enum Held {
     /// The tick ended.
     Done(Ticked),
+    /// The job queue stayed full, so no tick waits or runs. The caller
+    /// counts it as a failure: a hung loop with a full queue would
+    /// otherwise look like work for ever.
+    NotQueued,
     /// The tick still waits or runs.
     Working {
         /// How long ago the first caller asked for it.
@@ -5260,20 +5264,16 @@ impl Handle {
     ///
     /// Returns an error when the daemon stops before the tick ends.
     pub async fn hold_tick(&self, hold: Duration) -> Result<Held> {
-        let asked = tokio::time::Instant::now();
-        let until = asked + hold;
+        let until = tokio::time::Instant::now() + hold;
         // A full job queue can hold the send too.
-        let since = match tokio::time::timeout_at(until, self.join_tick()).await {
-            Ok(tick) => {
-                let tick = tick?;
-                let since = tick.since;
-                if let Ok(ticked) = tokio::time::timeout_at(until, tick.ended()).await {
-                    return ticked.map(Held::Done);
-                }
-                since
-            }
-            Err(_) => asked,
+        let Ok(tick) = tokio::time::timeout_at(until, self.join_tick()).await else {
+            return Ok(Held::NotQueued);
         };
+        let tick = tick?;
+        let since = tick.since;
+        if let Ok(ticked) = tokio::time::timeout_at(until, tick.ended()).await {
+            return ticked.map(Held::Done);
+        }
         let status = self.reads.as_ref().and_then(|reads| reads.status());
         Ok(Held::Working {
             age: since.elapsed(),

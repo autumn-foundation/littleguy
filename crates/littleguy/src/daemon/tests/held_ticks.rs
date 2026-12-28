@@ -75,17 +75,17 @@ async fn a_tick_that_the_loop_drops_is_an_error_and_not_work() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_full_job_queue_holds_no_caller_past_its_bound() {
+async fn a_full_job_queue_is_not_work_and_holds_no_caller_past_its_bound() {
     let (handle, mut jobs) = jobs(UID);
     let mut open = Vec::new();
     while let Ok(tick) = tokio::time::timeout(Duration::from_secs(1), handle.send_tick()).await {
         open.push(tick.unwrap());
     }
-    assert!(matches!(
-        handle.hold_tick(HOLD).await.unwrap(),
-        Held::Working { .. }
-    ));
-    // The call that left queued nothing.
+    // However often the caller asks, a hung loop is never work.
+    for _ in 0..2 {
+        assert_eq!(handle.hold_tick(HOLD).await.unwrap(), Held::NotQueued);
+    }
+    // The calls that left queued nothing.
     for _ in &open {
         next_tick(&mut jobs).await;
     }

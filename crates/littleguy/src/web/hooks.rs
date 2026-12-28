@@ -558,6 +558,13 @@ async fn tick(State(state): State<AppState>, headers: HeaderMap) -> Response {
 fn tick_answer(held: &anyhow::Result<Held>, done: &'static str) -> Response {
     let (code, text, status) = match *held {
         Err(_) => return stopping(),
+        Ok(Held::NotQueued) => {
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                "the agent is busy, and its job queue is full\n",
+            )
+                .into_response();
+        }
         Ok(Held::Done(ticked)) if ticked.worked => (StatusCode::OK, done, ticked.status),
         Ok(Held::Done(ticked)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -600,6 +607,9 @@ mod tests {
         assert_eq!(answer.headers()[NEXT_WAKE_HEADER], "7");
         let answer = working(LONGEST_TICK);
         assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // A tick that never reached the loop is not work.
+        let answer = tick_answer(&Ok(Held::NotQueued), "ticked\n");
+        assert_eq!(answer.status(), StatusCode::GATEWAY_TIMEOUT);
         // zerg and the links to a Sprite end a call at 300 seconds.
         assert!(HOLD < Duration::from_secs(300));
     }

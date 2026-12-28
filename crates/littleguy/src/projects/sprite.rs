@@ -674,14 +674,19 @@ pub(super) fn run_key(ctx: &ToolContext) -> String {
     }
 }
 
-/// The wall clock of a run in seconds: `timeout_secs`, or the wall clock
-/// of the engine limits rounded up, or the default.
-fn timeout_of(input: &Value) -> Result<u64, AgentError> {
-    let secs = littleguy_core::tool_args::whole_u64(&input["timeout_secs"]).or_else(|| {
+/// The wall clock that a run asks for, in seconds: `timeout_secs`, or the
+/// wall clock of the engine limits rounded up.
+pub(super) fn asked_secs(input: &Value) -> Option<u64> {
+    littleguy_core::tool_args::whole_u64(&input["timeout_secs"]).or_else(|| {
         littleguy_core::tool_args::whole_u64(&input["limits"]["wall_clock_ms"])
             .map(|ms| ms.div_ceil(1_000))
-    });
-    match secs {
+    })
+}
+
+/// The wall clock of a run in seconds: the one that it asks for, or the
+/// default.
+fn timeout_of(input: &Value) -> Result<u64, AgentError> {
+    match asked_secs(input) {
         None => Ok(DEFAULT_TIMEOUT_SECS),
         Some(secs) if (1..=MAX_TIMEOUT_SECS).contains(&secs) => Ok(secs),
         Some(_) => Err(refuse(format!(

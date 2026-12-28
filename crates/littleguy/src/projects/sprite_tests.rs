@@ -1623,6 +1623,24 @@ mod jobs {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("`args`"), "{error}");
+        // Regression: a job dropped the wall clock of the engine limits, and
+        // ran for the default hour. One above the bound shows that it counts.
+        let long = json!({"project": "app", "runtime": "bash", "code": "cargo test",
+                          "limits": {"wall_clock_ms": 14_400_001}});
+        let error = run_code_at(
+            &background,
+            &rig.projects,
+            &long,
+            &ctx_of("r1", "c3"),
+            times,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("`timeout_secs`"), "{error}");
+        assert_eq!(
+            super::super::asked_secs(&json!({"limits": {"wall_clock_ms": 29_001}})),
+            Some(30)
+        );
     }
 
     #[tokio::test]

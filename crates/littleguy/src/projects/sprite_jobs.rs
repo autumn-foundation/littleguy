@@ -25,7 +25,9 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::sprite::{RUNTIMES, WHERE, check_runtime, refuse_fields, run_key, zerg_failed};
+use super::sprite::{
+    RUNTIMES, WHERE, asked_secs, check_runtime, refuse_fields, run_key, zerg_failed,
+};
 use super::zerg::{JobSeen, RunCall, ZergError};
 use super::{Projects, refuse};
 use crate::jobs::{Ended, Entry, JobId, Jobs, StartJob, Work, now_ms, tail, told};
@@ -125,7 +127,7 @@ pub struct Background {
 #[must_use]
 pub fn takes(input: &Value, most_secs: u64) -> bool {
     let shell = matches!(input["runtime"].as_str(), Some("bash" | "sh"));
-    let asked = littleguy_core::tool_args::whole_u64(&input["timeout_secs"]);
+    let asked = asked_secs(input);
     asked.is_some_and(|secs| secs > most_secs)
         || (shell && input["code"].as_str().is_some_and(runs_cargo))
 }
@@ -164,7 +166,7 @@ pub(super) async fn run_code_at(
         stdin: None,
         files: Vec::new(),
         env: BTreeMap::new(),
-        timeout_secs: littleguy_core::tool_args::whole_u64(&input["timeout_secs"]),
+        timeout_secs: asked_secs(input),
     };
     let Background { jobs, alerts } = background;
     let id = start_at(jobs, projects, job, ctx, pace).await?;

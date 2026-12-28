@@ -151,7 +151,12 @@ impl Open {
         let pin = crate::connect_shared(db)?;
         let side = crate::connect_shared(db)?;
         let page: u32 = side.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-        let file = File::open(db).map_err(|error| io_error(&error))?;
+        // Windows syncs only a handle that may write.
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .open(db)
+            .map_err(|error| io_error(&error))?;
         Ok(Self {
             pin,
             side,

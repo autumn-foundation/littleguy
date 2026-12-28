@@ -36,8 +36,9 @@ assistant leans on, or which sites fail it every time.
 - **It changes nothing.** The read adds no tool and turns no browser on.
   Step 2 of ADR 0063 stays a decision for Mark, now with a number in
   front of him.
-- **The store read.** `SqliteStores::fetch_hosts` groups the rows of the
-  window by host from the `fetch_log_at` index.
+- **The store read.** `SqliteStores::fetch_reads` walks the rows of the
+  window once from the `fetch_log_at` index, and counts the hosts and the
+  thin reasons together (ADR `sql-profiling`).
   `SqliteStores::fetch_log_reach` reads the rows of the log and its
   oldest time from the two ends of its ids, with no scan. The log keeps
   the newest 5,000 rows. When it is full and its oldest row is in the

@@ -104,3 +104,10 @@ or reset came. The validity check caught it: the Rust control went to 242k
 tokens. The runs use `--model openrouter`, the provider whose cap follows
 the listed window. One fake process now serves every op, each on its own
 path, to save load time. No line moved. The two smoke ops are in `smoke.jsonl`.
+
+## Amendment 2, before any GPT-5 op ended
+
+The GPT-5 arm ran over a minute an op on the unoptimized build (130 rounds
+of up to 1.2 MB each). It was stopped with no op complete. It runs from the
+start on the same source built with `opt-level = 1`. The edge classes run
+last there. No line moved.

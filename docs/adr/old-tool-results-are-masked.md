@@ -33,7 +33,9 @@ request, and the provider bills the whole window again each time.
   the op masks the same results and the cache holds. A steer of the owner
   adds a user message, not an answer, so it does not move the mask. The
   first request of each message writes the cache from the newly masked
-  result on.
+  result on. An answer that the answer check rejected ends no op: the
+  engine asks again in the same one. `window_cap::history_end` is this
+  rule, and each wrapper of the model stack calls it.
 - **A large result becomes a placeholder.** A result of more than
   `mask_tool_results_over` characters becomes one line: the tool, the size,
   and that the model can call the tool again. A smaller result stays,

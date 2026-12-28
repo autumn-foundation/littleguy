@@ -64,6 +64,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
+use autumn_harvest_agent::answer_check::RETRY_NOTE;
 use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
     StopReason, TokenUsage,
@@ -1155,11 +1156,26 @@ pub fn opening(messages: &[Value]) -> Option<usize> {
 }
 
 /// The index of the last assistant message with no tool call: the answer
-/// that ended the previous op.
+/// that ended the previous op. An answer that the answer check rejected
+/// ended no op.
+///
+/// `window_cap::history_end` of the `littleguy` crate is the same rule over
+/// the messages of the engine. Its test `window_cap::readers` fails when
+/// the two drift.
 fn last_answer(messages: &[Value]) -> Option<usize> {
-    messages
-        .iter()
-        .rposition(|m| m["role"] == "assistant" && !holds(m, "tool_use"))
+    messages.iter().enumerate().rposition(|(at, m)| {
+        m["role"] == "assistant"
+            && !holds(m, "tool_use")
+            && !messages.get(at + 1).is_some_and(is_retry)
+    })
+}
+
+/// Whether `message` is the note of the engine after a rejected answer.
+fn is_retry(message: &Value) -> bool {
+    message["role"] == "user"
+        && message["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with(RETRY_NOTE))
 }
 
 /// Whether `message` holds a content block of the type `kind`.

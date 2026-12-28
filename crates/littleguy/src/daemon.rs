@@ -4014,7 +4014,8 @@ impl Daemon {
 
     /// The clean-up of each block that needs room after `passes`, once for
     /// each state of the blocks (ADR `memory-makes-room`). `None` when no
-    /// block needs room, the clean-up is off, or it ran for this state.
+    /// block needs room, the clean-up is off, or it ran for this state. A
+    /// block whose last clean-up waits for the owner gets none.
     ///
     /// # Errors
     ///
@@ -4058,7 +4059,22 @@ impl Daemon {
                 refusals.push(String::from("memory block \"memory\" is full"));
             }
         }
-        let due = crate::cleanup::due(&blocks, &refusals, context, &sizes);
+        let mut due = crate::cleanup::due(&blocks, &refusals, context, &sizes);
+        if due.is_empty() {
+            return Ok(None);
+        }
+        let labelled = crate::cleanup::labelled(&blocks);
+        // The edits of the last clean-up can still wait for the owner. Their
+        // block gets no other clean-up until the owner decides on them. A
+        // build without the held list cannot decide or expire them, so an
+        // edit from an earlier build holds nothing back.
+        let waiting = if cfg!(feature = "held-memory") {
+            stores.held_waiting()?
+        } else {
+            Vec::new()
+        };
+        blocks.retain(|block| !crate::cleanup::waits_for_owner(block, &scope, &waiting));
+        due.retain(|due| blocks.iter().any(|block| block.label == due.label));
         if due.is_empty() {
             return Ok(None);
         }
@@ -4070,7 +4086,6 @@ impl Daemon {
         // the clean-up ran, that look plans no second one.
         let bare = crate::cleanup::due(&blocks, &[], context, &sizes);
         let bare = (!bare.is_empty()).then(|| crate::cleanup::key(&bare, &blocks, &[], &sizes));
-        let labelled = crate::cleanup::labelled(&blocks);
         let names: Vec<&str> = due.iter().map(|block| block.label.as_str()).collect();
         tracing::info!(blocks = ?names, "a memory block needs room: a clean-up follows");
         Ok(Some(Room {

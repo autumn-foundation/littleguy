@@ -12,7 +12,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use autumn_harvest_agent::AgentError;
 use autumn_plugin_aletheiadb::aletheiadb::core::interning::GLOBAL_INTERNER;
@@ -20,6 +20,7 @@ use autumn_plugin_aletheiadb::{
     AletheiaDb, AletheiaDbError, HistoryEntry, NodeView, ReadTx, Result as DbResult, SemanticQuery,
     SimilarityHit, WriteTx,
 };
+use littleguy_core::awake_limit::{awake_left, slice};
 use littleguy_core::latency::{self, Histogram};
 use serde_json::{Map, Value};
 
@@ -27,11 +28,12 @@ use super::graph::{
     CLEAR, DERIVED, EDIT_KEY, EMBEDDING, ENTITY, EPISODE, FACT, FINDING, GOAL, IDEA, LOG,
     LOG_ENTRY, LOG_KEY, META, NOTE, PAGE, SCOPE, SCRIPT, SKILL, SUBJECT, TOOL,
 };
-use super::{AletheiaStores, agent, now_ms};
+use super::{AletheiaStores, CALL_TIMEOUT_MS, agent, now_ms};
 use crate::memory_health::{
     CallStats, Disk, Health, History, LabelCount, LastError, MemoryEdge, MemoryNode, NodeDetail,
     NodeVersion, Part, Versions, Wal,
 };
+use crate::sql_profile;
 
 /// Each label that littleguy writes, in the order that a page lists them.
 pub const LABELS: [&str; 19] = [
@@ -96,10 +98,10 @@ pub struct Calls {
 }
 
 impl Calls {
-    /// Counts one call of `kind` that took from `started` to now.
-    fn record<T>(&self, kind: Kind, started: Instant, result: &DbResult<T>) {
+    /// Counts one call of `kind` that ran for `took`.
+    fn record<T>(&self, kind: Kind, took: Duration, result: &DbResult<T>) {
         let counter = &self.kinds[kind.index()];
-        counter.latency.record(started.elapsed());
+        counter.latency.record(took);
         if let Err(error) = result {
             counter
                 .errors
@@ -160,6 +162,37 @@ impl Calls {
     }
 }
 
+/// Runs `call`, and fails it after `limit_ms` of awake time. A pause of the
+/// machine does not count: see [`awake_left`].
+async fn within<T>(
+    limit_ms: u64,
+    operation: &'static str,
+    call: impl Future<Output = DbResult<T>>,
+) -> DbResult<T> {
+    let mut call = std::pin::pin!(call);
+    let mut left = limit_ms;
+    while left > 0 {
+        let from = tokio::time::Instant::now();
+        tokio::select! {
+            // At a wake the answer and the timer are often both ready. The
+            // answer wins.
+            biased;
+            out = &mut call => return out,
+            () = tokio::time::sleep(Duration::from_millis(slice(left))) => {}
+        }
+        let gap = u64::try_from(from.elapsed().as_millis()).unwrap_or(u64::MAX);
+        left = awake_left(left, gap);
+    }
+    Err(AletheiaDbError::Timeout(limit_ms, operation.to_owned()))
+}
+
+/// The time from `started` to now, less the pauses of the Sprite.
+fn awake_since(started: Instant) -> Duration {
+    let now = Instant::now();
+    now.saturating_duration_since(started)
+        .saturating_sub(sql_profile::global().paused_within(started, now))
+}
+
 /// The client of AletheiaDB, with each call counted.
 #[derive(Debug)]
 pub(crate) struct Db {
@@ -182,15 +215,19 @@ impl Db {
     }
 
     /// Runs one call, counts it, and holds the Sprite while it runs (issue
-    /// #289). A pause would freeze the call, and its timeout would count
-    /// the pause, so the call would fail on the next wake. The guard covers
-    /// every caller, held work or not. A call of a few milliseconds holds
-    /// nothing.
-    async fn timed<T>(&self, kind: Kind, call: impl Future<Output = DbResult<T>>) -> DbResult<T> {
+    /// #289). The guard covers every caller, held work or not. A call of a
+    /// few milliseconds holds nothing, and a Sprite can pause in it. So the
+    /// limit and the latency leave the pauses out.
+    async fn timed<T>(
+        &self,
+        kind: Kind,
+        operation: &'static str,
+        call: impl Future<Output = DbResult<T>>,
+    ) -> DbResult<T> {
         let _busy = littleguy_core::sprite_hold::busy_soon();
         let started = Instant::now();
-        let result = call.await;
-        self.calls.record(kind, started, &result);
+        let result = within(CALL_TIMEOUT_MS, operation, call).await;
+        self.calls.record(kind, awake_since(started), &result);
         result
     }
 
@@ -200,7 +237,7 @@ impl Db {
         F: FnOnce(&ReadTx<'_>) -> DbResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.timed(Kind::Read, self.inner.read(body)).await
+        self.timed(Kind::Read, "read", self.inner.read(body)).await
     }
 
     /// [`AletheiaDb::write`], counted.
@@ -209,7 +246,8 @@ impl Db {
         F: FnOnce(&mut WriteTx<'_>) -> DbResult<T> + Send + 'static,
         T: Send + 'static,
     {
-        self.timed(Kind::Write, self.inner.write(body)).await
+        self.timed(Kind::Write, "write", self.inner.write(body))
+            .await
     }
 
     /// Counts an error that a write found after it committed, so health
@@ -223,25 +261,35 @@ impl Db {
         &self,
         query: &SemanticQuery,
     ) -> DbResult<Vec<SimilarityHit>> {
-        self.timed(Kind::Search, self.inner.semantic_search(query))
-            .await
+        self.timed(
+            Kind::Search,
+            "semantic_search",
+            self.inner.semantic_search(query),
+        )
+        .await
     }
 
     /// [`AletheiaDb::get_node`], counted. Only tests read one node by id.
     #[cfg(test)]
     pub(crate) async fn get_node(&self, id: u64) -> DbResult<NodeView> {
-        self.timed(Kind::Node, self.inner.get_node(id)).await
+        self.timed(Kind::Node, "get_node", self.inner.get_node(id))
+            .await
     }
 
     /// [`AletheiaDb::node_history`], counted.
     pub(crate) async fn node_history(&self, id: u64) -> DbResult<Vec<HistoryEntry>> {
-        self.timed(Kind::Node, self.inner.node_history(id)).await
+        self.timed(Kind::Node, "node_history", self.inner.node_history(id))
+            .await
     }
 
     /// [`AletheiaDb::temporal_vector_snapshot_count`], counted.
     pub(crate) async fn temporal_vector_snapshot_count(&self) -> DbResult<Option<usize>> {
-        self.timed(Kind::Engine, self.inner.temporal_vector_snapshot_count())
-            .await
+        self.timed(
+            Kind::Engine,
+            "temporal_vector_snapshot_count",
+            self.inner.temporal_vector_snapshot_count(),
+        )
+        .await
     }
 
     /// [`AletheiaDb::with_engine`], counted.
@@ -255,8 +303,12 @@ impl Db {
         E: Into<AletheiaDbError>,
         T: Send + 'static,
     {
-        self.timed(Kind::Engine, self.inner.with_engine(operation, run))
-            .await
+        self.timed(
+            Kind::Engine,
+            operation,
+            self.inner.with_engine(operation, run),
+        )
+        .await
     }
 }
 
@@ -628,14 +680,61 @@ mod tests {
         assert!(in_engine >= 1, "an engine call runs under a guard");
     }
 
+    /// Regression for the ticks of 2026-12-28: a Sprite paused in the middle
+    /// of a read, and the limit counted the pause. The read then failed at
+    /// the wake, though the store was fast.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_a_pause_freezes_answers_at_the_wake() {
+        let stores = Arc::new(
+            AletheiaStores::open_in_memory(Arc::new(HashingEmbedder::default()), 0)
+                .await
+                .unwrap(),
+        );
+        let (wake, asleep) = std::sync::mpsc::channel::<()>();
+        let (began, begins) = tokio::sync::oneshot::channel();
+        let reader = Arc::clone(&stores);
+        let read = tokio::spawn(async move {
+            reader
+                .db
+                .read(move |_| {
+                    let _ = began.send(());
+                    let _ = asleep.recv();
+                    Ok(7)
+                })
+                .await
+        });
+        begins.await.unwrap();
+        // The pause: the clock runs ten minutes on, and no code runs.
+        tokio::time::advance(Duration::from_mins(10)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        wake.send(()).unwrap();
+        assert_eq!(read.await.unwrap().unwrap(), 7);
+        let read = &stores.db.calls().stats()[0];
+        assert_eq!((read.kind.as_str(), read.errors), ("read", 0));
+        assert!(stores.db.calls().last_error().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_hangs_on_an_awake_machine_ends_at_its_limit() {
+        let from = tokio::time::Instant::now();
+        let hung = std::future::pending::<DbResult<()>>();
+        let error = within(120_000, "read", hung).await.unwrap_err();
+        assert_eq!(error.to_string(), "timed out after 120000ms: read");
+        let took = from.elapsed();
+        assert!(took >= Duration::from_secs(120), "{took:?}");
+        assert!(took < Duration::from_secs(121), "{took:?}");
+    }
+
     #[test]
     fn a_failed_call_counts_and_keeps_its_error() {
         let calls = Calls::default();
-        let started = Instant::now();
-        calls.record(Kind::Search, started, &Ok::<_, AletheiaDbError>(()));
+        let took = Duration::from_millis(1);
+        calls.record(Kind::Search, took, &Ok::<_, AletheiaDbError>(()));
         calls.record::<()>(
             Kind::Search,
-            started,
+            took,
             &Err(AletheiaDbError::InvalidInput(String::from(
                 "the query is empty",
             ))),

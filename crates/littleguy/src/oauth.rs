@@ -1426,6 +1426,104 @@ proxy = { base_url = "https://eu.widgets.example.com" }
         assert!(path_for(&db).exists());
     }
 
+    /// The callers that hold no key of the San Mateo listener: a web page
+    /// in the browser of the owner, and a page that rebinds its own name
+    /// to loopback. The forged token has the shape of a real key.
+    const STRANGERS: [(&str, Option<&str>); 3] = [
+        ("127.0.0.1", None),
+        ("127.0.0.1", Some("Bearer sk_lg_forged")),
+        ("attacker.example", None),
+    ];
+
+    /// The open routes that may answer a stranger with success. Each one
+    /// serves fixed text and no data of the owner.
+    const FIXED_PAGES: [&str; 2] = ["/health", "/openapi.yaml"];
+
+    /// The path of `route` with real names in it, so that only the missing
+    /// key stops the call.
+    fn stranger_path(route: &str) -> String {
+        let path = route
+            .replace("{env}", ENVIRONMENT)
+            .replace("{key}", "acme")
+            .replace("{name}", "acme")
+            .replace("{id}", "c-1")
+            .replace("{*path}", "v1/items");
+        format!(
+            "{path}?provider_config_key=acme&connectionId=c-1&session=forged\
+             &connect_session_token=forged&state=forged&code=forged\
+             &response_type=code&client_id=https://attacker.example/app.json\
+             &redirect_uri=https://attacker.example/back"
+        )
+    }
+
+    /// The San Mateo listener holds the accounts of the owner, and any page
+    /// in the browser of the owner can send it a request. This test walks
+    /// each route that the listener serves. A route with a key refuses a
+    /// stranger. An open route gives no data, changes no account and calls
+    /// no other server.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_san_mateo_route_refuses_a_caller_with_no_key() {
+        const ACCESS: &str = "at-sentinel-of-the-owner";
+        let dir = tempfile::tempdir().unwrap();
+        let fake = MemoryTransport::new();
+        let config = section("acme", Some("LG_ACME_SECRET"));
+        let connections = start(&dir.path().join("lg.db"), &config, &fake)
+            .await
+            .unwrap();
+        import(&connections, "acme", ACCESS, "mark").await;
+        let before = connections.list().await.unwrap();
+        assert_eq!(before.len(), 1);
+        let browser = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        for route in san_mateo::api::ROUTES {
+            let methods = match route.method {
+                "ANY" => vec!["GET", "POST", "DELETE"],
+                one => vec![one],
+            };
+            for method in methods {
+                for (host, token) in STRANGERS {
+                    let what = format!("{method} {} to {host}", route.path);
+                    let url = format!("{}{}", connections.server_url(), stranger_path(route.path));
+                    let mut call = browser
+                        .request(method.parse().unwrap(), url)
+                        .header("host", host)
+                        .header("provider-config-key", "acme")
+                        .header("connection-id", "c-1")
+                        .header("content-type", "application/json")
+                        .body(r#"{"type": "url_verification", "challenge": "x"}"#);
+                    if let Some(token) = token {
+                        call = call.header("authorization", token);
+                    }
+                    let answer = call.send().await.unwrap();
+                    let status = answer.status();
+                    let headers = format!("{:?}", answer.headers());
+                    let body = answer.text().await.unwrap();
+                    if route.secret_key {
+                        assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{what}");
+                    } else if !FIXED_PAGES.contains(&route.path) {
+                        assert!(status.is_client_error(), "{what} gives {status}");
+                    }
+                    for secret in [ACCESS, CLIENT_SECRET] {
+                        let leaks = body.contains(secret) || headers.contains(secret);
+                        assert!(!leaks, "{what} gives a secret of the owner");
+                    }
+                }
+            }
+        }
+
+        assert_eq!(fake.requests().len(), 0, "no stranger reaches a provider");
+        assert_eq!(connections.list().await.unwrap(), before);
+        let kept = access_token(&connections, "acme", "c-1").await.unwrap();
+        assert!(kept == ACCESS, "the account keeps its token");
+        let integrations = connections.san.list_integrations(ENVIRONMENT).await;
+        assert_eq!(integrations.unwrap().len(), 1);
+        connections.stop().await;
+    }
+
     /// A GitHub App integration keeps its public link, and a connect goes
     /// straight to the install page of the app. GitHub then calls back
     /// with the installation id (San Mateo 0.2, ADR 0042).

@@ -25,9 +25,10 @@ use super::reembed::{EMBEDDED, Settings, input};
 use super::{AletheiaStores, agent, now_ms};
 use crate::memory_health::Fill;
 
-/// The time that one scan of a label gets: the most that the engine allows.
-/// A wake of the machine in the middle can use up the default of 30 s.
-const SCAN_TIME: Duration = Duration::from_mins(5);
+/// The time that one scan of a label gets. The engine reads a clock that
+/// runs through a pause of the Sprite, so a shorter time fails the scan at
+/// the wake. The limit of the call around the scan counts awake time only.
+const SCAN_TIME: Duration = Duration::from_millis(super::CLOCK_LIMIT_MS as u64);
 
 /// True when `node` has no vector of `dims` values.
 pub(super) fn waits(node: &NodeView, dims: usize) -> bool {

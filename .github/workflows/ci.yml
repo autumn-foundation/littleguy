@@ -50,6 +50,8 @@ jobs:
         run: cargo xtask fmt
       - name: Clippy, pedantic and nursery, warnings denied
         run: cargo xtask clippy
+      - name: Shipped code uses each dependency
+        run: cargo xtask unused-deps
 
   test:
     name: Tests

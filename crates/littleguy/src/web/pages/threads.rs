@@ -19,7 +19,7 @@ use super::{
     conversation, cursor_end, memory_alert, note, page, pending, signed, thread_turns, turn,
     turn_key, unread,
 };
-use crate::protocol::{SubthreadEntry, SubthreadPhase};
+use crate::protocol::{SubthreadEntry, SubthreadPhase, SubthreadStep};
 
 /// The time between two reads of the list.
 const LIST_EVERY: &str = "every 10s, lg-threads";
@@ -95,7 +95,14 @@ fn links(entries: &[SubthreadEntry], open: Option<SubthreadId>) -> Markup {
     }
 }
 
-/// One thread of the list. An idle thread says nothing after its name.
+/// The time now, in epoch milliseconds.
+fn now_ms() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+/// One thread of the list. An idle thread says nothing after its name. A
+/// thread that runs a tool call says what the call does (ADR
+/// `a-side-thread-says-what-it-does-now`).
 fn link(entry: &SubthreadEntry, open: Option<SubthreadId>) -> Markup {
     let state = match entry.phase {
         SubthreadPhase::Working => Some("working"),
@@ -108,6 +115,16 @@ fn link(entry: &SubthreadEntry, open: Option<SubthreadId>) -> Markup {
             span.name { (entry.name()) }
             @if let Some(state) = state {
                 " " span.state.(state) { (entry.phase.label()) }
+            }
+            @if let Some(step) = &entry.step {
+                @let now = now_ms();
+                // A narrow list cuts the call, and never the time.
+                " " span.step title=(step.line(now)) {
+                    span.about { (step.about) }
+                    @if let Some(time) = littleguy_core::steps::time(step.since_ms, now) {
+                        " " span { "(" (time) ")" }
+                    }
+                }
             }
         }
     }
@@ -298,7 +315,7 @@ pub(super) async fn show(
                 },
                 pending: &cards,
                 polls: &html! {
-                    @if entry.phase == SubthreadPhase::Working { (running(id, turns)) }
+                    @if entry.phase == SubthreadPhase::Working { (joined(&entry, turns)) }
                 },
                 send: (entry.phase != SubthreadPhase::Archived).then(|| format!("{base}/chat")).as_deref(),
                 draft: "",
@@ -342,16 +359,37 @@ fn head(entry: &SubthreadEntry, csrf: &str) -> Markup {
     }
 }
 
-/// The element that waits for a turn that ran when the page opened. The
-/// page shows `turns`. The chat script keeps the box locked while it is
-/// there.
-fn running(id: SubthreadId, turns: &[Turn]) -> Markup {
+/// The element that waits for the turn of `entry`, which ran when the page
+/// opened. The page shows `turns`.
+fn joined(entry: &SubthreadEntry, turns: &[Turn]) -> Markup {
     let last = turns.last().map(turn_key).unwrap_or_default();
     let at = turns.len().saturating_sub(1);
-    html! {
-        div #working hidden hx-get=(format!("{}/ended?before={at}&key={last}", path(id)))
-            hx-trigger=(TURN_EVERY) hx-swap="outerHTML" {}
+    running(entry.id, at, &last, entry.step.as_ref())
+}
+
+/// The element that waits for a turn of the thread `id`. The page shows the
+/// turns up to the one at `at` with the key `last`, and the tool call
+/// `step`. The chat script shows the step, and keeps the box locked while
+/// the element is there.
+fn running(id: SubthreadId, at: usize, last: &str, step: Option<&SubthreadStep>) -> Markup {
+    let since = step.map(|step| step.since_ms);
+    let mut src = format!("{}/ended?before={at}&key={last}", path(id));
+    if let Some(since) = since {
+        src = format!("{src}&step={since}");
     }
+    html! {
+        div #working hidden hx-get=(src) hx-trigger=(TURN_EVERY) hx-swap="outerHTML"
+            data-step=[step.map(|step| &step.about)] data-since=[since] {}
+    }
+}
+
+/// What a page with a running turn shows already.
+#[derive(Debug, Deserialize)]
+pub(super) struct Joined {
+    before: usize,
+    key: String,
+    /// When the tool call that the page shows started.
+    step: Option<i64>,
 }
 
 /// The turns after the turn `index` with the key `key`. A page that showed
@@ -367,13 +405,14 @@ fn after<'a>(turns: &'a [Turn], index: usize, key: &str) -> &'a [Turn] {
 }
 
 /// The turns that came since the page opened, once the turn ended. Until
-/// then it answers with no content, and the page asks again.
+/// then the page asks again. It gets the tool call that runs now when that
+/// is not the one that it shows, and no content otherwise.
 #[get("/threads/{id}/ended")]
 pub(super) async fn ended(
     State(state): State<AppState>,
     session: Session,
     Path(id): Path<SubthreadId>,
-    Query(query): Query<ThreadQuery>,
+    Query(query): Query<Joined>,
 ) -> Response {
     let web = match signed(&state, &session, true).await {
         Ok(web) => web,
@@ -381,9 +420,13 @@ pub(super) async fn ended(
     };
     let works = one(&web, id)
         .await
-        .is_some_and(|entry| entry.phase == SubthreadPhase::Working);
-    if works {
-        return StatusCode::NO_CONTENT.into_response();
+        .filter(|entry| entry.phase == SubthreadPhase::Working);
+    if let Some(entry) = works {
+        let step = entry.step.as_ref();
+        if step.map(|step| step.since_ms) == query.step {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        return running(id, query.before, &query.key, step).into_response();
     }
     let answer = ask(&web, within(id, Request::Thread)).await;
     html! {
@@ -458,6 +501,49 @@ mod tests {
                 text: (*text).to_owned(),
             })
             .collect()
+    }
+
+    #[test]
+    fn the_list_says_what_a_thread_does_and_for_how_long() {
+        let entry = SubthreadEntry {
+            id: SubthreadId::new(3).unwrap(),
+            title: Some(String::from("Docs")),
+            phase: SubthreadPhase::Working,
+            opener: crate::protocol::SubthreadOpener::Owner,
+            created_ms: 0,
+            active_ms: 0,
+            step: Some(SubthreadStep {
+                about: String::from("Running make"),
+                since_ms: now_ms() - 245_000,
+            }),
+        };
+        let shown = link(&entry, None).into_string();
+        assert!(
+            shown.contains(
+                r#"title="Running make (4m)"><span class="about">Running make</span> <span>(4m)</span>"#
+            ),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_page_that_waits_for_a_turn_knows_its_tool_call() {
+        let id = SubthreadId::new(3).unwrap();
+        let step = SubthreadStep {
+            about: String::from("Running <b>"),
+            since_ms: 40,
+        };
+        let shown = running(id, 1, "k", Some(&step)).into_string();
+        assert!(
+            shown.contains(r#"hx-get="/threads/3/ended?before=1&amp;key=k&amp;step=40""#),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(r#"data-step="Running &lt;b&gt;" data-since="40""#),
+            "{shown}"
+        );
+        let thinks = running(id, 1, "k", None).into_string();
+        assert!(!thinks.contains("step"), "{thinks}");
     }
 
     #[test]

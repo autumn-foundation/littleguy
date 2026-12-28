@@ -23,7 +23,7 @@ pub struct Feature {
 
 /// Every feature of `lg` that turns an integration on, in the order of
 /// `Cargo.toml`.
-pub const ALL: [Feature; 81] = [
+pub const ALL: [Feature; 82] = [
     Feature {
         name: "discord",
         on: cfg!(feature = "discord"),
@@ -347,6 +347,10 @@ pub const ALL: [Feature; 81] = [
     Feature {
         name: "thread-notices",
         on: cfg!(feature = "thread-notices"),
+    },
+    Feature {
+        name: "thread-steps",
+        on: cfg!(feature = "thread-steps"),
     },
 ];
 

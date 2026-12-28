@@ -2142,8 +2142,14 @@ fn subthread_line(entry: &SubthreadEntry) -> String {
         SubthreadOpener::Owner => "",
         SubthreadOpener::Assistant => " (opened by the assistant)",
     };
+    let doing = entry.step.as_ref().map_or_else(String::new, |step| {
+        format!(
+            "\n   {}",
+            step.line(jiff::Timestamp::now().as_millisecond())
+        )
+    });
     format!(
-        "{} {}: {}{opener}",
+        "{} {}: {}{opener}{doing}",
         entry.id,
         entry.phase.label(),
         entry.name()
@@ -2219,6 +2225,28 @@ fn render_pairs(entries: &[PairEntry]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_thread_line_says_what_the_thread_does_now() {
+        let mut entry = super::SubthreadEntry {
+            id: littleguy_core::SubthreadId::new(3).unwrap(),
+            title: Some(String::from("Docs")),
+            phase: crate::protocol::SubthreadPhase::Working,
+            opener: super::SubthreadOpener::Owner,
+            created_ms: 0,
+            active_ms: 0,
+            step: None,
+        };
+        assert_eq!(super::subthread_line(&entry), "#3 working: Docs");
+        entry.step = Some(crate::protocol::SubthreadStep {
+            about: String::from("Running cargo test"),
+            since_ms: jiff::Timestamp::now().as_millisecond() - 245_000,
+        });
+        assert_eq!(
+            super::subthread_line(&entry),
+            "#3 working: Docs\n   Running cargo test (4m)"
+        );
+    }
+
     use super::*;
     use crate::protocol::{ScriptFault, chat_of};
 

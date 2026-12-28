@@ -17,7 +17,9 @@ use super::*;
 #[derive(Debug, Default)]
 pub(super) struct CountingBackend {
     pub(super) runs: AtomicUsize,
-    network: bool,
+    pub(super) network: bool,
+    /// With a gate, each run waits for a permit first.
+    pub(super) gate: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl SandboxBackend for CountingBackend {
@@ -35,20 +37,26 @@ impl SandboxBackend for CountingBackend {
         _cancel: CancellationToken,
     ) -> autumn_harvest::sandbox::runtime::BoxFuture<'_, Result<SandboxOutcome, SandboxError>> {
         self.runs.fetch_add(1, Ordering::SeqCst);
-        Box::pin(std::future::ready(Ok(SandboxOutcome {
-            status: RunStatus::Exited { code: 0 },
-            stdout: String::from("hi\n"),
-            stderr: String::new(),
-            stdout_bytes: 3,
-            stderr_bytes: 0,
-            stdout_truncated: false,
-            stderr_truncated: false,
-            outputs: Vec::new(),
-            skipped_outputs: Vec::new(),
-            duration_ms: 1,
-            isolation: IsolationLevel::Process,
-            image: None,
-        })))
+        let gate = self.gate.clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            Ok(SandboxOutcome {
+                status: RunStatus::Exited { code: 0 },
+                stdout: String::from("hi\n"),
+                stderr: String::new(),
+                stdout_bytes: 3,
+                stderr_bytes: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+                outputs: Vec::new(),
+                skipped_outputs: Vec::new(),
+                duration_ms: 1,
+                isolation: IsolationLevel::Process,
+                image: None,
+            })
+        })
     }
 }
 
@@ -2564,6 +2572,67 @@ async fn a_stopped_op_that_waits_for_a_decision_ends_at_once() {
     );
 }
 
+/// A stop also ends the code of an op that asks nobody (issue #760).
+#[cfg(feature = "acp")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_op_runs_no_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(None, 3600);
+    config.sandbox.as_mut().unwrap().approve = littleguy_core::SandboxApprove::Dangerous;
+    let runtime = crate::sandbox::runtime_on(
+        Arc::clone(&backend) as Arc<dyn SandboxBackend>,
+        config.sandbox.as_ref().unwrap(),
+    )
+    .unwrap();
+    let extras = Extras {
+        sandbox: Some(runtime),
+        ..Extras::default()
+    };
+    let model = Arc::new(StopsFirst::default());
+    let db = dir.path().join("lg.db");
+    let shared = Arc::clone(&model) as Arc<dyn AgentModel>;
+    let mut daemon = Daemon::open_with(&db, &config, shared, UID, false, extras).unwrap();
+    model.live.set(daemon.live()).unwrap();
+    daemon
+        .handle_request(UID, request("s-1", "run echo hi"))
+        .await;
+    assert!(model.stopped.load(Ordering::SeqCst));
+    assert_eq!(backend.runs.load(Ordering::SeqCst), 0);
+}
+
+/// A chat page shows a code call as it shows each other call (issue #761).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_call_shows_in_the_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(CountingBackend::default());
+    let mut config = sandbox_config(None, 3600);
+    config.sandbox.as_mut().unwrap().approve = littleguy_core::SandboxApprove::Dangerous;
+    let mut daemon = open_sandboxed(&dir.path().join("lg.db"), &config, &backend);
+    let (pieces, mut seen) = tokio::sync::mpsc::channel(64);
+    daemon.live().watch("w-1", pieces, true);
+    let ran = daemon
+        .handle_request(UID, request("w-1", "run echo hi"))
+        .await;
+    assert_eq!(reply_text(&ran), "ran: hi");
+    let calls: Vec<_> = std::iter::from_fn(|| seen.try_recv().ok())
+        .filter_map(|piece| match piece {
+            live::Piece::Tool(call) => Some((call.phase, call.about)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            (
+                crate::protocol::ToolPhase::Start,
+                Some(String::from("Running echo hi"))
+            ),
+            (crate::protocol::ToolPhase::Done, None),
+        ]
+    );
+}
+
 /// The config of an agent that codes in a project on its heartbeats, as
 /// Mark set up autumn-coder: code with the network that asks the owner
 /// each time while the owner is there, and the project `app`. With `on`,
@@ -2654,6 +2723,9 @@ async fn a_heartbeat_in_a_project_that_is_on_runs_its_build() {
         1,
         "the build ran: {outcome}"
     );
+    // The tick log names the call (issue #761).
+    #[cfg(feature = "self-debug")]
+    assert!(outcome.contains("called run_code"), "{outcome}");
 }
 
 /// With the project off, the heartbeat does not build, and the model reads

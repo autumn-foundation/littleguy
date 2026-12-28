@@ -1197,6 +1197,7 @@ impl Kit {
             preapproved: Arc::clone(self.untrusted.preapproved()),
             #[cfg(feature = "project-sprite")]
             projects: self.sprite_projects.clone(),
+            live: Arc::clone(&self.live),
         }
     }
 

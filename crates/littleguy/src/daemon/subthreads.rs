@@ -390,6 +390,7 @@ fn entry_of(thread: &Subthread) -> SubthreadEntry {
         },
         created_ms: thread.created_ms,
         active_ms: thread.active_ms,
+        step: None,
     }
 }
 
@@ -1167,6 +1168,46 @@ impl Threads {
         Ok(stores.subthread_of_approval(id)?)
     }
 
+    /// The tool call that `thread` runs now. `None` while it does not work,
+    /// while the model thinks, and while its daemon opens or closes.
+    #[cfg(feature = "thread-steps")]
+    fn step(&self, thread: &Subthread) -> Option<crate::protocol::SubthreadStep> {
+        if thread.phase != Phase::Working {
+            return None;
+        }
+        let slot = {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots.get(&thread.id).cloned()?
+        };
+        // The slot is locked only while a daemon opens or closes, and no
+        // tool runs then. So a list never waits for a thread.
+        let step = slot.try_lock().ok()?.as_ref()?.parts.live.step_now()?;
+        Some(crate::protocol::SubthreadStep {
+            about: step.about,
+            since_ms: step.since_ms,
+        })
+    }
+
+    /// `thread` as the protocol shows it, with what it does now.
+    #[cfg(feature = "thread-steps")]
+    fn entry(&self, thread: &Subthread) -> SubthreadEntry {
+        SubthreadEntry {
+            step: self.step(thread),
+            ..entry_of(thread)
+        }
+    }
+
+    /// `thread` as the protocol shows it. This build does not know what it
+    /// does now.
+    #[cfg(not(feature = "thread-steps"))]
+    #[expect(
+        clippy::unused_self,
+        reason = "a build with thread-steps asks the daemon of the thread"
+    )]
+    fn entry(&self, thread: &Subthread) -> SubthreadEntry {
+        entry_of(thread)
+    }
+
     /// The list of the threads.
     fn listing(&self) -> Result<Response> {
         let threads = match self.seed()?.stores(false)? {
@@ -1174,7 +1215,7 @@ impl Threads {
             None => Vec::new(),
         };
         Ok(Response::Subthreads {
-            entries: threads.iter().map(entry_of).collect(),
+            entries: threads.iter().map(|thread| self.entry(thread)).collect(),
         })
     }
 
@@ -1187,7 +1228,7 @@ impl Threads {
         Ok(found.map_or_else(
             || unknown(id),
             |thread| Response::Subthread {
-                entry: entry_of(&thread),
+                entry: self.entry(&thread),
             },
         ))
     }

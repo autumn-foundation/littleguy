@@ -2544,6 +2544,28 @@ pub struct SubthreadEntry {
     pub created_ms: i64,
     /// When it last changed, in epoch milliseconds.
     pub active_ms: i64,
+    /// The tool call that it runs now (ADR
+    /// `a-side-thread-says-what-it-does-now`). `None` while it rests or
+    /// thinks, and from a build without `thread-steps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<SubthreadStep>,
+}
+
+/// The tool call that a side thread runs now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubthreadStep {
+    /// What it does, as one short line such as `Running cargo test`.
+    pub about: String,
+    /// When it started, in epoch milliseconds.
+    pub since_ms: i64,
+}
+
+impl SubthreadStep {
+    /// The step as the owner reads it at `now_ms`.
+    #[must_use]
+    pub fn line(&self, now_ms: i64) -> String {
+        littleguy_core::steps::line(&self.about, self.since_ms, now_ms)
+    }
 }
 
 impl SubthreadEntry {
@@ -4770,6 +4792,7 @@ mod tests {
             opener: SubthreadOpener::Owner,
             created_ms: 10,
             active_ms: 20,
+            step: None,
         };
         assert_eq!(entry.name(), "Thread #3");
         let shape = r#"{"id":3,"phase":"waiting","opener":"owner","created_ms":10,"active_ms":20}"#;
@@ -4788,6 +4811,13 @@ mod tests {
             assert_eq!(serde_json::to_string(&answer).unwrap(), wire);
             assert_eq!(serde_json::from_str::<Response>(&wire).unwrap(), answer);
         }
+        let step = SubthreadStep {
+            about: String::from("Running make"),
+            since_ms: 30,
+        };
+        let wire = r#"{"about":"Running make","since_ms":30}"#;
+        assert_eq!(serde_json::to_string(&step).unwrap(), wire);
+        assert_eq!(serde_json::from_str::<SubthreadStep>(wire).unwrap(), step);
     }
 
     #[test]

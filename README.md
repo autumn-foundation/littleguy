@@ -2182,6 +2182,17 @@ direct message names the thread and has the same buttons, and a press works
 at once, also while the main chat is busy
 ([ADR](docs/adr/a-side-thread-asks-in-the-chat.md)).
 
+A thread that runs a tool call says what the call does, and for how long:
+
+```
+#3 working: Fix the login test
+   Running cargo test (4m)
+```
+
+The list beside the chat shows the same line, and the main chat reads it when
+you ask it about a thread
+([ADR](docs/adr/a-side-thread-says-what-it-does-now.md)).
+
 ## Hooks
 
 A host that sleeps, such as a Fly Sprite, fires no timer while it is

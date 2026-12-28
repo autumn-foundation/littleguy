@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use smop::prelude::*;
 
+mod answers;
 mod pages;
 mod threads;
 
@@ -94,6 +95,15 @@ pub struct DaemonArgs {
     /// close of the thread around it.
     #[arg(long, default_value_t = 0)]
     pub thread: u32,
+    /// Stream each answer in this many pieces, from a model server on a
+    /// loopback port. The offline model answers in one piece, and a real
+    /// model sends one piece for each token or few. The summary prints the
+    /// cost of the read of one piece.
+    #[arg(long, default_value_t = 0)]
+    pub answer: u32,
+    /// The API of the server of `--answer`.
+    #[arg(long, value_enum, default_value = "claude")]
+    pub wire: answers::Wire,
     /// Profile a restart. A daemon with no valgrind takes the messages and
     /// stops. Then the tool runs the next start of that daemon, until its
     /// socket opens. The summary prints the cost of the start and of the
@@ -383,12 +393,16 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     let socket = home.join("lg.sock");
     let log = out.join(format!("daemon.{}.stderr", args.tool.name()));
 
+    let model = match args.answer {
+        0 => Model::Offline,
+        pieces => Model::Streams(args.wire, answers::serve(args.wire, pieces)?),
+    };
     let start = Instant::now();
     let limit = Duration::from_secs(args.start_secs);
     if args.restart {
         // The messages of a restart run natively: only the next start is
         // under the tool.
-        let mut serve = serve_command(Process::new(&lg), &home, &socket, &log)?;
+        let mut serve = serve_command(Process::new(&lg), model, &home, &socket, &log)?;
         let mut filler = Daemon::spawn(&mut serve)?;
         wait_for(&socket, &mut filler, limit)?;
         send(&lg, &home, &socket, args.messages, topic_message)?;
@@ -400,7 +414,7 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     }
     let mut valgrind = Process::new("valgrind");
     valgrind.args(valgrind_args(args.tool, &out)).arg(&lg);
-    let mut serve = serve_command(valgrind, &home, &socket, &log)?;
+    let mut serve = serve_command(valgrind, model, &home, &socket, &log)?;
     println!("$ {serve:?}");
     let mut daemon = Daemon {
         child: serve.spawn().context("starting valgrind")?,
@@ -443,14 +457,30 @@ pub fn daemon(root: &Path, args: &DaemonArgs) -> Result<()> {
     summarize(&out, args)
 }
 
-/// `lg serve` with the offline model on the files of `home`, as arguments
-/// of `runner`: `lg` itself, or valgrind with `lg` as its last argument.
-fn serve_command(mut runner: Process, home: &Path, socket: &Path, log: &Path) -> Result<Process> {
+/// The model of the profiled daemon.
+#[derive(Debug, Clone, Copy)]
+enum Model {
+    /// The offline model of `lg`. It answers in one piece.
+    Offline,
+    /// The server of `--answer` at this address.
+    Streams(answers::Wire, std::net::SocketAddr),
+}
+
+/// `lg serve` with `model` on the files of `home`, as arguments of
+/// `runner`: `lg` itself, or valgrind with `lg` as its last argument.
+fn serve_command(
+    mut runner: Process,
+    model: Model,
+    home: &Path,
+    socket: &Path,
+    log: &Path,
+) -> Result<Process> {
+    runner.arg("--socket").arg(socket).arg("serve");
+    match model {
+        Model::Offline => runner.args(["--model", "offline"]),
+        Model::Streams(wire, _) => runner.args(wire.args()),
+    };
     runner
-        .arg("--socket")
-        .arg(socket)
-        .arg("serve")
-        .args(["--model", "offline"])
         .arg("--config")
         .arg(home.join("lg.toml"))
         .arg("--db")
@@ -466,6 +496,9 @@ fn serve_command(mut runner: Process, home: &Path, socket: &Path, log: &Path) ->
         .stdin(Stdio::null())
         .stdout(File::create(log)?)
         .stderr(File::create(log)?.try_clone()?);
+    if let Model::Streams(wire, at) = model {
+        runner.envs(wire.env(at));
+    }
     Ok(runner)
 }
 
@@ -773,8 +806,9 @@ fn summarize(out: &Path, args: &DaemonArgs) -> Result<()> {
                     }
                 }
             }
-            for line in read_lines(&tree)
+            for line in answers::line(&tree, args.wire, args.messages, args.answer)
                 .into_iter()
+                .chain(read_lines(&tree))
                 .chain(pages::lines(&tree, args.pages))
                 .chain(threads::lines(&tree, args.thread))
             {

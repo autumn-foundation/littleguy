@@ -46,6 +46,7 @@ cargo xtask profile daemon --messages 45 --idle 60  # and the idle tick
 cargo xtask profile daemon --messages 45 --reads 10 # and the reads of the owner
 cargo xtask profile daemon --messages 45 --pages 10 # and the chat page and its polls
 cargo xtask profile daemon --messages 10 --thread 10 # and messages to a side thread
+cargo xtask profile daemon --answer 1000           # and answers that stream
 cargo xtask profile daemon --messages 300 --restart # only the next start
 ```
 
@@ -80,6 +81,13 @@ The daemon of a thread opens for a message (ADR
 message in the loop of the thread, and of the build of the daemon, the
 profile reload and the close. A message that comes within two minutes finds
 the daemon open, so the N messages share one open.
+
+With `--answer N` a model server on a loopback port streams each answer
+in N pieces, as a remote model does while it writes. `--wire` picks the
+API that it speaks: `claude`, the default, `openai` or `plan`. The summary prints
+the cost of the read of one piece. A client that reads slower than the
+server writes takes some pieces together, so compare that line and not the
+total.
 
 With `--restart` a daemon with no valgrind takes the messages and stops,
 and the tool runs only its next start. The summary then prints the cost of

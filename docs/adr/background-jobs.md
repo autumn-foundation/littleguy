@@ -186,8 +186,7 @@ link", holds the zerg half.
   default. A longer one is refused, and the refusal names `start_job`. A
   build without the feature `jobs` keeps the bound of one hour.
 
-A restart of `lg` still loses the job: the registry is in memory. The code
-then ends within ten minutes, because nobody polls it.
+A restart of `lg` lost such a job at first. The amendment below keeps it.
 
 | Option | Result |
 |---|---|
@@ -198,3 +197,50 @@ then ends within ten minutes, because nobody polls it.
 This needs a zerg with the ops `start`, `poll` and `stop`. An older zerg
 refuses the start, and the tool returns that refusal. The tests use a fake
 zerg. A real project Sprite has not run a job yet.
+
+## Amendment: cargo runs in the background
+
+Accepted, 2026-12-28. Mark, about a long test run: "it should never hold up
+the agent", "it should be a fire and alert when its done", and "thats how
+most cargo things should work . . . clippy, etc." Until then a job was a
+choice of the model. It often called `run_code`, or `job_wait` in a loop,
+and its turn stood still.
+
+- **`run_code` starts a job by itself.** With `project`, a `cargo` command
+  that may take minutes goes to a job on the project Sprite: `build`,
+  `test`, `clippy` and each other command that is not on a short list of
+  quick ones, such as `fmt` and `tree`. A run with a `timeout_secs` above 280
+  goes there too, where it was refused before. Each other command runs
+  directly, as before.
+- **A quick end still answers at once.** `run_code` looks at the job for ten
+  seconds. A build with nothing to do then answers with its exit code and
+  its output. A longer one answers with the job id, and the turn goes on.
+- **The answer says what comes next.** While a job runs, the tools tell the
+  assistant that it wakes at the end, and not to wait. `job_wait` waits one
+  minute at most. That holds where a wake comes. A side thread gets no wake,
+  so it keeps the wait of eight minutes, and it holds up only itself. An
+  assistant with `[tools] plans` off keeps it too.
+- **The alert always comes.** The wake at the end of a job takes no place in
+  the chain of ten wakes, as the report of a side thread takes none.
+  Before, the eleventh job since the last message of the owner ended in
+  silence. The wake names the project, the log and the side thread that
+  started the job.
+- **A restart keeps the job.** The table `kept_jobs` holds each running job
+  on a project Sprite. The next daemon follows it again under the same id,
+  and holds its project for the same conversation. zerg ends a job that
+  nobody polls for ten minutes, so a longer stop ends the job, and the wake
+  says so.
+
+A wake is an unattended run. In a project whose `unattended` switch is off,
+the assistant can read the result and tell the owner. It changes files again
+after the next message of the owner.
+
+The check for `cargo` reads words, not the shell grammar. A `cargo` command
+inside a script is not found, and then runs directly for 280 seconds at most.
+
+| Option | Result |
+|---|---|
+| Tell the model in its prompt to use `start_job` | Rejected. It is the state that failed: the model had the choice. |
+| Every `run_code` in a project as a job | Rejected. A job costs a start, a poll and one place of the jobs at once, and an `ls` needs none of them. |
+| `cargo` and each long run as a job, with a short look first | Accepted. |
+| No look, so each `cargo` run wakes the assistant | Rejected. A check of two seconds would cost a whole turn. |

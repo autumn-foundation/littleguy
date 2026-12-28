@@ -191,8 +191,19 @@ impl Projects {
         self
     }
 
+    /// The tools for the conversation at `seat`, with the holds of this
+    /// one.
+    #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+    pub(super) fn at_seat(&self, seat: u64) -> Self {
+        let mut projects = self.clone();
+        if let Some(conversation) = &mut projects.conversation {
+            conversation.seat = seat;
+        }
+        projects
+    }
+
     /// The seat of the conversation.
-    fn seat(&self) -> u64 {
+    pub(super) fn seat(&self) -> u64 {
         self.conversation.as_ref().map_or(MAIN_SEAT, |c| c.seat)
     }
 

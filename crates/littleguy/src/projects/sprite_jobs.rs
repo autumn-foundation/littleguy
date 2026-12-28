@@ -6,15 +6,21 @@
 //! its project Sprite awake with a task of that Sprite, and zerg ends a job
 //! that nobody polls for ten minutes.
 //!
+//! A `cargo` command in `run_code` goes this way too, so a long build never
+//! holds up the turn ([`run_code`]). The job outlives a restart of `lg`, and
+//! [`resume`] follows it again.
+//!
 //! The registry of `crate::jobs` holds the job as it holds each other one:
 //! the same ids, the same tools and the same wake at the end.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_harvest_agent::{AgentError, ToolContext};
 use littleguy_core::{Project, call_key};
+use littleguy_stores::kept_jobs::KeptJob;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -22,13 +28,193 @@ use tokio::time::Instant;
 use super::sprite::{RUNTIMES, WHERE, check_runtime, refuse_fields, run_key, zerg_failed};
 use super::zerg::{JobSeen, RunCall, ZergError};
 use super::{Projects, refuse};
-use crate::jobs::{Ended, Entry, JobId, Jobs, StartJob, Work, now_ms, tail};
+use crate::jobs::{Ended, Entry, JobId, Jobs, StartJob, Work, now_ms, tail, told};
 
 /// The default wall clock of a job, in seconds.
 const DEFAULT_SECS: u64 = 3_600;
 
 /// The longest wall clock of a job, in seconds. zerg has the same bound.
-const MAX_SECS: u64 = 4 * 3_600;
+pub(super) const MAX_SECS: u64 = 4 * 3_600;
+
+/// How long `run_code` waits for the end of a job that it started. A build
+/// with nothing to do ends in this time, and needs no alert.
+const DIRECT: Duration = Duration::from_secs(10);
+
+/// How long the store keeps a job whose project left the config, in
+/// milliseconds: a day.
+const ORPHAN_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The `cargo` commands that end in seconds, so they need no job.
+const QUICK_CARGO: [&str; 18] = [
+    "add",
+    "clean",
+    "fmt",
+    "generate-lockfile",
+    "help",
+    "info",
+    "init",
+    "locate-project",
+    "login",
+    "metadata",
+    "new",
+    "owner",
+    "pkgid",
+    "read-manifest",
+    "remove",
+    "search",
+    "tree",
+    "version",
+];
+
+/// The words that may come before a command in a shell.
+const PREFIXES: [&str; 15] = [
+    "!", "command", "do", "elif", "else", "env", "exec", "if", "nice", "nohup", "then", "time",
+    "timeout", "until", "while",
+];
+
+/// The options of `cargo` before its command that take a value.
+const CARGO_VALUES: [&str; 3] = ["--color", "--config", "-C"];
+
+/// Whether the shell code `code` runs a `cargo` command that may take
+/// minutes: a build, a test, a lint or a command that this list does not
+/// know. It reads words, not the shell grammar. A miss runs the code as each
+/// other code, and a false match only makes it a job.
+pub(super) fn runs_cargo(code: &str) -> bool {
+    code.replace("\\\n", " ")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(|line| line.split([';', '&', '|', '(', ')', '{', '}', '`']))
+        .any(slow_cargo)
+}
+
+/// Whether the shell command `command` is a `cargo` command that may take
+/// minutes.
+fn slow_cargo(command: &str) -> bool {
+    let mut words = command.split_whitespace().skip_while(|word| {
+        PREFIXES.contains(word)
+            || word.starts_with('-')
+            || word.starts_with(|c: char| c.is_ascii_digit())
+            || (word.contains('=') && !word.starts_with('='))
+    });
+    if words.next().and_then(|word| word.rsplit('/').next()) != Some("cargo") {
+        return false;
+    }
+    while let Some(word) = words.next() {
+        if CARGO_VALUES.contains(&word) {
+            words.next();
+        } else if !word.starts_with(['-', '+']) {
+            return !QUICK_CARGO.contains(&word);
+        }
+    }
+    // `cargo --version` and `cargo` alone.
+    false
+}
+
+/// The jobs that `run_code` starts, and whether a wake tells this
+/// conversation of their end.
+#[derive(Debug, Clone)]
+pub struct Background {
+    /// The jobs of the daemon.
+    pub jobs: Arc<Jobs>,
+    /// Whether a wake tells this conversation that a job ended.
+    pub alerts: bool,
+}
+
+/// Whether the `run_code` call `input` runs as a job: a `cargo` command that
+/// may take minutes, or a run that asks for more than `most_secs`.
+#[must_use]
+pub fn takes(input: &Value, most_secs: u64) -> bool {
+    let shell = matches!(input["runtime"].as_str(), Some("bash" | "sh"));
+    let asked = littleguy_core::tool_args::whole_u64(&input["timeout_secs"]);
+    asked.is_some_and(|secs| secs > most_secs)
+        || (shell && input["code"].as_str().is_some_and(runs_cargo))
+}
+
+/// Runs the `run_code` call `input` as a job. A job that ends in a few
+/// seconds answers with its end. Each other one answers with its id, and
+/// its end wakes the assistant.
+///
+/// # Errors
+///
+/// Returns why the job is refused, or why zerg did not start it.
+pub async fn run_code(
+    background: &Background,
+    projects: &Arc<Projects>,
+    input: &Value,
+    ctx: &ToolContext,
+) -> Result<Value, AgentError> {
+    run_code_at(background, projects, input, ctx, (PACE, DIRECT)).await
+}
+
+/// [`run_code`] with the times of `pace`, and a wait of `direct`.
+pub(super) async fn run_code_at(
+    background: &Background,
+    projects: &Arc<Projects>,
+    input: &Value,
+    ctx: &ToolContext,
+    (pace, direct): (Pace, Duration),
+) -> Result<Value, AgentError> {
+    refuse_fields(projects, input)?;
+    let field = |name| super::text(input, name).map(str::to_owned);
+    let job = StartJob {
+        project: Some(field("project")?),
+        runtime: field("runtime")?,
+        code: field("code")?,
+        args: Vec::new(),
+        stdin: None,
+        files: Vec::new(),
+        env: BTreeMap::new(),
+        timeout_secs: littleguy_core::tool_args::whole_u64(&input["timeout_secs"]),
+    };
+    let Background { jobs, alerts } = background;
+    let id = start_at(jobs, projects, job, ctx, pace).await?;
+    let view = tokio::select! {
+        view = jobs.wait(id.as_str(), direct) => view?,
+        () = ctx.cancel.cancelled() => {
+            jobs.cancel(id.as_str()).ok();
+            return Err(refuse("the run was cancelled, so its job stops"));
+        }
+    };
+    Ok(told(view, *alerts))
+}
+
+/// Follows each job that an older daemon left on a project Sprite.
+pub fn resume(jobs: &Arc<Jobs>, projects: &Arc<Projects>) {
+    resume_at(jobs, projects, PACE);
+}
+
+/// [`resume`] with the times of `pace`.
+pub(super) fn resume_at(jobs: &Arc<Jobs>, projects: &Arc<Projects>, pace: Pace) {
+    for kept in jobs.lost() {
+        let Ok(project) = projects.project(&kept.project).cloned() else {
+            if now_ms().saturating_sub(kept.started_ms) > ORPHAN_MS {
+                jobs.forget(&kept.id);
+            }
+            continue;
+        };
+        #[cfg(feature = "subthreads")]
+        let projects = Arc::new(projects.at_seat(kept.seat));
+        #[cfg(not(feature = "subthreads"))]
+        let projects = Arc::clone(projects);
+        let remote = Remote {
+            #[cfg(feature = "subthreads")]
+            _work_tree: projects.hold_for_job(&project),
+            seat: kept.seat,
+            projects,
+            project,
+            key: kept.run.clone(),
+            pace,
+        };
+        let entry = remote.entry(&kept.runtime);
+        let followed = jobs.resume(&kept, entry, |work| async move {
+            Some(remote.follow(&work).await)
+        });
+        match followed {
+            Ok(id) => tracing::info!(job = %id, "a job goes on after a restart"),
+            Err(error) => tracing::warn!(%error, job = %kept.id, "a job was not followed"),
+        }
+    }
+}
 
 /// The tries of a start. A key starts once, so a try after a lost answer
 /// starts nothing twice.
@@ -159,15 +345,14 @@ pub(super) async fn start_at(
     let remote = Remote {
         #[cfg(feature = "subthreads")]
         _work_tree: projects.hold_for_job(&project),
+        seat: seat_of(projects),
         projects: Arc::clone(projects),
         project,
         key: run_key(ctx),
         pace,
     };
-    let entry = Entry {
-        runtime: job.runtime.clone(),
-        project: Some(remote.project.name.clone()),
-    };
+    let entry = remote.entry(&job.runtime);
+    let (registry, call) = (Arc::clone(jobs), call_key(ctx));
     let (told, started) = oneshot::channel();
     let id = jobs.enter(&call_key(ctx), entry, |work| async move {
         let begun = remote.begin(&job, timeout_secs).await;
@@ -176,6 +361,7 @@ pub(super) async fn start_at(
         if failed {
             return None;
         }
+        registry.keep(&remote.kept(&work, &job.runtime, call));
         Some(remote.follow(&work).await)
     })?;
     tokio::select! {
@@ -190,8 +376,22 @@ pub(super) async fn start_at(
     Ok(id)
 }
 
+/// The seat of the conversation of `projects`.
+#[cfg(feature = "subthreads")]
+fn seat_of(projects: &Projects) -> u64 {
+    projects.seat()
+}
+
+/// A build without side threads has the main chat only.
+#[cfg(not(feature = "subthreads"))]
+const fn seat_of(_projects: &Projects) -> u64 {
+    0
+}
+
 /// A job on a project Sprite.
 struct Remote {
+    /// The seat of the conversation that started it.
+    seat: u64,
     /// Keeps the other conversations out of the work tree until the job
     /// ends.
     #[cfg(feature = "subthreads")]
@@ -208,6 +408,28 @@ const fn may_pass(error: &ZergError) -> bool {
 }
 
 impl Remote {
+    /// What the registry calls the job.
+    fn entry(&self, runtime: &str) -> Entry {
+        Entry {
+            runtime: runtime.to_owned(),
+            project: Some(self.project.name.clone()),
+            thread: Some(self.seat).filter(|seat| *seat != 0),
+        }
+    }
+
+    /// The row of the job for the next daemon.
+    fn kept(&self, work: &Work, runtime: &str, call: String) -> KeptJob {
+        KeptJob {
+            id: work.id.to_string(),
+            call,
+            run: self.key.clone(),
+            project: self.project.name.clone(),
+            runtime: runtime.to_owned(),
+            seat: self.seat,
+            started_ms: now_ms(),
+        }
+    }
+
     /// Starts the code. A failure of the Sprite or of the link gets
     /// another try.
     async fn begin(&self, job: &StartJob, timeout_secs: u64) -> Result<(), AgentError> {

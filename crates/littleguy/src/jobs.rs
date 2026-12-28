@@ -11,9 +11,11 @@
 //! through a [`Waker`], so the assistant looks at the outcome on its own. A
 //! status or a wait that sees the end first cancels that wake.
 //!
-//! The registry lives in memory. The engine kills each job process when
-//! the daemon stops, so no job outlives the daemon. An id carries the start
-//! time of the daemon, so an old id never names a new job.
+//! The registry lives in memory. The engine kills each job process in the
+//! sandbox when the daemon stops, so no such job outlives the daemon. A job
+//! on a project Sprite goes on, and the next daemon follows it again
+//! (`littleguy_stores::kept_jobs`). An id carries the start time of the
+//! daemon, so an old id never names a new job.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -31,6 +33,8 @@ use autumn_harvest_agent::{AgentError, ErrorKind, FnTool, Tool, ToolContext, Too
 use base64::Engine as _;
 use jiff::Timestamp;
 use littleguy_core::call_key;
+#[cfg(feature = "project-sprite")]
+use littleguy_stores::kept_jobs::KeptJob;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -46,6 +50,17 @@ pub const START_TOOL: &str = crate::sandbox::JOB_TOOL;
 pub const MAX_WAIT_SECS: u64 = autumn_harvest_agent::harness::DEFAULT_TOOL_TIMEOUT
     .as_secs()
     .saturating_sub(60);
+
+/// The longest wait of one `job_wait` call when a wake tells of the end, in
+/// seconds. A longer one holds up the assistant for nothing.
+pub const ALERTED_WAIT_SECS: u64 = 60;
+
+/// What the assistant does while a job runs, when a wake tells of its end.
+pub const ALERT: &str = "You wake when it ends. Go on with other work, or end your turn now. Do \
+     not wait for it.";
+
+/// What the assistant does while a job runs, when no wake comes.
+pub const NO_ALERT: &str = "Call job_wait to wait for it, or do other work and look later.";
 
 /// The characters of the end of each stream that a status shows.
 pub const TAIL_CHARS: usize = 16 * 1024;
@@ -79,6 +94,18 @@ pub trait Waker: Send + Sync + fmt::Debug {
 
     /// Cancels the wake `wake`.
     fn cancel(&self, wake: i64);
+
+    /// Keeps the running job `job` for the next daemon.
+    #[cfg(feature = "project-sprite")]
+    fn keep(&self, job: &KeptJob);
+
+    /// Forgets the job `id`, which ended.
+    #[cfg(feature = "project-sprite")]
+    fn forget(&self, id: &str);
+
+    /// The jobs that an older daemon kept and that did not end.
+    #[cfg(feature = "project-sprite")]
+    fn kept(&self) -> Vec<KeptJob>;
 }
 
 /// How a job ended.
@@ -189,11 +216,24 @@ pub struct Entry {
     pub runtime: String,
     /// The project of a job on a project Sprite.
     pub project: Option<String>,
+    /// The side thread that started it. The wake goes to the main chat, so
+    /// it names the thread.
+    pub thread: Option<u64>,
+}
+
+/// The id and the start of a job that an older daemon started.
+#[derive(Debug)]
+struct Resumed {
+    id: JobId,
+    started_ms: i64,
 }
 
 /// What the work of a job shares with the registry.
 #[derive(Debug)]
 pub struct Work {
+    /// The id of the job.
+    #[cfg(feature = "project-sprite")]
+    pub id: JobId,
     /// Cancelled when `job_cancel` stops the job.
     pub cancel: CancellationToken,
     /// Takes the end of the output so far.
@@ -408,6 +448,7 @@ impl Jobs {
         let entry = Entry {
             runtime: request.runtime.clone(),
             project: None,
+            thread: None,
         };
         let mut options = RunOptions::default();
         options
@@ -446,6 +487,72 @@ impl Jobs {
         F: FnOnce(Work) -> Fut,
         Fut: Future<Output = Option<Ended>> + Send + 'static,
     {
+        self.enter_as(key, entry, None, work)
+    }
+
+    /// Goes on with the job `kept` of an older daemon, with its id. The
+    /// bound on running jobs does not hold it: it runs already.
+    ///
+    /// # Errors
+    ///
+    /// None today: the bound is the one refusal of a new job.
+    #[cfg(feature = "project-sprite")]
+    pub fn resume<F, Fut>(
+        self: &Arc<Self>,
+        kept: &KeptJob,
+        entry: Entry,
+        work: F,
+    ) -> Result<JobId, AgentError>
+    where
+        F: FnOnce(Work) -> Fut,
+        Fut: Future<Output = Option<Ended>> + Send + 'static,
+    {
+        let resumed = Resumed {
+            id: JobId(kept.id.clone()),
+            started_ms: kept.started_ms,
+        };
+        self.enter_as(&kept.call, entry, Some(resumed), work)
+    }
+
+    /// The jobs of an older daemon that this one does not follow yet.
+    #[cfg(feature = "project-sprite")]
+    #[must_use]
+    pub fn lost(&self) -> Vec<KeptJob> {
+        let mut kept = self.waker().map_or_else(Vec::new, |waker| waker.kept());
+        let registry = lock(&self.registry);
+        kept.retain(|job| !registry.jobs.contains_key(&JobId(job.id.clone())));
+        drop(registry);
+        kept
+    }
+
+    /// Keeps the running job `job` for the next daemon.
+    #[cfg(feature = "project-sprite")]
+    pub fn keep(&self, job: &KeptJob) {
+        if let Some(waker) = self.waker() {
+            waker.keep(job);
+        }
+    }
+
+    /// Forgets the kept job `id`.
+    #[cfg(feature = "project-sprite")]
+    pub fn forget(&self, id: &str) {
+        if let Some(waker) = self.waker() {
+            waker.forget(id);
+        }
+    }
+
+    /// [`Self::enter`], with the id and the start of `resumed`.
+    fn enter_as<F, Fut>(
+        self: &Arc<Self>,
+        key: &str,
+        entry: Entry,
+        resumed: Option<Resumed>,
+        work: F,
+    ) -> Result<JobId, AgentError>
+    where
+        F: FnOnce(Work) -> Fut,
+        Fut: Future<Output = Option<Ended>> + Send + 'static,
+    {
         let mut registry = lock(&self.registry);
         if let Some(id) = registry.by_call.get(key) {
             return Ok(id.clone());
@@ -456,16 +563,20 @@ impl Jobs {
             .filter(|(_, job)| job.end.borrow().is_none())
             .map(|(id, _)| id.to_string())
             .collect();
-        if running.len() >= self.running {
+        if resumed.is_none() && running.len() >= self.running {
             return Err(refuse(format!(
-                "{} jobs run already, the most at once: {}. Wait for one with job_wait, or stop \
-                 one with job_cancel",
+                "{} jobs run already, the most at once: {}. Start this one after one of them \
+                 ends, or stop one with job_cancel",
                 running.len(),
                 running.join(", ")
             )));
         }
         let seq = self.next.fetch_add(1, Ordering::SeqCst);
-        let id = JobId(format!("{}-{seq}", self.prefix));
+        let Resumed { id, started_ms } = resumed.unwrap_or_else(|| Resumed {
+            id: JobId(format!("{}-{seq}", self.prefix)),
+            started_ms: now_ms(),
+        });
+        let end_note = end_note(&entry);
         let cancel = CancellationToken::new();
         let (sender, end) = watch::channel(None);
         #[cfg(feature = "project-sprite")]
@@ -479,7 +590,7 @@ impl Jobs {
                 seq,
                 runtime: entry.runtime,
                 project: entry.project,
-                started_ms: now_ms(),
+                started_ms,
                 cancel: cancel.clone(),
                 live,
                 end,
@@ -493,11 +604,13 @@ impl Jobs {
         let jobs = Arc::clone(self);
         let (task_id, task_key) = (id.clone(), key.to_owned());
         let work = work(Work {
+            #[cfg(feature = "project-sprite")]
+            id: id.clone(),
             cancel,
             #[cfg(feature = "project-sprite")]
             live: live_sender,
         });
-        tokio::spawn(async move { jobs.run(task_id, task_key, work, sender).await });
+        tokio::spawn(async move { jobs.run((task_id, task_key, end_note), work, sender).await });
         tracing::info!(job = %id, "a job started");
         Ok(id)
     }
@@ -505,8 +618,7 @@ impl Jobs {
     /// Runs one job to its end, then records the end and books the wake.
     async fn run(
         &self,
-        id: JobId,
-        key: String,
+        (id, key, note): (JobId, String, String),
         work: impl Future<Output = Option<Ended>> + Send,
         sender: watch::Sender<Option<Ended>>,
     ) {
@@ -525,15 +637,26 @@ impl Jobs {
             return;
         };
         tracing::info!(job = %id, outcome = %ended.outcome, "a job ended");
+        let log = ended.log.as_ref().map_or_else(String::new, |log| {
+            format!(" The project Sprite keeps the whole output in {log}.")
+        });
         let about = format!(
-            "Background job {id} ended: {}. Call job_status with this id to see its output.",
+            "Background job {id}{note} ended: {}. Call job_status with this id to see its \
+             output.{log}",
             ended.outcome
         );
         sender.send_replace(Some(ended));
-        let seen = lock(&self.registry)
-            .jobs
-            .get(&id)
-            .is_none_or(|job| job.seen);
+        self.tell(&id, &key, &about);
+        // The wake is booked first. So a stop between the two tells twice at
+        // the most, and the key of the wake stops that.
+        #[cfg(feature = "project-sprite")]
+        self.forget(id.as_str());
+    }
+
+    /// Books the wake at the end of the job `id`, unless a status or a wait
+    /// showed the end.
+    fn tell(&self, id: &JobId, key: &str, about: &str) {
+        let seen = lock(&self.registry).jobs.get(id).is_none_or(|job| job.seen);
         if seen {
             return;
         }
@@ -541,10 +664,13 @@ impl Jobs {
             return;
         };
         let wake = waker
-            .book(&format!("job-end:{key}"), &about)
+            .book(
+                &format!("{}{key}", littleguy_stores::kept_jobs::END_KEY),
+                about,
+            )
             .map(|id| Booked { id, by: waker });
         let mut registry = lock(&self.registry);
-        match (registry.jobs.get_mut(&id), wake) {
+        match (registry.jobs.get_mut(id), wake) {
             // A status that showed the end while the wake was booked
             // leaves it to cancel here.
             (Some(job), Some(wake)) if job.seen => {
@@ -570,7 +696,8 @@ impl Jobs {
         let mut registry = lock(&self.registry);
         let Some(job) = registry.jobs.get_mut(&JobId(id.to_owned())) else {
             return Err(refuse(format!(
-                "no job `{id}`. A job ends when lg restarts. job_status with no id lists the jobs"
+                "no job `{id}`. A restart of lg drops the ended jobs, and the ones in the sandbox. \
+                 job_status with no id lists the jobs"
             )));
         };
         // One snapshot gives the view and the acknowledgement. The job task
@@ -624,7 +751,8 @@ impl Jobs {
             .map(|job| job.end.clone());
         let Some(mut end) = end else {
             return Err(refuse(format!(
-                "no job `{id}`. A job ends when lg restarts. job_status with no id lists the jobs"
+                "no job `{id}`. A restart of lg drops the ended jobs, and the ones in the sandbox. \
+                 job_status with no id lists the jobs"
             )));
         };
         // A closed channel means that the job task is gone, so the status
@@ -652,6 +780,19 @@ impl Jobs {
         cancel.cancel();
         Ok(true)
     }
+}
+
+/// What the wake at the end of a job says about it: its project, and the
+/// side thread that started it.
+fn end_note(entry: &Entry) -> String {
+    let project = entry
+        .project
+        .as_ref()
+        .map_or_else(String::new, |project| format!(" in {project}"));
+    let thread = entry.thread.map_or_else(String::new, |seat| {
+        format!(", which your side thread #{seat} started,")
+    });
+    format!("{project}{thread}")
 }
 
 /// Drops the oldest ended jobs past [`KEPT_ENDED`].
@@ -818,6 +959,28 @@ impl Waker for StoredWaker {
             Err(error) => tracing::warn!(%error, wake, "the wake of a job did not cancel"),
         }
     }
+
+    #[cfg(feature = "project-sprite")]
+    fn keep(&self, job: &KeptJob) {
+        if let Err(error) = self.stores.keep_job(job) {
+            tracing::warn!(%error, job = %job.id, "a restart will lose this job");
+        }
+    }
+
+    #[cfg(feature = "project-sprite")]
+    fn forget(&self, id: &str) {
+        if let Err(error) = self.stores.forget_job(id) {
+            tracing::warn!(%error, job = %id, "an ended job stays in the store");
+        }
+    }
+
+    #[cfg(feature = "project-sprite")]
+    fn kept(&self) -> Vec<KeptJob> {
+        self.stores.kept_jobs().unwrap_or_else(|error| {
+            tracing::warn!(%error, "the kept jobs were not read");
+            Vec::new()
+        })
+    }
 }
 
 /// The id of a call input.
@@ -836,6 +999,9 @@ fn job_id(input: &Value) -> Result<String, AgentError> {
 pub struct Places {
     /// Whether the config has a `[jobs]` section.
     pub sandbox: bool,
+    /// Whether a wake tells this conversation that a job ended. A side
+    /// thread gets none: the wake goes to the main chat.
+    pub alerts: bool,
     /// The projects, when one has a project Sprite.
     #[cfg(feature = "project-sprite")]
     pub projects: Option<Arc<crate::projects::Projects>>,
@@ -845,10 +1011,19 @@ pub struct Places {
 pub fn tools(jobs: &Arc<Jobs>, places: &Places) -> Vec<Arc<dyn Tool>> {
     vec![
         start_job(jobs, places),
-        job_status(jobs),
-        job_wait(jobs),
+        job_status(jobs, places.alerts),
+        job_wait(jobs, places.alerts),
         job_cancel(jobs),
     ]
+}
+
+/// The view `view` of a job for a conversation. While the job runs and a
+/// wake tells of its end, the view says so.
+pub fn told(mut view: Value, alerts: bool) -> Value {
+    if alerts && view["state"] == "running" {
+        view["note"] = json!(ALERT);
+    }
+    view
 }
 
 /// What `start_job` says of a job in the sandbox.
@@ -904,6 +1079,7 @@ fn start_schema(jobs: &Jobs, sandbox: bool) -> Value {
 /// `start_job`: starts code in the background and returns its id.
 fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
     let start = Arc::clone(jobs);
+    let alerts = places.alerts;
     #[cfg(feature = "project-sprite")]
     let projects = places.projects.clone();
     let sandbox = places.sandbox && jobs.has_sandbox();
@@ -927,8 +1103,8 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
         START_TOOL,
         format!(
             "Start a program in the background, such as a build or a test suite, and get a job \
-             id at once. Use job_wait to wait for it, job_status to see it and job_cancel to \
-             stop it. If your turn ends first, you wake when it ends. {place}"
+             id at once. Use job_status to see it and job_cancel to stop it. {} {place}",
+            if alerts { ALERT } else { NO_ALERT }
         ),
         schema,
         move |input, ctx| {
@@ -959,7 +1135,7 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
                 Ok(json!({
                     "job": id.as_str(),
                     "state": "running",
-                    "next": "Call job_wait to wait for it, or do other work and look later.",
+                    "next": if alerts { ALERT } else { NO_ALERT },
                 }))
             }
         },
@@ -977,7 +1153,7 @@ fn start_job(jobs: &Arc<Jobs>, places: &Places) -> Arc<dyn Tool> {
 const NO_PROJECT_SPRITE: &str = "no project here has a project Sprite, so leave `project` out";
 
 /// `job_status`: one job, or every job.
-fn job_status(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
+fn job_status(jobs: &Arc<Jobs>, alerts: bool) -> Arc<dyn Tool> {
     let status = Arc::clone(jobs);
     FnTool::new(
         "job_status",
@@ -994,7 +1170,7 @@ fn job_status(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
                 if input["job"].is_null() {
                     return Ok(jobs.list());
                 }
-                jobs.status(&job_id(&input)?)
+                Ok(told(jobs.status(&job_id(&input)?)?, alerts))
             }
         },
     )
@@ -1006,19 +1182,30 @@ fn job_status(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
 }
 
 /// `job_wait`: waits for one job to end.
-fn job_wait(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
+fn job_wait(jobs: &Arc<Jobs>, alerts: bool) -> Arc<dyn Tool> {
     let wait = Arc::clone(jobs);
+    let most = if alerts {
+        ALERTED_WAIT_SECS
+    } else {
+        MAX_WAIT_SECS
+    };
+    let then = if alerts {
+        "If the job still runs, do not call it again: you wake when the job ends, so go on with \
+         other work or end your turn."
+    } else {
+        "If the job still runs, call it again."
+    };
     FnTool::new(
         "job_wait",
         format!(
-            "Wait for a background job to end, for at most `wait_secs` (up to {MAX_WAIT_SECS}). \
-             It returns what job_status returns. If the job still runs, call it again."
+            "Wait for a background job to end, for at most `wait_secs` (up to {most}). It \
+             returns what job_status returns. {then}"
         ),
         json!({
             "type": "object",
             "properties": {
                 "job": {"type": "string", "description": "A job id from start_job."},
-                "wait_secs": {"type": "integer", "minimum": 1, "maximum": MAX_WAIT_SECS, "description": "The longest wait. The default is the most."},
+                "wait_secs": {"type": "integer", "minimum": 1, "maximum": most, "description": "The longest wait. The default is the most."},
             },
             "required": ["job"],
         }),
@@ -1026,7 +1213,8 @@ fn job_wait(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
             let jobs = Arc::clone(&wait);
             async move {
                 let id = job_id(&input)?;
-                jobs.wait(&id, wait_for(littleguy_core::tool_args::whole_u64(&input["wait_secs"]))).await
+                let asked = littleguy_core::tool_args::whole_u64(&input["wait_secs"]);
+                Ok(told(jobs.wait(&id, wait_for(asked, most)).await?, alerts))
             }
         },
     )
@@ -1037,10 +1225,10 @@ fn job_wait(jobs: &Arc<Jobs>) -> Arc<dyn Tool> {
 }
 
 /// The wait of a `job_wait` call that asks for `asked` seconds: from one
-/// second to [`MAX_WAIT_SECS`], the most when it asks for nothing.
+/// second to `most`, the most when it asks for nothing.
 #[must_use]
-pub fn wait_for(asked: Option<u64>) -> Duration {
-    Duration::from_secs(asked.unwrap_or(MAX_WAIT_SECS).clamp(1, MAX_WAIT_SECS))
+pub fn wait_for(asked: Option<u64>, most: u64) -> Duration {
+    Duration::from_secs(asked.unwrap_or(most).clamp(1, most))
 }
 
 /// `job_cancel`: stops a running job.

@@ -76,6 +76,7 @@ pub mod gate_log;
 pub mod held;
 pub mod kept_answers;
 mod kept_connection;
+pub mod kept_jobs;
 pub mod memory_health;
 #[cfg(feature = "memory-cleanup")]
 pub mod memory_left;
@@ -139,7 +140,7 @@ pub use approvals::{ApprovalRecord, Notice, Verdict};
 pub use runlog::RunLog;
 
 /// The schema version that [`SqliteStores::open`] writes.
-pub const SCHEMA_VERSION: i64 = 49;
+pub const SCHEMA_VERSION: i64 = 50;
 
 /// The most edit keys that one memory scope keeps. A retry comes soon after
 /// its first attempt, so the oldest key is safe to forget. The engine keeps
@@ -594,6 +595,16 @@ CREATE TABLE IF NOT EXISTS mutant_runs (
     opened_by  TEXT,
     tries      INTEGER NOT NULL DEFAULT 0
 );
+-- Version 50 (ADR `background-jobs`): the running jobs on project Sprites.
+CREATE TABLE IF NOT EXISTS kept_jobs (
+    id         TEXT PRIMARY KEY,
+    call       TEXT NOT NULL,
+    run        TEXT NOT NULL,
+    project    TEXT NOT NULL,
+    runtime    TEXT NOT NULL,
+    seat       INTEGER NOT NULL,
+    started_ms INTEGER NOT NULL
+);
 -- Version 35 (ADR `no-change-is-a-pass`): the no-change verdicts.
 CREATE TABLE IF NOT EXISTS verdicts (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -863,6 +874,8 @@ impl From<rusqlite::Error> for StoreError {
 /// at the move, once.
 /// `kept_answers` is not copied. Each send changes or deletes a row after
 /// the copy, so [`holds_rows`] would be false. A move drops a kept answer.
+/// `kept_jobs` is not copied for that reason too. A move then loses the
+/// alert of a job that runs at that moment.
 /// `note_marks` and `note_priors` are not copied. A prior only serves the
 /// undo of a write in the op that runs it (ADR
 /// `a-note-takes-back-its-own-write`), and a move runs before any op. The

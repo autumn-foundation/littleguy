@@ -1220,18 +1220,23 @@ limits = { timeout_secs = 3600, memory_mib = 8192 }  # optional
 ```
 
 `start_job` takes what `run_code` takes and returns a job id at once. The
-job runs outside the turn. `job_wait` waits for it for up to eight minutes
-a call, `job_status` shows its outcome and the end of its output, and
-`job_cancel` stops it. If the turn ends first, the end of the job books a
-wake, so littleguy looks at the outcome on its own. `start_job` waits for
-your approval where `run_code` does.
+job runs outside the turn. `job_status` shows its outcome and the end of its
+output, and `job_cancel` stops it. The end of the job books a wake, so
+littleguy looks at the outcome on its own. `job_wait` waits for one minute
+a call, or for eight where no wake comes: in a side thread, or with
+`[tools] plans` off. `start_job` waits for your approval where `run_code`
+does.
+
+In a project with a project Sprite, `run_code` starts a job by itself for a
+`cargo` build, test or lint, and for a run of more than 280 seconds. One
+that ends within ten seconds answers at once.
 
 A job gets one hour, four hours of CPU, 4 GiB of memory and 4 GiB for
 one file, unless `limits` says otherwise. `limits` has the same bounds as
 `[sandbox.limits]`. On the `process` backend, a limit that you leave out
 stays under the hard limits of the daemon. A running job holds the Sprite
-awake. A job does not outlive the daemon, and it writes no workspace file
-back.
+awake. A job in the sandbox does not outlive the daemon, and it writes no
+workspace file back. A job on a project Sprite goes on after a restart.
 [ADR: Background jobs](docs/adr/background-jobs.md) explains the design.
 Jobs come with the `jobs` feature, which is on by default and needs
 `sandbox`.

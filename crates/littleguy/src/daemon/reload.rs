@@ -711,6 +711,7 @@ impl Kit {
             if let Some(jobs) = self.jobs_of(config, waker) {
                 let places = crate::jobs::Places {
                     sandbox: config.jobs.is_some(),
+                    alerts: self.job_alerts(config),
                     #[cfg(feature = "project-sprite")]
                     projects: self.sprite_projects.clone(),
                 };
@@ -1017,6 +1018,13 @@ impl Kit {
         })))
     }
 
+    /// Whether the end of a job wakes this conversation. A wake goes to the
+    /// main chat, so a side thread gets none.
+    #[cfg(feature = "jobs")]
+    const fn job_alerts(&self, config: &Config) -> bool {
+        cfg!(feature = "followups") && config.tools.plans && !self.is_seated()
+    }
+
     /// Whether a project has a project Sprite, where a job runs with no
     /// `[jobs]` section.
     #[cfg(feature = "jobs")]
@@ -1056,6 +1064,8 @@ impl Kit {
             // The registry belongs to the main chat, so its waker stays.
             if !self.is_seated() {
                 jobs.set_waker(waker);
+                #[cfg(feature = "project-sprite")]
+                self.resume_jobs(jobs);
             }
             return Some(Arc::clone(jobs));
         }
@@ -1068,8 +1078,21 @@ impl Kit {
             waker,
             true,
         ));
+        #[cfg(feature = "project-sprite")]
+        self.resume_jobs(&jobs);
         self.jobs = Some(Arc::clone(&jobs));
         Some(jobs)
+    }
+
+    /// Follows the jobs that an older daemon left on a project Sprite.
+    #[cfg(all(feature = "jobs", feature = "project-sprite"))]
+    fn resume_jobs(&self, jobs: &Arc<crate::jobs::Jobs>) {
+        // A command that opens the daemon with no async runtime runs no job.
+        if let Some(projects) = &self.sprite_projects
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            crate::projects::sprite_jobs::resume(jobs, projects);
+        }
     }
 
     /// The saved scripts of `config`, when it has a `[scripts]` section and
@@ -1197,6 +1220,14 @@ impl Kit {
             preapproved: Arc::clone(self.untrusted.preapproved()),
             #[cfg(feature = "project-sprite")]
             projects: self.sprite_projects.clone(),
+            #[cfg(all(feature = "project-sprite", feature = "jobs"))]
+            background: self
+                .jobs
+                .clone()
+                .map(|jobs| crate::projects::sprite_jobs::Background {
+                    jobs,
+                    alerts: self.job_alerts(config),
+                }),
         }
     }
 

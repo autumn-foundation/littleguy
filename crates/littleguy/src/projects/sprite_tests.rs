@@ -1304,7 +1304,9 @@ async fn an_unwatched_write_needs_the_switch_of_its_project() {
 mod jobs {
     use std::time::Duration;
 
-    use super::super::super::sprite_jobs::{Pace, start_at};
+    use super::super::super::sprite_jobs::{
+        Background, Pace, run_code_at, runs_cargo, start_at, takes,
+    };
     use super::*;
     use crate::jobs::{JobId, Jobs, Places, StartJob};
 
@@ -1495,6 +1497,7 @@ mod jobs {
         let jobs = registry();
         let places = Places {
             sandbox: false,
+            alerts: false,
             projects: Some(Arc::clone(&rig.projects)),
         };
         let tools = crate::jobs::tools(&jobs, &places);
@@ -1527,6 +1530,190 @@ mod jobs {
         let error = code.execute(input, &ctx_of("r1", "c1")).await.unwrap_err();
         assert!(error.to_string().contains("start_job"), "{error}");
         assert!(code.description().contains("start_job"));
+    }
+
+    fn background(jobs: &Arc<Jobs>, alerts: bool) -> Background {
+        Background {
+            jobs: Arc::clone(jobs),
+            alerts,
+        }
+    }
+
+    #[test]
+    fn a_cargo_build_is_a_job_and_a_quick_command_is_not() {
+        for slow in [
+            "cargo test",
+            "cd crates/a && cargo clippy --all-targets -- -D warnings",
+            "RUST_LOG=x timeout 600 cargo +nightly --locked nextest run",
+            "set -e\nif ! cargo build; then exit 1; fi",
+            "out=$(cargo check 2>&1)",
+            "cargo fmt --check && cargo xtask ci",
+            "~/.cargo/bin/cargo --config a=b bench | tail -5",
+            "cargo \\\n  test",
+        ] {
+            assert!(runs_cargo(slow), "{slow}");
+        }
+        for quick in [
+            "ls",
+            "cargo fmt --all",
+            "cargo --version",
+            "cargo tree -i serde | head",
+            "# cargo test",
+            "grep -rn 'cargo test' docs",
+            "cat Cargo.toml",
+            "echo cargo test",
+        ] {
+            assert!(!runs_cargo(quick), "{quick}");
+        }
+        let call = |runtime: &str, code: &str, secs: Option<u64>| {
+            takes(
+                &json!({"runtime": runtime, "code": code, "timeout_secs": secs}),
+                280,
+            )
+        };
+        assert!(call("sh", "cargo test", Some(60)));
+        assert!(!call("python3", "cargo test", None));
+        assert!(!call("bash", "npm test", Some(280)));
+        assert!(call("bash", "npm test", Some(281)));
+    }
+
+    #[tokio::test]
+    async fn a_cargo_run_that_ends_soon_answers_with_its_end() {
+        let (rig, fake) = sprite_rig(false).await;
+        fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(101), &json!("exited"), "1 failed\n")]);
+        let input = json!({"project": "app", "runtime": "bash", "code": "cargo test"});
+        let jobs = background(&registry(), true);
+        let times = (PACE, Duration::from_secs(20));
+        let ended = run_code_at(&jobs, &rig.projects, &input, &ctx_of("r1", "c1"), times)
+            .await
+            .unwrap();
+        assert_eq!(ended["exit_code"], 101);
+        assert_eq!(ended["stdout"], "1 failed\n");
+        assert_eq!(ended["log"], "/home/sprite/.lg-runs/ab.log");
+    }
+
+    #[tokio::test]
+    async fn a_long_cargo_run_leaves_the_turn_and_goes_on() {
+        let (rig, fake) = sprite_rig(false).await;
+        let jobs = registry();
+        let input = json!({"project": "app", "runtime": "bash", "code": "cargo test"});
+        for (alerts, next) in [(true, crate::jobs::ALERT), (false, "Call job_wait")] {
+            let answer = run_code_at(
+                &background(&jobs, alerts),
+                &rig.projects,
+                &input,
+                &ctx_of("r1", "c1"),
+                (PACE, Duration::from_millis(100)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(answer["state"], "running");
+            assert_eq!(answer["output_so_far"], "so far\n");
+            let note = answer["note"].as_str().unwrap();
+            assert!(note.starts_with(next), "{note}");
+        }
+        // The second call was a retry of the first.
+        assert_eq!(fake.state.lock().unwrap().keys.len(), 1);
+        // A field of the sandbox is refused as in each other run.
+        let bad = json!({"project": "app", "runtime": "bash", "code": "cargo test", "args": ["x"]});
+        let times = (PACE, Duration::ZERO);
+        let background = background(&jobs, true);
+        let error = run_code_at(&background, &rig.projects, &bad, &ctx_of("r1", "c2"), times)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("`args`"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn run_code_sends_only_long_code_to_a_job() {
+        let (rig, fake) = sprite_rig(false).await;
+        rig.ok("project_sync", json!({"project": "app"})).await;
+        fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(0), &json!("exited"), "")]);
+        let code = SpriteCode::new(None, Arc::clone(&rig.projects))
+            .with_jobs(Some(background(&registry(), true)));
+        assert_eq!(
+            code.input_schema()["properties"]["timeout_secs"]["maximum"],
+            14_400
+        );
+        assert!(code.description().contains("background job"));
+        let run = |call: &'static str, code_text: &str, secs: u64| {
+            let input = json!({"project": "app", "runtime": "bash", "code": code_text,
+                               "timeout_secs": secs});
+            let code = &code;
+            async move { code.execute(input, &ctx_of("r1", call)).await.unwrap() }
+        };
+        assert!(run("c1", "cargo build", 60).await["job"].is_string());
+        assert!(run("c2", "true", 1_800).await["job"].is_string());
+        assert!(run("c3", "true", 60).await["job"].is_null());
+    }
+
+    // Regression: an upgrade of `lg` during a build lost the job, and the
+    // assistant never heard of its end.
+    #[cfg(feature = "followups")]
+    #[tokio::test]
+    async fn a_restart_goes_on_with_a_job_and_wakes_at_its_end() {
+        use super::super::super::sprite_jobs::resume_at;
+
+        let (rig, fake) = sprite_rig(false).await;
+        let stores = Arc::new(littleguy_stores::SqliteStores::open_in_memory().unwrap());
+        let registry = || {
+            let waker = crate::jobs::StoredWaker {
+                stores: Arc::clone(&stores),
+                links: crate::plans::WakeLinks::default(),
+            };
+            Arc::new(Jobs::new(None, 1, Some(Arc::new(waker)), false))
+        };
+        // Each daemon has holds of its own.
+        #[cfg(feature = "subthreads")]
+        let seated = |seat| {
+            let holds = Arc::new(crate::subthreads::holds::Holds::default());
+            let projects = rig.projects.as_ref().clone();
+            let projects = Arc::new(projects.with_seat(seat, Arc::clone(&holds)));
+            (holds, projects)
+        };
+        #[cfg(feature = "subthreads")]
+        let ((_, starter), (holds, projects)) = (seated(3), seated(0));
+        #[cfg(not(feature = "subthreads"))]
+        let (starter, projects) = (Arc::clone(&rig.projects), Arc::clone(&rig.projects));
+        // The first daemon stops with its runtime while the job runs.
+        let (first, ctx) = (registry(), ctx_of("r1", "c1"));
+        let job = cargo_test(&json!({}));
+        let never = Pace {
+            first: Duration::from_secs(600),
+            ..PACE
+        };
+        let id = start_at(&first, &starter, job, &ctx, never).await.unwrap();
+        assert_eq!(stores.kept_jobs().unwrap().len(), 1);
+
+        let next = registry();
+        resume_at(&next, &projects, PACE);
+        // A reload follows no job twice.
+        resume_at(&next, &projects, PACE);
+        assert_eq!(next.list()["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(next.status(id.as_str()).unwrap()["state"], "running");
+        // It still holds the project for the thread that started it.
+        #[cfg(feature = "subthreads")]
+        assert_eq!(holds.take("app", 0), Err(3));
+        fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(0), &json!("exited"), "ok\n")]);
+        let mut wakes = Vec::new();
+        for _ in 0..500 {
+            wakes = stores.pending_wakes().unwrap();
+            if !wakes.is_empty() && stores.kept_jobs().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stores.kept_jobs().unwrap(), Vec::new(), "the job ended");
+        let about = &wakes[0].about;
+        assert!(about.contains(id.as_str()), "{about}");
+        assert!(about.contains("in app"), "{about}");
+        assert!(about.contains("exited 0"), "{about}");
+        assert!(about.contains(".lg-runs/ab.log"), "{about}");
+        #[cfg(feature = "subthreads")]
+        assert!(about.contains("side thread #3"), "{about}");
     }
 }
 

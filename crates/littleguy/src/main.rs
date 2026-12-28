@@ -161,6 +161,8 @@ mod skill_merge;
 mod skill_vet;
 #[cfg(feature = "skills")]
 mod skills;
+#[cfg(feature = "research")]
+mod source_files;
 mod sprite_task;
 #[cfg(feature = "stale-notes")]
 mod stale_notes;
@@ -2701,7 +2703,7 @@ async fn shared_extras(
         .map(|section| sandbox::runtime(section, &secrets, &toolchains))
         .transpose()?;
     steps.enter("the connect to the MCP servers");
-    let mcp = tools::mcp_tools(&config.mcp, keys.lookup(), mcp_meta).await;
+    let mcp = tools::mcp_tools(&config.mcp, keys.lookup(), mcp_meta, db).await;
     #[cfg(feature = "aletheia")]
     steps.enter(start_steps::MEMORY_STEP);
     #[cfg(feature = "aletheia")]

@@ -8,6 +8,9 @@
 //! it only to a reader that asked for tool pieces, and only for the op of
 //! the message that it watches. Nothing here is durable.
 //!
+//! The taps also know which call runs now, so the list of the side threads
+//! says it (ADR `a-side-thread-says-what-it-does-now`).
+//!
 //! When the owner stops the op in the editor, each later call fails here
 //! without running.
 
@@ -109,6 +112,8 @@ impl Watched {
             // A provider can use one call id again. The call key adds the
             // run and the round, so an editor shows each call apart.
             let call = littleguy_core::call_key(ctx);
+            #[cfg(feature = "thread-steps")]
+            let _step = asked.as_ref().map(|asked| self.live.step(&asked.about));
             let mut start = piece(&call, name, effect, ToolPhase::Start);
             if let Some(asked) = asked {
                 start.about = Some(asked.about);

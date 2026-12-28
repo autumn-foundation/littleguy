@@ -61,6 +61,19 @@ pub fn apply(
     (harness, profile.sweep(setting))
 }
 
+/// `tools`, with the workspace files of the assistant in each source run,
+/// when `config` turns the `sweep` tool on.
+#[must_use]
+pub fn with_files(
+    tools: crate::tools::Tools,
+    config: &littleguy_core::Config,
+) -> crate::tools::Tools {
+    match littleguy_core::Routing::new(&config.owner) {
+        Some(routing) if config.research.is_some() => tools.read_by_sources(routing.assistant()),
+        _ => tools,
+    }
+}
+
 /// The profile of one source run. It never writes: the policy allows only
 /// read-only draws, and the profile says so too.
 fn item_profile(section: &ResearchConfig, workspace: bool) -> AgentProfile {

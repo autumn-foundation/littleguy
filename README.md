@@ -2187,6 +2187,17 @@ direct message names the thread and has the same buttons, and a press works
 at once, also while the main chat is busy
 ([ADR](docs/adr/a-side-thread-asks-in-the-chat.md)).
 
+A thread that runs a tool call says what the call does, and for how long:
+
+```
+#3 working: Fix the login test
+   Running cargo test (4m)
+```
+
+The list beside the chat shows the same line, and the main chat reads it when
+you ask it about a thread
+([ADR](docs/adr/a-side-thread-says-what-it-does-now.md)).
+
 ## Hooks
 
 A host that sleeps, such as a Fly Sprite, fires no timer while it is
@@ -2510,7 +2521,9 @@ A `[research]` section gives the assistant the `sweep` tool. One call
 takes an instruction and a list of `{label, source}` items. The engine
 reads each source in a read-only `research` run of its own and gives back
 one short row per label (`ok`, `status`, `tokens`), the joined answers
-and the spend of the call. The transcript of each source run stays out
+and the spend of the call. A source can be a web page or a file of the
+workspace, which a source run reads but never changes. The transcript of
+each source run stays out
 of the window of the assistant, so it grows by the rows only. A heartbeat
 tick can call it too. No bound has a default of its own
 ([ADR 0034](docs/adr/0034-no-arbitrary-caps-on-model-work.md)).

@@ -212,6 +212,21 @@ button:disabled {
   color: var(--accent);
 }
 
+/* What a thread does now: one line under its name. A long one ends with an
+   ellipsis before the time. */
+#threads .step {
+  display: flex;
+  gap: 0.3em;
+  color: var(--muted);
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+#threads .step .about {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .threads form {
   margin: 0;
 }
@@ -286,6 +301,13 @@ button:disabled {
     max-width: 11rem;
     overflow: hidden;
     text-overflow: ellipsis;
+    vertical-align: bottom;
+  }
+
+  /* The list is one row here, so a step stays beside its name. */
+  #threads .step {
+    display: inline-flex;
+    max-width: 11rem;
     vertical-align: bottom;
   }
 

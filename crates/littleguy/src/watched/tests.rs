@@ -83,6 +83,34 @@ async fn a_call_sends_its_start_with_the_input_and_its_end_with_the_result() {
     assert!(rx.try_recv().is_err());
 }
 
+/// A call that the engine drops in the middle does not stay as the one that
+/// runs now.
+#[cfg(feature = "thread-steps")]
+#[tokio::test]
+async fn a_call_that_is_dropped_no_longer_runs() {
+    let live = Arc::new(Live::default());
+    let slow = FnTool::new("slow", "", serde_json::json!({}), |_| {
+        std::future::pending::<Result<serde_json::Value, AgentError>>()
+    })
+    .shared();
+    let tool = Watched::wrap(slow, &live);
+    let ctx = ctx("c-1");
+    let mut call = tool.execute(serde_json::json!({"path": "a.md"}), &ctx);
+    assert_eq!(live.step_now(), None);
+    assert!(one_poll(&mut call).await.is_none());
+    assert_eq!(live.step_now().unwrap().about, "Using slow: a.md");
+    drop(call);
+    assert_eq!(live.step_now(), None);
+}
+
+/// One poll of `call`: `None` while it runs.
+#[cfg(feature = "thread-steps")]
+async fn one_poll<T: Send>(call: &mut autumn_harvest_agent::BoxFuture<'_, T>) -> Option<T> {
+    tokio::time::timeout(std::time::Duration::ZERO, call)
+        .await
+        .ok()
+}
+
 #[tokio::test]
 async fn a_failed_call_ends_with_its_error() {
     let live = Arc::new(Live::default());

@@ -12,8 +12,9 @@
 //! The runtime of the owner is `<root>/<owner>.harvest.db`, the file name
 //! of `HarvestPlugin::sqlite_per_tenant`. It ships beside its tenant, under
 //! `<tenant key>/harvest`, the layout of the plugin (ADR 0053). The runtime
-//! opens with its checkpoint off, and its replicator is its one
-//! checkpointer.
+//! opens with its checkpoint off. Only its replicator empties the WAL. The
+//! same thread folds parts of the WAL into the file between two ships (ADR
+//! `the-runtime-folds-its-log-in-steps`).
 //!
 //! The engine names the replica of a tenant `<prefix>/fleet/tenant/<owner>`.
 //! [`F1Keys`] maps that key to the F1 key `<prefix>/tenants/<owner>`, so an
@@ -72,6 +73,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use littleguy_stores::SqliteStores;
+use littleguy_stores::wal_steps::WalSteps;
 #[cfg(feature = "aletheia")]
 pub use memory::{DATA_DIR, MEMORY_DIR, forget_backup, memory_exists, memory_path};
 pub use ownership::ZergOwnership;
@@ -1059,6 +1061,7 @@ fn start_shipper(
     shipped: Shipped,
 ) -> Result<RuntimeShipper> {
     let interval = settings.sync_interval;
+    let steps = WalSteps::new(&settings.database_path);
     let status = Arc::new(ReplicationStatus::new(destination.describe()));
     let replicator = Replicator::new(settings, Arc::clone(destination), status).with_epoch(epoch);
     let stop = Arc::new(AtomicBool::new(false));
@@ -1066,13 +1069,15 @@ fn start_shipper(
         let stop = Arc::clone(&stop);
         let fence = fence.clone();
         let owner = owner.clone();
-        let workspace = workspace::Shipper::new(workspace);
+        let files = Files {
+            replicator,
+            workspace: workspace::Shipper::new(workspace),
+            steps,
+        };
         std::thread::Builder::new()
             .name(format!("lg-{}-{owner}", shipped.replica))
             .spawn(move || {
-                ship_runtime_loop(
-                    replicator, workspace, &stop, interval, &fence, &owner, &shipped,
-                );
+                ship_runtime_loop(files, &stop, interval, &fence, &owner, &shipped);
             })
             .context("starting the runtime shipper")?
     };
@@ -1083,6 +1088,14 @@ fn start_shipper(
     })
 }
 
+/// What the thread of one runtime works on.
+struct Files {
+    replicator: Replicator,
+    workspace: workspace::Shipper,
+    /// The folds of the WAL of the runtime between two ships.
+    steps: WalSteps,
+}
+
 /// Ships one runtime every `interval` until `stop`, then ships what is
 /// left. A newer epoch at the replica raises `fence`.
 ///
@@ -1090,14 +1103,18 @@ fn start_shipper(
 /// names them. A pass that fails there still ships the runtime: the
 /// conversation matters more than the files.
 fn ship_runtime_loop(
-    mut replicator: Replicator,
-    mut workspace: workspace::Shipper,
+    files: Files,
     stop: &AtomicBool,
     interval: Duration,
     fence: &Fence,
     owner: &OwnerName,
     shipped: &Shipped,
 ) {
+    let Files {
+        mut replicator,
+        mut workspace,
+        mut steps,
+    } = files;
     while !stop.load(Ordering::Acquire) {
         // A pause in the middle of a ship cuts its upload (issue #289).
         let shipping = littleguy_core::sprite_hold::busy_soon();
@@ -1109,12 +1126,9 @@ fn ship_runtime_loop(
             ));
             return;
         }
-        let mut slept = Duration::ZERO;
-        while slept < interval && !stop.load(Ordering::Acquire) {
-            std::thread::sleep(STOP_POLL);
-            slept += STOP_POLL;
-        }
+        fold_until(&mut steps, stop, Instant::now() + interval, owner);
     }
+    drop(steps);
     // The final ship: one segment a tick, until the WAL is caught up.
     let deadline = std::time::Instant::now() + FINAL_FLUSH;
     let _shipping = littleguy_core::sprite_hold::busy_soon();
@@ -1126,6 +1140,38 @@ fn ship_runtime_loop(
             tracing::error!(%owner, "the last writes of the runtime or the workspace did not all ship");
             return;
         }
+    }
+}
+
+/// Waits until `until` or a stop, and folds the WAL of the runtime in steps
+/// meanwhile (ADR `the-runtime-folds-its-log-in-steps`). No pin is left at
+/// the end, because the next tick may truncate the WAL.
+fn fold_until(steps: &mut WalSteps, stop: &AtomicBool, until: Instant, owner: &OwnerName) {
+    // A step that failed waits for the next tick, so a broken file writes
+    // one warning a tick.
+    let mut folds = true;
+    while Instant::now() < until && !stop.load(Ordering::Acquire) {
+        std::thread::sleep(STOP_POLL);
+        if !folds {
+            continue;
+        }
+        match steps.poll() {
+            Ok(None) => {}
+            Ok(Some(done)) => tracing::info!(
+                %owner,
+                frames = done.frames,
+                folded = done.folded,
+                took_ms = done.took.as_millis(),
+                "the runtime folded a part of its WAL"
+            ),
+            Err(error) => {
+                tracing::warn!(%owner, %error, "the runtime did not fold its WAL");
+                folds = false;
+            }
+        }
+    }
+    if let Err(error) = steps.release() {
+        tracing::warn!(%owner, %error, "the WAL of the runtime kept its pin");
     }
 }
 

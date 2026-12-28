@@ -109,11 +109,18 @@ toml = { version = "1", optional = true }
 uuid = { version = "1", optional = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
 san-mateo = { version = "0.3", features = ["test-support"] }
 autumn-harvest-sqlite = { workspace = true }
 tokio = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }
+
+[[example]]
+name = "repair_memory"
+required-features = ["aletheia"]
+test = true
 
 # The test reads the global SQL profiler, so it runs alone in its binary.
 [[example]]

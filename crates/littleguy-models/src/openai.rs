@@ -36,10 +36,12 @@ use autumn_harvest_agent::{
     AgentError, AgentModel, BoxFuture, ChatRequest, ChatResponse, ChatRole, ContentPart, ErrorKind,
     StopReason, TokenUsage,
 };
+use serde::Deserialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 
 use crate::empty_turn::{NO_ANSWER, is_blank};
-use crate::http::{Http, MAX_BODY_BYTES, SseFrames, error_kind, read_body};
+use crate::http::{Http, MAX_BODY_BYTES, SseFrames, Text, error_kind, read_body};
 use crate::prefix::{CacheTtl, system_blocks};
 use crate::price::{UsageKey, usage_key};
 use crate::recent::Recent;
@@ -821,6 +823,108 @@ struct CallParts {
     arguments: String,
 }
 
+/// The fields of a streamed chunk that the assembler reads.
+///
+/// A chunk with another shape, such as a choice with no `delta`, does not
+/// parse as one. [`Chunk::of`] then reads it from its value.
+#[derive(Debug, Deserialize)]
+struct Chunk<'a> {
+    #[serde(borrow, default)]
+    choices: Vec<Choice<'a>>,
+    error: Option<IgnoredAny>,
+    usage: Option<Value>,
+}
+
+/// One choice of a [`Chunk`].
+#[derive(Debug, Default, Deserialize)]
+struct Choice<'a> {
+    #[serde(borrow)]
+    finish_reason: Option<Text<'a>>,
+    #[serde(borrow)]
+    delta: Delta<'a>,
+}
+
+/// The pieces of a [`Choice`].
+#[derive(Debug, Default, Deserialize)]
+struct Delta<'a> {
+    #[serde(borrow)]
+    content: Option<Text<'a>>,
+    #[serde(borrow)]
+    refusal: Option<Text<'a>>,
+    #[serde(borrow)]
+    tool_calls: Option<Vec<CallPiece<'a>>>,
+}
+
+/// A piece of one tool call.
+#[derive(Debug, Deserialize)]
+struct CallPiece<'a> {
+    index: Option<u64>,
+    #[serde(borrow)]
+    id: Option<Text<'a>>,
+    #[serde(borrow)]
+    function: Option<FunctionPiece<'a>>,
+}
+
+/// A piece of the function of a tool call.
+#[derive(Debug, Deserialize)]
+struct FunctionPiece<'a> {
+    #[serde(borrow)]
+    name: Option<Text<'a>>,
+    #[serde(borrow)]
+    arguments: Option<Text<'a>>,
+}
+
+impl<'a> Chunk<'a> {
+    /// The chunk of any JSON value. A field of another type than the API
+    /// names counts as absent.
+    fn of(value: &'a Value) -> Self {
+        Self {
+            choices: value["choices"]
+                .get(0)
+                .map(Choice::of)
+                .into_iter()
+                .collect(),
+            error: None,
+            usage: value.get("usage").cloned(),
+        }
+    }
+}
+
+impl<'a> Choice<'a> {
+    fn of(value: &'a Value) -> Self {
+        let delta = &value["delta"];
+        Self {
+            finish_reason: Text::of(&value["finish_reason"]),
+            delta: Delta {
+                content: Text::of(&delta["content"]),
+                refusal: Text::of(&delta["refusal"]),
+                tool_calls: delta["tool_calls"]
+                    .as_array()
+                    .map(|calls| calls.iter().map(CallPiece::of).collect()),
+            },
+        }
+    }
+}
+
+impl<'a> CallPiece<'a> {
+    fn of(value: &'a Value) -> Self {
+        let function = &value["function"];
+        Self {
+            index: value["index"].as_u64(),
+            id: Text::of(&value["id"]),
+            function: Some(FunctionPiece {
+                name: Text::of(&function["name"]),
+                // A piece is JSON text. A provider that sends an object
+                // sends it whole, so its text joins the call as one piece.
+                arguments: match &function["arguments"] {
+                    object @ Value::Object(_) => Some(object.to_string().into()),
+                    other => Text::of(other),
+                },
+            }),
+        }
+    }
+}
+
 /// Builds the body of a streamed completion from its chunks.
 ///
 /// The result has the shape of a plain response body, so
@@ -854,42 +958,56 @@ impl StreamAssembler {
             self.done = true;
             return Ok(());
         }
-        let chunk: Value = serde_json::from_str(data).map_err(|e| {
-            AgentError::new(
-                ErrorKind::Decode,
-                format!("a stream event is not JSON: {e}"),
-            )
-        })?;
-        if chunk["error"].is_object() {
-            return Err(body_error(&chunk["error"]));
+        // Nearly each event of an answer has the shape of `Chunk`. Any other
+        // event goes through a value, which takes each field for what it is.
+        let value: Value;
+        let chunk = match serde_json::from_str::<Chunk<'_>>(data) {
+            Ok(chunk) if chunk.error.is_none() => chunk,
+            _ => {
+                value = serde_json::from_str(data).map_err(|e| {
+                    AgentError::new(
+                        ErrorKind::Decode,
+                        format!("a stream event is not JSON: {e}"),
+                    )
+                })?;
+                if value["error"].is_object() {
+                    return Err(body_error(&value["error"]));
+                }
+                Chunk::of(&value)
+            }
+        };
+        self.apply(chunk, on_delta)
+    }
+
+    /// Apply one chunk that holds no error.
+    fn apply(&mut self, chunk: Chunk<'_>, on_delta: &dyn Fn(&str)) -> Result<(), AgentError> {
+        if let Some(usage) = chunk.usage.filter(Value::is_object) {
+            self.usage = usage;
         }
-        if chunk["usage"].is_object() {
-            self.usage = chunk["usage"].clone();
+        let choice = chunk.choices.into_iter().next();
+        self.seen |= choice.is_some();
+        let Choice {
+            finish_reason,
+            delta,
+        } = choice.unwrap_or_default();
+        if let Some(reason) = finish_reason {
+            self.finish_reason = Some(reason.to_owned());
         }
-        let mut text = "";
-        if let Some(choice) = chunk["choices"].get(0) {
-            self.seen = true;
-            if let Some(reason) = choice["finish_reason"].as_str() {
-                self.finish_reason = Some(reason.to_owned());
-            }
-            let delta = &choice["delta"];
-            text = delta["content"].as_str().unwrap_or("");
-            self.text.push_str(text);
-            if let Some(refusal) = delta["refusal"].as_str() {
-                self.refusal.push_str(refusal);
-            }
-            for call in delta["tool_calls"].as_array().into_iter().flatten() {
-                self.call(call)?;
-            }
+        let text = delta.content.as_deref().unwrap_or_default();
+        self.text.push_str(text);
+        self.refusal
+            .push_str(delta.refusal.as_deref().unwrap_or_default());
+        for call in delta.tool_calls.iter().flatten() {
+            self.call(call)?;
         }
         on_delta(text);
         Ok(())
     }
 
     /// Add the piece of one tool call.
-    fn call(&mut self, piece: &Value) -> Result<(), AgentError> {
-        let index = piece["index"]
-            .as_u64()
+    fn call(&mut self, piece: &CallPiece<'_>) -> Result<(), AgentError> {
+        let index = piece
+            .index
             .and_then(|index| usize::try_from(index).ok())
             .ok_or_else(|| AgentError::new(ErrorKind::Decode, "a tool call has no index"))?;
         // A provider numbers the calls from 0, so a gap is a broken stream.
@@ -903,19 +1021,16 @@ impl StreamAssembler {
             self.calls.push(CallParts::default());
         }
         let parts = &mut self.calls[index];
-        if let Some(id) = piece["id"].as_str() {
+        if let Some(id) = piece.id.as_deref() {
             id.clone_into(&mut parts.id);
         }
-        let function = &piece["function"];
-        if let Some(name) = function["name"].as_str() {
-            parts.name.push_str(name);
-        }
-        // A piece is JSON text. A provider that sends an object sends it
-        // whole, so its text joins the call as one piece.
-        match &function["arguments"] {
-            Value::String(arguments) => parts.arguments.push_str(arguments),
-            object @ Value::Object(_) => parts.arguments.push_str(&object.to_string()),
-            _ => {}
+        if let Some(function) = &piece.function {
+            parts
+                .name
+                .push_str(function.name.as_deref().unwrap_or_default());
+            parts
+                .arguments
+                .push_str(function.arguments.as_deref().unwrap_or_default());
         }
         Ok(())
     }
@@ -961,6 +1076,7 @@ impl StreamAssembler {
 #[cfg(test)]
 mod tests {
     use autumn_harvest_agent::{ChatMessage, ToolDefinition};
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -1642,6 +1758,68 @@ mod tests {
         json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
     }
 
+    /// A field of a chunk: a string, with or without an escape, or a value
+    /// of another type.
+    fn field() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            4 => "[a-z\"\n\u{e9}]{0,6}".prop_map(Value::from),
+            2 => Just(Value::Null),
+            1 => Just(json!(7)),
+            1 => Just(json!({"a": "b"})),
+        ]
+    }
+
+    /// An object with some of `keys`, each a [`field`].
+    fn object(keys: &'static [&'static str]) -> impl Strategy<Value = Value> {
+        prop::collection::hash_map(prop::sample::select(keys), field(), 0..=keys.len())
+            .prop_map(|fields| json!(fields))
+    }
+
+    proptest! {
+        /// An event that parses as a `Chunk` does what its value does.
+        #[test]
+        fn a_typed_chunk_does_what_its_value_does(
+            mut chunk in object(&["id", "usage", "choices"]),
+            mut choice in object(&["finish_reason", "delta", "logprobs"]),
+            mut delta in object(&["content", "refusal", "role", "tool_calls"]),
+            mut call in object(&["id", "type", "function"]),
+            function in object(&["name", "arguments"]),
+            index in prop_oneof![
+                2 => Just(json!(0)), 1 => Just(json!(1)), 1 => Just(json!(2)), 1 => field(),
+            ],
+            nested in prop::array::uniform4(prop::bool::weighted(0.8)),
+        ) {
+            call["index"] = index;
+            if nested[0] {
+                call["function"] = function;
+            }
+            if nested[1] {
+                delta["tool_calls"] = json!([call]);
+            }
+            if nested[2] {
+                choice["delta"] = delta;
+            }
+            if nested[3] {
+                chunk["choices"] = json!([choice]);
+            }
+            let read = |typed: bool| {
+                let mut stream = StreamAssembler {
+                    calls: vec![CallParts::default()],
+                    ..StreamAssembler::default()
+                };
+                let seen = std::sync::Mutex::new(Vec::new());
+                let on_delta = |piece: &str| seen.lock().unwrap().push(piece.to_owned());
+                let done = if typed {
+                    stream.event(&chunk.to_string(), &on_delta)
+                } else {
+                    stream.apply(Chunk::of(&chunk), &on_delta)
+                };
+                (format!("{done:?} {stream:?}"), seen.into_inner().unwrap())
+            };
+            prop_assert_eq!(read(true), read(false));
+        }
+    }
+
     #[test]
     fn a_stream_builds_the_body_of_a_plain_response() {
         let text = "h\u{e9}llo \u{1f642}";
@@ -1707,6 +1885,14 @@ mod tests {
         );
         let gap = streamed_in(&[call(1, Some("c"), Some("x"), "{}")], 64).unwrap_err();
         assert_eq!(gap.kind(), ErrorKind::Decode);
+    }
+
+    #[test]
+    fn a_number_out_of_range_in_a_field_with_no_reader_is_skipped() {
+        let mut stream = StreamAssembler::default();
+        let event = r#"{"created": 1e999, "choices": [{"delta": {"content": "a"}}]}"#;
+        stream.event(event, &|_| {}).unwrap();
+        assert_eq!(stream.text, "a");
     }
 
     #[test]

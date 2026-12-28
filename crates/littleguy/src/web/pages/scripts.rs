@@ -10,7 +10,7 @@
 use littleguy_core::code_text;
 use maud::{Markup, html};
 
-use super::{Answer, Tab, marked, note, vet_panel, when};
+use super::{Answer, Tab, link_id, marked, note, vet_panel, when};
 use crate::protocol::{ScriptDraftEntry, ScriptEntry, ScriptFault, ScriptRunEntry};
 
 /// One item of the scripts tab.
@@ -300,7 +300,7 @@ pub(super) fn view(
                     @for (index, (url, item)) in items.iter().enumerate() {
                         @let current = (open == Some(index)).then_some("page");
                         li {
-                            a href=(url) aria-current=[current]
+                            a id=(link_id(url)) href=(url) aria-current=[current]
                                 hx-get=(url) hx-select="#plan-view" hx-target="#plan-view"
                                 hx-swap="outerHTML" hx-push-url="true" {
                                 @match item {

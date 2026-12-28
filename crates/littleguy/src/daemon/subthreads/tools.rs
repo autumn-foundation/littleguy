@@ -108,6 +108,18 @@ fn row(thread: &Subthread) -> Value {
 }
 
 impl Main {
+    /// `thread` as the model reads it, with the tool call that it runs now.
+    /// Only `read_thread` shows it: a call can hold text from outside, and
+    /// that tool marks its result.
+    fn seen(&self, thread: &Subthread) -> Value {
+        let mut row = row(thread);
+        let step = self.host.get().and_then(|host| host.entry(thread).step);
+        if let Some(step) = step {
+            row["doing"] = json!(step.line(now_ms()));
+        }
+        row
+    }
+
     fn threads(&self) -> Result<Arc<Threads>, AgentError> {
         self.host
             .get()
@@ -186,7 +198,6 @@ impl Main {
             "archive" => {
                 let id = number(input)?;
                 let row = self.archive(id)?;
-                #[cfg(feature = "projects")]
                 if let Some(threads) = self.host.get() {
                     threads.tidy_beside(id);
                 }
@@ -229,7 +240,7 @@ impl Main {
                 .subthreads()?
                 .iter()
                 .filter(|thread| thread.phase != Phase::Archived)
-                .map(row)
+                .map(|thread| self.seen(thread))
                 .collect();
             return Ok(json!({"threads": threads}));
         }
@@ -258,7 +269,7 @@ impl Main {
             .unwrap_or(DEFAULT_TURNS)
             .clamp(1, MAX_TURNS);
         let turns = host.turns(id).await.map_err(|error| failed(&error))?;
-        let mut answer = row(&thread);
+        let mut answer = self.seen(&thread);
         answer["turns"] = json!(shown(&turns, find, last));
         match sides {
             Ok(sides) => answer["changed_files"] = json!(sides.changed()),
@@ -363,8 +374,8 @@ fn read_thread(main: &Main) -> Arc<dyn Tool> {
     FnTool::with_context(
         "read_thread",
         format!(
-            "Read a side thread: its state, its turns and the files that it changed. Without \
-             `thread`, list the threads, also those that the owner opened. `find` keeps only the \
+            "Read a side thread: its state, what it does now, its turns and the files that it \
+             changed. Without `thread`, list the threads, also those that the owner opened. `find` keeps only the \
              turns with those words. `last` sets how many turns, {DEFAULT_TURNS} when left out \
              and at most {MAX_TURNS}. `file` reads one file of the thread in place of its turns."
         ),

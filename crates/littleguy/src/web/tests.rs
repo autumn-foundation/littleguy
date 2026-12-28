@@ -1429,6 +1429,13 @@ async fn a_tick_of_a_stopped_daemon_is_an_error() {
     assert!(handle.tick().await.is_err());
 }
 
+#[cfg(any(
+    feature = "plans",
+    feature = "notes",
+    feature = "skills",
+    feature = "scripts"
+))]
+mod list_focus_tests;
 #[cfg(feature = "chat-relay")]
 mod relay_tests;
 #[cfg(feature = "slack")]
@@ -2867,10 +2874,13 @@ async fn new_conversation_starts_the_thread_over() {
         .assert_status(401);
 }
 
-/// A sandbox backend that runs nothing and prints `hi`.
+/// A sandbox backend that runs nothing and prints `hi`. With a gate, each
+/// run waits for a permit first.
 #[cfg(feature = "sandbox")]
-#[derive(Debug)]
-struct Echo;
+#[derive(Debug, Default)]
+struct Echo {
+    gate: Option<Arc<tokio::sync::Semaphore>>,
+}
 
 #[cfg(feature = "sandbox")]
 impl autumn_harvest::sandbox::SandboxBackend for Echo {
@@ -2887,20 +2897,26 @@ impl autumn_harvest::sandbox::SandboxBackend for Echo {
         Result<autumn_harvest::sandbox::SandboxOutcome, autumn_harvest::sandbox::SandboxError>,
     > {
         use autumn_harvest::sandbox::{IsolationLevel, RunStatus, SandboxOutcome};
-        Box::pin(std::future::ready(Ok(SandboxOutcome {
-            status: RunStatus::Exited { code: 0 },
-            stdout: String::from("hi\n"),
-            stderr: String::new(),
-            stdout_bytes: 3,
-            stderr_bytes: 0,
-            stdout_truncated: false,
-            stderr_truncated: false,
-            outputs: Vec::new(),
-            skipped_outputs: Vec::new(),
-            duration_ms: 1,
-            isolation: IsolationLevel::Process,
-            image: None,
-        })))
+        let gate = self.gate.clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.acquire().await.unwrap().forget();
+            }
+            Ok(SandboxOutcome {
+                status: RunStatus::Exited { code: 0 },
+                stdout: String::from("hi\n"),
+                stderr: String::new(),
+                stdout_bytes: 3,
+                stderr_bytes: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+                outputs: Vec::new(),
+                skipped_outputs: Vec::new(),
+                duration_ms: 1,
+                isolation: IsolationLevel::Process,
+                image: None,
+            })
+        })
     }
 }
 
@@ -2908,18 +2924,24 @@ impl autumn_harvest::sandbox::SandboxBackend for Echo {
 /// nothing.
 #[cfg(feature = "sandbox")]
 async fn asking_rig() -> Rig {
+    code_rig(littleguy_core::SandboxApprove::Always, Echo::default()).await
+}
+
+/// A rig whose `run_code` asks as `approve` says and runs on `backend`.
+#[cfg(feature = "sandbox")]
+async fn code_rig(approve: littleguy_core::SandboxApprove, backend: Echo) -> Rig {
     let mut config = config(false);
     config.tools.files = false;
     config.sandbox = Some(littleguy_core::SandboxConfig {
         backend: littleguy_core::SandboxBackend::Process,
         network: false,
-        approve: littleguy_core::SandboxApprove::Always,
+        approve,
         files: littleguy_core::SandboxFiles::Shared,
         limits: littleguy_core::SandboxLimits::default(),
         env: littleguy_core::RunEnv::default(),
     });
     let runtime = crate::sandbox::runtime_on(
-        Arc::new(Echo) as Arc<dyn autumn_harvest::sandbox::SandboxBackend>,
+        Arc::new(backend) as Arc<dyn autumn_harvest::sandbox::SandboxBackend>,
         config.sandbox.as_ref().unwrap(),
     )
     .unwrap();

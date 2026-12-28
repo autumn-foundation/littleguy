@@ -82,6 +82,9 @@ pub struct Live {
     /// The editor calls so far, for their ids.
     #[cfg(feature = "acp")]
     made: std::sync::atomic::AtomicU64,
+    /// The tool calls that run now, watched or not.
+    #[cfg(feature = "thread-steps")]
+    steps: Mutex<littleguy_core::steps::Steps>,
     /// What each run did, for the tick log (ADR 0028).
     #[cfg(feature = "self-debug")]
     traces: std::sync::Arc<crate::trace::Traces>,
@@ -333,6 +336,30 @@ impl Live {
         let _ = reader.try_send(Piece::Tool(piece));
     }
 
+    #[cfg(feature = "thread-steps")]
+    fn steps(&self) -> MutexGuard<'_, littleguy_core::steps::Steps> {
+        // A panic while the lock is held leaves a list that is still whole.
+        self.steps.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes a tool call that does `about`. It runs until the answer drops,
+    /// so a call that the engine cancels ends too.
+    #[cfg(feature = "thread-steps")]
+    pub fn step(&self, about: &str) -> RunningStep<'_> {
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        RunningStep {
+            number: self.steps().start(about, now_ms),
+            live: self,
+        }
+    }
+
+    /// The tool call that runs now, the one that started last (ADR
+    /// `a-side-thread-says-what-it-does-now`).
+    #[cfg(feature = "thread-steps")]
+    pub fn step_now(&self) -> Option<littleguy_core::steps::Step> {
+        self.steps().now().cloned()
+    }
+
     /// Stops the pieces of `message_id`.
     pub fn forget(&self, message_id: &str) {
         self.taps().readers.remove(message_id);
@@ -377,6 +404,21 @@ impl Live {
         {
             taps.stopped = false;
         }
+    }
+}
+
+/// A tool call that runs until this drops.
+#[cfg(feature = "thread-steps")]
+#[derive(Debug)]
+pub struct RunningStep<'a> {
+    live: &'a Live,
+    number: u64,
+}
+
+#[cfg(feature = "thread-steps")]
+impl Drop for RunningStep<'_> {
+    fn drop(&mut self) {
+        self.live.steps().end(self.number);
     }
 }
 

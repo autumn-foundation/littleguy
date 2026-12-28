@@ -402,12 +402,32 @@
 
   // A side thread can be in a turn when its page opens. The box waits for
   // the end of that turn, which takes this element away.
+  // Until then the element names the tool call that runs now (ADR
+  // a-side-thread-says-what-it-does-now).
   let joined = document.getElementById("working") !== null;
+  let shownStep = "";
+  const follows = () => {
+    const { step: about, call = "" } = document.getElementById("working").dataset;
+    if (call === shownStep) {
+      return;
+    }
+    shownStep = call;
+    endSteps();
+    if (about) {
+      step(JSON.stringify({ call, phase: "start", about }));
+    }
+  };
   if (joined) {
     setBusy(true);
+    follows();
   }
   document.body.addEventListener("htmx:afterSettle", () => {
-    if (joined && !document.getElementById("working")) {
+    if (!joined) {
+      return;
+    }
+    if (document.getElementById("working")) {
+      follows();
+    } else {
       joined = false;
       settle();
     }

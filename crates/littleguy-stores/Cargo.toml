@@ -88,13 +88,11 @@ explore-copy = ["explore", "autumn-plugin-aletheiadb/semantic-reasoning"]
 explore-history = ["explore-copy"]
 # The San Mateo store of the OAuth connections, with a connection per call
 # in a tenant database (`san_mateo`, ADR 0052).
-oauth = ["dep:async-trait", "dep:chrono", "dep:san-mateo", "dep:san-mateo-sqlite", "dep:tokio", "dep:uuid"]
+oauth = ["dep:san-mateo", "dep:san-mateo-sqlite", "dep:tokio"]
 
 [dependencies]
-async-trait = { version = "0.1", optional = true }
 autumn-harvest-agent = { version = "0.12.0", default-features = false }
 autumn-plugin-aletheiadb = { workspace = true, optional = true }
-chrono = { version = "0.4", optional = true, default-features = false, features = ["clock", "serde", "std"] }
 littleguy-core = { workspace = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true }
@@ -106,9 +104,10 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 # The version of `autumn-plugin-aletheiadb`, whose config holds a `toml::Table`.
 toml = { version = "1", optional = true }
-uuid = { version = "1", optional = true, features = ["v4", "serde"] }
 
 [dev-dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+uuid = { version = "1", features = ["v4"] }
 san-mateo = { version = "0.3", features = ["test-support"] }
 autumn-harvest-sqlite = { workspace = true }
 tokio = { workspace = true }

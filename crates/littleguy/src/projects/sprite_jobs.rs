@@ -157,6 +157,8 @@ pub(super) async fn start_at(
     }
     projects.zerg()?;
     let remote = Remote {
+        #[cfg(feature = "subthreads")]
+        _work_tree: projects.hold_for_job(&project),
         projects: Arc::clone(projects),
         project,
         key: run_key(ctx),
@@ -190,6 +192,10 @@ pub(super) async fn start_at(
 
 /// A job on a project Sprite.
 struct Remote {
+    /// Keeps the other conversations out of the work tree until the job
+    /// ends.
+    #[cfg(feature = "subthreads")]
+    _work_tree: Option<crate::subthreads::holds::JobHold>,
     projects: Arc<Projects>,
     project: Project,
     key: String,

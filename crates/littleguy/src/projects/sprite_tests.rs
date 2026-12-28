@@ -996,11 +996,12 @@ async fn run_code_with_a_project_runs_on_its_project_sprite_with_the_key_of_the_
         .unwrap_err();
     assert!(busy.to_string().contains("still runs"), "{busy}");
     // What a project Sprite does not take is refused before a call.
+    let too_long = if cfg!(feature = "jobs") { 281 } else { 3_601 };
     for bad in [
         json!({"project": "app", "runtime": "ruby", "code": "1"}),
         json!({"project": "app", "runtime": "bash", "code": "1", "files": [{"path": "a", "text": "b"}]}),
         json!({"project": "app", "runtime": "bash", "code": "1", "timeout_secs": 0}),
-        json!({"project": "app", "runtime": "bash", "code": "1", "timeout_secs": 281}),
+        json!({"project": "app", "runtime": "bash", "code": "1", "timeout_secs": too_long}),
         json!({"runtime": "bash", "code": "1"}),
     ] {
         assert!(code.execute(bad, &ctx_of("r1", "c3")).await.is_err());
@@ -1365,6 +1366,27 @@ mod jobs {
         assert_eq!(ended["exit_code"], 101);
         assert_eq!(ended["stdout"], "1 failed\n");
         assert_eq!(ended["log"], "/home/sprite/.lg-runs/ab.log");
+    }
+
+    #[cfg(feature = "subthreads")]
+    #[tokio::test]
+    async fn a_job_keeps_other_conversations_out_until_it_ends() {
+        let (rig, fake) = sprite_rig(false).await;
+        let holds = Arc::new(crate::subthreads::holds::Holds::default());
+        let projects = rig.projects.as_ref().clone();
+        let projects = Arc::new(projects.with_seat(3, Arc::clone(&holds)));
+        let jobs = registry();
+        let job = cargo_test(&json!({}));
+        let id = start_at(&jobs, &projects, job, &ctx_of("r1", "c1"), PACE)
+            .await
+            .unwrap();
+        // The turn that started it ends.
+        holds.release(3);
+        assert_eq!(holds.take("app", 0), Err(3));
+        fake.state.lock().unwrap().polls =
+            VecDeque::from([seen_job(&json!(0), &json!("exited"), "")]);
+        end(&jobs, &id).await;
+        holds.take("app", 0).unwrap();
     }
 
     #[tokio::test]

@@ -173,6 +173,9 @@ link", holds the zerg half.
 - **The rules of `run_code` on a project Sprite hold.** A job there starts
   unasked, a tick needs the switch of the project, and `args`, `stdin`,
   `files` and `env` are refused.
+- **A job keeps its project.** The conversations share the work tree of a
+  project Sprite. So no other conversation writes there until the job
+  ends, even after the turn that started it.
 - **`job_status` shows the output while the job runs.** It shows the end of
   one log, which holds stdout and stderr in order. The answer names the
   log, so a later run can read all of it.

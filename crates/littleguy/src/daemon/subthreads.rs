@@ -51,10 +51,7 @@ mod wakes;
 
 #[cfg(feature = "thread-notices")]
 pub(super) use notices::beside as press_beside;
-#[cfg(all(
-    feature = "jobs",
-    any(test, all(feature = "project-sprite", feature = "followups"))
-))]
+#[cfg(all(feature = "jobs", any(test, feature = "project-sprite")))]
 pub(super) use wakes::JobBell;
 
 /// The folder of the threads, beside the database of the main chat.

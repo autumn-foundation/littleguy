@@ -1145,13 +1145,12 @@ impl Kit {
             tracing::warn!(%error, %id, "the side thread of a job was not read");
             None
         });
-        #[cfg(feature = "followups")]
+        // The bell of a thread queues a message there, so it needs no
+        // follow-ups.
         let waker = self.thread_host.clone().map(|host| {
             let bell = super::subthreads::JobBell::new(host, stores, id);
             Arc::new(bell) as Arc<dyn crate::jobs::Waker>
         });
-        #[cfg(not(feature = "followups"))]
-        let waker = None;
         crate::projects::sprite_jobs::Starter {
             own: thread.and_then(|thread| thread.project),
             waker,

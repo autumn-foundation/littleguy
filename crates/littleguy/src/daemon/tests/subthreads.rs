@@ -1250,6 +1250,65 @@ mod asking {
         .await;
     }
 
+    /// The list and the main chat say which call a thread runs (ADR
+    /// `a-side-thread-says-what-it-does-now`).
+    #[cfg(feature = "thread-steps")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_thread_says_what_it_does_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Semaphore::new(0));
+        let backend = Arc::new(CountingBackend {
+            gate: Some(Arc::clone(&gate)),
+            ..CountingBackend::default()
+        });
+        let mut config = sandbox_config(None, 3600);
+        config.tools.catalog = Some(false);
+        config.sandbox.as_mut().unwrap().approve = littleguy_core::SandboxApprove::Dangerous;
+        let daemon = open_asking(dir.path(), &config, &backend);
+        serving(dir.path(), daemon, move |handle| async move {
+            let one = new_thread(&handle, "k-1").await;
+            let two = new_thread(&handle, "k-2").await;
+            let turn = tokio::spawn({
+                let handle = handle.clone();
+                async move { say(&handle, one, "c-1", "run echo hi").await }
+            });
+            let step = async {
+                loop {
+                    let list = listed(&handle).await;
+                    if let Some(step) = list.iter().find_map(|entry| entry.step.clone()) {
+                        let runs = list.iter().filter(|entry| entry.step.is_some());
+                        assert_eq!(runs.map(|entry| entry.id).collect::<Vec<_>>(), [one]);
+                        return step;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let step = tokio::time::timeout(LONG, step).await.unwrap();
+            assert_eq!(step.about, "Running echo hi");
+            assert!(step.since_ms > 0);
+            let shown = ask(&handle, Request::SubthreadShow { thread: one }).await;
+            assert!(
+                matches!(&shown, Response::Subthread { entry } if entry.step.as_ref() == Some(&step)),
+                "{shown:?}"
+            );
+            // The main chat reads it, in the list and in the thread.
+            for (id, input) in [("c-2", json!({})), ("c-3", json!({"thread": one.get()}))] {
+                let read = call(&handle, id, "read_thread", &input).await;
+                assert_eq!(
+                    read.matches(r#""doing":"Running echo hi""#).count(),
+                    1,
+                    "{read}"
+                );
+            }
+            gate.add_permits(1);
+            assert_eq!(turn.await.unwrap(), "ran: hi");
+            until(&handle, one, SubthreadPhase::Idle).await;
+            assert!(listed(&handle).await.iter().all(|entry| entry.step.is_none()));
+            assert_eq!(say(&handle, two, "c-4", "hello").await, "ok: hello");
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_wait_of_a_thread_outlives_a_restart() {
         let dir = tempfile::tempdir().unwrap();

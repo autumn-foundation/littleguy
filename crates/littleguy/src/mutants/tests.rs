@@ -386,6 +386,22 @@ async fn a_shard_that_the_clock_cut_leaves_its_mutants_for_the_next_one() {
 }
 
 #[tokio::test]
+async fn an_old_arm_that_the_clock_cut_refuses_no_branch() {
+    // The old arm has no outcome for five mutants. One could show a gain.
+    let run = end_of(&Fake::new(names(8), |arm, names| {
+        let mut report = misses(arm, names);
+        if arm == Arm::Old {
+            report.cut = true;
+            report.mutants = report.mutants.into_iter().take(3).collect();
+        }
+        Ok(report)
+    }))
+    .await;
+    assert_eq!(run.verdict.as_deref(), Some("unmeasured"));
+    assert!(run.reason.contains("3 of 8"), "{}", run.reason);
+}
+
+#[tokio::test]
 async fn a_first_step_that_only_builds_loses_no_mutant() {
     let calls = AtomicU32::new(0);
     let steps = Fake::new(names(8), move |arm, names| {

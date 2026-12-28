@@ -515,7 +515,13 @@ fn ending(progress: &Progress, stopped: Option<&str>) -> Measured {
     // A mutant that did not run could show the gain, so a cut run rejects
     // no branch for the lack of one. A lost kill still does. The counts and
     // the survivors stay, so the agent can act on them.
-    let ran = progress.new.mutants.len();
+    // A mutant ran when both arms have its outcome.
+    let ran = progress
+        .new
+        .mutants
+        .keys()
+        .filter(|name| progress.old_report.mutants.contains_key(*name))
+        .count();
     let cut = ran < progress.picked && judged.lost == 0 && judged.gained == 0;
     let (verdict, reason) = if cut {
         let why = stopped.unwrap_or("the time ran out");

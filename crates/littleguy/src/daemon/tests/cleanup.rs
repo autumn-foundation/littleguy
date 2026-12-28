@@ -723,3 +723,63 @@ async fn a_shared_tick_survives_a_reload_while_it_waits() {
     }
     assert_eq!(model.tidies.load(Ordering::SeqCst), 3, "one clean-up");
 }
+
+/// Ticks past the look and the wake of three minutes from `minute`.
+#[cfg(feature = "held-memory")]
+async fn three_minutes(daemon: &mut Daemon, clock: &HandClock, minute: u32) {
+    for minute in minute..minute + 3 {
+        clock.set(&format!("2026-11-14T12:{minute:02}:30Z"));
+        daemon.tick().await.unwrap();
+    }
+}
+
+#[cfg(feature = "held-memory")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_up_waits_while_its_held_edits_wait_for_the_owner() {
+    use littleguy_stores::held::HeldState;
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Tidy::default());
+    let mut sized = config();
+    sized.memory.memory_chars = 170;
+    let (mut daemon, clock) = daemon_at(dir.path(), &sized, &model, "2026-11-14T12:00:00Z");
+    let stores = Arc::clone(daemon.kit.stores.as_ref().unwrap());
+    fill(&stores, "memory").await;
+    daemon.tick().await.unwrap();
+    // The conversation read a page, so each edit of the clean-up is held.
+    daemon.kit.untrusted.see();
+    clock.set("2026-11-14T12:01:01Z");
+    tick_until(&mut daemon, || model.tidies.load(Ordering::SeqCst) >= 3).await;
+    let held = stores.held_waiting().unwrap();
+    assert_eq!(held.len(), 2, "the replace and the remove wait: {held:?}");
+    assert_eq!(block(&stores).await.entries.len(), 2);
+
+    // A new entry is a new state of the full block. A second clean-up would
+    // ask for the same room, and its edits would wait too.
+    let scope = MemoryScope::new("agent:assistant/mark");
+    let add = MemoryOp::Add {
+        block: String::from("memory"),
+        text: String::from("Tea."),
+    };
+    stores
+        .apply(&scope, add, &EditKey::new("new-state"))
+        .await
+        .unwrap();
+    three_minutes(&mut daemon, &clock, 3).await;
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 3, "no second clean-up");
+    assert_eq!(stores.held_waiting().unwrap(), held);
+
+    // The owner decided one edit. The other still waits.
+    stores
+        .decide_held(held[0].id, HeldState::Dropped, 1)
+        .unwrap();
+    three_minutes(&mut daemon, &clock, 6).await;
+    assert_eq!(model.tidies.load(Ordering::SeqCst), 3, "one edit waits");
+
+    // With no edit left to decide, the block makes room again.
+    stores
+        .decide_held(held[1].id, HeldState::Dropped, 1)
+        .unwrap();
+    three_minutes(&mut daemon, &clock, 9).await;
+    assert!(model.tidies.load(Ordering::SeqCst) > 3, "a new clean-up");
+}

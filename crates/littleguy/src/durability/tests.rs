@@ -1559,3 +1559,65 @@ async fn the_file_of_a_side_thread_follows_its_tenant() {
     }
     fleet.close().await;
 }
+
+/// The WAL of the runtime goes into the main file in steps while it ships
+/// (ADR `the-runtime-folds-its-log-in-steps`). The replica keeps its one
+/// generation, and it restores each row.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wal_of_the_runtime_folds_while_it_ships() {
+    const ROWS: i64 = 60;
+    let dir = tempfile::tempdir().unwrap();
+    let replica = dir.path().join("replica");
+    let volume = dir.path().join("volume-a");
+    let durable = Durability::open(
+        &config(&volume, &replica, true),
+        &volume.join("lg.db"),
+        &mark(),
+        None,
+    )
+    .await
+    .unwrap();
+    let runtime = durable.tenant().unwrap().runtime().to_path_buf();
+    write_runtime(&runtime, "kept");
+    let writer = littleguy_stores::connect_shared(&runtime).unwrap();
+    let mut copied = durable.ship_runtime().unwrap();
+    tokio::time::timeout(Duration::from_secs(30), copied.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+    let size = || std::fs::metadata(&runtime).unwrap().len();
+    let before = size();
+    // 7.5 MiB: the replicator folds nothing before 16 MiB.
+    for _ in 0..ROWS {
+        writer
+            .execute("INSERT INTO lg_test VALUES (zeroblob(131072))", [])
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let grown = size() - before;
+    assert!(grown > 2 << 20, "the main file grew by {grown} bytes");
+    drop(writer);
+    durable.close().await;
+    let snapshots = files_under(&replica)
+        .into_iter()
+        .filter(|file| file.contains("/harvest/") && file.ends_with("snapshot.json"))
+        .count();
+    assert_eq!(snapshots, 1, "a fold made the replica start over");
+
+    let volume = dir.path().join("volume-b");
+    let durable = Durability::open(
+        &config(&volume, &replica, true),
+        &volume.join("lg.db"),
+        &mark(),
+        None,
+    )
+    .await
+    .unwrap();
+    let conn = rusqlite::Connection::open(durable.tenant().unwrap().runtime()).unwrap();
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM lg_test", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(rows, ROWS + 1);
+    drop(conn);
+    durable.close().await;
+}

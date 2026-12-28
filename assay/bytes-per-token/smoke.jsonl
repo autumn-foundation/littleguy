@@ -1,0 +1,2 @@
+{"arm": "smoke, provider openai, no derived cap", "class": "zh", "seed": 1, "exit": 0, "requests": 36, "saves": 0, "peak_tokens": {"o200k": 253893, "cl100k": 339904, "tekken": 298176, "deepseek": 221786}, "peak_bytes": 866963}
+{"arm": "smoke, provider openai, no derived cap", "class": "rust", "seed": 1, "exit": 0, "requests": 45, "saves": 0, "peak_tokens": {"o200k": 241754, "cl100k": 241216, "tekken": 257570, "deepseek": 258540}, "peak_bytes": 907140}

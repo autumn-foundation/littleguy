@@ -95,3 +95,12 @@ One day.
   tokens for each 4 ASCII characters. That is about 2.3 characters a token.
   Claude has no public tokenizer, so this assay does not measure it.
 - OpenAI community 1344734: GPT-5 refuses over 272,000 input tokens.
+
+## Amendment 1, before any run of the assay itself
+
+The smoke run used `--model openai`. That provider never reads the model
+list, so lg took the default window of one million tokens and no soft mark
+or reset came. The validity check caught it: the Rust control went to 242k
+tokens. The runs use `--model openrouter`, the provider whose cap follows
+the listed window. One fake process now serves every op, each on its own
+path, to save load time. No line moved. The two smoke ops are in `smoke.jsonl`.

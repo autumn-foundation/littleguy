@@ -18,6 +18,7 @@ use autumn_harvest_agent::memory::{
 use autumn_harvest_agent::model::BoxFuture;
 use littleguy_core::{memory_copies, memory_room};
 use littleguy_stores::SqliteStores;
+use littleguy_stores::held::{HeldEntry, HeldSource};
 use littleguy_stores::memory_left::Left;
 
 use crate::edit_route::Route;
@@ -106,6 +107,29 @@ pub fn due(
             })
         })
         .collect()
+}
+
+/// Whether an edit of the `memory` tool that changes an entry of `block`
+/// waits for the owner in `waiting`.
+///
+/// A clean-up in a conversation that read outside text changes nothing: the
+/// owner decides on each of its edits. The block then still needs room, and
+/// each new entry is a new state. So another clean-up would ask for the same
+/// room in other words, and the list of the owner would grow each time.
+///
+/// An add frees no room, so it does not count. An edit whose entry left the
+/// block can never apply, so it does not count either.
+#[must_use]
+pub fn waits_for_owner(block: &MemoryBlock, scope: &MemoryScope, waiting: &[HeldEntry]) -> bool {
+    waiting.iter().any(|held| {
+        held.source == HeldSource::Tool
+            && held.scope == scope.as_str()
+            && held.block == block.label
+            && held
+                .edit
+                .old()
+                .is_some_and(|old| block.entries.iter().any(|entry| entry == old))
+    })
 }
 
 /// The size that `sizes` names for `label`, or 0 when it names none.
@@ -466,6 +490,54 @@ mod tests {
                 target: 70,
             }]
         );
+    }
+
+    #[test]
+    fn only_a_held_change_of_an_entry_in_the_block_waits() {
+        use littleguy_stores::held::{HeldEdit, HeldState};
+
+        let scope = MemoryScope::new("agent:assistant/mark");
+        let blocks = [
+            block("memory", 100, &["a", "b"]),
+            block("user", 100, &["a"]),
+        ];
+        let held = |edit: HeldEdit, source: HeldSource| HeldEntry {
+            id: 1,
+            scope: scope.as_str().to_owned(),
+            block: String::from("memory"),
+            edit,
+            labels: Vec::new(),
+            source,
+            key: String::from("k"),
+            at_ms: 0,
+            state: HeldState::Waiting,
+            decided_ms: None,
+            attempt: None,
+        };
+        let remove = |old: &str| HeldEdit::Remove { old: old.into() };
+        let waits = |held: HeldEntry| {
+            blocks
+                .iter()
+                .map(|block| waits_for_owner(block, &scope, std::slice::from_ref(&held)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(waits(held(remove("a"), HeldSource::Tool)), [true, false]);
+        let replace = HeldEdit::Replace {
+            old: "b".into(),
+            text: "c".into(),
+        };
+        assert_eq!(waits(held(replace, HeldSource::Tool)), [true, false]);
+        // The entry left the block, so the edit can never apply.
+        assert_eq!(waits(held(remove("gone"), HeldSource::Tool)), [false; 2]);
+        // An add frees no room, and a pass is no clean-up.
+        let add = HeldEdit::Add { text: "a".into() };
+        assert_eq!(waits(held(add, HeldSource::Tool)), [false; 2]);
+        assert_eq!(waits(held(remove("a"), HeldSource::Pass)), [false; 2]);
+        let other = HeldEntry {
+            scope: String::from("agent:assistant/ada"),
+            ..held(remove("a"), HeldSource::Tool)
+        };
+        assert_eq!(waits(other), [false; 2]);
     }
 
     #[test]

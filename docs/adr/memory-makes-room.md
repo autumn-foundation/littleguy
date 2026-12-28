@@ -4,6 +4,8 @@
 
 Accepted, 2026-12-08. Amended 2026-12-15: the size of the owner binds.
 Amended 2026-12-16: a twin that leaves is recorded (issue 229).
+Amended 2026-12-28: a clean-up waits while its last edits wait for the
+owner.
 
 ## Context
 
@@ -84,6 +86,19 @@ Some facts bind the design:
   the reflection and the clean-up share one tick and one prompt. A
   clean-up that waits for its tick stays in the plan of a new pass and
   over a config reload, until its tick runs.
+- **A clean-up waits for the owner.** A clean-up tick runs in the
+  conversation of the assistant. When that conversation read outside text,
+  each edit of a clean entry is held (ADR `outside-text-is-held-apart`).
+  The block then stays full, and each new entry is a new state. Before
+  2026-12-28, each such state got another clean-up. It asked for the same
+  room in other words, and the owner got a new list each time. On that day
+  one agent held 20 edits from two clean-ups. Now a block gets no clean-up
+  while an edit of the `memory` tool that changes one of its entries waits
+  for the owner. A held add does not count, because it frees no room. A
+  held edit whose entry left the block does not count, because it can never
+  apply. Once the owner decides on each edit, or the edits expire after 30
+  days, the next state of the block gets a clean-up again. Other blocks do
+  not wait.
 - **Each entry that leaves a block is recorded.** A wrapper of the
   memory store records the entry before a remove or a replace changes
   it. It keeps the block, the text, the flow labels, the new text of a
@@ -129,6 +144,9 @@ sequenceDiagram
 
 - A full block makes room, and the next pass keeps its facts.
 - The owner sees each fact that left a block, with its labels.
+- A full block with held edits stays full until the owner decides. A
+  refused fact is not lost, because its episodes stay pending. The hold
+  stands: a page cannot end a clean entry through a clean-up.
 - A clean-up costs one model call for each state that needs room.
 - A clean-up tick can read untrusted data, and it writes the memory. Each
   entry that it writes takes the flow labels of its run, so a later run

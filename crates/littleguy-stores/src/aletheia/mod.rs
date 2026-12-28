@@ -125,9 +125,17 @@ const HISTORY_FILE: &str = "indexes/temporal_vector_indexes.dat";
 /// rows that the move read (issue 130).
 const MOVED_DIGEST: &str = "moved_digest";
 
-/// How long one call to the database may take. An import of a large
-/// `memory.db` writes in one transaction.
+/// How long one call to the database may take while the machine is awake.
+/// An import of a large `memory.db` writes in one transaction.
+/// [`health::Db`] keeps this limit.
 const CALL_TIMEOUT_MS: u64 = 120_000;
+
+/// The limit that the client itself keeps: one day, the most that it takes.
+///
+/// Its clock counts a pause of the Sprite, so a short limit failed calls
+/// that a pause froze (ADR `a-pause-is-not-a-slow-call`). The engine gets
+/// the same ceiling for a scan that names its own time.
+const CLOCK_LIMIT_MS: u32 = 86_400_000;
 
 /// A failure to open the store.
 #[derive(Debug, thiserror::Error)]
@@ -276,7 +284,7 @@ fn db_config(path: String, dimensions: u32, history: usize) -> AletheiaDbConfig 
     config.vector_property = Some(EMBEDDING.to_owned());
     config.vector_dimensions = Some(dimensions);
     config.vector_metric = VectorMetric::Cosine;
-    config.timeout_ms = CALL_TIMEOUT_MS;
+    config.timeout_ms = u64::from(CLOCK_LIMIT_MS);
     config.auto_vector_index = true;
     config.database = log_settings();
     if history > 0 {
@@ -321,8 +329,11 @@ pub(super) fn log_settings() -> toml::Table {
     wal.insert("num_stripes".into(), 1.into());
     let entries = i64::try_from(LOG_ENTRIES).unwrap_or(i64::MAX);
     wal.insert("stripe_capacity".into(), entries.into());
+    let mut limits = toml::Table::new();
+    limits.insert("max_timeout_ms".into(), i64::from(CLOCK_LIMIT_MS).into());
     let mut database = toml::Table::new();
     database.insert("wal".into(), wal.into());
+    database.insert("query_limits".into(), limits.into());
     database
 }
 

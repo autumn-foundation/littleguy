@@ -76,7 +76,7 @@ fn page(n: u32, at_ms: i64) -> Fetch {
     let thin = if script {
         !n.is_multiple_of(5)
     } else {
-        n % 37 == 0
+        n.is_multiple_of(37)
     };
     Fetch {
         at_ms,
@@ -100,7 +100,11 @@ fn op(n: u32, at_ms: i64) -> Vec<Load> {
     let mut rows: Vec<Load> = (0..2)
         .map(|k| {
             let skill = mixed(n * 2 + k) % SKILLS;
-            piece("skill", format!("skill-{skill:02}"), skill % 5 != 0)
+            piece(
+                "skill",
+                format!("skill-{skill:02}"),
+                !skill.is_multiple_of(5),
+            )
         })
         .collect();
     rows.extend((0..4).map(|k| {

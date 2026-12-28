@@ -25,7 +25,10 @@ directory, and the two would drift apart.
 - **No fallback write.** While the memory is down, the assistant runs
   with no memory store, so nothing goes to `memory.db` in its place.
 - **The directory stays as it is.** lg does not move, repair or replay
-  around it. A restart tries the open again. AletheiaDB itself mends a
+  around it. A restart tries the open again. The vector index files are the
+  one exception: they are derived data, so an open that fails moves them
+  aside and tries once more (ADR
+  [the open keeps a full vector index](the-open-keeps-a-full-vector-index.md)). AletheiaDB itself mends a
   version history that loops (ADR
   [a looped history mends at open](a-looped-history-mends-at-open.md)).
 - **The memory health says why.** `memory_health` answers an error that
@@ -34,7 +37,8 @@ directory, and the two would drift apart.
 
 - **The pages say it.** The chat, the workspace, the history and the
   manage page show an alert with the cause while the memory is down
-  (issue #493). `lg recall` answers the cause too, not "off".
+  (issue #493). `lg recall` answers the cause too, not "off". So does each
+  change of the memory: keep, drop, restore, end and merge.
 - **The error names its step.** The plugin gives each storage failure one
   fixed text, so no value leaks. So the open and the move from
   `memory.db` name the step they stopped at, with the place of the row and

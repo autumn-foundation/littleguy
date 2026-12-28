@@ -20,6 +20,9 @@ impl Daemon {
         {
             let stores = match self.memory_stores() {
                 Ok(Some(crate::memory::Stores::Aletheia(stores, _))) => stores,
+                Ok(None) if self.kit.memory_down.is_some() => {
+                    return self.no_memory(String::new());
+                }
                 Ok(_) => {
                     return Response::Off {
                         message: String::from(

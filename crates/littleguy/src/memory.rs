@@ -692,17 +692,21 @@ async fn open_on_fleet(
 {
     use littleguy_stores::aletheia::{self, AletheiaStores};
     let template = aletheia::fleet_template(embedder.dimensions(), history);
+    // A daemon that died in a save can leave vector files that do not
+    // agree. The engine refuses them at each open.
+    AletheiaStores::drop_unordered(data)?;
     let opened = match durability.open_memory(template.clone()).await {
         Ok(opened) => opened,
         // A directory that records other settings of the temporal vector
-        // index fails the open. The index is derived data, so the open
-        // forgets it once and tries again.
-        Err(error) if data.exists() => {
+        // index fails the open, and so do damaged vector index files. Both
+        // are derived data, so the open sets them aside once and tries again.
+        // Files that another handle has open are not ours to change.
+        Err(error) if data.exists() && !aletheia::says_locked(&format!("{error:#}")) => {
             if let Some(other) = AletheiaStores::other_dimensions(data, embedder).await {
                 return Ok(Err(other));
             }
-            tracing::info!(error = %format!("{error:#}"), "the memory opens again without its temporal vector index");
-            AletheiaStores::forget_history(data)?;
+            tracing::info!(error = %format!("{error:#}"), "the memory opens again without its vector index files");
+            AletheiaStores::set_index_aside(data)?;
             durability.open_memory(template).await?
         }
         Err(error) => return Err(error),
@@ -1742,6 +1746,97 @@ mod tests {
         );
         drop(stores);
         durability.close().await;
+    }
+
+    /// Copies the vector index files of a save with one fact beside a memory
+    /// that saved more facts, as a daemon that dies between the vectors and
+    /// their ids leaves them. With `ordered`, the times of the files show no
+    /// broken save.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    async fn a_torn_vector_index_opens(ordered: bool, history: usize) {
+        const IDS: [&str; 2] = ["current.usearch.mappings", "mappings.idx"];
+        let dir = tempfile::tempdir().unwrap();
+        let (volume, replica) = (dir.path().join("volume"), dir.path().join("replica"));
+        let db = volume.join("lg.db");
+        let durability = durable(&volume, &replica).await;
+        let data = durability
+            .memory_path()
+            .unwrap()
+            .join(crate::durability::DATA_DIR);
+        let vectors = data.join("indexes/indexes/vector/embedding");
+        let mut old = Vec::new();
+        let mut indexed = 0;
+        for facts in [
+            vec!["Mark drinks tea"],
+            vec!["Mark has a bike", "Ben plays piano"],
+        ] {
+            let stores = open_durable_with(&durability, &db, history, hashing(16))
+                .await
+                .unwrap();
+            for fact in facts {
+                add_fact(&*stores, fact).await;
+            }
+            indexed = stores.health().await.unwrap().vectors;
+            drop(stores);
+            durability.close_memory().await;
+            old.push(IDS.map(|name| std::fs::read(vectors.join(name)).unwrap()));
+        }
+        assert_ne!(old[0], old[1], "the second save has more ids");
+        for (name, bytes) in IDS.iter().zip(&old[0]) {
+            let file = vectors.join(name);
+            let at = std::fs::metadata(&file).unwrap().modified().unwrap();
+            std::fs::write(&file, bytes).unwrap();
+            let at = if ordered { at } else { std::time::UNIX_EPOCH };
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(at)
+                .unwrap();
+        }
+        let stores = open_durable_with(&durability, &db, history, hashing(16))
+            .await
+            .unwrap();
+        assert_eq!(
+            mark_entries(&*stores).await,
+            ["Mark drinks tea", "Mark has a bike", "Ben plays piano"]
+        );
+        let health = stores.health().await.unwrap();
+        assert!(indexed >= 3, "each fact has a vector");
+        assert_eq!(health.vectors, indexed, "the index has each vector again");
+        // The files that did not agree stay beside the memory.
+        let mut kept = std::fs::read_dir(data.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.to_string_lossy().contains(".old-index-"));
+        let copy = kept.next().expect("the old index files stay");
+        for (name, bytes) in IDS.iter().zip(&old[0]) {
+            let file = copy.join("vector/embedding").join(name);
+            assert_eq!(&std::fs::read(file).unwrap(), bytes);
+        }
+        assert!(kept.next().is_none(), "one copy is enough");
+        drop(stores);
+        durability.close().await;
+    }
+
+    /// Two agents served with no memory after an upgrade cut their last save
+    /// short: "the vector operation is not valid" at each open.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_memory_opens_after_a_save_that_did_not_end() {
+        for history in [0, 100] {
+            a_torn_vector_index_opens(false, history).await;
+        }
+    }
+
+    /// The times of the files can agree on a volume that came back from a
+    /// copy. The open then finds the damage by its error.
+    #[cfg(all(feature = "aletheia", feature = "durability"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_durable_memory_opens_when_the_engine_refuses_its_vector_index() {
+        for history in [0, 100] {
+            a_torn_vector_index_opens(true, history).await;
+        }
     }
 
     /// Issue #228: a crash leaves a durable memory with its WAL alone. The

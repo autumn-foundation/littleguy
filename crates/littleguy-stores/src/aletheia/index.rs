@@ -10,7 +10,7 @@
 //! vector.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use autumn_plugin_aletheiadb::aletheiadb::AletheiaDB;
@@ -18,6 +18,7 @@ use autumn_plugin_aletheiadb::{AletheiaDb, AletheiaDbError};
 
 use super::graph::EMBEDDING;
 use super::reembed::{EMBEDDED, VECTOR_INDEX};
+use super::{HISTORY_FILE, now_ms};
 
 /// What [`ready`] did with the vector index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +58,85 @@ fn span(dir: &Path) -> io::Result<Option<(SystemTime, SystemTime)>> {
     Ok(found)
 }
 
-/// Removes the vector index files of the directory `dir` when the last
+/// The folder of the vector index files of the directory `dir`.
+fn files(dir: &Path) -> PathBuf {
+    VECTOR_INDEX
+        .iter()
+        .fold(dir.to_path_buf(), |at, part| at.join(part))
+}
+
+/// What the name of a copy of old index files has after the directory.
+const OLD_INDEX: &str = ".old-index-";
+
+/// How many old copies of the index files stay beside a directory.
+const KEPT: usize = 2;
+
+/// Moves the vector index files of the directory `dir`, and the record of
+/// its temporal vector index, to `<dir>.old-index-<ms>` beside it. The next
+/// open fills both from the nodes and their history. The move keeps the
+/// files for a look at the cause, and touches no other file of the memory.
+/// The newest [`KEPT`] copies stay.
+///
+/// Call it with the lock of the directory held.
+pub(super) fn set_aside(dir: &Path) -> io::Result<()> {
+    let from = [files(dir), dir.join(HISTORY_FILE)];
+    if !from.iter().any(|path| path.exists()) {
+        return Ok(());
+    }
+    let mut prefix = dir.file_name().unwrap_or_default().to_os_string();
+    prefix.push(OLD_INDEX);
+    // Two copies of one millisecond get two names.
+    let mut at = now_ms();
+    let kept = loop {
+        let mut name = prefix.clone();
+        name.push(format!("{at:013}"));
+        let kept = dir.with_file_name(name);
+        if !kept.exists() {
+            break kept;
+        }
+        at += 1;
+    };
+    std::fs::create_dir_all(&kept)?;
+    for path in from {
+        match std::fs::rename(&path, kept.join(path.file_name().unwrap_or_default())) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    tracing::info!(kept = %kept.display(), "the old vector index files of the memory stay here");
+    // An old copy that does not go costs disk, never the open.
+    if let Err(error) = prune(dir, &prefix) {
+        tracing::warn!(%error, "an old copy of the vector index files stays");
+    }
+    Ok(())
+}
+
+/// Removes the copies beside `dir` whose names start with `prefix`, except
+/// the newest [`KEPT`].
+fn prune(dir: &Path, prefix: &std::ffi::OsStr) -> io::Result<()> {
+    let Some(parent) = dir.parent() else {
+        return Ok(());
+    };
+    let mut copies = Vec::new();
+    for entry in std::fs::read_dir(parent)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name
+            .as_encoded_bytes()
+            .starts_with(prefix.as_encoded_bytes())
+        {
+            copies.push(entry.path());
+        }
+    }
+    copies.sort();
+    let old = copies.len().saturating_sub(KEPT);
+    for copy in &copies[..old] {
+        std::fs::remove_dir_all(copy)?;
+    }
+    Ok(())
+}
+
+/// Sets the vector index files of the directory `dir` aside when the last
 /// save did not write them after the nodes and before the manifest.
 ///
 /// A save of the whole store writes the nodes, then the vectors, then the
@@ -67,15 +146,17 @@ fn span(dir: &Path) -> io::Result<Option<(SystemTime, SystemTime)>> {
 /// agrees, but one is old. Without the files the open builds the index from
 /// the nodes.
 ///
+/// A save also writes the vectors before the ids of their nodes. A daemon
+/// that dies between them leaves a key that no id names. The next new vector
+/// takes that key, and the engine refuses it at each open.
+///
 /// Nodes with the time of the vectors can be of a later save, so equal times
 /// drop the files too. That costs a small store one short fill. The
 /// manifest follows the vectors at once, so there equal times are normal.
 ///
 /// Call it before the open, with the lock of the directory held.
 pub(super) fn drop_unordered(dir: &Path) -> io::Result<()> {
-    let vectors = VECTOR_INDEX
-        .iter()
-        .fold(dir.to_path_buf(), |at, part| at.join(part));
+    let vectors = files(dir);
     if written(&vectors)?.is_none() {
         return Ok(());
     }
@@ -87,7 +168,7 @@ pub(super) fn drop_unordered(dir: &Path) -> io::Result<()> {
     };
     if !ordered {
         tracing::info!("the last save of the memory did not end, so its vector index fills again");
-        std::fs::remove_dir_all(&vectors)?;
+        set_aside(dir)?;
     }
     Ok(())
 }

@@ -168,6 +168,76 @@ async fn an_index_that_lost_vectors_fills_again() {
     }
 }
 
+/// A stop cut a save between the vectors and the ids of their nodes. The
+/// times of the files show it.
+#[tokio::test]
+async fn vectors_without_the_ids_of_their_nodes_fill_again() {
+    for history in [0, TEST_HISTORY] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DIRECTORY);
+        write(&path, history, 0..5, true).await;
+        let ids = Ids::of(&path);
+        write(&path, history, 5..8, true).await;
+        ids.put_back(false);
+        assert_eq!(best(&path, history).await, TOPICS, "history {history}");
+    }
+}
+
+/// The ids are of the first save, the vectors of the second and the nodes
+/// of the third, and the times of the files do not show it. The fill gives
+/// a node a key that the vectors hold already, and the engine refuses it.
+#[tokio::test]
+async fn an_index_that_the_engine_refuses_fills_again() {
+    for history in [0, TEST_HISTORY] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DIRECTORY);
+        write(&path, history, 0..4, true).await;
+        let ids = Ids::of(&path);
+        write(&path, history, 4..6, true).await;
+        let file = vectors(&path).join(EMBEDDING).join("current.usearch");
+        let second = std::fs::read(&file).unwrap();
+        write(&path, history, 6..8, true).await;
+        overwrite(&file, &second, true);
+        ids.put_back(true);
+        assert_eq!(best(&path, history).await, TOPICS, "history {history}");
+    }
+}
+
+/// The files that name the node of each vector, as one save wrote them.
+struct Ids(Vec<(PathBuf, Vec<u8>)>);
+
+impl Ids {
+    fn of(dir: &Path) -> Self {
+        let folder = vectors(dir).join(EMBEDDING);
+        Self(
+            ["current.usearch.mappings", "mappings.idx"]
+                .map(|name| folder.join(name))
+                .map(|file| (file.clone(), std::fs::read(file).unwrap()))
+                .into(),
+        )
+    }
+
+    /// Writes the files again. `hidden` keeps the times of the files there.
+    fn put_back(&self, hidden: bool) {
+        for (file, bytes) in &self.0 {
+            overwrite(file, bytes, hidden);
+        }
+    }
+}
+
+/// Writes `bytes` to `file` with an old time, or with the time that the
+/// file has when `hidden` is set.
+fn overwrite(file: &Path, bytes: &[u8], hidden: bool) {
+    let at = if hidden {
+        std::fs::metadata(file).unwrap().modified().unwrap()
+    } else {
+        std::time::UNIX_EPOCH
+    };
+    std::fs::write(file, bytes).unwrap();
+    let file = std::fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(at).unwrap();
+}
+
 /// The node of the episode whose text is `text`.
 async fn node_of(db: &health::Db, text: &'static str) -> u64 {
     db.read(move |tx| {
@@ -225,6 +295,33 @@ async fn a_save_that_did_not_end_leaves_no_old_vector() {
         assert_eq!(hits[0].node.id, first, "history {history}");
         assert!(hits[0].score > 0.99, "the index holds the new vector");
     }
+}
+
+#[test]
+fn the_newest_two_copies_of_old_index_files_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DIRECTORY);
+    let other = dir.path().join("other.aletheia.old-index-0000000000001");
+    std::fs::create_dir_all(&other).unwrap();
+    // A directory with no index files makes no copy.
+    index::set_aside(&path).unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    for n in 0..4 {
+        std::fs::create_dir_all(vectors(&path)).unwrap();
+        std::fs::write(vectors(&path).join("save"), n.to_string()).unwrap();
+        std::fs::write(path.join("node"), "kept").unwrap();
+        index::set_aside(&path).unwrap();
+        assert!(!vectors(&path).exists());
+    }
+    let mut saves: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("vector").join("save"))
+        .filter_map(|save| std::fs::read_to_string(save).ok())
+        .collect();
+    saves.sort();
+    assert_eq!(saves, ["2", "3"]);
+    assert_eq!(std::fs::read_to_string(path.join("node")).unwrap(), "kept");
+    assert!(other.exists(), "the copy of another memory stays");
 }
 
 #[test]

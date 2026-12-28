@@ -6,6 +6,10 @@
 //! [`FIRST_WAIT_MS`]. Each wait is two times the previous wait, but not more
 //! than [`MAX_WAIT_MS`]. After [`MAX_FAILED`] sends, the tries stop.
 //!
+//! The notice of a side thread has the same waits (ADR
+//! `a-side-thread-asks-in-the-chat`). One drive of a thread can send more
+//! than once, so [`failed_after`] says which failures count.
+//!
 //! `formal/verus/src/answer_retry.rs` proves the bounds. The bodies between
 //! the mirror markers match the proof.
 
@@ -52,6 +56,25 @@ pub const fn next_try_ms(now_ms: i64, failed: u32) -> Option<i64> {
     // mirror-end next_try_ms
 }
 
+/// The failed sends that count after one more failure at `now_ms`. The next
+/// try was due at `due_ms`, or `None` before the first send. A failure
+/// before that time does not count.
+#[must_use]
+pub const fn failed_after(failed: u32, due_ms: Option<i64>, now_ms: i64) -> u32 {
+    // mirror-begin failed_after
+    match due_ms {
+        Some(due) if now_ms < due => failed,
+        _ => {
+            if failed >= MAX_FAILED {
+                failed
+            } else {
+                failed + 1
+            }
+        }
+    }
+    // mirror-end failed_after
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +112,14 @@ mod tests {
     fn the_retries_end_in_about_ninety_minutes() {
         let total: i64 = (1..MAX_FAILED).map(wait_ms).sum();
         assert_eq!(total, 5_435_000);
+    }
+
+    #[test]
+    fn a_send_before_its_time_does_not_count() {
+        assert_eq!(failed_after(0, None, 100), 1);
+        assert_eq!(failed_after(1, Some(5_100), 101), 1);
+        assert_eq!(failed_after(1, Some(5_100), 5_100), 2);
+        assert_eq!(failed_after(MAX_FAILED, Some(0), 1), MAX_FAILED);
     }
 
     proptest! {

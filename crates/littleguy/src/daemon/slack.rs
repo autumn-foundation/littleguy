@@ -29,7 +29,10 @@ pub(super) fn start(
             chats.set_slack(api.clone());
             let (events_tx, events) = mpsc::unbounded_channel();
             tasks.push(tokio::spawn(run_socket(api.clone(), events_tx)));
-            tasks.push(tokio::spawn(slack_loop(api, chats, events, jobs.clone())));
+            let (others_tx, others) = mpsc::unbounded_channel();
+            let presses = press_loop(api.clone(), events, others_tx, jobs.clone());
+            tasks.push(tokio::spawn(presses));
+            tasks.push(tokio::spawn(slack_loop(api, chats, others, jobs.clone())));
         }
         SlackLink::Events { api, .. } => {
             chats.set_slack(api.clone());
@@ -38,6 +41,27 @@ pub(super) fn start(
                 chats,
                 jobs.clone(),
             )));
+        }
+    }
+}
+
+/// Answers each button press in a task of its own, and gives each other
+/// event to `others`. A message can hold the next loop for a whole turn, and
+/// a side thread takes its press meanwhile.
+async fn press_loop(
+    api: SlackApi,
+    mut events: mpsc::UnboundedReceiver<SlackEvent>,
+    others: mpsc::UnboundedSender<SlackEvent>,
+    jobs: mpsc::Sender<Sent>,
+) {
+    while let Some(event) = events.recv().await {
+        if let SlackEvent::Press(press) = event {
+            let (api, jobs) = (api.clone(), jobs.clone());
+            crate::sprite_task::spawn(async move {
+                answer_slack_press(&api, &jobs, press).await;
+            });
+        } else if others.send(event).is_err() {
+            return;
         }
     }
 }
@@ -54,6 +78,7 @@ async fn slack_loop(
         let _busy = littleguy_core::sprite_hold::busy_soon();
         match event {
             SlackEvent::Message(message) => deliver(&chats, &jobs, Service::Slack, message).await,
+            // `press_loop` keeps each press.
             SlackEvent::Press(press) => answer_slack_press(&api, &jobs, press).await,
             SlackEvent::Ready => {
                 if !read_missed(&api, &chats, &jobs).await {

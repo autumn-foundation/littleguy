@@ -94,6 +94,16 @@ async fn serving<F: Future<Output = ()> + Send + 'static>(
     daemon: Daemon,
     script: impl FnOnce(Handle) -> F,
 ) {
+    serving_with(dir, daemon, Links::default(), script).await;
+}
+
+/// [`serving`], with the chat services of `links`.
+async fn serving_with<F: Future<Output = ()> + Send + 'static>(
+    dir: &Path,
+    daemon: Daemon,
+    links: Links,
+    script: impl FnOnce(Handle) -> F,
+) {
     let listener = bind(&dir.join("lg.sock")).await.unwrap();
     let (handle, jobs) = jobs(UID);
     let handle = handle.with_live(daemon.live()).with_reads(daemon.reads());
@@ -110,10 +120,7 @@ async fn serving<F: Future<Output = ()> + Send + 'static>(
         tokio::spawn(script(handle)).await.unwrap();
         stop_tx.send(()).unwrap();
     };
-    let (served, ()) = tokio::join!(
-        run(daemon, listener, Links::default(), None, jobs, stop),
-        talk
-    );
+    let (served, ()) = tokio::join!(run(daemon, listener, links, None, jobs, stop), talk);
     served.unwrap();
 }
 
@@ -1118,6 +1125,9 @@ mod asking {
 
     use super::super::sandboxed::{CountingBackend, sandbox_config};
     use super::*;
+
+    #[cfg(all(feature = "thread-notices", feature = "discord"))]
+    mod notices;
 
     fn open_asking(dir: &Path, config: &Config, backend: &Arc<CountingBackend>) -> Daemon {
         open_with(dir, config, backend, Arc::new(MemoryModel::default()))

@@ -20,7 +20,7 @@
 use std::sync::OnceLock;
 use std::{
     collections::VecDeque,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, RwLock},
 };
 
 #[cfg(feature = "discord")]
@@ -35,6 +35,41 @@ use littleguy_core::SenderId;
 /// The most texts that keep their unsent rest. A caller can stop its tries,
 /// so the oldest rest goes when one more comes.
 const MAX_UNSENT: usize = 64;
+
+/// The chat user who decides, such as `slack:U1`. Each clone reads the same
+/// one, so a side thread sees a reload of the main chat at once, also in the
+/// middle of a turn (ADR `a-side-thread-asks-in-the-chat`).
+#[derive(Clone, Debug, Default)]
+pub struct Approver(Arc<RwLock<Option<SenderId>>>);
+
+impl Approver {
+    /// An approver that starts as `now`.
+    pub fn new(now: Option<SenderId>) -> Self {
+        Self(Arc::new(RwLock::new(now)))
+    }
+
+    /// The approver of now.
+    pub fn now(&self) -> Option<SenderId> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Whether `user` is the approver of now.
+    pub fn is(&self, user: &SenderId) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            == Some(user)
+    }
+
+    /// Makes `next` the approver of each clone.
+    pub fn set(&self, next: Option<SenderId>) {
+        *self.0.write().unwrap_or_else(PoisonError::into_inner) = next;
+    }
+}
 
 /// The unsent rest of each text that went out in part, by its key, oldest
 /// first. Its `Debug` form leaves the texts out.

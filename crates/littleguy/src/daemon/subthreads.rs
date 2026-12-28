@@ -39,8 +39,13 @@ use crate::subthreads::lookup::MainChat;
 use crate::subthreads::{Files, Seat, name_from, system_tail};
 
 mod files;
+#[cfg(feature = "thread-notices")]
+mod notices;
 mod report;
 pub(super) mod tools;
+
+#[cfg(feature = "thread-notices")]
+pub(super) use notices::beside as press_beside;
 
 /// The folder of the threads, beside the database of the main chat.
 const FOLDER: &str = "threads";
@@ -69,7 +74,8 @@ pub(super) struct Seed {
         feature = "projects",
         feature = "jobs",
         feature = "followups",
-        feature = "mutants"
+        feature = "mutants",
+        feature = "thread-notices"
     ))]
     pub(super) seat: SeatParts,
     /// The folders that a config with none gets.
@@ -83,7 +89,8 @@ pub(super) struct Seed {
     feature = "projects",
     feature = "jobs",
     feature = "followups",
-    feature = "mutants"
+    feature = "mutants",
+    feature = "thread-notices"
 ))]
 pub(super) struct SeatParts {
     #[cfg(feature = "projects")]
@@ -94,6 +101,10 @@ pub(super) struct SeatParts {
     pub(super) wake_links: crate::plans::WakeLinks,
     #[cfg(feature = "mutants")]
     pub(super) mutants: crate::mutants::Bell,
+    #[cfg(feature = "thread-notices")]
+    pub(super) chats: Arc<crate::chats::Chats>,
+    #[cfg(feature = "thread-notices")]
+    pub(super) approver: crate::chats::Approver,
 }
 
 /// The folders of the main daemon.
@@ -113,8 +124,9 @@ pub(super) struct Folders {
 
 /// The config of a side thread: the config of the main chat without the
 /// parts that act on their own or take messages. Those stay with the main
-/// chat. A decision of a thread comes from the owner on the pages or the
-/// command line, so no chat service asks for it.
+/// chat. The approver stays, so a chat service asks for a decision of a
+/// thread. A build without `thread-notices` asks only on the pages and the
+/// command line.
 fn config_for(main: &Config, id: SubthreadId) -> Config {
     let mut config = main.clone();
     config.brief = None;
@@ -123,7 +135,9 @@ fn config_for(main: &Config, id: SubthreadId) -> Config {
     config.hooks = None;
     config.chat_relay = None;
     config.durability = None;
-    config.approvals.approver = None;
+    if !cfg!(feature = "thread-notices") {
+        config.approvals.approver = None;
+    }
     config.system.push_str(&system_tail(id));
     config
 }
@@ -173,6 +187,10 @@ impl Seed {
             wake_links: self.seat.wake_links.clone(),
             #[cfg(feature = "mutants")]
             mutants: self.seat.mutants.clone(),
+            #[cfg(feature = "thread-notices")]
+            chats: Arc::clone(&self.seat.chats),
+            #[cfg(feature = "thread-notices")]
+            approver: self.seat.approver.clone(),
         };
         let extras = Extras {
             // A file that ships opens with its checkpoint off.
@@ -312,6 +330,9 @@ pub struct Threads {
     /// When a thread that waits needs a drive: the deadline of its
     /// approval. A restart reads it again from the file.
     wakes: Mutex<BTreeMap<SubthreadId, i64>>,
+    /// The tries of each notice that did not go out.
+    #[cfg(feature = "thread-notices")]
+    notices: Mutex<BTreeMap<SubthreadId, notices::Tries>>,
     /// The profile that the run of each closed thread read last. A daemon
     /// takes it at its open, so a lost close leaves none.
     profiles: Mutex<BTreeMap<SubthreadId, Profile>>,
@@ -337,6 +358,8 @@ impl Default for Threads {
             seed: RwLock::default(),
             slots: Mutex::default(),
             wakes: Mutex::default(),
+            #[cfg(feature = "thread-notices")]
+            notices: Mutex::default(),
             profiles: Mutex::default(),
             settled: tokio::sync::Mutex::default(),
             starts: tokio::sync::Mutex::default(),
@@ -557,8 +580,23 @@ impl Threads {
         }
     }
 
+    /// Drives each thread when it is due, until the host stops. It runs
+    /// beside the loop of the main chat, so a long turn there holds up no
+    /// deadline and no notice of a thread.
+    pub(super) async fn wake_forever(self: Arc<Self>) {
+        let mut ticker = tokio::time::interval(super::TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if *self.closing.borrow() {
+                return;
+            }
+            self.wake_due(now_ms());
+        }
+    }
+
     /// Drives each thread whose deadline passed at `now_ms`.
-    pub(super) fn wake_due(self: &Arc<Self>, now_ms: i64) {
+    fn wake_due(self: &Arc<Self>, now_ms: i64) {
         let due: Vec<SubthreadId> = {
             let mut wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
             let due = wakes
@@ -754,12 +792,12 @@ impl Threads {
     /// since the thread opened. A turn that waits for the owner goes on with
     /// the config that it asked under.
     fn follow_config(&self, daemon: &mut Daemon, id: SubthreadId) {
-        if daemon.waiting.is_some() {
-            return;
-        }
         let Ok(seed) = self.seed() else {
             return;
         };
+        if daemon.waiting.is_some() {
+            return;
+        }
         let next = config_for(&seed.view.config, id);
         if next == daemon.kit.config {
             return;
@@ -809,9 +847,13 @@ impl Threads {
     }
 
     /// Keeps the deadline of the thread `id` while it waits for a
-    /// decision, so the tick of the host drives it then. Returns it.
+    /// decision, so the tick of the host drives it then. A notice that did
+    /// not go out can need an earlier drive. Returns the time.
     fn keep_wake(&self, daemon: &Daemon, id: SubthreadId) -> Option<i64> {
-        let at = daemon.waiting.and_then(|_| daemon.next_wake_ms())?;
+        let at = daemon.waiting.and_then(|_| daemon.next_wake_ms());
+        #[cfg(feature = "thread-notices")]
+        let at = super::earlier(at, self.notice_due(id));
+        let at = at?;
         self.wakes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -908,15 +950,24 @@ impl Threads {
 
     /// Runs one job of the thread `id`, with its phase before and after.
     async fn job(&self, daemon: &mut Daemon, stores: &SqliteStores, id: SubthreadId, job: Job) {
-        let Job::Socket {
-            uid,
-            request,
-            reply,
-        } = job
-        else {
-            // A handle of a thread sends requests only.
-            tracing::warn!(%id, "a side thread dropped a job that it does not take");
-            return;
+        let (uid, request, reply) = match job {
+            Job::Socket {
+                uid,
+                request,
+                reply,
+            } => (uid, request, reply),
+            #[cfg(feature = "thread-notices")]
+            Job::Press { press, reply } => {
+                return Box::pin(self.run_press(daemon, stores, id, press, reply)).await;
+            }
+            Job::Status { reply } => {
+                let _ = reply.send(daemon.hook_status());
+                return;
+            }
+            _ => {
+                tracing::warn!(%id, "a side thread dropped a job that it does not take");
+                return;
+            }
         };
         let answer = if runs(&request) {
             // The owner writes, so the owner watches the turn, and it owes
@@ -1040,6 +1091,8 @@ impl Threads {
         if let Err(error) = Box::pin(daemon.rest()).await {
             tracing::warn!(%id, error = %format!("{error:#}"), "a side thread did not come to rest");
         }
+        #[cfg(feature = "thread-notices")]
+        self.mind_notice(daemon, id);
         daemon.publish();
         let event = if daemon.waiting.is_some() {
             Event::Ask
@@ -1505,7 +1558,8 @@ impl Daemon {
                 feature = "projects",
                 feature = "jobs",
                 feature = "followups",
-                feature = "mutants"
+                feature = "mutants",
+                feature = "thread-notices"
             ))]
             seat: SeatParts {
                 #[cfg(feature = "projects")]
@@ -1516,6 +1570,10 @@ impl Daemon {
                 wake_links: kit.wake_links.clone(),
                 #[cfg(feature = "mutants")]
                 mutants: kit.mutants.bell(),
+                #[cfg(feature = "thread-notices")]
+                chats: Arc::clone(&self.chats),
+                #[cfg(feature = "thread-notices")]
+                approver: self.approver.clone(),
             },
             folders: Folders {
                 home: kit.home.clone(),

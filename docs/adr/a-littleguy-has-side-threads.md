@@ -155,8 +155,9 @@ conversation in the same file waits for the first one, whatever `lg` does.
   builds. The build sweep finds them, as it finds those of the main checkout
   (ADR `old-builds-leave-the-disk`).
 - A background job that a thread starts wakes the main chat at its end.
-- An approver on Slack or Discord gets no notice of a request of a thread.
-  The pages, `lg approvals` and the zerg inbox show it.
+- An approver on Slack or Discord gets the notice of a request of a thread
+  since ADR `a-side-thread-asks-in-the-chat`. The pages, `lg approvals` and
+  the zerg inbox show it too.
 - A call of a thread that waits for a connect goes on when the owner decides
   it, not when the account connects.
 - The diary, the history and the rhythm read the main chat only. The spend

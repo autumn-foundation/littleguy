@@ -2174,8 +2174,13 @@ lg threads archive 1             # lg threads restore 1 brings it back
 ```
 
 A thread runs only for its turn, inside `lg serve`. Heartbeats, wakes and
-chat services stay with the main chat
+the messages of chat services stay with the main chat
 ([ADR](docs/adr/a-littleguy-has-side-threads.md)).
+
+With an `approver` in `[approvals]`, a thread that waits asks there too. The
+direct message names the thread and has the same buttons, and a press works
+at once, also while the main chat is busy
+([ADR](docs/adr/a-side-thread-asks-in-the-chat.md)).
 
 ## Hooks
 

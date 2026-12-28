@@ -41,6 +41,13 @@ pub struct Seat {
     /// The wakes. The main chat runs each one.
     #[cfg(feature = "followups")]
     pub wake_links: crate::plans::WakeLinks,
+    /// The chat clients of the main chat, for the notice of a call that
+    /// waits (ADR `a-side-thread-asks-in-the-chat`).
+    #[cfg(feature = "thread-notices")]
+    pub chats: Arc<crate::chats::Chats>,
+    /// The approver of the main chat, who also decides here.
+    #[cfg(feature = "thread-notices")]
+    pub approver: crate::chats::Approver,
     /// The bell of the mutant runner of the main chat.
     #[cfg(feature = "mutants")]
     pub mutants: crate::mutants::Bell,
